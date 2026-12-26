@@ -2538,6 +2538,7 @@ pub fn kjit_record(
     let sane = std::cell::Cell::new(true);
     let rec = kj::recorded(&key.family(), || {
         let mut slot = theta.len();
+        kj::hold(key);
         let th: Vec<kj::Tr> = theta.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
         let et: Vec<kj::Tr> = eta.iter().enumerate().map(|(k, &v)| kj::Tr::eta(k, v)).collect();
         // The reduced basis's network outputs, parameter slots after θ: the networks stand aside.

@@ -292,10 +292,14 @@ fn kalman_update<T: VmNum>(
 /// time; their derivatives are the flow over their jets (`rk4_dual`, exact to every order the
 /// recordings carry): the solve starts from the state flowed back by a moving start's jet, and
 /// its point at a moving end is flowed on by the end's. On `f64` both are no-ops.
+///
+/// Each solve has a stiffness detector of its own ([`OdeAutoSwitchState::of_one_solve`]). With
+/// `ends_early`, `saveat` stops short of the span's end and so does the solve: its steps are those
+/// of the full solve up to the last `saveat` time.
 #[allow(clippy::too_many_arguments)]
 fn integrate_mean<T: VmNum, R: EkfRhs>(
     rhs: &R, active: &[(usize, T)], u: &[T], span: (T, T), params: &[T], anchors: Anchors<T>,
-    saveat: &[f64], opts: &OdeSolverOptions,
+    saveat: &[f64], ends_early: bool, opts: &OdeSolverOptions,
 ) -> Vec<crate::ode::solver::SolPointG<T>> {
     let f = |u: &[T], p: &[T], t: T, du: &mut [T]| forced_eval(rhs, active, u, p, t, anchors, du);
     // The step's `J` and `f_t` are the program's exact tangents at `T = f64`, as on the
@@ -323,6 +327,7 @@ fn integrate_mean<T: VmNum, R: EkfRhs>(
         Some(d) => flow(u, t0, d, -d),
         None => u.to_vec(),
     };
+    let mut auto = OdeAutoSwitchState::of_one_solve(ends_early);
     // Uncertified closure: never the exact path (see `solve_ode`).
     let mut sol = solve_ode_g_with_auto_state(
         &f,
@@ -331,7 +336,7 @@ fn integrate_mean<T: VmNum, R: EkfRhs>(
         params,
         saveat,
         &opts.for_integration(),
-        &mut OdeAutoSwitchState::default(),
+        &mut auto,
     );
     // Taken by the segment that recorded it; nothing else may.
     let _ = T::take_span();
@@ -419,6 +424,7 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
             anchors,
             // value-read-ok: the span's own end as the solve's last save point (`end_save`)
             &[t1.probe_value()],
+            false,
             opts,
         );
         let mut p_out = p_mat;
@@ -915,7 +921,18 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         let mut seg_saveat: &[f64] = &saveat;
         let mut t_prev = t_start_g;
         let mut u_prev = u.clone();
+        // Whether record `j` is still to be assimilated here.
+        let due = |j: usize, assimilated: &[bool]| !assimilated[j] && !deferred(obs_times[j]);
         loop {
+            // Nothing past the first point with a record to assimilate is read: the solve
+            // restarts there. So it ends there, short of the segment's end.
+            let reach = seg_saveat
+                .iter()
+                .position(|t| {
+                    let at = obs_map.get(&t.to_bits()).into_iter().flatten();
+                    at.into_iter().any(|&j| due(j, &assimilated))
+                })
+                .map_or(seg_saveat.len(), |i| i + 1);
             let sol = integrate_mean(
                 rhs,
                 &active,
@@ -923,7 +940,8 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                 (seg_start, t_end_g),
                 params,
                 anchors,
-                seg_saveat,
+                &seg_saveat[..reach],
+                reach < seg_saveat.len(),
                 &opts,
             );
             let mut restart = None;
@@ -947,7 +965,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                 // split by one ULP (#614, #1810) are two points of `saveat`, assimilated in turn.
                 let mut moved = false;
                 for &j in obs_map.get(&pt.t.to_bits()).into_iter().flatten() {
-                    if assimilated[j] || deferred(obs_times[j]) {
+                    if !due(j, &assimilated) {
                         continue;
                     }
                     assimilated[j] = true;
@@ -956,7 +974,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                 }
                 t_prev = t_pt;
                 u_prev.clone_from(&u_pt);
-                if i + 1 == sol.len() {
+                if i + 1 == seg_saveat.len() {
                     u.copy_from_slice(&u_pt);
                 } else if moved {
                     restart = Some((t_pt, u_pt, i + 1));
@@ -3753,5 +3771,230 @@ pub mod tests {
         eprintln!("recorded EKF moving window vs central FD, worst scaled error: {worst:e}");
         // Measured: 7.5e-8 (two doses, SS), 6.0e-7 (SS + TAD) — the difference's own error.
         assert!(worst < 1e-5, "worst {worst:e}");
+    }
+
+    /// A solve told to end at its last `saveat` time ([`integrate_mean`] with `ends_early`)
+    /// returns the full solve's points bit for bit, takes fewer steps and is not counted as
+    /// unfinished. A stiff attempt under `auto` runs to the end all the same, because the
+    /// escalation guard judges the whole of it.
+    ///
+    /// Mutations: ending a stiff `auto` attempt early fails the step-count equality of the
+    /// stiff arm; counting an early end as unfinished fails `unfinished_segments == 0`.
+    #[test]
+    fn a_solve_ending_at_its_last_save_is_the_prefix_of_the_full_solve() {
+        use crate::ode::solver::{with_solver_stats, OdeMethod};
+        let slow = |u: &[f64], _: &[f64], t: f64, du: &mut [f64]| du[0] = -0.3 * u[0] + t.sin();
+        let stiff =
+            |u: &[f64], _: &[f64], t: f64, du: &mut [f64]| du[0] = -2000.0 * (u[0] - t.sin());
+        let saveat = [0.5, 1.3];
+        let span = (0.0, 24.0);
+        let solve = |rhs: &crate::ode::solver::RhsG<'_, f64>, method, early: bool| {
+            let opts = OdeSolverOptions { method, ..OdeSolverOptions::default() };
+            let mut auto = OdeAutoSwitchState::of_one_solve(early);
+            with_solver_stats(|| {
+                solve_ode_g_with_auto_state(rhs, &[1.0], span, &[], &saveat, &opts, &mut auto)
+            })
+        };
+        for (label, rhs, method, ends) in [
+            ("auto", &slow as &crate::ode::solver::RhsG<'_, f64>, OdeMethod::Auto, true),
+            ("rk45", &slow, OdeMethod::Rk45, true),
+            ("rodas5p", &stiff, OdeMethod::Rodas5P, true),
+            ("stiff auto", &stiff, OdeMethod::Auto, false),
+        ] {
+            let (full, full_stats) = solve(rhs, method, false);
+            let (early, early_stats) = solve(rhs, method, true);
+            assert_eq!(early.len(), saveat.len(), "{label}");
+            for (a, b) in full.iter().zip(&early) {
+                assert_eq!(a.t.to_bits(), b.t.to_bits(), "{label}");
+                assert_eq!(a.u[0].to_bits(), b.u[0].to_bits(), "{label}");
+            }
+            assert_eq!(early_stats.unfinished_segments, 0, "{label}");
+            if ends {
+                assert!(
+                    early_stats.attempted_steps < full_stats.attempted_steps,
+                    "{label}: {} of {} steps",
+                    early_stats.attempted_steps,
+                    full_stats.attempted_steps
+                );
+            } else {
+                assert!(full_stats.auto_stiff_segments > 0, "{label}: the arm is stiff");
+                assert_eq!(early_stats.attempted_steps, full_stats.attempted_steps, "{label}");
+            }
+        }
+    }
+
+    /// The mean is integrated once over each leg between records, not from every record to the
+    /// end of the dose segment: on the `f64` filter and on a recorded plan's replay, the steps
+    /// taken stay within a few per record of one solve over the whole span. Two doses, so that
+    /// a segment starts on records already assimilated; every third record has no observation.
+    ///
+    /// Measured: 62 steps with 60 records against 1014 when each leg runs to the segment's
+    /// end. Mutations: not asking [`integrate_mean`] to end early fails the `f64` count; a loop
+    /// call that does not keep the request (`LoopSpec::own_auto`) fails the replay's.
+    #[test]
+    fn the_filter_integrates_each_leg_once() {
+        use crate::ode::solver::with_solver_stats;
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        use crate::sens::num::vm::Layout;
+        let fx = fixture();
+        let ode = fx.model.ode_spec.as_ref().unwrap();
+        let rhs = ProgramRhs(ode.rhs_program.as_ref().unwrap());
+        let n = 60;
+        let obs: Vec<f64> = (1..=n).map(|i| 0.2 * i as f64).collect();
+        let opts = OdeSolverOptions::default();
+        let f = vec![1.0; fx.doses.len()];
+        let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
+        let y = |j: usize, f: f64| (j % 3 != 0).then_some(1.1 * f);
+        let (pts, stats) = with_solver_stats(|| {
+            solve_ekf_g::<f64, _>(
+                &rhs,
+                2,
+                1,
+                &[0.0, 0.05],
+                &fx.pk,
+                &f,
+                &[],
+                &[],
+                &fx.doses,
+                &obs,
+                &r,
+                &y,
+                opts,
+            )
+        });
+        assert!(pts.iter().all(|p| p.ipred.is_finite() && p.p_obs.is_finite()));
+        let bound = 3 * n;
+        assert!(stats.attempted_steps <= bound, "{} steps", stats.attempted_steps);
+
+        let _rec = kj::begin();
+        let leaf = kj::Tr::theta(0, fx.pk[fx.slots[2]]);
+        let mut params: Vec<kj::Tr> = fx.pk.iter().map(|&v| kj::Tr::from_f64(v)).collect();
+        params[fx.slots[2]] = leaf;
+        let rt = |_: usize, f: kj::Tr| kj::Tr::from_f64(0.01) * f * f + kj::Tr::from_f64(1e-3);
+        let yt = |j: usize, f: kj::Tr| (j % 3 != 0).then(|| kj::Tr::from_f64(1.1) * f);
+        let traced = solve_ekf_g::<kj::Tr, _>(
+            &rhs,
+            2,
+            1,
+            &[kj::Tr::from_f64(0.0), kj::Tr::from_f64(0.05)],
+            &params,
+            &vec![kj::Tr::from_f64(1.0); fx.doses.len()],
+            &[],
+            &[],
+            &fx.doses,
+            &obs,
+            &rt,
+            &yt,
+            opts,
+        );
+        let regs: Vec<u32> = traced.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
+        let rec = kj::end(Some(regs)).expect("the filter records");
+        let plan = rec.plan(Layout::F64, 0, 1).expect("plans");
+        let mut out = vec![0.0; 2 * obs.len() + 1];
+        let (fwd, replay) = with_solver_stats(|| {
+            plan.forward_layout(Layout::F64, &[], &[fx.pk[fx.slots[2]]], &mut out)
+        });
+        assert!(fwd.is_some(), "forward");
+        for (got, p) in out.chunks_exact(2).zip(&pts) {
+            assert_relative_eq!(got[0], p.ipred, max_relative = 1e-10);
+            assert_relative_eq!(got[1], p.p_obs, max_relative = 1e-10);
+        }
+        assert!(replay.attempted_steps > 0, "the replay's steps are counted");
+        assert!(replay.attempted_steps <= bound, "replay: {} steps", replay.attempted_steps);
+    }
+
+    /// Under `auto` each mean solve has a stiffness detector of its own, on the recorded plan's
+    /// replay as on the `f64` filter, so the plan's values are the filter's bit for bit. The
+    /// case sits where that decides the stepper: an absorption rate of 25 /h, below the entry
+    /// probe's threshold of 30, on which rk45 runs at its stability limit for a few steps of
+    /// every leg. No leg alone ratifies a stiff verdict; a detector carried from leg to leg
+    /// does, and switches the replay to a stiff stepper that the value path never takes (the
+    /// fit's gradient and its objective then follow different trajectories). Two layouts: four
+    /// dose segments of hourly records, where the legs end at a record; and a dose every three
+    /// hours with one record between, where half the legs run to the segment's end.
+    ///
+    /// Measured: the replay equals the filter (difference 0). Mutations: the plan's calls
+    /// sharing one detector differs by up to 2.9e-9 (relative) on the first layout; only the
+    /// calls that end early having their own differs by 4.5e-12 on the second.
+    #[test]
+    fn a_replayed_filter_does_not_carry_the_stiffness_detector_between_legs() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        use crate::sens::num::vm::Layout;
+        let model = crate::parser::model_parser::parse_model_string(
+            &MM_SDE
+                .replace("theta TVKA(1.0, 0.1, 10.0)", "theta TVKA(25.0, 0.1, 100.0)")
+                .replace("VMAX * central / (KM + central)", "0.017 * central"),
+        )
+        .expect("parses");
+        let ode = model.ode_spec.as_ref().unwrap();
+        let rhs = ProgramRhs(ode.rhs_program.as_ref().unwrap());
+        let p = &model.default_params;
+        let pk = (model.pk_param_fn)(&p.theta, &[0.0], &Default::default(), 0.0).values.to_vec();
+        let v = model.pk_indices[model.indiv_param_names.iter().position(|n| n == "V").unwrap()];
+        let opts = OdeSolverOptions::default();
+        for (label, n_doses, ii, n_obs, at) in
+            [("legs to a record", 4, 12.0, 48, 0.5), ("legs to the segment end", 24, 3.0, 24, 0.25)]
+        {
+            let doses: Vec<DoseEvent> = (0..n_doses)
+                .map(|i| DoseEvent::new(f64::from(i) * ii, 100.0, 1, 0.0, false, 0.0))
+                .collect();
+            let gap = f64::from(n_doses) * ii / f64::from(n_obs);
+            let obs: Vec<f64> = (0..n_obs).map(|i| (f64::from(i) + at) * gap).collect();
+            let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
+            let want = solve_ekf_g::<f64, _>(
+                &rhs,
+                2,
+                1,
+                &[0.0, 0.05],
+                &pk,
+                &vec![1.0; doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &r,
+                &|_, f| Some(1.1 * f),
+                opts,
+            );
+
+            let _rec = kj::begin();
+            let leaf = kj::Tr::theta(0, pk[v]);
+            let mut params: Vec<kj::Tr> = pk.iter().map(|&x| kj::Tr::from_f64(x)).collect();
+            params[v] = leaf;
+            let rt = |_: usize, f: kj::Tr| kj::Tr::from_f64(0.01) * f * f + kj::Tr::from_f64(1e-3);
+            let traced = solve_ekf_g::<kj::Tr, _>(
+                &rhs,
+                2,
+                1,
+                &[kj::Tr::from_f64(0.0), kj::Tr::from_f64(0.05)],
+                &params,
+                &vec![kj::Tr::from_f64(1.0); doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &rt,
+                &|_, f| Some(kj::Tr::from_f64(1.1) * f),
+                opts,
+            );
+            let regs: Vec<u32> =
+                traced.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
+            let rec = kj::end(Some(regs)).expect("the filter records");
+            let plan = rec.plan(Layout::F64, 0, 1).expect("plans");
+            let mut out = vec![0.0; 2 * obs.len() + 1];
+            let fwd = plan.forward_layout(Layout::F64, &[], &[pk[v]], &mut out);
+            assert!(fwd.is_some(), "{label}: forward");
+            assert_eq!(out[2 * obs.len()], 1.0, "{label}: guards hold at the recording point");
+            let mut worst: f64 = 0.0;
+            for (got, p) in out.chunks_exact(2).zip(&want) {
+                for (g, w) in [(got[0], p.ipred), (got[1], p.p_obs)] {
+                    assert!(g.is_finite() && w.is_finite(), "{label}");
+                    let d = (g - w).abs() / w.abs().max(1e-3);
+                    worst = worst.max(d); // nan-ok: operands asserted finite
+                }
+            }
+            eprintln!("{label}: replay against the f64 filter, worst relative {worst:e}");
+            assert!(worst == 0.0, "{label}: worst {worst:e}");
+        }
     }
 }

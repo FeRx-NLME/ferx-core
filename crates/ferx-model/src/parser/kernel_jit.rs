@@ -109,8 +109,10 @@ use super::ir::{self, Func, Inst, Layout};
 use super::{Flat, Unary};
 use crate::sens::num::{PkNum, RecHooks};
 pub use ode_loop::LoopSpec;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::iter::once;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Whether `FERX_KJIT_DEBUG` is set: the plan layer then prints its counters at the end of a
@@ -198,6 +200,8 @@ pub struct Rec {
     code: Vec<Flat>,
     n_regs: u32,
     cse: HashMap<Key, u32, FxBuild>,
+    /// `cse`'s entries in the order they came, so in the order of their registers.
+    made: Vec<(Key, u32)>,
     /// Why the recording failed, and whose failure it is ([`FailScope`]).
     failed: Option<(String, FailScope)>,
     /// Whether any register that depends on an input recorded a value that was not finite: the
@@ -252,6 +256,11 @@ pub struct Rec {
     transient: bool,
     /// The direction masks of the code recorded so far, as far as [`Rec::masks`] last read them.
     mask_walk: MaskWalk,
+    /// The θ slots' masks where one is held ([`hold`]).
+    slot_dirs: Vec<DirMask>,
+    /// The states no output of this recording is reached from ([`recorded`]), empty where each
+    /// is read: its segments keep no derivatives of theirs.
+    unread: Vec<bool>,
 }
 
 /// A recording's extent at one point (`Rec::snapshot`).
@@ -423,7 +432,21 @@ impl Rec {
                 self.trace.push((k, d, true));
             }
         }
+        self.share(k, d);
+    }
+    fn share(&mut self, k: Key, d: u32) {
         self.cse.insert(k, d);
+        self.made.push((k, d));
+    }
+    /// Forget what the registers from `n` on hold.
+    fn unshare(&mut self, n: u32) {
+        while let Some((k, d)) = self.made.pop_if(|(_, d)| *d >= n) {
+            self.cse.remove(&k);
+            if k.0 == T_K {
+                self.lits.remove(&d);
+            }
+        }
+        self.vals.truncate(n as usize);
     }
     /// What [`Self::restore`] needs to undo everything recorded after this point.
     fn snapshot(&self) -> Snapshot {
@@ -457,9 +480,7 @@ impl Rec {
         self.nonfinite = s.nonfinite;
         self.trace.truncate(s.trace);
         self.at = s.at;
-        self.cse.retain(|_, d| *d < n);
-        self.lits.retain(|d| *d < n);
-        self.vals.truncate(n as usize);
+        self.unshare(n);
     }
     /// The registers from `n` on were a cut body's, which exist only inside it: nothing outside
     /// may share them, and the next instruction takes the first again. How many there were is a
@@ -470,9 +491,7 @@ impl Rec {
             self.made(k, n);
         }
         self.n_regs = n;
-        self.cse.retain(|_, d| *d < n);
-        self.lits.retain(|d| *d < n);
-        self.vals.truncate(n as usize);
+        self.unshare(n);
         if let Some(o) = self.on_u.as_mut() {
             o.truncate(n as usize);
         }
@@ -489,7 +508,7 @@ impl Rec {
     fn masks(&mut self) -> std::rc::Rc<Vec<DirMask>> {
         let n = self.n_regs as usize;
         let walk = |w: &mut MaskWalk| {
-            w.extend(&self.code, n, &self.eta_regs, &self.sub_vars, &self.loops, &[]);
+            w.extend(&self.code, n, &self.eta_regs, &self.sub_vars, &self.loops, &self.slot_dirs);
         };
         walk(&mut self.mask_walk);
         #[cfg(test)]
@@ -760,7 +779,7 @@ impl Tr {
                         r.pool.push(c);
                         r.code.push(Flat::LoadSeed { d, k: idx });
                         r.lits.insert(d);
-                        r.cse.insert(key, d);
+                        r.share(key, d);
                         d
                     }
                 }
@@ -1501,6 +1520,14 @@ impl Drop for Open {
     }
 }
 
+/// Record under `key`: the θ its fit holds ([`register_held`]), the open recording's leading
+/// parameter slots, are ones whose adjoints no reverse of the plan is asked for, computes, or
+/// keeps operands of. What a reverse leaves in their places means nothing.
+pub fn hold(key: &SubjectKey) {
+    let dir = |&h: &u8| if h == 1 { DirMask::HELD } else { DirMask::FREE };
+    rec(|r| r.slot_dirs = key.held.bytes().iter().map(dir).collect());
+}
+
 /// A finished recording: the program and the guard's register.
 pub struct Recording {
     code: Vec<Flat>,
@@ -1514,8 +1541,9 @@ pub struct Recording {
     theta_regs: Vec<(u32, usize)>,
     loops: Vec<CallKind>,
     ode: bool,
-    /// The directions of each θ slot of a sub-plan ([`fixed`]), whose slots are the call's state
-    /// and the outer recording's values. Empty: the model's θ, which carry none.
+    /// The masks of each θ slot: of a sub-plan ([`fixed`]), whose slots are the call's state
+    /// and the outer recording's values, or of the model's θ with some held ([`hold`]). Empty:
+    /// the model's θ, all [`DirMask::FREE`].
     slot_dirs: Vec<DirMask>,
     /// The linear segments it integrated instead (`Rec::declined`).
     declined: usize,
@@ -1570,7 +1598,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         let same = r.at == t.trace.end()
             && (r.n_regs, &outs, r.guard, &r.marks) == (p.n_regs, &p.outs, p.guard, &t.raw_marks)
             && (&r.eta_regs, &r.theta_regs) == (&p.eta_regs, &p.theta_regs)
-            && (r.ode, r.declined, p.slot_dirs.is_empty()) == (p.ode, p.declined, true)
+            && (r.ode, r.declined, &r.slot_dirs) == (p.ode, p.declined, &p.slot_dirs)
             && r.loops.iter().map(CallKind::shape).eq(p.loops.iter().map(CallKind::shape))
             && r.code.len() == t.raw.len()
             && r.code.iter().zip(&t.raw).all(|(a, b)| a.same(b));
@@ -1589,7 +1617,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
             theta_regs: r.theta_regs,
             loops: r.loops,
             ode: r.ode,
-            slot_dirs: Vec::new(),
+            slot_dirs: r.slot_dirs,
             declined: r.declined,
             finite: !r.nonfinite,
             tie: Tie { family: r.family, replayed: Some(t), ..Tie::default() },
@@ -1620,7 +1648,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         theta_regs: r.theta_regs,
         loops: r.loops,
         ode: r.ode,
-        slot_dirs: Vec::new(),
+        slot_dirs: r.slot_dirs,
         declined: r.declined,
         finite: !r.nonfinite,
         tie,
@@ -1633,8 +1661,50 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
 /// template's as recorded, and no [`live_code`] or template lookup at the end, since the plan
 /// is that template's with this recording's literals and loop calls — else, and wherever the
 /// subject turns out to have another structure, by recording afresh.
+///
+/// Which states nothing the plan returns depends on (`reach::unread`) shows once `f` has run,
+/// and the segments are built without their derivatives: `f` runs on the family's last answer
+/// (a new family's on one of the same model, mostly the same), and again on its own where that
+/// was another. The answer does not depend on the one it ran on.
 pub fn recorded(
     family: &SubjectKey, f: impl Fn() -> Option<Vec<u32>>,
+) -> Result<Recording, (String, FailScope)> {
+    let known = |m: &Families| {
+        let of = |k: &SubjectKey| (k.scope, k.model, k.kind);
+        let alike = |k: &SubjectKey| of(k) == of(family);
+        let last = m.get(family).or_else(|| m.iter().find(|(k, _)| alike(k)).map(|(_, f)| f));
+        last.map(|f| f.unread.clone()).unwrap_or_default()
+    };
+    let ran_on = std::cell::RefCell::new(known(&lock_families()));
+    let own = std::cell::RefCell::new(None);
+    let run = || {
+        // Another answer is found already: the next run is on that one.
+        if own.borrow().is_some() {
+            return None;
+        }
+        rec(|r| r.unread = ran_on.borrow().clone());
+        let outs = f()?;
+        if rec(|r| !r.ode || r.failed.is_some()) {
+            return Some(outs);
+        }
+        let found = rec(|r| reach::unread(&r.code, r.n_regs as usize, &r.loops, &outs));
+        lock_families().entry(family.clone()).or_default().unread = found.clone();
+        let same = found == *ran_on.borrow();
+        *own.borrow_mut() = (!same).then_some(found);
+        same.then_some(outs)
+    };
+    let first = recorded_once(family, &run);
+    let Some(found) = own.take() else {
+        return first;
+    };
+    ran_on.replace(found);
+    let second = recorded_once(family, &run);
+    debug_assert!(own.borrow().is_none(), "a recording's readers do not depend on its lanes");
+    second
+}
+
+fn recorded_once(
+    family: &SubjectKey, f: &dyn Fn() -> Option<Vec<u32>>,
 ) -> Result<Recording, (String, FailScope)> {
     #[cfg(any(test, feature = "test-support"))]
     let off = TEMPLATE_PROBE.with(|p| p.get().0);
@@ -1714,6 +1784,8 @@ pub type Families = HashMap<SubjectKey, Family, FxBuild>;
 pub struct Family {
     alts: Arc<Vec<Arc<Template>>>,
     misses: u32,
+    /// The states its last recording read nothing of ([`Rec::unread`]).
+    unread: Vec<bool>,
 }
 
 /// Why a replay ended: the recording took a decision its templates did not ([`recorded`]
@@ -2163,16 +2235,30 @@ impl Recording {
 
 /// The folding pass, with `known(arg, off)` saying which loaded lanes are fixed constants.
 pub fn fold_with(src: &Func, known: impl Fn(u8, u32) -> Option<f64>) -> Func {
-    fold_with_prefix(src, 0, known).0
+    fold_with_prefix(src, 0, false, known).0
 }
 
-/// [`fold_with`], and how many instructions `src`'s first `prefix` became.
+/// `src` once nothing differentiates it again, and how many instructions its first `prefix`
+/// became: a stopped value is its operand and `x` less it is zero, so what a recording adds for its
+/// derivatives alone (`linsolve`'s refinement, whose value cancels) leaves the values.
+pub fn settled(src: Func, prefix: usize) -> (Func, usize) {
+    let (f, prefix) = fold_with_prefix(&src, prefix, true, |_, _| None);
+    ir::dedup_calls(f, prefix)
+}
+
+/// [`fold_with`], and how many instructions `src`'s first `prefix` became; `last`: as
+/// [`settled`].
 fn fold_with_prefix(
-    src: &Func, prefix: usize, known: impl Fn(u8, u32) -> Option<f64>,
+    src: &Func, prefix: usize, last: bool, known: impl Fn(u8, u32) -> Option<f64>,
 ) -> (Func, usize) {
     let mut kept = 0;
     let mut out = Func::new(src.n_args);
     let mut map: Vec<ir::V> = Vec::with_capacity(src.insts.len());
+    // A condition kept as a number (`c ? 1 : 0`) and compared with `0` again is the condition, or
+    // its negation: per instruction of `src` whether it is the negation of what `map` says, and
+    // per one of `out` the condition its number stands for.
+    let mut not: Vec<bool> = Vec::with_capacity(src.insts.len());
+    let mut flag: HashMap<ir::V, (ir::V, bool), FxBuild> = HashMap::default();
     let mut konst: Vec<Option<f64>> = Vec::new();
     let mut zero: Option<ir::V> = None;
     let mut one: Option<ir::V> = None;
@@ -2194,6 +2280,22 @@ fn fold_with_prefix(
         v
     };
     for &i in &src.insts {
+        let mut negated = false;
+        // The one instruction a negation is made again for: a use no rule below takes.
+        let (ops, k) = ir::operands(&i);
+        let taken = match i {
+            Inst::Select(..) => 1,
+            Inst::And(a, b) | Inst::Or(a, b) if not[a as usize] && not[b as usize] => 2,
+            _ => 0,
+        };
+        for &x in &ops[taken.min(k)..k] {
+            if std::mem::take(&mut not[x as usize]) {
+                let z = kc(&mut out, &mut konst, 0.0);
+                let o = kc(&mut out, &mut konst, 1.0);
+                let v = push(&mut out, &mut konst, Inst::Select(map[x as usize], o, z));
+                map[x as usize] = push(&mut out, &mut konst, Inst::Cmp(ir::Cc::Eq, v, z));
+            }
+        }
         let m = |x: ir::V| map[x as usize];
         let is = |konst: &Vec<Option<f64>>, x: ir::V, c: f64| konst[x as usize] == Some(c);
         let v = match i {
@@ -2224,9 +2326,14 @@ fn fold_with_prefix(
                 }
             }
             Inst::Sub(a, b) => {
+                // `x − stop(x)` carries a derivative and no value. A model's own `x − x` is not
+                // one: it is `NaN` for a non-finite `x`.
+                let jet = last && matches!(src.insts[b as usize], Inst::StopGrad(_));
                 let (a, b) = (m(a), m(b));
                 if is(&konst, b, 0.0) {
                     a
+                } else if jet && a == b {
+                    kc(&mut out, &mut konst, 0.0)
                 } else if is(&konst, a, 0.0) {
                     push(&mut out, &mut konst, Inst::Neg(b))
                 } else {
@@ -2250,12 +2357,19 @@ fn fold_with_prefix(
                 }
             }
             Inst::Select(c, a, b) => {
-                let (c, a, b) = (m(c), m(a), m(b));
+                let neg = not[c as usize];
+                let (c, a, b) = if neg { (m(c), m(b), m(a)) } else { (m(c), m(a), m(b)) };
                 if a == b || (konst[a as usize].is_some() && konst[a as usize] == konst[b as usize])
                 {
                     a
                 } else {
-                    push(&mut out, &mut konst, Inst::Select(c, a, b))
+                    let v = push(&mut out, &mut konst, Inst::Select(c, a, b));
+                    match (konst[a as usize], konst[b as usize]) {
+                        (Some(1.0), Some(0.0)) => _ = flag.insert(v, (c, false)),
+                        (Some(0.0), Some(1.0)) => _ = flag.insert(v, (c, true)),
+                        _ => {}
+                    }
+                    v
                 }
             }
             Inst::Abs(a) => push(&mut out, &mut konst, Inst::Abs(m(a))),
@@ -2265,19 +2379,34 @@ fn fold_with_prefix(
             Inst::Powf(a, b) => push(&mut out, &mut konst, Inst::Powf(m(a), m(b))),
             Inst::HostArg(a) => push(&mut out, &mut konst, Inst::HostArg(m(a))),
             Inst::Host(_) | Inst::HostOut(_) => push(&mut out, &mut konst, i),
+            Inst::StopGrad(a) if last => m(a),
             Inst::StopGrad(a) => push(&mut out, &mut konst, Inst::StopGrad(m(a))),
             Inst::Gamma { kind, i, j, a, x } => {
                 push(&mut out, &mut konst, Inst::Gamma { kind, i, j, a: m(a), x: m(x) })
             }
-            Inst::Cmp(cc, a, b) => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
-            Inst::And(a, b) => push(&mut out, &mut konst, Inst::And(m(a), m(b))),
-            Inst::Or(a, b) => push(&mut out, &mut konst, Inst::Or(m(a), m(b))),
+            Inst::Cmp(cc, a, b) => match flag.get(&m(a)) {
+                Some(&(c, neg))
+                    if matches!(cc, ir::Cc::Eq | ir::Cc::Ne) && is(&konst, m(b), 0.0) =>
+                {
+                    negated = neg != (cc == ir::Cc::Eq);
+                    c
+                }
+                _ => push(&mut out, &mut konst, Inst::Cmp(cc, m(a), m(b))),
+            },
+            // Of two negations, the negation of the other operation.
+            Inst::And(a, b) | Inst::Or(a, b) => {
+                negated = not[a as usize];
+                let and = matches!(i, Inst::And(..)) != negated;
+                let of = if and { Inst::And } else { Inst::Or };
+                push(&mut out, &mut konst, of(m(a), m(b)))
+            }
             Inst::Store { arg, off, v } => {
                 push(&mut out, &mut konst, Inst::Store { arg, off, v: m(v) })
             }
             Inst::Const(_) => push(&mut out, &mut konst, i),
         };
         map.push(v);
+        not.push(negated);
         if map.len() == prefix {
             kept = out.insts.len();
         }
@@ -2373,6 +2502,8 @@ pub struct SubjectKey {
     model: u64,
     /// The solver options, the one part of a model a caller may change in place between uses.
     solver: Desc,
+    /// The θ the fit holds, a byte each (empty: none, [`register_held`]).
+    held: Desc,
     subject: Desc,
     /// A likelihood kernel's observed values ([`Self::with_observed`]).
     observed: Option<Desc>,
@@ -2445,11 +2576,15 @@ impl SubjectKey {
         let m = registered(model as *const _ as usize);
         let s = registered(subject as *const _ as usize);
         let who = Who(s.as_ref().map(|_| subject as *const _ as usize));
+        // What is held is the business of the fit that asks: a thread that runs none, or one
+        // that did not register the model, finds another's entry, and wants every adjoint.
+        let own = m.as_ref().filter(|e| e.1 == current_fit());
         SubjectKey {
             // A registered subject keys under its own fit's scope; anything else under the
             // model's (a cut copy no fit registered).
             scope: s.as_ref().map(|e| e.1).or_else(|| m.as_ref().map(|e| e.1)).unwrap_or(0),
             model: model.plan_id.get(),
+            held: own.map_or_else(|| Desc::of(|_| {}), |e| e.0[1].clone()),
             solver: m.map_or_else(|| solver_desc(model), |e| e.0[0].clone()),
             subject: s.map_or_else(|| subject_desc(subject), |e| e.0[0].clone()),
             observed: None,
@@ -2483,7 +2618,7 @@ pub struct Prints<'a> {
     _borrow: std::marker::PhantomData<&'a ()>,
 }
 
-/// One fit's registration of an address: (descriptors — a model's solver options; a subject's
+/// One fit's registration of an address: (descriptors — a model's solver options and held θ; a subject's
 /// design and observed values —, live registrations).
 pub struct PrintEntry {
     fit: u64,
@@ -2572,28 +2707,42 @@ pub fn in_fit<R>(fit: u64, f: impl FnOnce() -> R) -> R {
 /// Register `model` and `subjects` for the scope's lifetime (reference-counted). A call made
 /// outside any fit opens one: a scope of its own, which the plans, bad marks and failures of
 /// these objects key under apart from every other fit's — also of the same objects — and leave
-/// with. A call made inside a fit of the model (the covariance step, SIR) joins it. The model's closed-form
-/// absorption model's ODE twin, which subjects rerouted to it plan under, is registered too.
+/// with. A call made inside a fit of the model that holds the same θ (importance sampling after
+/// SAEM) joins it. The ODE twin of a closed-form absorption model, which subjects rerouted to
+/// it plan under, is registered too.
 pub fn register<'a>(
     model: &'a crate::types::CompiledModel, subjects: &'a [crate::types::Subject],
 ) -> Prints<'a> {
-    let none = Desc::of(|_| {});
-    let mut add = vec![(model as *const _ as usize, [solver_desc(model), none.clone()])];
+    register_held(model, subjects, &[])
+}
+
+/// [`register`] for a fit that holds the θ flagged in `held` (FIX): its plans' reverses leave
+/// their adjoints out ([`hold`]). One set per fit, so a kernel is built once as before.
+pub fn register_held<'a>(
+    model: &'a crate::types::CompiledModel, subjects: &'a [crate::types::Subject], held: &[bool],
+) -> Prints<'a> {
+    let any = held.contains(&true);
+    let held = Desc::of(|c| {
+        held.iter().filter(|_| any).for_each(|&h| std::hash::Hasher::write(c, &[u8::from(h)]))
+    });
+    let mut add = vec![(model as *const _ as usize, [solver_desc(model), held.clone()])];
     if let Some(twin) = model.absorption_ode_equivalent.as_ref().map(|t| t.built()) {
-        add.push((twin as *const _ as usize, [solver_desc(twin), none]));
+        add.push((twin as *const _ as usize, [solver_desc(twin), held]));
     }
     add.extend(
         subjects.iter().map(|s| (s as *const _ as usize, [subject_desc(s), observed_desc(s)])),
     );
     // A call inside a fit of this model joins it (the covariance step over a cut copy of the
-    // fit's population: one scope, one set of plans); anything else is a fit of its own. A
+    // fit's population: one scope, one set of plans), unless it holds other θ: the fit's plans
+    // have no adjoint for those it holds. Anything else is a fit of its own. A
     // concurrent fit of the same model runs on threads outside this one's, which carry no fit
     // or their own.
     let open = current_fit();
     let probe = add[0].0;
     let mut fit = 0;
     edit_prints(|m| {
-        let joins = open != 0 && m.get(&probe).is_some_and(|v| v.iter().any(|e| e.fit == open));
+        let same = |e: &PrintEntry| e.fit == open && e.descs[1] == add[0].1[1];
+        let joins = open != 0 && m.get(&probe).is_some_and(|v| v.iter().any(same));
         fit = if joins { open } else { NEXT_SCOPE.fetch_add(1, Relaxed) };
         for (a, d) in &add {
             let v = m.entry(*a).or_default();
@@ -3181,7 +3330,13 @@ pub fn release_fit_plans() {
     s.retain(|k, v| k.scope != scope || v.is_none());
     GENERATION.fetch_add(1, Relaxed);
     drop(s);
-    lock_families().retain(|k, _| k.scope != scope);
+    // Which states nothing reads stays known: the next phase records on it at once.
+    lock_families().retain(|k, f| {
+        if k.scope == scope {
+            *f = Family { unread: std::mem::take(&mut f.unread), ..Family::default() };
+        }
+        k.scope != scope || !f.unread.is_empty()
+    });
     prune_caches(|sc, _| sc == scope);
     release_pool_thread_caches();
 }
@@ -3386,6 +3541,8 @@ pub fn lookup(k: &SubjectKey) -> Lookup {
 /// returns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HotKey {
+    /// The fit the thread runs: another may hold other θ of the same model.
+    fit: u64,
     model: usize,
     subject: usize,
     n: usize,
@@ -3400,6 +3557,7 @@ impl HotKey {
         n_in: usize, kind: u8,
     ) -> Self {
         HotKey {
+            fit: current_fit(),
             model: model as *const _ as usize,
             subject: subject as *const _ as usize,
             n,
@@ -3773,6 +3931,9 @@ struct Ir {
     open: Option<Arc<Func>>,
     /// For the later tiers' compiles: from the first tier to the final one.
     packed: Option<ir::Packed>,
+    /// Its vector operations, for the tiers still to come (`None` before the first; the inner
+    /// one: nothing packs).
+    packs: Option<Option<Arc<simd::Packs>>>,
 }
 
 /// Compile the tier `k` has earned, on the calling thread. The call that crosses a promotion
@@ -3829,14 +3990,17 @@ pub const TIER3_MAX_INSTS: usize = 4096;
 
 impl Tiered {
     pub fn new(f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize) -> Arc<Self> {
+        let (f, prefix) = settled(f, prefix);
         Self::build(f, layout, n_in, rev, prefix, None, [0; 2])
     }
 
     /// [`Self::new`] for a rows reverse kernel splitting its slot table at `entries`.
     fn new_rows(f: Func, layout: Layout, n_in: usize, prefix: usize, entries: usize) -> Arc<Self> {
+        let (f, prefix) = settled(f, prefix);
         Self::build(f, layout, n_in, true, prefix, Some(entries), [0; 2])
     }
 
+    /// Of a [`settled`] function.
     fn build(
         f: Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, entries: Option<usize>,
         tape: [usize; 2],
@@ -3849,7 +4013,7 @@ impl Tiered {
             want: std::sync::atomic::AtomicU8::new(0),
             queued: std::sync::atomic::AtomicBool::new(false),
             prefix,
-            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None }),
+            f: Mutex::new(Ir { open: Some(Arc::new(f)), packed: None, packs: None }),
             n_insts,
             layout,
             n_in,
@@ -3995,7 +4159,7 @@ impl Tiered {
                 let mut f = self.lock_ir();
                 let open = f.open.take();
                 if want >= self.final_tier() {
-                    f.packed = None;
+                    (f.packed, f.packs) = (None, None);
                 } else if let Some(open) = open {
                     f.packed = Some(ir::Packed::new(&open));
                 }
@@ -4109,8 +4273,18 @@ impl Tiered {
             return false;
         };
         let plan = self.spill.get_or_init(|| SegPlan::new(&f, self.rev, self.prefix)).as_ref();
-        let Some(k) =
-            lower_chunk_opt(&f, self.layout, self.n_in, self.rev, self.prefix, quick, opt, plan)
+        let held = self.lock_ir().packs.clone();
+        // A segment is lowered scalar, over its own instructions.
+        let packs = held.unwrap_or_else(|| {
+            let lanes = self.layout.lanes();
+            let packs = || simd::packs(&f, lanes, self.rev, self.prefix).map(Arc::new);
+            let packs = plan.is_none().then(packs).flatten();
+            self.lock_ir().packs = Some(packs.clone());
+            packs
+        });
+        let packs = packs.as_deref();
+        let (layout, n_in, rev, prefix) = (self.layout, self.n_in, self.rev, self.prefix);
+        let Some(k) = lower_chunk_opt(&f, layout, n_in, rev, prefix, quick, opt, plan, packs)
         else {
             return false;
         };
@@ -4422,24 +4596,41 @@ impl ChunkProgram {
         ir::dedup_calls(f, 0).0
     }
 
-    /// The reverse `back` of `code` over `layout`, and a rows kernel's table split.
-    fn reverse_ir(
-        &self, layout: Layout, back: Back, code: &[Flat], rank: Option<&Rank>,
+    /// The reverse of `f` (over `lanes` lanes a slot) for the adjoints that are asked for: an
+    /// input that reaches none of them ([`DirMask::wanted`]) is computed from values that reach
+    /// none either, so its adjoint, stored as a literal's, is never formed nor what only it
+    /// reads.
+    fn reverse_of(&self, f: &Func, lanes: usize) -> Func {
+        let mut g = ir::reverse(f);
+        for i in &mut g.insts {
+            if let Inst::Store { arg: arg @ 4, off, .. } = i {
+                if !self.spec[*off as usize / lanes].0.wanted() {
+                    *arg = 6;
+                }
+            }
+        }
+        g
+    }
+
+    /// The reverse `back` of `code` over `layout`, and a rows kernel's table split; `forward`: the
+    /// layout's [`Self::forward_ir`].
+    fn reverse_ir<'f>(
+        &self, layout: Layout, back: Back, code: &[Flat], forward: impl Fn(Layout) -> Cow<'f, Func>,
     ) -> Option<(Func, Option<usize>)> {
         let g = match back {
-            Back::Reverse => ir::reverse(&self.forward_ir(layout, code, rank)),
+            Back::Reverse => self.reverse_of(&forward(layout), layout.lanes()),
             Back::TangentReverse => {
                 let base = layout.base();
-                let g = ir::reverse(&self.forward_ir(base, code, rank));
+                let g = self.reverse_of(&forward(base), base.lanes());
                 ir::tangent_packed(&g, layout.tan as usize, base.lanes(), false)
             }
             Back::Curvature | Back::Gradient => {
                 let s = if back == Back::Gradient { Sweep::Gradient } else { Sweep::Curvature };
-                let first = self.forward_ir(layout, code, rank);
+                let first = forward(layout);
                 return self.curved(layout, s, code, &first).map(|(g, _, e)| (g, e));
             }
         };
-        Some((ir::dedup_calls(g, 0).0, None))
+        Some((g, None))
     }
 
     /// The kernels that share one evaluation of `code` ([`ir::taped`]), `sweep` over `layout` one
@@ -4458,8 +4649,8 @@ impl ChunkProgram {
         let (mut readers, mut entries) = (Vec::new(), vec![None]);
         let (f, keep) = if rows {
             let l = layout.lanes();
-            let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
-            readers.push(ir::Reader::new(ir::dedup_calls(g, 0).0, l, Some(k * l)));
+            let (g, _, k) = ir::tangent_reverse_rows(&f, self.reverse_of(&f, l), self.n_in, l)?;
+            readers.push(ir::Reader::new(g, l, Some(k * l)));
             entries.push(Some(k));
             keys.push((layout, Sweep::FromTapeRows));
             (ir::tangent_rows(&f)?.0, 1)
@@ -4483,8 +4674,12 @@ impl ChunkProgram {
                     backs.push((back, layout));
                 }
             }
+            let forward = |lay| match lay == hi {
+                true => Cow::Borrowed(&f),
+                false => Cow::Owned(self.forward_ir(lay, code, rank)),
+            };
             for (back, lay) in backs {
-                let (g, e) = self.reverse_ir(lay, back, code, rank.filter(|_| lay.th))?;
+                let (g, e) = self.reverse_ir(lay, back, code, &forward)?;
                 readers.push(ir::Reader::new(g, lay.lanes(), None));
                 entries.push(e);
                 keys.push((lay, Sweep::FromTape(back, hi)));
@@ -4514,11 +4709,13 @@ impl ChunkProgram {
         // at zero (or a seed's one) those of the first-order forward.
         let f = ir::forward(code, self.n_regs, Layout::F64);
         let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
-        let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix);
         let spec = self.spec_at(layout, None);
-        let (f, prefix) = fold_with_prefix(&f, prefix, chunk_known(layout, &spec));
+        let known = chunk_known(layout, &spec);
+        let zero = |arg, off| known(arg, off) == Some(0.0);
+        let (f, prefix) =
+            ir::tangent_packed_prefix(&self.reverse_of(&f, 1), n, 1, false, prefix, zero);
+        let (f, prefix) = fold_with_prefix(&f, prefix, false, &known);
         if sweep == Sweep::Curvature {
-            let (f, prefix) = ir::dedup_calls(f, prefix);
             return Some((f, prefix, None));
         }
         let stored = |i: &Inst| match *i {
@@ -4528,7 +4725,7 @@ impl ChunkProgram {
         let entries = self.n_in + first.insts.iter().filter_map(stored).max().unwrap_or(0);
         let p = first.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
         let up = (entries * (1 + n)) as u32;
-        let (f, prefix) = ir::join_reverses(&ir::reverse(first), p, &f, prefix, up);
+        let (f, prefix) = ir::join_reverses(&self.reverse_of(first, 1 + n), p, &f, prefix, up);
         Some((f, prefix, Some(entries)))
     }
 
@@ -4589,7 +4786,10 @@ impl ChunkProgram {
         let f = fold_chunk(&f, base, &self.spec_at(base, rank.as_ref()));
         if sweep == Sweep::TangentReverseRows {
             let built = (layout.tan == 0)
-                .then(|| ir::tangent_reverse_rows(&f, self.n_in, layout.lanes()))
+                .then(|| {
+                    let l = layout.lanes();
+                    ir::tangent_reverse_rows(&f, self.reverse_of(&f, l), self.n_in, l)
+                })
                 .flatten();
             if built.is_none() && debug() {
                 let args: std::collections::BTreeSet<u8> = ir::reverse(&f)
@@ -4607,7 +4807,6 @@ impl ChunkProgram {
                 );
             }
             let k = built.map(|(g, prefix, entries)| {
-                let (g, prefix) = ir::dedup_calls(g, prefix);
                 Tiered::new_rows(g, layout, self.n_in, prefix, entries)
             });
             c.insert(key.clone(), k.clone());
@@ -4615,17 +4814,18 @@ impl ChunkProgram {
         }
         if sweep == Sweep::TangentRows {
             // At a base layout only: the seeds are the directions.
-            let k = (layout.tan == 0).then(|| ir::tangent_rows(&f)).flatten().map(|(g, prefix)| {
-                let (g, prefix) = ir::dedup_calls(g, prefix);
-                Tiered::new(g, layout, self.n_in, true, prefix)
-            });
+            let k = (layout.tan == 0)
+                .then(|| ir::tangent_rows(&f))
+                .flatten()
+                .map(|(g, prefix)| Tiered::new(g, layout, self.n_in, true, prefix));
             c.insert(key.clone(), k.clone());
             return k;
         }
         if matches!(sweep, Sweep::Curvature | Sweep::Gradient) {
             let k = self
                 .curved(layout, sweep, code, &f)
-                .map(|(f, p, e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
+                .map(|(f, p, e)| (settled(f, p), e))
+                .map(|((f, p), e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
             c.insert(key.clone(), k.clone());
             return k;
         }
@@ -4637,13 +4837,13 @@ impl ChunkProgram {
             // prefix every seed shares.
             let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
             let (f, prefix) = ir::tangent_packed_prefix(
-                &ir::reverse(&f),
+                &self.reverse_of(&f, base.lanes()),
                 layout.tan as usize,
                 base.lanes(),
                 false,
                 prefix,
+                |_, _| false,
             );
-            let (f, prefix) = ir::dedup_calls(f, prefix);
             let k = Some(Tiered::new(f, layout, self.n_in, true, prefix));
             c.insert(key.clone(), k.clone());
             return k;
@@ -4659,8 +4859,7 @@ impl ChunkProgram {
         } else {
             0
         };
-        let f = if rev { ir::reverse(&f) } else { f };
-        let (f, prefix) = ir::dedup_calls(f, prefix);
+        let f = if rev { self.reverse_of(&f, layout.lanes()) } else { f };
         let k = Some(Tiered::new(f, layout, self.n_in, rev, prefix));
         c.insert(key.clone(), k.clone());
         k
@@ -4872,6 +5071,8 @@ pub struct Plan {
     lanes: usize,
     n_eta: usize,
     n_theta: usize,
+    /// The parameter slots' masks ([`Recording`]'s), empty where every one is wanted.
+    slot_dirs: Arc<[DirMask]>,
     outs: Vec<u32>,
     guard: Option<u32>,
     /// Every call is a chunk ([`Plan::chunks_only`]).
@@ -5128,9 +5329,10 @@ pub fn rename(f: &Flat, r: &mut impl FnMut(u32) -> u32) -> Flat {
     g
 }
 
-/// A set of η directions, and whether a value depends on any input at all ([`DirMask::FREE`]).
-/// η `k < 63` is bit `k` of `lo` (bit 63 is the FREE flag); further directions spill into
-/// `hi` (empty, so allocation-free, up to 63 η). `all_hi` stands for every direction past `hi`
+/// A set of η directions, whether a value depends on any input at all ([`DirMask::HELD`]), and
+/// whether on one whose adjoint is asked for ([`DirMask::FREE`]): every η, and the θ a fit
+/// estimates ([`hold`]). η `k < 62` is bit `k` of `lo` (bits 63 and 62 are the flags); further
+/// directions spill into `hi` (empty, so allocation-free, up to 62 η). `all_hi` stands for every direction past `hi`
 /// (the dense set); `hi` is kept trimmed and empty under it, so equality is structural.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct DirMask {
@@ -5141,20 +5343,26 @@ pub(super) struct DirMask {
 
 impl DirMask {
     const FREE_BIT: u64 = 1 << 63;
+    const WANTED_BIT: u64 = 1 << 62;
+    const FLAGS: u64 = Self::FREE_BIT | Self::WANTED_BIT;
+    /// The η directions `lo` holds.
+    const LOW: usize = 62;
     /// No direction, not FREE.
     pub(super) const NONE: DirMask = DirMask { lo: 0, hi: Vec::new(), all_hi: false };
     /// Depends on θ or η, but on no particular direction.
-    pub(super) const FREE: DirMask = DirMask { lo: Self::FREE_BIT, hi: Vec::new(), all_hi: false };
+    pub(super) const FREE: DirMask = DirMask { lo: Self::FLAGS, hi: Vec::new(), all_hi: false };
+    /// Depends on held θ alone: no reverse is asked for its adjoint.
+    pub(super) const HELD: DirMask = DirMask { lo: Self::FREE_BIT, hi: Vec::new(), all_hi: false };
     /// Every direction, and FREE.
     pub(super) const ALL: DirMask = DirMask { lo: !0, hi: Vec::new(), all_hi: true };
 
     /// Direction `k` alone, and FREE.
     pub(super) fn eta(k: usize) -> DirMask {
         let mut m = DirMask::FREE;
-        if k < 63 {
+        if k < Self::LOW {
             m.lo |= 1 << k;
         } else {
-            let (w, b) = ((k - 63) / 64, (k - 63) % 64);
+            let (w, b) = ((k - Self::LOW) / 64, (k - Self::LOW) % 64);
             m.hi = vec![0; w + 1];
             m.hi[w] = 1 << b;
         }
@@ -5163,11 +5371,23 @@ impl DirMask {
 
     /// Whether direction `k` is live.
     pub(super) fn has(&self, k: usize) -> bool {
-        if k < 63 {
+        if k < Self::LOW {
             self.lo >> k & 1 == 1
         } else {
-            self.hi_bit(k - 63)
+            self.hi_bit(k - Self::LOW)
         }
+    }
+
+    /// Direction `k` alone, for a value asked for where this one is.
+    pub(super) fn along(&self, k: usize) -> DirMask {
+        let mut m = Self::eta(k);
+        m.lo &= !Self::WANTED_BIT | self.lo;
+        m
+    }
+
+    /// Whether an adjoint of it reaches one that is asked for.
+    pub(super) fn wanted(&self) -> bool {
+        self.lo & Self::WANTED_BIT != 0
     }
 
     fn hi_bit(&self, j: usize) -> bool {
@@ -5177,13 +5397,13 @@ impl DirMask {
     /// Whether any of the first `n` directions is live.
     #[cfg(test)]
     pub(super) fn any_below(&self, n: usize) -> bool {
-        let low = if n >= 63 { !Self::FREE_BIT } else { (1 << n) - 1 };
-        self.lo & low != 0 || (63..n).any(|k| self.hi_bit(k - 63))
+        let low = if n >= Self::LOW { !Self::FLAGS } else { (1 << n) - 1 };
+        self.lo & low != 0 || (Self::LOW..n).any(|k| self.hi_bit(k - Self::LOW))
     }
 
-    /// Whether no direction is live, whatever FREE says.
+    /// Whether no direction is live, whatever the flags say.
     pub(super) fn no_dirs(&self) -> bool {
-        self.lo & !Self::FREE_BIT == 0 && !self.all_hi && self.hi.iter().all(|&x| x == 0)
+        self.lo & !Self::FLAGS == 0 && !self.all_hi && self.hi.iter().all(|&x| x == 0)
     }
 
     fn trim(mut self) -> DirMask {
@@ -5423,6 +5643,7 @@ impl Recording {
             lanes: p.lanes,
             n_eta: p.n_eta,
             n_theta: p.n_theta,
+            slot_dirs: p.slot_dirs.clone(),
             outs: p.outs.clone(),
             guard: p.guard,
             resolved: Default::default(),
@@ -5700,6 +5921,7 @@ impl Recording {
             lanes,
             n_eta,
             n_theta,
+            slot_dirs: self.slot_dirs.clone().into(),
             outs: outs?,
             guard,
             resolved: Default::default(),
@@ -5739,6 +5961,10 @@ thread_local! {
 /// slots as one copy. A copy per slot cost a matrix call about as much as its arithmetic
 /// (#3003); a call's arguments and results mostly sit in one or two runs.
 fn gather_slots(buf: &[f64], slots: &[u32], l: usize, dst: &mut Vec<f64>) {
+    if l == 1 {
+        dst.extend(slots.iter().map(|&s| buf[s as usize]));
+        return;
+    }
     dst.reserve(slots.len() * l);
     let mut k = 0;
     while k < slots.len() {
@@ -5762,15 +5988,81 @@ fn add_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
     }
 }
 
-/// Write `src` (the lanes of `slots`, `l` each, in order) to the slots in `buf`: a run of
-/// consecutive slots as one copy ([`gather_slots`]'s inverse).
-fn scatter_slots(src: &[f64], slots: &[u32], l: usize, buf: &mut [f64]) {
-    let mut k = 0;
-    while k < slots.len() {
-        let (s, e) = (slots[k] as usize, run_end(slots, k));
-        buf[s * l..(s + e - k) * l].copy_from_slice(&src[k * l..e * l]);
-        k = e;
+/// The lanes of `slots` in order, in `buf` itself where they are one run, else copied to `tmp`.
+fn read_slots<'a>(buf: &'a [f64], slots: &[u32], l: usize, tmp: &'a mut Vec<f64>) -> &'a [f64] {
+    match slots.first() {
+        Some(&s) if run_end(slots, 0) == slots.len() => &buf[s as usize * l..][..slots.len() * l],
+        _ => {
+            tmp.clear();
+            gather_slots(buf, slots, l, tmp);
+            tmp
+        }
     }
+}
+
+/// The two halves of a matrix call's `args` ([`read_slots`]): each is a run of its own more often
+/// than the two are one.
+fn read_two<'a>(buf: &'a [f64], args: &[u32], l: usize, tmp: &'a mut [Buf; 2]) -> [&'a [f64]; 2] {
+    let ([ta, tb], [a, b]) = (tmp, two(args));
+    [read_slots(buf, a, l, &mut ta.0), read_slots(buf, b, l, &mut tb.0)]
+}
+
+/// The halves of `x`.
+fn two<T>(x: &[T]) -> [&[T]; 2] {
+    x.split_at(x.len() / 2).into()
+}
+
+/// The matrix calls a forward pass has run, by a hash of their matrices' diagonals.
+///
+/// Two gaps of a segment whose lengths differ by a power of two can scale to one matrix, and then
+/// they form the same powers, the same solve and the same first squarings: the value path computes
+/// those once (`ode::linear`'s approximant cache), and which gaps coincide depends on the parameter
+/// values, so a recording cannot lay it out. A pass keeps every call's matrices and result in
+/// their slots, so a call finds an earlier one on the same bits there and copies its result.
+#[derive(Default)]
+struct MatCalls(HashMap<u64, u32, FxBuild>);
+
+impl MatCalls {
+    /// The first result slot of an earlier call whose operation and matrices are call `k`'s to the
+    /// bit in every one of `blocks` (the pass's lanes, and each seed's tangents of them).
+    fn earlier<'a, I: Iterator<Item = &'a [f64]>>(
+        &mut self, calls: &[Call], k: usize, l: usize, blocks: impl Fn() -> I,
+    ) -> Option<usize> {
+        let mat = |k: usize| match &calls[k] {
+            Call::Loop { spec: CallKind::Mat(m), args, outs } => Some((m.op, m.n, args, outs)),
+            _ => None,
+        };
+        let (op, n, args, _) = mat(k)?;
+        let mut mark = Fx::default();
+        let values = blocks().next()?;
+        for i in 0..2 * n {
+            mark.add(values[args[i * n + i % n] as usize * l].to_bits());
+        }
+        if self.0.is_empty() {
+            self.0.reserve(calls.len());
+        }
+        let (op0, n0, args0, outs0) = mat(self.0.insert(mark.0, k as u32)? as usize)?;
+        let same = (op0, n0) == (op, n) && blocks().all(|b| same_slots(b, args0, args, l));
+        same.then(|| outs0[0] as usize)
+    }
+}
+
+/// Whether the lanes of `x` and `y`, slot by slot, hold the same bits. A matrix's structural zeros
+/// are one literal's slot in both.
+fn same_slots(buf: &[f64], x: &[u32], y: &[u32], l: usize) -> bool {
+    x.iter().zip(y).all(|(&x, &y)| {
+        let lanes = |s: u32| buf[s as usize * l..][..l].iter().map(|v| v.to_bits());
+        x == y || lanes(x).eq(lanes(y))
+    })
+}
+
+/// `buf` up to a call's results and those: a plan numbers a call's results next to each other and
+/// after everything the call can read.
+fn call_slots<'a>(buf: &'a mut [f64], outs: &[u32], l: usize) -> (&'a [f64], &'a mut [f64]) {
+    debug_assert!(outs.is_empty() || run_end(outs, 0) == outs.len());
+    let at = outs.first().map_or(buf.len(), |&o| o as usize * l);
+    let (read, out) = buf.split_at_mut(at);
+    (read, &mut out[..outs.len() * l])
 }
 
 /// The end of the run of consecutive slots starting at `slots[k]`.
@@ -6043,6 +6335,13 @@ pub struct Fwd {
 }
 
 impl Fwd {
+    /// The bytes its chunks and segments kept for their reverses.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tape_bytes(&self) -> usize {
+        let runs =
+            self.logs.iter().map(|l| if let CallLog::Ode(l) = l { l.tape_bytes() } else { 0 });
+        self.tape.len() * 8 + runs.sum::<usize>()
+    }
     #[cfg(feature = "survival")]
     pub fn layout(&self) -> Layout {
         self.layout
@@ -6196,7 +6495,8 @@ impl Plan {
         }
         let l = layout.lanes();
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
-        for (c, k) in self.calls.iter().zip(fns) {
+        let mut mats = MatCalls::default();
+        for (at_call, (c, k)) in self.calls.iter().zip(fns).enumerate() {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, .. }, Kern::Chunk(k)) => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -6225,25 +6525,17 @@ impl Plan {
                         return Some(false);
                     }
                 }
-                (
-                    Call::Loop { args, outs, .. },
-                    k @ (Kern::Fixed(_) | Kern::Repeat(_) | Kern::Mat(_)),
-                ) => {
+                (Call::Loop { args, outs, .. }, k @ (Kern::Fixed(_) | Kern::Repeat(_))) => {
                     #[cfg(any(test, feature = "test-support"))]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
-                    let mut inputs = Buf::new(0);
-                    gather_slots(buf, args, l, &mut inputs.0);
-                    let mut out = Buf::new(outs.len() * l);
+                    let mut tmp = Buf::new(0);
+                    let (read, out) = call_slots(buf, outs, l);
+                    let inputs = read_slots(read, args, l, &mut tmp.0);
                     let mut flog = None;
                     let want = logs.is_some();
                     let ok = match k {
-                        Kern::Fixed(f) => {
-                            f.run(layout, &inputs, &mut out, want.then_some(&mut flog))
-                        }
-                        Kern::Repeat(r) => {
-                            r.run(layout, &inputs, &mut out, want.then_some(&mut flog))
-                        }
-                        Kern::Mat(m) => m.run(layout, &inputs, &mut out),
+                        Kern::Fixed(f) => f.run(layout, inputs, out, want.then_some(&mut flog)),
+                        Kern::Repeat(r) => r.run(layout, inputs, out, want.then_some(&mut flog)),
                         _ => false,
                     };
                     if !ok {
@@ -6252,14 +6544,29 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Fixed(flog));
                     }
-                    scatter_slots(&out, outs, l, buf);
+                }
+                (Call::Loop { args, outs, .. }, Kern::Mat(m)) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    CALLS_RUN.with(|n| n.set(n.get() + 1));
+                    let (read, out) = call_slots(buf, outs, l);
+                    if let Some(o) = mats.earlier(&self.calls, at_call, l, || once(&*read)) {
+                        out.copy_from_slice(&read[o * l..][..outs.len() * l]);
+                    } else {
+                        let mut tmp = [Buf::new(0), Buf::new(0)];
+                        if !m.run(layout, read_two(read, args, l, &mut tmp), out) {
+                            return None;
+                        }
+                    }
+                    if let Some(lg) = logs.as_deref_mut() {
+                        lg.push(CallLog::Fixed(None));
+                    }
                 }
                 (Call::Loop { spec: CallKind::Ode(spec), args, outs }, Kern::Loop(lk)) => {
                     #[cfg(any(test, feature = "test-support"))]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
-                    let mut inputs = take(0);
-                    gather_slots(buf, args, l, &mut inputs);
-                    let mut out = take(outs.len() * l);
+                    let mut tmp = Buf::new(0);
+                    let (read, out) = call_slots(buf, outs, l);
+                    let inputs = read_slots(read, args, l, &mut tmp.0);
                     let want = logs.is_some();
                     let mut log =
                         if want { ode_loop::Log::take() } else { ode_loop::Log::default() };
@@ -6267,14 +6574,12 @@ impl Plan {
                         spec,
                         lk,
                         l,
-                        &inputs,
-                        &mut out,
+                        inputs,
+                        out,
                         &mut auto,
                         want.then_some(&mut log),
                     );
-                    give(inputs);
                     if !ok {
-                        give(out);
                         return None;
                     }
                     if want && reach::enabled() {
@@ -6283,8 +6588,6 @@ impl Plan {
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Ode(log));
                     }
-                    scatter_slots(&out, outs, l, buf);
-                    give(out);
                 }
                 _ => return None,
             }
@@ -6727,7 +7030,7 @@ impl Plan {
                     }
                     let mut in_adj = vec![0.0; args.len() * w];
                     let sweep = Sweep::TangentReverse;
-                    if !m.run_rev(lt, sweep, &inputs, &result, 1, &out_adj, &mut in_adj) {
+                    if !m.run_rev(lt, sweep, two(&inputs), &result, 1, &out_adj, &mut in_adj) {
                         return false;
                     }
                     #[cfg(any(test, feature = "test-support"))]
@@ -6776,7 +7079,7 @@ impl Plan {
                                     x.extend_from_slice(&tsd[o * l..(o + 1) * l]);
                                 }
                                 let sweep = Sweep::TangentReverse;
-                                m.run_rev(lt, sweep, &inputs, &x, 1, &out_adj, &mut in_adj)
+                                m.run_rev(lt, sweep, two(&inputs), &x, 1, &out_adj, &mut in_adj)
                             }
                             _ => false,
                         };
@@ -6833,7 +7136,8 @@ impl Plan {
         let l = layout.lanes();
         let stride = self.n_slots * l;
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
-        for (c, k) in self.calls.iter().zip(fns) {
+        let mut mats = MatCalls::default();
+        for (at_call, (c, k)) in self.calls.iter().zip(fns).enumerate() {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, prog }, Kern::Chunk(k)) => {
                     #[cfg(test)]
@@ -6959,6 +7263,19 @@ impl Plan {
                     // Every seed in one call at `seeds` tangent blocks: the product (or solve)
                     // of the values once, each seed's tangent by the product rule, where a call
                     // per seed at one tangent recomputed the values' every time.
+                    #[cfg(any(test, feature = "test-support"))]
+                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
+                    for lg in logs.iter_mut() {
+                        lg.push(CallLog::Fixed(None));
+                    }
+                    let blocks = || once(&*buf).chain(tb.chunks_exact(stride).take(seeds));
+                    if let Some(from) = mats.earlier(&self.calls, at_call, l, blocks) {
+                        let to = outs[0] as usize * l;
+                        for b in once(&mut *buf).chain(tb.chunks_exact_mut(stride).take(seeds)) {
+                            b.copy_within(from * l..(from + outs.len()) * l, to);
+                        }
+                        continue;
+                    }
                     let lt = Layout { tan: seeds as u8, ..layout };
                     let w = lt.lanes();
                     let mut inputs = take(0);
@@ -6973,12 +7290,7 @@ impl Plan {
                         }
                     }
                     let mut out = take(outs.len() * w);
-                    let ok = m.run(lt, &inputs, &mut out);
-                    #[cfg(any(test, feature = "test-support"))]
-                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
-                    for lg in logs.iter_mut() {
-                        lg.push(CallLog::Fixed(None));
-                    }
+                    let ok = m.run(lt, two(&inputs), &mut out);
                     give(inputs);
                     if !ok {
                         give(out);
@@ -7018,7 +7330,7 @@ impl Plan {
                                     Kern::Repeat(r) => {
                                         r.run(lt, &inputs, &mut out, Some(&mut flog))
                                     }
-                                    Kern::Mat(m) => m.run(lt, &inputs, &mut out),
+                                    Kern::Mat(m) => m.run(lt, two(&inputs), &mut out),
                                     _ => false,
                                 };
                                 logs[sd].push(CallLog::Fixed(flog));
@@ -7215,6 +7527,7 @@ impl Plan {
             lanes: self.lanes,
             n_eta: self.n_eta,
             n_theta: self.n_theta,
+            slot_dirs: self.slot_dirs.clone(),
             outs: keep.iter().map(|&k| self.outs[k]).collect(),
             guard: None,
             chunky: true,
@@ -7280,6 +7593,12 @@ impl Plan {
         self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
     }
 
+    /// Whether parameter slot `i` is a held θ ([`hold`]), whose adjoint a reverse
+    /// does not form.
+    pub fn holds(&self, i: usize) -> bool {
+        self.slot_dirs.get(i).is_some_and(|d| !d.wanted())
+    }
+
     /// [`Self::reverse_from`] and [`Self::reverse_tangent_from`]: the same buffers and the same
     /// walk back through the calls, the chunks' kernels and the loops' bodies those of `sweep`.
     #[allow(clippy::too_many_arguments)]
@@ -7312,14 +7631,10 @@ impl Plan {
         let l = layout.lanes();
         let hl = f.layout.lanes();
         let need = self.n_slots * l;
-        // The forward at `layout`: the kept one, its trailing lanes dropped when it is wider.
-        let mut buf = if hl == l {
-            let mut b = take(f.buf.len());
-            b.copy_from_slice(&f.buf);
-            b
-        } else {
-            compact(&f.buf, hl, l)
-        };
+        // The forward at `layout`: the kept one, its trailing lanes dropped when it is wider. A
+        // reverse only reads it.
+        let narrow = (hl != l).then(|| compact(&f.buf, hl, l));
+        let buf: &[f64] = narrow.as_deref().unwrap_or(&f.buf);
         // The adjoint buffer, out of its thread-local for the sweep: a call's own sub-plans
         // (`fixed`) run their reverses inside this one.
         let mut a = ADJ.with(|c| std::mem::take(&mut *c.borrow_mut()));
@@ -7343,7 +7658,7 @@ impl Plan {
                         k.doubled(idx, self.n_slots as u32, &mut table);
                         at -= k.tape[0];
                         let from = match k.tape[0] {
-                            0 => buf.as_mut_ptr(),
+                            0 => buf.as_ptr() as *mut f64,
                             n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as below, the second block's slots `n_slots` on: `adj` holds
@@ -7371,11 +7686,11 @@ impl Plan {
                         );
                         at -= k.tape[0];
                         let from = match k.tape[0] {
-                            0 => buf.as_mut_ptr(),
+                            0 => buf.as_ptr() as *mut f64,
                             n => f.tape[at..at + n].as_ptr() as *mut f64,
                         };
                         // SAFETY: as `forward_into`; each seed's `adj` block is laid out like
-                        // `buf`. A reverse from the tape only reads it.
+                        // `buf`. A reverse writes adjoints alone, never what it reads from.
                         unsafe {
                             k.call_seeds(
                                 from,
@@ -7392,12 +7707,15 @@ impl Plan {
                         k @ (Kern::Loop(_) | Kern::Fixed(_) | Kern::Repeat(_) | Kern::Mat(_)),
                     ) if li > 0 => {
                         li -= 1;
-                        let mut inputs = take(0);
-                        gather_slots(&buf, args, l, &mut inputs);
-                        let mut out_adj = take(0);
-                        for sd in 0..seeds {
-                            gather_slots(&adj[sd * need..(sd + 1) * need], outs, l, &mut out_adj);
-                        }
+                        let mut bars = Buf::new(0);
+                        let out_adj = if seeds == 1 {
+                            read_slots(&adj[..need], outs, l, &mut bars.0)
+                        } else {
+                            for a in adj.chunks_exact(need) {
+                                gather_slots(a, outs, l, &mut bars.0);
+                            }
+                            &bars[..]
+                        };
                         let mut in_adj = take(seeds * args.len() * l);
                         // One sweep of a call that is not an ODE run.
                         let sub = |sweep: Sweep,
@@ -7414,30 +7732,26 @@ impl Plan {
                                     CallLog::Fixed(Some(fl)),
                                 ) => rp.run_rev(layout, sweep, fl, seeds, out_adj, in_adj),
                                 (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
-                                    let mut x = take(0);
-                                    gather_slots(&buf, outs, l, &mut x);
-                                    let ok = m.run_rev(
-                                        layout, sweep, &inputs, &x, seeds, out_adj, in_adj,
-                                    );
-                                    give(x);
-                                    ok
+                                    let (mut tmp, mut ab) =
+                                        (Buf::new(0), [Buf::new(0), Buf::new(0)]);
+                                    let x = read_slots(buf, outs, l, &mut tmp.0);
+                                    let ab = read_two(buf, args, l, &mut ab);
+                                    m.run_rev(layout, sweep, ab, x, seeds, out_adj, in_adj)
                                 }
                                 _ => false,
                             }
                         };
                         let ok = match (spec, k, &f.logs[li]) {
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
-                                ode_loop::run_loop_rev(spec, rk, lg, seeds, &out_adj, &mut in_adj)
+                                ode_loop::run_loop_rev(spec, rk, lg, seeds, out_adj, &mut in_adj)
                             }
                             _ if sweep == Sweep::Gradient => {
                                 let (o1, o2) = out_adj.split_at(out_adj.len() / 2);
                                 let (i1, i2) = in_adj.split_at_mut(args.len() * l);
                                 sub(Sweep::Reverse, 1, o1, i1) && sub(Sweep::Curvature, 1, o2, i2)
                             }
-                            _ => sub(sweep, seeds, &out_adj, &mut in_adj),
+                            _ => sub(sweep, seeds, out_adj, &mut in_adj),
                         };
-                        give(inputs);
-                        give(out_adj);
                         if !ok {
                             give(in_adj);
                             return false;
@@ -7464,7 +7778,6 @@ impl Plan {
             true
         })();
         ADJ.with(|c| *c.borrow_mut() = a);
-        give(buf);
         ok
     }
 }
@@ -7735,7 +8048,7 @@ pub fn plan_isa(quick: bool, opt: &str) -> Option<cranelift_codegen::isa::OwnedT
 #[allow(clippy::too_many_arguments)]
 pub fn lower_chunk_opt(
     f: &Func, layout: Layout, n_in: usize, rev: bool, prefix: usize, quick: bool, opt: &str,
-    spill: Option<&SegPlan>,
+    spill: Option<&SegPlan>, pk: Option<&simd::Packs>,
 ) -> Option<ChunkKernel> {
     use super::ir::Shim1;
     use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData, Signature, Value};
@@ -7855,15 +8168,13 @@ pub fn lower_chunk_opt(
             };
             // The lane-parallel operations as `f64x2` ones ([`simd`]), every other instruction as
             // it is, in the packs' order.
-            // A segment is lowered scalar, over its own instructions.
-            let packs = if seg { None } else { simd::packs(f, lanes, rev, prefix) };
-            let order: Vec<simd::Node> = match &packs {
+            let order: Vec<simd::Node> = match pk {
                 Some(p) => p.order.clone(),
                 None => (lo as ir::V..hi as ir::V).map(simd::Node::Scalar).collect(),
             };
-            let pk = packs.as_ref();
             let mut pv: Vec<Option<Value>> = vec![None; pk.map_or(0, |p| p.members.len())];
             let mut splats: HashMap<ir::V, Value, FxBuild> = HashMap::default();
+            let mut gathers: HashMap<(ir::V, ir::V), Value, FxBuild> = HashMap::default();
             // An instruction's scalar value: a packed one's lane (a store's, its stored value's).
             fn scalar(
                 b: &mut FunctionBuilder, f: &Func, pk: Option<&simd::Packs>,
@@ -7912,10 +8223,10 @@ pub fn lower_chunk_opt(
                         let pks = pk.expect("packs");
                         let [m0, m1] = pks.members[p as usize];
                         // Operand `j` as a vector: its pack's, or one shared value splatted.
-                        let vop = |b: &mut FunctionBuilder,
-                                   v: &mut Vec<Option<Value>>,
-                                   splats: &mut HashMap<ir::V, Value, FxBuild>,
-                                   j: usize|
+                        let mut vop = |b: &mut FunctionBuilder,
+                                       v: &mut Vec<Option<Value>>,
+                                       splats: &mut HashMap<ir::V, Value, FxBuild>,
+                                       j: usize|
                          -> Value {
                             let (x0, x1) = (
                                 simd::operand(&f.insts[m0 as usize], j),
@@ -7929,9 +8240,19 @@ pub fn lower_chunk_opt(
                                 let s = b.ins().splat(types::F64X2, x);
                                 splats.insert(x0, s);
                                 s
-                            } else {
-                                let (q, _) = pks.of[x0 as usize].expect("a paired operand");
+                            } else if let Some((q, _)) = pks.of[x0 as usize]
+                                .filter(|&(q, l)| l == 0 && pks.members[q as usize][1] == x1)
+                            {
                                 pv[q as usize].expect("a pack before its readers")
+                            } else if let Some(&s) = gathers.get(&(x0, x1)) {
+                                s
+                            } else {
+                                let (a, c) =
+                                    (scalar(b, f, pk, v, &pv, x0), scalar(b, f, pk, v, &pv, x1));
+                                let s = b.ins().scalar_to_vector(types::F64X2, a);
+                                let s = b.ins().insertlane(s, c, 1);
+                                gathers.insert((x0, x1), s);
+                                s
                             }
                         };
                         let out = match f.insts[m0 as usize] {
@@ -8319,6 +8640,76 @@ mod seg_tests {
         let mut small = sum_func(l);
         small.insts.truncate(SEG_MIN_INSTS);
         assert!(SegPlan::new(&small, false, 0).is_none());
+    }
+
+    /// A recording's guard is a chain of conditions kept as `0`/`1` numbers and compared with `0`
+    /// again. Folded, each is its comparison, a run of negations one `Or` negated at the end; and
+    /// `x − stop(x)`, what a solve's refinement adds to a value, is nothing. The same bits on
+    /// every side of every condition, `NaN` included. Mutations: `¬a ∧ ¬b` folded to `¬(a ∧ b)`, a
+    /// negated select that keeps its arms, and a negation read as the condition each differ.
+    #[test]
+    fn a_guard_chain_folds_to_its_comparisons() {
+        use super::super::Unary as Op;
+        use Flat::*;
+        let code = [
+            LoadState { d: 0, i: 0 },
+            LoadState { d: 1, i: 1 },
+            LoadState { d: 2, i: 2 },
+            LoadK { d: 3, c: 0.5 },
+            Unary { d: 4, op: Op::Abs, a: 0 },
+            Cmp { d: 5, cc: ir::Cc::Lt, a: 4, b: 3 },
+            Not { d: 6, a: 5 },
+            Unary { d: 7, op: Op::Abs, a: 1 },
+            Cmp { d: 8, cc: ir::Cc::Lt, a: 7, b: 3 },
+            Not { d: 9, a: 8 },
+            And { d: 10, a: 6, b: 9 },
+            Cmp { d: 11, cc: ir::Cc::Gt, a: 2, b: 3 },
+            Not { d: 12, a: 10 },
+            Deriv { state: 0, a: 10 },
+            // One negated, one not; two negated under `Or`; a select on a negation.
+            And { d: 13, a: 10, b: 11 },
+            Deriv { state: 1, a: 13 },
+            Or { d: 14, a: 6, b: 9 },
+            Deriv { state: 2, a: 14 },
+            Select { d: 15, c: 6, a: 0, b: 1 },
+            Deriv { state: 3, a: 15 },
+            Deriv { state: 4, a: 12 },
+            Unary { d: 16, op: Op::StopGrad, a: 1 },
+            Sub { d: 17, a: 1, b: 16 },
+            Add { d: 18, a: 0, b: 17 },
+            Deriv { state: 5, a: 18 },
+            // A model's own `x − x`.
+            Sub { d: 19, a: 1, b: 1 },
+            Deriv { state: 6, a: 19 },
+        ];
+        let raw = ir::forward(&code, 20, Layout::F64);
+        let folded = settled(raw.clone(), 0).0;
+        let run = |f: &Func, x: [f64; 3]| {
+            let (mut u, mut du) = (x.to_vec(), vec![0.0; 7]);
+            ir::interpret(f, &mut [&mut u, &mut [], &mut [], &mut du]);
+            du.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let at = [0.0, 0.25, -0.25, 1.0, -2.0, f64::NAN, f64::INFINITY];
+        for a in at {
+            for b in at {
+                for c in at {
+                    // `x − stop(x)` of a non-finite `x` is the one value the folding changes (to
+                    // none); a model's own `x − x` is `NaN` there, as it is without it.
+                    let x = [a, b, c];
+                    let (mut raw, mut folded) = (run(&raw, x), run(&folded, x));
+                    assert_eq!(f64::from_bits(folded[6]).is_nan(), !b.is_finite(), "{x:?}");
+                    if !b.is_finite() {
+                        (raw[5], folded[5]) = (0, 0);
+                    }
+                    assert_eq!(raw, folded, "{x:?}");
+                }
+            }
+        }
+        let cmps = |f: &Func| f.insts.iter().filter(|i| matches!(i, Inst::Cmp(..))).count();
+        // The three comparisons, and one negation made again for the mixed `And`.
+        assert_eq!((cmps(&raw), cmps(&folded)), (13, 4));
+        let subs = |i: &&Inst| matches!(i, Inst::Sub(..) | Inst::StopGrad(_));
+        assert_eq!(folded.insts.iter().filter(subs).count(), 1, "the model's own");
     }
 
     /// A kernel's first compiled tier is reached later the larger it is, the second with it

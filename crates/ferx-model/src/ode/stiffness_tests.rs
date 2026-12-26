@@ -1629,3 +1629,124 @@ fn a_segment_entered_with_dead_jets_is_not_rejected_again() {
     assert_eq!(stats.auto_fallback_failed, 0, "{stats:?}");
     assert!(!out.last().unwrap().u[1].jets_finite());
 }
+
+// ── What `auto` returns where a stiff step cannot be trusted ─────────────────────────────────
+
+/// A depot of 100 emptied in no time at all leaves all of it in the next state, or the solve says
+/// that it failed: past `h·λ = 1e16` what a stiff step moves is below the rounding of the flux
+/// that moves it, and no error estimate sees it go. The matrix of such a step is refused for the
+/// size of its entries (`1e-12` of the largest). On values and on a dual, over rates to 1e72.
+/// Mutation: a tolerance relative to what the elimination takes off a pivot, which returned 0
+/// (1e54) and 221 with a clean record.
+#[test]
+fn a_transfer_too_fast_for_the_step_loses_nothing_unsaid() {
+    let want = 100.0 * (-0.2f64).exp();
+    let (mut solved, mut told, mut worst) = (0, 0, 0.0f64);
+    for i in 0..=60 {
+        let rate = 1e12 * 10f64.powi(i);
+        fn rhs<T: PkNum>(u: &[T], p: &[T], _t: T, du: &mut [T]) {
+            du[0] = -p[0] * u[0];
+            du[1] = p[0] * u[0] - u[1] * T::from_f64(0.1);
+        }
+        let (mut s, mut d) = (OdeSolverStats::default(), OdeSolverStats::default());
+        let y = solve_ode_with_stats(
+            &rhs,
+            &[100.0, 0.0],
+            (0.0, 2.0),
+            &[rate],
+            &[2.0],
+            &loose(),
+            Some(&mut s),
+        );
+        let dual = crate::ode::solver::solve_ode_g_with_stats(
+            &f64_time(&rhs::<Dual2<1>>),
+            &[Dual2::<1>::var(100.0, 0), Dual2::constant(0.0)],
+            (0.0, 2.0),
+            &[Dual2::constant(rate)],
+            &[2.0],
+            &loose(),
+            Some(&mut d),
+        );
+        for (got, s) in [(y[0].u[1], &s), (dual[0].u[1].value, &d)] {
+            assert_eq!(s.auto_stiff_segments, 1, "premise: a stiff solve: {s:?}");
+            if s.auto_fallback_failed == 1 || s.kept_clamped_steps() > 0 {
+                told += 1;
+                continue;
+            }
+            solved += 1;
+            let gap = (got / want - 1.0).abs();
+            assert!(gap.is_finite(), "rate {rate:e}: {got}, {s:?}");
+            worst = worst.max(gap);
+        }
+    }
+    eprintln!("{solved} solved, worst {worst:.1e}; {told} told");
+    assert!(solved > 0 && told > 0);
+    assert!(worst < 1e-2, "{worst:.1e}");
+}
+
+/// Past the time a solution leaves every bound there is none, and `auto` returns what the
+/// explicit method does; it had stepped over the pole and returned `-0.76` (`0.316 u²` from 3.8).
+/// Three right-hand sides with a closed-form pole, over eight decades of rate, beside a decaying
+/// state that is slow, fast or absent. Before the pole (by a tenth of the span) the closed form is
+/// the oracle. Mutation: a stiff solve held at
+/// `min_dt` returned when it is finite.
+#[test]
+fn a_solution_that_leaves_every_bound_is_never_continued_past_it() {
+    type F = fn(f64) -> f64;
+    let cases: [(&str, F, F, fn(f64, f64) -> f64); 3] = [
+        ("u²", |u| u * u, |u| 1.0 / u, |u, at| 1.0 / (1.0 / u - at)),
+        (
+            "1 + u²",
+            |u| 1.0 + u * u,
+            |u| std::f64::consts::FRAC_PI_2 - u.atan(),
+            |u, at| (u.atan() + at).tan(),
+        ),
+        ("eᵘ", f64::exp, |u| (-u).exp(), |u, at| -((-u).exp() - at).ln()),
+    ];
+    let (mut past, mut before, mut held, mut worst) = (0, 0, 0, 0.0f64);
+    for (name, f, pole, exact) in cases {
+        for (ia, iu) in (0..16).flat_map(|ia| (0..8).map(move |iu| (ia, iu))) {
+            let (a, u0) = (1e-2 * 10f64.powf(ia as f64 * 0.5), 0.3 + 0.5 * iu as f64);
+            for lam in [0.0, 1e4, 1e8] {
+                let rhs = move |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| {
+                    du[0] = a * f(u[0]);
+                    du[1] = -lam * (u[1] - 1.0);
+                };
+                let run = |method| {
+                    let mut st = OdeSolverStats::default();
+                    let opts = OdeSolverOptions { method, ..Default::default() };
+                    let start = [u0, 0.0];
+                    let mut y = solve_ode_with_stats(
+                        &rhs,
+                        &start,
+                        (0.0, 5.0),
+                        &[],
+                        &[5.0],
+                        &opts,
+                        Some(&mut st),
+                    );
+                    (y.remove(0).u, st)
+                };
+                let (y, st) = run(OdeMethod::Auto);
+                held += usize::from(st.stiff_min_step_clamped_steps > 0);
+                let at = format!("{name}, a {a:e}, u0 {u0}, lam {lam:e}: {y:?}");
+                if pole(u0) < 5.0 * a {
+                    past += 1;
+                    let (x, _) = run(OdeMethod::Rk45);
+                    let same = |(p, q): (&f64, &f64)| p == q || (p.is_nan() && q.is_nan());
+                    assert!(y.iter().zip(&x).all(same), "{at}, the explicit method {x:?}");
+                    let told = st.auto_fallback_failed == 1;
+                    assert!(told || y.iter().any(|v| !v.is_finite() || v.abs() > 1e6), "{at}");
+                } else if pole(u0) > 5.5 * a {
+                    before += 1;
+                    let gap = (y[0] / exact(u0, 5.0 * a) - 1.0).abs();
+                    assert!(gap.is_finite(), "{at}");
+                    worst = worst.max(gap);
+                }
+            }
+        }
+    }
+    eprintln!("{past} past, {held} held, {before} before: worst {worst:.1e}");
+    assert!(past > 500 && held > 100 && before > 100);
+    assert!(worst < 1e-3, "{worst:.1e}");
+}

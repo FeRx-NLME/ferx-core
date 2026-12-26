@@ -101,6 +101,7 @@ pub fn term_plans<S: crate::survival::SubjectTerm>(
         kj::Lookup::Missing => {}
     }
     let _rec = kj::begin();
+    kj::hold(&key);
     let th: Vec<kj::Tr> = theta.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
     let et: Vec<kj::Tr> = eta.iter().enumerate().map(|(k, &v)| kj::Tr::eta(k, v)).collect();
     let y = term.eval(&th, &et);

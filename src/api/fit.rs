@@ -1767,8 +1767,11 @@ fn fit_inner(
     };
     let population: &Population = &lowered;
     // The plans' keys read this fit's fingerprints instead of hashing per lookup.
-    let _prints =
-        crate::parser::model_parser::rhs_regcode::kernel_jit::register(model, &population.subjects);
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register_held(
+        model,
+        &population.subjects,
+        &init_params.theta_fixed,
+    );
     // The fit's last phase boundary (#3077): whatever the last plan consumer is — the settle
     // check applies to integrated models only — the plans and every worker's caches go here,
     // before the registration above ends the scope.

@@ -560,13 +560,13 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                         let boost = if op == MatOp::Solve { 4.0 } else { 0.0 };
                         let mut inputs = matrix(&mut rng, n, l, triangular, boost, sa);
                         inputs.extend(matrix(&mut rng, n, l, triangular, 0.0, sb));
-                        let (new, old) = (MatSpec { op, n }, RefSpec { op, n });
+                        let (new, old) = (MatSpec { op, n, pattern: None }, RefSpec { op, n });
                         let tag = format!(
                             "{op:?} n={n} {layout:?} tri={triangular} {sa:?}/{sb:?}/{sc:?}"
                         );
                         let (mut o_new, mut o_old) = (vec![0.0; nn * l], vec![0.0; nn * l]);
                         let (r_new, r_old) = (
-                            new.run(layout, &inputs, &mut o_new),
+                            new.run(layout, two(&inputs), &mut o_new),
                             old.run(layout, &inputs, &mut o_old),
                         );
                         cases += 1;
@@ -577,6 +577,21 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                         // A plan reverses only a call whose forward ran.
                         if !r_new {
                             continue;
+                        }
+                        // Lists of more than this run's nonzeros, as another point's recording
+                        // leaves them.
+                        let mut wider = |m: &[f64]| -> Vec<f64> {
+                            m.chunks_exact(l)
+                                .map(|e| f64::from(e.iter().any(|v| *v != 0.0) || rng.next() < 0.3))
+                                .collect()
+                        };
+                        let [a, b] = two(&inputs);
+                        let (a, b) = (wider(a), wider(if op == MatOp::Mul { b } else { &o_new }));
+                        let wide = MatSpec { op, n, pattern: Some(Pattern::of(&a, &b, n)) };
+                        let mut o_wide = vec![0.0; nn * l];
+                        assert!(wide.run(layout, two(&inputs), &mut o_wide));
+                        if !same_bits(&o_wide, &o_new) {
+                            bad.push(format!("forward {tag}: wider lists"));
                         }
                         let sweeps: &[(Sweep, usize)] = if layout.tan > 0 {
                             &[(Sweep::Reverse, 2), (Sweep::TangentReverse, 1)]
@@ -593,8 +608,27 @@ fn matrix_calls_are_the_dense_kernels_bit_for_bit() {
                             let (mut i_new, mut i_old) =
                                 (vec![0.0; seeds * 2 * nn * l], vec![0.0; seeds * 2 * nn * l]);
                             let r_new = new.run_rev(
-                                layout, sweep, &inputs, &o_new, seeds, &out_adj, &mut i_new,
+                                layout,
+                                sweep,
+                                two(&inputs),
+                                &o_new,
+                                seeds,
+                                &out_adj,
+                                &mut i_new,
                             );
+                            let mut i_wide = vec![0.0; seeds * 2 * nn * l];
+                            let r_wide = wide.run_rev(
+                                layout,
+                                sweep,
+                                two(&inputs),
+                                &o_new,
+                                seeds,
+                                &out_adj,
+                                &mut i_wide,
+                            );
+                            if r_wide != r_new || r_new && !same_bits(&i_wide, &i_new) {
+                                bad.push(format!("{sweep:?} {tag}: wider lists, {r_wide}"));
+                            }
                             let r_old =
                                 old.run_rev(layout, sweep, &inputs, seeds, &out_adj, &mut i_old);
                             cases += 1;
@@ -619,12 +653,12 @@ fn a_matrix_past_one_mask_word_skips_its_zeros() {
     let n = 65;
     let chain: Vec<f64> =
         (0..n * n).map(|k| if k / n == k % n || k / n == k % n + 1 { 0.5 } else { 0.0 }).collect();
-    let spec = MatSpec { op: MatOp::Mul, n };
+    let spec = MatSpec { op: MatOp::Mul, n, pattern: None };
     let inputs = [chain.clone(), chain.clone()].concat();
     let (mut out, mut adj) = (vec![0.0; n * n], vec![0.0; 2 * n * n]);
     MAT_TERMS.with(|c| c.set((0, 0)));
-    assert!(spec.run(Layout::F64, &inputs, &mut out));
-    assert!(spec.run_rev(Layout::F64, Sweep::Reverse, &inputs, &out, 1, &chain, &mut adj));
+    assert!(spec.run(Layout::F64, two(&inputs), &mut out));
+    assert!(spec.run_rev(Layout::F64, Sweep::Reverse, two(&inputs), &out, 1, &chain, &mut adj));
     let (run, dense) = MAT_TERMS.with(|c| c.get());
     // Rows and columns hold two entries, but the first row and the last column one. Forward,
     // column `m` of `A` meets row `m` of `B`: 2·1 + 63·2·2 + 1·2. Reverse, an adjoint entry
@@ -637,7 +671,8 @@ fn a_matrix_past_one_mask_word_skips_its_zeros() {
 /// against an all-zero row of `B` is `NaN` and fails the call, as the dense kernel's does.
 #[test]
 fn a_nonfinite_factor_reaches_the_zeros_a_product_skips() {
-    let (new, old) = (MatSpec { op: MatOp::Mul, n: 2 }, RefSpec { op: MatOp::Mul, n: 2 });
+    let (new, old) =
+        (MatSpec { op: MatOp::Mul, n: 2, pattern: None }, RefSpec { op: MatOp::Mul, n: 2 });
     let inputs = [f64::INFINITY, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0];
     for swapped in [false, true] {
         let (a, b) = inputs.split_at(4);
@@ -646,7 +681,7 @@ fn a_nonfinite_factor_reaches_the_zeros_a_product_skips() {
         let inputs = if swapped { [t(b), t(a)].concat() } else { inputs.to_vec() };
         let (mut o_new, mut o_old) = ([0.0; 4], [0.0; 4]);
         assert!(!old.run(Layout::F64, &inputs, &mut o_old), "the dense kernel meets ∞·0");
-        assert!(!new.run(Layout::F64, &inputs, &mut o_new), "swapped {swapped}: {o_new:?}");
+        assert!(!new.run(Layout::F64, two(&inputs), &mut o_new), "swapped {swapped}: {o_new:?}");
     }
 }
 
@@ -655,12 +690,86 @@ fn a_nonfinite_factor_reaches_the_zeros_a_product_skips() {
 /// kernel does. Skipping those zeros under a non-finite factor would return finite adjoints.
 #[test]
 fn a_nonfinite_adjoint_reaches_the_zeros_a_product_skips() {
-    let (new, old) = (MatSpec { op: MatOp::Mul, n: 2 }, RefSpec { op: MatOp::Mul, n: 2 });
+    let (new, old) =
+        (MatSpec { op: MatOp::Mul, n: 2, pattern: None }, RefSpec { op: MatOp::Mul, n: 2 });
     let inputs = [0.0, 0.0, 1.0, 1.0, /* B */ 1.0, 0.0, 1.0, 0.0];
     let out_adj = [0.0, f64::INFINITY, 0.0, 0.0];
     let (mut i_new, mut i_old) = ([0.0; 8], [0.0; 8]);
     let r_old = old.run_rev(Layout::F64, Sweep::Reverse, &inputs, 1, &out_adj, &mut i_old);
-    let r_new = new.run_rev(Layout::F64, Sweep::Reverse, &inputs, &[], 1, &out_adj, &mut i_new);
+    let r_new =
+        new.run_rev(Layout::F64, Sweep::Reverse, two(&inputs), &[], 1, &out_adj, &mut i_new);
     assert!(!r_old, "the dense kernel meets ∞·0");
     assert_eq!(r_new, r_old);
+}
+
+/// A recorded pattern decides only the time. A run whose factors hold the recording's zeros
+/// takes the listed entries without looking for them; one with a nonzero the recording did not
+/// see (in the value or only in a derivative lane) or a non-finite entry looks again. All
+/// give the bits of the call without a pattern.
+#[test]
+fn a_recorded_pattern_is_checked_on_every_run_and_changes_no_bit() {
+    let n = 5;
+    let nn = n * n;
+    // A chain's generator: the diagonal and the subdiagonal.
+    let held = |k: usize| k / n == k % n || k / n == k % n + 1;
+    let layout = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+    let l = layout.lanes();
+    let mut rng = Lcg(77);
+    let mut factor = |boost: f64| {
+        let mut m = vec![0.0; nn * l];
+        for k in (0..nn).filter(|&k| held(k)) {
+            m[k * l..(k + 1) * l].iter_mut().for_each(|v| *v = 0.5 + 0.4 * rng.next());
+            m[k * l] += if k / n == k % n { boost } else { 0.0 };
+        }
+        m
+    };
+    for op in [MatOp::Mul, MatOp::Solve] {
+        let boost = if op == MatOp::Solve { 4.0 } else { 0.0 };
+        let base = [factor(boost), factor(0.0)].concat();
+        let plain = MatSpec { op, n, pattern: None };
+        let mut out = vec![0.0; nn * l];
+        assert!(plain.run(layout, two(&base), &mut out));
+        let values = |m: &[f64]| m.iter().step_by(l).copied().collect::<Vec<f64>>();
+        let other = match op {
+            MatOp::Mul => values(&base[nn * l..]),
+            MatOp::Solve => values(&out),
+        };
+        let pattern = Some(Pattern::of(&values(&base[..nn * l]), &other, n));
+        let listed = MatSpec { op, n, pattern };
+        let adj = matrix(&mut Lcg(78), n, l, false, 0.0, Special::None);
+        // Entry (0, n-1) of the first factor, which the recording saw as zero.
+        let hole = (n - 1) * l;
+        for (what, at, v) in [
+            ("the recorded zeros", 0, base[0]),
+            ("a value outside them", hole, 0.5),
+            ("a derivative outside them", hole + 1, 0.5),
+            ("an infinite entry", 0, f64::INFINITY),
+        ] {
+            let mut inputs = base.clone();
+            inputs[at] = v;
+            let (mut o_p, mut o_l) = (vec![0.0; nn * l], vec![0.0; nn * l]);
+            let ok = plain.run(layout, two(&inputs), &mut o_p);
+            SUPPORTS.with(|c| c.set(0));
+            assert_eq!(listed.run(layout, two(&inputs), &mut o_l), ok, "{op:?}, {what}");
+            let looked = SUPPORTS.with(|c| c.get());
+            // A solve's forward reads no entries to skip.
+            let admitted = op == MatOp::Solve || what == "the recorded zeros";
+            assert_eq!(looked == 0, admitted, "{op:?}, {what}: {looked}");
+            if !ok {
+                continue;
+            }
+            assert!(same_bits(&o_l, &o_p), "{op:?}, {what}: forward");
+            let (mut i_p, mut i_l) = (vec![0.0; 2 * nn * l], vec![0.0; 2 * nn * l]);
+            let ok = plain.run_rev(layout, Sweep::Reverse, two(&inputs), &o_p, 1, &adj, &mut i_p);
+            SUPPORTS.with(|c| c.set(0));
+            let listed_ok =
+                listed.run_rev(layout, Sweep::Reverse, two(&inputs), &o_l, 1, &adj, &mut i_l);
+            assert_eq!(listed_ok, ok, "{op:?}, {what}");
+            assert!(same_bits(&i_l, &i_p), "{op:?}, {what}: reverse");
+            // A solve's solution fills in below the subdiagonal; its listed entries are the
+            // recording's, so the reverse takes them too.
+            let looked = SUPPORTS.with(|c| c.get());
+            assert_eq!(looked == 0, what == "the recorded zeros", "{op:?}, {what}: {looked}");
+        }
+    }
 }

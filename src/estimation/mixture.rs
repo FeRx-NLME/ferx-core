@@ -727,7 +727,9 @@ pub(crate) fn mixture_gradient_salvaged(
 /// The outer gradient of the mixture objective at `x`: the exact class-term sum
 /// ([`mixture_gradient_salvaged`]), or — under the `gradient = fd` opt-out
 /// ([`crate::types::GradientMethod::forced_fd`]) — the central difference of the mixture
-/// objective itself ([`mixture_fd_difference`]), the one route this opt-out takes.
+/// objective itself ([`mixture_fd_difference`]), the one route this opt-out takes. A held
+/// coordinate (`packed_fixed_mask` of the mixture's own layout) reads 0 whichever term or route
+/// had a slope there, as in a single population's gradient.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mixture_outer_gradient(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],
@@ -735,13 +737,19 @@ pub(crate) fn mixture_outer_gradient(
     declines: &crate::estimation::outer_optimizer::OuterFdDeclineLog,
     schedules: Option<&ScheduleCache>,
 ) -> Vec<f64> {
-    if crate::types::GradientMethod::forced_fd(model) {
+    let mut g = if crate::types::GradientMethod::forced_fd(model) {
         let d = mixture_fd_difference(model, population, x, init_params, options, schedules);
         declines.record_unformed(&d);
-        return d.grad;
+        d.grad
+    } else {
+        let params = unpack_params(x, init_params);
+        mixture_gradient_salvaged(model, population, &params, options, eval, modes, declines)
+    };
+    let held = crate::estimation::parameterization::packed_fixed_mask(init_params);
+    for (gk, _) in g.iter_mut().zip(held).filter(|&(_, held)| held) {
+        *gk = 0.0;
     }
-    let params = unpack_params(x, init_params);
-    mixture_gradient_salvaged(model, population, &params, options, eval, modes, declines)
+    g
 }
 
 /// Whether the mixture gradient needs every class's modes ([`MixtureClassModes`]) — an IOV
@@ -4356,6 +4364,78 @@ mod tests {
             // salvage (the mutation this pins) is off by 3.7e-2.
             assert!(worst < 1e-2, "{kind}: salvaged vs exact worst rel {worst:e}");
             assert!(live > 100.0 * worst, "{kind}: subject 0's terms must be live");
+        }
+    }
+
+    /// The outer gradient reads 0 at every held coordinate of the mixture's own layout — θ, the
+    /// mixing map's θ, base and overridden Ω and σ — and elsewhere is, bit for bit, the gradient
+    /// with nothing held: from the plans (their reverse cut to the free θ too), where a subject's
+    /// plans fail and its terms are differenced, and under `gradient = fd`. Each coordinate held
+    /// is live when it is free. Mutation: the mask left out (red on each route).
+    #[test]
+    fn a_held_coordinate_of_a_mixture_has_no_slope_on_any_route() {
+        use crate::estimation::outer_optimizer::OuterFdDeclineLog;
+        use crate::estimation::parameterization::{pack_params, packed_fixed_mask};
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        let parsed = crate::parser::model_parser::parse_model_string(MIX_PARITY_MODEL).unwrap();
+        let small = || read_pop(&bimodal_csv(4, 1.0, 3.0));
+        let mut fd = crate::parser::model_parser::parse_model_string(MIX_PARITY_MODEL).unwrap();
+        fd.gradient_method = crate::types::GradientMethod::Fd;
+        let (declined, pop) = mixture_with_one_declined_subject();
+        let cases = [("plans", parsed, small()), ("declined", declined, pop), ("fd", fd, small())];
+        for (route, model, pop) in cases {
+            let free = &model.default_params;
+            let opts = crate::types::FitOptions {
+                method: crate::types::EstimationMethod::FoceI,
+                interaction: true,
+                ..Default::default()
+            };
+            let x = pack_params(free);
+            let (eval, modes) = super::mixture_ofv_with_modes(&model, &pop, free, &opts, None);
+            let grad = |p: &crate::types::ModelParameters| {
+                let log = OuterFdDeclineLog::new(pop.subjects.len());
+                let g = super::mixture_outer_gradient(
+                    &model,
+                    &pop,
+                    p,
+                    &x,
+                    &opts,
+                    &eval,
+                    Some(&modes),
+                    &log,
+                    None,
+                );
+                assert_eq!(log.declined_indices().len(), usize::from(route == "declined"));
+                g
+            };
+            let whole = grad(free);
+            let zeros = packed_fixed_mask(free);
+            for odd in [false, true] {
+                let mut p = free.clone();
+                let mix = p.mixture.as_mut().expect("a mixture");
+                for flags in [
+                    &mut p.theta_fixed,
+                    &mut p.omega_fixed,
+                    &mut p.sigma_fixed,
+                    &mut mix.omega_override_fixed,
+                    &mut mix.sigma_override_fixed,
+                ] {
+                    for (i, f) in flags.iter_mut().enumerate() {
+                        *f |= (i % 2 == 1) == odd;
+                    }
+                }
+                let held = packed_fixed_mask(&p);
+                let _fit = kj::register_held(&model, &pop.subjects, &p.theta_fixed);
+                for (j, (g, w)) in grad(&p).iter().zip(&whole).enumerate() {
+                    if held[j] {
+                        assert!(w.abs() > 1e-9 || zeros[j], "{route} [{j}]: {w} is live when free");
+                        assert_eq!(*g, 0.0, "{route} [{j}] is held");
+                    } else {
+                        assert!(w.is_finite(), "{route} [{j}]");
+                        assert_eq!(g.to_bits(), w.to_bits(), "{route} [{j}]: {g} vs {w}");
+                    }
+                }
+            }
         }
     }
 

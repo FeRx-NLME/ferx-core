@@ -521,8 +521,8 @@ fn the_solver_options_key_a_plan() {
     assert_eq!(rodas, key(&model), "the same options, the same key");
 }
 
-/// More than 63 η: the direction masks spill past one word, and the first-order η-gradient of
-/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 63 included).
+/// More than 62 η: the direction masks spill past one word, and the first-order η-gradient of
+/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 62 included).
 #[test]
 fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
     let _resets = resets_shared();
@@ -539,7 +539,7 @@ fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
         prod = prod * (Tr::k(1.0) + Tr::k(0.01) * et[k]);
     }
     let rec = end(Some(vec![sum.reg(), prod.reg()])).expect("records");
-    let plan = rec.plan(l1, N, 0).expect("plans past 63 η");
+    let plan = rec.plan(l1, N, 0).expect("plans past 62 η");
     let l = l1.lanes();
     let mut u = vec![0.0; N * l];
     for k in 0..N {
@@ -1133,6 +1133,122 @@ fn the_vector_tiers_agree_bit_for_bit_with_the_scalar_ones() {
     assert!(a0[..3 * l].iter().any(|&x| x != 0.0), "a live adjoint");
     for k in 0..a0.len() {
         assert_eq!(a0[k].to_bits(), a1[k].to_bits(), "adjoint element {k}");
+    }
+}
+
+/// What reads a pack's first member pulls the second up to it, and with that everything the
+/// second reads. What that waits for in memory comes along, in its order: the store to a loaded
+/// place, the accesses through another argument that may be the same place, and a host call
+/// with its arguments. Mutation: any of these orders dropped.
+#[test]
+fn a_pack_keeps_the_order_of_the_host_queue_and_of_aliased_places() {
+    let load = |arg, off| Inst::Load { arg, off };
+    let store = |off, v| Inst::Store { arg: 4, off, v };
+    // Eight operations at `at..at + 8` that read `x` and `y`.
+    let chain = |x: ir::V, y: ir::V, at: ir::V| {
+        let squares = (at + 1..at + 7).map(|v| Inst::Mul(v, v));
+        [Inst::Mul(x, x), Inst::Mul(at, y)].into_iter().chain(squares)
+    };
+    let lu = Inst::Host(crate::sens::num::HostFn::LuFactor);
+    for between in [
+        vec![store(2, 1), load(4, 2)],
+        vec![load(7, 1), store(2, 1), load(7, 2), store(3, 1), load(7, 0)],
+        vec![Inst::HostArg(2), Inst::HostArg(1), lu, Inst::HostOut(0)],
+    ] {
+        let mut insts = vec![load(0, 0), load(0, 1), load(0, 2)];
+        insts.extend(chain(0, 1, 3));
+        // The first chain's end is read before `between`, the second chain reads its last.
+        let (first, from) = (10, 12);
+        insts.push(Inst::Add(first, 1));
+        insts.extend(&between);
+        let last = insts.len() as ir::V;
+        insts.extend(chain(last - 1, last - 1, last));
+        insts.extend([store(0, first), store(1, last + 7), store(5, 11)]);
+        let mut f = Func::new(8);
+        f.insts = insts;
+        let p = simd::packs(&f, 1, true, 0).expect("the chains pack");
+        assert!(p.members.contains(&[first, last + 7]), "{:?}", p.members);
+        let at = |v| p.order.iter().position(|&n| n == simd::Node::Scalar(v)).expect("a scalar");
+        assert!((from..last).map(at).is_sorted(), "{between:?}: {:?}", p.order);
+    }
+}
+
+/// Neighbouring slots that run the same operations are packed too, at the value layout, along one
+/// direction (no two tangent lanes to pair) and along three (the value and the odd lane), with
+/// the scalar code's bits, forward and multi-seed reverse. Of the two pairs of results
+/// `(p, q)`, `(r, s)`, `q` reads `r` and `s` reads `p`: each pairs up alone, both together are a
+/// cycle. Kills: a gather with its lanes swapped, the second pair taken too, a call's distinct
+/// adjoint slots ordered as one.
+#[test]
+fn neighbouring_slots_are_packed_with_the_scalar_bits() {
+    let _resets = resets_shared();
+    // `d = ((x·x·by)²)²` over registers `at..at + 5`.
+    let chain = |x: u32, by: u32, at: u32| {
+        [(x, x), (at, by), (at + 1, at + 1), (at + 2, at + 2), (at + 3, x)]
+            .into_iter()
+            .zip(at..)
+            .map(|((a, b), d)| Flat::Mul { d, a, b })
+            .collect::<Vec<_>>()
+    };
+    let mut code: Vec<Flat> = (0..5).map(|i| Flat::LoadState { d: i, i }).collect();
+    let (p, q, r, s) = (5, 10, 15, 20);
+    code.extend([chain(0, 4, p), chain(2, 4, r), chain(1, r + 4, q), chain(3, p + 4, s)].concat());
+    code.extend((0..4).zip([p, q, r, s]).map(|(state, at)| Flat::Deriv { state, a: at + 4 }));
+    let cp = ChunkProgram {
+        code,
+        n_regs: 25,
+        spec: vec![(DirMask::ALL, u16::MAX); 5],
+        n_in: 5,
+        compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+    };
+    let (idx, lits): (Vec<u32>, _) = ((0..9).collect(), [0.0f64]);
+    for n in [0, 1, 3] {
+        let layout = Layout { n, ..Layout::F64 };
+        let l = layout.lanes();
+        let slots = || -> Vec<f64> {
+            (0..9 * l).map(|c| if c < 5 * l { 0.8 + 0.013 * c as f64 } else { 0.0 }).collect()
+        };
+        let (seeds, stride) = (3, 9 * l);
+        let adjoints = || -> Vec<f64> {
+            (0..seeds * stride)
+                .map(|c| if c % stride < 5 * l { 0.0 } else { 0.3 + 0.17 * c as f64 })
+                .collect()
+        };
+        for sweep in [Sweep::Forward, Sweep::Reverse] {
+            let t = cp.get(layout, sweep).expect("a kernel");
+            let rev = sweep == Sweep::Reverse;
+            let f = t.ir().unwrap();
+            let packed = simd::packs(&f, l, rev, t.prefix).expect("packs");
+            // The pairs of squares of two neighbouring inputs.
+            let square = |v: ir::V| match f.insts[v as usize] {
+                Inst::Mul(a, b) if a == b => match f.insts[a as usize] {
+                    Inst::Load { off, .. } => Some(off),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let pairs = packed.members.iter().filter(|m| square(m[0]).is_some());
+            if !rev {
+                assert_eq!(pairs.count(), 1, "{n}: one pair of the two");
+            }
+            let (mut b0, mut b1, mut a0, mut a1) = (slots(), slots(), adjoints(), adjoints());
+            let (i, c) = (idx.as_ptr(), lits.as_ptr());
+            unsafe { t.interpret(b0.as_mut_ptr(), a0.as_mut_ptr(), i, c, seeds, stride) };
+            t.promote(false, "speed");
+            if rev {
+                unsafe { t.call_seeds(b1.as_mut_ptr(), a1.as_mut_ptr(), stride, seeds, i, c) };
+            } else {
+                unsafe { t.call(b1.as_mut_ptr(), std::ptr::null_mut(), i, c) };
+            }
+            let (want, got) = if rev { (a0, a1) } else { (b0, b1) };
+            assert!(want.iter().all(|x| x.is_finite()));
+            assert!(rev || want[5 * l..].iter().all(|&x| x != 0.0));
+            assert!(!rev || want[..5 * l].iter().all(|&x| x != 0.0), "a live adjoint");
+            for (k, (a, b)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{n} {sweep:?}: element {k}");
+            }
+        }
     }
 }
 
@@ -2563,6 +2679,7 @@ fn derivs_hessians_match_closed_forms_on_several_live_inputs() {
 fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
     let _resets = resets_shared();
     let key = |s: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 1,
@@ -2604,6 +2721,7 @@ fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
 fn the_variants_of_one_subject_hold_different_hot_slots() {
     let _resets = resets_shared();
     let key = |s: usize, kind: u8, n_in: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 3,
@@ -2634,7 +2752,8 @@ fn the_variants_of_one_subject_hold_different_hot_slots() {
 #[test]
 fn the_hot_table_does_not_pin_released_variants() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let a: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();
@@ -2651,7 +2770,8 @@ fn the_hot_table_does_not_pin_released_variants() {
 #[test]
 fn the_hot_table_releases_a_dropped_scopes_plans_on_the_next_get() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     for (what, newer) in [
         ("generation", HotStamp { prints: 1, gen: 8 }),
         ("registry", HotStamp { prints: 2, gen: 7 }),
@@ -2682,7 +2802,8 @@ fn the_hot_table_compares_the_layout_structure() {
     let (l_a, l_a2, l_b) = (lay(vec![1, 1, 2]), lay(vec![1, 1, 2]), lay(vec![1, 2, 2]));
     let desc = |l: &StackedLayout| Desc::of(|c| l.canon(c));
     assert_ne!(desc(&l_a).bytes(), desc(&l_b).bytes(), "fixture: layouts differ");
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let ks: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();
@@ -3748,6 +3869,74 @@ fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
     assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
 }
 
+/// A matrix call on the bits of an earlier one in the same pass copies its result and computes
+/// nothing, in a forward over lanes and in one along several directions at once. Matrices equal in
+/// value whose derivatives differ are two results, and so are a product and a solve on the same bits.
+/// Against the products written out. Mutations: no call finds an earlier one; the derivative lanes,
+/// the directions' blocks or the operation not compared.
+#[test]
+fn a_repeated_matrix_call_copies_the_earlier_result() {
+    use super::matrix::MAT_TERMS;
+    use crate::sens::num::RecHooks;
+    let _resets = resets_shared();
+    let eta = [0.3, 0.25];
+    // `[d, o; 0, e₁ + 2]·[e₁, 1; e₀, 3]` for `(d, o)`: as `scale` is 2 the second is the first,
+    // and the last two differ in the derivative of `o` alone.
+    let run = |scale: f64| {
+        let _rec = begin();
+        let k = Tr::k;
+        let e = [Tr::eta(0, eta[0]), Tr::eta(1, eta[1])];
+        let (d, o) = (e[0].exp(), e[0] * e[1]);
+        let again = (e[0] * k(scale) * k(0.5)).exp();
+        let one = e[1] + k(0.75);
+        let held = (one * e[0]) / e[0] - one + k(1.0);
+        let mut out = Vec::new();
+        for (d, o) in [(d, o), (again, o), (d, one), (d, held)] {
+            let (a, b) = ([d, o, k(0.0), e[1] + k(2.0)], [e[1], k(1.0), e[0], k(3.0)]);
+            out.extend(<Tr as RecHooks>::mat_mul(&a, &b, 2).flatten().expect("records"));
+            if out.len() == 16 {
+                out.extend(<Tr as RecHooks>::mat_solve(&a, &b, 2).flatten().expect("records"));
+            }
+        }
+        let rec = end(Some(out.iter().map(|x| x.reg()).collect())).expect("records");
+        let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let plan = rec.plan(l1, 2, 0).expect("plans");
+        let mats = plan.calls.iter().filter(|c| matches!(c, Call::Loop { .. })).count();
+        assert_eq!(mats, 5, "four products and a solve");
+        let mut lanes = vec![0.0; 20 * 3];
+        MAT_TERMS.with(|c| c.set((0, 0)));
+        assert!(plan.run(&[], &eta, &mut lanes));
+        let by_lanes = MAT_TERMS.with(|c| c.replace((0, 0)).0);
+        let rows = plan.forward_rows(Layout::F64, &eta, &[], &[1.0, 0.0, 0.0, 1.0], 2).unwrap();
+        let by_rows = MAT_TERMS.with(|c| c.get().0);
+        let rows: Vec<[f64; 2]> =
+            (0..20).map(|i| [0, 1].map(|sd| plan.rows_out(&rows, i, sd).1[0])).collect();
+        (lanes, rows, [by_lanes, by_rows])
+    };
+    let ((lanes, rows, shared), (.., apart)) = (run(2.0), run(3.0));
+    // Entry (0, 0): `d·e₁ + o·e₀`.
+    let (d, [e0, e1]) = (eta[0].exp(), eta);
+    let first = [d * e1 + e0 * e1 * e0, d * e1 + 2.0 * e0 * e1, d + e0 * e0];
+    // The solve's: `(e₁ − e₀/(e₁ + 2))/d`.
+    let (w, x) = (1.0 / (e1 + 2.0), (e1 - e0 / (e1 + 2.0)) / d);
+    let solve = [x, -w / d - x, (1.0 + e0 * w * w) / d];
+    let [value, by_e0] = [d * e1 + e0, d * e1 + 1.0];
+    let want = [first, first, [value, by_e0, d + e0], [value, by_e0, d], solve];
+    for (c, want) in want.iter().enumerate() {
+        for (x, want) in want.iter().enumerate() {
+            close(lanes[4 * c * 3 + x], *want, &format!("call {c}, lane {x}"));
+        }
+        for sd in 0..2 {
+            close(rows[4 * c][sd], want[1 + sd], &format!("call {c}, direction {sd}"));
+        }
+    }
+    assert!(lanes[..12].iter().zip(&lanes[12..24]).all(|(a, b)| a.to_bits() == b.to_bits()));
+    eprintln!("multiply-adds with one call repeated {shared:?}, with none {apart:?}");
+    for (s, a) in shared.iter().zip(apart) {
+        assert!(*s > 0 && 4 * s <= 3 * a + a / 8, "{shared:?} of {apart:?}");
+    }
+}
+
 /// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two
 /// registers are two nodes, and each plan output carries its own value and gradient lanes: the
 /// series the partials of `stats::special::transit_series_partial` (`a = 4 + η₀`, `y = η₁`),
@@ -3772,4 +3961,37 @@ fn a_transit_series_and_a_division_over_the_same_registers_are_two_nodes() {
     close(out[1][0], a / y, "division value");
     close(out[1][1], 1.0 / y, "division ∂/∂η₀");
     close(out[1][2], -a / (y * y), "division ∂/∂η₁");
+}
+
+/// The compiled `a mod b` is the native evaluator's, an infinite divisor included: the value is the
+/// `f64` one to the bit, and the derivatives are the dual's, on lanes and in the reverse. The jet's
+/// `b − stop(b)` was `NaN` there and took the value with it. Mutation: `x − stop(x)` left to the
+/// arithmetic in a finished kernel (`settled`) -> `1.3 mod ∞` is `NaN`.
+#[test]
+fn a_compiled_mod_is_the_native_one_at_an_infinite_divisor_too() {
+    use super::super::super::{
+        compile_bytecode, eval_bytecode, eval_bytecode_g, BinOp, Expression,
+    };
+    use crate::sens::dual2::Dual2;
+    let operand = |i| Box::new(Expression::VariableIdx(i));
+    let bc = compile_bytecode(&Expression::BinOp(operand(0), BinOp::Mod, operand(1)));
+    let lay = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
+    for (a, b) in [(1.3, 2.5), (7.1, 2.5), (-3.4, 2.5), (1.3, f64::INFINITY), (0.0, f64::INFINITY)]
+    {
+        let (_rec, eta) = (begin(), [a]);
+        let vars = [Tr::eta(0, a), Tr::theta(0, b)];
+        let y = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(lay, 1, 1).expect("plans");
+        let value = eval_bytecode(&bc, &[], &[], &[], &[a, b], &[], &mut Vec::new());
+        let vars = [Dual2::<1>::var(a, 0), Dual2::constant(b)];
+        let native = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        assert!(value.is_finite() && native.grad == [1.0], "{a} mod {b}: {native:?}");
+        let fwd = plan.forward_kept(lay, &[a, 1.0], &[b, 0.0]).expect("runs");
+        assert_eq!(plan.kept_out(&fwd, 0), [value, native.grad[0]], "{a} mod {b}");
+        let own = plan.forward_kept(Layout::F64, &eta, &[b]).expect("runs on values");
+        assert_eq!(plan.kept_out(&own, 0), [value], "{a} mod {b}: on values");
+        let mut back = [0.0];
+        assert!(plan.reverse_from(&own, Layout::F64, 1, &mut back, &mut [0.0], &[1.0]));
+        assert_eq!(back, native.grad, "{a} mod {b}: the reverse");
+    }
 }

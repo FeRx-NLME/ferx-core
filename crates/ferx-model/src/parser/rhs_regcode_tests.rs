@@ -514,6 +514,63 @@ fn tangent_rows_split_the_primal_from_each_seeds_tangent_on_random_programs() {
     assert!(worst < 1e-12, "worst relative difference {worst:e}");
 }
 
+/// A direction known to be zero is left out as the tangent is made ([`ir::tangent`]'s `zero`): the
+/// same function, to the operation count, as making it and folding it away, and the same bits.
+#[test]
+fn a_direction_known_to_be_zero_is_never_made() {
+    use super::ir::{self, Layout};
+    use super::kernel_jit::fold_with;
+    const K: usize = 3;
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let (mut fewer, mut live) = (0, 0);
+    for case in 0..40 {
+        let odes = random_odes(&mut rng);
+        let prog = program(&odes);
+        let reg = RhsRegProgram::compile(&prog.stmts, &layout(&prog))
+            .unwrap_or_else(|e| panic!("case {case} did not compile ({e:?}):\n{odes}"));
+        let rev = ir::reverse(&ir::forward(&reg.code, reg.n_regs, Layout::F64));
+        let lens = [3, crate::types::EXT_PARAMS_LEN, 4, 3].repeat(2);
+        // Every third input tangent stays, the direction moving with the input.
+        let zero = |arg: u8, off: u32| arg < 12 && (off as usize / K + off as usize % K) % K != 0;
+        let made = |f: ir::Func| {
+            let f = fold_with(&f, |arg, off| (arg >= 8 && zero(arg, off)).then_some(0.0));
+            ir::dedup_calls(f, 0).0
+        };
+        let (dense, sparse) =
+            (ir::tangent(&rev, K, 0, |_, _| false).0, ir::tangent(&rev, K, 0, zero).0);
+        fewer += usize::from(sparse.insts.len() < dense.insts.len());
+        let (dense, sparse) = (made(dense), made(sparse));
+        // A fold shares its two constants with none of the function's own.
+        let ops =
+            |f: &ir::Func| f.insts.iter().filter(|i| !matches!(i, ir::Inst::Const(_))).count();
+        assert_eq!(ops(&dense), ops(&sparse), "case {case}\n{odes}");
+        let mut draw =
+            |n: usize, lo: f64| -> Vec<f64> { (0..n).map(|_| rng.unit() * 3.0 + lo).collect() };
+        let mut args: Vec<Vec<f64>> = lens.iter().map(|&n| draw(n, 0.2)).collect();
+        args.extend(lens.iter().map(|&n| draw(K * n, -1.5)));
+        for (arg, v) in args.iter_mut().enumerate().skip(8) {
+            for (off, x) in v.iter_mut().enumerate() {
+                if zero(arg as u8, off as u32) {
+                    *x = 0.0;
+                }
+            }
+        }
+        let run = |f: &ir::Func| {
+            let mut out = args.clone();
+            ir::interpret(f, &mut out.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
+            out
+        };
+        for (arg, (a, b)) in run(&dense).iter().zip(&run(&sparse)).enumerate() {
+            for (off, (a, b)) in a.iter().zip(b).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "case {case} {arg}:{off}: {a} {b}\n{odes}");
+                live += usize::from(arg >= 12 && *a != args[arg][off]);
+            }
+        }
+    }
+    assert_eq!(fewer, 40);
+    assert!(live > 40, "the second-order adjoints must be written: {live}");
+}
+
 /// Forward-over-reverse (`ir::tangent` of `ir::reverse`) is the Hessian of `ū·f` applied
 /// to a direction. The oracle derives the same entries a second way, forward-over-forward
 /// (`ir::tangent` twice, which never runs the reverse pass): `∂²(ū·f)/∂uᵢ∂u_j` from a pair
@@ -540,7 +597,7 @@ fn forward_over_reverse_is_the_hessian_on_random_programs() {
         let du_bar: Vec<f64> = (0..3).map(|_| rng.unit() * 2.0 - 1.0).collect();
         let zeros = |n: usize| vec![0.0; n];
         // `ir::tangent` against the tangent interpreter, two directions at once.
-        let t2 = ir::tangent(&fwd, 2, 0).0;
+        let t2 = ir::tangent(&fwd, 2, 0, |_, _| false).0;
         let mut dirs: Vec<Vec<f64>> = [3, n_params, 4, 3].iter().map(|&n| zeros(2 * n)).collect();
         for (a, d) in dirs.iter_mut().enumerate().take(3) {
             for (i, x) in d.iter_mut().enumerate() {
@@ -568,8 +625,8 @@ fn forward_over_reverse_is_the_hessian_on_random_programs() {
         }
         // Forward-over-reverse: row `i` of `H = ∂²(ū·f)/∂u²`, the tangent of `ū` along `eᵢ`.
         let rev = ir::reverse(&fwd);
-        let fr = ir::tangent(&rev, 1, 0).0;
-        let ff = ir::tangent(&ir::tangent(&fwd, 1, 0).0, 1, 0).0;
+        let fr = ir::tangent(&rev, 1, 0, |_, _| false).0;
+        let ff = ir::tangent(&ir::tangent(&fwd, 1, 0, |_, _| false).0, 1, 0, |_, _| false).0;
         for i in 0..3 {
             let mut bufs: Vec<Vec<f64>> = vec![
                 u.clone(),

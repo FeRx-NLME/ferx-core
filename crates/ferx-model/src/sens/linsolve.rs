@@ -195,7 +195,179 @@ macro_rules! at_literal_n {
 /// are unchanged. One copy for `f64` only; a dual's body is dominated by its jets, so unrolling it would only multiply its code (#2454 review).
 #[inline]
 fn lu_factor_f64(m: &mut [f64], piv: &mut [f64], n: usize) -> bool {
-    at_literal_n!(n, |k| lu_factor_body(m, piv, k))
+    at_literal_n!(n, |k| {
+        if m[..k * k].iter().all(|&x| x != 0.0) {
+            piv[k] = FULL;
+            lu_factor_body(m, piv, k)
+        } else {
+            lu_factor_masked(m, piv, k)
+        }
+    })
+}
+
+/// After the pivots where the factors have no zero to pass over, or a number that is not finite
+/// beside one: the solve is [`lu_solve_body`].
+const FULL: f64 = 1.0;
+
+/// The columns of a row's mask, ascending, that lie in `cols`: of the entries that can be nonzero.
+#[inline(always)]
+fn set_columns(mask: &[f64], cols: std::ops::Range<usize>, mut f: impl FnMut(usize)) {
+    for (w, bits) in mask.iter().enumerate() {
+        let mut bits = bits.to_bits();
+        if cols.start > w * 64 {
+            bits &= u64::MAX.checked_shl((cols.start - w * 64) as u32).unwrap_or(0);
+        }
+        if cols.end < (w + 1) * 64 {
+            bits &= (1u64 << cols.end.saturating_sub(w * 64)) - 1;
+        }
+        while bits != 0 {
+            f(w * 64 + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+}
+
+/// [`lu_factor_body`] at `f64` over the entries that can be nonzero, found with a mask of them per
+/// row (64 columns to a number's bits); a mass balance's matrix is mostly zeros and so are its
+/// factors. The same operations in the same order but for products with an exact zero, which add
+/// `±0`; a zero multiplier beside a pivot row that is not finite is taken. `piv`
+/// holds the pivots, then [`FULL`] or 0, per row where its entries end below and above the
+/// diagonal, the entries (a column and a value each), all for [`lu_solve_listed`], and the masks.
+#[inline(always)]
+#[allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
+fn lu_factor_masked(m: &mut [f64], piv: &mut [f64], n: usize) -> bool {
+    let words = n.div_ceil(64);
+    let (piv, rest) = piv[..lu_piv_len::<f64>(n)].split_at_mut(n);
+    let (listed, masks) = rest.split_at_mut(rest.len() - n * words);
+    let m = &mut m[..n * n];
+    let mut largest = 0.0_f64;
+    for i in 0..n {
+        for w in 0..words {
+            let mut bits = 0u64;
+            for c in w * 64..n.min((w + 1) * 64) {
+                let v = m[i * n + c];
+                largest = largest.max(v.abs());
+                bits |= u64::from(v != 0.0) << (c - w * 64);
+            }
+            masks[i * words + w] = f64::from_bits(bits);
+        }
+    }
+    let tol = 1e-12 * largest.max(1.0);
+    for col in 0..n {
+        let (mut p, mut best) = (col, m[col * n + col].abs());
+        for r in (col + 1)..n {
+            let v = m[r * n + col].abs();
+            if v > best {
+                (best, p) = (v, r);
+            }
+        }
+        if !(best > tol) {
+            return false;
+        }
+        piv[col] = p as f64;
+        if p != col {
+            for c in 0..n {
+                m.swap(col * n + c, p * n + c);
+            }
+            for w in 0..words {
+                masks.swap(col * words + w, p * words + w);
+            }
+        }
+        let (top, below) = m.split_at_mut((col + 1) * n);
+        let (upper, lower) = masks.split_at_mut((col + 1) * words);
+        let (row, mask) = (&top[col * n..], &upper[col * words..]);
+        let pivot = row[col];
+        let mut finite = true;
+        set_columns(mask, col + 1..n, |c| finite &= row[c].is_finite());
+        for (y, of) in below.chunks_exact_mut(n).zip(lower.chunks_exact_mut(words)) {
+            let zero = y[col] == 0.0;
+            let factor = y[col] / pivot;
+            y[col] = factor;
+            if zero && finite {
+                continue;
+            }
+            // At most 1 in size, or `NaN`: that makes the row `NaN` up to the last pivot, which is
+            // refused.
+            if factor.is_nan() {
+                return false;
+            }
+            set_columns(mask, col + 1..n, |c| y[c] -= factor * row[c]);
+            for (a, b) in of.iter_mut().zip(mask) {
+                *a = f64::from_bits(a.to_bits() | b.to_bits());
+            }
+        }
+    }
+    list_entries(m, masks, listed, n);
+    true
+}
+
+/// The factors' entries off the diagonal that are not zero, row by row, for the solves.
+#[inline(always)]
+fn list_entries(m: &[f64], masks: &[f64], listed: &mut [f64], n: usize) {
+    let (full, listed) = listed.split_at_mut(1);
+    let (ends, entries) = listed.split_at_mut(2 * n);
+    let (words, mut at, mut finite) = (n.div_ceil(64), 0, true);
+    for i in 0..n {
+        let (row, mask) = (&m[i * n..][..n], &masks[i * words..][..words]);
+        for (k, cols) in [0..i, i + 1..n].into_iter().enumerate() {
+            set_columns(mask, cols, |c| {
+                if row[c] != 0.0 {
+                    entries[at] = f64::from_bits(c as u64);
+                    entries[at + 1] = row[c];
+                    finite &= row[c].is_finite();
+                    at += 2;
+                }
+            });
+            ends[2 * i + k] = f64::from_bits(at as u64);
+        }
+    }
+    full[0] = if at == entries.len() || !finite { FULL } else { 0.0 };
+}
+
+/// [`lu_solve_body`] at `f64` over the entries [`lu_factor_masked`] listed, row by row: each
+/// unknown sees the same subtractions in the same order. After one that is not finite every entry
+/// of `m` counts, as a zero times it is `NaN`.
+#[inline(always)]
+fn lu_solve_listed(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
+    let (piv, listed) = piv.split_at(n);
+    let (ends, entries) = listed[1..].split_at(2 * n);
+    let b = &mut b[..n];
+    for col in 0..n {
+        let p = piv[col] as usize;
+        if p != col {
+            b.swap(col, p);
+        }
+    }
+    let end = |k: usize| if k == 0 { 0 } else { ends[k - 1].to_bits() as usize };
+    let of = |k: usize| entries[end(k)..end(k + 1)].chunks_exact(2);
+    let mut finite = true;
+    for i in 0..n {
+        let mut x = b[i];
+        if finite {
+            for e in of(2 * i) {
+                // Past an unknown that is zero too: `−0 − (−0)` would be `+0`.
+                let y = b[e[0].to_bits() as usize];
+                if y != 0.0 {
+                    x -= e[1] * y;
+                }
+            }
+        } else {
+            (0..i).for_each(|c| x -= m[i * n + c] * b[c]);
+        }
+        b[i] = x;
+        finite &= x.is_finite();
+    }
+    finite = true;
+    for i in (0..n).rev() {
+        let mut x = b[i];
+        if finite {
+            of(2 * i + 1).for_each(|e| x -= e[1] * b[e[0].to_bits() as usize]);
+        } else {
+            (i + 1..n).for_each(|c| x -= m[i * n + c] * b[c]);
+        }
+        b[i] = x / m[i * n + i];
+        finite &= b[i].is_finite();
+    }
 }
 
 #[inline(always)]
@@ -255,13 +427,16 @@ fn lu_factor_body<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> bool {
     true
 }
 
-/// The pivot storage [`lu_factor_in_place_g`] needs for `T`: the pivot rows, and for a
+/// The pivot storage [`lu_factor_in_place_g`] needs for `T`: the pivot rows, for `f64` its
+/// factors' entries besides (`lu_factor_masked`), and for a
 /// recording type (#2786) also the values' LU and the matrix itself
 /// (`[pivots (n) | LU (n²) | A (n²) | block LUs (n²) | block pivots (n)]`,
 /// `lu_factor_recorded`; the last two are the structure-preserving solve's, `scc_blocks`).
 pub fn lu_piv_len<T: PkNum>(n: usize) -> usize {
     if T::RECORDS_BRANCHES {
         2 * n + 3 * n * n
+    } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
+        1 + 3 * n + 2 * n * n.saturating_sub(1) + n * n.div_ceil(64)
     } else {
         n
     }
@@ -272,11 +447,11 @@ pub fn lu_piv_len<T: PkNum>(n: usize) -> usize {
 pub fn lu_factor_host(args: &[f64], out: &mut Vec<f64>) {
     let n = args[args.len() - 1] as usize;
     let mut m = args[..n * n].to_vec();
-    let mut piv = vec![0.0; n];
+    let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
     let ok = lu_factor_in_place_g(&mut m, &mut piv, n);
     out.clear();
     out.push(ok as u8 as f64);
-    out.extend_from_slice(&piv);
+    out.extend_from_slice(&piv[..n]);
     out.extend_from_slice(&m);
 }
 
@@ -353,8 +528,8 @@ thread_local! {
     /// variables, which no longer say which entries are literal zeros; this does.
     static JAC_PATTERN: std::cell::RefCell<Option<Vec<bool>>> =
         const { std::cell::RefCell::new(None) };
-    /// The solves being recorded swap rows as the values' partial pivoting does ([`Pivoting`]).
-    static PIVOTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whose row swaps the solves being recorded take ([`Pivoting`]).
+    static PIVOTING: std::cell::Cell<Swaps> = const { std::cell::Cell::new(Swaps::None) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -380,20 +555,32 @@ impl Drop for JacPattern {
     }
 }
 
-/// Records the solves of its scope with their row swaps: the step a stepper takes where the
-/// one without them says [`LU_SWAPS`].
+/// Whose row swaps a recorded solve takes. A step recorded under one level says [`LU_SWAPS`] where
+/// it needs the next.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Swaps {
+    /// None: the value solve and the blocks' both down the diagonal, on the entries that can fill.
+    None,
+    /// The whole matrix's, which the value solve follows as the value path does; the derivatives'
+    /// solves stay down the diagonal of each block, by whose factors alone they are decided.
+    Value,
+    /// The blocks' too.
+    Blocks,
+}
+
+/// Records the solves of its scope with these row swaps.
 pub struct Pivoting(());
 
 impl Pivoting {
-    pub fn set() -> Pivoting {
-        PIVOTING.with(|p| p.set(true));
+    pub fn set(swaps: Swaps) -> Pivoting {
+        PIVOTING.with(|p| p.set(swaps));
         Pivoting(())
     }
 }
 
 impl Drop for Pivoting {
     fn drop(&mut self) {
-        PIVOTING.with(|p| p.set(false));
+        PIVOTING.with(|p| p.set(Swaps::None));
     }
 }
 
@@ -404,14 +591,19 @@ impl Drop for Pivoting {
 /// `W = I/(γh) − J` of a mass balance needs no swap at any `h`, in any order and in any units
 /// ([`lu_diagonal_host`]), so the pattern of its factors is the model's structure. Where another
 /// model's pivot would move the factorization says so
-/// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Pivoting`]).
+/// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Swaps::Blocks`]).
 fn down_the_diagonal(n: usize) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if DENSE_SOLVE.with(|c| c.get()) {
         return false;
     }
-    !PIVOTING.with(|p| p.get())
+    PIVOTING.with(|p| p.get()) != Swaps::Blocks
         && JAC_PATTERN.with(|p| p.borrow().as_ref().is_some_and(|p| p.len() == n * n))
+}
+
+/// Whether the value solve too runs down the diagonal, no row of the whole matrix swapped.
+fn none_swapped(n: usize) -> bool {
+    down_the_diagonal(n) && PIVOTING.with(|p| p.get()) == Swaps::None
 }
 
 /// Whether the held pattern couples states both ways: only a block of two or more can swap.
@@ -653,6 +845,12 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
     // Each block's factorization, the identity where `m` or the block is singular; the verdict
     // is the matrix's and every block's.
     let mut ok = ok;
+    if none_swapped(n) {
+        for c in 0..n {
+            let here = T::from_f64(c as f64);
+            ok = T::select_if(Eq, piv[c], here, ok, T::from_f64(LU_SWAPS));
+        }
+    }
     for b in &blocks {
         let k = b.len();
         let out = block_host(&m[..n * n], n, b);
@@ -734,7 +932,13 @@ fn lu_solve_recorded<T: PkNum>(piv: &[T], n: usize, b: &mut [T]) {
     let (pv, lu, a) = (&piv[..n], &piv[n..n + n * n], &piv[n + n * n..n + 2 * n * n]);
     let blocks = scc_blocks(a, n);
     let mut x0: Vec<T> = b.iter().map(|v| v.value_only()).collect();
-    lu_substitute(lu, pv, n, &mut x0);
+    if none_swapped(n) {
+        // No row was swapped ([`lu_factor_flag_g`]): the same operations on the entries the
+        // elimination can fill, the others exact zeros.
+        substitute_filled(lu, &filled(a, n, &(0..n).collect::<Vec<_>>()), &mut x0);
+    } else {
+        lu_substitute(lu, pv, n, &mut x0);
+    }
     // Refinement against the value factorization makes one more derivative order exact per
     // step; the reverse holds that factorization fixed, so it needs one step past the
     // forward's order. Step `k` is gated at order `k` (`RecHooks::order_gate`): a compiled
@@ -792,7 +996,13 @@ pub fn lu_solve_in_place_g<T: PkNum>(m: &[T], piv: &[T], n: usize, b: &mut [T]) 
 /// As [`lu_factor_f64`]: the `f64` solve at a literal `n`, once per stage.
 #[inline]
 fn lu_solve_f64(m: &[f64], piv: &[f64], n: usize, b: &mut [f64]) {
-    at_literal_n!(n, |k| lu_solve_body(m, piv, k, b))
+    at_literal_n!(n, |k| {
+        if piv[k] == FULL {
+            lu_solve_body(m, piv, k, b)
+        } else {
+            lu_solve_listed(m, piv, k, b)
+        }
+    })
 }
 
 /// [`lu_solve_in_place_g`] at `f64` for `n` right-hand sides at once: `b` is `n×n` row-major, a
@@ -1055,6 +1265,79 @@ pub mod tests {
         }
     }
 
+    /// The pivot storage of the factors `m` with no row swapped, every entry listed.
+    fn unswapped(m: &[f64], n: usize) -> Vec<f64> {
+        let mut piv = vec![f64::from_bits(u64::MAX); lu_piv_len::<f64>(n)];
+        (0..n).for_each(|c| piv[c] = c as f64);
+        let masks = piv[lu_piv_len::<f64>(n) - n * n.div_ceil(64)..].to_vec();
+        list_entries(m, &masks, &mut piv[n..], n);
+        piv
+    }
+
+    /// The `f64` factor and solve over the entries that can be nonzero are the generic body's,
+    /// which visits all of them, to the bit (but the sign of a factor's zero, which no solve reads): sparse and full systems of
+    /// 1 to 70 states, half of them with a small diagonal so that rows swap, some with an entry
+    /// that overflows on the way. Mutations: the masks not swapped with their rows; an updated
+    /// row not taking the pivot row's columns (the fill-in); no full row beside a number that is
+    /// not finite, in the factor or in either substitution; a zero unknown not passed over.
+    #[test]
+    fn the_masked_lu_is_the_dense_one_to_the_bit() {
+        let mut state = 7u64;
+        let mut unit = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let same = |x: f64, y: f64| x == y && (x == 0.0 || x.to_bits() == y.to_bits());
+        let alike = |x: &f64, y: &f64| same(*x, *y) || x.is_nan() && y.is_nan();
+        let (mut swaps, mut solved, mut broken, mut listed) = (0, 0, 0, 0);
+        for case in 0..9000 {
+            let n = if case % 100 == 0 { 60 + case / 100 % 11 } else { 1 + case % 13 };
+            let (share, small) = (0.1 + 0.9 * unit() * unit(), case % 2 == 0);
+            // Whole numbers cancel to exact zeros, which the dense code passes over too.
+            let whole = case % 3 == 0;
+            let mut a: Vec<f64> = (0..n * n)
+                .map(|x| match (x / n == x % n, unit() < share) {
+                    (_, true) if whole => (7.0 * unit()).floor() - 3.0,
+                    (true, _) => (0.5 + unit()) * if small { 1e-3 } else { 8.0 },
+                    (_, true) => 2.0 * unit() - 1.0,
+                    _ => [0.0, -0.0][usize::from(unit() < 0.5)],
+                })
+                .collect();
+            if case % 5 == 0 {
+                for _ in 0..n {
+                    let at = (unit() * (n * n) as f64) as usize;
+                    a[at] *= 1.7e308;
+                }
+            }
+            let (mut m, mut d) = (a.clone(), a);
+            let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
+            let mut full = piv.clone();
+            let ok = lu_factor_f64(&mut m, &mut piv, n);
+            assert_eq!(ok, lu_factor_body(&mut d, &mut full, n), "case {case}");
+            if !ok {
+                continue;
+            }
+            assert_eq!(piv[..n], full[..n], "case {case}");
+            assert!(m.iter().zip(&d).all(|(x, y)| alike(x, y)), "case {case}: factors");
+            swaps += piv[..n].iter().enumerate().filter(|(c, &p)| *c != p as usize).count();
+            let mut b: Vec<f64> =
+                (0..n).map(|_| [unit() - 0.5, 0.0, -0.0][(4.0 * unit()) as usize % 3]).collect();
+            if case % 7 == 0 {
+                b[case % n] = f64::INFINITY;
+            }
+            let mut want = b.clone();
+            listed += usize::from(piv[n] != FULL);
+            lu_solve_f64(&m, &piv, n, &mut b);
+            lu_solve_body(&d, &full, n, &mut want);
+            let exact = |x: &f64, y: &f64| x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan();
+            assert!(b.iter().zip(&want).all(|(x, y)| exact(x, y)), "case {case}: {b:?} {want:?}");
+            let finite = want.iter().all(|x| x.is_finite());
+            (solved, broken) = (solved + usize::from(finite), broken + usize::from(!finite));
+        }
+        let counts = [swaps, solved, broken, listed, solved + broken - listed];
+        assert!(counts.iter().all(|&c| c > 50), "{counts:?}");
+    }
+
     /// A skipped row still stores its multiplier, so the factorization keeps the dense
     /// code's sign: `+0` under a negative pivot is stored as `0 / −2 = −0`, exactly as the
     /// row update would have written it. Mutation: skip without storing → `+0` stays.
@@ -1062,7 +1345,7 @@ pub mod tests {
     fn a_skipped_lu_row_keeps_the_dense_multiplier_sign() {
         let n = 2;
         let mut m = vec![-2.0, 1.0, 0.0, 3.0];
-        let mut piv = vec![0.0; n];
+        let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
         assert!(lu_factor_in_place_g(&mut m, &mut piv, n));
         assert_eq!(piv[0], 0.0, "premise: no swap");
         let want = 0.0_f64 / -2.0;
@@ -1078,13 +1361,11 @@ pub mod tests {
     fn lu_does_not_skip_a_zero_against_an_infinite_factor() {
         let n = 2;
         let m = vec![1.0, 0.0, f64::INFINITY, 1.0];
-        let mut piv = vec![0.0; n];
         let mut mm = m.clone();
         // Pivoting would move the inf row up; bypass the factor and solve the unit-lower
         // system directly, as a Rosenbrock stage solve with an overflowed entry does.
-        piv[0] = 0.0;
-        piv[1] = 1.0;
         mm[2] = f64::INFINITY;
+        let piv = unswapped(&mm, n);
         let mut b = vec![0.0, 1.0];
         lu_solve_in_place_g(&mm, &piv, n, &mut b);
         let want = lu_reference_solve_only(&mm, &piv, n, &[0.0, 1.0]);
@@ -1106,12 +1387,31 @@ pub mod tests {
             -1e300, 1e300, 1.5e308, //
             0.0, 0.0, 1e300,
         ];
-        let mut piv = vec![0.0; n];
+        let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
         // Column 2's pivot is then NaN, so the factor rejects; what it wrote must match dense.
         let _ = lu_factor_in_place_g(&mut m, &mut piv, n);
         assert_eq!(piv[..2], [0.0, 1.0], "premise: no swaps");
         assert!(m[5].is_infinite(), "premise: row 1's U entry overflowed: {m:?}");
         assert!(m[8].is_nan(), "the skip hid 1e300 − 0·inf: {m:?}");
+    }
+
+    /// Column 0's updates overflow the two rows below to `−inf` in column 1, whose multiplier is
+    /// then `NaN`: the dense code turns all of row 2 to `NaN` and refuses the matrix at the last
+    /// pivot. Row 1 has a zero in column 2, so passing over it would leave row 2's entry there
+    /// finite. Mutation: go on after a `NaN` multiplier -> the matrix is accepted.
+    #[test]
+    fn a_multiplier_that_is_not_a_number_refuses_the_matrix() {
+        let (n, h) = (3, 1.7e308);
+        let a = [h, h, 0.0, h, -h, 0.0, h, -h, -h];
+        for factor in [lu_factor_f64, lu_factor_body::<f64>] {
+            let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
+            assert!(!factor(&mut a.to_vec(), &mut piv, n));
+            assert_eq!(
+                piv[..2],
+                [0.0, 1.0],
+                "premise: refused at the last pivot or by the multiplier"
+            );
+        }
     }
 
     /// The forward substitution's per-entry skip is guarded by the solved entry: a
@@ -1121,7 +1421,7 @@ pub mod tests {
     fn lu_forward_substitution_does_not_skip_a_zero_against_an_infinite_entry() {
         let n = 2;
         let m = vec![1.0, 0.0, 0.0, 1.0];
-        let piv = vec![0.0, 1.0];
+        let piv = unswapped(&m, n);
         let mut b = vec![f64::INFINITY, 1.0];
         lu_solve_in_place_g(&m, &piv, n, &mut b);
         let want = lu_reference_solve_only(&m, &piv, n, &[f64::INFINITY, 1.0]);
@@ -1136,7 +1436,7 @@ pub mod tests {
     fn lu_back_substitution_does_not_skip_a_zero_against_an_infinite_entry() {
         let n = 2;
         let m = vec![1.0, 0.0, 0.0, 1e-300];
-        let piv = vec![0.0, 1.0];
+        let piv = unswapped(&m, n);
         let mut b = vec![1.0, 1e10];
         lu_solve_in_place_g(&m, &piv, n, &mut b);
         let want = lu_reference_solve_only(&m, &piv, n, &[1.0, 1e10]);
@@ -1273,7 +1573,7 @@ pub mod tests {
         let chain = [2.0, 0.0, 0.0, -1.5, 2.5, 0.0, 0.0, -0.7, 3.0];
         let b = [1.0, -0.0, 0.0, -4.0, -0.0, 7.0, 0.3, 0.0, -0.0];
         for a in [pivoting, chain] {
-            let (mut lu, mut piv) = (a.to_vec(), vec![0.0; 3]);
+            let (mut lu, mut piv) = (a.to_vec(), vec![0.0; lu_piv_len::<f64>(3)]);
             assert!(lu_factor_in_place_g::<f64>(&mut lu, &mut piv, 3));
             let mut rows = b;
             lu_solve_rows(&lu, &piv, 3, &mut rows);
@@ -1302,7 +1602,7 @@ pub mod tests {
         let rhs_set = [[1.0, 2.0, 3.0], [-4.0, 0.5, 7.0], [0.0, 0.0, 1.0]];
 
         let mut lu = a.to_vec();
-        let mut piv = vec![0.0; 3];
+        let mut piv = vec![0.0; lu_piv_len::<f64>(3)];
         assert!(lu_factor_in_place_g::<f64>(&mut lu, &mut piv, 3));
 
         for b in rhs_set {
@@ -1324,8 +1624,40 @@ pub mod tests {
     fn non_finite_matrix_is_rejected() {
         let a = [f64::NAN, 1.0, 1.0, 1.0];
         let mut m = a.to_vec();
-        let mut piv = vec![0.0; 2];
+        let mut piv = vec![0.0; lu_piv_len::<f64>(2)];
         assert!(!lu_factor_in_place_g::<f64>(&mut m, &mut piv, 2));
         assert!(solve_linear_system_g::<f64>(&a, &[1.0, 1.0], 2).is_none());
+    }
+
+    /// An infinite entry is singular wherever it stands, on the diagonal or off it: as a pivot it
+    /// made every solution zero, which a stepper takes for a system at rest. Both eliminations.
+    /// Mutation: a tolerance relative to what the elimination takes off a pivot.
+    #[test]
+    fn an_infinite_entry_is_singular() {
+        let w = [2.0, -0.5, -0.1, -0.3, 3.0, -0.2, -0.4, -0.6, 4.0];
+        for at in 0..9 {
+            for x in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                let mut a = w;
+                a[at] = x;
+                let (mut m, mut piv) = (a, vec![0.0; lu_piv_len::<f64>(3)]);
+                assert!(!lu_factor_in_place_g::<f64>(&mut m, &mut piv, 3), "{a:?}");
+                let mut out = Vec::new();
+                lu_diagonal_host(&a.iter().copied().chain([3.0]).collect::<Vec<_>>(), &mut out);
+                assert_eq!(out[0], 0.0, "{a:?}");
+            }
+            // A state alone in its row and column: no elimination meets the entry.
+            let mut a = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+            a[at] = f64::INFINITY;
+            assert!(solve_linear_system_g(&a, &[1.0; 3], 3).is_none(), "{a:?}");
+        }
+    }
+
+    /// `1 − 1` to rounding is no pivot: the steady state of a state that never leaves came out as
+    /// 1e18 from a tolerance that saw no number near one in its row. Mutation: as above.
+    #[test]
+    fn a_pivot_of_rounding_is_singular() {
+        for a in [[1.1e-16, 0.0, 0.7, 0.4], [0.7, 0.4, 1.1e-16, 0.0], [0.4, 0.7, 0.0, 1.1e-16]] {
+            assert!(solve_linear_system_g(&a, &[1.0, 1.0], 2).is_none(), "{a:?}");
+        }
     }
 }

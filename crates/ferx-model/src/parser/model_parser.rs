@@ -15956,6 +15956,16 @@ pub fn build_y_output_fn(
     // post-integration).
     let n_cov = cov_names.len();
     let cov_names_for_fn = cov_names.clone();
+    // The individual parameters the readout names (variable, pk slot): it runs per observation,
+    // and the others would be copied for nothing.
+    let read_slots: Vec<(usize, usize)> = indiv_to_pk
+        .iter()
+        .enumerate()
+        .map(|(i, &pk_slot)| (n_states + i, pk_slot))
+        .filter(|&(var, _)| {
+            bc.ops.iter().any(|op| matches!(op, Op::PushVar(v) if *v as usize == var))
+        })
+        .collect();
 
     let out_fn: crate::ode::OdeOutputFn = Box::new(
         move |state: &[f64],
@@ -15978,9 +15988,9 @@ pub fn build_y_output_fn(
 
                 // Indiv params from pk_params_flat via the pre-computed slot
                 // plan; OOB slots leave the var at 0.0.
-                for (i, &pk_slot) in indiv_to_pk.iter().enumerate() {
+                for &(var, pk_slot) in &read_slots {
                     if let (Some(dst), Some(&val)) =
-                        (scratch.y_vars.get_mut(n_states + i), pk_params_flat.get(pk_slot))
+                        (scratch.y_vars.get_mut(var), pk_params_flat.get(pk_slot))
                     {
                         *dst = val;
                     }
@@ -18403,6 +18413,20 @@ pub fn build_ode_spec(
     )
 }
 
+/// The state the compiled `init(...)` directives `progs` set at `params`, every other state 0.
+fn init_states<T: crate::sens::num::vm::VmNum>(
+    progs: &[(usize, OdeOutputProgram)], params: &[T], n_states: usize,
+) -> Vec<T> {
+    let zeros = vec![T::from_f64(0.0); n_states];
+    let empty = HashMap::new();
+    let (mut vars, mut stack) = (Vec::new(), Vec::new());
+    let mut out = zeros.clone();
+    for (idx, prog) in progs {
+        out[*idx] = prog.eval_output_g(&zeros, params, &[], &[], &empty, &mut vars, &mut stack);
+    }
+    out
+}
+
 /// [`build_ode_spec`]; with `switches`, the switch program of a model whose moving switches
 /// they are (`ode_switch::instrument`), `state_names` already extended by their hidden states.
 pub fn build_ode_spec_with(
@@ -19179,7 +19203,7 @@ pub fn build_ode_spec_with(
     // empty snapshot). The mixture index (`MIXNUM`) reads the class being evaluated from
     // its thread-local (`Op::PushMixNum`), as the closure does. `None` when an init reads a
     // name the layout does not bind.
-    let init_program: Option<Vec<(usize, OdeOutputProgram)>> = (!init_specs.is_empty())
+    let init_program = (!init_specs.is_empty())
         .then(|| {
             let mut var_idx: HashMap<String, usize> = HashMap::new();
             for (i, n) in state_names.iter().enumerate() {
@@ -19234,7 +19258,8 @@ pub fn build_ode_spec_with(
                 })
                 .collect::<Option<Vec<_>>>()
         })
-        .flatten();
+        .flatten()
+        .map(std::sync::Arc::new);
     // A bare `TIME` reads the model-time thread-local (`Op::PushTime`, #610), which is an
     // `f64`; the time slot holds the same clock. Reading the slot instead lets a dual
     // evaluation carry a time offset (`OdeRhsProgram::eval_rhs_g`'s `dt`) through every
@@ -19527,7 +19552,12 @@ pub fn build_ode_spec_with(
         let indiv_slots: Vec<usize> = indiv_param_slots.to_vec();
         let states = state_names.to_vec();
         let specs = init_specs;
+        let program = rhs_program.init_program.clone();
         Some(Box::new(move |params: &[f64]| -> Vec<f64> {
+            // Runs at every prediction: the compiled form, without a map of names.
+            if let Some(progs) = &program {
+                return init_states(progs, params, n);
+            }
             let mut vars: HashMap<String, f64> = HashMap::new();
             for name in &states {
                 vars.insert(name.clone(), 0.0);
@@ -34074,7 +34104,7 @@ pub struct OdeRhsProgram {
     /// Each `init(state) = …` as `(state, program)`, evaluable over any dual type — the
     /// exact initial state a dual walk seeds (`None`: no init, or one the compiled form
     /// cannot express). Recorded here for the same reason as `init_indiv_reads`.
-    init_program: Option<Vec<(usize, OdeOutputProgram)>>,
+    init_program: Option<std::sync::Arc<Vec<(usize, OdeOutputProgram)>>>,
     /// Which per-call binding work this program needs (#1523).
     pub(crate) binding: RhsBindingPlan,
     /// Address of the `f64` closure built alongside this program (`OdeSpec::rhs`), `0` when
@@ -34363,15 +34393,7 @@ impl OdeRhsProgram {
     pub(crate) fn init_state_g<T: crate::sens::num::vm::VmNum>(
         &self, params: &[T], n_states: usize,
     ) -> Option<Vec<T>> {
-        let progs = self.init_program.as_ref()?;
-        let zeros = vec![T::from_f64(0.0); n_states];
-        let empty = HashMap::new();
-        let (mut vars, mut stack) = (Vec::new(), Vec::new());
-        let mut out = zeros.clone();
-        for (idx, prog) in progs {
-            out[*idx] = prog.eval_output_g(&zeros, params, &[], &[], &empty, &mut vars, &mut stack);
-        }
-        Some(out)
+        Some(init_states(self.init_program.as_ref()?, params, n_states))
     }
 
     /// Whether every `init(...)` directive compiled ([`Self::init_state_g`] serves it).

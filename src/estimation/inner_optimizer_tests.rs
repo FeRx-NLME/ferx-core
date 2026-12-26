@@ -7499,6 +7499,51 @@ fn kept_walks_hold_the_mode_on_either_side_of_a_tie() {
     assert_eq!(kept.held(&[3.0]), Some(2.0), "`held` reads the tie slot");
 }
 
+/// A point walked before is not integrated again, unless its walk kept an unfinished segment or a
+/// clamped step, or abandoned a timeline: the finite-difference gradient decides on the first two
+/// and the fit reports the third, so each is met at every pass. Mutations: hold every walk, or
+/// those of any one of the three -> its case fails; hold none -> the first; drop the
+/// bound -> the length; hold a linear model's -> the last assert.
+#[test]
+fn a_clean_walk_is_held_and_an_unfinished_one_is_not() {
+    use crate::ode::solver::{record_to_stats_sink, with_solver_stats, OdeSolverStats};
+    let parse = |f: &str| {
+        crate::parser::model_parser::parse_model_file(std::path::Path::new(f)).expect("parses")
+    };
+    let [model, linear] = ["examples/mm_oral.ferx", "examples/two_cpt_iv_ode.ferx"].map(parse);
+    let clean = OdeSolverStats::default();
+    let unfinished = OdeSolverStats { unfinished_segments: 1, ..clean };
+    let clamped = OdeSolverStats { min_step_clamped_steps: 1, ..clean };
+    let abandoned = OdeSolverStats { abandoned_non_finite_timeline: 1, ..clean };
+    for (stats, runs) in [(clean, 1), (unfinished, 2), (clamped, 2), (abandoned, 2)] {
+        let (walked, n) = (Walked::default(), std::cell::Cell::new(0));
+        let at = |e: f64| {
+            with_solver_stats(|| {
+                walked.or_walk(&model, &[e], || {
+                    n.set(n.get() + 1);
+                    record_to_stats_sink(&stats);
+                    3.0 + e
+                })
+            })
+        };
+        let (first, again) = (at(0.0), at(0.0));
+        assert_eq!((first.0, again.0, n.get()), (3.0, 3.0, runs));
+        assert_eq!(again.1.kept_unfinished_segments(), stats.kept_unfinished_segments());
+        assert_eq!(again.1.kept_clamped_steps(), stats.kept_clamped_steps());
+        assert_eq!(again.1.abandoned_non_finite_timeline, stats.abandoned_non_finite_timeline);
+        at(-0.0);
+        assert_eq!(n.get(), runs + 1, "another point, to the bit");
+    }
+    let walked = Walked::default();
+    for i in 0..Walked::MAX + 5 {
+        assert_eq!(walked.or_walk(&model, &[i as f64], || i as f64), i as f64);
+    }
+    assert_eq!(walked.0.borrow().len(), Walked::MAX);
+    let walked = Walked::default();
+    walked.or_walk(&linear, &[0.0], || 1.0);
+    assert!(walked.0.borrow().is_empty(), "an exact linear value drives no solver");
+}
+
 /// A subject with no observations (doses only) has a prior-only inner problem and no data term
 /// to differentiate: it is not a finite-difference subject, and the warning must not count it
 /// (reported on #2939's benchmark: "N of M subjects use finite-difference inner gradients" with N

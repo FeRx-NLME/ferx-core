@@ -128,9 +128,37 @@ pub struct OdeAutoSwitchState {
     accepted_since_probe: usize,
     pub rk_stiff: usize,
     rk_nonstiff: usize,
+    /// The state is one solve's own, not carried on to the next ([`Self::of_one_solve`]).
+    one_solve: bool,
+    /// The solve ends once its last `saveat` time is saved, short of the span's end.
+    ends_at_last_save: bool,
 }
 
 impl OdeAutoSwitchState {
+    /// For a solve with a detector of its own (the EKF's mean from one record to the next),
+    /// on every path: a recorded plan shares one state among its segments, and keeps such a
+    /// call apart from it.
+    ///
+    /// With `ends_at_last_save` the caller reads nothing after the last `saveat` time. The
+    /// span still sets the first step, so the steps taken are those of the full solve. A stiff
+    /// attempt under `auto` runs to the end all the same: the guard judges the whole of it
+    /// (`integrate_resolved_g_inner`), and so does a run of plain attempts on a registered
+    /// native right-hand side, which no such caller has.
+    pub(crate) fn of_one_solve(ends_at_last_save: bool) -> Self {
+        Self { one_solve: true, ends_at_last_save, ..Self::default() }
+    }
+
+    /// Whether this is the state of [`Self::of_one_solve`].
+    pub(crate) fn is_of_one_solve(&self) -> bool {
+        self.one_solve
+    }
+
+    /// Whether a solve of `opts` on the stepper `method` may end at its last `saveat` time.
+    fn may_end_early(&self, opts: &OdeSolverOptions, method: OdeMethod) -> bool {
+        self.ends_at_last_save
+            && (opts.method != OdeMethod::Auto || method == OdeMethod::EXPLICIT_FALLBACK)
+    }
+
     pub fn observe_rk45(&mut self, indicator: f64) -> bool {
         if !indicator.is_nan() && indicator > RK45_STIFFNESS_THRESHOLD {
             self.rk_stiff += 1;
@@ -1334,6 +1362,8 @@ impl<T: PkNum> Switches<'_, '_, T> {
         opts: &OdeSolverOptions,
     ) -> f64 {
         if let Some(h) = &self.hook {
+            // The attempt this one replaces leaves no trace (#3065).
+            stepper.on_reject();
             h.force(Some((k, pos)));
             let e = stepper.attempt(self.rhs, u, self.params, t, dt, opts);
             h.force(None);
@@ -1427,6 +1457,11 @@ impl<'a> Carried<'a> {
     pub fn at(&self, j: usize) -> f64 {
         self.v[j * self.s]
     }
+    /// The first `B` blocks of `n` numbers, where they are contiguous (values alone).
+    #[inline(always)]
+    fn blocks<const B: usize>(&self, n: usize) -> Option<[&'a [f64]; B]> {
+        (self.s == 1).then(|| std::array::from_fn(|b| &self.v[b * n..(b + 1) * n]))
+    }
 }
 
 /// What the driver reads off a [`StepBody`]'s carried state — the error norm, `u_new`, the
@@ -1463,9 +1498,13 @@ impl CarriedLayout {
     /// The error norm of the last attempt, on values (`∞` for an unusable one).
     pub fn err(&self, c: Carried<'_>, u: &[f64], dt: f64, opts: &OdeSolverOptions) -> f64 {
         match *self {
-            CarriedLayout::Rk45 { n } => {
-                rk45_err_norm(n, |b, i| c.at(b * n + i), |i| u[i], dt, opts)
-            }
+            CarriedLayout::Rk45 { n } => match c.blocks::<9>(n) {
+                Some(k) => {
+                    let u = &u[..n];
+                    rk45_err_norm(n, |b, i| k[b][i], |i| u[i], dt, opts)
+                }
+                None => rk45_err_norm(n, |b, i| c.at(b * n + i), |i| u[i], dt, opts),
+            },
             CarriedLayout::Erk { n, tab, .. } => {
                 let un = self.u_new_at();
                 super::explicit_rk::erk_err_norm(
@@ -1535,10 +1574,44 @@ impl CarriedLayout {
             }
         }
     }
+    /// Which entries of the carried state (`c` of them, over `n` states) the driver reads after an
+    /// attempt, and which of those the continuous extension does: the reads whose derivatives
+    /// count. By running them with one block of `n` entries `NaN` at a time.
+    pub fn reads(&self, n: usize, c: usize) -> (Vec<bool>, Vec<bool>) {
+        // A Rosenbrock attempt's verdict, which no block's values stand for.
+        let flag = match *self {
+            CarriedLayout::Ros { n, method } => super::rosenbrock::ros_usable_at(n, method),
+            _ => c,
+        };
+        let base: Vec<f64> =
+            (0..c).map(|j| if j == flag { 1.0 } else { 1.0 + 0.37 * j as f64 }).collect();
+        let u = vec![1.0; n];
+        let opts = OdeSolverOptions::default();
+        let un = self.u_new_at();
+        let has_stiffness = self.stiffness(Carried::new(&base, 1), 1.0).is_some();
+        let (mut values, mut dense) = (vec![true; c], vec![false; c]);
+        for b in 0..c / n {
+            let mut v = base.clone();
+            v[b * n..(b + 1) * n].fill(f64::NAN);
+            let at = Carried::new(&v, 1);
+            let d = self.interp(at, 0.37, 1.0, 1.0, 0).is_nan();
+            let read = d
+                || b * n == un
+                || (b * n..(b + 1) * n).contains(&flag)
+                || self.err(at, &u, 1.0, &opts).is_nan()
+                || self.stiffness(at, 1.0).map_or(has_stiffness, f64::is_nan);
+            values[b * n..(b + 1) * n].fill(read);
+            dense[b * n..(b + 1) * n].fill(d);
+        }
+        (values, dense)
+    }
     /// [`Stepper::stiffness_indicator`].
     pub fn stiffness(&self, c: Carried<'_>, dt: f64) -> Option<f64> {
         match *self {
-            CarriedLayout::Rk45 { n } => rk45_stiffness(n, |b, i| c.at(b * n + i), dt),
+            CarriedLayout::Rk45 { n } => match c.blocks::<9>(n) {
+                Some(k) => rk45_stiffness(n, |b, i| k[b][i], dt),
+                None => rk45_stiffness(n, |b, i| c.at(b * n + i), dt),
+            },
             CarriedLayout::Erk { .. } | CarriedLayout::Ros { .. } => None,
         }
     }
@@ -2616,6 +2689,9 @@ pub fn integrate_dense_g<T: PkNum>(
                 results.push(SolPointG { t: saveat[save_idx], u: u.clone() });
                 save_idx += 1;
             }
+            if save_idx >= saveat.len() && auto_state.may_end_early(opts, method) {
+                break;
+            }
 
             if nonfinite_min_step {
                 consecutive_min_step_clamps += 1;
@@ -2731,7 +2807,9 @@ pub fn integrate_dense_g<T: PkNum>(
     // A segment that stopped short with a non-finite component in its carried state diverged
     // (#1539). Read by value only, like every other driver decision, so the `f64` and dual
     // solves agree on it.
-    let unfinished = t < tf - 1e-15;
+    // A solve that ended at its last `saveat` time finished what was asked of it.
+    let ended = save_idx >= saveat.len() && auto_state.may_end_early(opts, method);
+    let unfinished = t < tf - 1e-15 && !ended;
     let diverged = unfinished && u.iter().any(|v| !v.plain().is_finite());
     // Written once here rather than inside `record`, which cannot see which stepper is active.
     if let Some(s) = stats.as_deref_mut() {
