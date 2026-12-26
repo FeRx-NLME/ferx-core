@@ -14767,6 +14767,8 @@ fn a_fd_fits_fallback_warning_is_about_its_restart() {
         crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
             .expect("prepares");
     let (mut model, mut pop) = (prep.parsed.model, prep.population);
+    // A dose no other test has: the seam matches a subject by content, for the whole process.
+    pop.subjects[0].doses = vec![DoseEvent::new(0.0, 100.5, 1, 100.0, false, 0.0)];
     pop.subjects[0].id = "DECLINES_IN_THE_RESTART".into();
     crate::parser::model_parser::rhs_regcode::kernel_jit::fail_plans_of(&pop.subjects[0]);
     let opts = FitOptions {
