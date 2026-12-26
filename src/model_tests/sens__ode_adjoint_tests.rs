@@ -17330,13 +17330,12 @@ fn cov_hessian_with<R: Send>(
     })
 }
 
-/// The chain ODE (a linear system: its plan runs matrix exponentials as matrix calls) at
+/// The chain ODE (a linear system: its plan runs one linear call per segment) at
 /// `q = 3`, `5` and `6`, Laplace, through the structured and the recorded kernel: the contracted
-/// covariance Hessian against the dense `Q` lanes. Not at `q = 4`: that fixture is ill-conditioned
+/// covariance Hessian against the dense `Q` lanes and against a reverse per direction. Not at `q = 4`: that fixture is ill-conditioned
 /// at its one dose (the test below).
 #[test]
 fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
-    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::MAT_ROWS_OFF;
     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
         COV_CONTRACTED, COV_CONTRACT_OFF,
     };
@@ -17348,14 +17347,13 @@ fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
         let s = subject(&m, doses(), &TIMES, &vec![0.05; q]);
         for struct_off in [false, true] {
             let obj = Objective::Agq { n_agq: 1, exact: true };
-            let run = |off: bool, mat_off: bool, rpd: bool| {
+            let run = |off: bool, rpd: bool| {
                 cov_hessian_with(
                     &m,
                     &s,
                     obj,
                     &|| {
                         COV_CONTRACT_OFF.with(|c| c.set(off));
-                        MAT_ROWS_OFF.with(|c| c.set(mat_off));
                         REVERSE_PER_DIRECTION.with(|c| c.set(rpd));
                         STRUCT_OFF.with(|c| c.set(struct_off));
                         COV_CONTRACTED.with(|c| c.set(0));
@@ -17363,16 +17361,13 @@ fn contracted_cov_hessian_matches_the_dense_q_route_on_the_ode_chain() {
                     &|| COV_CONTRACTED.with(std::cell::Cell::get),
                 )
             };
-            let (h, n) = run(false, false, false);
-            let (h_dense, n_dense) = run(true, false, false);
-            let (h_m, _) = run(false, true, false);
-            let (h_dm, _) = run(true, true, false);
-            let (h_rpd, _) = run(false, false, true);
+            let (h, n) = run(false, false);
+            let (h_dense, n_dense) = run(true, false);
+            let (h_rpd, _) = run(false, true);
             let g = |a: &DMatrix<f64>, b: &DMatrix<f64>| rel_gap(a.as_slice(), b.as_slice());
             eprintln!(
-                "chain q{q} struct_off {struct_off}: {n} contracted; c/d {:.2e} c/cm {:.2e} d/dm {:.2e} cm/dm {:.2e} rpd: c {:.2e} d {:.2e} cm {:.2e} dm {:.2e}",
-                g(&h, &h_dense), g(&h, &h_m), g(&h_dense, &h_dm), g(&h_m, &h_dm),
-                g(&h, &h_rpd), g(&h_dense, &h_rpd), g(&h_m, &h_rpd), g(&h_dm, &h_rpd)
+                "chain q{q} struct_off {struct_off}: {n} contracted; vs dense {:.2e}, vs a reverse per direction {:.2e}",
+                g(&h, &h_dense), g(&h, &h_rpd)
             );
             let gap = g(&h, &h_dense).max(g(&h, &h_rpd));
             assert_eq!((n, n_dense), (1, 0), "q {q}: which route served");
@@ -17493,34 +17488,23 @@ fn the_directional_rows_forward_is_read_off_the_kept_second_order_one() {
     }
 }
 
-/// A rows forward and reverse run each matrix call once at every seed's tangent block
-/// (`MAT_ROWS_CALLS`) instead of once per seed at one tangent (`MAT_ROWS_OFF`): the same
-/// covariance Hessian (Gauss–Newton anchor and exact anchor on the chain ODE, whose plan is
-/// matrix calls) to rounding.
+/// A rows forward and reverse run each linear call once, along every seed's tangents: the same
+/// covariance Hessian as a reverse per direction (`REVERSE_PER_DIRECTION`), whose passes carry
+/// one seed each through the call, at both anchors.
 #[test]
-fn matrix_calls_carry_every_seed_of_a_rows_pass_at_once() {
-    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::{MAT_ROWS_CALLS, MAT_ROWS_OFF};
+fn a_linear_call_carries_every_seed_of_a_rows_pass() {
+    use ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION;
     let doses = || vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
     let m = tight(parse_model_string(&chain_q(5)).unwrap());
     let s = subject(&m, doses(), &TIMES, &vec![0.05; 5]);
     for exact in [false, true] {
         let obj = Objective::Agq { n_agq: 1, exact };
-        let run = |off: bool| {
-            cov_hessian_with(
-                &m,
-                &s,
-                obj,
-                &|| {
-                    MAT_ROWS_OFF.with(|c| c.set(off));
-                    MAT_ROWS_CALLS.with(|c| c.set(0));
-                },
-                &|| MAT_ROWS_CALLS.with(std::cell::Cell::get),
-            )
+        let run = |per: bool| {
+            cov_hessian_with(&m, &s, obj, &|| REVERSE_PER_DIRECTION.with(|c| c.set(per)), &|| ())
         };
-        let ((h, n), (h_off, n_off)) = (run(false), run(true));
-        let gap = rel_gap(h.as_slice(), h_off.as_slice());
-        eprintln!("matrix rows, exact {exact}: {n} calls at once, gap {gap:.2e}");
-        assert!(n > 0 && n_off == 0, "exact {exact}: {n} / {n_off} matrix calls at once");
+        let ((h, ()), (h_per, ())) = (run(false), run(true));
+        let gap = rel_gap(h.as_slice(), h_per.as_slice());
+        eprintln!("linear rows, exact {exact}: gap {gap:.2e}");
         assert!(gap < 1e-12, "exact {exact}: {gap:.2e}");
     }
 }
@@ -17847,14 +17831,13 @@ fn bench_contracted_routes() {
 
 /// Per-subject covariance Hessian wall time, three ways called in turn so load hits each alike:
 /// the exact anchor with its `Q` contracted (production), the exact anchor on the dense `Q`
-/// lanes as before the contraction (`COV_CONTRACT_OFF`, `COV_SPLIT_OFF`, `MAT_ROWS_OFF`), and
+/// lanes as before the contraction (`COV_CONTRACT_OFF`, `COV_SPLIT_OFF`), and
 /// the Gauss-Newton anchor, which forms no `Q` (a floor for any contraction). Opt in as
 /// `bench_contracted_routes`; `BENCH_ONLY` filters the fixtures, `BENCH_VARIANT=0|1|2` runs one
 /// way only (for a process's peak RSS).
 #[test]
 #[ignore = "timing harness"]
 fn bench_cov_hessian_q_share() {
-    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::MAT_ROWS_OFF;
     use ferx_model::sens::ode_provider::adjoint::hessian::basis::COV_CONTRACT_OFF;
     use ferx_model::sens::ode_provider::adjoint::hessian::COV_SPLIT_OFF;
     let reps: usize = std::env::var("BENCH_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
@@ -17873,13 +17856,11 @@ fn bench_cov_hessian_q_share() {
             let dense = v == 1;
             COV_CONTRACT_OFF.with(|c| c.set(dense));
             COV_SPLIT_OFF.with(|c| c.set(dense));
-            MAT_ROWS_OFF.with(|c| c.set(dense));
             let objective = Objective::Agq { n_agq: 1, exact: v < 2 };
             let h = subject_adjoint_cov_hessian(&m, &s, &params, &x, eta.as_slice(), objective)
                 .expect("in scope");
             COV_CONTRACT_OFF.with(|c| c.set(false));
             COV_SPLIT_OFF.with(|c| c.set(false));
-            MAT_ROWS_OFF.with(|c| c.set(false));
             h
         };
         let vs: Vec<usize> = match variant {

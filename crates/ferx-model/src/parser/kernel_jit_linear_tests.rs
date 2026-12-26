@@ -405,3 +405,29 @@ fn a_call_without_an_exponential_declines() {
         assert_eq!(flow(a, b, x, h), None, "{a} {b} {x} {h}");
     }
 }
+
+/// A kept forward mapped to fewer lanes reverses as the wider one does at those lanes, with a
+/// forcing and moving gaps, whose generators the reverse reads too.
+/// Mutation: `Store::map` keeps no generators (it did: every projected rows pass of a linear
+/// model panicked).
+#[test]
+fn a_mapped_forward_reverses_as_the_wider_one() {
+    let mut seed = 0x51ED_270B;
+    let (hi, lo) = (SECOND.lanes(), FIRST.lanes());
+    for c in 0..12 {
+        let k = case(&mut seed, 2 + c % 4, c % 2 == 0, c % 3 != 0, hi);
+        let (store, xs) = k.forward(SECOND, &k.inputs);
+        let narrow = |v: &[f64]| compact(v, hi, lo);
+        let (x, xs) = (narrow(&k.inputs), narrow(&xs));
+        let ob: Vec<f64> = (0..xs.len()).map(|_| next(&mut seed) - 0.5).collect();
+        let back = |store: &Store| {
+            let mut ib = vec![0.0; x.len()];
+            let (sw, mut bk) = ([Sweep::Reverse], Back::default());
+            assert!(k.spec.run_rev(FIRST, &sw, store, &mut bk, 0, &x, &xs, &ob, &mut ib));
+            ib
+        };
+        let (want, got) = (back(&store), back(&store.map(lo, &narrow)));
+        assert!(want.iter().any(|v| *v != 0.0));
+        assert!(want.iter().zip(&got).all(|(a, b)| a == b), "case {c}");
+    }
+}

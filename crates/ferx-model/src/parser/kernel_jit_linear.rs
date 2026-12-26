@@ -578,7 +578,18 @@ impl Store {
     pub fn map(&self, l: usize, f: &impl Fn(&[f64]) -> Vec<f64>) -> Store {
         let all = full(l);
         Store {
-            gens: Vec::new(),
+            // The reverse of a forcing or of a moving gap reads its generator.
+            gens: self
+                .gens
+                .iter()
+                .map(|g| Gen {
+                    slots: g.slots.clone(),
+                    sys: g.sys.clone(),
+                    m: f(&g.m),
+                    live: all.clone(),
+                    ..*g
+                })
+                .collect(),
             fams: self
                 .fams
                 .iter()
