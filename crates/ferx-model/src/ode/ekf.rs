@@ -3902,4 +3902,99 @@ pub mod tests {
         assert!(replay.attempted_steps > 0, "the replay's steps are counted");
         assert!(replay.attempted_steps <= bound, "replay: {} steps", replay.attempted_steps);
     }
+
+    /// Under `auto` each mean solve has a stiffness detector of its own, on the recorded plan's
+    /// replay as on the `f64` filter, so the plan's values are the filter's bit for bit. The
+    /// case sits where that decides the stepper: an absorption rate of 25 /h, below the entry
+    /// probe's threshold of 30, on which rk45 runs at its stability limit for a few steps of
+    /// every leg. No leg alone ratifies a stiff verdict; a detector carried from leg to leg
+    /// does, and switches the replay to a stiff stepper that the value path never takes (the
+    /// fit's gradient and its objective then follow different trajectories). Two layouts: four
+    /// dose segments of hourly records, where the legs end at a record; and a dose every three
+    /// hours with one record between, where half the legs run to the segment's end.
+    ///
+    /// Measured: the replay equals the filter (difference 0). Mutations: the plan's calls
+    /// sharing one detector differs by up to 2.9e-9 (relative) on the first layout; only the
+    /// calls that end early having their own differs by 4.5e-12 on the second.
+    #[test]
+    fn a_replayed_filter_does_not_carry_the_stiffness_detector_between_legs() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        use crate::sens::num::vm::Layout;
+        let model = crate::parser::model_parser::parse_model_string(
+            &MM_SDE
+                .replace("theta TVKA(1.0, 0.1, 10.0)", "theta TVKA(25.0, 0.1, 100.0)")
+                .replace("VMAX * central / (KM + central)", "0.017 * central"),
+        )
+        .expect("parses");
+        let ode = model.ode_spec.as_ref().unwrap();
+        let rhs = ProgramRhs(ode.rhs_program.as_ref().unwrap());
+        let p = &model.default_params;
+        let pk = (model.pk_param_fn)(&p.theta, &[0.0], &Default::default(), 0.0).values.to_vec();
+        let v = model.pk_indices[model.indiv_param_names.iter().position(|n| n == "V").unwrap()];
+        let opts = OdeSolverOptions::default();
+        for (label, n_doses, ii, n_obs, at) in
+            [("legs to a record", 4, 12.0, 48, 0.5), ("legs to the segment end", 24, 3.0, 24, 0.25)]
+        {
+            let doses: Vec<DoseEvent> = (0..n_doses)
+                .map(|i| DoseEvent::new(f64::from(i) * ii, 100.0, 1, 0.0, false, 0.0))
+                .collect();
+            let gap = f64::from(n_doses) * ii / f64::from(n_obs);
+            let obs: Vec<f64> = (0..n_obs).map(|i| (f64::from(i) + at) * gap).collect();
+            let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
+            let want = solve_ekf_g::<f64, _>(
+                &rhs,
+                2,
+                1,
+                &[0.0, 0.05],
+                &pk,
+                &vec![1.0; doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &r,
+                &|_, f| Some(1.1 * f),
+                opts,
+            );
+
+            let _rec = kj::begin();
+            let leaf = kj::Tr::theta(0, pk[v]);
+            let mut params: Vec<kj::Tr> = pk.iter().map(|&x| kj::Tr::from_f64(x)).collect();
+            params[v] = leaf;
+            let rt = |_: usize, f: kj::Tr| kj::Tr::from_f64(0.01) * f * f + kj::Tr::from_f64(1e-3);
+            let traced = solve_ekf_g::<kj::Tr, _>(
+                &rhs,
+                2,
+                1,
+                &[kj::Tr::from_f64(0.0), kj::Tr::from_f64(0.05)],
+                &params,
+                &vec![kj::Tr::from_f64(1.0); doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &rt,
+                &|_, f| Some(kj::Tr::from_f64(1.1) * f),
+                opts,
+            );
+            let regs: Vec<u32> =
+                traced.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
+            let rec = kj::end(Some(regs)).expect("the filter records");
+            let plan = rec.plan(Layout::F64, 0, 1).expect("plans");
+            let mut out = vec![0.0; 2 * obs.len() + 1];
+            let fwd = plan.forward_layout(Layout::F64, &[], &[pk[v]], &mut out);
+            assert!(fwd.is_some(), "{label}: forward");
+            assert_eq!(out[2 * obs.len()], 1.0, "{label}: guards hold at the recording point");
+            let mut worst: f64 = 0.0;
+            for (got, p) in out.chunks_exact(2).zip(&want) {
+                for (g, w) in [(got[0], p.ipred), (got[1], p.p_obs)] {
+                    assert!(g.is_finite() && w.is_finite(), "{label}");
+                    let d = (g - w).abs() / w.abs().max(1e-3);
+                    worst = worst.max(d); // nan-ok: operands asserted finite
+                }
+            }
+            eprintln!("{label}: replay against the f64 filter, worst relative {worst:e}");
+            assert!(worst == 0.0, "{label}: worst {worst:e}");
+        }
+    }
 }
