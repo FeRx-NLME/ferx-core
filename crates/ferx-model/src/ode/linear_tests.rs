@@ -948,7 +948,7 @@ mod pre_expm {
         // Solve (V − U)·R = (V + U), one column at a time against one factorization.
         let mut q: Vec<T> = v.iter().zip(&u).map(|(&vi, &ui)| vi - ui).collect();
         let p: Vec<T> = v.iter().zip(&u).map(|(&vi, &ui)| vi + ui).collect();
-        let mut piv = vec![T::from_f64(0.0); n];
+        let mut piv = vec![T::from_f64(0.0); crate::sens::linsolve::lu_piv_len::<T>(n)];
         if !lu_factor_in_place_g(&mut q, &mut piv, n) {
             return None;
         }
