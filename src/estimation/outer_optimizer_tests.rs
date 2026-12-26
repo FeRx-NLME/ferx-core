@@ -14199,24 +14199,26 @@ fn unprofiled_verify_applies_to_foce_gradient_fits_only() {
     assert!(unprofiled_verify_applies(A::Mma, false, true));
 }
 
-/// A verification leg takes the reconverged gradient exactly where the fit's own is the
-/// fixed-EBE one, whatever interval the user set. The negatives keep the user's interval: an
+/// A verification leg changes the gradient exactly where the fit's own is the fixed-EBE one,
+/// whatever interval the user set: to the exact one when only `gradient = fd` keeps the model
+/// from it (#3721), else to the reconverged one. The negatives keep the user's interval: an
 /// exact gradient, which an interval of 1 would replace by finite differences, and a model
 /// whose FD gradient already reconverges (IOV; a TTE endpoint, #1778).
 #[test]
-fn a_verification_leg_reconverges_only_a_fixed_ebe_gradient() {
+fn a_verification_leg_replaces_only_a_fixed_ebe_gradient() {
     let read = |name: &str| {
         std::fs::read_to_string(format!("examples/{name}.ferx")).expect("the example reads")
     };
+    // (the leg's interval, whether it runs on the exact gradient's pool)
     let interval = |src: &str, fd: bool, user: usize| {
         let mut model = crate::parser::model_parser::parse_model_string(src).expect("parses");
         if fd {
             model.gradient_method = crate::types::GradientMethod::Fd;
         }
         let options = FitOptions { reconverge_gradient_interval: user, ..FitOptions::default() };
-        let leg = verify_leg_options(&model, &options);
-        assert_eq!(leg.inner_tol, UNPROFILED_VERIFY_INNER_TOL);
-        leg.reconverge_gradient_interval
+        let leg = VerifyLegSetup::new(&model, &options);
+        assert_eq!(leg.options.inner_tol, UNPROFILED_VERIFY_INNER_TOL);
+        (leg.options.reconverge_gradient_interval, leg.pool.is_some())
     };
     let closed_form = read("one_cpt_infusion");
     let iov = read("warfarin_iov");
@@ -14231,13 +14233,14 @@ fn a_verification_leg_reconverges_only_a_fixed_ebe_gradient() {
         .replace("proportional(PROP_ERR)", "combined(PROP_ERR, ADD_ERR)");
     assert_ne!(sde, sde_dense, "fixture moved");
     for user in [0, 10] {
-        assert_eq!(interval(&closed_form, true, user), 1, "gradient = fd");
-        assert_eq!(interval(&sde_dense, false, user), 1, "outside the adjoint");
-        assert_eq!(interval(&closed_form, false, user), user, "exact");
-        assert_eq!(interval(&sde, false, user), user, "SDE inside the adjoint");
-        assert_eq!(interval(&iov, true, user), user, "IOV");
+        assert_eq!(interval(&closed_form, true, user), (0, true), "gradient = fd");
+        assert_eq!(interval(&sde_dense, false, user), (1, false), "outside the adjoint");
+        assert_eq!(interval(&sde_dense, true, user), (1, false), "outside it, and fd");
+        assert_eq!(interval(&closed_form, false, user), (user, false), "exact");
+        assert_eq!(interval(&sde, false, user), (user, false), "SDE inside the adjoint");
+        assert_eq!(interval(&iov, true, user), (user, false), "IOV");
         #[cfg(feature = "survival")]
-        assert_eq!(interval(&read("tte_exponential"), true, user), user, "TTE");
+        assert_eq!(interval(&read("tte_exponential"), true, user), (user, false), "TTE");
     }
     // Neither of these holds the EBEs fixed, so MMA gets no leg on them: a user interval of 1
     // reconverges every gradient already, and a mixture's finite differences re-solve every
@@ -14371,6 +14374,9 @@ fn a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr() {
 
 /// Fit `examples/{name}` under `gradient = fd` from its initial θ times `scale`: converged only
 /// within 0.01 of the exact gradient's optimum.
+///
+/// The leg takes the reconverged gradient, as on a model without an exact one: on the exact
+/// one these fits reach the optimum (`a_leg_on_the_exact_gradient_reaches_the_optimum`).
 fn converges_only_at_the_optimum(
     name: &str, scale: [f64; 4], optimizer: Optimizer, fd_maxiter: Option<usize>,
 ) {
@@ -14393,7 +14399,11 @@ fn converges_only_at_the_optimum(
             outer_maxiter: Option::unwrap_or(maxiter, file.outer_maxiter),
             ..file
         };
-        with_verify_leg(true, || optimize_population(&model, &prep.population, &init, &opts))
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(true));
+        let r =
+            with_verify_leg(true, || optimize_population(&model, &prep.population, &init, &opts));
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(false));
+        r
     };
     let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, None);
     assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
@@ -14404,6 +14414,51 @@ fn converges_only_at_the_optimum(
     // A capped fit can spend its budget before a leg.
     assert!(fd_maxiter.is_some() || !legs.is_empty(), "{name}: fixture runs a leg");
     assert!(!fd.converged || above < 1e-2, "{name}: converged {above:+.4} above the optimum");
+}
+
+/// Under `gradient = fd` the verification leg takes the exact gradient where the model has one
+/// (#3721), inner solves included. From these starts, 121 to 224 above the optimum on the
+/// reconverged gradient, every fit ends at it, converged, and every coordinate is formed.
+#[test]
+fn a_leg_on_the_exact_gradient_reaches_the_optimum() {
+    use crate::types::GradientMethod::{Auto, Fd};
+    for (name, scale, optimizer) in [
+        ("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs),
+        ("mm_oral", [0.75, 0.75, 1.4, 1.4], Optimizer::Slsqp),
+        ("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp),
+    ] {
+        let prep =
+            crate::prepare_run(&format!("examples/{name}.ferx"), Some(&format!("data/{name}.csv")))
+                .expect("prepares");
+        let mut model = prep.parsed.model;
+        let mut init = prep.init_params.clone();
+        for (t, s) in init.theta.iter_mut().zip(scale) {
+            *t *= s;
+        }
+        let mut fit = |method, optimizer, leg| {
+            model.gradient_method = method;
+            let opts = FitOptions {
+                verbose: false,
+                run_covariance_step: false,
+                optimizer,
+                ..prep.parsed.fit_options.clone()
+            };
+            with_verify_leg(leg, || optimize_population(&model, &prep.population, &init, &opts))
+        };
+        let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, true);
+        assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
+        let (stalled, _) = fit(Fd, optimizer, false);
+        let (fd, legs) = fit(Fd, optimizer, true);
+        eprintln!(
+            "MEASURE {name}: {:+.4} without the leg, {:+.3e} with it",
+            stalled.ofv - exact.ofv,
+            fd.ofv - exact.ofv
+        );
+        assert!(stalled.ofv - exact.ofv > 5.0, "{name}: the main search stays on fd");
+        assert!(legs.iter().all(|l| l.unformed == 0), "{name}: {legs:?}");
+        assert!(fd.converged, "{name}: {:?}", fd.warnings);
+        assert!((fd.ofv - exact.ofv).abs() < 1e-2, "{name}: {} vs {}", fd.ofv, exact.ofv);
+    }
 }
 
 /// The population gradient reports how many of its own coordinates no probe could form
@@ -14628,7 +14683,7 @@ fn an_slsqp_leg_counts_unformed_coordinates_at_its_best_point() {
 }
 
 /// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
-/// parameters, and only where the re-run changes the gradient.
+/// parameters, and only on the reconverged gradient.
 #[test]
 fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
     assert_eq!(costly_restart_warning(64), None);
@@ -14636,8 +14691,7 @@ fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
     assert!(w.contains("re-solves every subject's EBEs 130 times"), "{w}");
     assert!(w.contains("twice for each of 65 free parameters"), "{w}");
     assert!(w.contains("can take most of the fit's time"), "{w}");
-    assert!(w.contains("If `gradient = fd` is set, removing it"), "{w}");
-    assert!(w.contains("where the model has one"), "{w}");
+    assert!(w.contains("This model has no exact gradient"), "{w}");
 
     let prep =
         crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
@@ -14649,20 +14703,23 @@ fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
         optimizer: Optimizer::NloptLbfgs,
         ..prep.parsed.fit_options.clone()
     };
-    let mut announced = |method, limit| {
+    let mut announced = |method, limit, no_exact| {
         model.gradient_method = method;
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(no_exact));
         COSTLY_RESTART_ABOVE.with(|o| o.set(limit));
         let (r, legs) = with_verify_leg(true, || {
             optimize_population(&model, &prep.population, &prep.init_params, &opts)
         });
         COSTLY_RESTART_ABOVE.with(|o| o.set(None));
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(false));
         assert!(!legs.is_empty(), "fixture: a leg ran");
         r.warnings.iter().filter(|w| w.contains("which can take most of the fit's time")).count()
     };
     use crate::types::GradientMethod::{Auto, Fd};
-    assert_eq!(announced(Fd, Some(0)), 1);
-    assert_eq!(announced(Fd, None), 0, "a small model");
-    assert_eq!(announced(Auto, Some(0)), 0, "the exact gradient");
+    assert_eq!(announced(Fd, Some(0), true), 1);
+    assert_eq!(announced(Fd, None, true), 0, "a small model");
+    assert_eq!(announced(Fd, Some(0), false), 0, "the leg takes the exact gradient");
+    assert_eq!(announced(Auto, Some(0), true), 0, "the fit is on the exact gradient");
 }
 
 /// Each veto's warning names its own cause and not the other's, the verdict, and the way out.

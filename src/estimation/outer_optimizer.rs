@@ -6208,22 +6208,62 @@ pub(crate) fn leg_settles_on_prediction(predicted_gain: Option<f64>) -> bool {
     predicted_gain.is_some_and(|g| g <= UNPROFILED_LEG_SETTLED_PREDICTION)
 }
 
-/// The options a #2462 verification leg runs at: the fit's own, with the tight inner
-/// tolerance, and the reconverged gradient where the fit's outer gradient holds the EBEs
-/// fixed ([`serves_fixed_ebe_gradient`]). That gradient omits the EBE response, so its zero is
-/// not the objective's: L-BFGS stops where the bias cancels the slope, and a leg on the same
-/// gradient stops there again, gaining nothing, and verifies a point that is no minimum.
-fn verify_leg_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
-    let reconverge_gradient_interval = if serves_fixed_ebe_gradient(model, options) {
-        1
-    } else {
-        options.reconverge_gradient_interval
-    };
-    FitOptions {
-        inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
-        reconverge_gradient_interval,
-        ..options.clone()
+/// What a #2462 verification leg runs at: the fit's own options with the tight inner
+/// tolerance, and a gradient whose zero is the objective's. Where the fit's outer gradient
+/// holds the EBEs fixed ([`serves_fixed_ebe_gradient`]) it omits the EBE response, so L-BFGS
+/// stops where the bias cancels the slope, and a leg on the same gradient stops there again,
+/// gaining nothing, and verifies a point that is no minimum (#3718).
+///
+/// That leg takes the exact gradient when only `gradient = fd` keeps the model from it (#3721),
+/// inner solves included: `pool` runs them. Otherwise it takes the reconverged one, `2·n`
+/// population re-solves each.
+struct VerifyLegSetup {
+    options: FitOptions,
+    pool: Option<crate::pool::ExactGradientPool>,
+}
+
+impl VerifyLegSetup {
+    fn new(model: &CompiledModel, options: &FitOptions) -> Self {
+        let fixed_ebe = serves_fixed_ebe_gradient(model, options);
+        let pool = (fixed_ebe && leg_has_an_exact_gradient(model))
+            .then(|| crate::pool::ExactGradientPool::lease(options))
+            .flatten();
+        let reconverge_gradient_interval = match (fixed_ebe, &pool) {
+            (true, Some(_)) => 0,
+            (true, None) => 1,
+            (false, _) => options.reconverge_gradient_interval,
+        };
+        let options = FitOptions {
+            inner_tol: options.inner_tol.min(UNPROFILED_VERIFY_INNER_TOL),
+            reconverge_gradient_interval,
+            ..options.clone()
+        };
+        Self { options, pool }
     }
+
+    /// `f` where this leg's solves and gradients run.
+    fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        match &self.pool {
+            Some(pool) => pool.run(f),
+            None => f(),
+        }
+    }
+}
+
+/// `f` where the evaluation at hand solves: a verification leg's scope, or right here.
+fn run_in_leg_scope<R: Send>(leg: Option<&VerifyLegSetup>, f: impl FnOnce() -> R + Send) -> R {
+    match leg {
+        Some(leg) => leg.run(f),
+        None => f(),
+    }
+}
+
+fn leg_has_an_exact_gradient(model: &CompiledModel) -> bool {
+    #[cfg(test)]
+    if VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.get()) {
+        return false;
+    }
+    crate::sens::provider::analytic_outer_gradient_in_scope(model)
 }
 
 /// One unprofiled verification leg as the loop judges it (#2462).
@@ -6570,6 +6610,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(crate) static LEG_COUNT_AT_BEST: std::cell::RefCell<Vec<(usize, Option<usize>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Test switch: a leg takes the reconverged gradient although the model has an exact one
+    /// ([`VerifyLegSetup`]), as a model without one does.
+    pub(crate) static VERIFY_LEG_NO_EXACT_GRADIENT: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Test switch: the legs lose the stop (#3722). The first starts off it, at 0.3 more on the
     /// first packed coordinate, and is marked as guard-rejected there; every leg takes one
     /// evaluation and reports a tolerance stop. Which real fits do so differs by platform.
@@ -6635,9 +6679,9 @@ thread_local! {
 }
 
 /// The warning that a stop on the fixed-EBE gradient was re-run on the reconverged one where
-/// that is slow (#3721): above [`BOBYQA_MAX_DIM`](crate::types::BOBYQA_MAX_DIM) free
+/// that is slow, because the model has no exact one (#3721): above [`BOBYQA_MAX_DIM`](crate::types::BOBYQA_MAX_DIM) free
 /// parameters, where `optimizer = auto` takes L-BFGS on a finite-difference gradient too.
-/// `warfarin_dcm` (147) went from 1.4 s to 464 s.
+/// `warfarin_dcm` (147) took 464 s against 1.4 s before it took its exact gradient there.
 pub(crate) fn costly_restart_warning(n_free: usize) -> Option<String> {
     #[cfg(not(test))]
     let limit = crate::types::BOBYQA_MAX_DIM;
@@ -6647,8 +6691,7 @@ pub(crate) fn costly_restart_warning(n_free: usize) -> Option<String> {
         format!(
             "The optimizer's stop was verified on a gradient that re-solves every subject's \
              EBEs {} times (twice for each of {n_free} free parameters), which can take most of \
-             the fit's time. If `gradient = fd` is set, removing it uses the exact gradient \
-             where the model has one, which needs no such re-run.",
+             the fit's time. This model has no exact gradient, which would need no re-solves.",
             2 * n_free
         )
     })
@@ -7000,7 +7043,7 @@ fn optimize_nlopt_attempt_probed(
     let verbose = options.verbose;
 
     // #2462: the verification leg's state, shared with the objective. While `in_leg` is
-    // set the inner loop runs at `leg_options`' tolerance and every feasible evaluation is
+    // set the inner loop runs at `leg_setup`'s tolerance and every feasible evaluation is
     // ranked in `leg_best`, the leg's own incumbent, instead of `best_seen`, which holds
     // objectives at the user's tolerance; `leg_first` is the leg's first feasible
     // objective, for its gain.
@@ -7010,7 +7053,8 @@ fn optimize_nlopt_attempt_probed(
             gradient_run_has_reachable_stops(options),
             serves_fixed_ebe_gradient(model, options),
         );
-    let leg_options = verify_leg_options(model, options);
+    let leg_setup = std::cell::OnceCell::<VerifyLegSetup>::new();
+    let leg_setup = || leg_setup.get_or_init(|| VerifyLegSetup::new(model, options));
     // MMA's legs run L-BFGS (#3718). MMA at an optimum meets neither 1e-12 tolerance and has
     // no line search to fail, so with the stagnation guard off, as it is in a leg, it runs to
     // `maxeval`: `two_cpt_iv` spent 107 s there to gain 5e-8 and was reported not converged.
@@ -7072,7 +7116,8 @@ fn optimize_nlopt_attempt_probed(
         let params = unpack_params(&x, init_params);
         // The options the inner solve and the gradient run at: the leg's while it runs.
         let in_verify_leg = in_leg.get();
-        let eval_options = if in_verify_leg { &leg_options } else { options };
+        let leg = in_verify_leg.then(leg_setup);
+        let eval_options = leg.map_or(options, |l| &l.options);
 
         // EBE warm-start cache: the update below is withheld unless this eval
         // improves on the best seen, so the warm start always comes from the
@@ -7198,32 +7243,36 @@ fn optimize_nlopt_attempt_probed(
                 // the zero placeholder stays one unless it is (the adoption below).
                 let prev = state.cached_etas_kind;
                 state.cached_etas_kind = prev.after_pass(false);
+                let cached_etas = &state.cached_etas;
+                let seeds = state.seed_hessians.as_deref();
                 let (ehs, hms, ebe_stats, kappas, nll, prepared, nll_i) =
-                    run_inner_loop_and_nll_prepared(
-                        model,
-                        population,
-                        &params,
-                        eval_options,
-                        Some(predicted.as_ref().unwrap_or(&state.cached_etas)),
-                        predicted.is_some().then_some(
-                            crate::estimation::inner_optimizer::PredictedFromAll {
-                                modes: &state.cached_etas,
-                                seeds: state.seed_hessians.as_deref(),
-                            },
-                        ),
-                        Some(&mu_k),
-                        fuse_agq_gradient.then_some((
-                            init_params,
-                            x.as_slice(),
-                            &bounds,
-                            warm_predictor,
-                            Some(declines),
-                        )),
-                        Some(&schedule_cache),
-                        prev,
-                        options.cancel.as_ref(),
-                        guard_stop.as_ref(),
-                    );
+                    run_in_leg_scope(leg, || {
+                        run_inner_loop_and_nll_prepared(
+                            model,
+                            population,
+                            &params,
+                            eval_options,
+                            Some(predicted.as_ref().unwrap_or(cached_etas)),
+                            predicted.is_some().then_some(
+                                crate::estimation::inner_optimizer::PredictedFromAll {
+                                    modes: cached_etas,
+                                    seeds,
+                                },
+                            ),
+                            Some(&mu_k),
+                            fuse_agq_gradient.then_some((
+                                init_params,
+                                x.as_slice(),
+                                &bounds,
+                                warm_predictor,
+                                Some(declines),
+                            )),
+                            Some(&schedule_cache),
+                            prev,
+                            options.cancel.as_ref(),
+                            guard_stop.as_ref(),
+                        )
+                    });
                 contribs = nll_i.iter().map(|v| 2.0 * v).collect();
                 (ehs, hms, ebe_stats, kappas, 2.0 * nll, prepared)
             };
@@ -7442,37 +7491,42 @@ fn optimize_nlopt_attempt_probed(
                         Some(&schedule_cache),
                     )
                 } else {
-                    population_gradient_with_agq_evaluation(
-                        &x,
-                        n_subj,
-                        init_params,
-                        model,
-                        population,
-                        &ehs,
-                        &hms,
-                        &kappas,
-                        &bounds,
-                        eval_options,
-                        &mut state.n_grad_evals,
-                        agq_evaluation,
-                        // #1520: the optimizer-facing objective at this point and the
-                        // incumbent it will be judged against. `raw_ofv` is the
-                        // penalized value — the one the optimizer ranks on — and the
-                        // EBE-guard sentinel cannot reach here (a guarded evaluation
-                        // takes the center-push arm above).
-                        OuterTrial {
-                            ofv: raw_ofv,
-                            contribs: &contribs,
-                            incumbent: guard_reference,
-                        },
-                        declines,
-                        // The predictor reads the mode response only where this evaluation
-                        // becomes the incumbent's warm start.
-                        // So does a quadrature tolerance stop's decrement (`scores`).
-                        // And, with it, the `η̂` a polished subject's gradient was taken at
-                        // ([`adopt_polished_modes`]).
-                        adopt_warm_start(guarded, ofv, state.best_ofv).then_some(&mut eta_dx),
-                    )
+                    let adopt =
+                        adopt_warm_start(guarded, ofv, state.best_ofv).then_some(&mut eta_dx);
+                    let n_grad_evals = &mut state.n_grad_evals;
+                    run_in_leg_scope(leg, || {
+                        population_gradient_with_agq_evaluation(
+                            &x,
+                            n_subj,
+                            init_params,
+                            model,
+                            population,
+                            &ehs,
+                            &hms,
+                            &kappas,
+                            &bounds,
+                            eval_options,
+                            n_grad_evals,
+                            agq_evaluation,
+                            // #1520: the optimizer-facing objective at this point and the
+                            // incumbent it will be judged against. `raw_ofv` is the
+                            // penalized value — the one the optimizer ranks on — and the
+                            // EBE-guard sentinel cannot reach here (a guarded evaluation
+                            // takes the center-push arm above).
+                            OuterTrial {
+                                ofv: raw_ofv,
+                                contribs: &contribs,
+                                incumbent: guard_reference,
+                            },
+                            declines,
+                            // The predictor reads the mode response only where this evaluation
+                            // becomes the incumbent's warm start.
+                            // So does a quadrature tolerance stop's decrement (`scores`).
+                            // And, with it, the `η̂` a polished subject's gradient was taken at
+                            // ([`adopt_polished_modes`]).
+                            adopt,
+                        )
+                    })
                 };
                 // Splice in the NN penalty gradient (computed above, in the same
                 // pass as its value). It lands in packed-x space: NN weights are
@@ -7828,20 +7882,22 @@ fn optimize_nlopt_attempt_probed(
                     let x_inc: Vec<f64> = xs_inc.iter().zip(&scale).map(|(v, s)| v * s).collect();
                     let p = unpack_params(&x_inc, init_params);
                     let mu_k = compute_mu_k(model, &p.theta, probe_options.mu_referencing);
-                    let (ehs, hms, cold_stats, kappas) = run_inner_loop_warm_seeded(
-                        model,
-                        population,
-                        &p,
-                        probe_options.inner_maxiter,
-                        probe_options.inner_tol,
-                        None,
-                        Some(&mu_k),
-                        probe_options.min_obs_for_convergence_check as usize,
-                        probe_options.inner_restarts,
-                        InnerHessianSeed::for_options(probe_options),
-                        probe_options,
-                        PrevEtas::Placeholder,
-                    );
+                    let (ehs, hms, cold_stats, kappas) = run_in_leg_scope(leg, || {
+                        run_inner_loop_warm_seeded(
+                            model,
+                            population,
+                            &p,
+                            probe_options.inner_maxiter,
+                            probe_options.inner_tol,
+                            None,
+                            Some(&mu_k),
+                            probe_options.min_obs_for_convergence_check as usize,
+                            probe_options.inner_restarts,
+                            InnerHessianSeed::for_options(probe_options),
+                            probe_options,
+                            PrevEtas::Placeholder,
+                        )
+                    });
                     let cold = 2.0
                         * pop_nll_opts(model, population, &p, &ehs, &hms, &kappas, probe_options);
                     if let Some(gap) = cold_solve_beats_best_seen(Some(cold), best) {
@@ -8203,20 +8259,19 @@ fn optimize_nlopt_attempt_probed(
         let cold_at_stop = std::cell::RefCell::new(None::<FinalInnerSolve>);
         // Set for the first leg of a pass ([`leg_pass_applies`]).
         let next_start = std::cell::Cell::new(LegStart::Incumbent);
-        let costly = serves_fixed_ebe_gradient(model, options)
-            .then(|| costly_restart_warning(n_free))
-            .flatten();
-        let mut costly = costly.into_iter();
+        let mut costly_checked = false;
         let first_stop = std::cell::RefCell::new(None);
         let mut run_leg = |left: u32| {
             if plateau_tracker.lock().unwrap().2 == 0 {
                 return None;
             }
-            if let Some(w) = costly.next() {
-                if verbose {
+            if !std::mem::replace(&mut costly_checked, true) {
+                let slow = serves_fixed_ebe_gradient(model, options) && leg_setup().pool.is_none();
+                let w = slow.then(|| costly_restart_warning(n_free)).flatten();
+                if let (true, Some(w)) = (verbose, &w) {
                     eprintln!("{w}");
                 }
-                warnings.push(w);
+                warnings.extend(w);
             }
             let (best_x, before) = best_point().filter(|(x, _)| x.len() == n)?;
             // The point and modes the leg starts at: the incumbent and its own modes when the
@@ -8437,7 +8492,8 @@ fn optimize_nlopt_attempt_probed(
                 eprintln!(
                     "Verification leg from OFV {before:.9} at inner_tol = {:e}: {:?}, \
                          gain {gain:.3e}, best {best:?}",
-                    leg_options.inner_tol, outcome.ret,
+                    leg_setup().options.inner_tol,
+                    outcome.ret,
                 );
             }
             Some(outcome)
@@ -10229,7 +10285,7 @@ fn optimize_bfgs(
 /// drops a log|H̃| term (`gauss_newton::fixed_ebe_score_drops_ebe_response`, #1778), take it
 /// at every evaluation. Every other model takes the cheap fixed-EBE gradient, except where
 /// `reconverge_gradient_interval` asks for this one and in a verification leg
-/// ([`verify_leg_options`], #3718).
+/// ([`VerifyLegSetup`], #3718).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconverged_fd_gradient(
     x: &[f64], init_params: &ModelParameters, model: &CompiledModel, population: &Population,
