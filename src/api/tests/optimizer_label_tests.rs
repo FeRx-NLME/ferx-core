@@ -65,7 +65,7 @@ fn parse(src: &str) -> CompiledModel {
 }
 
 /// The premise both tests rest on: the model is in analytic outer-gradient scope,
-/// so `Optimizer::resolve_auto` alone picks the gradient-based L-BFGS. If this ever
+/// so `Optimizer::resolve_auto` alone picks the gradient-based trust region. If this ever
 /// stops holding, the mixture assertions below turn tautological.
 fn assert_analytic_scope(model: &CompiledModel) {
     assert!(
@@ -74,8 +74,8 @@ fn assert_analytic_scope(model: &CompiledModel) {
     );
     assert_eq!(
         Optimizer::Auto.resolve_auto(model),
-        Optimizer::NloptLbfgs,
-        "the mixture-blind resolver must pick L-BFGS here, or the pair does not straddle"
+        Optimizer::TrustRegion,
+        "the mixture-blind resolver must pick the trust region here, or the pair does not straddle"
     );
 }
 
@@ -83,7 +83,7 @@ fn assert_analytic_scope(model: &CompiledModel) {
 ///
 /// Mutation that must redden this: building the label from
 /// `options.optimizer.resolve_auto(model)` again (the pre-#1540
-/// code) — the mixture arm then reads `auto (nlopt_lbfgs)`.
+/// code) — the mixture arm then reads `auto (trust_region)`.
 #[test]
 fn auto_label_is_nlopt_lbfgs_for_a_mixture_too() {
     let model = parse(MIXTURE);
@@ -100,8 +100,8 @@ fn auto_label_is_nlopt_lbfgs_for_a_mixture_too() {
         );
         assert_eq!(
             reported_optimizer_label(method, &opts, &model, false),
-            "auto (nlopt_lbfgs)",
-            "{method:?}: the same model with the mixture gate off resolves to L-BFGS"
+            "auto (trust_region)",
+            "{method:?}: the same model with the mixture gate off resolves to the trust region"
         );
     }
 }
@@ -170,11 +170,12 @@ fn fit_reports_the_mixture_rule_for_a_mixture_model() {
         exclusions: None,
         warnings: Vec::new(),
     };
-    // `auto` is L-BFGS on both sides of the gate; an explicit built-in BFGS straddles it
+    // `auto` is L-BFGS under a mixture and the trust region without one; an explicit built-in
+    // BFGS straddles the gate
     // (replaced by NLopt L-BFGS under a mixture, run as asked without one).
     for (optimizer, src, want) in [
         (Optimizer::Auto, MIXTURE, "auto (nlopt_lbfgs)"),
-        (Optimizer::Auto, NO_MIXTURE, "auto (nlopt_lbfgs)"),
+        (Optimizer::Auto, NO_MIXTURE, "auto (trust_region)"),
         (Optimizer::Bfgs, MIXTURE, "nlopt_lbfgs"),
         (Optimizer::Bfgs, NO_MIXTURE, "bfgs"),
     ] {

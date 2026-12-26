@@ -289,6 +289,7 @@ pub(crate) fn reported_optimizer_label(
                 model,
                 has_mixture,
                 crate::sens::provider::analytic_outer_gradient_available(model),
+                crate::estimation::outer_optimizer::exact_hessian_serves(model, options),
             );
             if options.optimizer == Optimizer::Auto {
                 format!("auto ({})", resolved.label())
@@ -3911,8 +3912,14 @@ fn fit_inner(
         result.covariance_method,
     ));
 
-    let optimizer_label =
+    let mut optimizer_label =
         reported_optimizer_label(final_method, options, model, init_params.mixture.is_some());
+    // An `auto` fit whose exact Hessian was out of scope at run time ran L-BFGS (#2976).
+    if warnings.iter().any(|w| {
+        w.starts_with(crate::estimation::outer_optimizer::AUTO_TRUST_REGION_FALLBACK_TOKEN)
+    }) {
+        optimizer_label = optimizer_label.replace("trust_region", "nlopt_lbfgs");
+    }
 
     let mut fit_result = FitResult {
         restored_from_checkpoint: false,

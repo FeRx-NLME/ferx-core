@@ -1,0 +1,52 @@
+# Oral 1-cpt PK driving an indirect response on KIN, fitted jointly by FOCEI (#2976): an analogue of
+# a collaborator's PD turnover model. Data: pd_turnover.csv here, from sim_pd_turnover.py (seed 2976,
+# 40 subjects). True values CL 5, V 50, KA 1, KIN 10, KOUT 0.1, IMAX 0.8, IC50 1.0; omega SDs
+# 0.3 / 0.3 / 0.25 / 0.25; PK proportional SD 0.10, PD additive SD 2.0. The start is within a
+# factor of 2.5 of each fixed effect (the omegas and sigmas start at 0.5x to 2x truth).
+[parameters]
+  theta TVCL(10.0, 0.1, 100.0)
+  theta TVV(25.0, 1.0, 500.0)
+  theta TVKA(2.0, 0.05, 20.0)
+  theta TVKIN(20.0, 0.1, 200.0)
+  theta TVKOUT(0.05, 0.005, 2.0)
+  theta TVIMAX(0.5, 0.01, 1.0)
+  theta TVIC50(2.5, 0.01, 100.0)
+
+  omega ETA_CL   ~ 0.04
+  omega ETA_V    ~ 0.04
+  omega ETA_KIN  ~ 0.04
+  omega ETA_KOUT ~ 0.04
+
+  sigma PROP_PK ~ 0.20 (sd)
+  sigma ADD_PD  ~ 1.00 (sd)
+
+[individual_parameters]
+  CL   = TVCL * exp(ETA_CL)
+  V    = TVV * exp(ETA_V)
+  KA   = TVKA
+  KIN  = TVKIN * exp(ETA_KIN)
+  KOUT = TVKOUT * exp(ETA_KOUT)
+  IMAX = TVIMAX
+  IC50 = TVIC50
+
+[structural_model]
+  ode(states=[depot, central, resp])
+
+[odes]
+  init(resp) = KIN / KOUT
+  d/dt(depot)   = -KA * depot
+  d/dt(central) = KA * depot - CL / V * central
+  d/dt(resp)    = KIN * (1 - IMAX * (central / V) / (IC50 + central / V)) - KOUT * resp
+
+[scaling]
+  y[CMT=2] = central / V
+  y[CMT=3] = resp
+
+[error_model]
+  CMT=2: DV ~ proportional(PROP_PK)
+  CMT=3: DV ~ additive(ADD_PD)
+
+[fit_options]
+  method     = focei
+  maxiter    = 500
+  covariance = false

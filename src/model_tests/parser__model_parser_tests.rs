@@ -10640,7 +10640,7 @@ fn test_parse_trust_region_hessian() {
     let content = minimal_model_with_fit_options("  optimizer = trust_region");
     assert_eq!(
         parse_full_model(&content).unwrap().fit_options.trust_region_hessian,
-        TrustRegionHessian::Bhhh
+        TrustRegionHessian::Auto
     );
     let mut opts = FitOptions::default();
     for (v, want) in [
