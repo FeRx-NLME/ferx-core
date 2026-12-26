@@ -14373,7 +14373,7 @@ fn an_mma_leg_stops_at_the_optimum() {
 /// started on a rejected point and ended higher; and `mm_oral` 224 above, no probe usable, so
 /// its one leg saw a zero gradient and gained nothing.
 ///
-/// Which way a fit goes from such a start is platform-dependent, so the assertion is on the
+/// Which way a fit goes from such a start turns on small changes, so the assertion is on the
 /// verdict: converged only at the optimum. That takes 14 s on macOS arm64 and 1029 s in the
 /// `Tests + coverage` job, so it runs nightly;
 /// [`a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr`] is the per-PR copy.
@@ -14596,7 +14596,7 @@ fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
 /// Legs that never scored the stop, because the EBE guard rejected the first one's start, do
 /// not replace it by a worse point (#3722): the fit reports the stop, its gradient and its EBEs,
 /// as not converged. `mm_oral` with `gradient = fd`, `slsqp` and a budget of 20 went from
-/// −340.69 to 371.97 on macOS arm64 and improves on Linux, so the loss is forced here
+/// −340.69 to 371.97 on macOS arm64 and improved on Linux (before #1688), so the loss is forced here
 /// (`UNPROFILED_VERIFY_LOSE_THE_STOP`).
 #[test]
 fn legs_that_never_scored_the_stop_do_not_replace_it_by_a_worse_point() {

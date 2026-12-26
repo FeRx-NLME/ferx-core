@@ -21,13 +21,13 @@
 //!    `saem → focei` chain polishes SAEM's result down to a *better* optimum
 //!    (OFV ≈ 308 vs SAEM's ≈ 320) — see issue #101 rec #2.
 //!
-//! The FOCEI optimum (CL≈0.17, V≈8.5, KA≈1.15, Ω_iov≈0.047) matches the NONMEM
+//! The FOCEI optimum (CL≈0.173, V≈8.63, KA≈1.18, Ω_iov≈0.036) matches the NONMEM
 //! 7.5.1 reference basin (tests/nonmem/warfarin_iov.ctl), and the per-occasion
 //! prediction is exact (ferx PRED == NONMEM PRED to 5 s.f. — issue #104).
 //!
 //! Since the Almquist 2015 Laplace switch in `foce_subject_nll_interaction`
 //! (FOCEI INTER now matches NONMEM's actual marginal, not the Sheiner–Beal
-//! linearised form), ferx's IOV OFV converges to ≈307.8, within ≈1 of NONMEM's
+//! linearised form), ferx's IOV OFV converges to 308.8305, NONMEM's
 //! 308.83 — see `tests/warfarin_iov_nonmem.rs` and
 //! `[[focei-laplace-not-sheiner-beal]]`.
 //!
@@ -47,10 +47,8 @@ use std::path::Path;
 /// OFV the FOCEI marginal minimum reaches on warfarin_iov with the continuous
 /// per-occasion-aware prediction (issue #104) and the Almquist 2015 Laplace
 /// FOCEI INTER form. Pure SLSQP, pure BFGS, and the `saem → focei` chain all
-/// agree here; the parameters match the NONMEM reference basin (CL≈0.17,
-/// V≈8.5, Ω_iov≈0.047). NONMEM 7.5.1 reports 308.83 — the ~1-unit gap is
-/// FD-vs-analytical-sensitivity noise.
-const IOV_FOCEI_OFV: f64 = 307.84;
+/// agree here (CL≈0.173, V≈8.63, Ω_iov≈0.036). NONMEM 7.5.1 reports 308.83.
+const IOV_FOCEI_OFV: f64 = 308.8305;
 
 fn load() -> (ferx_core::CompiledModel, ferx_core::Population) {
     let model = parse_model_file(Path::new("examples/warfarin_iov.ferx"))
@@ -121,8 +119,8 @@ fn iov_chain_improves_on_saem_and_reaches_reference() {
     // that can't move the variance components). The improvement margin used to
     // be ~1.4 OFV units, but the SAEM multi-kernel + damped-Ω fixes
     // (`saem_block_omega_collapse`) make SAEM land much closer to the FOCEI
-    // minimum on this IOV model — observed chain 307.84 vs SAEM 308.02
-    // (gap ≈ 0.18). The floor is therefore 0.05 OFV units: well above the
+    // minimum on this IOV model — observed chain 308.83 vs SAEM 309.44
+    // (gap ≈ 0.6). The floor is therefore 0.05 OFV units: well above the
     // FD-noise scale (~1e-3) and still cleanly above the pre-fix bug's gap ≈ 0
     // (chain pinned at SAEM's point), while accommodating the now-smaller
     // genuine gap. The strict-minimum assertion above (`chain.ofv ≈
@@ -188,7 +186,7 @@ fn iov_saem_smoke_returns_finite_ofv() {
 /// gradient cap starved the omega step and the fit stalled at OFV ≈ 292 with the
 /// variance components pinned near their initial values.
 ///
-/// The fit ends at 308.830464808 on macOS arm64 and Linux arm64 (NONMEM: 308.83). It used to
+/// The fit ends at 308.830464808 on macOS arm64, Linux arm64 and Linux amd64 (NONMEM: 308.83). It used to
 /// stall at 314.7 on Linux x86_64 (#160), which the bound now rejects. The
 /// companion `omega_iov > 0.02` assertion guards the mechanism that #101
 /// rec #2 actually fixed (variance component moves off its 0.01 init).
@@ -196,16 +194,16 @@ fn iov_saem_smoke_returns_finite_ofv() {
 // with omega_iov pinned at its 0.01 init. The fix is `parameter_scaling = rescale2`
 // now applying to SLSQP under `Auto` (bound-half-width rescaling — see
 // `resolve_scaling`): with it, pure FOCEI/SLSQP from the cold default start reaches
-// OFV 307.84 and omega_iov climbs to ≈0.046, matching the default BOBYQA.
+// the minimum and omega_iov climbs to ≈0.036, matching BOBYQA.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn iov_pure_slsqp_from_cold_start_reaches_minimum() {
     let focei = run_single(EstimationMethod::FoceI, Optimizer::Slsqp);
     eprintln!("MEASURE pure SLSQP: OFV {:.9}", focei.ofv);
     assert!(
-        (focei.ofv - 308.8305).abs() < 1e-2,
+        (focei.ofv - IOV_FOCEI_OFV).abs() < 1e-2,
         "pure FOCEI/SLSQP from the cold default start must reach the FOCEI \
-         minimum 308.8305, got {:.4}",
+         minimum {IOV_FOCEI_OFV}, got {:.4}",
         focei.ofv
     );
     // The fix is specifically about moving the IOV variance off its init: Ω_iov
@@ -216,7 +214,7 @@ fn iov_pure_slsqp_from_cold_start_reaches_minimum() {
 
 /// Estimate-level validation for **IOV + `iiv_on_ruv`** (#4b/#486): the new analytic
 /// FOCEI gradient must drive the optimizer to the *same MLE* as the finite-difference
-/// gradient — the FD path being the NONMEM-anchored one (warfarin_iov ≈307.8 vs NONMEM
+/// gradient — the FD path being the NONMEM-anchored one (warfarin_iov ≈308.83 vs NONMEM
 /// 308.83, see the module header and `tests/warfarin_iov_nonmem.rs`). Both gradients
 /// differentiate the identical FOCEI marginal, so the converged OFV and estimates must
 /// agree; this confirms the FD→analytic swap does not move the optimum, i.e. the
@@ -290,7 +288,7 @@ fn iov_iiv_on_ruv_analytic_matches_fd_estimates() {
 /// Both differentiate the identical M3-promoted FOCEI marginal `foce_subject_nll_iov`
 /// (censored rows enter as `−logΦ` and, at FOCEI order, `H̃`/`log|H̃|`), so the converged
 /// OFV and θ must agree — confirming the FD→analytic swap does not move the optimum. The FD path is the
-/// reference: the IOV FD gradient is NONMEM-anchored on warfarin_iov (≈307.8 vs NONMEM
+/// reference: the IOV FD gradient is NONMEM-anchored on warfarin_iov (≈308.83 vs NONMEM
 /// 308.83, see the module header / `tests/warfarin_iov_nonmem.rs`), and the M3 censored
 /// term is NONMEM-anchored on the non-IOV warfarin_bloq fit (`tests/bloq_convergence.rs`);
 /// the analytic M3+IOV fit inherits both anchors transitively by landing on the same
@@ -369,7 +367,7 @@ fn iov_m3_analytic_matches_fd_estimates() {
 /// The closed-form assembly already carried the censored residual-eta cross coefficients
 /// `(C·z, C·m)` over the stacked layout (#4c); #591 opens the gate, so both gradients now
 /// differentiate the identical M3-censored, `exp(2·η_ruv)`-scaled FOCEI marginal. The FD
-/// path inherits the IOV (warfarin_iov ≈307.8 vs NONMEM 308.83) and non-IOV M3 (warfarin
+/// path inherits the IOV (warfarin_iov ≈308.83 vs NONMEM 308.83) and non-IOV M3 (warfarin
 /// BLOQ) anchors; the analytic fit inherits both by landing on the same optimum. Data:
 /// `data/warfarin_iov_bloq.csv` (LLOQ = 1.5, ~10% left-censored).
 #[test]
@@ -523,7 +521,7 @@ fn iov_m3_foce_analytic_matches_fd_estimates() {
 /// two converge to the same estimates to ~6 significant figures): it pins the new ODE leg
 /// in CI so a regression in the ODE M3+IOV path cannot pass unnoticed. The closed-form leg
 /// is itself NONMEM-anchored — `iov_m3_analytic_matches_fd_estimates` ties it to the
-/// FD/NONMEM warfarin_iov basin (≈307.8 vs NONMEM 308.83) and the non-IOV warfarin BLOQ
+/// FD/NONMEM warfarin_iov basin (≈308.83 vs NONMEM 308.83) and the non-IOV warfarin BLOQ
 /// M3 anchor — so by landing on the same optimum the ODE fit inherits that anchor
 /// transitively. (A direct ODE-vs-NONMEM numerical run additionally requires the
 /// klebsiella NONMEM server credentials and is run out-of-band; see the module header.)

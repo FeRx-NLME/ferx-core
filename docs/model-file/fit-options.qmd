@@ -1341,8 +1341,8 @@ no better optimum. The second says two starts stopped elsewhere and reported
 The cutoff is fixed at 1.0 OFV. It is not tied to a convergence tolerance: in 30
 multi-start fits of the example models (macOS arm64), starts that stopped on the
 same optimum or the same ridge were at most 2.3e-6 apart in OFV under the
-gradient optimizers and at most 0.33 under `bobyqa`, and the nearest different
-stop was 5.00 away
+gradient optimizers and at most 0.33 under `bobyqa`, and the nearest other
+stop was about 5 away
 ([#2867](https://github.com/FeRx-NLME/ferx-core/issues/2867)). For any other
 cutoff, read the table.
 
