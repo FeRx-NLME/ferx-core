@@ -657,7 +657,7 @@ pub(crate) fn mixture_gradient_with_modes(
 /// declined `∂nll_ik/∂x` is replaced by that one subject's reconverged central
 /// difference under class `k` ([`class_subject_reconverged_gradient`]) — `2·n_free`
 /// solves of one subject in one class, where the whole-objective
-/// [`mixture_gradient_fd`] re-solves every subject in every class per probe. A term
+/// [`mixture_fd_difference`] re-solves every subject in every class per probe. A term
 /// whose posterior weight is exactly zero carries no gradient and is not differenced. Without
 /// `modes` (IOV only) the evaluation itself is re-solved, so the gradient is taken at one
 /// solve's joint modes and `eval` is not read.
@@ -727,7 +727,7 @@ pub(crate) fn mixture_gradient_salvaged(
 /// The outer gradient of the mixture objective at `x`: the exact class-term sum
 /// ([`mixture_gradient_salvaged`]), or — under the `gradient = fd` opt-out
 /// ([`crate::types::GradientMethod::forced_fd`]) — the central difference of the mixture
-/// objective itself ([`mixture_gradient_fd`]), the one route this opt-out takes.
+/// objective itself ([`mixture_fd_difference`]), the one route this opt-out takes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mixture_outer_gradient(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],
@@ -736,7 +736,9 @@ pub(crate) fn mixture_outer_gradient(
     schedules: Option<&ScheduleCache>,
 ) -> Vec<f64> {
     if crate::types::GradientMethod::forced_fd(model) {
-        return mixture_gradient_fd(model, population, x, init_params, options, schedules);
+        let d = mixture_fd_difference(model, population, x, init_params, options, schedules);
+        declines.record_unformed(&d);
+        return d.grad;
     }
     let params = unpack_params(x, init_params);
     mixture_gradient_salvaged(model, population, &params, options, eval, modes, declines)
@@ -1429,10 +1431,13 @@ pub(crate) struct ClassScorer<'a> {
 /// `MIX_PARITY_MODEL` with an O(1) exponent on CL declared at `1e-6`, at the default
 /// `inner_tol`: 0.46 from the exact gradient ungated, 8.2e-6 gated, against 1.0e-6 declared at
 /// 1 (`the_mixture_fd_gradient_resolves_a_small_exponents_step`, #3096).
-pub(crate) fn mixture_gradient_fd(
+///
+/// A probe the objective cannot score is missing, not a value, by the rule the other stencils
+/// share ([`difference_of_usable`](crate::estimation::outer_optimizer::difference_of_usable), #3723).
+pub(crate) fn mixture_fd_difference(
     model: &CompiledModel, population: &Population, x: &[f64], init_params: &ModelParameters,
     options: &FitOptions, schedules: Option<&ScheduleCache>,
-) -> Vec<f64> {
+) -> crate::estimation::outer_optimizer::GatedDiff {
     use crate::estimation::fd_resolution::{
         inner_resolved, resolve_floored_step, tight_tol, Difference,
     };
@@ -1459,6 +1464,8 @@ pub(crate) fn mixture_gradient_fd(
         (xp[i] > xm[i]).then_some((xp, xm))
     };
     let mut g = vec![0.0f64; x.len()];
+    let (mut nonfinite, mut missing) = (Vec::new(), Vec::new());
+    let mut centre: Option<f64> = None;
     for i in 0..x.len() {
         if floor[i] < 1.0 {
             let resolved = resolve_floored_step(floor[i], |fl, tight| {
@@ -1476,6 +1483,8 @@ pub(crate) fn mixture_gradient_fd(
             if let Some(r) = resolved {
                 if r.value.is_finite() {
                     g[i] = r.value;
+                } else {
+                    nonfinite.push(i);
                 }
                 continue;
             }
@@ -1483,9 +1492,26 @@ pub(crate) fn mixture_gradient_fd(
         let Some((xp, xm)) = probes(i, floor[i]) else { continue };
         let fp = ofv_at(&xp, false).expect("the τ probe always has a value");
         let fm = ofv_at(&xm, false).expect("the τ probe always has a value");
-        g[i] = (fp - fm) / (xp[i] - xm[i]);
+        let f0 = || {
+            *centre.get_or_insert_with(|| ofv_at(x, false).expect("the τ probe always has a value"))
+        };
+        let at = [xm[i], x[i], xp[i]];
+        match crate::estimation::outer_optimizer::difference_of_usable(fp, fm, f0, at) {
+            Some(d) if d.is_finite() => g[i] = d,
+            Some(_) => nonfinite.push(i),
+            None => missing.push(i),
+        }
     }
-    g
+    crate::estimation::outer_optimizer::GatedDiff { grad: g, nonfinite, missing }
+}
+
+/// [`mixture_fd_difference`]'s gradient alone.
+#[cfg(test)]
+pub(crate) fn mixture_gradient_fd(
+    model: &CompiledModel, population: &Population, x: &[f64], init_params: &ModelParameters,
+    options: &FitOptions, schedules: Option<&ScheduleCache>,
+) -> Vec<f64> {
+    mixture_fd_difference(model, population, x, init_params, options, schedules).grad
 }
 
 #[cfg(test)]
@@ -3317,6 +3343,54 @@ mod tests {
         let rel = (fd[k] - reference).abs() / reference.abs();
         eprintln!("MEASURE #2187 mixture bound: {} vs {reference:e}, rel {rel:e}", fd[k]);
         assert!(rel < 1e-3, "rel {rel:e}");
+    }
+
+    /// #3723: a probe the objective cannot score is missing, not a value. `V` carries
+    /// `(0.900001 - SH)^2.5`, undefined above `0.900001`. At `SH = 0.9` only the `+h` probe is
+    /// undefined, and the slope is the backward difference; differencing the wall gave 1.6e23.
+    /// At `SH = 1.5` no probe can be scored, so every free coordinate is 0 and the decline log
+    /// says how many, which is what a verification leg reads.
+    #[test]
+    fn mixture_fd_gradient_reports_the_coordinates_it_could_not_form() {
+        use crate::estimation::outer_optimizer::OuterFdDeclineLog;
+        use crate::estimation::parameterization::{compute_bounds, pack_params, unpack_params};
+        use std::sync::atomic::Ordering;
+        let src = MIX_PARITY_MODEL
+            .replace(
+                "  theta BWT(0.05, -5.0, 5.0)\n",
+                "  theta BWT(0.05, -5.0, 5.0)\n  theta SH(0.5, -1.0, 2.0)\n",
+            )
+            .replace("V  = TVV\n", "V  = TVV * (1 + 0.3 * SH + (0.900001 - SH)^2.5)\n");
+        assert!(src.contains("theta SH(") && src.contains("(0.900001 - SH)^2.5"));
+        let mut model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+        model.gradient_method = crate::types::GradientMethod::Fd;
+        let params = &model.default_params;
+        let k = model.theta_names.iter().position(|n| n == "SH").unwrap();
+        let pop = read_pop(&bimodal_csv(4, 1.0, 3.0));
+        let opts = crate::types::FitOptions::default();
+        let at = |sh: f64| {
+            let mut x = pack_params(params);
+            x[k] = sh;
+            let p = unpack_params(&x, params);
+            let eval = super::mixture_ofv(&model, &pop, &p, &opts, None);
+            let log = OuterFdDeclineLog::new(pop.subjects.len());
+            let g = super::mixture_outer_gradient(
+                &model, &pop, params, &x, &opts, &eval, None, &log, None,
+            );
+            (g, log.unformed.load(Ordering::Relaxed))
+        };
+        let (inside, n) = at(0.5);
+        assert_eq!(n, 0);
+        assert!(inside[k] != 0.0);
+        let (edge, n) = at(0.9);
+        eprintln!("MEASURE #3723: slope inside {}, at the edge {}", inside[k], edge[k]);
+        assert_eq!(n, 0, "the backward probe forms it");
+        assert!(edge[k] != 0.0 && edge[k].abs() < 1e6, "{}", edge[k]);
+        let (outside, n) = at(1.5);
+        let b = compute_bounds(params);
+        let free = b.lower.iter().zip(&b.upper).filter(|(l, u)| l < u).count();
+        assert_eq!(n, free);
+        assert!(outside.iter().all(|v| *v == 0.0), "{outside:?}");
     }
 
     /// #3096: the `gradient = fd` opt-out's outer gradient (`mixture_gradient_fd`) passes the
