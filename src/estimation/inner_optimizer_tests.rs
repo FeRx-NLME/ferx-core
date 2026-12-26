@@ -6607,7 +6607,10 @@ fn an_extrapolated_predicted_start_still_reaches_the_mode() {
             None,
             outcome,
         );
-        assert!(!got[2].0, "η = {far}: no Nelder–Mead recovery needed");
+        // Past η ≈ 400 every prediction is 0 and the objective about 3e14, with a wall of 1e20 and
+        // more between there and the mode. A descent does not cross it but by a lucky long step,
+        // so from +1000 the recovery may be what reaches the mode; from −750 and below none was needed.
+        assert!(far > 0.0 || !got[2].0, "η = {far}: no Nelder–Mead recovery needed");
         for (&a, &b) in got[2].1.iter().zip(&from_modes[2].1) {
             assert!(a.is_finite() && b.is_finite(), "η = {far}: {a} vs {b}");
             worst = worst.max((a - b).abs() / (1.0 + b.abs()));

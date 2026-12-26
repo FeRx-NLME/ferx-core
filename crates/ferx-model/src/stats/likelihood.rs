@@ -1700,7 +1700,14 @@ pub fn foce_subject_nll_cov_split(
     let joint_share = try_joint_pktte_shared_solve(model, subject, theta, eta_hat.as_slice());
     let predict = || match held_preds {
         Some(p) => p.to_vec(),
-        None => model_predictions(model, subject, theta, eta_hat.as_slice()),
+        None => {
+            let (eta, mut planned) = (eta_hat.as_slice(), Vec::new());
+            if plan_value_preds(model, subject, None, theta, eta, &mut planned) {
+                planned
+            } else {
+                model_predictions(model, subject, theta, eta)
+            }
+        }
     };
     #[cfg(feature = "survival")]
     let ipreds = match &joint_share {

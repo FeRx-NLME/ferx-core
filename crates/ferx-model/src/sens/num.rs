@@ -661,6 +661,22 @@ pub trait RecHooks: Sized {
     fn br_value(self) -> f64
     where
         Self: PkNum;
+    /// A number equal only for values that are one function of the inputs (for plain values, one
+    /// number); `None` where the type cannot tell.
+    fn ident(self) -> Option<u64> {
+        None
+    }
+    /// The step matrices of a closed form's modes (`kernel_jit::modes`). A value and a recording
+    /// type run one kernel; every other one takes the textbook formulas.
+    fn step_matrices(
+        spec: crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeSpec,
+        inputs: &[Self],
+    ) -> Vec<Self>
+    where
+        Self: PkNum,
+    {
+        spec.reference(inputs)
+    }
     /// The states of `x' = A·x + b` after each gap `h[k] ≥ 0`, `n` per gap: from the start state
     /// `x0[from[k]]` or, where that is `None`, from the state after the gap before. `a` is
     /// `n×n` row-major, `x0` holds `n` per start. `None` where no exponential exists (a value
@@ -949,6 +965,16 @@ pub(crate) use plain_rechooks_methods;
 
 impl RecHooks for f64 {
     plain_rechooks_methods!();
+    fn ident(self) -> Option<u64> {
+        Some(self.to_bits())
+    }
+    fn step_matrices(
+        spec: crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeSpec, inputs: &[f64],
+    ) -> Vec<f64> {
+        let mut out = vec![0.0; spec.n_out()];
+        spec.run_packed(vm::Layout::F64, inputs, false, &mut out);
+        out
+    }
     fn linear_flow(
         a: &[f64], b: &[f64], x0: &[f64], from: &[Option<u16>], h: &[f64],
     ) -> Option<Vec<f64>> {

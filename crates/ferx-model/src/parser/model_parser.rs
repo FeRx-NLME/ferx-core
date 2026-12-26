@@ -7403,7 +7403,7 @@ pub fn parse_full_model_with(
         )?;
         // Deliberately NOT a `check_dose_attr_double_use` site, unlike `[scaling]`
         // and `[adaptive_dosing] observe` (#1004). An analytical init amount is not
-        // a dose: `pk::analytical_init_concentration_g` propagates it with `F = 1`
+        // a dose: `pk::init_concentrations_g` propagates it with `F = 1`
         // and no lag ("an initial condition is not an absorbed dose, so
         // bioavailability does not apply"), so `init(depot) = F * 500` — the
         // bioavailable residue of a pre-study dose — applies `F` exactly once, to a
@@ -15292,7 +15292,7 @@ pub fn analytical_init_cmt(pk_model: PkModel, name: &str) -> Result<usize, Strin
     // transit models (`one_cpt_transit`, `two_cpt_transit`) are `is_oral()`
     // (absorption layout, central = cmt 2) but their "depot" is a lumped
     // Gamma-convolution memory with no closed form for a seeded amount, so a transit
-    // depot init is rejected here — otherwise `analytical_init_concentration_g`'s
+    // depot init is rejected here — otherwise `init_concentrations_g`'s
     // depot arm would silently drop it (#386).
     let depot_seedable =
         matches!(pk_model, PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral);
@@ -17351,7 +17351,7 @@ pub fn ode_free_slot_count(names: &[String]) -> usize {
 /// `pk(..., f=F)` against those names too, so such a parameter escapes this check (that model has
 /// a wider defect, #1026: reading the name off the prediction path yields `NaN`).
 /// `[initial_conditions]` is deliberately **not** a call site: an analytical init amount is
-/// propagated by `pk::analytical_init_concentration_g` with `F = 1` and no lag, so a dose
+/// propagated by `pk::init_concentrations_g` with `F = 1` and no lag, so a dose
 /// attribute there applies once, not twice.
 pub fn check_dose_attr_double_use(
     indiv_param_names: &[String], indiv_param_slots: &[usize],

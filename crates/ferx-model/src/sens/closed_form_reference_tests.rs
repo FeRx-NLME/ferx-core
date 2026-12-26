@@ -6,11 +6,13 @@
 //! at 60 digits, differentiated there — a third computation, outside both ferx engines
 //! (`tests/data/closed_form_mpmath.txt`, one case per line:
 //! `kind;params;t;ii;dur;value;grad;hess upper triangle;peripheral concentrations`).
-//! The `oral*` rows also check the event-driven propagators from a loaded depot, and every row
+//! The `oral*` rows also check the event walk's states from a loaded depot, and every row
 //! with a peripheral column the `pk` peripheral closed forms.
 
 use crate::sens::dual2::Dual2;
-use crate::types::DoseEvent;
+use crate::sens::modal_state::ModalStates;
+use crate::sens::propagate::PkDual;
+use crate::types::{DoseEvent, PkModel};
 
 type D = Dual2<7>;
 
@@ -79,31 +81,33 @@ fn closed_form(c: &Case) -> D {
     }
 }
 
-/// The central concentration of an `oral*` (non-SS) case through the event-driven
-/// propagator, from the dose in the depot.
+/// The central concentration of an `oral*` (non-SS) case through the event walk's states, from
+/// the dose in the depot.
 fn propagated(c: &Case) -> Option<D> {
-    use crate::sens::propagate as p;
-    let x: Vec<D> =
-        (0..7).map(|i| c.p.get(i).map_or(D::constant(0.0), |&v| D::var(v, i))).collect();
-    let (dt, z) = (D::constant(c.t), D::constant(0.0));
-    let mut s = [D::constant(100.0), z, z, z];
-    match c.kind.as_str() {
-        "oral1" => {
-            p::propagate_one_cpt_oral_g(&mut s, dt, x[0], x[1], x[2], z, z);
-            Some(s[1] / x[1])
-        }
-        "oral2" => {
-            p::propagate_two_cpt_oral_g(&mut s, dt, x[0], x[1], x[2], x[3], x[4], z, z, z);
-            Some(s[1] / x[1])
-        }
-        "oral3" => {
-            p::propagate_three_cpt_oral_g(
-                &mut s, dt, x[0], x[1], x[2], x[3], x[4], x[5], x[6], z, z, z, z,
-            );
-            Some(s[1] / x[1])
-        }
-        _ => None,
-    }
+    let model = match c.kind.as_str() {
+        "oral1" => PkModel::OneCptOral,
+        "oral2" => PkModel::TwoCptOral,
+        "oral3" => PkModel::ThreeCptOral,
+        _ => return None,
+    };
+    let at = |i: usize| c.p.get(i).map_or(D::constant(0.0), |&v| D::var(v, i));
+    // `[cl, v, ka]`, with the peripherals' `q`, `v` from the third on where there are any.
+    let ka = c.p.len() - 1;
+    let pk = PkDual {
+        cl: at(0),
+        v: at(1),
+        q: if ka > 2 { at(2) } else { at(7) },
+        v2: if ka > 2 { at(3) } else { at(7) },
+        q3: if ka > 4 { at(4) } else { at(7) },
+        v3: if ka > 4 { at(5) } else { at(7) },
+        ka: at(ka),
+        f: D::constant(1.0),
+    };
+    let mut w = ModalStates::<D>::new(model, false);
+    let s = w.bolus(None, 0, D::constant(100.0), &pk);
+    let s = w.flow(Some(s), D::constant(c.t), &pk, &[None; 4])?;
+    let central = w.read(&s);
+    Some(w.finish()[central] / pk.v)
 }
 
 /// The peripheral concentrations of a case through the `pk` peripheral closed forms.

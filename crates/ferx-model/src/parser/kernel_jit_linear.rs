@@ -29,6 +29,7 @@
 //! depend on each other ([`Table::levels`]), each a product with `Q₀⁻¹`, whose entries lie in the
 //! closure too.
 
+use super::modes::{Inputs, ModeLog, ModeSpec};
 use super::*;
 
 /// Degree-13 Padé numerator coefficients (Higham 2005, eq. 10.33).
@@ -75,11 +76,17 @@ fn tl(lb: usize, tan: usize, t: usize, i: usize) -> usize {
     }
 }
 
+/// The highest total order of `layout`'s lanes: past it a product of lanes less their values is 0.
+pub(super) fn entries_order(layout: Layout) -> usize {
+    let base = if layout.m > 0 { 2 } else { usize::from(layout.base_lanes() > 1) };
+    base + usize::from(layout.tan > 0)
+}
+
 /// What a sweep's product computes, as `(o, u, v)`: `out_o += u_u·v_v`. Forward, `u` and `v` are
 /// the factors. In a reverse `u` is the result's adjoint, `v` the other factor and `out` a
 /// factor's adjoint: [`kappa`] transposed, or, forward over reverse, the base layout's transposed
 /// with the product rule over the tangent blocks.
-fn entries(layout: Layout, sweep: Sweep) -> Vec<(usize, usize, usize)> {
+pub(super) fn entries(layout: Layout, sweep: Sweep) -> Vec<(usize, usize, usize)> {
     let base = match sweep {
         Sweep::Forward => return kappa(layout),
         Sweep::Reverse => return kappa(layout).into_iter().map(|(l, p, q)| (p, l, q)).collect(),
@@ -101,13 +108,13 @@ fn entries(layout: Layout, sweep: Sweep) -> Vec<(usize, usize, usize)> {
 }
 
 /// A set of lanes.
-type Mask = Vec<u64>;
+pub(super) type Mask = Vec<u64>;
 
 fn has(m: &Mask, k: usize) -> bool {
     m[k / 64] >> (k % 64) & 1 == 1
 }
 
-fn full(l: usize) -> Mask {
+pub(super) fn full(l: usize) -> Mask {
     let mut m = vec![!0; l.div_ceil(64)];
     if l % 64 != 0 {
         *m.last_mut().expect("a lane") = (1 << (l % 64)) - 1;
@@ -116,7 +123,7 @@ fn full(l: usize) -> Mask {
 }
 
 /// The lanes of `m` (`l` each) that are not zero throughout.
-fn live(m: &[f64], l: usize) -> Mask {
+pub(super) fn live(m: &[f64], l: usize) -> Mask {
     let mut out = vec![0; l.div_ceil(64)];
     for e in m.chunks_exact(l) {
         for (k, v) in e.iter().enumerate() {
@@ -128,7 +135,7 @@ fn live(m: &[f64], l: usize) -> Mask {
 
 /// Which index of a [`Run`] stands still while the other two step.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Still {
+pub(super) enum Still {
     V,
     U,
     O,
@@ -136,7 +143,7 @@ enum Still {
 
 /// `len` consecutive entries of a lane table: a short vector operation.
 #[derive(Clone, Copy, Debug)]
-struct Run {
+pub(super) struct Run {
     still: Still,
     o: usize,
     u: usize,
@@ -171,8 +178,8 @@ fn runs(list: &[(usize, usize, usize)]) -> Vec<Run> {
 }
 
 /// A sweep's lane arithmetic over the lanes its factors hold.
-struct Table {
-    runs: Vec<Run>,
+pub(super) struct Table {
+    pub(super) runs: Vec<Run>,
     /// For a solve `Q·X = P`: its lanes in groups that depend on earlier groups only, each with
     /// its lanes and the products to subtract first.
     levels: Vec<(Vec<Run>, Vec<Run>)>,
@@ -182,7 +189,7 @@ struct Table {
 
 /// Which lanes a [`Table`]'s factors hold.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Closed {
+pub(super) enum Closed {
     /// The given ones.
     No,
     /// Those that products of the given ones reach: every matrix of a family.
@@ -214,7 +221,9 @@ pub(super) fn release_thread() {
 }
 
 /// The table of `sweep` at `layout` for factors holding the lanes `mu` and `mv`.
-fn table(layout: Layout, sweep: Sweep, closed: Closed, mu: &Mask, mv: &Mask) -> std::rc::Rc<Table> {
+pub(super) fn table(
+    layout: Layout, sweep: Sweep, closed: Closed, mu: &Mask, mv: &Mask,
+) -> std::rc::Rc<Table> {
     TABLES.with(|c| {
         let mut c = c.borrow_mut();
         let hit = c.iter().find(|((l, s, k, u, v), _)| {
@@ -281,20 +290,20 @@ fn build(layout: Layout, sweep: Sweep, closed: Closed, mu: &Mask, mv: &Mask) -> 
 
 /// Index terms of a bilinear product as one side of it writes them: `(out, u, v)` entry numbers.
 #[derive(PartialEq, Debug)]
-struct Terms {
+pub(super) struct Terms {
     t: Vec<[u32; 3]>,
     /// One past the largest number of each column.
     end: [usize; 3],
 }
 
 /// The terms of `C = A·B` for each side: which matrix is written, from which two.
-type Sides = [Terms; 3];
-const FWD: usize = 0; // C += A·B
-const ADJ_A: usize = 1; // Ā += C̄·B'
-const ADJ_B: usize = 2; // B̄ += A'·C̄
+pub(super) type Sides = [Terms; 3];
+pub(super) const FWD: usize = 0; // C += A·B
+pub(super) const ADJ_A: usize = 1; // Ā += C̄·B'
+pub(super) const ADJ_B: usize = 2; // B̄ += A'·C̄
 
 /// The three sides of the terms `C[c] += A[a]·B[b]`, given as `(a, b, c)`.
-fn sides(abc: impl Iterator<Item = (usize, usize, usize)> + Clone) -> Sides {
+pub(super) fn sides(abc: impl Iterator<Item = (usize, usize, usize)> + Clone) -> Sides {
     let of = |f: fn((usize, usize, usize)) -> [usize; 3]| {
         let t: Vec<[u32; 3]> = abc.clone().map(|x| f(x).map(|i| i as u32)).collect();
         let end = std::array::from_fn(|k| t.iter().map(|t| t[k] as usize + 1).max().unwrap_or(0));
@@ -305,7 +314,7 @@ fn sides(abc: impl Iterator<Item = (usize, usize, usize)> + Clone) -> Sides {
 
 /// `out_o += sign·u_u·v_v` over `runs` for every index term. The strides `s` are the lanes per
 /// entry of `[out, u, v]`.
-fn bil(
+pub(super) fn bil(
     runs: &[Run], terms: &Terms, s: [usize; 3], sign: f64, out: &mut [f64], u: &[f64], v: &[f64],
 ) {
     #[cfg(test)]
@@ -494,6 +503,117 @@ impl System {
     }
 }
 
+/// What a segment call runs.
+#[derive(Clone)]
+pub enum Segment {
+    /// The matrix exponential over a list of gaps.
+    Flow(Arc<LinSpec>),
+    /// The step matrices of a closed form's modes ([`modes`](super::modes)).
+    Modes(Arc<ModeSpec>),
+}
+
+impl Segment {
+    pub(super) fn n_in(&self) -> usize {
+        match self {
+            Segment::Flow(s) => s.n_in(),
+            Segment::Modes(s) => s.n_in(),
+        }
+    }
+    pub(super) fn n_out(&self) -> usize {
+        match self {
+            Segment::Flow(s) => s.n_out(),
+            Segment::Modes(s) => s.n_out(),
+        }
+    }
+    /// The call over `layout`, what a reverse reads kept in `store` with `keep`: its number there.
+    /// `None` where it has no value.
+    pub(super) fn run(
+        &self, layout: Layout, args: &[u32], inputs: &[f64], store: &mut Store, keep: bool,
+        out: &mut [f64],
+    ) -> Option<usize> {
+        match self {
+            Segment::Flow(s) => s.run(layout, args, inputs, store, keep, out),
+            Segment::Modes(s) => {
+                store.modes.extend(s.run_packed(layout, inputs, keep, out));
+                Some(store.modes.len().saturating_sub(1))
+            }
+        }
+    }
+    /// The reverse of the kept call `call`, one pass of `sweeps` per seed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_rev(
+        &self, layout: Layout, sweeps: &[Sweep], store: &Store, back: &mut Back, call: usize,
+        inputs: &[f64], xs: &[f64], out_adj: &[f64], in_adj: &mut [f64],
+    ) -> bool {
+        match self {
+            Segment::Flow(s) => {
+                s.run_rev(layout, sweeps, store, back, call, inputs, xs, out_adj, in_adj)
+            }
+            Segment::Modes(s) => {
+                let slots: Vec<u32> = (0..s.n_in() as u32).collect();
+                let x = Inputs { buf: inputs, slots: &slots };
+                let (w, o) = (s.n_in() * layout.lanes(), xs.len());
+                for (sd, &sweep) in sweeps.iter().enumerate() {
+                    let ib = &mut in_adj[sd * w..][..w];
+                    let mut bars = [&*ib, &out_adj[sd * o..][..o]].concat();
+                    let once = std::iter::once(sweep);
+                    s.run_rev(layout, once, &store.modes[call], x, xs, &mut bars, w + o, w);
+                    ib.copy_from_slice(&bars[..w]);
+                }
+                true
+            }
+        }
+    }
+    /// [`Self::run`] with the inputs in the slots `args` of `buf`.
+    pub(super) fn run_at(
+        &self, layout: Layout, args: &[u32], buf: &[f64], store: &mut Store, keep: bool,
+        out: &mut [f64],
+    ) -> Option<usize> {
+        if let Segment::Modes(s) = self {
+            store.modes.extend(s.run(layout, Inputs { buf, slots: args }, keep, out));
+            return Some(store.modes.len().saturating_sub(1));
+        }
+        let mut tmp = Buf::new(0);
+        let inputs = read_slots(buf, args, layout.lanes(), &mut tmp.0);
+        self.run(layout, args, inputs, store, keep, out)
+    }
+    /// [`Self::run_rev`] over a plan's slots: `buf` the forward's, and per seed a block of
+    /// `stride` adjoints in `adj`. The results lie from `outs` on, the inputs before them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_rev_at(
+        &self, layout: Layout, sweeps: &[Sweep], store: &Store, back: &mut Back, call: usize,
+        args: &[u32], buf: &[f64], outs: usize, adj: &mut [f64], stride: usize,
+    ) -> bool {
+        let l = layout.lanes();
+        let ran = outs..outs + self.n_out() * l;
+        let xs = &buf[ran.clone()];
+        if let Segment::Modes(s) = self {
+            let x = Inputs { buf, slots: args };
+            let each = sweeps.iter().copied();
+            s.run_rev(layout, each, &store.modes[call], x, xs, adj, stride, outs);
+            return true;
+        }
+        let mut tmp = Buf::new(0);
+        let inputs = read_slots(buf, args, l, &mut tmp.0);
+        let mut bars = Buf::new(0);
+        let out_adj = if sweeps.len() == 1 {
+            &adj[ran]
+        } else {
+            adj.chunks_exact(stride).for_each(|a| bars.0.extend_from_slice(&a[ran.clone()]));
+            &bars[..]
+        };
+        let w = args.len() * l;
+        let mut ia = Buf::new(sweeps.len() * w);
+        if !self.run_rev(layout, sweeps, store, back, call, inputs, xs, out_adj, &mut ia) {
+            return false;
+        }
+        for sd in 0..sweeps.len() {
+            add_slots(&ia[sd * w..][..w], args, l, &mut adj[sd * stride..]);
+        }
+        true
+    }
+}
+
 /// A linear-segment call: `inputs = [A's and b's held entries, the start states, the gaps]`,
 /// `outputs` the state after every gap.
 pub struct LinSpec {
@@ -558,6 +678,8 @@ pub struct Store {
     calls: Vec<Vec<(usize, usize)>>,
     /// The lanes the kept matrices hold per entry.
     l: usize,
+    /// The kept step matrices of closed forms' modes.
+    modes: Vec<ModeLog>,
 }
 
 /// The seeds of every group's powers in a reverse, per seed of the sweep.
@@ -605,6 +727,7 @@ impl Store {
             groups: self.groups.iter().map(|g| Group { ..*g }).collect(),
             calls: self.calls.clone(),
             l,
+            modes: self.modes.iter().map(|m| m.map(l, f)).collect(),
         }
     }
 
@@ -1125,21 +1248,7 @@ pub fn record_flow(
         fail_here("a linear segment's record-time run failed");
         return None;
     }
-    let spec = Arc::new(spec);
-    let id = rec(|r| {
-        r.loops.push(CallKind::Linear(spec));
-        (r.loops.len() - 1) as u32
-    });
-    for a in regs {
-        rec(|r| r.code.push(Flat::LoopArg { a }));
-    }
-    rec(|r| r.code.push(Flat::Loop { id }));
-    Some(
-        out.iter()
-            .enumerate()
-            .map(|(k, &v)| Tr::mk(v, node(None, |d| Flat::LoopOut { d, k: k as u32 }), true))
-            .collect(),
-    )
+    Some(record_call(CallKind::Linear(Segment::Flow(Arc::new(spec))), regs.into_iter(), &out))
 }
 
 #[cfg(test)]

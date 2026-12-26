@@ -12602,7 +12602,11 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         // leaves that one to the native predictor.
         let n_served = if label.contains("inverse Gaussian") { 2 } else { 3 };
         let (served, worst) = plan_values_ulps(&m, &s, None, &etas[..n_served], &native);
-        if !(served && worst == 0 && crate::stats::likelihood::plan_value_route(&m)) {
+        // `F` moves the end of an infusion of given rate: the plan walks the events, the native
+        // predictor superposes, and the two group the times differently. At most 2 ulp apart
+        // over 29 times at 11 values of `η`; every other class is one walk on both sides.
+        let apart = if label == "F + rate" { 4 } else { 0 };
+        if !(served && worst <= apart && crate::stats::likelihood::plan_value_route(&m)) {
             off.push(format!("{label}: served {served}, {worst} ulp"));
         }
     }
@@ -14054,6 +14058,73 @@ fn plan_values_declines_a_point_no_plan_serves_without_recording() {
     let got = values(&e1).expect("the recorded variant serves the moved point");
     assert_eq!(planned(), 0);
     assert_eq!(got, native(&e1));
+}
+
+/// A closed form's kernels belong to the model, not to a subject's design: a subject with fewer
+/// doses and readings at other times runs kernels the first one had made. Without a chunk per
+/// step, or with a chunk that lays out a subject's own number of literals, every design
+/// interprets and compiles its own, which made FOCEI fits with 20 doses 2.4 times as long.
+#[test]
+fn designs_share_the_kernels_of_a_closed_form() {
+    let dose = |t: f64, rate: f64| DoseEvent::new(t, 100.0, 1, rate, false, 0.0);
+    let design = |n: usize, every: f64, rate: f64| -> (Vec<DoseEvent>, Vec<f64>) {
+        let doses = (0..n).map(|k| dose(k as f64 * every, rate)).collect();
+        let read = |k: usize| [0.7, 2.9, 7.1].map(|t| k as f64 * every + t + 0.01 * k as f64);
+        (doses, (0..n).flat_map(read).collect())
+    };
+    for (label, src, rate, reset) in [
+        ("oral", ONE_CPT_ORAL, 0.0, false),
+        ("two compartments", TWO_CPT_IV_COMBINED, 0.0, false),
+        ("infusion", TWO_CPT_IV_COMBINED, 50.0, false),
+        ("event walk", TWO_CPT_IV_COMBINED, 0.0, true),
+    ] {
+        let m = parse_model_string(src).unwrap();
+        let theta = moved_params(&m).theta;
+        let eta = vec![0.05; m.n_eta];
+        let plan = |n: usize, every: f64| {
+            let (doses, times) = design(n, every, rate);
+            let mut s = subject(&m, doses, &times, &eta);
+            if reset {
+                s.reset_times = vec![every * 1.5];
+            }
+            with_plan(&m, &s, None, &theta, &eta, &mut |p| Some(p.clone())).expect("a plan")
+        };
+        let (many, few) = (plan(12, 12.0), plan(5, 15.5));
+        let made: std::collections::HashSet<usize> = many.chunk_programs().into_iter().collect();
+        let own = few.chunk_programs().iter().filter(|p| !made.contains(p)).count();
+        assert_eq!(own, 0, "{label}: kernels of its own, of {}", few.chunk_programs().len());
+        assert!(few.chunk_programs().len() < many.chunk_programs().len(), "{label}");
+    }
+}
+
+/// One plan serves two compartments on both sides of `k10 + k12 = k21`, where the larger of the
+/// two mode offsets changes places (`two_cpt::offsets_g`): superposition and the event walk (the
+/// reset). A branch there would record a plan more for every subject that crosses it.
+#[test]
+fn one_plan_serves_both_orders_of_the_mode_offsets() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let model = parse_model_string(TWO_CPT_IV_COMBINED).unwrap();
+    let theta = moved_params(&model).theta;
+    let (e0, e1) = (vec![0.0, 0.0], vec![0.0, 10f64.ln()]);
+    let u = |e: &[f64]| {
+        let (v1, q) = (theta[1] * e[1].exp(), theta[2]);
+        theta[0] * e[0].exp() / v1 + q / v1 - q / theta[3]
+    };
+    assert!(u(&e0) > 0.0 && u(&e1) < 0.0, "the straddle: {} {}", u(&e0), u(&e1));
+    for reset in [false, true] {
+        let mut s = multidose_subject(&model, &[0.5, 1.0, 3.0, 12.6, 18.0, 30.0], 2);
+        if reset {
+            s.reset_times = vec![10.0];
+        }
+        let native = |e: &[f64]| crate::pk::compute_predictions_with_tv(&model, &s, &theta, e);
+        kj::TEMPLATE_PROBE.with(|p| p.replace((false, 0, 0)));
+        for e in [&e0, &e1] {
+            let mut out = Vec::new();
+            assert!(plan_values(&model, &s, None, &theta, e, &mut out), "reset {reset}: {e:?}");
+            assert_eq!(out, native(e), "reset {reset}: {e:?}");
+        }
+        assert_eq!(kj::TEMPLATE_PROBE.with(|p| p.get()).1, 1, "reset {reset}: one recording");
+    }
 }
 
 /// One plan serves an infusion end on both sides of an observation (#3010): the end of a

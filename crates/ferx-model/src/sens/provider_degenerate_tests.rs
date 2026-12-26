@@ -601,7 +601,6 @@ fn a_dose_recurrence_is_the_superposition_of_its_doses() {
             })
             .with_disposition(flags);
             for (r, (doses, reset)) in regimens.iter().enumerate() {
-                let mut history = d.history(doses, d.disposition(flags));
                 for t in [
                     0.0,
                     40.0,
@@ -631,7 +630,8 @@ fn a_dose_recurrence_is_the_superposition_of_its_doses() {
                         v.extend(x.hess.iter().flatten());
                         v
                     };
-                    let got = flat(history.concentration(t, floor));
+                    let history = d.history(doses, d.disposition(flags));
+                    let got = flat(history.concentrations(std::iter::once((t, floor)))[0]);
                     let want = flat(superposed(&d, flags, doses, t, floor));
                     for (c, (g, w)) in got.iter().zip(&want).enumerate() {
                         let err = (g - w).abs() / w.abs().max(1e-3);

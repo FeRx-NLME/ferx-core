@@ -1,0 +1,458 @@
+//! The amounts of a 1–3 compartment disposition, with or without a depot, carried from event to
+//! event in the disposition's modes while its parameters change: the state of the event walk
+//! ([`propagate`](super::propagate)) for predictions (`T = f64`) and every recording of them.
+//!
+//! **Coordinates.** With the micro rates `k_j1` back from peripheral `j`, `k_1j` into it and
+//! `d_jm = k_j1 − λ_m`, mode `m` of the amounts `x` is `y_m = x_1 + Σ_j (k_j1/d_jm)·x_j` and the
+//! amounts are `x_1 = Σ_m c_m·y_m`, `x_j = Σ_m (k_1j·c_m/d_jm)·y_m`, `c_m` the residue of the
+//! central impulse response. Then `y_m' = −λ_m·y_m + g + R_m` with the depot's flux `g = KA·A`
+//! and the infusions `R`, `R_m` their rates in the coordinates of mode `m`: the walk
+//! of `kernel_jit::modes`.
+//!
+//! **A parameter change** leaves the amounts, so it is `y ← (into new)·(out of old)·y` and
+//! `g ← (KA'/KA)·g`: nothing at all for one compartment and an unchanged `KA`.
+//!
+//! **Coinciding micro rates.** `λ_2` of three compartments lies between `k_21` and `k_31`, so at
+//! `k_21 = k_31` both its `d` are 0 and `y_2` has a pole. The characteristic polynomial at `k_21`
+//! and `k_31` gives `Π_m d_2m = k_12·k_21·δ` and `Π_m d_3m = −k_13·k_31·δ`, `δ = k_31 − k_21`: so
+//! `d_22 = −δ·e_2` and `d_32 = δ·e_3` with `e_2, e_3 > 0` formed from the outer modes, and the
+//! coordinate `δ·y_2` and its way back are smooth through `δ = 0`. It is driven by `δ·g`, a
+//! second flux. The two-compartment `d` are the roots of `d² ∓ u·d − k_12·k_21`,
+//! `u = k_10 + k_12 − k_21`: the larger as a sum of positives, the other from their product.
+//!
+//! **An infusion into the depot** at rate `r` is `g = r + g̃` with `g̃' = −KA·g̃`: a constant input
+//! `r` like the central one, and a step of `∓r` in `g̃` where it starts and ends.
+//!
+//! **A steady state** is each mode's own geometric train, in closed form.
+
+use super::num::{bateman_ss, ss_factor, BranchCmp, PkNum};
+use super::one_cpt::{mode_infusion_ss, running_pulses};
+use super::propagate::{cl_or_v_degenerate_g, PkDual};
+use crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeWalk;
+use crate::pk::topology::Channel;
+use crate::types::PkModel;
+
+/// The infusion rate per [`Channel`] (central, the peripherals, the depot); `None`: none runs.
+pub(crate) type Rates<T> = [Option<T>; 4];
+const DEPOT: usize = 3;
+
+/// Add `x` to the rate into `ch`.
+pub(crate) fn add_rate<T: PkNum>(rates: &mut Rates<T>, ch: Channel, x: T) {
+    let r = &mut rates[slot(ch)];
+    *r = Some(r.map_or(x, |r| r + x));
+}
+
+fn slot(ch: Channel) -> usize {
+    match ch {
+        Channel::Central => 0,
+        Channel::Periph1 => 1,
+        Channel::Periph2 => 2,
+        Channel::Depot => DEPOT,
+    }
+}
+
+/// A dose of a steady state: a bolus's amount, or an infusion's rate and duration.
+pub(crate) enum Pulse<T> {
+    Bolus(T),
+    Infusion(T, T),
+}
+
+/// A coefficient; the 0s and 1s of most models cost nothing.
+#[derive(Clone, Copy)]
+enum Coef<T> {
+    Zero,
+    One,
+    Is(T),
+}
+
+impl<T: PkNum> Coef<T> {
+    fn of(self, x: T) -> Option<T> {
+        match self {
+            Coef::Zero => None,
+            Coef::One => Some(x),
+            Coef::Is(c) => Some(c * x),
+        }
+    }
+    fn times(self, o: Self) -> Self {
+        match (self, o) {
+            (Coef::Zero, _) | (_, Coef::Zero) => Coef::Zero,
+            (Coef::One, x) | (x, Coef::One) => x,
+            (Coef::Is(a), Coef::Is(b)) => Coef::Is(a * b),
+        }
+    }
+    fn plus(self, o: Self) -> Self {
+        match (self, o) {
+            (Coef::Zero, x) | (x, Coef::Zero) => x,
+            (a, b) => Coef::Is(a.number() + b.number()),
+        }
+    }
+    fn number(self) -> T {
+        match self {
+            Coef::Zero => T::from_f64(0.0),
+            Coef::One => T::from_f64(1.0),
+            Coef::Is(x) => x,
+        }
+    }
+}
+
+/// One parameter set's coordinates.
+struct Basis<T> {
+    /// Its rate constants in the walk; `None` where the amounts themselves are the coordinates
+    /// and no time ever passes.
+    rates: Option<u32>,
+    lam: Vec<T>,
+    /// The depot's flux over its amount.
+    ka: Coef<T>,
+    /// Per mode, its coordinate of a unit amount in each compartment, central first; the first
+    /// is also what drives it, over the depot's flux.
+    into: Vec<Vec<Coef<T>>>,
+    /// Per compartment, its amount of a unit of each mode.
+    out: Vec<Vec<Coef<T>>>,
+    /// Per compartment, the functional that reads it, once one has.
+    reads: Vec<Option<u32>>,
+}
+
+/// The modes of two compartments: `(λ, into, out)`.
+fn two<T: PkNum>(pk: &PkDual<T>) -> Modes<T> {
+    let (k10, k12, k21) = (pk.cl / pk.v, pk.q / pk.v, pk.q / pk.v2);
+    let (a, b, _) = super::two_cpt::macro_rates_g(pk.cl, pk.v, pk.q, pk.v2);
+    let (da, db) = super::two_cpt::offsets_g(k10, k12, k21, a - b);
+    let r = T::from_f64(1.0) / (a - b);
+    let per = k12 * r;
+    let less = |x: T| T::from_f64(0.0) - x;
+    (
+        vec![a, b],
+        vec![vec![Coef::One, Coef::Is(less(k21 / da))], vec![Coef::One, Coef::Is(k21 / db)]],
+        vec![vec![Coef::Is(da * r), Coef::Is(db * r)], vec![Coef::Is(less(per)), Coef::Is(per)]],
+    )
+}
+
+/// The modes of three compartments, the middle one's coordinate scaled by `δ = k31 − k21`.
+fn three<T: PkNum>(pk: &PkDual<T>) -> Modes<T> {
+    let (k12, k13) = (pk.q / pk.v, pk.q3 / pk.v);
+    let (a, b, g, k21, k31) =
+        super::three_cpt::macro_rates_three_cpt_g(pk.cl, pk.v, pk.q, pk.v2, pk.q3, pk.v3);
+    let less = |x: T| T::from_f64(0.0) - x;
+    let (ab, bg, ag) = (a - b, b - g, a - g);
+    // `d_2m`, `d_3m` of the outer modes, and `e_2`, `e_3` from the products over all three.
+    let (a2, a3, g2, g3) = (k21 - a, k31 - a, k21 - g, k31 - g);
+    let (e2, e3) = (less(k12 * k21 / (a2 * g2)), less(k13 * k31 / (a3 * g3)));
+    // `Π_{n≠m}(λ_n − λ_m)` of the outer modes, and `(α − β)(β − γ)`.
+    let one = T::from_f64(1.0);
+    let (pa, pb, pg) = (one / (ab * ag), one / (ab * bg), one / (ag * bg));
+    let delta = k31 - k21;
+    let is = Coef::Is;
+    (
+        vec![a, b, g],
+        vec![
+            vec![Coef::One, is(k21 / a2), is(k31 / a3)],
+            vec![is(delta), is(less(k21 / e2)), is(k31 / e3)],
+            vec![Coef::One, is(k21 / g2), is(k31 / g3)],
+        ],
+        vec![
+            vec![is(a2 * a3 * pa), is(delta * e2 * e3 * pb), is(g2 * g3 * pg)],
+            vec![is(k12 * a3 * pa), is(less(k12 * e3 * pb)), is(k12 * g3 * pg)],
+            vec![is(k13 * a2 * pa), is(k13 * e2 * pb), is(k13 * g2 * pg)],
+        ],
+    )
+}
+
+type Modes<T> = (Vec<T>, Vec<Vec<Coef<T>>>, Vec<Vec<Coef<T>>>);
+
+/// A state of the walk; the empty system has none. One that a dose or a change of rates is added
+/// to is gone: only what comes back counts.
+#[derive(Clone, Copy)]
+pub(crate) struct At<T> {
+    step: u32,
+    basis: usize,
+    /// The infusions its components hold.
+    rates: Rates<T>,
+}
+
+/// The states of one subject's walk.
+pub(crate) struct ModalStates<T> {
+    n_states: usize,
+    /// Whether slot 0 of the state layout is a depot, and how many peripherals there are.
+    depot: bool,
+    periph: usize,
+    walk: ModeWalk<T>,
+    /// Per parameter set met, the inputs that say which and its basis (`None`: outside the
+    /// domain).
+    known: Vec<(Vec<u32>, Option<usize>)>,
+    bases: Vec<Basis<T>>,
+}
+
+impl<T: PkNum> ModalStates<T> {
+    /// Over `pk_model`'s compartments, with infusions where `infused`.
+    pub fn new(pk_model: PkModel, infused: bool) -> Self {
+        let (n_states, central) = pk_model.topology().state_layout();
+        let (depot, modes) = (central == 1, n_states - central);
+        // Three compartments drive their middle mode with a multiple of the flux of its own.
+        let flux: &[u8] = if modes == 3 { &[0, 1, 0] } else { &[0; 2][..modes] };
+        let rate = &[0, 1, 2][..modes];
+        let walk = ModeWalk::new(modes, depot.then_some(flux), infused.then_some(rate));
+        let (known, bases) = (Vec::new(), Vec::new());
+        Self { n_states, depot, periph: modes - 1, walk, known, bases }
+    }
+
+    /// The basis of `pk`; `None` outside its domain (`V2`, `Q`, `V3`, `Q3` or `KA` not positive),
+    /// where the amounts stand still. `CL` and `V` are the caller's to check.
+    fn basis(&mut self, pk: &PkDual<T>) -> Option<usize> {
+        let mut key = [pk.cl, pk.v, pk.q, pk.v2, pk.q3, pk.v3][..2 + 2 * self.periph].to_vec();
+        key.extend(self.depot.then_some(pk.ka));
+        let ids: Vec<u32> = key.iter().map(|&x| self.walk.number(x)).collect();
+        if let Some(k) = self.known.iter().rev().find(|k| k.0 == ids) {
+            return k.1;
+        }
+        let outside = key[2..].iter().any(|x| x.br_cmp_c(BranchCmp::Le, 0.0));
+        let b = (!outside).then(|| {
+            let (lam, into, out) = match self.periph {
+                0 => (vec![pk.cl / pk.v], vec![vec![Coef::One]], vec![vec![Coef::One]]),
+                1 => two(pk),
+                _ => three(pk),
+            };
+            let rates = Some(self.walk.rates(self.depot.then_some(pk.ka), &lam));
+            self.keep(Basis { rates, lam, ka: Coef::Is(pk.ka), into, out, reads: Vec::new() })
+        });
+        self.known.push((ids, b));
+        b
+    }
+
+    fn keep(&mut self, mut b: Basis<T>) -> usize {
+        b.reads = vec![None; self.n_states];
+        self.bases.push(b);
+        self.bases.len() - 1
+    }
+
+    /// The amounts as their own coordinates.
+    fn amounts(&mut self) -> usize {
+        let n = self.periph + 1;
+        let row = |i| (0..n).map(|j| if i == j { Coef::One } else { Coef::Zero }).collect();
+        let unit = || (0..n).map(row).collect();
+        let (into, out) = (unit(), unit());
+        self.keep(Basis { rates: None, lam: Vec::new(), ka: Coef::One, into, out, reads: vec![] })
+    }
+
+    /// Per flux of the walk, its multiple of the depot's in basis `b`.
+    fn fluxes(&self, b: usize) -> Vec<Coef<T>> {
+        let own = [Coef::One, if self.periph == 2 { self.bases[b].into[1][0] } else { Coef::One }];
+        own[..if self.depot { 1 + usize::from(self.periph == 2) } else { 0 }].to_vec()
+    }
+
+    /// `g` more in the depot's flux.
+    fn flux_adds(&self, b: usize, g: T) -> Vec<(u8, T, bool)> {
+        let of = self.fluxes(b).into_iter().enumerate();
+        of.filter_map(|(f, c)| c.of(g).map(|g| (ModeWalk::<T>::flux(f), g, false))).collect()
+    }
+
+    /// `amount` more in compartment `slot` of the state layout.
+    fn amount_adds(&self, b: usize, slot: usize, amount: T) -> Vec<(u8, T, bool)> {
+        let basis = &self.bases[b];
+        if self.depot && slot == 0 {
+            return basis.ka.of(amount).map_or(Vec::new(), |g| self.flux_adds(b, g));
+        }
+        let c = slot - usize::from(self.depot);
+        let modes = basis.into.iter().enumerate();
+        modes.filter_map(|(m, w)| w[c].of(amount).map(|y| (self.walk.mode(m), y, false))).collect()
+    }
+
+    /// The infusions in every mode's coordinate; one into the depot is one into the central
+    /// compartment (and a step of its flux, [`Self::enter`]).
+    fn rate_adds(&self, b: usize, rates: &Rates<T>) -> Vec<(u8, T, bool)> {
+        let of = |w: &Vec<Coef<T>>| {
+            let each = (0..=self.periph).map(|c| (c, rates[c])).chain([(0, rates[DEPOT])]);
+            let parts = each.filter_map(|(c, r)| w[c].of(r?));
+            parts.fold(None, |s: Option<T>, x| Some(s.map_or(x, |s| s + x)))
+        };
+        let modes = self.bases[b].into.iter().enumerate();
+        modes.map(|(m, w)| (self.walk.rate(m), of(w).unwrap_or(T::from_f64(0.0)), true)).collect()
+    }
+
+    fn same(&mut self, a: Coef<T>, b: Coef<T>) -> bool {
+        match (a, b) {
+            (Coef::Is(a), Coef::Is(b)) => self.walk.number(a) == self.walk.number(b),
+            (Coef::One, Coef::One) | (Coef::Zero, Coef::Zero) => true,
+            _ => false,
+        }
+    }
+
+    /// The change from the coordinates of `from` to those of `to`, if any: the walk's terms, and
+    /// what the depot's flux is multiplied by.
+    fn change(&mut self, from: usize, to: usize) -> (Vec<(u8, u8, Option<T>)>, Coef<T>) {
+        if from == to {
+            return (Vec::new(), Coef::One);
+        }
+        let (old, new) = (self.bases[from].ka, self.bases[to].ka);
+        let ka = if !self.depot || self.same(old, new) {
+            Coef::One
+        } else {
+            Coef::Is(new.number() / old.number())
+        };
+        let mut terms = Vec::new();
+        for (f, (new, old)) in self.fluxes(to).into_iter().zip(self.fluxes(from)).enumerate() {
+            // A flux with a new multiple comes off the depot's own, whose multiple is never 0.
+            let same = self.same(old, new);
+            terms.push((f, if same { f } else { 0 }, if same { ka } else { new.times(ka) }));
+        }
+        let modes = self.walk.mode(0) as usize;
+        let (old, new) = (&self.bases[from], &self.bases[to]);
+        for (o, w) in new.into.iter().enumerate() {
+            for m in 0..=self.periph {
+                let each = w.iter().zip(&old.out).map(|(w, v)| w.times(v[m]));
+                terms.push((modes + o, modes + m, each.fold(Coef::Zero, Coef::plus)));
+            }
+        }
+        terms.retain(|t| !matches!(t.2, Coef::Zero));
+        if terms.iter().all(|t| t.0 == t.1 && matches!(t.2, Coef::One)) {
+            terms.clear();
+        }
+        let factor = |c| if let Coef::Is(x) = c { Some(x) } else { None };
+        (terms.into_iter().map(|(o, c, x)| (o as u8, c as u8, factor(x))).collect(), ka)
+    }
+
+    /// `s` in the coordinates of basis `b`, with `rates` running.
+    fn enter(&mut self, s: Option<At<T>>, b: usize, rates: &Rates<T>) -> At<T> {
+        let held = s.map_or([None; 4], |s| s.rates);
+        let (terms, ka) = s.map_or((Vec::new(), Coef::One), |s| self.change(s.basis, b));
+        let is = |r: &Option<T>| r.map_or(Coef::Zero, Coef::Is);
+        let same: Vec<bool> =
+            held.iter().zip(rates).map(|(o, n)| self.same(is(o), is(n))).collect();
+        let mut adds = Vec::new();
+        if held.iter().chain(rates).any(Option::is_some)
+            && (!terms.is_empty() || same.contains(&false))
+        {
+            adds = self.rate_adds(b, rates);
+            if !(same[DEPOT] && matches!(ka, Coef::One)) {
+                // The walk's flux is the depot's less the rate into it: the old one back in, the
+                // new one out.
+                let zero = T::from_f64(0.0);
+                let back = held[DEPOT].and_then(|r| ka.of(r));
+                adds.extend(self.flux_adds(b, back.unwrap_or(zero) - rates[DEPOT].unwrap_or(zero)));
+            }
+        }
+        let step = match s {
+            None => self.walk.start(adds),
+            Some(s) if terms.is_empty() => self.walk.add(s.step, adds),
+            Some(s) => self.walk.change(s.step, terms, adds),
+        };
+        At { step, basis: b, rates: *rates }
+    }
+
+    /// `s` after `dt` under `pk` and `rates`. `dt` may carry derivatives, and its value may be 0:
+    /// that is how a moving boundary's sensitivity enters.
+    ///
+    /// - A degenerate `CL` or `V` ([`cl_or_v_degenerate_g`]) empties the system, as superposition
+    ///   drops a dose with such parameters (#2104).
+    /// - The empty system with nothing running stays empty, whatever the parameters: a `NaN` in
+    ///   them reaches neither a reading before the first dose nor a later dose with valid ones.
+    /// - Outside the domain of the other parameters the amounts stand still.
+    pub fn flow(
+        &mut self, s: Option<At<T>>, dt: T, pk: &PkDual<T>, rates: &Rates<T>,
+    ) -> Option<At<T>> {
+        if cl_or_v_degenerate_g(pk.cl, pk.v) || s.is_none() && rates.iter().all(Option::is_none) {
+            return None;
+        }
+        let Some(b) = self.basis(pk) else { return s };
+        let s = self.enter(s, b, rates);
+        let set = self.bases[b].rates.expect("a parameter set's basis");
+        Some(At { step: self.walk.flow(s.step, dt, set, Vec::new()), ..s })
+    }
+
+    /// `s` with `amount` more in compartment `slot` of the state layout; `pk` are the parameters
+    /// in force.
+    pub fn bolus(&mut self, s: Option<At<T>>, slot: usize, amount: T, pk: &PkDual<T>) -> At<T> {
+        if let Some(s) = s {
+            let adds = self.amount_adds(s.basis, slot, amount);
+            return At { step: self.walk.add(s.step, adds), ..s };
+        }
+        let valid = !cl_or_v_degenerate_g(pk.cl, pk.v);
+        let basis = valid.then(|| self.basis(pk)).flatten().unwrap_or_else(|| self.amounts());
+        let step = self.walk.start(self.amount_adds(basis, slot, amount));
+        At { step, basis, rates: [None; 4] }
+    }
+
+    /// The steady state of `pulse` into compartment `slot` every `ii`, `t` after its newest pulse
+    /// (that one included); an infusion's running pulses are the caller's to carry on. Empty
+    /// where there is none: `CL` or `V` degenerate, or parameters outside the domain. That, and a
+    /// mode that does not decay (its train left out), is noted for the user.
+    pub fn steady(
+        &mut self, pk: &PkDual<T>, slot: usize, pulse: &Pulse<T>, ii: f64, t: T,
+    ) -> Option<At<T>> {
+        // An infusion into no compartment of the model, which the walk carries nowhere either.
+        if slot >= self.n_states {
+            return None;
+        }
+        let b = match cl_or_v_degenerate_g(pk.cl, pk.v) {
+            true => None,
+            false => self.basis(pk),
+        };
+        // (The comparison is `ss_factor`'s own: no further guard in a recording.)
+        let stays = |lam: &T| lam.br_cmp_c(BranchCmp::Le, 0.0);
+        if b.is_none_or(|b| self.bases[b].lam.iter().any(stays)) {
+            crate::dosing::note_no_steady_state();
+        }
+        let b = b?;
+        let (basis, ka) = (&self.bases[b], pk.ka);
+        let fed = self.depot && slot == 0;
+        let train = |rate: T| (-(rate * t)).exp() * ss_factor(rate, ii);
+        let c = if fed { 0 } else { slot - usize::from(self.depot) };
+        let mode = |lam: T| match *pulse {
+            Pulse::Bolus(amt) if fed => ka * amt * bateman_ss(lam, ka, t, ii),
+            Pulse::Bolus(amt) => amt * train(lam),
+            Pulse::Infusion(r, dur) if fed => {
+                // The constant input, less a step of the flux at every start and plus one at
+                // every end.
+                let end = t - dur + T::from_f64(running_pulses(dur, ii, t) * ii);
+                mode_infusion_ss(lam, r, dur, ii, t)
+                    + r * (bateman_ss(lam, ka, end, ii) - bateman_ss(lam, ka, t, ii))
+            }
+            Pulse::Infusion(r, dur) => mode_infusion_ss(lam, r, dur, ii, t),
+        };
+        let modes = basis.into.iter().zip(&basis.lam).enumerate();
+        let mut adds: Vec<_> = modes
+            .filter_map(|(m, (w, &lam))| w[c].of(mode(lam)).map(|y| (self.walk.mode(m), y, false)))
+            .collect();
+        if fed {
+            let g = match *pulse {
+                Pulse::Bolus(amt) => ka * amt * train(ka),
+                Pulse::Infusion(r, dur) => ka * mode_infusion_ss(ka, r, dur, ii, t),
+            };
+            adds.extend(self.flux_adds(b, g));
+        }
+        Some(At { step: self.walk.start(adds), basis: b, rates: [None; 4] })
+    }
+
+    /// Read the central amount off `s`: its place in [`Self::finish`]'s result.
+    pub fn read(&mut self, s: &At<T>) -> usize {
+        self.read_slot(s, usize::from(self.depot))
+    }
+
+    /// Read the amount in a disposition compartment, `slot` of the state layout.
+    pub fn read_slot(&mut self, s: &At<T>, slot: usize) -> usize {
+        let basis = &self.bases[s.basis];
+        let f = basis.reads[slot].unwrap_or_else(|| {
+            let of = basis.out[slot - usize::from(self.depot)].iter().enumerate();
+            let w: Vec<_> = of
+                .filter(|(_, v)| !matches!(v, Coef::Zero))
+                .map(|(m, v)| (self.walk.mode(m), v.number()))
+                .collect();
+            self.walk.functional(w)
+        });
+        self.bases[s.basis].reads[slot] = Some(f);
+        self.walk.read(s.step, f)
+    }
+
+    /// The readings, number `i` passed through `done(i, ·)` ([`ModeWalk::finish_with`]).
+    pub fn finish_with(self, done: &mut dyn FnMut(usize, T) -> T) -> Vec<T> {
+        self.walk.finish_with(done)
+    }
+
+    #[cfg(test)]
+    pub fn finish(self) -> Vec<T> {
+        self.walk.finish()
+    }
+}
+
+#[cfg(test)]
+#[path = "modal_state_tests.rs"]
+mod tests;

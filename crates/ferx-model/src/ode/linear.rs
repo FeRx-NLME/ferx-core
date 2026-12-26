@@ -693,6 +693,12 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
     if m == 0 && z != 0.0 {
         return z.pexp_m1() / z;
     }
+    exprel_with(z, if z.abs() <= 2.0 { 0.0 } else { z.pexp() }, m)
+}
+
+/// [`exprel_k`] given `e = eᶻ`, which is read past `|z| = 2` (and at order 0 not at all: it is
+/// [`exprel_k`]'s there but at `z = 0`).
+pub fn exprel_with(z: f64, e: f64, m: usize) -> f64 {
     if z.abs() <= 2.0 {
         // `exprel_derivs`'s series for one order: the same terms, in the same order, with the
         // same stop (its `top = 4` bound), so the bits equal its entry `m`. Over a fixed range
@@ -708,7 +714,7 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
         }
         return o;
     }
-    exprel_closed(z, z.pexp(), m)
+    exprel_closed(z, e, m)
 }
 
 /// `g(z) = (e^z − 1)/z` and its derivatives up to `orders` (≤ 4), the rest left 0, so

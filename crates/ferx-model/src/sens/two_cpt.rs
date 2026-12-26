@@ -41,6 +41,18 @@ pub fn quadratic_roots<T: PkNum>(s: T, d: T) -> (T, T) {
     (alpha, beta)
 }
 
+/// `(α − k21, k21 − β)`, `r = α − β`: the roots of `d² ∓ u·d − k12·k21`, `u = k10 + k12 − k21`,
+/// the larger as a sum of positives and the other from their product, so neither cancels. Which
+/// is the larger is a selection, so that one recording serves both signs of `u`.
+pub fn offsets_g<T: PkNum>(k10: T, k12: T, k21: T, r: T) -> (T, T) {
+    use crate::sens::num::BranchCmp::Ge;
+    let zero = T::from_f64(0.0);
+    let u = k10 + k12 - k21;
+    let large = (r + T::select_if(Ge, u, zero, u, zero - u)) * T::from_f64(0.5);
+    let small = k12 * k21 / large;
+    (T::select_if(Ge, u, zero, large, small), T::select_if(Ge, u, zero, small, large))
+}
+
 /// A two-compartment disposition: the micro parameters and their macro rates
 /// ([`macro_rates_g`]), computed once for a parameter set and shared by every dose and
 /// observation evaluated at it.
@@ -70,10 +82,8 @@ impl<T: PkNum> TwoCpt<T> {
         if diff.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
             return None;
         }
-        Some([
-            ((self.alpha - self.k21) / diff, self.alpha),
-            ((self.k21 - self.beta) / diff, self.beta),
-        ])
+        let (da, db) = offsets_g(self.cl / self.v1, self.q / self.v1, self.k21, diff);
+        Some([(da / diff, self.alpha), (db / diff, self.beta)])
     }
 }
 
@@ -489,7 +499,7 @@ pub fn two_cpt_infusion_ss_d<T: PkNum>(
         return T::from_f64(0.0);
     };
     let r_v1 = T::from_f64(rate) / v1;
-    modal_sum(&m, |lam| mode_infusion_ss(lam, r_v1, dur, ii, t))
+    modal_sum(&m, |lam| mode_infusion_ss(lam, r_v1, T::from_f64(dur), ii, t))
 }
 
 /// Central-compartment concentration contribution of a single dose at elapsed

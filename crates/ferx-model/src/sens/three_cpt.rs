@@ -366,7 +366,7 @@ pub fn three_cpt_infusion_ss_d<T: PkNum>(
         return T::from_f64(0.0);
     };
     let rv = T::from_f64(rate) / v1;
-    modal_sum(&m, |lam| mode_infusion_ss(lam, rv, dur, ii, t))
+    modal_sum(&m, |lam| mode_infusion_ss(lam, rv, T::from_f64(dur), ii, t))
 }
 
 /// Central-compartment concentration contribution of a single dose at elapsed
