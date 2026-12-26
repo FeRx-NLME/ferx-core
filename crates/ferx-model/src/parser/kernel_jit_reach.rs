@@ -1070,7 +1070,7 @@ mod tests {
         }
     }
 
-    /// A recorded segment weighs a step as the dual solve does: a depot emptied at 1e3 and 1e11, beside two states in units 1e14 apart, by
+    /// A recorded segment weighs a step as the dual solve does: a depot emptied at 1e3 to 1e80, beside two states in units 1e14 apart, by
     /// every stiff method, whose matrix the pivot tolerance refuses. The same steps leave the same
     /// numbers to rounding (`ode23s`, no attempt of which is close to its limit); where the last digit
     /// of an error estimate tips one, both are the solution. Mutation: the host's
@@ -1132,7 +1132,11 @@ mod tests {
         let (mut worst, mut off) = (0.0f64, [0.0f64; 2]);
         for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
             // The last in a unit of time in which every `1/(γh)` is under 1e-12.
-            for (ka, unit) in [1e3, 1e11].map(|k| (k, 1.0)).into_iter().chain([(1e3, 1e14)]) {
+            for (ka, unit) in [1e3, 1e11, 1e13, 1e17, 1e24, 1e54, 1e80]
+                .map(|k| (k, 1.0))
+                .into_iter()
+                .chain([(1e3, 1e14)])
+            {
                 FORCE.with(|f| f.set(true));
                 let _rec = begin();
                 let y = solve([Tr::eta(0, 0.0), Tr::eta(1, 0.0)], (ka, unit), method, true);

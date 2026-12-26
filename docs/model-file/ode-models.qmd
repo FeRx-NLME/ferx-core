@@ -401,7 +401,7 @@ equations by default, and integrates non-stiff systems with an adaptive Dormand-
 | Relative tolerance | 1e-4 |
 | Max steps | 10,000 |
 | Initial step size | 0.1 |
-| Minimum step size | 1e-12 |
+| Minimum step size | 1e-12; for a stiff method, what the clock resolves ([below](#very-fast-rates)) |
 
 The solver automatically adapts step sizes based on local error estimates.
 
@@ -967,6 +967,29 @@ If it also fails, `auto_fallback_failed` reports that neither attempt produced a
 trajectory. The guard applies only to `auto`: a named method is always honoured as asked. When it fires, the fit says so — see
 [where those counts show up](#which-regime-am-i-in), below.
 
+#### Very fast rates {#very-fast-rates}
+
+A random effect can take a rate constant to 1e10 per hour or beyond while the empirical Bayes estimates
+are searched. A stiff method then has two limits that have nothing to do with the model, and ferx
+moves both:
+
+- *The size of a rate.* Rounding costs a stiff step about `2e-16 · h · rate` of what is still in the
+  compartment that empties. ferx used to limit `h · rate` itself, so that a long interval ran out of
+  steps although the compartment had been empty since the first of them. It now bounds what a step
+  can lose to rounding and takes it if that is within the error tolerance. This needs an exact
+  Jacobian, which every `[odes]` block has.
+- *The minimum step.* 1e-12 is a time in the unit of the data, and a transfer at 1e13 per hour is over
+  sooner. A stiff method that fails there goes on to the resolution of the clock,
+  `10 · 2.2e-16 · |t|`. The explicit method does not.
+
+Five standard stiff problems (Robertson, van der Pol at mu = 1e6, E5, HIRES, the Oregonator) are part of
+the test suite. Van der Pol, which no stiff method solved before, now comes within one tolerance of
+the reference; Robertson takes a third of the attempts and E5 a thirtieth, with the same error.
+
+What remains: two compartments that exchange faster than about `1e12 / h` in both directions, a rate
+past about 1e90, and a threshold that is crossed faster than the clock resolves at a late time. These
+end as before, in the explicit solve and in `W_ODE_SOLVER_DIAGNOSTICS`.
+
 #### What the probe cannot see {#auto-probe-blind-spots}
 
 Two things, both worth knowing now that `auto` is the default. When the
@@ -1165,7 +1188,7 @@ limited. Run your model and look at the solver's step counts:
 
   A **non-zero min-step count is the one number worth checking after switching, too.** If a
   Rosenbrock method cannot form a step at all at the minimum step size — a singular
-  `W = I/(γh) − J`, which a badly scaled or discontinuous right-hand side can produce — the
+  `W = I/(γh) − J`, or one whose solution would be rounding, which a badly scaled or discontinuous right-hand side can produce — the
   integration stops there and pads the remaining output times with the last state it reached.
   Those predictions are finite and look perfectly ordinary; the min-step count is the only
   place that failure is reported.

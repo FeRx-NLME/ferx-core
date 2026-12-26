@@ -1705,12 +1705,170 @@ fn a_transfer_too_fast_for_the_step_loses_nothing_unsaid() {
     assert!(worst < 1e-2, "{worst:.1e}");
 }
 
+/// The same transfer where the Jacobian is exact, as a model's is, is solved at any rate: a depot of
+/// 100 into a central state, its area in units of 1e-10, and a state driven by a threshold the
+/// transfer crosses. Values and `∂/∂ log` of both rates and the volume against the closed form, over
+/// rates to 1e88, spans of 1e-9 to 1e4 and a start at 0; the value solve and the dual one decide
+/// alike: their attempts are apart by the few (3 of 200) that the last digit of an error estimate tips,
+/// for the dual divides by a product with the inverse. Past the range of a pivot the solve says that it
+/// failed.
+/// Mutations: no [`crate::ode::rosenbrock::weigh`]; the explicit method's floor under a stiff
+/// step; a step to a crossing forced where a shorter one can be tried; no pivot range; an attempt
+/// `auto` discards run to its end.
+#[test]
+fn a_transfer_of_any_rate_is_solved_from_an_exact_jacobian() {
+    use crate::ode::rosenbrock::{JacFnG, RhsGuard};
+    use crate::ode::solver::{integrate_resolved_g, note_switches, OdeAutoSwitchState};
+    fn solve<T: PkNum + NonRecRead>(
+        p: [T; 3], (from, to): (f64, f64), sw: Option<f64>, method: OdeMethod,
+    ) -> (Vec<T>, OdeSolverStats) {
+        let k = |x: f64| T::from_f64(x);
+        let rhs = move |u: &[T], p: &[T], _t: T, du: &mut [T]| {
+            let g = u[1] - T::from_f64(sw.unwrap_or(0.0));
+            let mut on = g;
+            if sw.is_some() {
+                note_switches(1);
+                if du.len() > 4 {
+                    du[4] = g;
+                    on = g + u[4];
+                }
+            }
+            du[0] = -p[0] * u[0];
+            du[1] = p[0] * u[0] - p[1] * u[1];
+            du[2] = u[1] / p[2];
+            du[3] = T::from_f64((sw.is_some() && on.nonrec_val().unwrap() > 0.0) as u8 as f64);
+        };
+        let jac = move |_: &[T], p: &[T], _: T, j: &mut [T], ft: &mut [T]| {
+            j.fill(T::from_f64(0.0));
+            ft.fill(T::from_f64(0.0));
+            (j[0], j[4], j[5], j[9]) = (-p[0], p[0], -p[1], T::from_f64(1.0) / p[2]);
+            true
+        };
+        let jac: &JacFnG<'_, T> = &jac;
+        let _g = RhsGuard::register_jac_g::<T>(&rhs, &jac);
+        let (mut st, mut auto) = (OdeSolverStats::default(), OdeAutoSwitchState::default());
+        let u0 = [k(100.0), k(0.0), k(0.0), k(0.0)];
+        let at = [to];
+        let o = OdeSolverOptions { method, ..loose() };
+        let (y, _) =
+            integrate_resolved_g(&rhs, &u0, (from, to), &p, &at, &[], &o, Some(&mut st), &mut auto);
+        (y[0].u.clone(), st)
+    }
+    let (ke, v) = (0.1, 1e-10);
+    let (mut value, mut slope, mut apart) = (0.0f64, 0.0f64, 0);
+    for (i, span) in (1..=26).flat_map(|i| [1e-9, 2.0, 1e4].map(|s| (i, s))) {
+        let ka = 1e10 * 10f64.powi(3 * i);
+        for sw in [None, Some(20.0)] {
+            let (y, s) = solve([ka, ke, v], (0.0, span), sw, OdeMethod::Auto);
+            let p = [ka, ke, v];
+            let (d, ds) = solve(
+                [0, 1, 2].map(|i| Dual2::<3>::var(p[i].ln(), i).exp()),
+                (0.0, span),
+                sw,
+                OdeMethod::Auto,
+            );
+            if sw.is_none() {
+                let d = s.attempted_steps.abs_diff(ds.attempted_steps);
+                if d > apart {
+                    apart = d;
+                }
+            }
+            let b = 100.0 * (-ke * span).exp();
+            let area = 100.0 * (-(-ke * span).exp_m1() / ke - 1.0 / ka) / v;
+            // ∂/∂ log KE of each; KA has at most 1e-4 left, V scales the area.
+            let (db, da) = (-ke * span * b, span * b / v - area);
+            for (st, y1, y2) in [(&s, y[1], y[2]), (&ds, d[1].value, d[2].value)] {
+                assert_eq!(
+                    (st.auto_stiff_segments, st.auto_stiff_rejected),
+                    (1, 0),
+                    "{ka:e} {st:?}"
+                );
+                for gap in [(y1 - b).abs() / 100.0, (y2 - area).abs() / area] {
+                    assert!(gap.is_finite());
+                    value = value.max(gap);
+                }
+            }
+            for (got, want, of) in
+                [(d[1].grad, [0.0, db, 0.0], 100.0), (d[2].grad, [0.0, da, -area], area)]
+            {
+                for (g, w) in got.iter().zip(want) {
+                    let gap = (g - w).abs() / of;
+                    assert!(gap.is_finite());
+                    slope = slope.max(gap);
+                }
+            }
+        }
+    }
+    eprintln!("any rate: values {value:.1e}, derivatives {slope:.1e}, attempts {apart} apart");
+    assert!(value < 1e-3 && slope < 1e-2 && apart <= 6, "{value:.1e} {slope:.1e} {apart}");
+    // An output while the depot empties, inside the 1e-12 a step may end from one otherwise.
+    let (y, s) = solve([1e14, ke, v], (0.0, 1e-13), None, OdeMethod::Auto);
+    let left = 100.0 * (-10.0f64).exp();
+    assert!((y[0] - left).abs() < 1e-2 && (y[0] + y[1] - 100.0).abs() < 1e-2, "{y:?} {s:?}");
+    // One just after a crossing 3 mean times into the transfer: the step to it has an error like any.
+    let (y, s) = solve([1e14, ke, v], (0.0, 5e-14), Some(95.0), OdeMethod::Auto);
+    let left = 100.0 * (-5.0f64).exp();
+    eprintln!("after a crossing: {} left where {left} is", y[0]);
+    assert!((y[0] - left).abs() < 2e-2 && s.stiff_min_step_clamped_steps == 0, "{y:?} {s:?}");
+    // One crossed 5e-14 after a start at 100, under four roundings of the clock: the step to it is tried again
+    // shorter, not forced.
+    let (y, s) = solve([1e12, ke, 10.0], (100.0, 101.0), Some(5.0), OdeMethod::Auto);
+    let gap = (y[1] / 100.0 / (-0.1f64).exp() - 1.0).abs();
+    assert!(gap < 1e-4 && s.auto_stiff_rejected == 0, "{y:?} {s:?}");
+    // The explicit method would stay at such steps for the whole span: it forces one, and says so.
+    let (_, s) = solve([1e14, ke, v], (0.0, 1e-9), None, OdeMethod::Rk45);
+    assert!(s.min_step_clamped_steps > 0 && s.attempted_steps < 5000, "{s:?}");
+    for ka in [1e104, 1e107, 1e120, 1e200, 1e300] {
+        let (y, s) = solve([ka, ke, v], (0.0, 2.0), None, OdeMethod::Auto);
+        assert_eq!(
+            s.stiff_min_step_clamped_steps, 1,
+            "{ka:e}: nothing after the first forced step"
+        );
+        assert!(s.auto_fallback_failed == 1 && !y[1].is_finite(), "{ka:e}: {y:?} {s:?}");
+    }
+}
+
+/// Two pools exchanging at a rate whose rounding hides what they lose are given up on, in place of
+/// 10,000 steps as long as the pivot tolerance allows: no emptying pool makes their matrix regular.
+/// At a rate the clock's steps can resolve they are solved. Mutation: refusals not counted.
+#[test]
+fn an_exchange_no_step_resolves_is_given_up_on() {
+    use crate::ode::rosenbrock::{JacFnG, RhsGuard};
+    use crate::ode::solver::{integrate_resolved_g, OdeAutoSwitchState};
+    for (rate, solved) in [(1e10, true), (1e25, false), (1e30, false), (1e80, false)] {
+        let rhs = |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| {
+            let flow = rate * (u[0] - u[1]);
+            (du[0], du[1]) = (-flow, flow - 0.1 * u[1]);
+        };
+        let jac = |_: &[f64], _: &[f64], _: f64, j: &mut [f64], ft: &mut [f64]| {
+            j.copy_from_slice(&[-rate, rate, rate, -rate - 0.1]);
+            ft.fill(0.0);
+            true
+        };
+        let jac: &JacFnG<'_, f64> = &jac;
+        let _g = RhsGuard::register_jac_g::<f64>(&rhs, &jac);
+        let mut st = OdeSolverStats::default();
+        let o = OdeSolverOptions { method: OdeMethod::Rodas4, ..loose() };
+        let auto = &mut OdeAutoSwitchState::default();
+        let (u0, at) = ([50.0, 50.0], [24.0]);
+        let (y, _) =
+            integrate_resolved_g(&rhs, &u0, (0.0, 24.0), &[], &at, &[], &o, Some(&mut st), auto);
+        eprintln!("exchange at {rate:e}: {} attempts, {:?}", st.attempted_steps, y[0].u);
+        assert!(st.attempted_steps < 200, "{rate:e} {st:?}");
+        assert_eq!(st.unfinished_segments == 0, solved, "{rate:e} {st:?}");
+        let sum = y[0].u[0] + y[0].u[1];
+        assert!(!solved || (sum / (100.0 * (-1.2f64).exp()) - 1.0).abs() < 1e-4, "{sum}");
+    }
+}
+
 /// The standard problems of the stiff literature (Hairer & Wanner II), started where they start and
-/// solved at 1e-4 with an exact Jacobian: Robertson to 4e10, E5 to 1e13, HIRES and the Oregonator.
-/// References: scipy's Radau at 3e-14 checked by its LSODA. The first two hold matrices whose
-/// entries spread past the pivot tolerance and whose steps are accurate all the same; by the
-/// tolerance alone Robertson took 360 attempts and E5 6812. The other two never meet it. Mutation: no
-/// [`crate::ode::rosenbrock::weigh`].
+/// solved at 1e-4 with an exact Jacobian: Robertson to 4e10, van der Pol at mu = 1e6 over two of its
+/// jumps, E5 to 1e13, HIRES and the Oregonator. References: scipy's Radau at 3e-14 checked by its
+/// LSODA (van der Pol: LSODA at 1e-13 by 1e-12). The first three hold matrices whose entries or units
+/// spread past the pivot tolerance and whose steps are accurate all the same; by the tolerance alone
+/// Robertson took 360 attempts, E5 6812, and van der Pol ended `1e10` tolerances off. The other two
+/// never meet it. Mutations: no [`crate::ode::rosenbrock::weigh`]; the explicit method's floor under
+/// a stiff step (van der Pol, whose jump is over in 1e-13).
 #[test]
 fn the_standard_stiff_problems_are_solved_to_the_tolerance() {
     use crate::ode::rosenbrock::{JacFnG, RhsGuard};
@@ -1722,6 +1880,10 @@ fn the_standard_stiff_problems_are_solved_to_the_tolerance() {
                 let a = k(1e4) * y[1] * y[2] - k(0.04) * y[0];
                 let c = k(3e7) * y[1] * y[1];
                 (d[0], d[1], d[2]) = (a, -a - c, c);
+            }
+            "van der Pol" => {
+                d[0] = y[1];
+                d[1] = ((k(1.0) - y[0] * y[0]) * y[1] - y[0]) / k(1e-12);
             }
             "E5" => {
                 let (a, b, c) = (k(7.89e-10), k(1.1e7), k(1.13e3));
@@ -1750,7 +1912,7 @@ fn the_standard_stiff_problems_are_solved_to_the_tolerance() {
     }
     type Case = (&'static str, f64, &'static [f64], &'static [(f64, &'static [f64])], usize, f64);
     // Name, abstol, start, references, most attempts, largest error in tolerances.
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         (
             "robertson",
             1e-8,
@@ -1761,6 +1923,18 @@ fn the_standard_stiff_problems_are_solved_to_the_tolerance() {
                 (4e10, &[5.2083451768e-08, 2.08333817792e-13, 0.999999947916]),
             ],
             150,
+            1.0,
+        ),
+        (
+            "van der Pol",
+            1e-6,
+            &[2.0, 0.0],
+            &[
+                (0.7272727272727273, &[1.29419236036, -1.91750988693]),
+                (0.9090909090909091, &[-1.92977670401, 0.708424997666]),
+                (2.0, &[1.70554621753, -0.893476362548]),
+            ],
+            1200,
             1.0,
         ),
         // The error of the largest: the tolerance on the others is far below what the problem holds.

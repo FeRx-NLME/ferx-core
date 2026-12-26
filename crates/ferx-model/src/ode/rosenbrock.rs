@@ -534,6 +534,10 @@ impl Reach {
 
 /// The largest pivot whose inverse cube is a normal number.
 pub(crate) const PIVOT_RANGE: f64 = 3.5e102;
+/// The shortest step worth trying. The pivot tolerance takes a matrix with a rate `λ` below
+/// `1e12/λ`, whatever the rate: were steps shorter than this allowed, a rate past [`PIVOT_RANGE`],
+/// refused at every longer step, would be walked through at steps of that size.
+pub(crate) const SHORTEST_STEP: f64 = 1e12 / PIVOT_RANGE;
 
 /// Whether a step over `W = I/(γh) − J` is accurate for all that `W`'s entries are of very
 /// different size, from its factors `lu` down the diagonal: rounding may cost it no more than the

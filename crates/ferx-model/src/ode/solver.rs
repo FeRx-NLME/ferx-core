@@ -299,6 +299,11 @@ impl OdeMethod {
     /// trying to undo.
     pub const EXPLICIT_FALLBACK: OdeMethod = OdeMethod::Rk45;
 
+    /// A Rosenbrock method: stable at any step.
+    fn implicit(self) -> bool {
+        matches!(self, OdeMethod::Rosenbrock23 | OdeMethod::Rodas4 | OdeMethod::Rodas5P)
+    }
+
     /// Parse the `[fit_options] ode_method` token (case-insensitive). Aliases: `ros23` /
     /// `ode23s` for [`Rosenbrock23`](OdeMethod::Rosenbrock23).
     pub fn parse(s: &str) -> Option<Self> {
@@ -384,6 +389,23 @@ pub struct OdeSolverOptions {
 }
 
 impl OdeSolverOptions {
+    /// The step below which a step from `t` that failed its tests is not taken again, shorter.
+    ///
+    /// A [`min_dt`](Self::min_dt) somebody set. The default is a length of time, in whatever unit
+    /// the model has, and no property of the problem: a fast enough transfer needs shorter steps
+    /// until it is over. A Rosenbrock method, whose steps grow again at once, then goes as far as the
+    /// clock resolves (`10 ε |t|`, Hairer's `rodas.f`) and a matrix can be judged
+    /// ([`super::rosenbrock::SHORTEST_STEP`]). An explicit method would have to stay there, so it does
+    /// not.
+    fn floor(&self, method: OdeMethod, t: f64) -> f64 {
+        if method.implicit() && self.min_dt == DEFAULT_MIN_DT {
+            let clock = 10.0 * f64::EPSILON * t.abs();
+            clock.max(super::rosenbrock::SHORTEST_STEP).min(self.min_dt)
+        } else {
+            self.min_dt
+        }
+    }
+
     /// These options as a *stepping* driver should read them: [`OdeMethod::Linear`] becomes
     /// [`OdeMethod::Auto`], everything else is unchanged.
     ///
@@ -399,8 +421,66 @@ impl OdeSolverOptions {
     }
 }
 
+/// The refusals of a matrix a solve may meet at steps under `min_dt` before it ends, as `rodas.f`'s
+/// `NSING`: a pool that empties leaves its matrix behind, two that exchange never do.
+const MAX_SINGULAR: usize = 5;
+
+/// How short a step may still be tried ([`OdeSolverOptions::floor`]), over one solve.
+struct Floor {
+    at: f64,
+    /// Matrices refused right after a step that was taken, and whether the last one was.
+    refused: usize,
+    stepped: bool,
+}
+
+impl Floor {
+    fn new(opts: &OdeSolverOptions) -> Self {
+        Self { at: opts.min_dt, refused: 0, stepped: false }
+    }
+
+    /// Steps under `min_dt` are being taken.
+    fn short(&self, opts: &OdeSolverOptions) -> bool {
+        self.at < opts.min_dt
+    }
+
+    /// An attempt from `t` was `usable` and `passed` its error test, or not.
+    fn tried(
+        &mut self, opts: &OdeSolverOptions, method: OdeMethod, (t, dt): (f64, f64), usable: bool,
+        passed: bool,
+    ) {
+        if dt <= opts.min_dt && self.stepped && !usable {
+            self.refused += 1;
+        }
+        self.stepped = passed;
+        if self.refused >= MAX_SINGULAR {
+            self.at = opts.min_dt;
+        } else if dt <= self.at && !passed {
+            self.at = opts.floor(method, t);
+        }
+    }
+
+    /// The next step is `dt`, and the next time that is asked for `ahead`.
+    fn next(&mut self, opts: &OdeSolverOptions, dt: f64, ahead: f64) {
+        if dt >= opts.min_dt && ahead > opts.min_dt {
+            self.at = opts.min_dt;
+        }
+    }
+
+    /// How far from a time that is asked for a step may end and be there: rounding, where the state
+    /// moves within `min_dt`.
+    fn near(&self, opts: &OdeSolverOptions) -> f64 {
+        if self.short(opts) {
+            self.at.max(1e-15)
+        } else {
+            1e-12
+        }
+    }
+}
+
 /// The default `ode_reltol`.
 pub const DEFAULT_RELTOL: f64 = 1e-4;
+/// `min_dt` where nobody set one.
+const DEFAULT_MIN_DT: f64 = 1e-12;
 
 impl Default for OdeSolverOptions {
     fn default() -> Self {
@@ -410,7 +490,7 @@ impl Default for OdeSolverOptions {
             reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
-            min_dt: 1e-12,
+            min_dt: DEFAULT_MIN_DT,
             method: OdeMethod::Auto,
             stiff_abort_after: None,
             auto_switch: true,
@@ -2518,12 +2598,17 @@ pub fn integrate_dense_g<T: PkNum>(
     // Their rates over the last accepted step.
     let mut g_slope: Vec<f64> = Vec::new();
 
+    // The shortest step before one is forced: `opts.min_dt`, and [`OdeSolverOptions::floor`] from
+    // where a step that long failed until the steps are longer again.
+    let mut floor = Floor::new(opts);
     let mut steps_left = opts.max_steps;
     while steps_left > 0 {
         // A run of plain attempts, in a frame of its own; it hands back the first one that
         // needs this driver, attempted but not committed.
         let mut pending = None;
-        if let (Some(b), false, 0, 0) = (&bound, probe, sw.k, consecutive_min_step_clamps) {
+        if let (Some(b), false, 0, 0, false) =
+            (&bound, probe, sw.k, consecutive_min_step_clamps, floor.short(opts))
+        {
             let mut c = Burst {
                 bound: b,
                 rhs,
@@ -2568,7 +2653,7 @@ pub fn integrate_dense_g<T: PkNum>(
         let (dt_eff, mut err_norm) = match pending {
             Some(p) => p,
             None => {
-                let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, opts.min_dt);
+                let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, floor.at);
                 let e = match &bound {
                     Some(b) => stepper.attempt_bound(b, rhs, &u, params, t, dt_eff, opts),
                     None => stepper.attempt(rhs, &u, params, t, dt_eff, opts),
@@ -2579,6 +2664,8 @@ pub fn integrate_dense_g<T: PkNum>(
         let mut dt_eff = dt_eff;
         let usable = stepper.attempt_usable();
 
+        floor.tried(opts, method, (t, dt_eff), usable, usable && err_norm <= 1.0);
+
         // An unusable attempt at `min_dt` is unrecoverable: the step cannot be shrunk further
         // and there is no `u_new` to force-accept. Stop and let the tail pad: freeze-padded when
         // the carried state is finite, `NaN`-padded when it has already gone non-finite (#1539).
@@ -2587,7 +2674,7 @@ pub fn integrate_dense_g<T: PkNum>(
         // is finite and plausible, so the stats block is the only place this failure is
         // visible at all — and `min_step_clamped_steps` is precisely the counter the
         // `ode_method` docs send users to when a fit looks stability-limited.
-        if !usable && dt_eff <= opts.min_dt {
+        if !usable && dt_eff <= floor.at {
             if let Some(s) = stats.as_deref_mut() {
                 s.record_min_step_failure();
             }
@@ -2597,7 +2684,7 @@ pub fn integrate_dense_g<T: PkNum>(
             break;
         }
 
-        let accepted = usable && (err_norm <= 1.0 || dt_eff <= opts.min_dt);
+        let mut accepted = usable && (err_norm <= 1.0 || dt_eff <= floor.at);
         if !accepted {
             stepper.on_reject();
         }
@@ -2653,9 +2740,18 @@ pub fn integrate_dense_g<T: PkNum>(
                 }
             }
         }
+        // The step to a crossing was committed whatever its error, as one of this length is forced.
+        // Where a shorter one can still be tried it is, and the crossing comes later.
+        if event.is_some() && !(err_norm <= 1.0) && dt_eff <= opts.min_dt {
+            floor.at = opts.floor(method, t);
+            if dt_eff > floor.at {
+                (accepted, event, g_end) = (false, None, None);
+                stepper.on_reject();
+            }
+        }
         // Mirrors `OdeSolverStats::record`'s clamp test, so the abort budget below counts
         // exactly the steps `min_step_clamped_steps` reports.
-        if accepted && !(err_norm <= 1.0) && dt_eff <= opts.min_dt {
+        if accepted && !(err_norm <= 1.0) && dt_eff <= floor.at {
             min_step_clamps += 1;
             if method != OdeMethod::EXPLICIT_FALLBACK {
                 stiff_min_step_clamps += 1;
@@ -2664,9 +2760,9 @@ pub fn integrate_dense_g<T: PkNum>(
         // Only a force-accept at `min_dt` with a *non-finite* error counts toward the
         // pathological-divergence break (#603 review #4); a finite-but-stiff clamp is left to
         // run rather than freeze-padded into a silently-accepted wrong trajectory.
-        let nonfinite_min_step = accepted && dt_eff <= opts.min_dt && !err_norm.is_finite();
+        let nonfinite_min_step = accepted && dt_eff <= floor.at && !err_norm.is_finite();
         if let Some(s) = stats.as_deref_mut() {
-            s.record(accepted, err_norm, dt_eff, opts.min_dt);
+            s.record(accepted, err_norm, dt_eff, floor.at);
         }
         // `auto` keeps no stiff attempt with a forced step (`integrate_resolved_g_inner`): nobody
         // reads the rest of it.
@@ -2676,11 +2772,12 @@ pub fn integrate_dense_g<T: PkNum>(
 
         if accepted {
             let stiffness_indicator = stepper.stiffness_indicator(dt_eff);
+            let near = floor.near(opts);
             // Soft sampling: read every `interp_at` time in this just-accepted step's
             // half-open span `(t, t+dt_eff]` off the method's continuous extension, *before*
             // `u` advances and the stepper recycles its stages. This only reads committed
             // step data, so it cannot affect the step sequence.
-            while interp_idx < interp_at.len() && interp_at[interp_idx] <= t + dt_eff + 1e-12 {
+            while interp_idx < interp_at.len() && interp_at[interp_idx] <= t + dt_eff + near {
                 let ti = interp_at[interp_idx];
                 let theta = ((ti - t) / dt_eff).clamp(0.0, 1.0);
                 let ui: Vec<T> = (0..n)
@@ -2716,7 +2813,7 @@ pub fn integrate_dense_g<T: PkNum>(
                 stepper.set_dense_required(!interp_at.is_empty());
             }
 
-            while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < 1e-12 {
+            while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < near {
                 if let Some(h) = &hook {
                     h.point(false);
                 }
@@ -2835,7 +2932,8 @@ pub fn integrate_dense_g<T: PkNum>(
             5.0
         };
         dt = dt_eff * factor.clamp(0.2, 5.0);
-        dt = dt.max(opts.min_dt);
+        dt = dt.max(floor.at);
+        floor.next(opts, dt, saveat.get(save_idx).map_or(f64::INFINITY, |s| s - t));
     }
 
     // A segment that stopped short with a non-finite component in its carried state diverged
@@ -3222,6 +3320,8 @@ pub fn until_threshold_with(
     // and is integrated badly does not merely cost accuracy in a prediction.
     let switching = opts.method == OdeMethod::Auto && opts.auto_switch;
     let mut accepted_since_probe = 0usize;
+    // As in the dense driver.
+    let mut floor = Floor::new(opts);
     let mut ran_stiff = method != OdeMethod::EXPLICIT_FALLBACK;
 
     for _step in 0..opts.max_steps {
@@ -3232,15 +3332,16 @@ pub fn until_threshold_with(
         let dt_eff = dt.min(tf - t);
         let err_norm = stepper.attempt(rhs, u, params, t, dt_eff, opts);
         let usable = stepper.attempt_usable();
-        let accepted = usable && (err_norm <= 1.0 || dt_eff <= opts.min_dt);
+        floor.tried(opts, method, (t, dt_eff), usable, usable && err_norm <= 1.0);
+        let accepted = usable && (err_norm <= 1.0 || dt_eff <= floor.at);
         let clamps_before = stats.min_step_clamped_steps;
         // An attempt that cannot be formed at `min_dt` is a clamp and a rejection, as the dense
         // driver counts it; any other clamp is a force-accept whose error test did not pass.
-        let unformable = !usable && dt_eff <= opts.min_dt;
+        let unformable = !usable && dt_eff <= floor.at;
         if unformable {
             stats.record_min_step_failure();
         } else {
-            stats.record(accepted, err_norm, dt_eff, opts.min_dt);
+            stats.record(accepted, err_norm, dt_eff, floor.at);
         }
         let clamped = stats.min_step_clamped_steps > clamps_before;
         let stiff = method != OdeMethod::EXPLICIT_FALLBACK;
@@ -3385,7 +3486,8 @@ pub fn until_threshold_with(
         } else {
             5.0
         };
-        dt = (dt_eff * factor.clamp(0.2, 5.0)).max(opts.min_dt);
+        dt = (dt_eff * factor.clamp(0.2, 5.0)).max(floor.at);
+        floor.next(opts, dt, f64::INFINITY);
     }
 
     return failed(
