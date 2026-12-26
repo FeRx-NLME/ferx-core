@@ -6197,6 +6197,37 @@ thread_local! {
     /// `None` outside any fit-scoped call (and on every worker of the shared pool), which
     /// reads as "not forced".
     static LOCAL_FORCED_FD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether this thread's scope lifts `gradient = fd`, the model's flag included (#3721): a
+    /// FOCE verification leg takes the exact gradient wherever the model has one.
+    static LOCAL_FD_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install the lift of `gradient = fd` for a pool worker's whole lifetime.
+pub fn install_worker_fd_lift() {
+    LOCAL_FD_LIFTED.set(true);
+}
+
+/// Restores the lift that was in force before [`arm_fd_lift`].
+#[must_use = "the lift ends as soon as this guard drops"]
+pub struct FdLiftGuard {
+    prev: bool,
+}
+
+/// Lifts `gradient = fd` on this thread (`false`: does not) until the guard drops. A nested
+/// call arms its own value, so it never reads the enclosing call's.
+pub fn arm_fd_lift(lifted: bool) -> FdLiftGuard {
+    FdLiftGuard { prev: LOCAL_FD_LIFTED.replace(lifted) }
+}
+
+/// Whether this thread's scope lifts `gradient = fd`.
+pub fn fd_is_lifted() -> bool {
+    LOCAL_FD_LIFTED.get()
+}
+
+impl Drop for FdLiftGuard {
+    fn drop(&mut self) {
+        LOCAL_FD_LIFTED.set(self.prev);
+    }
 }
 
 /// Install `fd` for a pool worker's whole lifetime (its `start_handler`).
@@ -6232,9 +6263,11 @@ impl GradientMethod {
     /// **The one predicate** every consumer of the flag reads — the outer gradient and the
     /// `auto` optimizer pick, the inner η-gradient route, the covariance R-matrix scope and
     /// the IOV FD reason. A union, like [`GradientMethod::effective`]: `Fd` from either side
-    /// wins and `Auto` is neutral.
+    /// wins and `Auto` is neutral. Except in a scope that lifts it ([`arm_fd_lift`]).
     pub(crate) fn forced_fd(model: &CompiledModel) -> bool {
-        model.gradient_method == GradientMethod::Fd || LOCAL_FORCED_FD.get().unwrap_or(false)
+        !LOCAL_FD_LIFTED.get()
+            && (model.gradient_method == GradientMethod::Fd
+                || LOCAL_FORCED_FD.get().unwrap_or(false))
     }
 
     /// The gradient method the outer loop will actually use for this
