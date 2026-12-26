@@ -71,8 +71,8 @@ fn nonmem_obj() -> Vec<(String, f64)> {
 }
 
 /// ferx's FOCEI objective at NONMEM's estimates equals NONMEM's on every subject. Measured
-/// (Linux x86_64): worst subject 3.6e-8, total 4.6e-9 — the bound, 1e-6 per subject, is ~30×
-/// that, and three orders below the smallest mode gap NONMEM's cold search showed (2e-4 on ID
+/// (Linux x86_64): worst subject 2.7e-7, total 2.7e-7 since #3712 (3.6e-8 and 4.6e-9 before) —
+/// the bound, 1e-6 per subject, is ~4× that, and three orders below the smallest mode gap NONMEM's cold search showed (2e-4 on ID
 /// 32). Non-degenerate: at the EBEs, the infusion ends of at least ten subjects lie before the
 /// 2 h sample and of ten after the 2.5 h one, so the objective's inner searches move ends across
 /// observations; and no subject's gradient falls back to finite differences, so the walked ends

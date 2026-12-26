@@ -16047,8 +16047,8 @@ fn a_polished_gradient_across_the_switch_matches_reconverged_fd_at_its_mode() {
 /// σ_ADD` (x[17]) moved by 3e-4 moves the mode by 1.0e-6 (on #3234's transit fixture, 1e-4 moved
 /// it 7.2e-7; the IG fixture since #3258 needs the larger step). The reference is the same solve
 /// started 1e-3 off in every coordinate, which reaches ‖∇‖ ≈ 3e-13. Engine: the plan (twin
-/// route, asserted, so `enable_stall` is on). Mutation: `verifies_by_gradient` back to
-/// `!enable_stall` -> the line search accepts `f_new == f` at α ≈ 2e-6, the stall stop fires at
+/// route, asserted, so `enable_stall` is on). Mutation: `slope_verifies` answers
+/// `None` -> the line search accepts `f_new == f` at α ≈ 2e-6, the stall stop fires at
 /// ‖∇‖ 5.7e-7, and the warm solve stops short: 1.4e-8 on the transit fixture, 8.1e-10 on the IG
 /// one (macOS arm64).
 #[test]
