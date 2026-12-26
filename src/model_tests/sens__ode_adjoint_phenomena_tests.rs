@@ -6954,7 +6954,9 @@ fn a_held_theta_of_one_mixture_class_leaves_the_others() {
 
 /// Two fits of one model and subject at a time, which hold different θ: each gets its own
 /// gradient, whichever asks, on a thread that serves both in turn; and a computation inside a fit
-/// that holds none of its θ does not join it. Mutations: the held θ left out of the plan's key's
+/// that holds none of its θ does not join it. A thread that runs no fit has every slope, and one
+/// that carries a fit's id has that fit's plans. Mutations: what is held read off the first entry
+/// found, whoever's it is (`SubjectKey::new`); the held θ left out of the plan's key's
 /// scope (`joins` on the fit alone), and the thread's last plan kept without its fit
 /// (`HotKey::fit`).
 #[test]
@@ -6986,6 +6988,13 @@ fn two_fits_that_hold_other_theta_do_not_share_plans() {
             }
         }
     }
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            assert_eq!(bits(&grad()), bits(&all), "on a thread that runs no fit");
+            let key = |fit| kj::in_fit(fit, || kj::SubjectKey::new(&m, &s, m.n_eta, n));
+            assert!(key(a) != key(b) && key(a) != key(0), "a worker carries its fit's");
+        });
+    });
     let _none = kj::register(&m, one);
     assert_eq!(bits(&grad()), bits(&all), "inside a fit, holding none");
 }

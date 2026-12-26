@@ -2576,12 +2576,15 @@ impl SubjectKey {
         let m = registered(model as *const _ as usize);
         let s = registered(subject as *const _ as usize);
         let who = Who(s.as_ref().map(|_| subject as *const _ as usize));
+        // What is held is the business of the fit that asks: a thread that runs none, or one
+        // that did not register the model, finds another's entry, and wants every adjoint.
+        let own = m.as_ref().filter(|e| e.1 == current_fit());
         SubjectKey {
             // A registered subject keys under its own fit's scope; anything else under the
             // model's (a cut copy no fit registered).
             scope: s.as_ref().map(|e| e.1).or_else(|| m.as_ref().map(|e| e.1)).unwrap_or(0),
             model: model.plan_id.get(),
-            held: m.as_ref().map_or_else(|| Desc::of(|_| {}), |e| e.0[1].clone()),
+            held: own.map_or_else(|| Desc::of(|_| {}), |e| e.0[1].clone()),
             solver: m.map_or_else(|| solver_desc(model), |e| e.0[0].clone()),
             subject: s.map_or_else(|| subject_desc(subject), |e| e.0[0].clone()),
             observed: None,
