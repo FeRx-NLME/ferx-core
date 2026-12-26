@@ -3864,6 +3864,74 @@ fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
     assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
 }
 
+/// A matrix call on the bits of an earlier one in the same pass copies its result and computes
+/// nothing, in a forward over lanes and in one along several directions at once. Matrices equal in
+/// value whose derivatives differ are two results, and so are a product and a solve on the same bits.
+/// Against the products written out. Mutations: no call finds an earlier one; the derivative lanes,
+/// the directions' blocks or the operation not compared.
+#[test]
+fn a_repeated_matrix_call_copies_the_earlier_result() {
+    use super::matrix::MAT_TERMS;
+    use crate::sens::num::RecHooks;
+    let _resets = resets_shared();
+    let eta = [0.3, 0.25];
+    // `[d, o; 0, e₁ + 2]·[e₁, 1; e₀, 3]` for `(d, o)`: as `scale` is 2 the second is the first,
+    // and the last two differ in the derivative of `o` alone.
+    let run = |scale: f64| {
+        let _rec = begin();
+        let k = Tr::k;
+        let e = [Tr::eta(0, eta[0]), Tr::eta(1, eta[1])];
+        let (d, o) = (e[0].exp(), e[0] * e[1]);
+        let again = (e[0] * k(scale) * k(0.5)).exp();
+        let one = e[1] + k(0.75);
+        let held = (one * e[0]) / e[0] - one + k(1.0);
+        let mut out = Vec::new();
+        for (d, o) in [(d, o), (again, o), (d, one), (d, held)] {
+            let (a, b) = ([d, o, k(0.0), e[1] + k(2.0)], [e[1], k(1.0), e[0], k(3.0)]);
+            out.extend(<Tr as RecHooks>::mat_mul(&a, &b, 2).flatten().expect("records"));
+            if out.len() == 16 {
+                out.extend(<Tr as RecHooks>::mat_solve(&a, &b, 2).flatten().expect("records"));
+            }
+        }
+        let rec = end(Some(out.iter().map(|x| x.reg()).collect())).expect("records");
+        let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let plan = rec.plan(l1, 2, 0).expect("plans");
+        let mats = plan.calls.iter().filter(|c| matches!(c, Call::Loop { .. })).count();
+        assert_eq!(mats, 5, "four products and a solve");
+        let mut lanes = vec![0.0; 20 * 3];
+        MAT_TERMS.with(|c| c.set((0, 0)));
+        assert!(plan.run(&[], &eta, &mut lanes));
+        let by_lanes = MAT_TERMS.with(|c| c.replace((0, 0)).0);
+        let rows = plan.forward_rows(Layout::F64, &eta, &[], &[1.0, 0.0, 0.0, 1.0], 2).unwrap();
+        let by_rows = MAT_TERMS.with(|c| c.get().0);
+        let rows: Vec<[f64; 2]> =
+            (0..20).map(|i| [0, 1].map(|sd| plan.rows_out(&rows, i, sd).1[0])).collect();
+        (lanes, rows, [by_lanes, by_rows])
+    };
+    let ((lanes, rows, shared), (.., apart)) = (run(2.0), run(3.0));
+    // Entry (0, 0): `d·e₁ + o·e₀`.
+    let (d, [e0, e1]) = (eta[0].exp(), eta);
+    let first = [d * e1 + e0 * e1 * e0, d * e1 + 2.0 * e0 * e1, d + e0 * e0];
+    // The solve's: `(e₁ − e₀/(e₁ + 2))/d`.
+    let (w, x) = (1.0 / (e1 + 2.0), (e1 - e0 / (e1 + 2.0)) / d);
+    let solve = [x, -w / d - x, (1.0 + e0 * w * w) / d];
+    let [value, by_e0] = [d * e1 + e0, d * e1 + 1.0];
+    let want = [first, first, [value, by_e0, d + e0], [value, by_e0, d], solve];
+    for (c, want) in want.iter().enumerate() {
+        for (x, want) in want.iter().enumerate() {
+            close(lanes[4 * c * 3 + x], *want, &format!("call {c}, lane {x}"));
+        }
+        for sd in 0..2 {
+            close(rows[4 * c][sd], want[1 + sd], &format!("call {c}, direction {sd}"));
+        }
+    }
+    assert!(lanes[..12].iter().zip(&lanes[12..24]).all(|(a, b)| a.to_bits() == b.to_bits()));
+    eprintln!("multiply-adds with one call repeated {shared:?}, with none {apart:?}");
+    for (s, a) in shared.iter().zip(apart) {
+        assert!(*s > 0 && 4 * s <= 3 * a + a / 8, "{shared:?} of {apart:?}");
+    }
+}
+
 /// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two
 /// registers are two nodes, and each plan output carries its own value and gradient lanes: the
 /// series the partials of `stats::special::transit_series_partial` (`a = 4 + η₀`, `y = η₁`),

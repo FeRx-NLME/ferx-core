@@ -112,6 +112,7 @@ pub use ode_loop::LoopSpec;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::iter::once;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Whether `FERX_KJIT_DEBUG` is set: the plan layer then prints its counters at the end of a
@@ -5830,6 +5831,10 @@ thread_local! {
 /// slots as one copy. A copy per slot cost a matrix call about as much as its arithmetic
 /// (#3003); a call's arguments and results mostly sit in one or two runs.
 fn gather_slots(buf: &[f64], slots: &[u32], l: usize, dst: &mut Vec<f64>) {
+    if l == 1 {
+        dst.extend(slots.iter().map(|&s| buf[s as usize]));
+        return;
+    }
     dst.reserve(slots.len() * l);
     let mut k = 0;
     while k < slots.len() {
@@ -5863,6 +5868,62 @@ fn read_slots<'a>(buf: &'a [f64], slots: &[u32], l: usize, tmp: &'a mut Vec<f64>
             tmp
         }
     }
+}
+
+/// The two halves of a matrix call's `args` ([`read_slots`]): each is a run of its own more often
+/// than the two are one.
+fn read_two<'a>(buf: &'a [f64], args: &[u32], l: usize, tmp: &'a mut [Buf; 2]) -> [&'a [f64]; 2] {
+    let ([ta, tb], [a, b]) = (tmp, two(args));
+    [read_slots(buf, a, l, &mut ta.0), read_slots(buf, b, l, &mut tb.0)]
+}
+
+/// The halves of `x`.
+fn two<T>(x: &[T]) -> [&[T]; 2] {
+    x.split_at(x.len() / 2).into()
+}
+
+/// The matrix calls a forward pass has run, by a hash of their matrices' diagonals.
+///
+/// Two gaps of a segment whose lengths differ by a power of two can scale to one matrix, and then
+/// they form the same powers, the same solve and the same first squarings: the value path computes
+/// those once (`ode::linear`'s approximant cache), and which gaps coincide depends on the parameter
+/// values, so a recording cannot lay it out. A pass keeps every call's matrices and result in
+/// their slots, so a call finds an earlier one on the same bits there and copies its result.
+#[derive(Default)]
+struct MatCalls(HashMap<u64, u32, FxBuild>);
+
+impl MatCalls {
+    /// The first result slot of an earlier call whose operation and matrices are call `k`'s to the
+    /// bit in every one of `blocks` (the pass's lanes, and each seed's tangents of them).
+    fn earlier<'a, I: Iterator<Item = &'a [f64]>>(
+        &mut self, calls: &[Call], k: usize, l: usize, blocks: impl Fn() -> I,
+    ) -> Option<usize> {
+        let mat = |k: usize| match &calls[k] {
+            Call::Loop { spec: CallKind::Mat(m), args, outs } => Some((m.op, m.n, args, outs)),
+            _ => None,
+        };
+        let (op, n, args, _) = mat(k)?;
+        let mut mark = Fx::default();
+        let values = blocks().next()?;
+        for i in 0..2 * n {
+            mark.add(values[args[i * n + i % n] as usize * l].to_bits());
+        }
+        if self.0.is_empty() {
+            self.0.reserve(calls.len());
+        }
+        let (op0, n0, args0, outs0) = mat(self.0.insert(mark.0, k as u32)? as usize)?;
+        let same = (op0, n0) == (op, n) && blocks().all(|b| same_slots(b, args0, args, l));
+        same.then(|| outs0[0] as usize)
+    }
+}
+
+/// Whether the lanes of `x` and `y`, slot by slot, hold the same bits. A matrix's structural zeros
+/// are one literal's slot in both.
+fn same_slots(buf: &[f64], x: &[u32], y: &[u32], l: usize) -> bool {
+    x.iter().zip(y).all(|(&x, &y)| {
+        let lanes = |s: u32| buf[s as usize * l..][..l].iter().map(|v| v.to_bits());
+        x == y || lanes(x).eq(lanes(y))
+    })
 }
 
 /// `buf` up to a call's results and those: a plan numbers a call's results next to each other and
@@ -6297,7 +6358,8 @@ impl Plan {
         }
         let l = layout.lanes();
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
-        for (c, k) in self.calls.iter().zip(fns) {
+        let mut mats = MatCalls::default();
+        for (at_call, (c, k)) in self.calls.iter().zip(fns).enumerate() {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, .. }, Kern::Chunk(k)) => {
                     #[cfg(any(test, feature = "test-support"))]
@@ -6326,10 +6388,7 @@ impl Plan {
                         return Some(false);
                     }
                 }
-                (
-                    Call::Loop { args, outs, .. },
-                    k @ (Kern::Fixed(_) | Kern::Repeat(_) | Kern::Mat(_)),
-                ) => {
+                (Call::Loop { args, outs, .. }, k @ (Kern::Fixed(_) | Kern::Repeat(_))) => {
                     #[cfg(any(test, feature = "test-support"))]
                     CALLS_RUN.with(|n| n.set(n.get() + 1));
                     let mut tmp = Buf::new(0);
@@ -6340,7 +6399,6 @@ impl Plan {
                     let ok = match k {
                         Kern::Fixed(f) => f.run(layout, inputs, out, want.then_some(&mut flog)),
                         Kern::Repeat(r) => r.run(layout, inputs, out, want.then_some(&mut flog)),
-                        Kern::Mat(m) => m.run(layout, inputs, out),
                         _ => false,
                     };
                     if !ok {
@@ -6348,6 +6406,22 @@ impl Plan {
                     }
                     if let Some(lg) = logs.as_deref_mut() {
                         lg.push(CallLog::Fixed(flog));
+                    }
+                }
+                (Call::Loop { args, outs, .. }, Kern::Mat(m)) => {
+                    #[cfg(any(test, feature = "test-support"))]
+                    CALLS_RUN.with(|n| n.set(n.get() + 1));
+                    let (read, out) = call_slots(buf, outs, l);
+                    if let Some(o) = mats.earlier(&self.calls, at_call, l, || once(&*read)) {
+                        out.copy_from_slice(&read[o * l..][..outs.len() * l]);
+                    } else {
+                        let mut tmp = [Buf::new(0), Buf::new(0)];
+                        if !m.run(layout, read_two(read, args, l, &mut tmp), out) {
+                            return None;
+                        }
+                    }
+                    if let Some(lg) = logs.as_deref_mut() {
+                        lg.push(CallLog::Fixed(None));
                     }
                 }
                 (Call::Loop { spec: CallKind::Ode(spec), args, outs }, Kern::Loop(lk)) => {
@@ -6819,7 +6893,7 @@ impl Plan {
                     }
                     let mut in_adj = vec![0.0; args.len() * w];
                     let sweep = Sweep::TangentReverse;
-                    if !m.run_rev(lt, sweep, &inputs, &result, 1, &out_adj, &mut in_adj) {
+                    if !m.run_rev(lt, sweep, two(&inputs), &result, 1, &out_adj, &mut in_adj) {
                         return false;
                     }
                     #[cfg(any(test, feature = "test-support"))]
@@ -6868,7 +6942,7 @@ impl Plan {
                                     x.extend_from_slice(&tsd[o * l..(o + 1) * l]);
                                 }
                                 let sweep = Sweep::TangentReverse;
-                                m.run_rev(lt, sweep, &inputs, &x, 1, &out_adj, &mut in_adj)
+                                m.run_rev(lt, sweep, two(&inputs), &x, 1, &out_adj, &mut in_adj)
                             }
                             _ => false,
                         };
@@ -6925,7 +6999,8 @@ impl Plan {
         let l = layout.lanes();
         let stride = self.n_slots * l;
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
-        for (c, k) in self.calls.iter().zip(fns) {
+        let mut mats = MatCalls::default();
+        for (at_call, (c, k)) in self.calls.iter().zip(fns).enumerate() {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, prog }, Kern::Chunk(k)) => {
                     #[cfg(test)]
@@ -7051,6 +7126,19 @@ impl Plan {
                     // Every seed in one call at `seeds` tangent blocks: the product (or solve)
                     // of the values once, each seed's tangent by the product rule, where a call
                     // per seed at one tangent recomputed the values' every time.
+                    #[cfg(any(test, feature = "test-support"))]
+                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
+                    for lg in logs.iter_mut() {
+                        lg.push(CallLog::Fixed(None));
+                    }
+                    let blocks = || once(&*buf).chain(tb.chunks_exact(stride).take(seeds));
+                    if let Some(from) = mats.earlier(&self.calls, at_call, l, blocks) {
+                        let to = outs[0] as usize * l;
+                        for b in once(&mut *buf).chain(tb.chunks_exact_mut(stride).take(seeds)) {
+                            b.copy_within(from * l..(from + outs.len()) * l, to);
+                        }
+                        continue;
+                    }
                     let lt = Layout { tan: seeds as u8, ..layout };
                     let w = lt.lanes();
                     let mut inputs = take(0);
@@ -7065,12 +7153,7 @@ impl Plan {
                         }
                     }
                     let mut out = take(outs.len() * w);
-                    let ok = m.run(lt, &inputs, &mut out);
-                    #[cfg(any(test, feature = "test-support"))]
-                    MAT_ROWS_CALLS.with(|c| c.set(c.get() + 1));
-                    for lg in logs.iter_mut() {
-                        lg.push(CallLog::Fixed(None));
-                    }
+                    let ok = m.run(lt, two(&inputs), &mut out);
                     give(inputs);
                     if !ok {
                         give(out);
@@ -7110,7 +7193,7 @@ impl Plan {
                                     Kern::Repeat(r) => {
                                         r.run(lt, &inputs, &mut out, Some(&mut flog))
                                     }
-                                    Kern::Mat(m) => m.run(lt, &inputs, &mut out),
+                                    Kern::Mat(m) => m.run(lt, two(&inputs), &mut out),
                                     _ => false,
                                 };
                                 logs[sd].push(CallLog::Fixed(flog));
@@ -7480,8 +7563,7 @@ impl Plan {
                         k @ (Kern::Loop(_) | Kern::Fixed(_) | Kern::Repeat(_) | Kern::Mat(_)),
                     ) if li > 0 => {
                         li -= 1;
-                        let (mut tmp, mut bars) = (Buf::new(0), Buf::new(0));
-                        let inputs = read_slots(buf, args, l, &mut tmp.0);
+                        let mut bars = Buf::new(0);
                         let out_adj = if seeds == 1 {
                             read_slots(&adj[..need], outs, l, &mut bars.0)
                         } else {
@@ -7506,9 +7588,11 @@ impl Plan {
                                     CallLog::Fixed(Some(fl)),
                                 ) => rp.run_rev(layout, sweep, fl, seeds, out_adj, in_adj),
                                 (CallKind::Mat(_), Kern::Mat(m), CallLog::Fixed(_)) => {
-                                    let mut tmp = Buf::new(0);
+                                    let (mut tmp, mut ab) =
+                                        (Buf::new(0), [Buf::new(0), Buf::new(0)]);
                                     let x = read_slots(buf, outs, l, &mut tmp.0);
-                                    m.run_rev(layout, sweep, inputs, x, seeds, out_adj, in_adj)
+                                    let ab = read_two(buf, args, l, &mut ab);
+                                    m.run_rev(layout, sweep, ab, x, seeds, out_adj, in_adj)
                                 }
                                 _ => false,
                             }

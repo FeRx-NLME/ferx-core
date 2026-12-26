@@ -572,12 +572,10 @@ impl MatSpec {
 
     /// The call over `layout`: `inputs` the two matrices' lanes, entry by entry; `out` the
     /// result's.
-    pub(super) fn run(&self, layout: Layout, inputs: &[f64], out: &mut [f64]) -> bool {
-        let nn = self.n * self.n;
-        let l = layout.lanes();
-        out[..nn * l].fill(0.0);
-        let (a, b) = inputs.split_at(nn * l);
-        self.forward(layout, a, b, out) && finite_or_noted(&out[..nn * l])
+    pub(super) fn run(&self, layout: Layout, [a, b]: [&[f64]; 2], out: &mut [f64]) -> bool {
+        let out = &mut out[..self.n * self.n * layout.lanes()];
+        out.fill(0.0);
+        self.forward(layout, a, b, out) && finite_or_noted(out)
     }
 
     /// [`Self::run`] without the finite check on its result: `false` for a singular solve.
@@ -639,12 +637,10 @@ impl MatSpec {
     /// `layout`; under [`Sweep::TangentReverse`] (one seed) the base layout's reverse with its
     /// tangents along `layout`'s blocks.
     pub(super) fn run_rev(
-        &self, layout: Layout, sweep: Sweep, inputs: &[f64], x: &[f64], seeds: usize,
+        &self, layout: Layout, sweep: Sweep, [a, b]: [&[f64]; 2], x: &[f64], seeds: usize,
         out_adj: &[f64], in_adj: &mut [f64],
     ) -> bool {
         let (n, l) = (self.n, layout.lanes());
-        let nn = n * n;
-        let (a, b) = inputs.split_at(nn * l);
         // The table the reverse transposes: every lane's (`Reverse`), or the base layout's with
         // the product rule over the tangent blocks (`TangentReverse`: the adjoint's block `t`
         // is its tangent `t`, so `Ā_{t,p}` gains `κ·(C̄_{t,L}·B_{0,q} + C̄_{0,L}·B_{t,q})`,
@@ -1044,7 +1040,7 @@ pub fn record_mat(op: MatOp, a: &[Tr], b: &[Tr], n: usize) -> Option<Vec<Tr>> {
     // declines, but a recording cannot follow it: that decline depends on the values with no
     // guard, so the plan would replay it where the factorization is regular. Failing the
     // recording costs this subject the FD fallback at a singular point, never a wrong answer.
-    if !spec.run(Layout::F64, &inputs, &mut out) {
+    if !spec.run(Layout::F64, inputs.split_at(n * n).into(), &mut out) {
         fail_here("a matrix call's record-time run failed");
         return None;
     }
