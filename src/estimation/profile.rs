@@ -2413,6 +2413,8 @@ pub(crate) fn profiled_converged(
         PolishEnd::Settled | PolishEnd::NotNeeded => status_is_converged(last),
         PolishEnd::LegCapReached { .. }
         | PolishEnd::Stalled { .. }
+        | PolishEnd::GradientUnformed { .. }
+        | PolishEnd::StartRejected
         | PolishEnd::BudgetSpent
         | PolishEnd::Skipped => false,
     }
