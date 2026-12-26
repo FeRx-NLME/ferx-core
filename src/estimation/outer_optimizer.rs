@@ -2073,13 +2073,14 @@ fn latched_stop_needs_plateau_check(
 
 /// [`latched_stop_needs_plateau_check`] after the polish or verification legs. Under the
 /// #2462 verification a spent budget is final: it ended the legs before one could clear
-/// the latch, so the stop is unverified, and the plateau check is what the leg replaces.
+/// the latch, so the stop is unverified, and the plateau check is what the leg replaces. So is
+/// a rejected start: no leg scored the stop.
 /// The BOBYQA polish keeps the #1530 rule, where a latch on the last permitted evaluation
 /// is still judged on the plateau.
 fn stop_needs_plateau_check_after_legs(
     verify_on: bool, polish_end: PolishEnd, converged: bool, max_eval_reached: bool, latched: bool,
 ) -> bool {
-    !(verify_on && polish_end == PolishEnd::BudgetSpent)
+    !(verify_on && matches!(polish_end, PolishEnd::BudgetSpent | PolishEnd::StartRejected))
         && latched_stop_needs_plateau_check(converged, max_eval_reached, latched)
 }
 
@@ -6314,6 +6315,14 @@ pub(crate) fn unprofiled_verify_legs(
     (last, end, verified, last_net)
 }
 
+/// Is a verification leg's gradient at `xs`, scored `ofv`, the one at its incumbent `best`? At
+/// a new incumbent, and at the incumbent's own point again: SLSQP's line search scores a trial
+/// without a gradient and asks for one once it accepts it, and that second score is often a
+/// little higher. The count of coordinates the leg could not form is read at this point.
+fn gradient_is_at_the_incumbent(best: Option<&BestPointInner>, xs: &[f64], ofv: f64) -> bool {
+    best.is_none_or(|b| ofv < b.ofv || b.x == xs)
+}
+
 /// Does the fit go back to the stop its verification legs started from, at `stop_ofv`, rather
 /// than keep the lowest of them, at `legs_ofv` (#3722)? `Some` with the verdict if so. Only
 /// when the first leg never `scored` the stop because the guard rejected its start: it ran from
@@ -6328,7 +6337,9 @@ pub(crate) fn legs_lost_the_stop(
     let above = legs_ofv.is_some_and(|l| l > stop_ofv + LATCH_MAX_PREDICTED_GAIN);
     (above && !scored).then_some(match end {
         // Settled somewhere else: nothing verified the stop.
-        PolishEnd::Settled | PolishEnd::LegCapReached { .. } => PolishEnd::StartRejected,
+        PolishEnd::Settled
+        | PolishEnd::LegCapReached { .. }
+        | PolishEnd::GradientUnformed { .. } => PolishEnd::StartRejected,
         _ => end,
     })
 }
@@ -6546,11 +6557,19 @@ thread_local! {
     /// dropped leg is followed by another whatever the last digits of the objective do.
     pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test switch: the points a leg formed a gradient at, in order. While it records, a leg's
+    /// unformed count is the number of the gradient it was read from, and
+    /// [`LEG_COUNT_AT_BEST`] pairs it with the last one at the leg's best point.
+    pub(crate) static LEG_GRADIENT_POINTS: std::cell::RefCell<Option<Vec<Vec<f64>>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static LEG_COUNT_AT_BEST: std::cell::RefCell<Vec<(usize, Option<usize>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Test switch: the legs lose the stop (#3722). The first starts off it, at 0.3 more on the
     /// first packed coordinate, and is marked as guard-rejected there; every leg takes one
     /// evaluation and reports a tolerance stop. Which real fits do so differs by platform.
-    pub(crate) static UNPROFILED_VERIFY_LOSE_THE_STOP: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+    /// `Some(false)` leaves the first leg's start unmarked, as if it had scored the stop.
+    pub(crate) static UNPROFILED_VERIFY_LOSE_THE_STOP: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -7502,8 +7521,22 @@ fn optimize_nlopt_attempt_probed(
                     };
                     if ofv < global_best {
                         *last_gradient_cl.lock().unwrap() = Some(grad_raw.clone());
-                        leg_unformed.set(declines.unformed.load(Ordering::Relaxed));
                     }
+                    if gradient_is_at_the_incumbent(leg_best.borrow().get(), xs, ofv) {
+                        leg_unformed.set(declines.unformed.load(Ordering::Relaxed));
+                        #[cfg(test)]
+                        LEG_GRADIENT_POINTS.with(|p| {
+                            if let Some(p) = p.borrow().as_ref() {
+                                leg_unformed.set(p.len() + 1);
+                            }
+                        });
+                    }
+                    #[cfg(test)]
+                    LEG_GRADIENT_POINTS.with(|p| {
+                        if let Some(p) = p.borrow_mut().as_mut() {
+                            p.push(xs.to_vec());
+                        }
+                    });
                 }
             }
         }
@@ -8277,7 +8310,7 @@ fn optimize_nlopt_attempt_probed(
             #[cfg(test)]
             let lose = UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.get());
             #[cfg(test)]
-            if lose && kept_leg_best.is_none() {
+            if lose.is_some() && kept_leg_best.is_none() {
                 start_x[0] += 0.3 / scale[0];
             }
             let mut state = opt_slot.take()?.recover_user_data();
@@ -8341,7 +8374,7 @@ fn optimize_nlopt_attempt_probed(
             leg.set_xtol_rel(1e-12).unwrap();
             leg.set_ftol_rel(1e-12).unwrap();
             #[cfg(test)]
-            if lose {
+            if lose.is_some() {
                 leg.set_maxeval(1).unwrap();
             }
             in_leg.set(true);
@@ -8349,12 +8382,20 @@ fn optimize_nlopt_attempt_probed(
             in_leg.set(false);
             opt_slot = Some(leg);
             #[cfg(test)]
-            let r = if lose {
-                leg_start_rejected.set(kept_leg_best.is_none());
+            let r = if let Some(rejected) = lose {
+                leg_start_rejected.set(rejected && kept_leg_best.is_none());
                 r.map(|(_, f)| (nlopt::SuccessState::XtolReached, f))
             } else {
                 r
             };
+            #[cfg(test)]
+            LEG_GRADIENT_POINTS.with(|p| {
+                if let (Some(p), Some(b)) = (p.borrow_mut().as_mut(), leg_best.borrow().get()) {
+                    let at_best = p.iter().rposition(|x| *x == b.x).map(|i| i + 1);
+                    LEG_COUNT_AT_BEST.with(|c| c.borrow_mut().push((leg_unformed.get(), at_best)));
+                    p.clear();
+                }
+            });
             let best = leg_best.borrow().get().map(|b| b.ofv);
             let first = leg_first.get().filter(|_| !leg_start_rejected.get());
             let gain = first.zip(best).map_or(f64::NAN, |(f, b)| f - b);
@@ -8404,7 +8445,6 @@ fn optimize_nlopt_attempt_probed(
                 *best_seen.lock().unwrap() = point;
                 *last_gradient.lock().unwrap() = gradient;
                 *best_solve.lock().unwrap() = solve;
-                kept_best_seen.set(Some(ofv));
                 (warm.1, warm.2) = (end, false);
             }
         }
