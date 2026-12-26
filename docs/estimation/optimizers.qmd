@@ -455,7 +455,8 @@ objective, and the plateau check then decides whether that stop is converged. At
 `inner_tol = 1e-5`, though, the EBE re-solve noise can hide the remaining descent on an
 ill-conditioned objective. On the unprofiled A2 MBMA anchor (#2462), 16 of 80 starts stopped 1.7e-4
 to 5.3e-4 above NONMEM's optimum and were reported `converged = true`. A restart at the fit's own
-settings gained exactly nothing from any of them.
+settings gained exactly nothing from any of them. An `mma` stop is verified too when its gradient
+holds the EBEs fixed, and there the restart also changes the gradient: see [below](#fixed-ebe-stop-verified).
 
 So since #2462 every such stop that would be reported converged is first checked by a
 *verification leg*: the same optimizer, run again from the best point, with
@@ -479,7 +480,8 @@ ends lower by less than that gap, or not lower at all, is measuring the noise, n
 up to four. A settled stop is
 converged once the final cold re-solve reproduces it, as for the plateau check. Four legs that keep
 descending, or a spent `maxiter` budget, report `converged = false`, with a warning ("still
-improving after 4 verification legs").
+improving after 4 verification legs"). So does a last leg whose starting point the EBE guard
+rejected (#3718): it never evaluated the stop it was to verify.
 
 Measured on Linux aarch64:
 
@@ -648,6 +650,10 @@ kept beside it as `optimizer_stop` (#2785), and the two can disagree in either d
 - an `FtolReached`, an `XtolReached`, or that same accepted `Failure` is **not** converged when the
   estimates are not a stationary point of the objective.
 
+A stop on the fixed-EBE gradient (`gradient = fd`) is first
+[re-run on an unbiased gradient](#fixed-ebe-stop-verified), with or without a covariance
+step.
+
 The second check is made by the covariance step. At the estimates it takes the gradient `g`
 of the objective, at the modes it reconverges, and with the Hessian `H` it has just built it
 forms the **Newton decrement** `½·gᵀH⁻¹g`: the OFV a Newton step from the estimates is
@@ -708,7 +714,7 @@ decrement reads 7.8e−14 to 8.6e−8 and every fit stays converged (`ci-fast` b
 
 ## Fixed-EBE gradient bias and `reconverge_gradient_interval`
 
-By default, gradient-based optimizers (`slsqp`, `lbfgs`, etc.) hold each subject's EBEs fixed while computing the population gradient. This is cheap but omits the response of the inner solution to θ and Ω. On ill-conditioned models the omitted term causes `slsqp` to stall well above the `bobyqa` optimum.
+By default, gradient-based optimizers (`slsqp`, `lbfgs`, etc.) hold each subject's EBEs fixed while computing the population gradient. This is cheap but omits the response of the inner solution to θ and Ω. On ill-conditioned models the omitted term causes `slsqp` to stall well above the `bobyqa` optimum. A stop on this gradient is [verified on an unbiased one](#fixed-ebe-stop-verified) before it is reported converged. The timings below predate that check.
 
 Set `reconverge_gradient_interval = 1` to re-solve the inner loop at every gradient evaluation, recovering the full gradient surface at roughly **5–6× cost**. A value of `N` reconverges every Nth evaluation and uses the cheap gradient in between — often enough to close most of the gap:
 
@@ -722,6 +728,29 @@ Set `reconverge_gradient_interval = 1` to re-solve the inner loop at every gradi
 On this cefepime 2-compartment dataset `bobyqa` reaches a near-optimal solution faster than any reconverged `slsqp` setting. The reconverged gradient is most useful when derivative-free search is too slow (high parameter count) or when a gradient optimizer is required for other reasons.
 
 IOV models (`kappa`/`block_kappa`) always reconverge regardless of this setting. From a far-off start a *pure* `slsqp` fit on an IOV model can still stop above the minimum; `optimizer = bobyqa` or a `method = [saem, focei]` chain is the more robust choice. See [Inter-Occasion Variability](../model-file/iov.qmd#limitations).
+
+### A stop on the fixed-EBE gradient is verified on an unbiased one {#fixed-ebe-stop-verified}
+
+Where the omitted term cancels the true slope, the fixed-EBE gradient is zero at a point that is no minimum, and an optimizer stops there. So before `nlopt_lbfgs` (`lbfgs`, `bfgs`), `slsqp` or `mma` may report `converged: true` on that gradient, ferx restarts it from the stop with a gradient that includes that term and a tight inner tolerance (the [verification legs](#gradient-stop-verification)). With `gradient = fd` on a model that has an [exact gradient](#analytic-foce-focei-gradient-analytical-pk-models), the restart uses the exact one, for the inner solves too; `gradient = fd` then governs only the search before it, and the fit warns that the re-run took place. Set `reconverge_gradient_interval = 1` to stay on finite differences throughout. A model without an exact gradient takes the reconverged finite-difference one. The restart of an `mma` fit runs L-BFGS, because MMA at an optimum does not stop. This applies to FOCE / FOCEI fits with `gradient = fd`, or on a model outside the [exact gradient](#analytic-foce-focei-gradient-analytical-pk-models)'s scope, unless `reconverge_gradient_interval = 1` already reconverges every gradient. A `[mixture]` model keeps its own finite differences, which re-solve the modes already. It does not need the covariance step. A fit with the exact gradient keeps it in the restart.
+
+The fit reports `converged: false`, with a warning, when the restart cannot judge the stop:
+
+- `maxiter` runs out during it;
+- the finite-difference gradient could not be formed for some parameters, because the objective could not be evaluated on either side of the estimate;
+- the stop itself could not be evaluated at the tight tolerance, because too many subjects' EBEs did not converge.
+
+The second happens only on the reconverged gradient. A fit that did reach its optimum can be reported as not converged for the same reasons. When the stop itself could not be evaluated and every restart ended more than 0.1 above it, the fit keeps the stop.
+
+Before, these fits reported the stall as converged. Measured with `gradient = fd` and `optimizer = nlopt_lbfgs` on the bundled examples (macOS arm64):
+
+| Example | OFV before (`converged: true`) | OFV now | Exact gradient |
+|---|---:|---:|---:|
+| `mm_iv` | −218.32 | −336.60 | −336.60 |
+| `one_cpt_infusion` | −621.82 | −660.59 | −660.59 |
+| `two_cpt_oral_cov` | −1176.99 | −1199.33 | −1199.33 |
+| `three_cpt_iv` | −711.33 | −711.86 | −711.86 |
+
+On the exact gradient the restart is cheap: `warfarin_dcm`, with 141 network weights, takes 2.2 s under `gradient = fd` with it and 1.4 s without. The reconverged gradient costs `2·n` population re-solves for `n` free parameters, so a model without an exact gradient is slower than before; above 64 free parameters the fit warns that the restart ran and why it is slow.
 
 ---
 
