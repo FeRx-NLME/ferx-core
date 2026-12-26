@@ -1017,6 +1017,27 @@ fn the_event_time_driver_never_demotes_a_stiff_span() {
     );
 }
 
+/// Under `auto` the event-time search too ends a stiff attempt at its first forced step: the guard
+/// discards it for that. A hazard that leaves every bound at 1/3.8. Mutation: the search run
+/// to its end.
+#[test]
+fn the_event_time_search_ends_a_stiff_attempt_at_its_first_forced_step() {
+    use crate::ode::solver::until_threshold_with;
+    let rhs = |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| {
+        (du[0], du[1], du[2]) = (u[0] * u[0], u[0], -1e8 * (u[2] - 1.0));
+    };
+    // The stiff attempt as `auto` makes it, and as a named method.
+    let forced = |method| {
+        let opts = OdeSolverOptions { method, ..Default::default() };
+        let (mut u, mut st) = ([3.8, 0.0, 0.0], OdeSolverStats::default());
+        let stiff = OdeMethod::Rodas4;
+        until_threshold_with(&rhs, &mut u, (0.0, 5.0), &[], &opts, 1, 1e6, stiff, None, &mut st);
+        st.stiff_min_step_clamped_steps
+    };
+    let (auto, named) = (forced(OdeMethod::Auto), forced(OdeMethod::Rodas4));
+    assert!(auto == 1 && named > 1, "{auto}, {named}");
+}
+
 /// [`latent_binding_rhs`] with a cumulative-hazard accumulator on top (`dCHZ/dt = 0.05 · Cx`),
 /// the shape the event-time driver monitors: monotone non-decreasing, and driven by the state
 /// whose formation is what turns the system stiff.
@@ -1688,8 +1709,8 @@ fn a_transfer_too_fast_for_the_step_loses_nothing_unsaid() {
 /// explicit method does; it had stepped over the pole and returned `-0.76` (`0.316 u²` from 3.8).
 /// Three right-hand sides with a closed-form pole, over eight decades of rate, beside a decaying
 /// state that is slow, fast or absent. Before the pole (by a tenth of the span) the closed form is
-/// the oracle. Mutation: a stiff solve held at
-/// `min_dt` returned when it is finite.
+/// the oracle. Mutations: a stiff solve held at
+/// `min_dt` returned when it is finite; an attempt `auto` discards run to its end.
 #[test]
 fn a_solution_that_leaves_every_bound_is_never_continued_past_it() {
     type F = fn(f64) -> f64;
@@ -1729,6 +1750,8 @@ fn a_solution_that_leaves_every_bound_is_never_continued_past_it() {
                 };
                 let (y, st) = run(OdeMethod::Auto);
                 held += usize::from(st.stiff_min_step_clamped_steps > 0);
+                // Its first forced step is what the attempt is discarded for: nothing comes after it.
+                assert!(st.stiff_min_step_clamped_steps <= 1, "{name}, a {a:e}, u0 {u0}: {st:?}");
                 let at = format!("{name}, a {a:e}, u0 {u0}, lam {lam:e}: {y:?}");
                 if pole(u0) < 5.0 * a {
                     past += 1;

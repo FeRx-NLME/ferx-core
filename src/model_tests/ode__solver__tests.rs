@@ -667,8 +667,8 @@ fn until_threshold_escalates_a_stiff_system_and_finds_the_crossing() {
 ///
 /// `d/dt(x) = x²` from `x₀ = 1e6` blows up at `t* = 1e-6`; both methods fail, which is the
 /// point — what is under test is that the retry *happens*, not that it rescues this
-/// system. Counting right-hand-side calls is what makes that observable: a failure the
-/// guard did not retry would cost one solve, not two.
+/// system. A retry spends the explicit method's calls on top of the stiff attempt's, and what
+/// comes back is the explicit method's own failure.
 #[test]
 fn until_threshold_retries_a_failed_escalation_on_the_explicit_method() {
     use std::cell::Cell;
@@ -678,39 +678,18 @@ fn until_threshold_retries_a_failed_escalation_on_the_explicit_method() {
         du[0] = u[0] * u[0];
         du[1] = u[0];
     };
-    let entry = [1.0e6, 0.0];
-
-    let mut u = entry;
-    let named = solve_ode_until_threshold(
-        &rhs,
-        &mut u,
-        (0.0, 1.0),
-        &[],
-        &OdeSolverOptions { method: OdeMethod::Rodas4, ..Default::default() },
-        1,
-        f64::INFINITY,
-    );
-    assert!(matches!(named, ThresholdCrossing::Failed(_)), "{named:?}");
-    let named_calls = calls.get();
-
-    calls.set(0);
-    let mut u = entry;
-    let auto = solve_ode_until_threshold(
-        &rhs,
-        &mut u,
-        (0.0, 1.0),
-        &[],
-        &OdeSolverOptions::default(),
-        1,
-        f64::INFINITY,
-    );
-    assert!(matches!(auto, ThresholdCrossing::Failed(_)), "{auto:?}");
-    assert!(
-        calls.get() > named_calls,
-        "auto spent {} right-hand-side calls against rodas4's {named_calls} — the failed \
-         escalation was not retried on the explicit method",
-        calls.get()
-    );
+    let run = |method| {
+        calls.set(0);
+        let (mut u, opts) = ([1.0e6, 0.0], OdeSolverOptions { method, ..Default::default() });
+        let end = solve_ode_until_threshold(&rhs, &mut u, (0.0, 1.0), &[], &opts, 1, f64::INFINITY);
+        assert!(matches!(end, ThresholdCrossing::Failed(_)), "{method:?}: {end:?}");
+        (format!("{end:?}"), calls.get())
+    };
+    let ((auto, spent), (explicit, alone)) = (run(OdeMethod::Auto), run(OdeMethod::Rk45));
+    let (stiff, _) = run(OdeMethod::Rodas4);
+    assert_ne!(stiff, explicit, "premise: the two fail differently");
+    assert_eq!(auto, explicit, "the failed escalation was not retried on the explicit method");
+    assert!(spent > alone, "{spent} calls against {alone}: no stiff attempt before it");
 }
 
 /// The quiet half of the event-time guard, and the reason it cannot key on

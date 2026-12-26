@@ -2666,6 +2666,11 @@ pub fn integrate_dense_g<T: PkNum>(
         if let Some(s) = stats.as_deref_mut() {
             s.record(accepted, err_norm, dt_eff, opts.min_dt);
         }
+        // `auto` keeps no stiff attempt with a forced step (`integrate_resolved_g_inner`): nobody
+        // reads the rest of it.
+        if stiff_min_step_clamps > 0 && opts.method == OdeMethod::Auto {
+            break;
+        }
 
         if accepted {
             let stiffness_indicator = stepper.stiffness_indicator(dt_eff);
@@ -3251,6 +3256,10 @@ pub fn until_threshold_with(
         if clamped {
             stiff_min_step_clamped |= stiff;
             clamps += 1;
+            // `auto` keeps no such search (`threshold_search`), as in the dense driver.
+            if stiff && opts.method == OdeMethod::Auto {
+                return failed("a stiff step was forced".into(), ran_stiff);
+            }
         }
         if accepted {
             let y0 = u[monitor];
