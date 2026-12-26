@@ -157,12 +157,12 @@ pseudo-observation pins it, and the reported OFV used to be read off a **cold** 
 re-solve rather than the one the optimizer minimised
 ([#1349](https://github.com/FeRx-NLME/ferx-core/issues/1349),
 [#833](https://github.com/FeRx-NLME/ferx-core/issues/833)). Re-measured 2026-09-13
-on the fix, the Linux arm reaches **OFV −220.7** — the same value SAEM and IMPMAP
-reach above — while the macOS arm lands at **−174.9** in a different basin, with
-ω²(V) and ω²(KA) inflated. That remaining platform split is
-[#990](https://github.com/FeRx-NLME/ferx-core/issues/990); the FOCEI row above
-predates both fixes and is kept as the historical measurement rather than
-half-updated.
+on the fix, FOCEI reaches **OFV −220.7**, the same value SAEM and IMPMAP reach above.
+macOS used to stop at −174.9 in a different basin
+([#990](https://github.com/FeRx-NLME/ferx-core/issues/990)); since
+[#1688](https://github.com/FeRx-NLME/ferx-core/issues/1688) it reaches −220.7 as well.
+The FOCEI column above predates these fixes and is kept as the historical measurement
+rather than half-updated.
 :::
 
 ## IIV on residual error (`iiv_on_ruv`) {#frem-iiv-on-ruv}

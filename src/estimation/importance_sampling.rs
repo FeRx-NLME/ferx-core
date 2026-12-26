@@ -36,6 +36,7 @@
 //! comparable to FOCE and NONMEM's `$EST METHOD=IMP LAPLACIAN=1`.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::impmap::draw_obs_nll;
@@ -49,11 +50,11 @@ use crate::stats::util::{
     log_sum_exp_normalised as logsumexp_with_normalised,
 };
 use crate::types::*;
+use ferx_model::dist::{ChiSquared, Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::RngExt;
 use rand::SeedableRng;
-use rand_distr::{ChiSquared, Distribution, StandardNormal};
 
 /// `2π` as `f64`.  Used in the Gaussian-prior log-density.
 const TWO_PI: f64 = std::f64::consts::TAU;
@@ -238,7 +239,7 @@ enum DrawInputs {
 #[allow(clippy::too_many_arguments)]
 fn draw_inputs(
     idx: usize, qmc: Option<&QmcDraws>, mixture: Option<&DefensiveMixture>,
-    chi_sq: Option<&ChiSquared<f64>>, nu: f64, rng: &mut StdRng, z: &mut [f64],
+    chi_sq: Option<&ChiSquared>, nu: f64, rng: &mut StdRng, z: &mut [f64],
 ) -> DrawInputs {
     let from_broad = match (mixture, qmc) {
         (Some(m), Some(q)) => m.selects_broad(q.u_mix.as_ref().expect("u_mix with a mixture")[idx]),
@@ -1457,7 +1458,7 @@ pub(crate) fn subject_is_draws_frem_rb(
     let p_pp = submatrix(omega_inv, pk_idx, pk_idx);
     let p_pc = submatrix(omega_inv, pk_idx, cov_idx);
     let p_pp_chol = p_pp.clone().cholesky()?;
-    let logdet_p_pp = 2.0 * (0..np).map(|i| p_pp_chol.l()[(i, i)].ln()).sum::<f64>();
+    let logdet_p_pp = 2.0 * (0..np).map(|i| p_pp_chol.l()[(i, i)].pln()).sum::<f64>();
     let dvec = DVector::from_column_slice(d);
     let mu_pc = p_pp_chol.solve(&(-(&p_pc * &dvec))); // np
 
@@ -1491,7 +1492,7 @@ pub(crate) fn subject_is_draws_frem_rb(
         occ[(i, i)] += r_cov;
     }
     let occ_chol = occ.cholesky()?;
-    let logdet_occ = 2.0 * (0..nc).map(|i| occ_chol.l()[(i, i)].ln()).sum::<f64>();
+    let logdet_occ = 2.0 * (0..nc).map(|i| occ_chol.l()[(i, i)].pln()).sum::<f64>();
     let occ_inv_d = occ_chol.solve(&dvec);
     let quad_cov = dvec.dot(&occ_inv_d);
     // Covariate data marginal log N(d; 0, Ω_cc + R). The covariate pseudo-obs
@@ -1505,14 +1506,14 @@ pub(crate) fn subject_is_draws_frem_rb(
     // Constants. The covariate observation rows contribute a fixed
     // 0.5·Σ ln(R) to obs_nll (their residual is ≈0 at η_c = d); subtract it so
     // `log p_pk` is the PK-only observation log-likelihood.
-    let cov_obs_const = 0.5 * nc as f64 * r_cov.ln();
+    let cov_obs_const = 0.5 * nc as f64 * r_cov.pln();
     let half_np = 0.5 * np as f64;
-    let log_prior_const = -half_np * TWO_PI.ln() + 0.5 * logdet_p_pp;
-    let iscale_log_adj = -(np as f64) * iscale.ln();
+    let log_prior_const = -half_np * TWO_PI.pln() + 0.5 * logdet_p_pp;
+    let iscale_log_adj = -(np as f64) * iscale.pln();
     let inv_iscale_sq = 1.0 / (iscale * iscale);
     let log_q_const = if nu.is_finite() {
         student_t_gamma_ratio(nu, np) + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
-            - half_np * (nu * std::f64::consts::PI).ln()
+            - half_np * (nu * std::f64::consts::PI).pln()
     } else {
         mvn_log_q_const(np, proposal.log_det_inv_scale, iscale_log_adj)
     };
@@ -1603,7 +1604,7 @@ pub(crate) fn subject_is_draws_frem_rb(
     }
 
     let (lse, weights) = logsumexp_with_normalised(&log_w);
-    let log_marginal = lse - (k_samples as f64).ln() + log_p_d;
+    let log_marginal = lse - (k_samples as f64).pln() + log_p_d;
     let ess = ess_from_weights(&weights);
     let ess_fraction = ess / (k_samples as f64);
 
@@ -1745,17 +1746,17 @@ fn is_log_weights(
     let chi_sq = proposal_chi_sq(nu);
 
     let half_d = 0.5 * d as f64;
-    let log_p_eta_const = -half_d * TWO_PI.ln() - 0.5 * log_det_omega;
+    let log_p_eta_const = -half_d * TWO_PI.pln() - 0.5 * log_det_omega;
 
     // Constant term of log q(η) with ISCALE adjustment.
     // MVN: −d/2·log(2π) + ½log|Σ⁻¹| − d·log(iscale)
     //   where the −d·log(iscale) accounts for det(s²Σ) = s^{2d}·det(Σ).
     // Student-t: Γ-ratio + ½log|Σ⁻¹| − d·log(iscale) − d/2·log(ν·π).
-    let iscale_log_adj = -(d as f64) * iscale.ln();
+    let iscale_log_adj = -(d as f64) * iscale.pln();
     let inv_iscale_sq = 1.0 / (iscale * iscale);
     let log_q_const = if nu.is_finite() {
         student_t_gamma_ratio(nu, d) + 0.5 * proposal.log_det_inv_scale + iscale_log_adj
-            - half_d * (nu * std::f64::consts::PI).ln()
+            - half_d * (nu * std::f64::consts::PI).pln()
     } else {
         mvn_log_q_const(d, proposal.log_det_inv_scale, iscale_log_adj)
     };
@@ -1858,7 +1859,7 @@ pub(crate) fn subject_is_draws_with(
     };
 
     let (lse, weights) = logsumexp_with_normalised(&log_w);
-    let log_marginal = lse - (k_samples as f64).ln();
+    let log_marginal = lse - (k_samples as f64).pln();
     let ess = ess_from_weights(&weights);
     let ess_fraction = ess / (k_samples as f64);
     let (mean, second_moment) = weighted_moments(&weights, &flat, d);
@@ -1914,7 +1915,7 @@ fn subject_is_marginal_with(
     };
     let (lse, weights) = logsumexp_with_normalised(&log_w);
     SubjectIsOutput::new(
-        lse - (k_samples as f64).ln(),
+        lse - (k_samples as f64).pln(),
         ess_from_weights(&weights) / (k_samples as f64),
         k_samples,
     )
@@ -1933,14 +1934,14 @@ fn iscale_pilot_grid_search(
         return 1.0;
     }
     const N_GRID: usize = 7;
-    let log_min = iscale_min.ln();
-    let log_max = iscale_max.ln();
+    let log_min = iscale_min.pln();
+    let log_max = iscale_max.pln();
     let mut best_scale = 1.0_f64;
     let mut best_ess = f64::NEG_INFINITY;
 
     for g in 0..N_GRID {
         let frac = g as f64 / (N_GRID - 1) as f64;
-        let scale = (log_min + frac * (log_max - log_min)).exp();
+        let scale = (log_min + frac * (log_max - log_min)).pexp();
         // Use a different seed per scale to avoid correlations
         let pilot_seed = stream_seed(seed, &[0x4953_4341_4C45_0000u64, g as u64]);
         if let Some(ess) = pilot_ess(scale, pilot_seed) {
@@ -2296,7 +2297,7 @@ impl Proposal {
             return None;
         }
         let l = h.clone().cholesky()?.l();
-        let log_det = 2.0 * (0..d).map(|i| l[(i, i)].ln()).sum::<f64>();
+        let log_det = 2.0 * (0..d).map(|i| l[(i, i)].pln()).sum::<f64>();
         Some(Proposal { chol_h: l, log_det_inv_scale: log_det, d })
     }
 
@@ -2412,14 +2413,14 @@ impl DefensiveMixture {
             return None;
         }
         let broad = build_broad_proposal(omega_inv, d)?;
-        Some(Self { broad, alpha, ln_alpha: alpha.ln(), ln_one_minus_alpha: (1.0 - alpha).ln() })
+        Some(Self { broad, alpha, ln_alpha: alpha.pln(), ln_one_minus_alpha: (1.0 - alpha).pln() })
     }
 
     /// Build a defensive component from a pre-factored broad proposal (used by the
     /// FREM Rao-Blackwell path, whose covering distribution is the conditional PK
     /// prior `N(μ, P_pp⁻¹)` rather than `N(0, Ω)`).
     fn from_proposal(broad: Proposal, alpha: f64) -> Self {
-        Self { broad, alpha, ln_alpha: alpha.ln(), ln_one_minus_alpha: (1.0 - alpha).ln() }
+        Self { broad, alpha, ln_alpha: alpha.pln(), ln_one_minus_alpha: (1.0 - alpha).pln() }
     }
 
     /// Decide whether this draw comes from the broad component. Consumes exactly
@@ -2471,7 +2472,7 @@ fn student_t_gamma_ratio(nu: f64, d: usize) -> f64 {
 /// The χ²_ν scale-mixing variable of a Student-t proposal, or `None` for the
 /// multivariate normal that `ν = ∞` selects (#2651). Every sampler in this module
 /// takes its mixing variable from here, so none can build a χ² at `ν = ∞`.
-fn proposal_chi_sq(nu: f64) -> Option<ChiSquared<f64>> {
+fn proposal_chi_sq(nu: f64) -> Option<ChiSquared> {
     nu.is_finite()
         .then(|| ChiSquared::new(nu).expect("ChiSquared requires nu > 0; checked by caller"))
 }
@@ -2482,7 +2483,7 @@ fn proposal_chi_sq(nu: f64) -> Option<ChiSquared<f64>> {
 /// at `ν = ∞`, so the two must never be mixed.
 #[inline]
 fn mvn_log_q_const(d: usize, log_det_inv_scale: f64, iscale_log_adj: f64) -> f64 {
-    -0.5 * d as f64 * TWO_PI.ln() + 0.5 * log_det_inv_scale + iscale_log_adj
+    -0.5 * d as f64 * TWO_PI.pln() + 0.5 * log_det_inv_scale + iscale_log_adj
 }
 
 /// `log q` of one draw under the narrow proposal, from its constant and its
@@ -2491,7 +2492,7 @@ fn mvn_log_q_const(d: usize, log_det_inv_scale: f64, iscale_log_adj: f64) -> f64
 #[inline]
 fn narrow_log_q(log_q_const: f64, mahal: f64, nu: f64, d: usize) -> f64 {
     if nu.is_finite() {
-        log_q_const - 0.5 * (nu + d as f64) * (1.0 + mahal / nu).ln()
+        log_q_const - 0.5 * (nu + d as f64) * (1.0 + mahal / nu).pln()
     } else {
         log_q_const - 0.5 * mahal
     }

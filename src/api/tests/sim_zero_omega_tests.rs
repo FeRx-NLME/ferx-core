@@ -17,9 +17,9 @@ use super::*;
 use crate::parser::model_parser::parse_model_string;
 use crate::sim::adaptive::{ControllerCtx, DoseAction};
 use crate::types::OmegaMatrix;
+use ferx_model::dist::StandardNormal;
 use nalgebra::DMatrix;
 use rand::{RngExt, SeedableRng};
-use rand_distr::Normal;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -387,7 +387,7 @@ fn simulate_mixed_omega_zero_eta_is_exact_and_the_other_keeps_its_variance() {
 
     // The first subject's η is the first `n_eta` normals of the seeded stream.
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let z: Vec<f64> = (0..2).map(|_| rng.sample(normal)).collect();
     let eta_v = 0.09f64.sqrt() * z[1];
     let s = &pop.subjects[0];

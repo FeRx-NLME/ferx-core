@@ -1337,7 +1337,7 @@ pub(crate) fn student_t_quantile<T: PkNum>(u: T, nu: T) -> T {
 pub(crate) fn sample_t_copula(
     nu: f64, r_chol: &nalgebra::DMatrix<f64>, rng: &mut impl rand::Rng,
 ) -> Vec<f64> {
-    use rand_distr::{ChiSquared, Distribution, StandardNormal};
+    use crate::dist::{ChiSquared, Distribution, StandardNormal};
     let d = r_chol.nrows();
     let z = nalgebra::DVector::from_fn(d, |_, _| StandardNormal.sample(rng));
     let w = ChiSquared::new(nu).map_or(f64::NAN, |c| c.sample(rng)).max(1e-300);

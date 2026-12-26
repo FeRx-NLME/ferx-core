@@ -30,6 +30,7 @@
 //! only, so the dual run differentiates the very computation the `f64` run reports.
 
 use super::solver::SolPointG;
+use crate::math::PortableMath;
 use crate::sens::linsolve::{lu_factor_in_place_g, lu_solve_in_place_g};
 use crate::sens::num::NonRecRead;
 use crate::sens::num::PkNum;
@@ -447,7 +448,7 @@ pub fn pade_squarings(args: &[f64], out: &mut Vec<f64>) {
     let norm1 =
         (0..n).map(|j| (0..n).map(|i| a[i * n + j].abs()).sum::<f64>()).fold(0.0_f64, f64::max);
     let s = if norm1 > THETA13 {
-        let s = (norm1 / THETA13).log2().ceil();
+        let s = (norm1 / THETA13).plog2().ceil();
         if !(s <= MAX_SQUARINGS as f64) {
             out.push(-1.0);
             return;
@@ -1106,7 +1107,7 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
     // it is the whole function but its removable point `z = 0`, where the series' one term is
     // the limit `1`.
     if m == 0 && z != 0.0 {
-        return z.exp_m1() / z;
+        return z.pexp_m1() / z;
     }
     if z.abs() <= 2.0 {
         // `exprel_derivs`'s series for one order: the same terms, in the same order, with the
@@ -1123,7 +1124,7 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
         }
         return o;
     }
-    exprel_closed(z, z.exp(), m)
+    exprel_closed(z, z.pexp(), m)
 }
 
 /// `g(z) = (e^z − 1)/z` and its derivatives up to `orders` (≤ 4), the rest left 0, so
@@ -1151,12 +1152,12 @@ pub fn exprel_derivs(z: f64, orders: usize) -> [f64; 5] {
             }
         }
         if z != 0.0 {
-            out[0] = z.exp_m1() / z;
+            out[0] = z.pexp_m1() / z;
         }
         return out;
     }
-    out[0] = z.exp_m1() / z;
-    let e = if top > 0 { z.exp() } else { 0.0 };
+    out[0] = z.pexp_m1() / z;
+    let e = if top > 0 { z.pexp() } else { 0.0 };
     for (m, o) in out.iter_mut().enumerate().take(top + 1).skip(1) {
         *o = exprel_closed(z, e, m);
     }
@@ -1204,7 +1205,7 @@ fn affine_generator<T: PkNum>(
         if !magnitude.is_finite() {
             return false;
         }
-        let scale = 2f64.powi(magnitude.log2().ceil() as i32 + 20);
+        let scale = 2f64.powi(magnitude.plog2().ceil() as i32 + 20);
         if !scale.is_finite() {
             return false;
         }

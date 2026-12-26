@@ -4,6 +4,7 @@ use crate::estimation::parameterization::{
     coordinate_names, lower_tri_iter, packed_fixed_mask, packed_segments, theta_packs_log,
 };
 use crate::io::fit_estimates::EstimateKind;
+use crate::math::PortableMath;
 use crate::types::{CompiledModel, ModelParameters, ParameterPrior, PriorSpread};
 
 /// How a coordinate's **declared** value maps onto its packed value.
@@ -29,8 +30,8 @@ impl PriorScale {
     pub fn to_packed(self, value: f64) -> f64 {
         match self {
             PriorScale::Identity => value,
-            PriorScale::Log => value.ln(),
-            PriorScale::HalfLog => 0.5 * value.ln(),
+            PriorScale::Log => value.pln(),
+            PriorScale::HalfLog => 0.5 * value.pln(),
         }
     }
 
@@ -38,8 +39,8 @@ impl PriorScale {
     pub fn from_packed(self, packed: f64) -> f64 {
         match self {
             PriorScale::Identity => packed,
-            PriorScale::Log => packed.exp(),
-            PriorScale::HalfLog => (2.0 * packed).exp(),
+            PriorScale::Log => packed.pexp(),
+            PriorScale::HalfLog => (2.0 * packed).pexp(),
         }
     }
 

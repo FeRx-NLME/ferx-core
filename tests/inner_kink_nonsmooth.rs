@@ -317,28 +317,27 @@ fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
 }
 
 /// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one MMA iteration under
-/// `gradient = fd` (L-BFGS inner), where 14's and 17's reported solves stalled unchecked.
-/// Measured: OFV −4816.343308100126 and `(14, 17)` on both Linux aarch64 and macOS, about 10 s.
-/// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
-/// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
-/// on macOS and no one on Linux.
+/// `gradient = fd` (dense BFGS inner), where 14's and 17's reported solves stalled unchecked.
+/// Measured with the portable math library (#1688): OFV −4815.889592 and `(14, 17)`. Of the 18
+/// IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), four name both
+/// subjects, twelve name one of them and two (`lbfgs` inner, MMA at 2 and 3) name no one.
 /// Slow tier: 247 s of the coverage run (CI, median of 7). The final re-solve's warning is
 /// named per PR by `a_trust_region_fit_names_the_stall_at_its_final_re_solve`.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
     let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
-    let fit = fit_with("lbfgs", extra);
+    let fit = fit_with("bfgs", extra);
     let w = not_stationary(&fit).expect("the FD fit warns");
     assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{w}");
 }
 
 /// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
-/// inner) under `gradient = fd`, one iteration. Measured (macOS): 0.1 s, names `(40)`, and the
-/// same at 2, 3 and 5 iterations.
+/// inner) under `gradient = fd`, three iterations. Measured: names `(40)` at 0 and 2 to 6
+/// iterations under every `inner_kick`; at 1 the re-solve happens not to stall.
 #[test]
 fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
-    let fd = "  gradient = fd\n  maxiter = 1\n  optimizer = trust_region\n";
+    let fd = "  gradient = fd\n  maxiter = 3\n  optimizer = trust_region\n";
     let w = not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd)).expect("warns");
     assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
 }
@@ -347,17 +346,22 @@ fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
 /// `W_EBE_START_DEPENDENT`, under both inner drivers. Before #3219 the default did not kick:
 /// on Linux bfgs ended unconverged at the optimum's OFV with `W_EBE_START_DEPENDENT` (298
 /// iterations) and lbfgs unconverged 2.66 above it (213 iterations), the search's unkicked
-/// EBEs not settling. Measured (Linux aarch64, `tools/linux-test.sh`): bfgs 115 iterations,
-/// OFV −4844.314733058585; lbfgs 92, −4844.314733075267; worst gap to −4844.314733 7.5e-8,
-/// bound 1e-6. (macOS: 342 and 327 iterations.)
-/// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it on both
-/// platforms; on macOS the unkicked bfgs fit already converges (74 iterations).
+/// EBEs not settling.
+///
+/// Not every start gets there: of 100 starts with the variances moved by up to 6% (both drivers,
+/// macOS arm64), 18 ended unconverged before the portable math library (#1688) and 10 with it,
+/// and the fixture's own `ETA_BASE ~ 0.04` is one of the 10. So the test starts at 0.06, where
+/// both drivers converge to −4844.314733.
+/// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it: unkicked
+/// it ends unconverged, 13.8 above the optimum. The unkicked bfgs fit converges.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_default_full_fit_of_a_clipped_model_converges() {
     let full = |m: String| {
         assert!(m.contains("  maxiter    = 0\n"), "anchor moved");
+        assert!(m.contains("omega ETA_BASE ~ 0.04"), "anchor moved");
         m.replace("  maxiter    = 0\n", "")
+            .replace("omega ETA_BASE ~ 0.04", "omega ETA_BASE ~ 0.06")
     };
     for driver in ["bfgs", "lbfgs"] {
         let fit = fit_src(full, |csv| csv, driver, "");

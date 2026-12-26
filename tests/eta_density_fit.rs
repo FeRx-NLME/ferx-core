@@ -402,7 +402,7 @@ fn a_density_eta_reports_its_distribution() {
     let effects = ferx_core::io::output::eta_effects(&r);
     for (s, e) in r.subjects.iter().zip(&effects) {
         assert!(s.eta.iter().chain(e).all(|v| v.is_finite()), "{e:?}");
-        assert_eq!(e[0], s.eta[0].exp());
+        assert_eq!(e[0], ferx_model::math::exp(s.eta[0]));
         assert_eq!((e[1], e[2]), (s.eta[1], s.eta[2]));
     }
     // Effect-scale shrinkage for the gamma: `1 − RMS(exp(ẑ) − 1)/√ω`, not the Gaussian

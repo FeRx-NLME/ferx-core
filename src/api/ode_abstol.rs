@@ -11,6 +11,7 @@ use crate::types::{CompiledModel, FitOptions, FitResult, Population};
 use crate::ScoringSettings;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use std::collections::HashMap;
 
 /// Whether the model file, the caller or a hand-built spec set `ode_abstol`. The file and the
@@ -41,7 +42,7 @@ fn data_scale(model: &CompiledModel, population: &Population) -> Option<f64> {
         for (j, (&dv, endpoint)) in subject.observations.iter().zip(endpoints).enumerate() {
             let skipped = subject.cens.get(j).is_some_and(|&c| c != 0)
                 || subject.fremtype.get(j).is_some_and(|&f| f > 0);
-            let magnitude = if dv_is_log { dv.exp() } else { dv.abs() };
+            let magnitude = if dv_is_log { dv.pexp() } else { dv.abs() };
             if !skipped && magnitude > 0.0 {
                 let max = max_dv.entry(endpoint).or_insert(magnitude);
                 *max = max.max(magnitude);

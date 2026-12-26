@@ -74,6 +74,7 @@
 //! instead, and a sparse (Smolyak) rule is the real answer for `d = 5..8` (issue #251).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
@@ -403,7 +404,7 @@ fn fd_posterior_hessian(
         |b: &[f64]| -> f64 { stack.nll_at(model, subject, params, b, scratch, schedule) };
 
     let steps: Vec<f64> =
-        (0..d).map(|i| (f64::EPSILON.powf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
+        (0..d).map(|i| (f64::EPSILON.ppowf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
 
     let f0 = nll_at(b_hat);
     let mut h = DMatrix::<f64>::zeros(d, d);
@@ -607,7 +608,7 @@ fn agq_subject_evaluate(
         &mut scratch,
         schedule,
     );
-    let nll = 0.5 * d as f64 * PI.ln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
+    let nll = 0.5 * d as f64 * PI.pln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
     if nll.is_finite() {
         nll
     } else {
@@ -724,7 +725,7 @@ pub(crate) fn agq_subject_term_with_work(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
     let stack = Stack::new(model, params, kappas.len());
@@ -805,7 +806,7 @@ fn agq_population_nll_impl(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
@@ -916,7 +917,7 @@ fn agq_population_evaluate_impl(
     declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     let (nodes, weights) = gauss_hermite(n_nodes);
-    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
+    let log_weights: Vec<f64> = weights.iter().map(|w| w.pln()).collect();
     let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
         .with_declines(declines);
 
@@ -1098,7 +1099,7 @@ impl<'a> SubjectScoreContext<'a> {
             options,
             bounds,
             nodes: nodes.to_vec(),
-            log_weights: weights.iter().map(|w| w.ln()).collect(),
+            log_weights: weights.iter().map(|w| w.pln()).collect(),
             fixed: crate::estimation::parameterization::packed_fixed_mask(template),
             force_fd: force_fd || !analytic_gradient_available(model),
             fd_inner_tol: crate::estimation::inner_optimizer::stencil_inner_tol(options.inner_tol),
@@ -1807,7 +1808,7 @@ mod tests {
         let (expected_nodes, expected_weights) = gauss_hermite(3);
         assert_eq!(nodes_a, expected_nodes);
         assert_eq!(weights_a, expected_weights);
-        assert_eq!(logs_a, weights_a.iter().map(|w| w.ln()).collect::<Vec<_>>());
+        assert_eq!(logs_a, weights_a.iter().map(|w| w.pln()).collect::<Vec<_>>());
     }
 
     /// Weights sum to `√π = ∫ e^{−x²} dx`, and the rule is exact for polynomials up to

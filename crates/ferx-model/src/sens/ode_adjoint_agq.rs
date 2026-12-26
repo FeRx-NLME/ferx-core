@@ -55,6 +55,7 @@
 //! no `L·D·Lᵀ` (an indefinite one with a zero pivot).
 use super::objective_plan::{anchor_run, row_gradient_adjoints, AnchorAt, AnchorStore};
 use super::*;
+use crate::math::PortableMath;
 use crate::sens::num::vm::Layout;
 use crate::sens::num::{wsum3, PkNum};
 
@@ -310,7 +311,7 @@ impl NodeSum {
     fn weight(&mut self, t: f64) -> f64 {
         if t > self.max {
             if self.s > 0.0 {
-                let r = (self.max - t).exp();
+                let r = (self.max - t).pexp();
                 self.s *= r;
                 for v in [&mut self.prefix, &mut self.lh, &mut self.er, &mut self.theta] {
                     v.iter_mut().for_each(|x| *x *= r);
@@ -318,7 +319,7 @@ impl NodeSum {
             }
             self.max = t;
         }
-        (t - self.max).exp()
+        (t - self.max).pexp()
     }
 }
 
@@ -473,7 +474,7 @@ pub(super) fn agq_planned(
                 let half_logdet = c(0.5) * crate::sens::focei_kernel::chol_logdet(&lh);
                 let ng_q = ngr.as_ref().map_or(c(0.0), |n| n.q);
                 let a = if on_grid {
-                    c(0.5 * n as f64 * std::f64::consts::PI.ln()) + half_logdet
+                    c(0.5 * n as f64 * std::f64::consts::PI.pln()) + half_logdet
                 } else {
                     inner_l(ctx, &fr, &er, &pr, None)? + ng_q + half_logdet
                 };
@@ -703,7 +704,7 @@ pub(super) fn agq_planned(
             return None;
         }
         // `A = (part off the grid) − (M + ln S)`; its adjoints are `−Σ/S`.
-        objective = value0 - (sum.max + sum.s.ln());
+        objective = value0 - (sum.max + sum.s.pln());
         let neg = |v: &f64| -v / sum.s;
         for (t, d) in theta_nodes.iter_mut().zip(&sum.theta) {
             *t += neg(d);
@@ -711,9 +712,9 @@ pub(super) fn agq_planned(
         let all = |v: &[f64]| -> Vec<f64> { v.iter().map(neg).collect() };
         minus_nodes = Some((all(&sum.prefix), all(&sum.er), all(&sum.lh)));
         // Each node's weight, which `A`'s adjoint of its `q_j` is.
-        let lse = sum.max + sum.s.ln();
+        let lse = sum.max + sum.s.pln();
         for t in node_t.iter_mut().flatten() {
-            *t = (*t - lse).exp();
+            *t = (*t - lse).pexp();
         }
     }
     let node_w = node_t;

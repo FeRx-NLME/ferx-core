@@ -445,12 +445,14 @@ fn the_autonomous_lagged_pair_certifies_the_lag_machinery() {
 
     let vs_own = worst_rel_all(&ss, &train, "ferx autonomous SS vs its own train");
     assert!(vs_own < 1e-9, "realised 2.74e-11; got {vs_own:.3e}");
-    let vs_closed = worst_rel_external(
+    // Not `worst_rel_external`: the linear RHS is solved by its exact exponential, so the two
+    // sides can agree to the last bit (they do; within 1 ulp before `ferx_model::math`).
+    let vs_closed = worst_rel_all(
         &ss,
         &closed_form_rows("ss_lag_auto.csv", 3.0, 0.0),
         "autonomous vs closed form",
     );
-    assert!(vs_closed < 5e-9, "realised 2.39e-10; got {vs_closed:.3e}");
+    assert!(vs_closed < 1e-14, "realised 0; got {vs_closed:.3e}");
 }
 
 /// A periodic limit exists for the **lagged** `TAD` train, so the run-in has a target.

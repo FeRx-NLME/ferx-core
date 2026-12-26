@@ -683,7 +683,8 @@ fn dual_gradients_match_finite_differences_of_the_scalar_solve() {
         &opts,
     );
 
-    // Central FD on CL (dim 0) and KA (dim 1).
+    // Central FD on CL (dim 0) and KA (dim 1). The FD's own noise is up to 1.9e-8 where the
+    // derivative is zero.
     for (dim, p_idx) in [(0usize, 0usize), (1, 4)] {
         let h = 1e-4 * PK_PARAMS[p_idx];
         let mut lo = PK_PARAMS;
@@ -695,7 +696,7 @@ fn dual_gradients_match_finite_differences_of_the_scalar_solve() {
         for (k, d) in dual.iter().enumerate() {
             for state in 0..PK_U0.len() {
                 let fd = (sol_hi[k].u[state] - sol_lo[k].u[state]) / (2.0 * h);
-                assert_relative_eq!(d.u[state].grad[dim], fd, max_relative = 1e-4, epsilon = 1e-8);
+                assert_relative_eq!(d.u[state].grad[dim], fd, max_relative = 1e-4, epsilon = 5e-8);
             }
         }
     }

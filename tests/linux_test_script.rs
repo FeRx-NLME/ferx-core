@@ -2,7 +2,7 @@
 //! failure messages say what actually failed.
 //!
 //! The script is how a contributor gets a Linux number for a fit (Linux is the reference
-//! platform: macOS and Linux disagree on fits through the OS libm). Every piece of its
+//! platform: macOS and Linux disagreed on fits through the OS libm until #1688). Every piece of its
 //! `docker run` is there because the plain version was measured broken:
 //!
 //! - the tree mounted read-write at `/src` lets the `gen_*_anchor` tests overwrite the

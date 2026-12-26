@@ -19,6 +19,7 @@
 //! then gives its rows' variances and loadings. A model without random effects has no matrix step
 //! and is recorded whole ([`objective`]).
 use super::*;
+use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::Tr;
 use crate::sens::focei_kernel::{
     exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, prior_parts, GradParts,
@@ -150,7 +151,7 @@ impl<'a> Factored<'a> {
     }
 
     fn half_log_det(&self) -> f64 {
-        (0..self.n).map(|k| self.chol.l_dirty()[(k, k)].ln()).sum()
+        (0..self.n).map(|k| self.chol.l_dirty()[(k, k)].pln()).sum()
     }
 
     /// `∂(½·log|H|)/∂H`.
@@ -247,7 +248,7 @@ pub(super) fn marginal_step(x: &[f64], lg: &[f64], n: usize) -> Option<MatrixSte
         }
         quad += t * t;
     }
-    let log_det: f64 = (0..n).map(|k| 2.0 * r[k * n + k].ln()).sum();
+    let log_det: f64 = (0..n).map(|k| 2.0 * r[k * n + k].pln()).sum();
     let value = 0.5 * (quad + log_det);
     if !value.is_finite() {
         return None;
@@ -812,7 +813,7 @@ pub(super) fn anchor_run<'a>(
         };
         // On a grid the nodes score `l`; the part off it is `A`'s constant and `½·log|H_a|`.
         let mut out = vec![if at.on_grid {
-            Tr::from_f64(0.5 * n as f64 * std::f64::consts::PI.ln())
+            Tr::from_f64(0.5 * n as f64 * std::f64::consts::PI.pln())
         } else {
             f0
         }];

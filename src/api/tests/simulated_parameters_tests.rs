@@ -123,7 +123,7 @@ fn returned_eta_reproduces_the_simulated_ipred_through_predict() {
         assert!(p.kappas.is_empty() && p.mixnum.is_none());
         // The η must not be zero, or this round trip says nothing about which η it is.
         assert!(p.eta.iter().all(|e| *e != 0.0), "{:?}", p.eta);
-        let folded: Vec<f64> = (0..3).map(|k| theta[k] * p.eta[k].exp()).collect();
+        let folded: Vec<f64> = (0..3).map(|k| theta[k] * ferx_model::math::exp(p.eta[k])).collect();
         assert_eq!(p.individual[cl], folded[0]);
         assert_eq!(p.individual[v], folded[1]);
         assert_eq!(p.individual[ka], folded[2]);

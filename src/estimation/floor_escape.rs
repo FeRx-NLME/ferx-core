@@ -30,6 +30,7 @@ use crate::estimation::outer_optimizer::{
 };
 use crate::estimation::parameterization::{pack_params, unpack_params, PackedCoordKind};
 use crate::types::{FitOptions, ModelParameters};
+use ferx_model::math::PortableMath;
 
 /// The probe's θ, as a fraction of the θ's start. Small enough to stay in the floor's
 /// neighbourhood, large enough that the objective resolves the slope: on A2 the drop at
@@ -329,9 +330,9 @@ fn free_variance_coordinates(
                 // squared. Read from the values themselves, so the test is the one the
                 // reader would make, not a second walk of the block layout.
                 PackedCoordKind::OmegaDiagonal
-                    if ((2.0 * x).exp() - value).abs() > 1e-9 * value.abs() =>
+                    if ((2.0 * x).pexp() - value).abs() > 1e-9 * value.abs() =>
                 {
-                    (RailFamily::BlockFactor, x.exp())
+                    (RailFamily::BlockFactor, x.pexp())
                 }
                 PackedCoordKind::OmegaDiagonal => (RailFamily::RandomEffect, value),
                 PackedCoordKind::Sigma => (RailFamily::ResidualError, value),
@@ -370,7 +371,7 @@ pub(crate) fn at_rail_params(
 /// so a variance (Ω diagonal, `L_ii²`, σ²) below [`FLOOR_PROBE_REL`] = 1/1000 of its start.
 /// The probe raises it back to exactly that fraction, the θ floor probe's rule.
 pub(crate) fn collapse_depth() -> f64 {
-    -0.5 * FLOOR_PROBE_REL.ln()
+    -0.5 * FLOOR_PROBE_REL.pln()
 }
 
 /// The free log-packed variance coordinates of `result` that fell more than

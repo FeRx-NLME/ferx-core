@@ -625,7 +625,9 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     // optimum. Before #3258, at default ODE tolerance on both sides: rel 1.5e-3 (−228.192 vs
     // −228.540). Since #3258 the shorthand is exact, so the ODE is integrated tightly here too:
     // at default tolerance its fit landed 5.5e-3 off (macOS arm64), the ODE's own error. Realised
-    // rel 4.3e-9 (macOS arm64); the band 1e-7 leaves room for the optimizers' stopping points.
+    // rel 1.5e-7 (3.5e-5 OFV, the BOBYQA fit the higher one: its stopping point); 4.3e-9 before
+    // the portable math library (#1688, macOS arm64). The band 1e-6 is 24× under the 2.4e-5 of a
+    // default-tolerance ODE.
     let ro = fit(
         &hd_tight,
         &pop,
@@ -643,7 +645,7 @@ fn transit_flip_flop_fit_matches_ode_twin() {
     let rel = (ra.ofv - ro.ofv).abs() / ro.ofv.abs().max(1.0);
     eprintln!("shorthand vs tight hand ODE BOBYQA: rel {rel:.2e}");
     assert!(
-        rel < 1e-7,
+        rel < 1e-6,
         "flip-flop shorthand converged OFV {:.4} vs ODE {:.4} (rel {:.2e})",
         ra.ofv,
         ro.ofv,

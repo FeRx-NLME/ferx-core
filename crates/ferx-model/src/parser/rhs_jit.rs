@@ -31,6 +31,7 @@
 //! binding does).
 use super::ir::{self, Cc, Func, Inst, Layout, Shim1};
 use super::Flat;
+use crate::math::PortableMath;
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlagsData, Signature, Value};
 use cranelift_codegen::settings::{self, Configurable};
@@ -47,7 +48,7 @@ pub(super) type PrepFn = unsafe extern "C" fn(*const f64, *const f64, *mut f64);
 pub(super) type MainFn =
     unsafe extern "C" fn(*const f64, *const f64, *const f64, *mut f64, *const f64);
 extern "C" fn shim_powf(x: f64, e: f64) -> f64 {
-    x.powf(e)
+    x.ppowf(e)
 }
 
 /// The highest state, parameter and derivative index the program touches (+1), so a call

@@ -3,6 +3,7 @@ pub(crate) use crate::estimation::inner_settings::{
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::estimation::inner_metric::{
     stacked_prior_inverse, GaussNewton, Metric, Mode, StructuredMetric, MODE_SLACK,
@@ -6000,7 +6001,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             } * ruv_scale;
             let v = v_resid + p.map_or(0.0, |p| p.f);
             let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.ln();
+            data_ll += resid * resid / v + v.pln();
         }
     }
     if let Some(r) = ruv_idx {
@@ -6464,7 +6465,7 @@ fn iov_gradient_from_rows(
                 mult.and_then(|m| m.get(j)).map(Vec::as_slice),
             ) * ruv_scale;
             let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.ln();
+            data_ll += resid * resid / v + v.pln();
         }
     }
     if let Some(r) = ruv_idx {
@@ -7970,7 +7971,7 @@ fn flip_flop_twin_start(
         return None;
     }
     let k = cl / v;
-    let delta = (k / ka).ln();
+    let delta = (k / ka).pln();
     if !delta.is_finite() || delta.abs() <= TWIN_LOG_TOL {
         return None;
     }
@@ -7990,7 +7991,7 @@ fn flip_flop_twin_start(
         if movers.next().is_some() {
             return None;
         }
-        let unit = (moved_by[j][slot] / base[slot]).ln();
+        let unit = (moved_by[j][slot] / base[slot]).pln();
         let only_slot = (0..base.len()).all(|s| s == slot || same(moved_by[j][s], base[s]));
         ((unit - 1.0).abs() <= TWIN_LOG_TOL && only_slot).then_some(j)
     };
@@ -8002,7 +8003,7 @@ fn flip_flop_twin_start(
     start[j_v] += delta;
     start[j_ka] += delta;
     let twin = pk_at(&start);
-    let lands = |slot: usize, want: f64| (twin[slot] / want).ln().abs() <= TWIN_LOG_TOL;
+    let lands = |slot: usize, want: f64| (twin[slot] / want).pln().abs() <= TWIN_LOG_TOL;
     let rest_kept =
         (0..base.len()).all(|s| s == PK_IDX_V || s == PK_IDX_KA || same(twin[s], base[s]));
     // A depot `init(...)` amount is a dose like any other only while it does not read
@@ -8566,7 +8567,7 @@ const ODE_FD_GRADIENT_STEP_RELTOL: f64 = crate::ode::solver::DEFAULT_RELTOL;
 /// `1e-3` at the default, so the default-tolerance TMDD figures above stand. At an `ode_reltol`
 /// looser than the default the step stays at `1e-3`, a direction no fit has measured.
 fn integrating_fd_step(reltol: f64) -> f64 {
-    (ODE_FD_GRADIENT_STEP * (reltol / ODE_FD_GRADIENT_STEP_RELTOL).cbrt())
+    (ODE_FD_GRADIENT_STEP * (reltol / ODE_FD_GRADIENT_STEP_RELTOL).pcbrt())
         .clamp(FD_GRADIENT_STEP, ODE_FD_GRADIENT_STEP)
 }
 

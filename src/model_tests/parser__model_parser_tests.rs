@@ -35969,7 +35969,7 @@ fn slot_resolved_ctmm_generator_is_the_map_walk() {
     cov.insert("EFF".into(), 123.0);
     let at = |state: &[f64]| tree.generator(&[0.3, -1.2], &[0.0], &cov, state);
     assert_ne!(at(&[0.0, 0.0]), at(&[3.25, 0.125]));
-    assert_eq!(at(&[0.0, 0.0])[(1, 0)], (-1.2f64).exp());
+    assert_eq!(at(&[0.0, 0.0])[(1, 0)], ferx_model::math::exp(-1.2));
 }
 
 // ── #2544: a one-line additive typical value is a mu-reference ───────────────

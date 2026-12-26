@@ -20,6 +20,7 @@
 //! kernel [`count_record_nll_g`] is written once over any [`PkNum`]: the `f64` value path and
 //! the discrete term's compiled plan (the exact inner / outer derivatives) run the same code.
 
+use crate::math::PortableMath;
 use crate::parser::model_parser::with_model_time;
 use crate::sens::num::{BranchCmp, PkNum};
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
@@ -81,7 +82,7 @@ pub fn natural_params(
 ) -> Option<(f64, Option<f64>)> {
     let lambda = match scale {
         CountMeanScale::Linear => raw[0],
-        CountMeanScale::Log => raw[0].exp(),
+        CountMeanScale::Log => raw[0].pexp(),
     };
     let ok = |x: f64| x.is_finite() && (x > 0.0 || (scale == CountMeanScale::Log && x >= 0.0));
     if !raw[0].is_finite() || !ok(lambda) {
@@ -230,7 +231,7 @@ pub fn all_count_endpoints_analytic(model: &CompiledModel) -> bool {
 /// its gamma–Poisson mixture (`λ' ~ Gamma(shape r, scale λ/r)`, then `Poisson(λ')`). `None`
 /// when the draw does not fit a `u32` count.
 pub fn draw_count<R: rand::Rng>(lambda: f64, size: Option<f64>, rng: &mut R) -> Option<u32> {
-    use rand_distr::Distribution;
+    use crate::dist::Distribution;
     if lambda <= 0.0 {
         // The zero-mean limit (a `log_lambda` that underflows): zero with probability one,
         // for either family. Checked first, since `Gamma::new(r, 0)` refuses a zero scale.
@@ -238,13 +239,13 @@ pub fn draw_count<R: rand::Rng>(lambda: f64, size: Option<f64>, rng: &mut R) -> 
     }
     let rate = match size {
         None => lambda,
-        Some(r) => rand_distr::Gamma::new(r, lambda / r).ok()?.sample(rng),
+        Some(r) => crate::dist::Gamma::new(r, lambda / r).ok()?.sample(rng),
     };
     if rate <= 0.0 {
         // A zero mean draws zero with probability one (`Poisson::new` refuses it).
         return Some(0);
     }
-    let k: f64 = rand_distr::Poisson::new(rate).ok()?.sample(rng);
+    let k: f64 = crate::dist::Poisson::new(rate).ok()?.sample(rng);
     (k.is_finite() && k >= 0.0 && k <= f64::from(u32::MAX)).then_some(k as u32)
 }
 

@@ -24,6 +24,7 @@
 //! by entry. Everything is done per coupling block of `R`.
 use super::objective_plan::marginal_step;
 use super::*;
+use crate::math::PortableMath;
 use crate::sens::focei_kernel::LikCtx;
 use crate::stats::residual_error::{coupling_terms, Coupling, RBlocks};
 
@@ -130,7 +131,7 @@ impl Coupled {
                     }
                 }
                 let chol = r.cholesky()?;
-                half_log_det += (0..m).map(|i| chol.l_dirty()[(i, i)].ln()).sum::<f64>();
+                half_log_det += (0..m).map(|i| chol.l_dirty()[(i, i)].pln()).sum::<f64>();
                 let p = chol.inverse();
                 let w = if slopes { &u * &p } else { DMatrix::zeros(0, 0) };
                 Some(BlockAt { p, u, w, l: chol.unpack() })

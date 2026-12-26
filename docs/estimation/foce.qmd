@@ -1160,10 +1160,9 @@ counted in the reported wall time. It can exceed the fit's own: on the synthetic
 `tests/lower_optimum_probe.rs` the fit takes 0.8 s and the refit 5.4 s (macOS arm64, one
 thread), and on the melphalan model below 1.1 s and 0.4 s.
 
-The probe is a single restart, not a search, and on a flat objective its outcome can depend
-on the platform: on that fixture the refit lands 3.15 below the fit on macOS arm64 (a
-warning) and 0.08 below it on Linux arm64 (a note). A clean note is not proof that no lower
-optimum exists.
+The probe is a single restart, not a search: on that fixture, with
+`inner_optimizer = lbfgs`, the refit lands 0.19 below the fit (a note), while the lower optimum sits 3.2 below it. A clean note is not proof that no
+lower optimum exists.
 
 On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
 and V2; macOS arm64):

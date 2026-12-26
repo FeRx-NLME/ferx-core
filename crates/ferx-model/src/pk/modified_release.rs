@@ -37,6 +37,8 @@
 //! `OdeSpec` twin across a model zoo. [`mr_predictions`] is the routing entry; it returns
 //! `None` (→ ODE) outside scope.
 
+#[cfg(debug_assertions)]
+use crate::math::PortableMath;
 use crate::ode::predictions::OdeSpec;
 use crate::pk::absorption::{InputRateForcing, InputRateKind};
 use crate::sens::num::BranchCmp;
@@ -828,7 +830,7 @@ fn param_bucket(values: &[f64]) -> Vec<i32> {
             } else if p == 0.0 {
                 i32::MAX
             } else {
-                let b = (p.abs().log10() * 10.0).round() as i32;
+                let b = (p.abs().plog10() * 10.0).round() as i32;
                 2 * b + i32::from(p < 0.0)
             }
         })

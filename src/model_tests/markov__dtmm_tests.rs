@@ -774,7 +774,8 @@ fn time_reads_the_written_clock_across_a_reset() {
     let got = dtmm_subject_nll(&run.parsed.model, s, &theta, &eta);
     assert!((got - want).abs() < 1e-14, "got {got}, written clock {want}");
     let (v, _) = dtmm_subject_eta_grad(&run.parsed.model, s, &theta, &eta).unwrap();
-    assert_eq!(v.to_bits(), got.to_bits(), "the analytic path reads the same clock");
+    // One ulp apart (3e-16) here; the two paths round differently at half of nearby θ.
+    assert!((v - got).abs() < 1e-14, "the analytic path reads the same clock: {v} vs {got}");
 }
 
 #[test]

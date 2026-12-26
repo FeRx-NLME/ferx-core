@@ -349,6 +349,13 @@ group_check() {
 group_clippy() {
   CI_JOB="Clippy"
 
+  # Library code must not call the operating system's math library: its last bit differs
+  # between macOS and Linux, and a fit with it (`clippy.toml`, `ferx_model::math`). Denied on
+  # the `--lib` lines, which see no test code. Test code may use the system's functions, so
+  # the lines that lint it switch the two lints off rather than print every use.
+  local PORTABLE_MATH="-Dclippy::disallowed_methods -Dclippy::disallowed_types"
+  local TEST_MATH="-Aclippy::disallowed_methods -Aclippy::disallowed_types"
+
   # `-Dunused` is what makes this a GATE rather than a log, and it is the whole of
   # #1470.
   # `cargo clippy` exits 0 on every warn-level diagnostic: only clippy's
@@ -418,7 +425,7 @@ group_clippy() {
   # lint set is newer than a local toolchain you have not updated — one of those 6
   # (`EULER_GAMMA`, `src/stats/special.rs`) is invisible to an old clippy. Run
   # `rustup update stable` before trusting a green result here.
-  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --all-targets -- -Dunused
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --all-targets -- -Dunused $TEST_MATH
 
   # The same gate on the feature set ferx-core SHIPS with (`default = []`, which is what
   # ferx-r builds). The line above cannot see it: `markov` implies `survival`, so an item
@@ -435,7 +442,7 @@ group_clippy() {
   # production helper that only a test calls still warns in ferx-r's build while this
   # line passes. ferx-r compiles the lib alone; so does this. Test code is linted by
   # the feature-rich `--all-targets` line above.
-  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci --lib -- -Dunused
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci --lib -- -Dunused $PORTABLE_MATH
 
   # The same no-dev-dependency `--lib` build on every feature ferx-core ships (#3041).
   # ferx-core dev-depends on `ferx-model` with `test-support`, and cargo unifies that
@@ -446,7 +453,7 @@ group_clippy() {
   # struct literal in ferx-core compiles there and fails with E0004/E0639 in ferx-r's
   # build. The line above builds without dev-deps but on `ci` alone, so `markov`/`nn`-gated
   # code would slip past it; this line is the one that sees it as ferx-r does.
-  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --lib -- -Dunused
+  run cargo clippy -p ferx-core -p ferx-model --no-default-features --features ci,markov,nn --lib -- -Dunused $PORTABLE_MATH
 
   # Same package-qualified-feature trick as `check`, so the members reuse the
   # `ferx-core` build the line above just produced. `--tests` here (unlike the
@@ -460,12 +467,16 @@ group_clippy() {
   # exit 101 from this exact command.
   # `ferx-cli/search` for the reason given in `group_check` (#3187).
   run cargo clippy -p ferx-tools -p ferx-search -p ferx-cli --tests --no-default-features \
-    --features ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-cli/search -- -Dunused
+    --features ferx-core/ci,ferx-core/markov,ferx-core/nn,ferx-cli/search -- -Dunused $TEST_MATH
 
   # The no-search binary (#3187). `-Dunused` is the point: an item read only by a search
   # subcommand is dead here, and `-Dunused` is per feature set, so the line above cannot
   # see it. `ferx-core/ci` alone shares the `--lib` line's ferx-core build.
-  run cargo clippy -p ferx-cli --tests --no-default-features --features ferx-core/ci -- -Dunused
+  run cargo clippy -p ferx-cli --tests --no-default-features --features ferx-core/ci -- -Dunused $TEST_MATH
+
+  # The members' library code under the same ban.
+  run cargo clippy -p ferx-tools -p ferx-search --lib --no-default-features \
+    --features ferx-core/ci,ferx-core/markov,ferx-core/nn -- -Dunused $PORTABLE_MATH
 }
 
 group_docs() {

@@ -2412,7 +2412,7 @@ fn compute_rescale2_scale(bounds: &PackedBounds) -> Vec<f64> {
 /// to curvature, so it drove L-BFGS into a bound (warfarin FOCEI −286→−243; tvcov to a +166
 /// local min) and froze SLSQP's first step (two_cpt_oral_cov −1026, no move). `Abs` recovers
 /// warfarin −286, tvcov −188.6 and two_cpt_oral_cov −1165, and keeps SLSQP's warfarin_iov
-/// cold-start win (OFV 307.8).
+/// cold-start win.
 ///
 /// Derivative-free `Bobyqa` stays unscaled: per-coordinate scaling distorts its trust-region
 /// quadratic model and regresses multi-cpt / PD fits (emax_pkpd −36.8→−13.5, three_cpt_iv

@@ -1,3 +1,4 @@
+use ferx_model::math::PortableMath;
 /// `nca_sweep`: rRMSE grid sweep using population predictions (etas=0).
 /// `nca_ebe`:   rRMSE grid sweep using individual EBEs (etas≠0, warm-started).
 ///
@@ -55,10 +56,10 @@ fn log_grid(centre: f64, factor: f64, n_pts: usize) -> Vec<f64> {
     if n_pts <= 1 {
         return vec![centre];
     }
-    let log_lo = (centre / factor).ln();
-    let log_hi = (centre * factor).ln();
+    let log_lo = (centre / factor).pln();
+    let log_hi = (centre * factor).pln();
     let step = (log_hi - log_lo) / (n_pts - 1) as f64;
-    (0..n_pts).map(|i| (log_lo + i as f64 * step).exp()).collect()
+    (0..n_pts).map(|i| (log_lo + i as f64 * step).pexp()).collect()
 }
 
 /// Sweep a pair of theta indices jointly over an `n_pts × n_pts` log-space grid.

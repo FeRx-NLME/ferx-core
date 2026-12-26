@@ -1965,7 +1965,7 @@ fn a_variance_already_on_the_guard_is_not_probed() {
   theta TVKA(1.0, 0.01, 50.0)
   omega ETA_CL ~ 0.08
   omega ETA_V  ~ 0.06
-  omega ETA_KA_T6 ~ 0.05
+  omega ETA_KA_T6 ~ 0.06
   sigma PROP_ERR ~ 0.1 (sd)
 
 [individual_parameters]
@@ -1995,8 +1995,8 @@ fn a_variance_already_on_the_guard_is_not_probed() {
     assert!(!probed.contains(&"ETA_KA_T6".to_string()), "{probed:?}");
     assert_rail_untouched(&on, &off);
 
-    // #3005: ω_KA fell from 0.05 to the guard, far below 1/1000 of its start, so collapse
-    // completion probes it — upward, at ω² = 5e-5 — finds that uphill (the truth has no KA
+    // #3005: ω_KA fell from 0.06 to the guard, far below 1/1000 of its start, so collapse
+    // completion probes it — upward, at ω² = 6e-5 — finds that uphill (the truth has no KA
     // IIV), and leaves the fit bit-identical to one with collapse completion off. A real fit
     // through the probe's non-empty, no-restart path.
     rail_switch::COLLAPSE_PROBED.lock().unwrap_or_else(|e| e.into_inner()).clear();

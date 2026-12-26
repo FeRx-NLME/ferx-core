@@ -37,6 +37,7 @@
 pub mod dtmm;
 pub mod endpoint;
 
+use crate::math::PortableMath;
 use nalgebra::DMatrix;
 
 // A parameter guess that makes an *observed* transition have (numerically) zero
@@ -399,7 +400,7 @@ pub fn ctmm_data_term_grad(
         if p > 1.0 {
             continue;
         }
-        nll -= p.ln();
+        nll -= p.pln();
 
         // One adjoint Fréchet solve, reused across every axis (see the doc comment).
         let mut seed = DMatrix::<f64>::zeros(s, s);

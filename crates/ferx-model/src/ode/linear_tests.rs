@@ -1702,7 +1702,7 @@ fn exprel_k_is_exprel_derivs_order_for_order() {
             let g = exprel_derivs(z, orders)[0];
             assert_eq!(g.to_bits(), all[0].to_bits(), "z = {z}, orders {orders}");
             if z.abs() > 2.0 {
-                assert_eq!(g.to_bits(), (z.exp_m1() / z).to_bits(), "z = {z}");
+                assert_eq!(g.to_bits(), (z.pexp_m1() / z).to_bits(), "z = {z}");
             }
         }
     }

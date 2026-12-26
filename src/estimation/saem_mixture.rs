@@ -31,6 +31,7 @@
 //! estimated.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::saem::MixtureMuRefPair;
@@ -150,7 +151,7 @@ impl SaemMixture {
 
         // r̄ initialised per subject from that subject's initial mixing probs.
         let rbar: Vec<Vec<f64>> =
-            base_lp.iter().map(|blp| blp.iter().map(|l| l.exp()).collect()).collect();
+            base_lp.iter().map(|blp| blp.iter().map(|l| l.pexp()).collect()).collect();
 
         SaemMixture {
             n_classes,
@@ -420,7 +421,7 @@ pub(crate) fn orbit_eta(
 ) -> Vec<f64> {
     let mut out = eta.to_vec();
     for p in pairs {
-        out[p.eta_idx] += theta[p.theta_idx[prev]].ln() - theta[p.theta_idx[k]].ln();
+        out[p.eta_idx] += theta[p.theta_idx[prev]].pln() - theta[p.theta_idx[k]].pln();
     }
     out
 }

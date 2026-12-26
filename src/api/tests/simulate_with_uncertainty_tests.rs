@@ -3515,9 +3515,9 @@ fn every_public_options_struct_implements_default() {
 /// ⇔ `η ≥ ln 1.6`. Coupled to the draw order on purpose: an exact count is what lets the
 /// test tell "the tally saw every replicate" from "the tally saw some".
 fn npde_reference_crossers(var: f64, nsim: usize, seed: u64) -> usize {
+    use ferx_model::dist::Distribution;
     use rand::SeedableRng;
-    use rand_distr::Distribution;
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = ferx_model::dist::StandardNormal;
     let pop = tiny_population();
     let threshold = 1.6_f64.ln();
     let mut crossed = 0;

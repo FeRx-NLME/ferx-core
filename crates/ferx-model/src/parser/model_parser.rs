@@ -2,6 +2,7 @@ use crate::cold_sort::ColdSort;
 use crate::columns::{
     ambiguous_column_message, case_twin, column_match, column_read_resolves, ColumnMatch,
 };
+use crate::math::PortableMath;
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -21189,7 +21190,7 @@ pub fn eval_mixing_log_probs(
         }
         // ln p_k = logit_k − logsumexp(logits)
         let max = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let lse = max + logits.iter().map(|l| (l - max).exp()).sum::<f64>().ln();
+        let lse = max + logits.iter().map(|l| (l - max).pexp()).sum::<f64>().pln();
         logits.iter().map(|l| l - lse).collect()
     } else {
         let mut p = vec![0.0f64; k];
@@ -21201,7 +21202,7 @@ pub fn eval_mixing_log_probs(
         }
         p[k - 1] = (1.0 - sum).clamp(1e-12, 1.0);
         let tot: f64 = p.iter().sum();
-        p.iter().map(|v| (v / tot).ln()).collect()
+        p.iter().map(|v| (v / tot).pln()).collect()
     }
 }
 
@@ -30751,8 +30752,8 @@ pub fn eval_expr<E: EvalEnv>(
         Expression::UnaryFn(name, arg) => {
             let v = eval_expr(arg, theta, eta, env, nn_outputs);
             match name.as_str() {
-                "exp" => v.exp(),
-                "log" | "ln" => v.max(1e-30).ln(),
+                "exp" => v.pexp(),
+                "log" | "ln" => v.max(1e-30).pln(),
                 "sqrt" => v.max(0.0).sqrt(),
                 "abs" => v.abs(),
                 "floor" => v.floor(),
@@ -30763,12 +30764,12 @@ pub fn eval_expr<E: EvalEnv>(
                 "inv_logit" | "expit" => crate::nn::Activation::Sigmoid.apply(v),
                 "logit" => {
                     let clamped = v.clamp(1e-15, 1.0 - 1e-15);
-                    (clamped / (1.0 - clamped)).ln()
+                    (clamped / (1.0 - clamped)).pln()
                 }
                 "tanh" => crate::nn::Activation::Tanh.apply(v),
                 "softplus" => crate::nn::Activation::Softplus.apply(v),
-                "sin" => v.sin(),
-                "cos" => v.cos(),
+                "sin" => v.psin(),
+                "cos" => v.pcos(),
                 "pnorm" => crate::stats::special::pnorm(v),
                 // Unreachable: `parse_atom` admits only `SUPPORTED_UNARY_FNS`.
                 _ => unreachable!("{UNARY_FN_ARM_MISSING} (eval_expr, `{name}`)"),
@@ -30777,7 +30778,7 @@ pub fn eval_expr<E: EvalEnv>(
         Expression::Power(base, exp) => {
             let b = eval_expr(base, theta, eta, env, nn_outputs);
             let e = eval_expr(exp, theta, eta, env, nn_outputs);
-            b.powf(e)
+            b.ppowf(e)
         }
         Expression::Conditional(cond, t, e) => {
             if eval_cond(cond, theta, eta, env, nn_outputs) {
@@ -30921,7 +30922,7 @@ pub enum Op {
     /// the code a `[covariate_nn]` runs, on every evaluator.
     Tanh,
     Softplus,
-    /// `sin(x)` / `cos(x)` in radians (#2720): `f64::sin`/`f64::cos` on every
+    /// `sin(x)` / `cos(x)` in radians (#2720): `ferx_model::math`'s on every
     /// evaluator, the dual jets lifted from the same values.
     Sin,
     Cos,
@@ -32277,11 +32278,11 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::RSub => binary!(|a, b| b - a),
             Op::Mul => binary!(|a, b| a * b),
             Op::Div => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a / b }),
-            Op::Pow => binary!(|b, e| b.powf(e)),
+            Op::Pow => binary!(|b, e| b.ppowf(e)),
             Op::Mod => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a.rem_euclid(b) }),
             Op::Shape(kind) => binary!(|eta, s| crate::parser::eta_shape::shape_g(kind, eta, s)),
-            Op::Exp => unary!(|v| v.exp()),
-            Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).ln()),
+            Op::Exp => unary!(|v| v.pexp()),
+            Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).pln()),
             Op::Sqrt => unary!(|v| (if v >= 0.0 { v } else { 0.0 }).sqrt()),
             Op::Abs => unary!(|v| v.abs()),
             Op::Floor => unary!(|v| v.floor()),
@@ -32290,12 +32291,12 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::InvLogit => unary!(|v| crate::nn::Activation::Sigmoid.apply(v)),
             Op::Logit => unary!(|v| {
                 let clamped = v.clamp(1e-15, 1.0 - 1e-15);
-                (clamped / (1.0 - clamped)).ln()
+                (clamped / (1.0 - clamped)).pln()
             }),
             Op::Tanh => unary!(|v| crate::nn::Activation::Tanh.apply(v)),
             Op::Softplus => unary!(|v| crate::nn::Activation::Softplus.apply(v)),
-            Op::Sin => unary!(|v| v.sin()),
-            Op::Cos => unary!(|v| v.cos()),
+            Op::Sin => unary!(|v| v.psin()),
+            Op::Cos => unary!(|v| v.pcos()),
             Op::Pnorm => unary!(crate::stats::special::pnorm),
             Op::CmpLt => binary!(|l, r| bool01(l < r)),
             Op::CmpLe => binary!(|l, r| bool01(l <= r)),
@@ -32371,7 +32372,7 @@ pub fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     }
 }
 
-/// `sin(x)` on any number type (#2720): the value is `f64::sin` bit for bit, and the
+/// `sin(x)` on any number type (#2720): the value is `PortableMath::psin` bit for bit, and the
 /// jet carries `sin⁽ⁿ⁾` through n = 4 (the covariance step's nested dual reads all four).
 #[inline]
 pub fn sin_g<T: crate::sens::num::PkNum>(x: T) -> T {
@@ -32652,15 +32653,15 @@ pub fn eval_bytecode_range_g<T: crate::sens::num::vm::VmNum>(
                     let inside = T::select_if(BranchCmp::Gt, v, k(lo), k(1.0), k(0.0));
                     let inside = T::select_if(BranchCmp::Lt, v, k(hi), inside, k(0.0));
                     let safe = T::select_if(BranchCmp::Ne, inside, k(0.0), v, k(0.5));
-                    let r = T::select_if(BranchCmp::Ge, v, k(hi), k((hi / lo).ln()), safe.logit());
-                    push!(T::select_if(BranchCmp::Le, v, k(lo), k((lo / hi).ln()), r));
+                    let r = T::select_if(BranchCmp::Ge, v, k(hi), k((hi / lo).pln()), safe.logit());
+                    push!(T::select_if(BranchCmp::Le, v, k(lo), k((lo / hi).pln()), r));
                 } else {
                     // Match the scalar path's clamp to (0,1); the clamped region is
                     // flat (zero jet for duals).
                     let r = if v.br_cmp_c(BranchCmp::Le, 1e-15) {
-                        k((1e-15_f64 / (1.0 - 1e-15)).ln())
+                        k((1e-15_f64 / (1.0 - 1e-15)).pln())
                     } else if v.br_cmp_c(BranchCmp::Ge, 1.0 - 1e-15) {
-                        k(((1.0 - 1e-15_f64) / 1e-15).ln())
+                        k(((1.0 - 1e-15_f64) / 1e-15).pln())
                     } else {
                         v.logit()
                     };

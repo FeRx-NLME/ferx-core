@@ -1917,7 +1917,7 @@ fn test_emit_correlated_residual_rows_magnitude_and_scale_paths() {
     // the `_scaled` builder and the `ruv_scale` multiply, not a specific
     // magnitude value).
     let mult = vec![vec![1.0_f64, 1.0], vec![1.0, 1.0]];
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = ferx_model::dist::StandardNormal;
     let mut rng = rand::rngs::StdRng::seed_from_u64(3);
     let mut results = Vec::new();
     super::emit_correlated_residual_rows(

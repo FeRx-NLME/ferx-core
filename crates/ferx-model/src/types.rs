@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use std::collections::HashMap;
 
@@ -3030,7 +3031,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = chol[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -3114,7 +3115,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = l[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -7420,7 +7421,7 @@ impl CompiledModel {
     pub fn residual_var_scale(&self, eta: &[f64]) -> f64 {
         match self.residual_error_eta {
             Some(k) => match eta.get(k) {
-                Some(&e) => (2.0 * e).exp(),
+                Some(&e) => (2.0 * e).pexp(),
                 None => 1.0,
             },
             None => 1.0,

@@ -31,6 +31,7 @@
 //! (`Func::live`), and the reverse pass selects each of its local derivatives against that
 //! condition: a dead arm contributes an exact zero, whatever it computed.
 use super::{Arith, Flat, Unary};
+use crate::math::PortableMath;
 
 /// An instruction's index in its [`Func`].
 pub(super) type V = u32;
@@ -78,10 +79,10 @@ impl Shim1 {
     /// The function a native call (or the interpreter) makes for this shim.
     pub(super) fn f(self) -> NativeUnary {
         extern "C" fn exp(x: f64) -> f64 {
-            x.exp()
+            x.pexp()
         }
         extern "C" fn ln(x: f64) -> f64 {
-            x.ln()
+            x.pln()
         }
         extern "C" fn round(x: f64) -> f64 {
             x.round()
@@ -90,13 +91,13 @@ impl Shim1 {
             x.sqrt()
         }
         extern "C" fn cos(x: f64) -> f64 {
-            x.cos()
+            x.pcos()
         }
         extern "C" fn sin(x: f64) -> f64 {
-            x.sin()
+            x.psin()
         }
         extern "C" fn acos(x: f64) -> f64 {
-            x.acos()
+            x.pacos()
         }
         extern "C" fn ln_gamma(x: f64) -> f64 {
             crate::stats::special::ln_gamma(x)
@@ -121,7 +122,7 @@ impl Shim1 {
             }
         }
         extern "C" fn neg_sin(x: f64) -> f64 {
-            -x.sin()
+            -x.psin()
         }
         extern "C" fn nan(_: f64) -> f64 {
             f64::NAN

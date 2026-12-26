@@ -623,8 +623,7 @@ fn frem_iiv_on_ruv_saem_stays_bounded() {
 /// That PR did not touch the objective, only the gradients — so the entire OFV gap was the
 /// fit landing somewhere else. That is what the bound below pins, and the numbers in it have
 /// moved twice since: the `211.0` above is the value as of #251, and the fixture now lands
-/// at −174.91 (macOS) / −220.71 (Linux) after #833 stopped the reported OFV being read off
-/// a cold EBE restart. The bound's own comment carries the current measurements.
+/// at −220.7, after #833 stopped the reported OFV being read off a cold EBE restart. The bound's own comment carries the current measurements.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn frem_covariate_omega_matches_sample_variance_under_focei() {
@@ -660,15 +659,13 @@ fn frem_covariate_omega_matches_sample_variance_under_focei() {
     //           readout was not (#833 / #1349, fixed);
     //    278.4  an earlier landing point that passed the old `< 1000` bound.
     //
-    // Measured at the fix (2026-09-13): macOS/arm64 −174.91, linux/arm64 −220.71 — the
-    // Linux arm now agrees with what SAEM and IMPMAP reach on this model (−220.7, see
-    // docs/estimation/frem.qmd). The two platforms land in different basins, so the bound
-    // cannot be a tight pin; −100 sits ~75 units below the better-behaved platform and
-    // rejects every one of the three failures above, including the 278.4 the old bound let
-    // through. (The covariate-ω assertions below pass either way — see the doc comment.)
+    // The fit gives −220.7 on macOS arm64 and Linux arm64, which is what SAEM and IMPMAP
+    // reach on this model (docs/estimation/frem.qmd). Before #1688 macOS stopped at −174.91.
+    // The −100 bound rejects every one of the three failures above, including the 278.4 the
+    // old bound let through. (The covariate-ω assertions below pass either way — see the doc comment.)
     assert!(
         fit_result.ofv < -100.0,
-        "FOCEI FREM OFV = {:.1}; expected ≈ −175 (macOS) / −221 (Linux). A value near 4900 \
+        "FOCEI FREM OFV = {:.1}; expected ≈ −220.7. A value near 4900 \
          means the analytic gradient is differentiating the PK likelihood on covariate \
          pseudo-observation rows while the objective scores them against theta[i] + eta[j] \
          with EPSCOV; a value in the thousands with the covariate omegas still ≈ right means \

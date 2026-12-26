@@ -413,7 +413,7 @@ fn shared_fitness(population: &[Genome], fitness: &[f64], options: &GaOptions) -
                 .filter(|(j, _)| *j != i)
                 .map(|(_, g)| hamming(&population[i], g))
                 .filter(|d| (*d as f64) < r)
-                .map(|d| 1.0 - (d as f64 / r).powf(options.sharing_alpha))
+                .map(|d| 1.0 - libm::pow(d as f64 / r, options.sharing_alpha))
                 .sum();
             fitness[i] + options.niche_penalty * crowd
         })

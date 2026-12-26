@@ -19,6 +19,7 @@
 //! The whole module is gated behind `survival` (the non-Gaussian endpoint feature —
 //! see `Cargo.toml`); [`LinkFn`]/[`LinearPredictorFn`] live under the same gate.
 
+use crate::math::PortableMath;
 use crate::parser::model_parser::with_model_time;
 use crate::sens::num::NonRecRead;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
@@ -35,7 +36,7 @@ pub use count::{count_diagnostics, count_pearson_residual, predict_count, simula
 /// `log(1 + eˣ)`, computed without overflow: `max(x, 0) + log1p(e^{−|x|})`.
 #[inline]
 pub fn softplus(x: f64) -> f64 {
-    x.max(0.0) + (-x.abs()).exp().ln_1p()
+    x.max(0.0) + (-x.abs()).pexp().pln_1p()
 }
 
 /// `1 / (1 + e^{−x})`, computed without overflow by branching on the sign so the
@@ -129,12 +130,12 @@ pub fn neg_log_normal_cdf_jet(x: f64) -> [f64; 5] {
         let a = crate::stats::special::mills_excess(Taylor::<1, 3, 4>::seed(t, 0));
         // `c[k]` is the k-th derivative over k!.
         let (a0, a1, a2, a3) = (a.c[0], a.c[1], 2.0 * a.c[2], 6.0 * a.c[3]);
-        let value = 0.5 * t * t + 0.5 * std::f64::consts::TAU.ln() + (t + a0).ln();
+        let value = 0.5 * t * t + 0.5 * std::f64::consts::TAU.pln() + (t + a0).pln();
         return [value, -(t + a0), 1.0 + a1, -a2, a3];
     }
-    let phi = (-0.5 * x * x).exp() / std::f64::consts::TAU.sqrt();
+    let phi = (-0.5 * x * x).pexp() / std::f64::consts::TAU.sqrt();
     let cdf = normal_cdf(x);
-    let value = if x > 0.0 { -(-normal_cdf(-x)).ln_1p() } else { -cdf.ln() };
+    let value = if x > 0.0 { -(-normal_cdf(-x)).pln_1p() } else { -cdf.pln() };
     let m = phi / cdf;
     if m == 0.0 {
         // `φ` has underflowed (from `x ≈ 38.6`). Every derivative is `m` times a polynomial

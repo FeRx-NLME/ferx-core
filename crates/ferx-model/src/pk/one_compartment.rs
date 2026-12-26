@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use crate::pk::analytical_absorption::{IgAbsorption, TiltedAbsorption};
 use crate::sens::one_cpt::{
     one_cpt_ig_g, one_cpt_infusion_g, one_cpt_infusion_ss_g, one_cpt_iv_bolus_g,
@@ -144,7 +145,7 @@ pub fn one_cpt_oral_depot(dose: &DoseEvent, tau: f64, ka: f64, f_bio: f64) -> f6
     if tau < 0.0 || ka <= 0.0 || dose.is_infusion() {
         return 0.0;
     }
-    let a = f_bio * dose.amt * (-ka * tau).exp();
+    let a = f_bio * dose.amt * (-ka * tau).pexp();
     if dose.ss && dose.ii > 0.0 {
         a * crate::sens::num::ss_factor(ka, dose.ii)
     } else {
