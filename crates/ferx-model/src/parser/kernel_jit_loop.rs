@@ -672,6 +672,21 @@ struct Staged {
     forced: Vec<Pending>,
 }
 
+impl Staged {
+    /// The steps whose outputs depend on their inputs each in another way: what the directions
+    /// of a step's outputs follow from. The forms that swap rows mostly depend as the first.
+    fn steps(&self) -> Vec<&Pending> {
+        let mut out = vec![&self.step];
+        for f in &self.forced {
+            let same = |b: &&Pending| b.ins[b.n_vars..] == f.ins[f.n_vars..] && b.reach == f.reach;
+            if !out.iter().any(same) {
+                out.push(f);
+            }
+        }
+        out
+    }
+}
+
 /// The directions each variable of a segment's bodies can carry: per state of `u`, and per
 /// method per element of its carried state. A direction outside it is an exact zero on every
 /// lane the bodies read or write, so a kernel built for it drops that lane's work (#3638).
@@ -734,10 +749,9 @@ impl StateLanes {
                 vars.extend_from_slice(cm);
                 vars.extend([DirMask::NONE, DirMask::NONE]);
                 let started = s.start.out_masks(&s.start.in_masks(vars.clone(), caps));
-                let mut stepped = s.step.out_masks(&s.step.in_masks(vars.clone(), caps));
-                for f in &s.forced {
-                    let forced = f.out_masks(&f.in_masks(vars.clone(), caps));
-                    grow(&mut stepped, &forced);
+                let mut stepped = vec![DirMask::NONE; c];
+                for f in s.steps() {
+                    grow(&mut stepped, &f.out_masks(&f.in_masks(vars.clone(), caps)));
                 }
                 let accepted = s.accept.out_masks(&s.accept.in_masks(stepped, caps));
                 grown |= grow(cm, &started);
@@ -768,8 +782,8 @@ impl StateLanes {
         let mut sv = self.u.clone();
         sv.extend_from_slice(cm);
         sv.extend([DirMask::NONE, DirMask::NONE]);
-        let mut stepped = s.step.out_masks(&s.step.in_masks(sv.clone(), caps));
-        for f in &s.forced {
+        let mut stepped = vec![DirMask::NONE; c];
+        for f in s.steps() {
             for (m, x) in stepped.iter_mut().zip(f.out_masks(&f.in_masks(sv.clone(), caps))) {
                 *m |= &x;
             }

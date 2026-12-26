@@ -67,15 +67,22 @@ pub(super) fn pruning() -> bool {
 /// are defined outside it), so no instruction overwrites an input's entry.
 pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u64]>]> {
     let words = ins.len().div_ceil(64).max(1);
-    let mut dep: HashMap<u32, Vec<u64>> = HashMap::new();
-    for (i, &r) in ins.iter().enumerate() {
-        let mut v = vec![0u64; words];
-        v[i / 64] |= 1 << (i % 64);
-        dep.insert(r, v);
+    // A row per input, then one per instruction. The body's own registers are a dense range.
+    let mut dep = vec![0u64; (ins.len() + body.len()) * words];
+    for i in 0..ins.len() {
+        dep[i * words + i / 64] |= 1 << (i % 64);
     }
-    for f in body {
+    let given: HashMap<u32, usize, super::FxBuild> =
+        ins.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+    let defs = || body.iter().filter_map(def);
+    let first = defs().min().unwrap_or(0);
+    let mut made = vec![usize::MAX; defs().max().map_or(0, |d| (d - first) as usize + 1)];
+    let row = |made: &[usize], r: u32| {
+        let own = r.checked_sub(first).and_then(|k| made.get(k as usize)).copied();
+        own.filter(|&k| k != usize::MAX).or_else(|| given.get(&r).copied())
+    };
+    for (at, f) in (ins.len()..).zip(body) {
         let Some(d) = def(f) else { continue };
-        let mut v = vec![0u64; words];
         // A comparison, a logical value, a host result or a stopped gradient has no derivative: a
         // step's accept test, which reads every state's error, does not couple them.
         let flag = matches!(
@@ -95,17 +102,17 @@ pub(super) fn out_deps(body: &[Flat], ins: &[u32], outs: &[u32]) -> Box<[Box<[u6
                     ..
                 }
         );
-        for u in uses(f).into_iter().flatten().filter(|_| !flag) {
-            if let Some(x) = dep.get(&u) {
-                for (a, b) in v.iter_mut().zip(x) {
-                    *a |= b;
-                }
+        let (above, own) = dep.split_at_mut(at * words);
+        for x in uses(f).into_iter().flatten().filter(|_| !flag).filter_map(|u| row(&made, u)) {
+            for (a, b) in own.iter_mut().zip(&above[x * words..(x + 1) * words]) {
+                *a |= b;
             }
         }
-        dep.insert(d, v);
+        made[(d - first) as usize] = at;
     }
+    let of = |x: usize| &dep[x * words..(x + 1) * words];
     outs.iter()
-        .map(|o| dep.get(o).cloned().unwrap_or_else(|| vec![0; words]).into_boxed_slice())
+        .map(|&o| row(&made, o).map_or_else(|| vec![0; words].into(), |x| of(x).into()))
         .collect()
 }
 
