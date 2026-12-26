@@ -676,7 +676,7 @@ impl MatSpec {
                 self.rev_seeds(layout, sweep, &tb, a, b, x, &sa, &sb, seeds, out_adj, in_adj)
             }
         };
-        ok && in_adj.iter().all(|v| v.is_finite())
+        ok && finite(in_adj)
     }
 
     /// [`Self::run_rev`]'s seeds over the factors' entries.
@@ -694,7 +694,7 @@ impl MatSpec {
             let (abar, bbar) = ia.split_at_mut(nn * l);
             let ok = match (self.op, sweep) {
                 // A product under an adjoint that is not finite skips nothing.
-                (MatOp::Mul, _) if !cb.iter().all(|v| v.is_finite()) => {
+                (MatOp::Mul, _) if !finite(cb) => {
                     let full = Support::full(n);
                     self.mul_seed(sweep, tb, l, lb, a, b, &full, &full, cb, abar, bbar);
                     true
@@ -730,11 +730,19 @@ impl MatSpec {
     }
 }
 
+/// Whether every value of `m` is finite, without a branch per value.
+#[inline(always)]
+fn finite(m: &[f64]) -> bool {
+    // As in [`Support::of`]: one more than an all-ones exponent carries into the sign.
+    const EXP: u64 = 0x7ff << 52;
+    m.iter().fold(0, |o, v| o | ((v.to_bits() & EXP) + (1 << 52))) >> 63 == 0
+}
+
 /// Whether every entry of a call's result is finite. An overflowed result is a point the value
 /// path cannot score either; a recording this call runs inside (a repeat body's record-time
 /// run) is told, so a failure it causes is repelled, while a singular solve stays the point's.
 fn finite_or_noted(out: &[f64]) -> bool {
-    if out.iter().all(|v| v.is_finite()) {
+    if finite(out) {
         return true;
     }
     if super::recording_open() {
