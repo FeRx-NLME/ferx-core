@@ -40,6 +40,9 @@ pub enum MatOp {
 pub struct MatSpec {
     pub(super) op: MatOp,
     pub(super) n: usize,
+    /// The entries the call's two matrices hold at the recording point (`A` and `B` of a
+    /// product, `Q` and `X` of a solve). `None`: every run looks for them itself.
+    pub(super) pattern: Option<Arc<Pattern>>,
 }
 
 /// The lane of base lane `i` in tangent block `t` (`0`: the base lane itself): a slot holds its
@@ -194,6 +197,7 @@ fn tables(layout: Layout) -> std::rc::Rc<Tables> {
 /// of every fit. A call running right now keeps its own (`Rc`); the next builds anew.
 pub(super) fn release_thread_tables() {
     let _ = TABLES.try_with(|t| t.try_borrow_mut().map(|mut t| *t = Vec::new()));
+    let _ = PATTERNS.try_with(|t| t.try_borrow_mut().map(|mut t| t.clear()));
 }
 
 /// How many lane tables this thread holds (test seam).
@@ -258,6 +262,8 @@ impl Support {
     }
     /// The supports of `m` (`n×n`, `l` lanes per entry), in one pass.
     fn of(m: &[f64], n: usize, l: usize) -> Self {
+        #[cfg(test)]
+        SUPPORTS.with(|c| c.set(c.get() + 1));
         let mut s = Self::none(n);
         let words = s.words;
         // Branch-free on the bits: a value is nonzero when any bit but the sign is set, and
@@ -292,15 +298,162 @@ impl Support {
         let masks: &[u64] = if self.words > 1 { &self.large } else { &self.small };
         &masks[r * self.words..][..self.words]
     }
-    /// The columns of row `i`'s entries, in increasing order.
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The supports this thread has looked for, not taken from a [`Pattern`].
+    pub(super) static SUPPORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Which entries of a lane-stacked `n×n` matrix a kernel visits, row by row and column by
+/// column, both in increasing order.
+trait Entries {
+    fn row(&self, i: usize) -> impl Iterator<Item = usize> + '_;
+    fn col(&self, j: usize) -> impl Iterator<Item = usize> + '_;
+    /// Whether every lane of the matrix is finite.
+    fn finite(&self) -> bool;
+}
+
+impl Entries for Support {
     #[inline(always)]
-    fn row(&self, i: usize) -> Bits<'_> {
+    fn row(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
         Bits::of(self.mask(i))
     }
-    /// The rows of column `j`'s entries, in increasing order.
+    /// The rows of column `j`'s entries.
     #[inline(always)]
-    fn col(&self, j: usize) -> Bits<'_> {
+    fn col(&self, j: usize) -> impl Iterator<Item = usize> + '_ {
         Bits::of(self.mask(self.n + j))
+    }
+    #[inline(always)]
+    fn finite(&self) -> bool {
+        self.finite
+    }
+}
+
+/// `$body` at a literal lane count `$k` up to 9 (the lane loops unrolled), at run-time past.
+macro_rules! at_lanes {
+    ($l:expr, |$k:ident| $body:expr) => {
+        at_lanes!(@ $l, $k, $body, 1 2 3 4 5 6 7 8 9)
+    };
+    (@ $l:expr, $k:ident, $body:expr, $($n:literal)*) => {
+        match $l {
+            $($n => { let $k = $n; $body })*
+            $k => $body,
+        }
+    };
+}
+
+/// A call's two matrices as the recording saw them: the entries its kernels visit, listed once.
+///
+/// **Why the lists stand in for a [`Support`] of the values at run time.** A call may visit any
+/// superset of the nonzero entries of finite matrices: the extra terms add `±0` to an
+/// accumulator that started at `+0`. So each run only checks that nothing outside the lists
+/// is nonzero and that every lane is finite ([`Listed::admits`]), which is one pass with no
+/// branch per entry. A run that fails the check (a parameter value at which an entry the
+/// recording saw as zero is not, or a non-finite factor) looks for the entries itself, as a
+/// call with no pattern does. Which entries the recording saw therefore decides only the time.
+pub(super) struct Pattern {
+    a: Listed,
+    b: Listed,
+}
+
+/// The entries of one matrix ([`Pattern`]).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Listed {
+    /// Row `i`'s columns are `idx[start[i]..start[i + 1]]`; column `j`'s rows follow, at
+    /// `n + j`.
+    idx: Vec<u32>,
+    start: Vec<u32>,
+    /// Per entry (row-major), all ones where it is in none of those lists, else zero.
+    outside: Vec<u64>,
+}
+
+impl Listed {
+    /// The nonzero entries of the row-major `n×n` values `m`.
+    fn of(m: &[f64], n: usize) -> Self {
+        let (mut idx, mut start) = (Vec::new(), vec![0]);
+        for i in 0..n {
+            idx.extend((0..n).filter(|&j| m[i * n + j] != 0.0).map(|j| j as u32));
+            start.push(idx.len() as u32);
+        }
+        for j in 0..n {
+            idx.extend((0..n).filter(|&i| m[i * n + j] != 0.0).map(|i| i as u32));
+            start.push(idx.len() as u32);
+        }
+        let outside = m[..n * n].iter().map(|&v| if v == 0.0 { !0 } else { 0 }).collect();
+        Listed { idx, start, outside }
+    }
+
+    /// Whether the lists cover the `l`-lane matrix `m`: nothing outside them is nonzero in
+    /// any lane, and every lane is finite.
+    fn admits(&self, m: &[f64], l: usize) -> bool {
+        at_lanes!(l, |l| self.admits_lanes(m, l))
+    }
+
+    #[inline(always)]
+    fn admits_lanes(&self, m: &[f64], l: usize) -> bool {
+        // As in [`Support::of`]: one more than an all-ones exponent carries into the sign.
+        const EXP: u64 = 0x7ff << 52;
+        let (mut carry, mut any) = (0, 0);
+        for (e, &outside) in m.chunks_exact(l).zip(&self.outside) {
+            let mut o = 0;
+            for v in e {
+                let v = v.to_bits();
+                carry |= (v & EXP) + (1 << 52);
+                o |= v;
+            }
+            any |= o & outside;
+        }
+        carry >> 63 == 0 && any << 1 == 0
+    }
+
+    #[inline(always)]
+    fn list(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+        self.idx[self.start[k] as usize..self.start[k + 1] as usize].iter().map(|&x| x as usize)
+    }
+}
+
+impl Entries for Listed {
+    #[inline(always)]
+    fn row(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        self.list(i)
+    }
+    #[inline(always)]
+    fn col(&self, j: usize) -> impl Iterator<Item = usize> + '_ {
+        self.list(self.start.len() / 2 + j)
+    }
+    /// Only an admitted matrix is read through its lists.
+    #[inline(always)]
+    fn finite(&self) -> bool {
+        true
+    }
+}
+
+thread_local! {
+    static PATTERNS: std::cell::RefCell<std::collections::HashMap<(Vec<u32>, Vec<u32>), Arc<Pattern>>> =
+        std::cell::RefCell::default();
+}
+
+impl Pattern {
+    /// The pattern of the values `a` and `b`, one per distinct pair on this thread: a fit's
+    /// subjects record the same few over and over.
+    fn of(a: &[f64], b: &[f64], n: usize) -> Arc<Pattern> {
+        let zeros = |m: &[f64]| (0..n * n).filter(|&k| m[k] == 0.0).map(|k| k as u32).collect();
+        // `n` closes the key: the zeros of two sizes can list the same indices.
+        let mut key: (Vec<u32>, Vec<u32>) = (zeros(a), zeros(b));
+        key.0.push(n as u32);
+        PATTERNS.with(|p| {
+            p.borrow_mut()
+                .entry(key)
+                .or_insert_with(|| Arc::new(Pattern { a: Listed::of(a, n), b: Listed::of(b, n) }))
+                .clone()
+        })
+    }
+
+    /// The lists, when they cover both matrices of this run.
+    fn admit(&self, a: &[f64], b: &[f64], l: usize) -> Option<(&Listed, &Listed)> {
+        (self.a.admits(a, l) && self.b.admits(b, l)).then_some((&self.a, &self.b))
     }
 }
 
@@ -344,19 +497,6 @@ fn nonzero(lanes: &[f64]) -> usize {
     lanes.iter().filter(|v| **v != 0.0).count()
 }
 
-/// `$body` at a literal lane count `$k` up to 9 (the lane loops unrolled), at run-time past.
-macro_rules! at_lanes {
-    ($l:expr, |$k:ident| $body:expr) => {
-        at_lanes!(@ $l, $k, $body, 1 2 3 4 5 6 7 8 9)
-    };
-    (@ $l:expr, $k:ident, $body:expr, $($n:literal)*) => {
-        match $l {
-            $($n => { let $k = $n; $body })*
-            $k => $body,
-        }
-    };
-}
-
 /// Entry `(i, j)`'s `l` lanes.
 #[inline(always)]
 fn ent(m: &[f64], n: usize, l: usize, i: usize, j: usize) -> &[f64] {
@@ -374,11 +514,11 @@ fn ent_mut(m: &mut [f64], n: usize, l: usize, i: usize, j: usize) -> &mut [f64] 
 /// The terms of entries zero in every lane are skipped ([`Support`]: the same bits), none when
 /// a factor is not finite, whose `∞·0` has to fail the call.
 #[inline(always)]
-fn mul_lanes(
-    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], c: &mut [f64],
+fn mul_lanes<S: Entries>(
+    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], sa: &S, sb: &S,
+    c: &mut [f64],
 ) {
     debug_assert!(c[..n * n * l].iter().all(|v| v.to_bits() == 0), "accumulates from +0");
-    let (sa, sb) = Support::of_pair(a, b, n, l);
     for i in 0..n {
         for m in sa.row(i) {
             let x = ent(a, n, l, i, m);
@@ -409,7 +549,7 @@ fn mul_lanes(
         for &(ll, p, q, k) in cross(l, kap) {
             for m in sa.row(i) {
                 let x = k * a[at(n, l, i, m, p)];
-                if x == 0.0 && sb.finite {
+                if x == 0.0 && sb.finite() {
                     continue;
                 }
                 #[cfg(test)]
@@ -446,7 +586,13 @@ impl MatSpec {
         let nn = n * n;
         let tb = tables(layout);
         match self.op {
-            MatOp::Mul => at_lanes!(l, |l| mul_lanes(n, l, &tb.kap, a, b, out)),
+            MatOp::Mul => match self.pattern.as_ref().and_then(|p| p.admit(a, b, l)) {
+                Some((sa, sb)) => at_lanes!(l, |l| mul_lanes(n, l, &tb.kap, a, b, sa, sb, out)),
+                None => {
+                    let (sa, sb) = Support::of_pair(a, b, n, l);
+                    at_lanes!(l, |l| mul_lanes(n, l, &tb.kap, a, b, &sa, &sb, out))
+                }
+            },
             MatOp::Solve => {
                 let Some(lu) = Lu::of(a, n, l, false) else {
                     return false;
@@ -518,42 +664,69 @@ impl MatSpec {
             | Sweep::FromTapeRows => return false,
         };
         debug_assert!(in_adj.iter().all(|v| v.to_bits() == 0), "accumulates from +0");
-        let lb = if sweep == Sweep::Curvature { 1 } else { layout.base_lanes() };
-        // The factors' supports, for the skips: `A` and `B` of a product, `Q` and `X` of a solve.
+        // The factors' entries, for the skips: `A` and `B` of a product, `Q` and `X` of a solve.
         // The factors are finite, or the forward would have failed.
-        let sa = Support::of(a, n, l);
-        let sb = Support::of(if self.op == MatOp::Mul { b } else { x }, n, l);
+        let other = if self.op == MatOp::Mul { b } else { x };
+        let ok = match self.pattern.as_ref().and_then(|p| p.admit(a, other, l)) {
+            Some((sa, sb)) => {
+                self.rev_seeds(layout, sweep, &tb, a, b, x, sa, sb, seeds, out_adj, in_adj)
+            }
+            None => {
+                let (sa, sb) = (Support::of(a, n, l), Support::of(other, n, l));
+                self.rev_seeds(layout, sweep, &tb, a, b, x, &sa, &sb, seeds, out_adj, in_adj)
+            }
+        };
+        ok && in_adj.iter().all(|v| v.is_finite())
+    }
+
+    /// [`Self::run_rev`]'s seeds over the factors' entries.
+    #[allow(clippy::too_many_arguments)]
+    fn rev_seeds<S: Entries>(
+        &self, layout: Layout, sweep: Sweep, tb: &Tables, a: &[f64], b: &[f64], x: &[f64], sa: &S,
+        sb: &S, seeds: usize, out_adj: &[f64], in_adj: &mut [f64],
+    ) -> bool {
+        let (n, l) = (self.n, layout.lanes());
+        let nn = n * n;
+        let lb = if sweep == Sweep::Curvature { 1 } else { layout.base_lanes() };
         for sd in 0..seeds {
             let cb = &out_adj[sd * nn * l..(sd + 1) * nn * l];
             let ia = &mut in_adj[sd * 2 * nn * l..(sd + 1) * 2 * nn * l];
             let (abar, bbar) = ia.split_at_mut(nn * l);
-            // A product under an adjoint that is not finite skips nothing either.
-            let full;
-            let (sa, sb) = if self.op == MatOp::Mul && !cb.iter().all(|v| v.is_finite()) {
-                full = Support::full(n);
-                (&full, &full)
-            } else {
-                (&sa, &sb)
-            };
             let ok = match (self.op, sweep) {
-                (MatOp::Mul, Sweep::TangentReverse | Sweep::Curvature) => {
-                    mul_rev_tangent(n, l, lb, &tb.base, a, b, sa, sb, cb, abar, bbar);
+                // A product under an adjoint that is not finite skips nothing.
+                (MatOp::Mul, _) if !cb.iter().all(|v| v.is_finite()) => {
+                    let full = Support::full(n);
+                    self.mul_seed(sweep, tb, l, lb, a, b, &full, &full, cb, abar, bbar);
                     true
                 }
                 (MatOp::Mul, _) => {
-                    at_lanes!(l, |l| mul_rev(n, l, &tb.kap, a, b, sa, sb, cb, abar, bbar));
+                    self.mul_seed(sweep, tb, l, lb, a, b, sa, sb, cb, abar, bbar);
                     true
                 }
                 (MatOp::Solve, Sweep::TangentReverse | Sweep::Curvature) => {
                     solve_rev_tangent(n, l, lb, &tb.base, a, x, sa, sb, cb, abar, bbar)
                 }
-                (MatOp::Solve, _) => solve_rev(n, l, &tb, a, x, sa, sb, cb, abar, bbar),
+                (MatOp::Solve, _) => solve_rev(n, l, tb, a, x, sa, sb, cb, abar, bbar),
             };
             if !ok {
                 return false;
             }
         }
-        in_adj.iter().all(|v| v.is_finite())
+        true
+    }
+
+    /// One seed of a product's reverse.
+    #[allow(clippy::too_many_arguments)]
+    fn mul_seed<S: Entries>(
+        &self, sweep: Sweep, tb: &Tables, l: usize, lb: usize, a: &[f64], b: &[f64], sa: &S,
+        sb: &S, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+    ) {
+        let n = self.n;
+        if matches!(sweep, Sweep::TangentReverse | Sweep::Curvature) {
+            mul_rev_tangent(n, l, lb, &tb.base, a, b, sa, sb, cb, abar, bbar);
+        } else {
+            at_lanes!(l, |l| mul_rev(n, l, &tb.kap, a, b, sa, sb, cb, abar, bbar));
+        }
     }
 }
 
@@ -577,9 +750,9 @@ fn finite_or_noted(out: &[f64]) -> bool {
 /// is not finite the caller passes full supports.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn mul_rev(
-    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], sa: &Support,
-    sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+fn mul_rev<S: Entries>(
+    n: usize, l: usize, kap: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64], sa: &S, sb: &S,
+    cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
 ) {
     for i in 0..n {
         for j in 0..n {
@@ -617,9 +790,9 @@ fn mul_rev(
 /// One term of [`mul_rev`]: `Ā_{to.0} += κ·C̄_L·B_qᵀ`, `B̄_{to.1} += κ·A_pᵀ·C̄_L`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn rev_term(
+fn rev_term<S: Entries>(
     n: usize, l: usize, (ll, p, q, k): (usize, usize, usize, f64), to: (usize, usize), a: &[f64],
-    b: &[f64], sa: &Support, sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+    b: &[f64], sa: &S, sb: &S, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
 ) {
     for i in 0..n {
         for j in 0..n {
@@ -643,9 +816,9 @@ fn rev_term(
 /// Block `t` of an adjoint is its tangent along direction `t`; `Ā_{0,p} += κ·C̄_{0,L}·B_{0,q}`
 /// and `Ā_{t,p} += κ·(C̄_{t,L}·B_{0,q} + C̄_{0,L}·B_{t,q})`, `B̄` alike.
 #[allow(clippy::too_many_arguments)]
-fn mul_rev_tangent(
+fn mul_rev_tangent<S: Entries>(
     n: usize, l: usize, lb: usize, base: &[(usize, usize, usize, f64)], a: &[f64], b: &[f64],
-    sa: &Support, sb: &Support, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
+    sa: &S, sb: &S, cb: &[f64], abar: &mut [f64], bbar: &mut [f64],
 ) {
     let tan = l / lb - 1;
     // `z_x += κ·c_L·y_o`, and its tangents, which sit side by side (`tl`).
@@ -709,8 +882,8 @@ impl Lu {
 /// they leave out is `0·Λ`: exactly nothing for a finite `Λ`, and a non-finite one reaches
 /// `P̄ = Λ` and fails the call either way, so every call that succeeds has the same bits.
 #[allow(clippy::too_many_arguments)]
-fn solve_rev(
-    n: usize, l: usize, tb: &Tables, q: &[f64], x: &[f64], sq: &Support, sx: &Support, xb: &[f64],
+fn solve_rev<S: Entries>(
+    n: usize, l: usize, tb: &Tables, q: &[f64], x: &[f64], sq: &S, sx: &S, xb: &[f64],
     qbar: &mut [f64], pbar: &mut [f64],
 ) -> bool {
     let nn = n * n;
@@ -769,9 +942,9 @@ fn solve_rev(
 /// `Q₀ᵀ·Λ_t = X̄_t − (Q_{t,0})ᵀ·Λ₀ − Σ κ·(Q_{t,p}ᵀ·Λ_{0,L'} + Q_{0,p}ᵀ·Λ_{t,L'})` lane by lane;
 /// then `P̄`, `Q̄` by the product rule.
 #[allow(clippy::too_many_arguments)]
-fn solve_rev_tangent(
+fn solve_rev_tangent<S: Entries>(
     n: usize, l: usize, lb: usize, base: &[(usize, usize, usize, f64)], q: &[f64], x: &[f64],
-    sq: &Support, sx: &Support, xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
+    sq: &S, sx: &S, xb: &[f64], qbar: &mut [f64], pbar: &mut [f64],
 ) -> bool {
     let nn = n * n;
     let tan = l / lb - 1;
@@ -856,7 +1029,7 @@ fn solve_rev_tangent(
 /// Record `op` of two `n×n` row-major matrices as one call (see [`MatSpec`]): the inputs' registers
 /// as the call's arguments, the result as its outputs.
 pub fn record_mat(op: MatOp, a: &[Tr], b: &[Tr], n: usize) -> Option<Vec<Tr>> {
-    let spec = Arc::new(MatSpec { op, n });
+    let mut spec = MatSpec { op, n, pattern: None };
     let inputs: Vec<f64> = a.iter().chain(b).map(|v| v.v).collect();
     let mut out = vec![0.0; n * n];
     // Only a singular solve fails here (the product always runs). The value path's Padé then
@@ -867,6 +1040,12 @@ pub fn record_mat(op: MatOp, a: &[Tr], b: &[Tr], n: usize) -> Option<Vec<Tr>> {
         fail_here("a matrix call's record-time run failed");
         return None;
     }
+    let other = match op {
+        MatOp::Mul => &inputs[n * n..],
+        MatOp::Solve => &out[..],
+    };
+    spec.pattern = Some(Pattern::of(&inputs[..n * n], other, n));
+    let spec = Arc::new(spec);
     let id = rec(|r| {
         r.loops.push(CallKind::Mat(spec));
         (r.loops.len() - 1) as u32
