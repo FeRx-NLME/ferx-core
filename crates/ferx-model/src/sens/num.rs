@@ -52,14 +52,10 @@ pub enum HostFn {
     /// The spectral form of a linear ODE segment's generator
     /// (`ode::linear::spectral_analysis`).
     Spectral,
-    /// The scaling-and-squaring count of a matrix exponential (`ode::linear::pade_squarings`).
-    PadeSquarings,
     /// A partial-pivoted LU factorization of the values (`sens::linsolve::lu_factor_host`).
     LuFactor,
     /// The same down the diagonal where the signs allow it (`sens::linsolve::lu_diagonal_host`).
     LuDiagonal,
-    /// The forcing column's scale in an augmented generator (`ode::linear::forcing_scale`).
-    ForcingScale,
     /// `[a.rem_euclid(b), a.div_euclid(b)]` of the model language's `mod`: the value and the
     /// quotient its jet `a′ − q·b′` is built with.
     RemEuclid,
@@ -75,11 +71,9 @@ pub enum HostFn {
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 9] = [
+    pub(crate) const ALL: [HostFn; 7] = [
         HostFn::Spectral,
-        HostFn::PadeSquarings,
         HostFn::LuFactor,
-        HostFn::ForcingScale,
         HostFn::RemEuclid,
         HostFn::WeibullShape,
         HostFn::FrechetShape,
@@ -91,14 +85,12 @@ impl HostFn {
     pub(crate) fn index(self) -> u16 {
         match self {
             HostFn::Spectral => 0,
-            HostFn::PadeSquarings => 1,
-            HostFn::LuFactor => 2,
-            HostFn::ForcingScale => 3,
-            HostFn::RemEuclid => 4,
-            HostFn::WeibullShape => 5,
-            HostFn::FrechetShape => 6,
-            HostFn::NakagamiShape => 7,
-            HostFn::LuDiagonal => 8,
+            HostFn::LuFactor => 1,
+            HostFn::RemEuclid => 2,
+            HostFn::WeibullShape => 3,
+            HostFn::FrechetShape => 4,
+            HostFn::NakagamiShape => 5,
+            HostFn::LuDiagonal => 6,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
@@ -155,10 +147,8 @@ impl HostFn {
     fn compute(self, args: &[f64], out: &mut Vec<f64>) {
         match self {
             HostFn::Spectral => crate::ode::linear::spectral_analysis(args, out),
-            HostFn::PadeSquarings => crate::ode::linear::pade_squarings(args, out),
             HostFn::LuFactor => crate::sens::linsolve::lu_factor_host(args, out),
             HostFn::LuDiagonal => crate::sens::linsolve::lu_diagonal_host(args, out),
-            HostFn::ForcingScale => crate::ode::linear::forcing_scale(args, out),
             HostFn::RemEuclid => {
                 out.clear();
                 out.push(args[0].rem_euclid(args[1]));
@@ -676,22 +666,21 @@ pub trait RecHooks: Sized {
     fn br_value(self) -> f64
     where
         Self: PkNum;
-    /// `body` applied `count` times to `x0`, `count` a whole number the recording reads at run
-    /// time (#2786, `kernel_jit::record_repeat`): `None` for every type that is not a recording
-    /// type (the caller loops), `Some(None)` when the recording cannot take the call.
-    fn repeat(
-        _x0: &[Self], _count: Self, _body: &dyn Fn(&[Self]) -> Vec<Self>,
-    ) -> Option<Option<Vec<Self>>> {
-        None
-    }
-    /// `x·y` of `n×n` row-major matrices as one call of a recording (#2980,
-    /// `kernel_jit::record_mat`): `None` for every type that is not a recording type (the caller
-    /// multiplies), `Some(None)` when the recording cannot take the call.
-    fn mat_mul(_x: &[Self], _y: &[Self], _n: usize) -> Option<Option<Vec<Self>>> {
-        None
-    }
-    /// `q⁻¹·p` of `n×n` row-major matrices as one call of a recording (as [`Self::mat_mul`]).
-    fn mat_solve(_q: &[Self], _p: &[Self], _n: usize) -> Option<Option<Vec<Self>>> {
+    /// The states of `x' = A·x + b` after each gap `h[k] ≥ 0`, `n` per gap: from the start state
+    /// `x0[from[k]]` or, where that is `None`, from the state after the gap before. `a` is
+    /// `n×n` row-major, `x0` holds `n` per start. `None` where no exponential exists (a value
+    /// that is not finite). A value and a recording type run one kernel
+    /// (`kernel_jit::linear`); the dual types the tests compare it with take the textbook
+    /// formulas.
+    fn linear_flow(
+        _a: &[Self], _b: &[Self], _x0: &[Self], _from: &[Option<u16>], _h: &[Self],
+    ) -> Option<Vec<Self>>
+    where
+        Self: PkNum,
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        return crate::ode::linear_reference::flow(_a, _b, _x0, _from, _h);
+        #[cfg(not(any(test, feature = "test-support")))]
         None
     }
     /// A steady state recorded as one fixed-point call (#2786, `kernel_jit::record_fixed`):
@@ -965,6 +954,11 @@ pub(crate) use plain_rechooks_methods;
 
 impl RecHooks for f64 {
     plain_rechooks_methods!();
+    fn linear_flow(
+        a: &[f64], b: &[f64], x0: &[f64], from: &[Option<u16>], h: &[f64],
+    ) -> Option<Vec<f64>> {
+        crate::parser::model_parser::rhs_regcode::kernel_jit::linear::flow_f64(a, b, x0, from, h)
+    }
 }
 impl NonRecording for f64 {
     #[inline]
