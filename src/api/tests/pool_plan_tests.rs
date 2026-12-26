@@ -574,6 +574,8 @@ fn a_scoped_pool_installs_the_inner_settings_on_every_worker() {
 #[test]
 fn an_exact_gradient_pool_lifts_forced_fd_for_its_own_work_only() {
     use crate::types::GradientMethod::{self, Fd};
+    let lifted = FitScope { fd_lifted: true, ..Default::default() };
+    assert!(!lifted.same_pool_key(&FitScope::default()), "never serves a fit that keeps fd");
     let mut fd_model = crate::test_helpers::analytical_model(Fd);
     for threads in [None, Some(3)] {
         for model_flag in [true, false] {

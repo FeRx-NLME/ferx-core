@@ -14669,10 +14669,115 @@ fn an_slsqp_leg_counts_unformed_coordinates_at_its_best_point() {
     assert!(at_best.iter().all(|&(n, at)| n == at), "{counts:?}");
 }
 
+/// A verification leg whose exact gradient is not finite takes the reconverged gradient, not
+/// the fixed-EBE one it verifies a stop of (#3718).
+#[test]
+fn a_leg_without_a_finite_exact_gradient_reconverges() {
+    use crate::types::GradientMethod::Fd;
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = Fd;
+    let (model, pop, init) = (&model, &prep.population, &prep.init_params);
+    let options = prep.parsed.fit_options.clone();
+    let x = pack_params(init);
+    let bounds = compute_bounds(init);
+    let mu_k = compute_mu_k(model, &init.theta, options.mu_referencing);
+    let solve = inner_solve_polled(model, pop, init, &mu_k, None, &options, None);
+    let gradient = |interval: usize| {
+        let o = FitOptions { reconverge_gradient_interval: interval, ..options.clone() };
+        let log = OuterFdDeclineLog::new(pop.subjects.len());
+        population_gradient(
+            &x,
+            pop.subjects.len(),
+            init,
+            model,
+            pop,
+            &solve.etas,
+            &solve.h_mats,
+            &solve.kappas,
+            &bounds,
+            &o,
+            &mut 0,
+            OuterTrial::unknown(),
+            &log,
+        )
+    };
+    let (fixed_ebe, reconverged) = (gradient(0), gradient(1));
+    let far = |a: &[f64], b: &[f64]| {
+        a.iter().zip(b).fold(0.0, |m: f64, (a, b)| {
+            assert!(a.is_finite() && b.is_finite());
+            m.max((a - b).abs())
+        })
+    };
+    assert!(far(&fixed_ebe, &reconverged) > 1.0, "fixture: the two gradients differ");
+    let pool = crate::pool::ExactGradientPool::lease(&options).expect("a pool");
+    let in_leg = pool.run(|| {
+        EXACT_GRADIENT_NOT_FINITE.with(|c| c.set(true));
+        let g = gradient(0);
+        EXACT_GRADIENT_NOT_FINITE.with(|c| c.set(false));
+        g
+    });
+    let gap = far(&in_leg, &reconverged);
+    eprintln!(
+        "MEASURE fallback: to reconverged {gap:.3e}, to fixed-EBE {:.3e}",
+        far(&in_leg, &fixed_ebe)
+    );
+    assert!(gap < 1e-2, "{gap}");
+}
+
+/// The fallback warning of a `gradient = fd` fit is about its re-run, and does not deny the
+/// reported method; any other fit's keeps its own sentence.
+#[test]
+fn a_restart_only_fallback_warning_says_so() {
+    let prep =
+        crate::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv")).expect("prepares");
+    let log = OuterFdDeclineLog::new(prep.population.subjects.len());
+    log.record(0);
+    let warn = |restart| {
+        outer_fd_fallback_warning_in(&prep.population, &log, restart).expect("a decline warns")
+    };
+    let (restart, fit) = (warn(true), warn(false));
+    assert!(restart.contains("during the re-run that verified the optimizer's stop"), "{restart}");
+    assert!(restart.contains("The search before it ran on finite differences"), "{restart}");
+    assert!(!restart.contains("model-level route"), "{restart}");
+    assert!(fit.contains("held during this fit") && fit.contains("model-level route"), "{fit}");
+    assert!(!fit.contains("re-run"), "{fit}");
+}
+
+/// A fit picks the re-run's wording under `gradient = fd` only.
+#[test]
+fn a_fd_fits_fallback_warning_is_about_its_restart() {
+    use crate::types::GradientMethod::{Auto, Fd};
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let (mut model, mut pop) = (prep.parsed.model, prep.population);
+    pop.subjects[0].id = "DECLINES_IN_THE_RESTART".into();
+    crate::parser::model_parser::rhs_regcode::kernel_jit::fail_plans_of(&pop.subjects[0]);
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::NloptLbfgs,
+        ..prep.parsed.fit_options.clone()
+    };
+    let mut about_the_restart = |method| {
+        model.gradient_method = method;
+        let (r, legs) =
+            with_verify_leg(true, || optimize_population(&model, &pop, &prep.init_params, &opts));
+        assert!(!legs.is_empty(), "fixture: a leg ran");
+        let w = r.warnings.iter().find(|w| w.contains("exact analytic outer gradient at the EBE"));
+        w.expect("the declined subject is reported").contains("during the re-run")
+    };
+    assert!(about_the_restart(Fd));
+    assert!(!about_the_restart(Auto));
+}
+
 /// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
 /// parameters, and only on the reconverged gradient.
 #[test]
-fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
+fn a_restart_says_what_it_cost_or_that_it_was_exact() {
     assert_eq!(costly_restart_warning(64), None);
     let w = costly_restart_warning(65).expect("above the limit");
     assert!(w.contains("re-solves every subject's EBEs 130 times"), "{w}");
@@ -14700,13 +14805,18 @@ fn a_costly_restart_is_announced_on_the_fixed_ebe_gradient_only() {
         COSTLY_RESTART_ABOVE.with(|o| o.set(None));
         VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(false));
         assert!(!legs.is_empty(), "fixture: a leg ran");
-        r.warnings.iter().filter(|w| w.contains("which can take most of the fit's time")).count()
+        let count = |text| r.warnings.iter().filter(|w| w.contains(text)).count();
+        (
+            count("which can take most of the fit's time"),
+            count("was verified by a re-run on the exact analytic gradient"),
+        )
     };
     use crate::types::GradientMethod::{Auto, Fd};
-    assert_eq!(announced(Fd, Some(0), true), 1);
-    assert_eq!(announced(Fd, None, true), 0, "a small model");
-    assert_eq!(announced(Fd, Some(0), false), 0, "the leg takes the exact gradient");
-    assert_eq!(announced(Auto, Some(0), true), 0, "the fit is on the exact gradient");
+    // (slow re-run, re-run on the exact gradient)
+    assert_eq!(announced(Fd, Some(0), true), (1, 0));
+    assert_eq!(announced(Fd, None, true), (0, 0), "a small model");
+    assert_eq!(announced(Fd, Some(0), false), (0, 1), "the leg takes the exact gradient");
+    assert_eq!(announced(Auto, Some(0), true), (0, 0), "the fit is on the exact gradient");
 }
 
 /// Each veto's warning names its own cause and not the other's, the verdict, and the way out.

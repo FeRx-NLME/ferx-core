@@ -6217,6 +6217,11 @@ pub fn arm_fd_lift(lifted: bool) -> FdLiftGuard {
     FdLiftGuard { prev: LOCAL_FD_LIFTED.replace(lifted) }
 }
 
+/// Whether this thread's scope lifts `gradient = fd`.
+pub fn fd_is_lifted() -> bool {
+    LOCAL_FD_LIFTED.get()
+}
+
 impl Drop for FdLiftGuard {
     fn drop(&mut self) {
         LOCAL_FD_LIFTED.set(self.prev);
