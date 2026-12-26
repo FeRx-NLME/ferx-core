@@ -2377,6 +2377,7 @@ pub ferx_model::types::ThetaTransform::Logit
 pub ferx_model::types::ThetaTransform::LogitProbability
 pub enum ferx_model::types::TrustRegionHessian
 pub ferx_model::types::TrustRegionHessian::Auto
+pub ferx_model::types::TrustRegionHessian::Bfgs
 pub ferx_model::types::TrustRegionHessian::Bhhh
 pub ferx_model::types::TrustRegionHessian::Exact
 pub enum ferx_model::types::TteRecurrence
