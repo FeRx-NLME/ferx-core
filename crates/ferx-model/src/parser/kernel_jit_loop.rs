@@ -217,10 +217,14 @@ impl LoopSpec {
 
 #[cfg(test)]
 impl LoopSpec {
-    /// Each method's step body (`[u, carried, t, dt] → carried`), for the lane-loop prototype's
-    /// measurements (#3080).
+    /// Each method's step bodies (`[u, carried, t, dt] → carried`): the plain one, then those of
+    /// [`MethodBodies::forced`].
     pub(super) fn step_programs(&self) -> Vec<(OdeMethod, Arc<ChunkProgram>)> {
-        self.bodies.methods.iter().map(|m| (m.method, m.step.prog.clone())).collect()
+        let of = |m: &MethodBodies| -> Vec<_> {
+            let all = std::iter::once(&m.step).chain(&m.forced);
+            all.map(|b| (m.method, b.prog.clone())).collect()
+        };
+        self.bodies.methods.iter().flat_map(of).collect()
     }
     /// The right-hand side body, `[u, t] → f(u, t)`.
     pub(super) fn rhs_program(&self) -> Arc<ChunkProgram> {

@@ -54,8 +54,6 @@ pub enum HostFn {
     Spectral,
     /// A partial-pivoted LU factorization of the values (`sens::linsolve::lu_factor_host`).
     LuFactor,
-    /// The same down the diagonal where the signs allow it (`sens::linsolve::lu_diagonal_host`).
-    LuDiagonal,
     /// `[a.rem_euclid(b), a.div_euclid(b)]` of the model language's `mod`: the value and the
     /// quotient its jet `a′ − q·b′` is built with.
     RemEuclid,
@@ -71,14 +69,13 @@ pub enum HostFn {
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 7] = [
+    pub(crate) const ALL: [HostFn; 6] = [
         HostFn::Spectral,
         HostFn::LuFactor,
         HostFn::RemEuclid,
         HostFn::WeibullShape,
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
-        HostFn::LuDiagonal,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
@@ -90,7 +87,6 @@ impl HostFn {
             HostFn::WeibullShape => 3,
             HostFn::FrechetShape => 4,
             HostFn::NakagamiShape => 5,
-            HostFn::LuDiagonal => 6,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
@@ -148,7 +144,6 @@ impl HostFn {
         match self {
             HostFn::Spectral => crate::ode::linear::spectral_analysis(args, out),
             HostFn::LuFactor => crate::sens::linsolve::lu_factor_host(args, out),
-            HostFn::LuDiagonal => crate::sens::linsolve::lu_diagonal_host(args, out),
             HostFn::RemEuclid => {
                 out.clear();
                 out.push(args[0].rem_euclid(args[1]));

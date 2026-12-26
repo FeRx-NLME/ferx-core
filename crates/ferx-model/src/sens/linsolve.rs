@@ -455,42 +455,6 @@ pub fn lu_factor_host(args: &[f64], out: &mut Vec<f64>) {
     out.extend_from_slice(&m);
 }
 
-/// The [`HostFn::LuDiagonal`](crate::sens::num::HostFn) analysis: [`lu_factor_host`]'s output,
-/// from an elimination down the diagonal where that is as stable as partial pivoting.
-///
-/// Off-diagonal entries `≤ 0` and pivots `> 0` make the matrix an M-matrix, and an elimination
-/// step keeps the signs (it takes products of two entries `≤ 0` off them). Some positive weights
-/// of the rows then make every column's diagonal outweigh the rest of it, so pivoting on the
-/// weighted rows swaps nothing. For a mass balance those weights are the volumes that turn
-/// concentrations into amounts, whatever units the model is written in. Any other matrix gets
-/// partial pivoting.
-pub fn lu_diagonal_host(args: &[f64], out: &mut Vec<f64>) {
-    let n = args[args.len() - 1] as usize;
-    let a = &args[..n * n];
-    let tol = 1e-12 * a.iter().fold(0.0_f64, |s, x| s.max(x.abs())).max(1.0);
-    let signs = (0..n * n).all(|x| x / n == x % n || a[x] <= 0.0);
-    let mut m = a.to_vec();
-    let stands = signs
-        && (0..n).all(|c| {
-            let regular = m[c * n + c] > tol;
-            for r in c + 1..n {
-                let f = m[r * n + c] / m[c * n + c];
-                m[r * n + c] = f;
-                for j in c + 1..n {
-                    m[r * n + j] -= f * m[c * n + j];
-                }
-            }
-            regular
-        });
-    if !stands {
-        return lu_factor_host(args, out);
-    }
-    out.clear();
-    out.push(1.0);
-    out.extend((0..n).map(|c| c as f64));
-    out.extend_from_slice(&m);
-}
-
 /// A recording type's factorization (#2786): the values factored at run time by a host call —
 /// pivoting and all, as [`lu_factor_body`] does, so the plan holds at every point but a
 /// singular one — kept in `piv` with the matrix itself for [`lu_solve_recorded`].
@@ -586,10 +550,10 @@ impl Drop for Pivoting {
 
 /// Whether the recorded solves of an `n × n` stepper matrix eliminate each block down its
 /// diagonal, in the order that fills in least ([`least_fill`]), and touch the entries that
-/// order can make nonzero only.
+/// order can make nonzero only: operations of the recording itself ([`factor_down`]).
 ///
 /// `W = I/(γh) − J` of a mass balance needs no swap at any `h`, in any order and in any units
-/// ([`lu_diagonal_host`]), so the pattern of its factors is the model's structure. Where another
+/// ([`factor_down`]), so the pattern of its factors is the model's structure. Where another
 /// model's pivot would move the factorization says so
 /// ([`LU_SWAPS`]) and the driver takes the step recorded with the swaps ([`Swaps::Blocks`]).
 fn down_the_diagonal(n: usize) -> bool {
@@ -756,8 +720,63 @@ fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<T> {
         args.extend(b.iter().map(|&j| a[i * n + j]));
     }
     args.push(T::from_f64(k as f64));
-    use crate::sens::num::HostFn;
-    T::host(if down_the_diagonal(n) { HostFn::LuDiagonal } else { HostFn::LuFactor }, &args)
+    T::host(crate::sens::num::HostFn::LuFactor, &args)
+}
+
+/// The factors (`k·k`) of the rows and columns `b` of the recorded matrix `a`, as values, from an
+/// elimination down the diagonal over the entries it can fill, and whether that is what partial
+/// pivoting gives or as stable: `1`, or [`LU_SWAPS`] and the identity.
+///
+/// Partial pivoting stays on the diagonal where every pivot is past its tolerance and no entry
+/// below it is larger. `signs` accepts a second case. Off-diagonal entries `≤ 0` and pivots `> 0`
+/// make the matrix an M-matrix, and an elimination step keeps the signs (it takes products of two
+/// entries `≤ 0` off them). Some positive weights of the rows then make every column's diagonal
+/// outweigh the rest of it, so pivoting on the weighted rows swaps nothing. For a mass balance
+/// those weights are the volumes that turn concentrations into amounts, whatever units the model
+/// is written in.
+fn factor_down<T: PkNum>(a: &[T], n: usize, b: &[usize], signs: bool) -> (T, Vec<T>) {
+    use crate::sens::num::BranchCmp::{Eq, Gt, Le};
+    let k = b.len();
+    let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+    let fill = filled(a, n, b);
+    let entry = |(r, c): (usize, usize)| match fill[r][c] {
+        true => a[b[r] * n + b[c]].value_only(),
+        false => zero,
+    };
+    let every = || (0..k).flat_map(|r| (0..k).map(move |c| (r, c)));
+    let mut m: Vec<T> = every().map(entry).collect();
+    let live = || every().filter(|&(r, c)| fill[r][c]);
+    let largest = live().fold(one, |s, (r, c)| {
+        let x = m[r * k + c].abs();
+        T::select_if(Gt, x, s, x, s)
+    });
+    let tol = T::from_f64(1e-12) * largest;
+    // `x cc y` on top of what held so far.
+    let and = |cc, x, y, held| T::select_if(cc, x, y, held, zero);
+    let mut mass = if signs { one } else { zero };
+    for (r, c) in live().filter(|&(r, c)| signs && r != c) {
+        mass = and(Le, m[r * k + c], zero, mass);
+    }
+    let mut pivots = one;
+    for c in 0..k {
+        let (p, size) = (m[c * k + c], m[c * k + c].abs());
+        mass = and(Gt, p, tol, mass);
+        pivots = and(Gt, size, tol, pivots);
+        for r in (c + 1..k).filter(|&r| fill[r][c]) {
+            pivots = and(Le, m[r * k + c].abs(), size, pivots);
+            let f = m[r * k + c] / p;
+            m[r * k + c] = f;
+            for j in (c + 1..k).filter(|&j| fill[c][j]) {
+                m[r * k + j] = m[r * k + j] - f * m[c * k + j];
+            }
+        }
+    }
+    let ok = T::select_if(Eq, mass, one, one, pivots);
+    for (r, c) in live() {
+        let id = if r == c { one } else { zero };
+        m[r * k + c] = T::select_if(Eq, ok, one, m[r * k + c], id).value_only();
+    }
+    (T::select_if(Eq, ok, one, one, T::from_f64(LU_SWAPS)).value_only(), m)
 }
 
 /// Keep block `b`'s factorization `out` ([`block_host`]) in `piv`'s block region: its LU at the
@@ -825,54 +844,52 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
         return T::from_f64(if lu_factor_in_place_g(m, piv, n) { 1.0 } else { 0.0 });
     }
     use crate::sens::num::BranchCmp::Eq;
-    let mut args = m[..n * n].to_vec();
-    args.push(T::from_f64(n as f64));
-    let out = T::host(crate::sens::num::HostFn::LuFactor, &args);
-    let ok = out[0];
-    let one = T::from_f64(1.0);
-    for i in 0..n {
-        piv[i] = T::select_if(Eq, ok, one, out[1 + i], T::from_f64(i as f64));
+    let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+    let number = |i: usize| T::from_f64(i as f64);
+    let id = |i: usize, n: usize| if i / n == i % n { one } else { zero };
+    let a = m[..n * n].to_vec();
+    piv[n + n * n..n + 2 * n * n].copy_from_slice(&a);
+    let mut ok;
+    if none_swapped(n) {
+        let lu;
+        (ok, lu) = factor_down(&a, n, &(0..n).collect::<Vec<_>>(), false);
+        (0..n).for_each(|i| piv[i] = number(i));
+        piv[n..n + n * n].copy_from_slice(&lu);
+    } else {
+        let mut args = a.clone();
+        args.push(number(n));
+        let out = T::host(crate::sens::num::HostFn::LuFactor, &args);
+        ok = out[0];
+        for i in 0..n {
+            piv[i] = T::select_if(Eq, ok, one, out[1 + i], number(i));
+        }
+        for i in 0..n * n {
+            piv[n + i] = T::select_if(Eq, ok, one, out[1 + n + i], id(i, n));
+        }
     }
-    for i in 0..n * n {
-        let id = T::from_f64(if i / n == i % n { 1.0 } else { 0.0 });
-        piv[n + i] = T::select_if(Eq, ok, one, out[1 + n + i], id);
-    }
-    piv[n + n * n..n + 2 * n * n].copy_from_slice(&m[..n * n]);
-    let blocks = scc_blocks(&m[..n * n], n);
+    let blocks = scc_blocks(&a, n);
     if blocks.len() <= 1 && !down_the_diagonal(n) {
         return ok;
     }
-    // Each block's factorization, the identity where `m` or the block is singular; the verdict
-    // is the matrix's and every block's.
-    let mut ok = ok;
-    if none_swapped(n) {
-        for c in 0..n {
-            let here = T::from_f64(c as f64);
-            ok = T::select_if(Eq, piv[c], here, ok, T::from_f64(LU_SWAPS));
-        }
-    }
+    // Each block's factorization, the identity where the block does not factor; the verdict is
+    // the matrix's and every block's, a singular matrix first.
     for b in &blocks {
         let k = b.len();
-        let out = block_host(&m[..n * n], n, b);
-        let (mut bok, mut bad) = (out[0], T::from_f64(0.0));
+        let mut out = vec![zero; 1 + k + k * k];
+        (0..k).for_each(|c| out[1 + c] = number(c));
         if down_the_diagonal(n) && k > 1 {
-            for c in 0..k {
-                bok = T::select_if(Eq, out[1 + c], T::from_f64(c as f64), bok, T::from_f64(0.0));
+            let (stands, lu) = factor_down(&a, n, b, true);
+            out[1 + k..].copy_from_slice(&lu);
+            ok = T::select_if(Eq, ok, one, stands, ok);
+        } else {
+            let host = block_host(&a, n, b);
+            for i in 1..out.len() {
+                let same = if i <= k { out[i] } else { id(i - 1 - k, k) };
+                out[i] = T::select_if(Eq, host[0], one, host[i], same);
             }
-            bad = T::select_if(Eq, ok, bad, bad, T::from_f64(LU_SWAPS));
+            ok = T::select_if(Eq, host[0], one, ok, zero);
         }
-        ok = T::select_if(Eq, bok, one, ok, bad);
-        let mut sel = vec![T::from_f64(0.0); 1 + k + k * k];
-        for c in 0..k {
-            sel[1 + c] = T::from_f64(c as f64);
-            for r in 0..k {
-                sel[1 + k + r * k + c] = T::from_f64(if r == c { 1.0 } else { 0.0 });
-            }
-        }
-        for i in 1..sel.len() {
-            sel[i] = T::select_if(Eq, bok, one, out[i], sel[i]);
-        }
-        store_block(piv, n, b, &sel);
+        store_block(piv, n, b, &out);
     }
     ok
 }
@@ -1176,11 +1193,12 @@ pub mod tests {
     }
 
     /// A mass balance swaps nothing in amounts or in concentrations, though partial pivoting
-    /// does swap in the latter; its factors solve it. A matrix of other signs, and a singular
-    /// one, get partial pivoting's own answer.
+    /// does swap in the latter; its factors solve it. Without the signs the verdict is partial
+    /// pivoting's: its factors to the bit where it swaps nothing, and otherwise, or for a singular
+    /// matrix, the step with swaps.
     ///
-    /// Mutations: the pivoted host alone -> the concentrations' rows swap; the sign test left
-    /// out -> the last matrix is taken down its diagonal.
+    /// Mutations: `mass` never accepted -> the concentrations' rows ask for swaps; the sign test
+    /// left out -> the last matrix is taken down its diagonal.
     #[test]
     fn a_mass_balance_needs_no_swap_in_any_units() {
         // Three organs of volume 60, 0.5 and 4 exchanging with one another; `1/(γh) = 0.2`.
@@ -1202,14 +1220,18 @@ pub mod tests {
             f(&[a, &[3.0]].concat(), &mut out);
             out
         };
+        let down = |a: &[f64], signs: bool| factor_down(a, 3, &[0, 1, 2], signs);
         for (unit, swaps) in [([1.0; 3], false), (v, true)] {
             let a = w(unit);
-            let (got, pivoted) = (run(&a, lu_diagonal_host), run(&a, lu_factor_host));
-            assert_eq!(got[..4], [1.0, 0.0, 1.0, 2.0]);
+            let ((ok, got), pivoted) = (down(&a, true), run(&a, lu_factor_host));
+            assert_eq!(ok, 1.0);
             assert_eq!(pivoted[1..4] != [0.0, 1.0, 2.0], swaps, "{unit:?}");
+            let (ok, plain) = down(&a, false);
+            assert_eq!(ok, if swaps { LU_SWAPS } else { 1.0 });
+            assert!(swaps || plain == pivoted[4..]);
             for i in 0..3 {
                 for j in 0..3 {
-                    let at = |r: usize, c: usize| got[4 + r * 3 + c];
+                    let at = |r: usize, c: usize| got[r * 3 + c];
                     let lu: f64 = (0..=i.min(j))
                         .map(|k| if k == i { at(k, j) } else { at(i, k) * at(k, j) })
                         .sum();
@@ -1218,10 +1240,11 @@ pub mod tests {
             }
         }
         let singular = [1.0, -1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        assert_eq!(run(&singular, lu_diagonal_host)[0], 0.0);
+        let id = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        assert_eq!(down(&singular, true), (LU_SWAPS, id.to_vec()));
         let other = [1.0, 0.2, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        assert_eq!(run(&other, lu_diagonal_host), run(&other, lu_factor_host));
-        assert_eq!(run(&other, lu_diagonal_host)[1], 1.0);
+        assert_eq!(down(&other, true).0, LU_SWAPS);
+        assert_eq!(run(&other, lu_factor_host)[1], 1.0);
     }
 
     /// The structural-zero skips in the factor and both substitutions are exact on a sparse
@@ -1641,9 +1664,9 @@ pub mod tests {
                 a[at] = x;
                 let (mut m, mut piv) = (a, vec![0.0; lu_piv_len::<f64>(3)]);
                 assert!(!lu_factor_in_place_g::<f64>(&mut m, &mut piv, 3), "{a:?}");
-                let mut out = Vec::new();
-                lu_diagonal_host(&a.iter().copied().chain([3.0]).collect::<Vec<_>>(), &mut out);
-                assert_eq!(out[0], 0.0, "{a:?}");
+                for signs in [false, true] {
+                    assert_eq!(factor_down(&a, 3, &[0, 1, 2], signs).0, LU_SWAPS, "{a:?}");
+                }
             }
             // A state alone in its row and column: no elimination meets the entry.
             let mut a = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
