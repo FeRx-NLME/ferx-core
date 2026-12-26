@@ -390,7 +390,9 @@ pub fn optimize_population(
     // the runtime log, rather than from a probe in `fit_inner`: only this scope knows
     // which evaluations ran, and the log is empty for every route that never reaches the
     // analytic branch — so no route gate is needed and none can go stale.
-    if let Some(w) = outer_fd_fallback_warning(population, &declines) {
+    let only_in_restart =
+        crate::types::GradientMethod::forced_fd(model) && options.agq_nodes().is_none();
+    if let Some(w) = outer_fd_fallback_warning_in(population, &declines, only_in_restart) {
         result.warnings.push(w);
     }
     result
@@ -6603,6 +6605,9 @@ thread_local! {
     /// dropped leg is followed by another whatever the last digits of the objective do.
     pub(crate) static UNPROFILED_VERIFY_DROP_LATER_LEGS: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test switch: the exact outer gradient comes back non-finite.
+    pub(crate) static EXACT_GRADIENT_NOT_FINITE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     /// Test switch: the points a leg formed a gradient at, in order. While it records, a leg's
     /// unformed count is the number of the gradient it was read from, and
     /// [`LEG_COUNT_AT_BEST`] pairs it with the last one at the leg's best point.
@@ -6677,6 +6682,13 @@ thread_local! {
     pub(crate) static COSTLY_RESTART_ABOVE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
 }
+
+/// The warning that a `gradient = fd` fit was re-run on the exact gradient (#3721): its
+/// estimates are no check of that gradient.
+const EXACT_RESTART_NOTE: &str =
+    "The optimizer's stop under `gradient = fd` was verified by a re-run on the exact analytic \
+     gradient, which may have moved the estimates. For a fit on finite differences only, set \
+     `reconverge_gradient_interval = 1` or use `optimizer = bobyqa`.";
 
 /// The warning that a stop on the fixed-EBE gradient was re-run on the reconverged one where
 /// that is slow, because the model has no exact one (#3721): above [`BOBYQA_MAX_DIM`](crate::types::BOBYQA_MAX_DIM) free
@@ -8259,15 +8271,18 @@ fn optimize_nlopt_attempt_probed(
         let cold_at_stop = std::cell::RefCell::new(None::<FinalInnerSolve>);
         // Set for the first leg of a pass ([`leg_pass_applies`]).
         let next_start = std::cell::Cell::new(LegStart::Incumbent);
-        let mut costly_checked = false;
+        let mut announced = false;
         let first_stop = std::cell::RefCell::new(None);
         let mut run_leg = |left: u32| {
             if plateau_tracker.lock().unwrap().2 == 0 {
                 return None;
             }
-            if !std::mem::replace(&mut costly_checked, true) {
-                let slow = serves_fixed_ebe_gradient(model, options) && leg_setup().pool.is_none();
-                let w = slow.then(|| costly_restart_warning(n_free)).flatten();
+            if !std::mem::replace(&mut announced, true) {
+                let w = match (serves_fixed_ebe_gradient(model, options), &leg_setup().pool) {
+                    (true, Some(_)) => Some(EXACT_RESTART_NOTE.to_string()),
+                    (true, None) => costly_restart_warning(n_free),
+                    (false, _) => None,
+                };
                 if let (true, Some(w)) = (verbose, &w) {
                     eprintln!("{w}");
                 }
@@ -11896,6 +11911,15 @@ impl OuterFdDeclineLog {
 pub(crate) fn outer_fd_fallback_warning(
     population: &Population, log: &OuterFdDeclineLog,
 ) -> Option<String> {
+    outer_fd_fallback_warning_in(population, log, false)
+}
+
+/// [`outer_fd_fallback_warning`], or with `only_in_restart` its wording for a fit whose own
+/// gradient was finite differences (`gradient = fd`): the log is a verification leg's
+/// ([`VerifyLegSetup`]), and the reported method is right about the search before it.
+fn outer_fd_fallback_warning_in(
+    population: &Population, log: &OuterFdDeclineLog, only_in_restart: bool,
+) -> Option<String> {
     let declined = log.declined_indices();
     if declined.is_empty() || log.all_declines_exact() {
         return None;
@@ -11954,11 +11978,21 @@ pub(crate) fn outer_fd_fallback_warning(
              nothing to the outer gradient there, at points the optimizer rejects anyway."
         ),
     };
+    let (during, method) = if only_in_restart {
+        (
+            "the re-run that verified the optimizer's stop",
+            "The search before it ran on finite differences, the reported outer gradient method.",
+        )
+    } else {
+        (
+            "this fit",
+            "The reported outer gradient method is the model-level route, not the per-subject one.",
+        )
+    };
     Some(format!(
         "{n_fd} of {n_total} subjects could not be given the exact analytic outer \
-         gradient at the EBE the optimizer held during this fit{example} ({why}) and \
-         {consequence} The reported outer gradient method is the model-level route, not \
-         the per-subject one.{skipped}",
+         gradient at the EBE the optimizer held during {during}{example} ({why}) and \
+         {consequence} {method}{skipped}",
         why = decline_causes_clause(log),
     ))
 }
@@ -12544,6 +12578,11 @@ fn population_gradient_with_agq_evaluation(
             }
             Some(g)
         };
+        #[cfg(test)]
+        let g = g.map(|g| match EXACT_GRADIENT_NOT_FINITE.with(|c| c.get()) {
+            true => vec![f64::NAN; g.len()],
+            false => g,
+        });
         if let Some(g) = g {
             // Always-on finiteness backstop: a non-finite analytic component (the
             // class PR #381 review finding #3 warns about — a degenerate acos /
@@ -12593,8 +12632,10 @@ fn population_gradient_with_agq_evaluation(
     // schedule (via `reconverge_this_eval`) opts a non-IOV fit into the
     // reconverged path (see focei-slsqp-fixed-ebe-gradient-bias). A TTE / discrete
     // model with η reconverges on every eval: its fixed-EBE score is biased, not just
-    // noisy, and stalls every gradient optimizer short of the optimum (#1778).
-    if force_reconverge || !fixed_ebe_gradient_allowed(model) {
+    // noisy, and stalls every gradient optimizer short of the optimum (#1778). A verification
+    // leg whose exact gradient was not finite reconverges too: the fixed-EBE gradient is the
+    // one it verifies a stop of (#3718).
+    if force_reconverge || !fixed_ebe_gradient_allowed(model) || crate::types::fd_is_lifted() {
         let d = reconverged_fd_difference(
             x,
             init_params,
