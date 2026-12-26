@@ -313,13 +313,13 @@ fn call_sites(code: &[Flat]) -> CallSites {
     sites
 }
 
-/// Per counted loop call (by the position of its `Loop` instruction) how many of its states
+/// Per counted loop call (by the position of its `Loop` instruction) which of its states
 /// have an adjoint that can be nonzero: a backward pass from the recording's outputs through
 /// every instruction and call, so a state whose value no later call or output can reach has
 /// none on any segment, not only the last.
 fn adjoint_needed(
     code: &[Flat], n_regs: usize, loops: &[CallKind], outs: &[u32], sites: &CallSites,
-) -> HashMap<usize, usize> {
+) -> HashMap<usize, Vec<bool>> {
     let mut need = vec![false; n_regs];
     for &o in outs {
         need[o as usize] = true;
@@ -353,7 +353,6 @@ fn adjoint_needed(
                 if spec.has_switches() && any {
                     st = vec![true; n];
                 }
-                found.insert(at, st.iter().filter(|&&x| x).count());
                 let mut mark = |a: usize| need[args[a] as usize] = true;
                 for i in (0..n).filter(|&i| st[i]) {
                     mark(i);
@@ -362,6 +361,7 @@ fn adjoint_needed(
                 if st.contains(&true) {
                     spec.span_captures().for_each(|c| mark(n + c));
                 }
+                found.insert(at, st);
             }
             // A call's arguments and outputs are handled at the call.
             Flat::LoopArg { .. } | Flat::LoopOut { .. } => {}
@@ -403,6 +403,35 @@ fn structure_key(
         }
     }
     h.finish()
+}
+
+/// The states from which no output of the recording is reached on any of its integrated
+/// segments: what nothing the plan returns depends on, so no derivative of theirs is used (an
+/// AUC kept for the output table). One set for the recording, so its segments share kernels.
+/// Empty where every state is read, or the segments have not the same states.
+pub(super) fn unread(code: &[Flat], n_regs: usize, loops: &[CallKind], outs: &[u32]) -> Vec<bool> {
+    if !loops.iter().any(|l| matches!(l, CallKind::Ode(_))) {
+        return Vec::new();
+    }
+    let sites = call_sites(code);
+    let needed = adjoint_needed(code, n_regs, loops, outs, &sites);
+    let ode = |at: usize| matches!(code[at], Flat::Loop { id } if matches!(loops[id as usize], CallKind::Ode(_)));
+    let mut read: Option<Vec<bool>> = None;
+    for at in sites.iter().map(|s| s.0).filter(|&at| ode(at)) {
+        match (needed.get(&at), &mut read) {
+            (Some(st), None) => read = Some(st.clone()),
+            (Some(st), Some(r)) if st.len() == r.len() => {
+                r.iter_mut().zip(st).for_each(|(r, &s)| *r |= s);
+            }
+            _ => return Vec::new(),
+        }
+    }
+    let unread: Vec<bool> = read.unwrap_or_default().iter().map(|r| !r).collect();
+    if unread.contains(&true) {
+        unread
+    } else {
+        Vec::new()
+    }
 }
 
 /// Count the lanes of `code`'s ODE calls and add them to the totals ([`counts`]), once per
@@ -486,7 +515,9 @@ pub(super) fn counts(
                             totals.dense2 += c.dense2 as u64;
                             totals.reach2 += c.reach2 as u64;
                             totals.adj_states += c.n as u64;
-                            totals.adj_needed += needed.get(&at).copied().unwrap_or(c.n) as u64;
+                            totals.adj_needed +=
+                                needed.get(&at).map_or(c.n, |st| st.iter().filter(|&&x| x).count())
+                                    as u64;
                             call = Some(c);
                         }
                         None => totals.skipped += 1,
@@ -630,7 +661,7 @@ pub fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{begin, end, PkNum, RecHooks, Recording, Tr};
+    use super::super::{begin, end, rec, PkNum, RecHooks, Recording, Tr};
     use super::*;
     use crate::ode::solver::{OdeAutoSwitchState, OdeSolverOptions};
 
@@ -872,6 +903,75 @@ mod tests {
                         assert!(dense.0[state][1] != 0.0 && dense.0[state].len() == l);
                     }
                     assert!(dense.0[2][2] != 0.0, "the last states carry η1");
+                }
+            }
+        }
+    }
+
+    /// [`coupled`]'s first three states and a fourth, `a' = u2 − 0.3·a`, that none of them reads,
+    /// over two segments with an in-step read-out each. The outputs are the three states at
+    /// both read-outs, and `a` too where `read`; `unread`: what the recording is told of it.
+    fn watched(
+        method: crate::ode::solver::OdeMethod, fast: f64, read: bool, unread: &[bool],
+    ) -> (Recording, Vec<bool>) {
+        FORCE.with(|f| f.set(true));
+        let _rec = begin();
+        rec(|r| r.unread = unread.to_vec());
+        let (e0, e1) = (Tr::eta(0, 0.1), Tr::eta(1, 0.1));
+        let k = |c: f64| Tr::from_f64(c);
+        let p = [k(0.5) * e1.exp()];
+        // `a` starts from an effect of its own too.
+        let mut u = vec![k(1.0) + k(0.2) * e0, k(0.0), k(0.0), k(0.4) * e1.exp()];
+        let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+            du[0] = -(k(0.5 * fast) * u[0]);
+            du[1] = k(0.5 * fast) * u[0] - k(0.5) * u[1] + k(0.2) * u[2];
+            du[2] = k(0.5) * u[1] - p[0] * u[2] / (k(1.0) + u[2]) - k(0.2) * u[2];
+            du[3] = u[2] - k(0.3) * u[3] * u[3];
+        };
+        let opts = OdeSolverOptions { reltol: 1e-6, abstol: 1e-9, method, ..Default::default() };
+        let mut auto = OdeAutoSwitchState::default();
+        let mut y: Vec<u32> = Vec::new();
+        for s in 0..2 {
+            let span = (4.0 * s as f64, 4.0 * (s + 1) as f64);
+            let mid = [span.0 + 1.3];
+            let (hard, soft) =
+                Tr::ode_segment(&rhs, &u, span, &p, &[span.1], &mid, &opts, &mut auto)
+                    .expect("records as a loop call");
+            u = hard[0].u.clone();
+            let n = if read { 4 } else { 3 };
+            y.extend(soft[0].u[..n].iter().chain(&u[..n]).map(|x| x.reg()));
+        }
+        let found = rec(|r| super::unread(&r.code, r.n_regs as usize, &r.loops, &y));
+        (end(Some(y)).expect("records"), found)
+    }
+
+    /// A state no output is reached from is found unread, on both segments, and its segments keep
+    /// no derivative of it: it carries no direction, though its initial value has one; the
+    /// others' lanes and gradients, in-step read-outs included, are bit for bit those of the
+    /// recording that keeps every derivative, under every stepper, at both orders; and a state
+    /// that is read is not found. Mutations in `Staged::without`: a carried number of a read
+    /// state stopped (the in-step read-out's left out, the forced steps' reads left out), the
+    /// fixed point ended after one turn.
+    #[test]
+    fn an_unread_state_keeps_its_value_alone() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let last = [false, false, false, true];
+        for m in METHODS {
+            for fast in [1.0, 300.0] {
+                assert!(watched(m, fast, true, &[]).1.is_empty(), "{m:?}: every state is read");
+                for lay in [first, Layout { m: 3, ..first }] {
+                    let (whole, found) = watched(m, fast, false, &[]);
+                    assert_eq!(found, last, "{m:?} fast {fast}");
+                    assert!(!dirs_of(&whole, 2)[3].is_empty(), "it has directions of its own");
+                    let (told, found) = watched(m, fast, false, &last);
+                    assert_eq!(found, last, "{m:?}: found again when told");
+                    let dirs = dirs_of(&told, 2);
+                    assert!(dirs[3].is_empty() && dirs[..3] == dirs_of(&whole, 2)[..3], "{dirs:?}");
+                    let (a, b) = (lanes_and_grads(whole, lay, 2), lanes_and_grads(told, lay, 2));
+                    let finite = |v: &[Vec<f64>]| v.iter().flatten().all(|x| x.is_finite());
+                    assert!(finite(&a.0) && finite(&a.1), "{m:?} fast {fast}");
+                    assert_eq!(a, b, "{m:?} fast {fast} {lay:?}");
                 }
             }
         }

@@ -1338,8 +1338,11 @@ pub fn run_imp(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     warm_etas: Option<&[DVector<f64>]>, options: &FitOptions,
 ) -> Result<OuterResult, String> {
-    let _prints =
-        crate::parser::model_parser::rhs_regcode::kernel_jit::register(model, &population.subjects);
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register_held(
+        model,
+        &population.subjects,
+        &init_params.theta_fixed,
+    );
     let result = run_imp_stage(model, population, init_params, warm_etas, options)?;
     Ok(apply_settling_verdict(result, model, population, options, EstimationMethod::Imp))
 }

@@ -2340,8 +2340,8 @@ pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
     ))
 }
 
-/// The reverse of the forward `f` differentiated along one direction, for a multi-seed call
-/// whose adjoint seed every seed shares (#2980): `tangent(reverse(f), 1)`, its arguments
+/// The reverse `rev` of the forward `f` differentiated along one direction, for a multi-seed call
+/// whose adjoint seed every seed shares (#2980): `tangent(rev, 1)`, its arguments
 /// placed on a doubled slot table — the call's entries, then the same entries a plan's slot
 /// count on — so the shared buffer is `[values | adjoints]` and each seed's
 /// `[values' tangents | adjoints' tangents]`, through the arguments a kernel already binds
@@ -2351,7 +2351,7 @@ pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
 /// function, its prefix, and the entry count `k` the table's second half starts at: a caller
 /// builds the doubled table from the first `k` entries ([`super::kernel_jit`]).
 pub(super) fn tangent_reverse_rows(
-    f: &Func, n_in: usize, l: usize,
+    f: &Func, rev: Func, n_in: usize, l: usize,
 ) -> Option<(Func, usize, usize)> {
     let n = f.n_args;
     if n != 4 {
@@ -2366,7 +2366,7 @@ pub(super) fn tangent_reverse_rows(
         })
         .max()
         .unwrap_or(0);
-    let (mut g, _) = tangent(&reverse(f), 1, 0, |_, _| false);
+    let (mut g, _) = tangent(&rev, 1, 0, |_, _| false);
     g.n_args = n;
     g.live = Vec::new();
     // Entry `e`'s copy in the table's second half.

@@ -42,9 +42,8 @@ pub struct LoopBody {
     /// The carried numbers whose adjoints start at the body's reverse.
     fresh: Vec<std::ops::Range<usize>>,
     /// Per output the inputs (variables, then captures, as a bitset over the body's inputs) its
-    /// value can depend on: the body's structural Jacobian, for the counts diagnostic
-    /// (`reach::out_deps`). Recorded for the right-hand side alone, and only while the
-    /// diagnostic is on; empty otherwise.
+    /// value can depend on: the body's structural Jacobian (`reach::out_deps`). Kept for the
+    /// right-hand side alone; empty otherwise.
     deps: Box<[Box<[u64]>]>,
 }
 
@@ -168,9 +167,8 @@ impl Basis {
 pub(super) type RhsStructure = (Vec<Vec<usize>>, Vec<Vec<usize>>);
 
 impl LoopSpec {
-    /// The right-hand side's structure for the counts diagnostic: the states each state's
-    /// derivative depends on, and the captures it depends on (indices into the call's captures).
-    /// `None` unless the diagnostic is on.
+    /// The right-hand side's structure: the states each state's derivative depends on, and the
+    /// captures it depends on (indices into the call's captures).
     pub(super) fn rhs_structure(&self) -> Option<RhsStructure> {
         let b = &self.rhs;
         if b.deps.len() < self.n {
@@ -382,10 +380,9 @@ fn record_body(
     record_body_g(vals, caps, f, false)
 }
 
-/// `record_body`, keeping the body's structure (`LoopBody::deps`) when `deps` and the
-/// counts diagnostic is on.
+/// `record_body`, keeping the body's structure (`LoopBody::deps`) when `keep_deps`.
 fn record_body_g(
-    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>, deps: bool,
+    vals: &[f64], caps: &mut Vec<u32>, f: impl FnOnce(&[Tr]) -> Vec<Tr>, keep_deps: bool,
 ) -> (Pending, Vec<f64>) {
     let (start_code, start_reg, outer_guard, outer_guarded) =
         rec(|r| (r.code.len(), r.n_regs, r.guard.take(), std::mem::take(&mut r.guarded)));
@@ -454,7 +451,6 @@ fn record_body_g(
         outs_r.push(g as u32);
     }
     let reach = super::reach::out_deps(&body, &ins, &outs_r[..n_out]);
-    let keep_deps = deps && super::reach::enabled();
     (
         Pending {
             body,
@@ -501,7 +497,7 @@ struct Pending {
     outs: Vec<u32>,
     /// Per output the inputs it structurally depends on (`reach::out_deps`).
     reach: Box<[Box<[u64]>]>,
-    /// Keep `reach` in the built body (the counts diagnostic).
+    /// Keep `reach` in the built body.
     keep_deps: bool,
 }
 
@@ -581,13 +577,29 @@ impl Pending {
         self.ins[..self.n_vars].iter().map(|r| need.contains(r)).collect()
     }
 
-    /// The body with the outputs `keep` alone, those not in `jets` as values only.
-    fn keeping(mut self, keep: impl Fn(usize) -> bool, jets: impl Fn(usize) -> bool) -> Pending {
-        let mut next = (self.body.iter().filter_map(def))
+    /// The first register the body does not use.
+    fn next_reg(&self) -> u32 {
+        (self.body.iter().filter_map(def))
             .chain(self.ins.iter().copied())
             .chain(self.outs_r.iter().copied())
             .max()
-            .map_or(0, |r| r + 1);
+            .map_or(0, |r| r + 1)
+    }
+
+    /// The body with the outputs `stop` as values only, which so depend on nothing.
+    fn stopping(mut self, stop: impl Fn(usize) -> bool) -> Pending {
+        let first = self.next_reg();
+        for (k, d) in (0..self.n_out).filter(|&k| stop(k)).zip(first..) {
+            self.body.push(Flat::Unary { d, op: super::Unary::StopGrad, a: self.outs_r[k] });
+            self.outs_r[k] = d;
+            self.reach[k].fill(0);
+        }
+        self
+    }
+
+    /// The body with the outputs `keep` alone, those not in `jets` as values only.
+    fn keeping(mut self, keep: impl Fn(usize) -> bool, jets: impl Fn(usize) -> bool) -> Pending {
+        let mut next = self.next_reg();
         let guard = self.outs_r.split_off(self.n_out);
         let mut regs = Vec::new();
         for &k in self.outs.iter().filter(|&&k| keep(k as usize)) {
@@ -684,6 +696,49 @@ impl Staged {
             }
         }
         out
+    }
+
+    /// The bodies with values alone wherever only the states `unread` (`reach::unread`) come
+    /// from it: their new values, the carried numbers no other state's is computed from, and the
+    /// read-outs between steps (`dense`). The steps are the same ones, which the values decide.
+    fn without(self, unread: &[bool], dense: bool) -> Staged {
+        let (n, c) = (unread.len(), self.c);
+        let extension = self.cl.reads(n, c).1;
+        let or = |a: &mut [bool], b: &[bool]| a.iter_mut().zip(b).for_each(|(a, &b)| *a |= b);
+        let mut accepted = vec![false; c];
+        loop {
+            let mut stepped =
+                self.accept.reads(|k| if k < c { accepted[k] } else { !unread[k - c] });
+            // The extension's blocks are states'.
+            for j in (0..c).filter(|&j| dense && extension[j]) {
+                stepped[j] |= !unread[j % n];
+            }
+            let mut step = vec![false; c];
+            for b in self.forced.iter().chain([&self.step]) {
+                or(&mut step, &b.reads(|k| stepped[k])[n..n + c]);
+            }
+            let start = self.start.reads(|k| step[k])[n..n + c].to_vec();
+            let next = if self.cl.start_kept_on_accept() { &step } else { &start };
+            if *next == accepted {
+                let stop = |b: Pending| b.stopping(|k| !stepped[k]);
+                return Staged {
+                    start: self.start.stopping(|k| !step[k]),
+                    step: stop(self.step),
+                    accept: self.accept.stopping(
+                        |k| {
+                            if k < c {
+                                !accepted[k]
+                            } else {
+                                unread[k - c]
+                            }
+                        },
+                    ),
+                    forced: self.forced.into_iter().map(stop).collect(),
+                    ..self
+                };
+            }
+            or(&mut accepted, next);
+        }
     }
 }
 
@@ -982,6 +1037,20 @@ pub(super) fn record_segment(
             }
         }
     }
+    // The states nothing the plan returns depends on keep their values alone. A sub-plan
+    // returns every state.
+    let unread = rec(|r| if r.sub_vars.is_empty() { r.unread.clone() } else { Vec::new() });
+    let unread = if unread.len() == n { unread } else { vec![false; n] };
+    let (rhs_d, jumps_p, staged) = if unread.contains(&true) {
+        let dense = !interp_at.is_empty();
+        (
+            rhs_p.clone().stopping(|k| unread[k]),
+            jumps_p.into_iter().map(|j| j.stopping(|k| unread[k])).collect(),
+            staged.into_iter().map(|s| s.without(&unread, dense)).collect(),
+        )
+    } else {
+        (rhs_p.clone(), jumps_p, staged)
+    };
     let end_save = span_caps[1].is_some() && saveat.last() == Some(&t_span.1);
     let own_auto = auto.is_of_one_solve().then_some(*auto);
     // A moving end shifts every state, by the directions it carries.
@@ -992,7 +1061,10 @@ pub(super) fn record_segment(
         .flat_map(|(a, b)| [a, b])
         .filter(|x| x.dep)
         .fold(DirMask::NONE, |m, x| m | masks.get(x.r as usize).unwrap_or(&DirMask::NONE));
-    let u_in: Vec<DirMask> = u0.iter().map(|x| masks[x.r as usize].clone() | &span_dirs).collect();
+    let of_state = |i: usize, m: DirMask| if unread[i] { DirMask::NONE } else { m };
+    let u_in: Vec<DirMask> = (u0.iter().enumerate())
+        .map(|(i, x)| of_state(i, masks[x.r as usize].clone() | &span_dirs))
+        .collect();
     // `dirs`: per capture its directions, and the one it is itself.
     let build = |u_in: Vec<DirMask>, dirs: Vec<(DirMask, u16)>, basis: Option<Basis>| {
         let caps_r = caps.clone();
@@ -1000,7 +1072,7 @@ pub(super) fn record_segment(
             let at = caps_r.iter().position(|&c| c == r);
             at.map_or((DirMask::NONE, u16::MAX), |c| dirs[c].clone())
         };
-        let reached = StateLanes::reach(&rhs_p, &jumps_p, &staged, u_in, &of);
+        let reached = StateLanes::reach(&rhs_d, &jumps_p, &staged, u_in, &of);
         let lanes = if super::reach::pruning() { reached } else { StateLanes::dense(n, &staged) };
         let state_dirs = lanes.u.clone();
         // Run on values alone: one program, whatever the directions.
@@ -1046,11 +1118,11 @@ pub(super) fn record_segment(
     let all = of_input.iter().fold(DirMask::NONE, |a, m| a | m);
     let basis = (own.len() < live(&all).len()).then(|| {
         let dir = |i: usize| own.iter().position(|&x| x == i);
-        let mask = |i: usize| dir(i).map_or(DirMask::NONE, DirMask::eta);
+        let mask = |i: usize| dir(i).map_or(DirMask::NONE, |d| of_input[i].along(d));
         let dirs =
             (n..n + caps.len()).map(|i| (mask(i), dir(i).map_or(u16::MAX, |b| b as u16))).collect();
         Basis {
-            spec: build((0..n).map(mask).collect(), dirs, None),
+            spec: build((0..n).map(|i| of_state(i, mask(i))).collect(), dirs, None),
             live: own.iter().map(|&i| live(&of_input[i])).collect(),
             inputs: own.clone(),
             n_eta,

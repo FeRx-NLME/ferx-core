@@ -6619,3 +6619,427 @@ fn an_ss_infusion_longer_than_its_interval_under_a_lag_matches_reconverged_fd() 
         }
     }
 }
+
+// ---- what a reverse is not asked for: held θ, and states nothing reads --------------------
+
+/// One place a θ enters by: the model, its subject, and the θ that enters there alone.
+struct Place {
+    label: &'static str,
+    src: String,
+    doses: Vec<DoseEvent>,
+    live: &'static str,
+}
+
+/// A drug amount, a response it drives, a response of its own with the only random effect, and
+/// `auc`, which nothing reads. Every θ but `TVKOWN` so reaches the predictions beside no effect,
+/// where a dropped edge cannot hide behind an effect that takes the same path.
+fn place_src(theta: &str, indiv: &str, structure: &str) -> String {
+    let own = |name: &str, line: &str| {
+        let given = indiv.contains(&format!("  {name} ="));
+        if given {
+            String::new()
+        } else {
+            line.to_string()
+        }
+    };
+    format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVKIN(2.0, 0.01, 50.0)\n  theta TVKOUT(0.4, 0.01, 5.0)\n  \
+         theta TVKOWN(0.5, 0.01, 5.0)\n{theta}  omega ETA ~ 0.09\n  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n{}  V = TVV\n  KIN = TVKIN\n  \
+         KOUT = TVKOUT\n{}{indiv}[structural_model]\n  \
+         ode(states=[central, resp, own, auc])\n[odes]\n{structure}  \
+         d/dt(central) = -CL/V * central\n  \
+         d/dt(resp) = KIN - KOUT * (1 + central/V) * resp\n  \
+         d/dt(own) = 1 - KOWN * own * own\n  d/dt(auc) = central/V - 0.02 * auc * auc\n\
+         [scaling]\n  y = resp + central/V + own\n[error_model]\n  \
+         DV ~ proportional(PROP_ERR)\n",
+        own("CL", "  CL = TVCL\n"),
+        own("KOWN", "  KOWN = TVKOWN * exp(ETA)\n"),
+    )
+}
+
+/// The places a θ can enter by, each beside no random effect.
+fn places() -> Vec<Place> {
+    let bolus = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let two = || vec![bolus(0.0), bolus(8.0)];
+    let modeled = |m: RateMode| {
+        vec![
+            DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, m),
+            DoseEvent::modeled(8.0, 100.0, 1, false, 0.0, m),
+        ]
+    };
+    let place = |label, src, doses, live| Place { label, src, doses, live };
+    let plain = || place_src("", "", "");
+    let init =
+        |structure: &str| place_src("  theta TVA0(20.0, 1.0, 100.0)\n", "  A0 = TVA0\n", structure);
+    vec![
+        place("right-hand side", plain(), two(), "TVCL"),
+        place(
+            "bioavailability",
+            place_src("  theta TVF(0.8, 0.1, 5.0)\n", "  F1 = TVF\n", ""),
+            two(),
+            "TVF",
+        ),
+        place(
+            "lag",
+            place_src("  theta TVL(0.5, 0.01, 5.0)\n", "  LAGTIME = TVL\n", ""),
+            two(),
+            "TVL",
+        ),
+        place(
+            "duration",
+            place_src("  theta TVD(2.0, 0.1, 9.0)\n", "  D1 = TVD\n", ""),
+            modeled(RateMode::ModeledDuration),
+            "TVD",
+        ),
+        place(
+            "rate",
+            place_src("  theta TVR(40.0, 1.0, 900.0)\n", "  R1 = TVR\n", ""),
+            modeled(RateMode::ModeledRate),
+            "TVR",
+        ),
+        place("init", init("  init(central) = A0\n"), two(), "TVA0"),
+        place("reset", init("  init(central) = A0\n"), two(), "TVA0"),
+        place(
+            "steady state",
+            plain(),
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0), bolus(8.0)],
+            "TVCL",
+        ),
+        place(
+            "absorption",
+            place_src("  theta TVKA(0.7, 0.01, 9.0)\n", "  KA = TVKA\n", "")
+                .replace("d/dt(central) = ", "d/dt(central) = first_order(ka=KA) "),
+            two(),
+            "TVKA",
+        ),
+        place(
+            "scaling",
+            place_src("  theta TVS(1.5, 0.1, 9.0)\n", "  SC = TVS\n", "")
+                .replace("y = resp", "y = SC * resp"),
+            two(),
+            "TVS",
+        ),
+        place(
+            "error model",
+            place_src("  theta TVM(1.5, 0.1, 9.0)\n", "", "").replace(
+                "proportional(PROP_ERR)",
+                "proportional(PROP_ERR * (if (TIME > 5.0) TVM else 1.0))",
+            ),
+            two(),
+            "TVM",
+        ),
+        place(
+            "covariate",
+            place_src("  theta TVW(0.75, 0.01, 2.0)\n", "  CL = TVCL * (WT/70)^TVW\n", "")
+                + "[covariates]\n  WT continuous\n",
+            two(),
+            "TVW",
+        ),
+        place(
+            "occasion",
+            plain()
+                .replace("  omega ETA ~ 0.09\n", "  omega ETA ~ 0.09\n  kappa KAP ~ 0.04\n")
+                .replace("exp(ETA)", "exp(ETA + KAP)")
+                + "[fit_options]\n  iov_column = OCC\n",
+            two(),
+            "TVCL",
+        ),
+        place(
+            "switch",
+            place_src("  theta TVT(1.6, 0.1, 9.0)\n", "  THR = TVT\n", "").replace(
+                "KOUT * (1 + central/V) * resp",
+                "(if (central/V > THR) 2 * KOUT else KOUT) * resp",
+            ),
+            two(),
+            "TVT",
+        ),
+        place("stiff", plain() + "[fit_options]\n  ode_method = rodas5p\n", two(), "TVCL"),
+    ]
+}
+
+/// The place's model and subject.
+fn placed(p: &Place, src: &str) -> (CompiledModel, Subject) {
+    let m = tight(parse_model_string(src).unwrap_or_else(|e| panic!("{}: {e}\n{src}", p.label)));
+    let times = [1.0, 3.0, 6.0, 7.5, 9.0, 12.0, 14.0, 20.0];
+    let mut s = subject_shell(p.doses.clone(), &times);
+    s.observations = (0..times.len()).map(|j| 3.0 + 0.4 * (1.3 * j as f64).sin()).collect();
+    if p.label == "reset" {
+        s.reset_times = vec![7.0];
+    }
+    if p.label == "covariate" {
+        let wt = |t: f64| HashMap::from([("WT".to_string(), if t > 7.0 { 95.0 } else { 60.0 })]);
+        s.covariates = wt(0.0);
+        s.dose_covariates = s.doses.iter().map(|d| wt(d.time)).collect();
+        s.obs_covariates = times.iter().map(|&t| wt(t)).collect();
+    }
+    if m.n_kappa > 0 {
+        s.occasions = times.iter().map(|&t| 1 + u32::from(t > 7.9)).collect();
+        s.dose_occasions = vec![1, 2];
+    }
+    (m, s)
+}
+
+/// What production takes from the reverses at an η off the mode: the packed gradient of FOCEI
+/// and of FOCE, and the covariance step's gradient and Hessian block along `axes`.
+fn from_reverses(m: &CompiledModel, s: &Subject, axes: &[usize], label: &str) -> [Vec<f64>; 3] {
+    reverses_at(m, s, &m.default_params, axes, label)
+}
+
+/// [`from_reverses`] for the template `p`.
+fn reverses_at(
+    m: &CompiledModel, s: &Subject, p: &ModelParameters, axes: &[usize], label: &str,
+) -> [Vec<f64>; 3] {
+    let x = pack_params(p);
+    let eta = probe_eta(m.n_eta + 2 * m.n_kappa);
+    let grad = |inter: bool| {
+        subject_adjoint_packed_gradient(m, s, p, &x, &eta, inter)
+            .unwrap_or_else(|| panic!("{label}: the gradient is served"))
+    };
+    let pt = PackedPoint::new(p, &x).expect("in range");
+    let (mut g, h) =
+        subject_adjoint_cov_block_with_gradient_at(m, s, &pt, &eta, Objective::Focei, axes)
+            .unwrap_or_else(|| panic!("{label}: the Hessian block is served"));
+    g.extend(h.iter());
+    let at = |g: Vec<f64>| axes.iter().map(|&i| g[i]).collect::<Vec<_>>();
+    [at(grad(true)), at(grad(false)), g]
+}
+
+/// The bytes the subject's plan keeps for its reverse.
+fn kept_bytes(m: &CompiledModel, s: &Subject) -> usize {
+    let theta = &m.default_params.theta;
+    let eta = probe_eta(m.n_eta + 2 * m.n_kappa);
+    let (rec, _, axes, lay) = resolve(m, s, theta, &eta, None).expect("resolves");
+    let f64s = crate::sens::num::vm::Layout::F64;
+    let (_, _, fwd) =
+        plan_forward_in(rec, s, lay.as_deref(), theta, None, &axes, f64s).expect("a plan");
+    fwd.tape_bytes()
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    assert!(v.iter().all(|x| x.is_finite()), "{v:?}");
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// A fit that holds θ (FIX) gets, for everything it estimates, the gradient and Hessian block of
+/// one that holds none, bit for bit, wherever the θ enters: with all but the θ of the place held
+/// (which then reaches the likelihood by that path alone), with the θ of the place held, and with
+/// every θ held. And it keeps less for its reverse. Mutations, each dropping the wanted mark on
+/// one edge: a segment's initial state, its captures, its outputs, its jumps (switch), a
+/// sub-plan's slots (steady state), an instruction's second operand.
+#[test]
+fn held_theta_leave_every_other_adjoint_bit_for_bit() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let infused = |t: f64| DoseEvent::new(t, 100.0, 1, 50.0, false, 0.0);
+    let pk = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+              theta TVX(0.8, 0.01, 5.0)\n  omega ETA ~ 0.09\n  sigma S ~ 0.1 (sd)\n\
+              [individual_parameters]\n  CL = TVCL\n  V = TVV * exp(ETA)\n";
+    let diffusion = Place {
+        label: "diffusion",
+        src: format!(
+            "{pk}  F1 = TVX\n[structural_model]\n  ode(obs_cmt=central, states=[central])\n\
+             [odes]\n  d/dt(central) = -CL/V * central\n[diffusion]\n  central ~ 0.3\n\
+             [error_model]\n  DV ~ additive(S)\n"
+        ),
+        doses: vec![infused(0.0), infused(8.0)],
+        live: "TVX",
+    };
+    let closed_form = Place {
+        label: "closed form",
+        src: format!(
+            "{pk}  KA = TVX\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+             [error_model]\n  DV ~ proportional(S)\n"
+        ),
+        doses: places().remove(0).doses,
+        live: "TVX",
+    };
+    for p in places().into_iter().chain([diffusion, closed_form]) {
+        // Of the ODE plans, whose predictions some of the states reach by no random effect.
+        let plan_bytes = |m: &CompiledModel, s: &Subject| match p.label {
+            "diffusion" | "closed form" => 0,
+            _ => kept_bytes(m, s),
+        };
+        let (m, s) = placed(&p, &p.src);
+        let one = std::slice::from_ref(&s);
+        let names = &m.default_params.theta_names;
+        let n = names.len();
+        let at = names.iter().position(|t| t == p.live).expect("the place's θ");
+        let n_x = pack_params(&m.default_params).len();
+        let sets: [(&str, Vec<bool>); 3] = [
+            ("the others", (0..n).map(|i| i != at).collect()),
+            ("this one", (0..n).map(|i| i == at).collect()),
+            ("every one", vec![true; n]),
+        ];
+        // Variances and residual errors that are FIX as well: no adjoint of theirs is a plan's.
+        let mut fixed = m.default_params.clone();
+        fixed.omega_fixed.fill(true);
+        fixed.sigma_fixed.fill(true);
+        for (which, held) in sets {
+            let label = format!("{}, {which} held", p.label);
+            let axes: Vec<usize> = (0..n_x).filter(|&i| i >= n || !held[i]).collect();
+            let (all, full) = {
+                let _fit = kj::register(&m, one);
+                (from_reverses(&m, &s, &axes, &label), plan_bytes(&m, &s))
+            };
+            let (some, own) = {
+                let _fit = kj::register_held(&m, one, &held);
+                (reverses_at(&m, &s, &fixed, &axes, &label), plan_bytes(&m, &s))
+            };
+            for (what, (a, b)) in ["FOCEI", "FOCE", "Hessian"].iter().zip(all.iter().zip(&some)) {
+                assert_eq!(bits(a), bits(b), "{label}, {what}: {a:?} against {b:?}");
+            }
+            if !held[at] {
+                assert!(all[0][0].abs() > 1e-9, "{label}: the θ moves the objective");
+            }
+            assert!(own <= full, "{label}: kept {own} of {full}");
+            if which == "every one" && full > 0 {
+                assert!(own < full, "{label}: kept {own} of {full}");
+            }
+        }
+    }
+}
+
+/// The same for a mixture's class, whose individual parameters read a θ of their own: per class,
+/// the plan's reverse with one class's `CL` held.
+#[test]
+fn a_held_theta_of_one_mixture_class_leaves_the_others() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let src = place_src(
+        "  theta TVCL2(9.0, 0.1, 100.0)\n  theta P1(0.4, 0.01, 0.99)\n",
+        "  CL = if (MIXNUM == 1) TVCL else TVCL2\n",
+        "",
+    )
+    .replace(
+        "[individual_parameters]\n",
+        "[mixture]\n  nsub = 2\n  p(1) = P1\n[individual_parameters]\n",
+    );
+    let place = Place { label: "mixture", src, doses: places().remove(0).doses, live: "TVCL" };
+    let (m, s) = placed(&place, &place.src);
+    let theta = &m.default_params.theta;
+    let n = theta.len();
+    let eta = probe_eta(m.n_eta);
+    let l0 = crate::sens::num::vm::Layout::F64;
+    let reverse = |cls: usize| {
+        let _class = crate::parser::model_parser::MixtureClassGuard::enter(cls);
+        let (plan, f, fwd) = plan_forward_in(&m, &s, None, theta, None, &eta, l0).expect("a plan");
+        let (mut u, mut th) = (vec![0.0; eta.len()], vec![0.0; n]);
+        assert!(plan.reverse_from(&fwd, l0, 1, &mut u, &mut th, &vec![1.0; f.len()]));
+        (u, th)
+    };
+    let one = std::slice::from_ref(&s);
+    let names = &m.default_params.theta_names;
+    for (cls, own) in [(1, "TVCL"), (2, "TVCL2")] {
+        let (u, th) = {
+            let _fit = kj::register(&m, one);
+            reverse(cls)
+        };
+        for held in ["TVCL", "TVCL2"] {
+            let flags: Vec<bool> = names.iter().map(|t| t == held).collect();
+            let _fit = kj::register_held(&m, one, &flags);
+            let (hu, hth) = reverse(cls);
+            assert_eq!(bits(&u), bits(&hu), "class {cls}, {held} held");
+            for i in 0..n {
+                if !flags[i] {
+                    assert_eq!(th[i].to_bits(), hth[i].to_bits(), "{cls}, {held}: {}", names[i]);
+                }
+                assert_eq!(
+                    th[i] != 0.0,
+                    names[i] == own || !names[i].starts_with("TVCL") && names[i] != "P1"
+                );
+            }
+        }
+    }
+}
+
+/// Two fits of one model and subject at a time, which hold different θ: each gets its own
+/// gradient, whichever asks, on a thread that serves both in turn; and a computation inside a fit
+/// that holds none of its θ does not join it. Mutations: the held θ left out of the plan's key's
+/// scope (`joins` on the fit alone), and the thread's last plan kept without its fit
+/// (`HotKey::fit`).
+#[test]
+fn two_fits_that_hold_other_theta_do_not_share_plans() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let p = places().remove(0);
+    let (m, s) = placed(&p, &p.src);
+    let one = std::slice::from_ref(&s);
+    let n = m.default_params.theta.len();
+    let (x, eta) = (pack_params(&m.default_params), probe_eta(m.n_eta));
+    let grad = || {
+        subject_adjoint_packed_gradient(&m, &s, &m.default_params, &x, &eta, true).expect("served")
+    };
+    let all = {
+        let _fit = kj::register(&m, one);
+        grad()
+    };
+    let flags = |k: usize| (0..n).map(|i| i == k).collect::<Vec<_>>();
+    let _a = kj::register_held(&m, one, &flags(0));
+    let a = kj::current_fit();
+    let _b = kj::register_held(&m, one, &flags(1));
+    let b = kj::current_fit();
+    assert_ne!(a, b, "another set of held θ is another fit");
+    for _ in 0..2 {
+        for (fit, held) in [(a, 0), (b, 1)] {
+            let g = kj::in_fit(fit, grad);
+            for i in (0..n).filter(|&i| i != held) {
+                assert_eq!(g[i].to_bits(), all[i].to_bits(), "fit holding {held}: θ[{i}]");
+            }
+        }
+    }
+    let _none = kj::register(&m, one);
+    assert_eq!(bits(&grad()), bits(&all), "inside a fit, holding none");
+}
+
+/// A state no prediction is reached from keeps its value and nothing else: the gradients and the
+/// Hessian are, bit for bit, those of the same model with `1e-200 * auc` added to its readout,
+/// which rounds away: the state is read and every derivative of it is taken; wherever a θ enters, and where the
+/// state is read after all, by one path only (another endpoint's early record, the derivative of
+/// a state that is read, a switch), nothing is dropped. Mutations: a state read only in an earlier
+/// segment, or only through another state's derivative, taken for unread (`reach::unread` on
+/// the last segment alone, without `needed_states`).
+#[test]
+fn an_unread_state_leaves_every_adjoint_bit_for_bit() {
+    let two = places().remove(0).doses;
+    let y = "  y = resp + central/V + own";
+    let mut cells: Vec<(Place, bool)> = places().into_iter().map(|p| (p, true)).collect();
+    let mut read = |label, src: String| {
+        cells.push((Place { label, src, doses: two.clone(), live: "TVCL" }, false));
+    };
+    let plain = || place_src("", "", "");
+    read(
+        "another endpoint",
+        plain().replace(y, "  y[CMT=1] = resp + central/V + own\n  y[CMT=2] = 1 + auc"),
+    );
+    read("a read state's derivative", plain().replace("= 1 - KOWN", "= 1 + 0.1 * auc - KOWN"));
+    read("a switch", plain().replace("d/dt(own) = 1 -", "d/dt(own) = (if (auc > 1.5) 2 else 1) -"));
+    let auc = plain().replace("central/V - 0.02 * auc * auc", "central/V");
+    cells.push((Place { label: "area", src: auc, doses: two.clone(), live: "TVCL" }, true));
+    for (p, unread) in cells {
+        let twin = if p.label == "another endpoint" {
+            p.src.replace(
+                "  y[CMT=1] = resp + central/V + own",
+                "  y[CMT=1] = resp + central/V + own + 1e-200 * auc",
+            )
+        } else {
+            p.src.replace("+ own\n[error", "+ own + 1e-200 * auc\n[error")
+        };
+        assert_ne!(twin, p.src, "{}", p.label);
+        let run = |src: &str| {
+            let (m, mut s) = placed(&p, src);
+            if p.label == "another endpoint" {
+                s.obs_cmts[1] = 2;
+            }
+            let axes: Vec<usize> = (0..pack_params(&m.default_params).len()).collect();
+            (from_reverses(&m, &s, &axes, p.label), kept_bytes(&m, &s))
+        };
+        let ((own, kept), (full, whole)) = (run(&p.src), run(&twin));
+        for (what, (a, b)) in ["FOCEI", "FOCE", "Hessian"].iter().zip(own.iter().zip(&full)) {
+            assert_eq!(bits(a), bits(b), "{}, {what}: {a:?} against {b:?}", p.label);
+        }
+        eprintln!("{}: kept {kept} of {whole}", p.label);
+        // A reverse needs no value of a state that enters linearly: an area keeps nothing anyway.
+        // Where the right-hand side switches, every state is taken for read.
+        let less = unread && !["area", "switch"].contains(&p.label);
+        assert_eq!(kept < whole, less, "{}: kept {kept} of {whole}", p.label);
+    }
+}

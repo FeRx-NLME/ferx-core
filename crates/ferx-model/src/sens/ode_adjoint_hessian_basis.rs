@@ -1093,9 +1093,11 @@ impl CovPlan<'_> {
             // only through its mu lines, so the plan's value adjoint of it is the η adjoints
             // along `∂μ/∂θ` — one sum two ways, equal to rounding. Any other route (a name the
             // parse did not see) shows as an O(1) gap, and the subject declines rather than
-            // returning a Hessian without that route.
+            // returning a Hessian without that route. A θ the fit holds has no adjoint to check,
+            // and no direction reads its row.
             if let Some(f) = self.mu_fold().filter(|_| b.folded) {
-                for i in 0..b.n_par.min(self.th.len()) {
+                let held = |i: usize| b.runs.first().is_some_and(|r| r.plan.holds(i));
+                for i in (0..b.n_par.min(self.th.len())).filter(|&i| !held(i)) {
                     let Some(d) = f.of(i) else { continue };
                     let gi = g[b.n_eta + i];
                     let (sum, size) = d

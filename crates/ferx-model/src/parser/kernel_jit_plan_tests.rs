@@ -521,8 +521,8 @@ fn the_solver_options_key_a_plan() {
     assert_eq!(rodas, key(&model), "the same options, the same key");
 }
 
-/// More than 63 η: the direction masks spill past one word, and the first-order η-gradient of
-/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 63 included).
+/// More than 62 η: the direction masks spill past one word, and the first-order η-gradient of
+/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 62 included).
 #[test]
 fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
     let _resets = resets_shared();
@@ -539,7 +539,7 @@ fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
         prod = prod * (Tr::k(1.0) + Tr::k(0.01) * et[k]);
     }
     let rec = end(Some(vec![sum.reg(), prod.reg()])).expect("records");
-    let plan = rec.plan(l1, N, 0).expect("plans past 63 η");
+    let plan = rec.plan(l1, N, 0).expect("plans past 62 η");
     let l = l1.lanes();
     let mut u = vec![0.0; N * l];
     for k in 0..N {
@@ -2679,6 +2679,7 @@ fn derivs_hessians_match_closed_forms_on_several_live_inputs() {
 fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
     let _resets = resets_shared();
     let key = |s: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 1,
@@ -2720,6 +2721,7 @@ fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
 fn the_variants_of_one_subject_hold_different_hot_slots() {
     let _resets = resets_shared();
     let key = |s: usize, kind: u8, n_in: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 3,
@@ -2750,7 +2752,8 @@ fn the_variants_of_one_subject_hold_different_hot_slots() {
 #[test]
 fn the_hot_table_does_not_pin_released_variants() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let a: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();
@@ -2767,7 +2770,8 @@ fn the_hot_table_does_not_pin_released_variants() {
 #[test]
 fn the_hot_table_releases_a_dropped_scopes_plans_on_the_next_get() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     for (what, newer) in [
         ("generation", HotStamp { prints: 1, gen: 8 }),
         ("registry", HotStamp { prints: 2, gen: 7 }),
@@ -2798,7 +2802,8 @@ fn the_hot_table_compares_the_layout_structure() {
     let (l_a, l_a2, l_b) = (lay(vec![1, 1, 2]), lay(vec![1, 1, 2]), lay(vec![1, 2, 2]));
     let desc = |l: &StackedLayout| Desc::of(|c| l.canon(c));
     assert_ne!(desc(&l_a).bytes(), desc(&l_b).bytes(), "fixture: layouts differ");
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let ks: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();

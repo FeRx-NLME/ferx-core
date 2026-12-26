@@ -7435,6 +7435,35 @@ fn cov_block_on_a_covariate_nn_subject_is_the_full_hessians_block() {
     assert!(worst < 1e-13, "{worst:.2e}");
 }
 
+/// A fit that holds θ of a `[covariate_nn]` model gets the Hessian of what it estimates, bit for
+/// bit, though the networks' reduced basis runs over every axis: with the θ beside the network
+/// held, and with the weights held. A held θ's row mixed into the weights'
+/// (`NnReduction::hessian`) would show.
+#[cfg(feature = "nn")]
+#[test]
+fn held_theta_of_a_covariate_nn_model_leave_the_hessian() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let (model, s) = covariate_nn_fixture();
+    let (n, eta) = (model.default_params.theta.len(), vec![0.1; model.n_eta]);
+    let x = pack_params(&model.default_params);
+    let run = |held: &[bool]| {
+        with_fit_stack(|| {
+            let _fit = kj::register_held(&model, std::slice::from_ref(&s), held);
+            let p = &model.default_params;
+            subject_adjoint_cov_hessian(&model, &s, p, &x, &eta, Objective::Focei).expect("served")
+        })
+    };
+    let all = run(&vec![false; n]);
+    for held in [(0..n).map(|i| i == 0).collect::<Vec<_>>(), (0..n).map(|i| i > 0).collect()] {
+        let some = run(&held);
+        let free = |i: usize| i >= n || !held[i];
+        for (i, j) in (0..x.len()).flat_map(|i| (0..x.len()).map(move |j| (i, j))) {
+            let (a, b) = (all[(i, j)], some[(i, j)]);
+            assert!(!(free(i) && free(j)) || a.is_finite() && a == b, "({i}, {j}): {a} vs {b}");
+        }
+    }
+}
+
 /// The diagonal on a `[covariate_nn]` subject goes through the networks' reduced basis
 /// (`NnReduction`, as the full covariance Hessian does) and equals the diagonal of the
 /// Hessian assembled along every packed axis, under FOCEI, FOCE and Laplace, on axes

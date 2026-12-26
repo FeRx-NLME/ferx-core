@@ -256,6 +256,11 @@ pub struct Rec {
     transient: bool,
     /// The direction masks of the code recorded so far, as far as [`Rec::masks`] last read them.
     mask_walk: MaskWalk,
+    /// The θ slots' masks where one is held ([`hold`]).
+    slot_dirs: Vec<DirMask>,
+    /// The states no output of this recording is reached from ([`recorded`]), empty where each
+    /// is read: its segments keep no derivatives of theirs.
+    unread: Vec<bool>,
 }
 
 /// A recording's extent at one point (`Rec::snapshot`).
@@ -503,7 +508,7 @@ impl Rec {
     fn masks(&mut self) -> std::rc::Rc<Vec<DirMask>> {
         let n = self.n_regs as usize;
         let walk = |w: &mut MaskWalk| {
-            w.extend(&self.code, n, &self.eta_regs, &self.sub_vars, &self.loops, &[]);
+            w.extend(&self.code, n, &self.eta_regs, &self.sub_vars, &self.loops, &self.slot_dirs);
         };
         walk(&mut self.mask_walk);
         #[cfg(test)]
@@ -1515,6 +1520,14 @@ impl Drop for Open {
     }
 }
 
+/// Record under `key`: the θ its fit holds ([`register_held`]), the open recording's leading
+/// parameter slots, are ones whose adjoints no reverse of the plan is asked for, computes, or
+/// keeps operands of. What a reverse leaves in their places means nothing.
+pub fn hold(key: &SubjectKey) {
+    let dir = |&h: &u8| if h == 1 { DirMask::HELD } else { DirMask::FREE };
+    rec(|r| r.slot_dirs = key.held.bytes().iter().map(dir).collect());
+}
+
 /// A finished recording: the program and the guard's register.
 pub struct Recording {
     code: Vec<Flat>,
@@ -1528,8 +1541,9 @@ pub struct Recording {
     theta_regs: Vec<(u32, usize)>,
     loops: Vec<CallKind>,
     ode: bool,
-    /// The directions of each θ slot of a sub-plan ([`fixed`]), whose slots are the call's state
-    /// and the outer recording's values. Empty: the model's θ, which carry none.
+    /// The masks of each θ slot: of a sub-plan ([`fixed`]), whose slots are the call's state
+    /// and the outer recording's values, or of the model's θ with some held ([`hold`]). Empty:
+    /// the model's θ, all [`DirMask::FREE`].
     slot_dirs: Vec<DirMask>,
     /// The linear segments it integrated instead (`Rec::declined`).
     declined: usize,
@@ -1584,7 +1598,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         let same = r.at == t.trace.end()
             && (r.n_regs, &outs, r.guard, &r.marks) == (p.n_regs, &p.outs, p.guard, &t.raw_marks)
             && (&r.eta_regs, &r.theta_regs) == (&p.eta_regs, &p.theta_regs)
-            && (r.ode, r.declined, p.slot_dirs.is_empty()) == (p.ode, p.declined, true)
+            && (r.ode, r.declined, &r.slot_dirs) == (p.ode, p.declined, &p.slot_dirs)
             && r.loops.iter().map(CallKind::shape).eq(p.loops.iter().map(CallKind::shape))
             && r.code.len() == t.raw.len()
             && r.code.iter().zip(&t.raw).all(|(a, b)| a.same(b));
@@ -1603,7 +1617,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
             theta_regs: r.theta_regs,
             loops: r.loops,
             ode: r.ode,
-            slot_dirs: Vec::new(),
+            slot_dirs: r.slot_dirs,
             declined: r.declined,
             finite: !r.nonfinite,
             tie: Tie { family: r.family, replayed: Some(t), ..Tie::default() },
@@ -1634,7 +1648,7 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
         theta_regs: r.theta_regs,
         loops: r.loops,
         ode: r.ode,
-        slot_dirs: Vec::new(),
+        slot_dirs: r.slot_dirs,
         declined: r.declined,
         finite: !r.nonfinite,
         tie,
@@ -1647,8 +1661,50 @@ pub fn end(outs: Option<Vec<u32>>) -> Result<Recording, (String, FailScope)> {
 /// template's as recorded, and no [`live_code`] or template lookup at the end, since the plan
 /// is that template's with this recording's literals and loop calls — else, and wherever the
 /// subject turns out to have another structure, by recording afresh.
+///
+/// Which states nothing the plan returns depends on (`reach::unread`) shows once `f` has run,
+/// and the segments are built without their derivatives: `f` runs on the family's last answer
+/// (a new family's on one of the same model, mostly the same), and again on its own where that
+/// was another. The answer does not depend on the one it ran on.
 pub fn recorded(
     family: &SubjectKey, f: impl Fn() -> Option<Vec<u32>>,
+) -> Result<Recording, (String, FailScope)> {
+    let known = |m: &Families| {
+        let of = |k: &SubjectKey| (k.scope, k.model, k.kind);
+        let alike = |k: &SubjectKey| of(k) == of(family);
+        let last = m.get(family).or_else(|| m.iter().find(|(k, _)| alike(k)).map(|(_, f)| f));
+        last.map(|f| f.unread.clone()).unwrap_or_default()
+    };
+    let ran_on = std::cell::RefCell::new(known(&lock_families()));
+    let own = std::cell::RefCell::new(None);
+    let run = || {
+        // Another answer is found already: the next run is on that one.
+        if own.borrow().is_some() {
+            return None;
+        }
+        rec(|r| r.unread = ran_on.borrow().clone());
+        let outs = f()?;
+        if rec(|r| !r.ode || r.failed.is_some()) {
+            return Some(outs);
+        }
+        let found = rec(|r| reach::unread(&r.code, r.n_regs as usize, &r.loops, &outs));
+        lock_families().entry(family.clone()).or_default().unread = found.clone();
+        let same = found == *ran_on.borrow();
+        *own.borrow_mut() = (!same).then_some(found);
+        same.then_some(outs)
+    };
+    let first = recorded_once(family, &run);
+    let Some(found) = own.take() else {
+        return first;
+    };
+    ran_on.replace(found);
+    let second = recorded_once(family, &run);
+    debug_assert!(own.borrow().is_none(), "a recording's readers do not depend on its lanes");
+    second
+}
+
+fn recorded_once(
+    family: &SubjectKey, f: &dyn Fn() -> Option<Vec<u32>>,
 ) -> Result<Recording, (String, FailScope)> {
     #[cfg(any(test, feature = "test-support"))]
     let off = TEMPLATE_PROBE.with(|p| p.get().0);
@@ -1728,6 +1784,8 @@ pub type Families = HashMap<SubjectKey, Family, FxBuild>;
 pub struct Family {
     alts: Arc<Vec<Arc<Template>>>,
     misses: u32,
+    /// The states its last recording read nothing of ([`Rec::unread`]).
+    unread: Vec<bool>,
 }
 
 /// Why a replay ended: the recording took a decision its templates did not ([`recorded`]
@@ -2444,6 +2502,8 @@ pub struct SubjectKey {
     model: u64,
     /// The solver options, the one part of a model a caller may change in place between uses.
     solver: Desc,
+    /// The θ the fit holds, a byte each (empty: none, [`register_held`]).
+    held: Desc,
     subject: Desc,
     /// A likelihood kernel's observed values ([`Self::with_observed`]).
     observed: Option<Desc>,
@@ -2521,6 +2581,7 @@ impl SubjectKey {
             // model's (a cut copy no fit registered).
             scope: s.as_ref().map(|e| e.1).or_else(|| m.as_ref().map(|e| e.1)).unwrap_or(0),
             model: model.plan_id.get(),
+            held: m.as_ref().map_or_else(|| Desc::of(|_| {}), |e| e.0[1].clone()),
             solver: m.map_or_else(|| solver_desc(model), |e| e.0[0].clone()),
             subject: s.map_or_else(|| subject_desc(subject), |e| e.0[0].clone()),
             observed: None,
@@ -2554,7 +2615,7 @@ pub struct Prints<'a> {
     _borrow: std::marker::PhantomData<&'a ()>,
 }
 
-/// One fit's registration of an address: (descriptors — a model's solver options; a subject's
+/// One fit's registration of an address: (descriptors — a model's solver options and held θ; a subject's
 /// design and observed values —, live registrations).
 pub struct PrintEntry {
     fit: u64,
@@ -2643,28 +2704,42 @@ pub fn in_fit<R>(fit: u64, f: impl FnOnce() -> R) -> R {
 /// Register `model` and `subjects` for the scope's lifetime (reference-counted). A call made
 /// outside any fit opens one: a scope of its own, which the plans, bad marks and failures of
 /// these objects key under apart from every other fit's — also of the same objects — and leave
-/// with. A call made inside a fit of the model (the covariance step, SIR) joins it. The model's closed-form
-/// absorption model's ODE twin, which subjects rerouted to it plan under, is registered too.
+/// with. A call made inside a fit of the model that holds the same θ (importance sampling after
+/// SAEM) joins it. The ODE twin of a closed-form absorption model, which subjects rerouted to
+/// it plan under, is registered too.
 pub fn register<'a>(
     model: &'a crate::types::CompiledModel, subjects: &'a [crate::types::Subject],
 ) -> Prints<'a> {
-    let none = Desc::of(|_| {});
-    let mut add = vec![(model as *const _ as usize, [solver_desc(model), none.clone()])];
+    register_held(model, subjects, &[])
+}
+
+/// [`register`] for a fit that holds the θ flagged in `held` (FIX): its plans' reverses leave
+/// their adjoints out ([`hold`]). One set per fit, so a kernel is built once as before.
+pub fn register_held<'a>(
+    model: &'a crate::types::CompiledModel, subjects: &'a [crate::types::Subject], held: &[bool],
+) -> Prints<'a> {
+    let any = held.contains(&true);
+    let held = Desc::of(|c| {
+        held.iter().filter(|_| any).for_each(|&h| std::hash::Hasher::write(c, &[u8::from(h)]))
+    });
+    let mut add = vec![(model as *const _ as usize, [solver_desc(model), held.clone()])];
     if let Some(twin) = model.absorption_ode_equivalent.as_ref().map(|t| t.built()) {
-        add.push((twin as *const _ as usize, [solver_desc(twin), none]));
+        add.push((twin as *const _ as usize, [solver_desc(twin), held]));
     }
     add.extend(
         subjects.iter().map(|s| (s as *const _ as usize, [subject_desc(s), observed_desc(s)])),
     );
     // A call inside a fit of this model joins it (the covariance step over a cut copy of the
-    // fit's population: one scope, one set of plans); anything else is a fit of its own. A
+    // fit's population: one scope, one set of plans), unless it holds other θ: the fit's plans
+    // have no adjoint for those it holds. Anything else is a fit of its own. A
     // concurrent fit of the same model runs on threads outside this one's, which carry no fit
     // or their own.
     let open = current_fit();
     let probe = add[0].0;
     let mut fit = 0;
     edit_prints(|m| {
-        let joins = open != 0 && m.get(&probe).is_some_and(|v| v.iter().any(|e| e.fit == open));
+        let same = |e: &PrintEntry| e.fit == open && e.descs[1] == add[0].1[1];
+        let joins = open != 0 && m.get(&probe).is_some_and(|v| v.iter().any(same));
         fit = if joins { open } else { NEXT_SCOPE.fetch_add(1, Relaxed) };
         for (a, d) in &add {
             let v = m.entry(*a).or_default();
@@ -3252,7 +3327,13 @@ pub fn release_fit_plans() {
     s.retain(|k, v| k.scope != scope || v.is_none());
     GENERATION.fetch_add(1, Relaxed);
     drop(s);
-    lock_families().retain(|k, _| k.scope != scope);
+    // Which states nothing reads stays known: the next phase records on it at once.
+    lock_families().retain(|k, f| {
+        if k.scope == scope {
+            *f = Family { unread: std::mem::take(&mut f.unread), ..Family::default() };
+        }
+        k.scope != scope || !f.unread.is_empty()
+    });
     prune_caches(|sc, _| sc == scope);
     release_pool_thread_caches();
 }
@@ -3457,6 +3538,8 @@ pub fn lookup(k: &SubjectKey) -> Lookup {
 /// returns.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HotKey {
+    /// The fit the thread runs: another may hold other θ of the same model.
+    fit: u64,
     model: usize,
     subject: usize,
     n: usize,
@@ -3471,6 +3554,7 @@ impl HotKey {
         n_in: usize, kind: u8,
     ) -> Self {
         HotKey {
+            fit: current_fit(),
             model: model as *const _ as usize,
             subject: subject as *const _ as usize,
             n,
@@ -4509,16 +4593,32 @@ impl ChunkProgram {
         ir::dedup_calls(f, 0).0
     }
 
+    /// The reverse of `f` (over `lanes` lanes a slot) for the adjoints that are asked for: an
+    /// input that reaches none of them ([`DirMask::wanted`]) is computed from values that reach
+    /// none either, so its adjoint, stored as a literal's, is never formed nor what only it
+    /// reads.
+    fn reverse_of(&self, f: &Func, lanes: usize) -> Func {
+        let mut g = ir::reverse(f);
+        for i in &mut g.insts {
+            if let Inst::Store { arg: arg @ 4, off, .. } = i {
+                if !self.spec[*off as usize / lanes].0.wanted() {
+                    *arg = 6;
+                }
+            }
+        }
+        g
+    }
+
     /// The reverse `back` of `code` over `layout`, and a rows kernel's table split; `forward`: the
     /// layout's [`Self::forward_ir`].
     fn reverse_ir<'f>(
         &self, layout: Layout, back: Back, code: &[Flat], forward: impl Fn(Layout) -> Cow<'f, Func>,
     ) -> Option<(Func, Option<usize>)> {
         let g = match back {
-            Back::Reverse => ir::reverse(&forward(layout)),
+            Back::Reverse => self.reverse_of(&forward(layout), layout.lanes()),
             Back::TangentReverse => {
                 let base = layout.base();
-                let g = ir::reverse(&forward(base));
+                let g = self.reverse_of(&forward(base), base.lanes());
                 ir::tangent_packed(&g, layout.tan as usize, base.lanes(), false)
             }
             Back::Curvature | Back::Gradient => {
@@ -4546,7 +4646,7 @@ impl ChunkProgram {
         let (mut readers, mut entries) = (Vec::new(), vec![None]);
         let (f, keep) = if rows {
             let l = layout.lanes();
-            let (g, _, k) = ir::tangent_reverse_rows(&f, self.n_in, l)?;
+            let (g, _, k) = ir::tangent_reverse_rows(&f, self.reverse_of(&f, l), self.n_in, l)?;
             readers.push(ir::Reader::new(g, l, Some(k * l)));
             entries.push(Some(k));
             keys.push((layout, Sweep::FromTapeRows));
@@ -4609,7 +4709,8 @@ impl ChunkProgram {
         let spec = self.spec_at(layout, None);
         let known = chunk_known(layout, &spec);
         let zero = |arg, off| known(arg, off) == Some(0.0);
-        let (f, prefix) = ir::tangent_packed_prefix(&ir::reverse(&f), n, 1, false, prefix, zero);
+        let (f, prefix) =
+            ir::tangent_packed_prefix(&self.reverse_of(&f, 1), n, 1, false, prefix, zero);
         let (f, prefix) = fold_with_prefix(&f, prefix, false, &known);
         if sweep == Sweep::Curvature {
             return Some((f, prefix, None));
@@ -4621,7 +4722,7 @@ impl ChunkProgram {
         let entries = self.n_in + first.insts.iter().filter_map(stored).max().unwrap_or(0);
         let p = first.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
         let up = (entries * (1 + n)) as u32;
-        let (f, prefix) = ir::join_reverses(&ir::reverse(first), p, &f, prefix, up);
+        let (f, prefix) = ir::join_reverses(&self.reverse_of(first, 1 + n), p, &f, prefix, up);
         Some((f, prefix, Some(entries)))
     }
 
@@ -4682,7 +4783,10 @@ impl ChunkProgram {
         let f = fold_chunk(&f, base, &self.spec_at(base, rank.as_ref()));
         if sweep == Sweep::TangentReverseRows {
             let built = (layout.tan == 0)
-                .then(|| ir::tangent_reverse_rows(&f, self.n_in, layout.lanes()))
+                .then(|| {
+                    let l = layout.lanes();
+                    ir::tangent_reverse_rows(&f, self.reverse_of(&f, l), self.n_in, l)
+                })
                 .flatten();
             if built.is_none() && debug() {
                 let args: std::collections::BTreeSet<u8> = ir::reverse(&f)
@@ -4730,7 +4834,7 @@ impl ChunkProgram {
             // prefix every seed shares.
             let prefix = f.insts.iter().filter(|i| !matches!(i, Inst::Store { .. })).count();
             let (f, prefix) = ir::tangent_packed_prefix(
-                &ir::reverse(&f),
+                &self.reverse_of(&f, base.lanes()),
                 layout.tan as usize,
                 base.lanes(),
                 false,
@@ -4752,7 +4856,7 @@ impl ChunkProgram {
         } else {
             0
         };
-        let f = if rev { ir::reverse(&f) } else { f };
+        let f = if rev { self.reverse_of(&f, layout.lanes()) } else { f };
         let k = Some(Tiered::new(f, layout, self.n_in, rev, prefix));
         c.insert(key.clone(), k.clone());
         k
@@ -4964,6 +5068,8 @@ pub struct Plan {
     lanes: usize,
     n_eta: usize,
     n_theta: usize,
+    /// The parameter slots' masks ([`Recording`]'s), empty where every one is wanted.
+    slot_dirs: Arc<[DirMask]>,
     outs: Vec<u32>,
     guard: Option<u32>,
     /// Every call is a chunk ([`Plan::chunks_only`]).
@@ -5220,9 +5326,10 @@ pub fn rename(f: &Flat, r: &mut impl FnMut(u32) -> u32) -> Flat {
     g
 }
 
-/// A set of η directions, and whether a value depends on any input at all ([`DirMask::FREE`]).
-/// η `k < 63` is bit `k` of `lo` (bit 63 is the FREE flag); further directions spill into
-/// `hi` (empty, so allocation-free, up to 63 η). `all_hi` stands for every direction past `hi`
+/// A set of η directions, whether a value depends on any input at all ([`DirMask::HELD`]), and
+/// whether on one whose adjoint is asked for ([`DirMask::FREE`]): every η, and the θ a fit
+/// estimates ([`hold`]). η `k < 62` is bit `k` of `lo` (bits 63 and 62 are the flags); further
+/// directions spill into `hi` (empty, so allocation-free, up to 62 η). `all_hi` stands for every direction past `hi`
 /// (the dense set); `hi` is kept trimmed and empty under it, so equality is structural.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct DirMask {
@@ -5233,20 +5340,26 @@ pub(super) struct DirMask {
 
 impl DirMask {
     const FREE_BIT: u64 = 1 << 63;
+    const WANTED_BIT: u64 = 1 << 62;
+    const FLAGS: u64 = Self::FREE_BIT | Self::WANTED_BIT;
+    /// The η directions `lo` holds.
+    const LOW: usize = 62;
     /// No direction, not FREE.
     pub(super) const NONE: DirMask = DirMask { lo: 0, hi: Vec::new(), all_hi: false };
     /// Depends on θ or η, but on no particular direction.
-    pub(super) const FREE: DirMask = DirMask { lo: Self::FREE_BIT, hi: Vec::new(), all_hi: false };
+    pub(super) const FREE: DirMask = DirMask { lo: Self::FLAGS, hi: Vec::new(), all_hi: false };
+    /// Depends on held θ alone: no reverse is asked for its adjoint.
+    pub(super) const HELD: DirMask = DirMask { lo: Self::FREE_BIT, hi: Vec::new(), all_hi: false };
     /// Every direction, and FREE.
     pub(super) const ALL: DirMask = DirMask { lo: !0, hi: Vec::new(), all_hi: true };
 
     /// Direction `k` alone, and FREE.
     pub(super) fn eta(k: usize) -> DirMask {
         let mut m = DirMask::FREE;
-        if k < 63 {
+        if k < Self::LOW {
             m.lo |= 1 << k;
         } else {
-            let (w, b) = ((k - 63) / 64, (k - 63) % 64);
+            let (w, b) = ((k - Self::LOW) / 64, (k - Self::LOW) % 64);
             m.hi = vec![0; w + 1];
             m.hi[w] = 1 << b;
         }
@@ -5255,11 +5368,23 @@ impl DirMask {
 
     /// Whether direction `k` is live.
     pub(super) fn has(&self, k: usize) -> bool {
-        if k < 63 {
+        if k < Self::LOW {
             self.lo >> k & 1 == 1
         } else {
-            self.hi_bit(k - 63)
+            self.hi_bit(k - Self::LOW)
         }
+    }
+
+    /// Direction `k` alone, for a value asked for where this one is.
+    pub(super) fn along(&self, k: usize) -> DirMask {
+        let mut m = Self::eta(k);
+        m.lo &= !Self::WANTED_BIT | self.lo;
+        m
+    }
+
+    /// Whether an adjoint of it reaches one that is asked for.
+    pub(super) fn wanted(&self) -> bool {
+        self.lo & Self::WANTED_BIT != 0
     }
 
     fn hi_bit(&self, j: usize) -> bool {
@@ -5269,13 +5394,13 @@ impl DirMask {
     /// Whether any of the first `n` directions is live.
     #[cfg(test)]
     pub(super) fn any_below(&self, n: usize) -> bool {
-        let low = if n >= 63 { !Self::FREE_BIT } else { (1 << n) - 1 };
-        self.lo & low != 0 || (63..n).any(|k| self.hi_bit(k - 63))
+        let low = if n >= Self::LOW { !Self::FLAGS } else { (1 << n) - 1 };
+        self.lo & low != 0 || (Self::LOW..n).any(|k| self.hi_bit(k - Self::LOW))
     }
 
-    /// Whether no direction is live, whatever FREE says.
+    /// Whether no direction is live, whatever the flags say.
     pub(super) fn no_dirs(&self) -> bool {
-        self.lo & !Self::FREE_BIT == 0 && !self.all_hi && self.hi.iter().all(|&x| x == 0)
+        self.lo & !Self::FLAGS == 0 && !self.all_hi && self.hi.iter().all(|&x| x == 0)
     }
 
     fn trim(mut self) -> DirMask {
@@ -5515,6 +5640,7 @@ impl Recording {
             lanes: p.lanes,
             n_eta: p.n_eta,
             n_theta: p.n_theta,
+            slot_dirs: p.slot_dirs.clone(),
             outs: p.outs.clone(),
             guard: p.guard,
             resolved: Default::default(),
@@ -5792,6 +5918,7 @@ impl Recording {
             lanes,
             n_eta,
             n_theta,
+            slot_dirs: self.slot_dirs.clone().into(),
             outs: outs?,
             guard,
             resolved: Default::default(),
@@ -6205,6 +6332,13 @@ pub struct Fwd {
 }
 
 impl Fwd {
+    /// The bytes its chunks and segments kept for their reverses.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tape_bytes(&self) -> usize {
+        let runs =
+            self.logs.iter().map(|l| if let CallLog::Ode(l) = l { l.tape_bytes() } else { 0 });
+        self.tape.len() * 8 + runs.sum::<usize>()
+    }
     #[cfg(feature = "survival")]
     pub fn layout(&self) -> Layout {
         self.layout
@@ -7390,6 +7524,7 @@ impl Plan {
             lanes: self.lanes,
             n_eta: self.n_eta,
             n_theta: self.n_theta,
+            slot_dirs: self.slot_dirs.clone(),
             outs: keep.iter().map(|&k| self.outs[k]).collect(),
             guard: None,
             chunky: true,
@@ -7453,6 +7588,12 @@ impl Plan {
             return false;
         }
         self.sweep_back_from(f, layout, sweep, seeds, u_bar, p_bar, du_bar)
+    }
+
+    /// Whether parameter slot `i` is a held θ ([`hold`]), whose adjoint a reverse
+    /// does not form.
+    pub fn holds(&self, i: usize) -> bool {
+        self.slot_dirs.get(i).is_some_and(|d| !d.wanted())
     }
 
     /// [`Self::reverse_from`] and [`Self::reverse_tangent_from`]: the same buffers and the same
