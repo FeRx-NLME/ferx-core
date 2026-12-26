@@ -2272,6 +2272,7 @@ impl sol::Stepper<f64> for Lanes {
         if self.swaps > 0 && kind >= 4 {
             FORCED_SWAPS.with(|c| c.set(c.get() + 1));
         }
+        let ok = self.run.st.borrow().ok;
         self.body(MethodBodies::swapping(kind, self.swaps, n_sw));
         while self.value(|c| self.cl.swaps(c)) {
             self.swaps += 1;
@@ -2281,7 +2282,9 @@ impl sol::Stepper<f64> for Lanes {
                 n[self.swaps - 1] += 1;
                 c.set(n);
             });
-            // The step again from where it started, with the next solves' row swaps.
+            // The step again from where it started, with the next solves' row swaps. A guard that
+            // failed on the stages of the solves without them says nothing of this step.
+            self.run.st.borrow_mut().ok = ok;
             if let Some(m) = &self.attempt_mark {
                 self.run.rewind(m);
             }

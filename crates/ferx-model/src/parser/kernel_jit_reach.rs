@@ -1172,6 +1172,59 @@ mod tests {
         assert!(fd_gap[0].max(fd_gap[1]) < 5e-7 && fd_gap[2] < 3e-6, "{fd_gap:?}");
     }
 
+    /// A guard that fails on the stages of a step no row of which is swapped, and which the driver
+    /// takes again with the swaps, leaves the run valid: the values are those of the step recorded
+    /// with the swaps from the start. The recording is made at another `η`, where nothing swaps. At
+    /// this one the first step swaps (`60` below `1/(γh) + 1 = 41`): without it `u₀` comes out at 54
+    /// in a stage, and the model's branch on it fails; with it no stage passes 1.22.
+    ///
+    /// Mutation, red here: the run's verdict not taken back with the discarded attempt.
+    #[test]
+    fn a_guard_that_fails_in_a_discarded_attempt_leaves_the_run() {
+        use crate::ode::solver::OdeMethod as M;
+        use crate::sens::linsolve::{Pivoting, Swaps};
+        let h = 0.1;
+        let run = |from: Swaps| {
+            let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+            FORCE.with(|f| f.set(true));
+            let level = Pivoting::set(from);
+            let _rec = begin();
+            let k = |c: f64| Tr::from_f64(c);
+            let p = [Tr::eta(0, -2.0).exp()];
+            let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+                du[0] = -u[0] - k(50.0) * p[0] * u[1];
+                du[1] = k(60.0) * p[0] * u[0] - u[1];
+                if !Tr::guard_cmp(u[0], super::super::ir::Cc::Lt, k(4.0)) {
+                    du[0] = k(0.0);
+                }
+            };
+            let opts = OdeSolverOptions {
+                reltol: 1e-4,
+                abstol: 1e-6,
+                initial_dt: h,
+                method: M::Rodas4,
+                ..Default::default()
+            };
+            let mut auto = OdeAutoSwitchState::default();
+            let u = [k(1.0), k(1.0)];
+            let (out, _) = Tr::ode_segment(&rhs, &u, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                .expect("records as a loop call");
+            let rec = end(Some(out[0].u.iter().map(|x| x.reg()).collect())).expect("records");
+            drop(level);
+            super::super::ode_loop::SWAPPED.with(|c| c.set([0; 2]));
+            let lay = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
+            let plan = rec.plan(lay, 1, 0).expect("plans");
+            let fwd = plan.forward_kept(lay, &[0.0, 1.0], &[]).expect("the run completes");
+            let lanes: Vec<f64> = (0..2).flat_map(|i| plan.kept_out(&fwd, i).to_vec()).collect();
+            (lanes, super::super::ode_loop::SWAPPED.with(|c| c.get()))
+        };
+        let ((want, _), (got, some)) = (run(Swaps::Blocks), run(Swaps::None));
+        assert!(some[1] > 0, "{some:?} swapped");
+        for (x, y) in want.iter().zip(&got) {
+            assert!(x.is_finite() && (x - y).abs() < 1e-12 * (1.0 + x.abs()), "{x} vs {y}");
+        }
+    }
+
     /// The derivatives' solves swap rows where a block of states that depend on each other does,
     /// not where the whole matrix does: against the step recorded with the whole matrix's swaps
     /// from the start, every value, lane and adjoint to the bit. Either two compartments exchange by
