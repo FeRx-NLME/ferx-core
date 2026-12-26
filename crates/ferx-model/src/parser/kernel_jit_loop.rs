@@ -1000,6 +1000,7 @@ pub(super) fn record_segment(
             vals.push(dt0);
             record_body(&vals, caps, |v| {
                 let mut sb = sol::make_step_body::<Tr>(n, m);
+                sb.set_tolerances(&opts);
                 sb.set_dense_required(!interp_at.is_empty());
                 sb.set_carried(&v[n..n + c]);
                 // The driver's own numbers: no derivative goes through them.

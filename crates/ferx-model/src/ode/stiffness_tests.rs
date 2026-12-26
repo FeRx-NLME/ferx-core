@@ -1705,6 +1705,171 @@ fn a_transfer_too_fast_for_the_step_loses_nothing_unsaid() {
     assert!(worst < 1e-2, "{worst:.1e}");
 }
 
+/// The standard problems of the stiff literature (Hairer & Wanner II), started where they start and
+/// solved at 1e-4 with an exact Jacobian: Robertson to 4e10, E5 to 1e13, HIRES and the Oregonator.
+/// References: scipy's Radau at 3e-14 checked by its LSODA. The first two hold matrices whose
+/// entries spread past the pivot tolerance and whose steps are accurate all the same; by the
+/// tolerance alone Robertson took 360 attempts and E5 6812. The other two never meet it. Mutation: no
+/// [`crate::ode::rosenbrock::weigh`].
+#[test]
+fn the_standard_stiff_problems_are_solved_to_the_tolerance() {
+    use crate::ode::rosenbrock::{JacFnG, RhsGuard};
+    use crate::ode::solver::{integrate_resolved_g, OdeAutoSwitchState};
+    fn rhs<T: PkNum>(name: &str, y: &[T], d: &mut [T]) {
+        let k = |x: f64| T::from_f64(x);
+        match name {
+            "robertson" => {
+                let a = k(1e4) * y[1] * y[2] - k(0.04) * y[0];
+                let c = k(3e7) * y[1] * y[1];
+                (d[0], d[1], d[2]) = (a, -a - c, c);
+            }
+            "E5" => {
+                let (a, b, c) = (k(7.89e-10), k(1.1e7), k(1.13e3));
+                d[0] = -a * y[0] - b * y[0] * y[2];
+                d[1] = a * y[0] - k(1e6) * c * y[1] * y[2];
+                d[3] = b * y[0] * y[2] - c * y[3];
+                d[2] = d[1] - d[3];
+            }
+            "HIRES" => {
+                d[6] = k(280.0) * y[5] * y[7] - k(1.81) * y[6];
+                d[7] = -d[6];
+                d[0] = k(-1.71) * y[0] + k(0.43) * y[1] + k(8.32) * y[2] + k(0.0007);
+                d[1] = k(1.71) * y[0] - k(8.75) * y[1];
+                d[2] = k(-10.03) * y[2] + k(0.43) * y[3] + k(0.035) * y[4];
+                d[3] = k(8.32) * y[1] + k(1.71) * y[2] - k(1.12) * y[3];
+                d[4] = k(-1.745) * y[4] + k(0.43) * y[5] + k(0.43) * y[6];
+                d[5] = k(0.69) * y[3] + k(1.71) * y[4] - k(0.43) * y[5] + k(0.69) * y[6]
+                    - k(280.0) * y[5] * y[7];
+            }
+            _ => {
+                d[0] = k(77.27) * (y[1] + y[0] * (k(1.0) - k(8.375e-6) * y[0] - y[1]));
+                d[1] = (y[2] - (k(1.0) + y[0]) * y[1]) / k(77.27);
+                d[2] = k(0.161) * (y[0] - y[2]);
+            }
+        }
+    }
+    type Case = (&'static str, f64, &'static [f64], &'static [(f64, &'static [f64])], usize, f64);
+    // Name, abstol, start, references, most attempts, largest error in tolerances.
+    let cases: [Case; 4] = [
+        (
+            "robertson",
+            1e-8,
+            &[1.0, 0.0, 0.0],
+            &[
+                (40.0, &[0.715827068719, 9.18553476456e-06, 0.284163745746]),
+                (4e5, &[0.00493827452098, 1.98499408796e-08, 0.995061705629]),
+                (4e10, &[5.2083451768e-08, 2.08333817792e-13, 0.999999947916]),
+            ],
+            150,
+            1.0,
+        ),
+        // The error of the largest: the tolerance on the others is far below what the problem holds.
+        (
+            "E5",
+            1.7e-24,
+            &[1.76e-3, 0.0, 0.0, 0.0],
+            &[
+                (1e3, &[0.00161807699991, 1.3822370305e-10, 8.25157350068e-12, 1.29972129549e-10]),
+                (
+                    1e5,
+                    &[7.48132082243e-06, 2.37347815612e-12, 2.21235866896e-12, 1.61119487162e-13],
+                ),
+            ],
+            300,
+            5.0,
+        ),
+        (
+            "HIRES",
+            1e-6,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0057],
+            &[(
+                321.8122,
+                &[
+                    0.000737131257333,
+                    0.000144248572632,
+                    5.88872974097e-05,
+                    0.00117565134328,
+                    0.00238635619883,
+                    0.00623896825274,
+                    0.00284999839519,
+                    0.00285000160481,
+                ],
+            )],
+            90,
+            2.0,
+        ),
+        (
+            "oregonator",
+            1e-6,
+            &[1.0, 2.0, 3.0],
+            &[
+                (60.0, &[1.0008746252, 1144.33697238, 83.7214996662]),
+                (360.0, &[1.00081487032, 1228.17852155, 132.055494285]),
+            ],
+            700,
+            5.0,
+        ),
+    ];
+    for (name, abstol, y0, want, most, allowed) in cases {
+        let f = |y: &[f64], _: &[f64], _: f64, d: &mut [f64]| rhs(name, y, d);
+        let jac = |y: &[f64], _: &[f64], _: f64, j: &mut [f64], ft: &mut [f64]| {
+            let n = y.len();
+            let mut d = vec![Dual2::<1>::constant(0.0); n];
+            for c in 0..n {
+                let mut at: Vec<_> = y.iter().map(|&x| Dual2::constant(x)).collect();
+                at[c] = Dual2::var(y[c], 0);
+                rhs(name, &at, &mut d);
+                for r in 0..n {
+                    j[r * n + c] = d[r].grad[0];
+                }
+            }
+            ft.fill(0.0);
+            true
+        };
+        let jac: &JacFnG<'_, f64> = &jac;
+        let _g = RhsGuard::register_jac_g::<f64>(&f, &jac);
+        for method in [OdeMethod::Rodas4, OdeMethod::Rodas5P, OdeMethod::Auto] {
+            // To the end of the problem, whatever the last reference that is compared.
+            let mut at: Vec<f64> = want.iter().map(|w| w.0).collect();
+            if name == "E5" {
+                at.push(1e13);
+            }
+            let mut st = OdeSolverStats::default();
+            let o = OdeSolverOptions { method, abstol, ..loose() };
+            let span = (0.0, at[at.len() - 1]);
+            let (y, _) = integrate_resolved_g(
+                &f,
+                y0,
+                span,
+                &[],
+                &at,
+                &[],
+                &o,
+                Some(&mut st),
+                &mut OdeAutoSwitchState::default(),
+            );
+            let mut worst = 0.0f64;
+            for (got, (t, want)) in y.iter().zip(want) {
+                for (g, w) in got.u.iter().zip(*want) {
+                    let gap = (g - w).abs() / (abstol + 1e-4 * w.abs());
+                    assert!(gap.is_finite(), "{name} {method:?} {t}");
+                    worst = worst.max(gap);
+                }
+            }
+            eprintln!("{name} {method:?}: {} attempts, {worst:.2} tolerances", st.attempted_steps);
+            assert_eq!(
+                (st.min_step_clamped_steps, st.unfinished_segments),
+                (0, 0),
+                "{name} {st:?}"
+            );
+            assert!(
+                st.attempted_steps < most && worst < allowed,
+                "{name} {method:?} {worst} {st:?}"
+            );
+        }
+    }
+}
+
 /// Past the time a solution leaves every bound there is none, and `auto` returns what the
 /// explicit method does; it had stepped over the pole and returned `-0.76` (`0.316 u²` from 3.8).
 /// Three right-hand sides with a closed-form pole, over eight decades of rate, beside a decaying

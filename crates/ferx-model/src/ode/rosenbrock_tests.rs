@@ -1099,3 +1099,116 @@ fn the_rosenbrock_stepper_refuses_auto_loudly() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// A step over a matrix whose entries are of very different size
+// ---------------------------------------------------------------------------------------
+
+/// What a matrix the pivot tolerance refuses is decided by: 1 factored with it, 2 by [`weigh`], 0
+/// neither. `u` at the start of a step `h` of `u' = J u`, by `method`.
+fn verdict(j: &[f64], u: &[f64], h: f64, method: OdeMethod) -> f64 {
+    let n = u.len();
+    let mut ws = RosWorkspace::<f64>::new(n, MAX_ROS_STAGES);
+    ws.jac.copy_from_slice(j);
+    for i in 0..n {
+        ws.f0[i] = (0..n).map(|c| j[i * n + c] * u[c]).sum();
+    }
+    let clock = StepClock::new(0.0, h);
+    ws.form_w(&clock, method_gamma(method));
+    let mut args = ws.w.clone();
+    args.extend(ws.weighed_by(u, &clock, method, (1e-6, 1e-4)));
+    args.push(n as f64);
+    let mut out = Vec::new();
+    crate::sens::linsolve::lu_factor_host(&args, &mut out);
+    // The native path decides the same.
+    let by = |ws: &RosWorkspace<f64>| ws.weighed_by(u, &clock, method, (1e-6, 1e-4));
+    ws.jac_exact = true;
+    let native = ws.factor_w(&clock, method_gamma(method), by).is_ok();
+    assert_eq!(native, out[0] != 0.0, "native and compiled, {j:?} {u:?} {h}");
+    let mut wd = RosWorkspace::<Dual2<1>>::new(n, MAX_ROS_STAGES);
+    wd.jac = ws.jac.iter().map(|&x| Dual2::constant(x)).collect();
+    wd.f0 = ws.f0.iter().map(|&x| Dual2::constant(x)).collect();
+    wd.jac_exact = true;
+    let (ud, cd): (Vec<_>, _) =
+        (u.iter().map(|&x| Dual2::constant(x)).collect(), StepClock::new(0.0, h));
+    let dual = wd
+        .factor_w(&cd, method_gamma(method), |ws| ws.weighed_by(&ud, &cd, method, (1e-6, 1e-4)))
+        .is_ok();
+    assert_eq!(native, dual, "native and dual, {j:?} {u:?} {h}");
+    out[0]
+}
+
+/// Every case a rule here has got wrong before, or could: a full pool whose content a step would
+/// lose (the depot of 100 at the rate 1e54), against the same pool emptied; two pools exchanging,
+/// whose last pivot is rounding; entries that are infinite, `NaN` or overflow in the factors; a
+/// pivot growth of 1e18 beside an empty fast pool; a pivot whose inverse square is not a number. Mutations: the size of the step's values
+/// without `|u|`; the bound of a `NaN` passed; the pivot range not asked.
+#[test]
+fn a_step_is_weighed_by_what_rounding_costs_it() {
+    let chain = |l: f64| [-l, 0.0, l, -0.1];
+    for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
+        let of = |j: &[f64], u: &[f64], h: f64| verdict(j, u, h, method);
+        assert_eq!(of(&chain(1e3), &[100.0, 0.0], 1.0), 1.0, "within the pivot tolerance");
+        for l in [1e16, 1e20, 1e54, 1e100] {
+            assert_eq!(of(&chain(l), &[100.0, 0.0], 1.0), 0.0, "{method:?} full, {l:e}");
+            assert_eq!(of(&chain(l), &[100.0, 50.0], 1.0), 0.0, "{method:?} full, {l:e}");
+            assert_eq!(of(&chain(l), &[0.0, 100.0], 1.0), 2.0, "{method:?} empty, {l:e}");
+            assert_eq!(of(&chain(l), &[1e-9 / l, 100.0], 1.0), 2.0, "{method:?} nearly, {l:e}");
+            let both = [-l, l, l, -l];
+            assert_eq!(of(&both, &[50.0, 50.0], 1.0), 0.0, "{method:?} exchange, {l:e}");
+            // Far below `abstol`, and all of it rounding: the bound holds while an error is
+            // smaller than what it is an error of.
+            assert_eq!(of(&both, &[1e-60, 1e-60], 1.0), 0.0, "{method:?} exchange of dust, {l:e}");
+        }
+        // The area under a concentration in a volume of 1e-10: units, not a fast rate.
+        let area = [-5e3, 0.0, 1e10, 0.0];
+        assert_eq!(of(&area, &[100.0, 1e12], 1e-3), 2.0, "{method:?} units");
+        for bad in [f64::INFINITY, f64::NAN, 1e300, 1e155] {
+            assert_eq!(of(&chain(bad), &[0.0, 100.0], 1.0), 0.0, "{method:?} {bad:e}");
+        }
+        let over = [-1.0, 1e200, 0.0, 1e200, -1.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(of(&over, &[1.0, 1.0, 0.0], 1.0), 0.0, "{method:?} overflow");
+        // A first pivot of 1e-3 where the rest is 1e15.
+        let g = 1.0 / method_gamma(method);
+        let grow = [g - 1e-3, 1e15, 0.0, 1e15, 1e15, 0.0, 0.0, 0.0, -1e30];
+        assert_eq!(of(&grow, &[1.0, 1.0, 0.0], 1.0), 0.0, "{method:?} growth");
+    }
+}
+
+/// [`Reach`] against the steps themselves: on `u' = z u` a step's largest stage value, and the
+/// change of its result by an error in one solve, are within the polynomials at `P = 1/(1 − γz)`,
+/// and the error is reached at `z = 0`. Mutation: an `a_ij`, `c_ij` or end weight left out.
+#[test]
+fn a_steps_rounding_reaches_it_through_every_stage() {
+    for (method, tab) in [(OdeMethod::Rodas4, &RODAS4), (OdeMethod::Rodas5P, &RODAS5P)] {
+        let (r, s) = (Reach::of(method), tab.stages);
+        let at = |p: &Poly, x: f64| p.iter().rev().fold(0.0, |y, c| y * x + c);
+        let mut tightest = 0.0f64;
+        for z in (0..60).map(|i| -10f64.powf(-3.0 + 0.2 * i as f64)).chain([0.0]) {
+            let w = tab.gamma / (1.0 - tab.gamma * z);
+            let step = |source: &dyn Fn(usize) -> f64, u: f64| {
+                let (mut k, mut size) = ([0.0; MAX_ROS_STAGES], 0.0f64);
+                let mut y = u;
+                for i in 0..s {
+                    y = u + (0..i).map(|j| tab.a[i][j] * k[j]).sum::<f64>();
+                    let c: f64 = (0..i).map(|j| tab.c[i][j] * k[j]).sum();
+                    k[i] = w * (z * y + c) + source(i);
+                    let stage = (y - u).abs() + k[i].abs();
+                    assert!(stage.is_finite());
+                    size = size.max(stage);
+                }
+                (y + k[s - 1], size, k[0])
+            };
+            let p = 1.0 / (1.0 - tab.gamma * z);
+            let (_, size, k1) = step(&|_| 0.0, 1.0);
+            assert!(size <= at(&r.size, p) * k1.abs() * (1.0 + 1e-9), "{method:?} {z:e}: {size:e}");
+            let e: f64 = (0..s).map(|a| step(&|i| (i == a) as u8 as f64, 0.0).0.abs()).sum();
+            assert!(e <= at(&r.error, p) * (1.0 + 1e-9), "{method:?} {z:e}: {e}");
+            let ratio = e / at(&r.error, p);
+            assert!(ratio.is_finite());
+            tightest = tightest.max(ratio);
+        }
+        eprintln!("{method:?}: error {:?}, tightest {tightest:.2}", r.error);
+        assert!(tightest > 0.05, "{method:?}: {tightest}");
+    }
+}

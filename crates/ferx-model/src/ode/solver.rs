@@ -1447,6 +1447,8 @@ pub trait StepBody<T: PkNum>: Stepper<T> {
     fn carried_into(&self, out: &mut Vec<T>);
     /// Set the carried state, the start included.
     fn set_carried(&mut self, v: &[T]);
+    /// The tolerances of the solve the step is recorded for, where it reads them.
+    fn set_tolerances(&mut self, _opts: &OdeSolverOptions) {}
 }
 
 /// A carried state ([`StepBody::carried_into`]'s order) read in place at a stride: component

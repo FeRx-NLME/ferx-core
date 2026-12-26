@@ -319,7 +319,7 @@ fn a_singular_block_is_flagged_and_leaves_finite_values() {
         let k = |c: f64| Tr::from_f64(c);
         let mut m = [e[0], k(0.0), k(0.0), k(3.0), e[1], k(1.0), k(4.0), k(1.0), k(2.0)];
         let mut piv = vec![k(0.0); lu_piv_len::<Tr>(3)];
-        let ok = lu_factor_flag_g(&mut m, &mut piv, 3);
+        let ok = lu_factor_flag_g(&mut m, &mut piv, 3, &[]);
         let mut x = [k(1.0), k(2.0), k(3.0)];
         lu_solve_in_place_g(&m, &piv, 3, &mut x);
         vec![ok, x[0], x[1], x[2]]
