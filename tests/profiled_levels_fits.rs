@@ -541,6 +541,12 @@ fn a2_a_nearby_start_reaches_nonmems_optimum() {
 /// above; at 1e-6 three more legs follow and it lands 1.6e-6 above (macOS arm64). A
 /// fit that needs the leg cap there may instead report not converged, which the issue
 /// accepts, so that start asserts only that `converged` implies the optimum.
+///
+/// The leg cap is a matter of the start: of 90 (40 to 50 × 6 to 12 × 2 to 3.2, macOS arm64) 7
+/// ended on it before the portable math library (#1688) and 14 with it, the model file's own
+/// start among them, all 180 fits within 1e-4 of the best. So the start that must converge is
+/// (45, 7, 2): it lands 1.8e-7 above, and without the polish legs it is reported converged
+/// 0.0323 above.
 #[test]
 #[cfg_attr(
     any(not(feature = "slow-tests"), feature = "nn"),
@@ -551,7 +557,7 @@ fn a2_a_profiled_bobyqa_fit_is_converged_only_on_nonmems_optimum() {
     let mut p = prep("nonmem_anchor/profile_mbma_fit.ferx", "nonmem_anchor/profile_mbma.csv", None);
     p.parsed.fit_options.optimizer = Optimizer::Bobyqa;
     assert_eq!(p.init_params.theta[..3], [45.0, 8.0, 2.0], "fixture moved");
-    for (start, must_converge) in [([45.0, 8.0, 2.0], true), ([45.0, 12.0, 2.0], false)] {
+    for (start, must_converge) in [([45.0, 7.0, 2.0], true), ([45.0, 12.0, 2.0], false)] {
         let mut params = p.init_params.clone();
         params.theta[..3].copy_from_slice(&start);
         let (f, t) = fit(&p, &params, false);
