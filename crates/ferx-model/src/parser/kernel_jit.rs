@@ -5050,6 +5050,13 @@ pub enum Call {
     },
 }
 
+impl Call {
+    /// See [`Plan::is_exact`].
+    fn exact(&self) -> bool {
+        matches!(self, Call::Chunk { .. } | Call::Loop { spec: CallKind::Linear(_), .. })
+    }
+}
+
 /// A subject's compiled recording: the chunk calls over one buffer of lane blocks.
 /// Slots `0..n_eta` are η (one-hot seeded), then θ, then every chunk output.
 pub struct Plan {
@@ -5064,8 +5071,8 @@ pub struct Plan {
     slot_dirs: Arc<[DirMask]>,
     outs: Vec<u32>,
     guard: Option<u32>,
-    /// Every call is a chunk ([`Plan::chunks_only`]).
-    chunky: bool,
+    /// No call is a loop ([`Plan::is_exact`]).
+    exact: bool,
     /// Each `(layout, direction)`'s resolved kernels, claimed once by the first caller into
     /// a free slot and read without a lock after ([`Plan::fns`]).
     resolved: [OnceLock<Resolved>; RESOLVED_SLOTS],
@@ -5625,7 +5632,7 @@ impl Recording {
             })
             .collect();
         Plan {
-            chunky: calls.iter().all(|c| matches!(c, Call::Chunk { .. })),
+            exact: calls.iter().all(Call::exact),
             calls,
             n_slots: p.n_slots,
             layout: p.layout,
@@ -5903,7 +5910,7 @@ impl Recording {
             None => None,
         };
         let plan = Plan {
-            chunky: calls.iter().all(|c| matches!(c, Call::Chunk { .. })),
+            exact: calls.iter().all(Call::exact),
             calls,
             n_slots,
             layout,
@@ -6064,7 +6071,7 @@ pub struct LastRun {
 }
 
 /// A subject's forward at the end of its inner solve ([`keep_last_run`]): the slots of a
-/// chunk-only plan at its inner layout, which [`Plan::adopt`] turns back into a [`Fwd`] for the
+/// exact plan ([`Plan::is_exact`]) at its inner layout, which [`Plan::adopt`] turns back into a [`Fwd`] for the
 /// outer gradient's reverse, so that does not run the same forward again at `η̂`.
 pub struct Kept {
     plan: u64,
@@ -6096,7 +6103,7 @@ pub fn inputs_match(buf: &[f64], l: usize, n_eta: usize, theta: &[f64], eta: &[f
 }
 
 /// Keep, for `owner` (the subject), the forward this thread's last [`Plan::run`] left in
-/// `BUF`, when that was a chunk-only plan's run at exactly `(theta, eta)`. Replaces what the
+/// `BUF`, when that was an exact plan's run at exactly `(theta, eta)`. Replaces what the
 /// owner had kept.
 pub fn keep_last_run(owner: usize, model: u64, theta: &[f64], eta: &[f64]) {
     let Some(last) = LAST_RUN.with(|c| c.get()) else {
@@ -6544,7 +6551,7 @@ impl Plan {
                 out[i * l..(i + 1) * l].copy_from_slice(&buf[o as usize * l..(o as usize + 1) * l]);
             }
             LAST_RUN.with(|c| {
-                c.set(self.chunky.then_some(LastRun {
+                c.set(self.exact.then_some(LastRun {
                     plan: self.serial,
                     layout: self.layout,
                     need,
@@ -6556,10 +6563,10 @@ impl Plan {
         })
     }
 
-    /// Whether every call is a chunk: the plan then holds the whole prediction as straight-line
-    /// code (an exact linear segment is one), with no loop call a solver controller drives.
-    pub fn chunks_only(&self) -> bool {
-        self.chunky
+    /// Whether no call is a loop that a solver controller or an iteration drives: every one is a
+    /// chunk or an exact propagation, whose values are the native walk's bits.
+    pub fn is_exact(&self) -> bool {
+        self.exact
     }
 
     /// The outputs' values at `(theta, eta)`, no derivative lanes, into `out` (`n_out`): the
@@ -6594,10 +6601,11 @@ impl Plan {
     /// `owner`'s forward kept at the end of its inner solve ([`keep_last_run`]) as a [`Fwd`] at
     /// `layout`, when this plan made it at exactly `(theta, eta)` and `layout` is the inner
     /// one; taken, so one gradient reads it. Its slots are the ones [`Self::forward_kept`] would
-    /// compute (the same chunks over the same inputs), a chunk-only plan having no run logs.
+    /// compute (the same calls over the same inputs); the exact calls run again to keep what their
+    /// reverse reads, the chunks do not.
     pub fn adopt(&self, owner: usize, layout: Layout, theta: &[f64], eta: &[f64]) -> Option<Fwd> {
         // (A value-layout chunk's reverse reads a tape, which an inner run does not keep.)
-        if !self.chunky || layout != self.layout || layout.lanes() == 1 {
+        if !self.exact || layout != self.layout || layout.lanes() == 1 {
             return None;
         }
         let me = self as *const Plan as usize;
@@ -6610,17 +6618,20 @@ impl Plan {
         {
             return None;
         }
-        let k = t.remove(&owner)?;
+        let mut buf = t.remove(&owner)?.buf;
+        drop(t);
+        let (l, mut logs, mut lin) = (self.lanes, Vec::new(), linear::Store::default());
+        for c in &self.calls {
+            if let Call::Loop { spec: CallKind::Linear(s), args, outs } = c {
+                let mut tmp = Buf::new(0);
+                let (read, out) = call_slots(&mut buf, outs, l);
+                let inputs = read_slots(read, args, l, &mut tmp.0);
+                logs.push(CallLog::Linear(Some(s.run(layout, args, inputs, &mut lin, true, out)?)));
+            }
+        }
         #[cfg(any(test, feature = "test-support"))]
         ADOPTS.with(|c| c.set(c.get() + 1));
-        Some(Fwd {
-            plan: me,
-            layout,
-            buf: k.buf,
-            logs: Vec::new(),
-            lin: Default::default(),
-            tape: Vec::new(),
-        })
+        Some(Fwd { plan: me, layout, buf, logs, lin, tape: Vec::new() })
     }
 
     /// The forward over any `layout`: η's and θ's lanes from `u` and `params` (laid out at
@@ -7403,7 +7414,7 @@ impl Plan {
     }
 
     fn cut(&self, keep: &[usize]) -> Option<Plan> {
-        if !self.chunky || self.sub_of.is_some() || keep.windows(2).any(|w| w[0] >= w[1]) {
+        if !self.exact || self.sub_of.is_some() || keep.windows(2).any(|w| w[0] >= w[1]) {
             return None;
         }
         let mut need = vec![false; self.n_slots];
@@ -7412,8 +7423,15 @@ impl Plan {
         }
         let mut calls: Vec<Call> = Vec::new();
         for c in self.calls.iter().rev() {
-            let Call::Chunk { prog, idx, lits, .. } = c else {
-                return None;
+            let (prog, idx, lits) = match c {
+                Call::Chunk { prog, idx, lits, .. } => (prog, idx, lits),
+                // Whole, and never dropped: the forward's logs are read back call by call.
+                Call::Loop { spec, args, outs } => {
+                    args.iter().for_each(|&a| need[a as usize] = true);
+                    let (spec, args, outs) = (spec.clone(), args.clone(), outs.clone());
+                    calls.push(Call::Loop { spec, args, outs });
+                    continue;
+                }
             };
             let n_in = prog.n_in;
             let reads: Vec<usize> =
@@ -7447,7 +7465,7 @@ impl Plan {
             slot_dirs: self.slot_dirs.clone(),
             outs: keep.iter().map(|&k| self.outs[k]).collect(),
             guard: None,
-            chunky: true,
+            exact: true,
             resolved: Default::default(),
             ode_override: None,
             declined: 0,

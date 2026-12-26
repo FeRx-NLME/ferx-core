@@ -17778,7 +17778,7 @@ fn bench_contracted_routes() {
             let mut once = |i: usize, timed: bool| {
                 set_exact_route(routes[i]);
                 // What the fit's inner solve leaves behind: its last forward at `η̂`, first
-                // order, kept (a chunky plan's gradient adopts it; the solve is untimed, as in a
+                // order, kept (an exact plan's gradient adopts it; the solve is untimed, as in a
                 // fit it is the solve's). The same `η̂` bits every time.
                 let e = ebe_for(&m, &s, &at, 1e-12, true);
                 assert_eq!(e, eta, "the inner solve is deterministic");

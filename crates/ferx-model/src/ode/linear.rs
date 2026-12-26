@@ -1260,7 +1260,11 @@ fn segment_span<T: PkNum>(
         at.push(gaps.len());
     }
     let from: Vec<_> = (0..gaps.len()).map(|k| (k == 0).then_some(0)).collect();
-    let flowed = T::linear_flow(&al, &part(b), &part(u0), &from, &gaps)?;
+    // With every state dormant nothing moves, and there is no system to propagate.
+    let flowed = match nl {
+        0 => Vec::new(),
+        _ => T::linear_flow(&al, &part(b), &part(u0), &from, &gaps)?,
+    };
     states.clear();
     for (k, &g) in at.iter().enumerate() {
         x.clear();

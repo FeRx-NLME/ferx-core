@@ -2270,12 +2270,12 @@ fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Opti
 /// The subject's predictions at `eta` (the stacked `[η, κ]` under IOV) into `out`, from the
 /// compiled plan's value-only forward ([`kj_fwd::Plan::run_values`]) instead of the native
 /// predictor; `false` leaves the native predictor to answer. Served only where the plan is
-/// straight-line code (`chunks_only`): a closed form, or an `[odes]` model on the exact linear
+/// exact (`is_exact`): a closed form, or an `[odes]` model on the exact linear
 /// path. Both are one implementation with the native walk (the same generic kernels over `f64`
 /// and over the recording type, host analyses shared), so the values are bit-equal to it (pinned
 /// by `plan_values_are_bit_equal_to_the_native_predictor` and
 /// `linear_ode_plan_values_are_bit_equal_to_the_native_predictor`). A nonlinear ODE drives a
-/// solver loop, so its plan is not `chunks_only` and declines; so do a closed form rerouted to
+/// solver loop, so its plan is not exact and declines; so do a closed form rerouted to
 /// its ODE twin, an SDE and a FREM model, and a recording that is open.
 pub fn plan_values(
     model: &CompiledModel, subject: &Subject,
@@ -2308,7 +2308,7 @@ pub fn plan_values(
                 return None;
             }
             // Declined, not unserved: the plan is fine for the gradient, and must not be marked bad.
-            if !plan.chunks_only() {
+            if !plan.is_exact() {
                 return Some(false);
             }
             plan.run_values(theta, &eta_p, out).then_some(true)

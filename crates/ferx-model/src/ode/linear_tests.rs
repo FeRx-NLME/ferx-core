@@ -368,6 +368,19 @@ fn dormancy_cases<T: PkNum>(u: &[T], p: &[T], _t: f64, du: &mut [T]) {
     du[5] = rate;
 }
 
+/// With every state dormant there is no system to exponentiate: the segment holds its entry
+/// state bit for bit.
+#[test]
+fn a_segment_of_dormant_states_holds_its_entry() {
+    let (u0, saveat) = ([3.0, 0.0], [0.5, 2.0]);
+    let still = |_: &[f64], _: &[f64], _: f64, du: &mut [f64]| du.fill(0.0);
+    let (hard, _) = linear_segment_g::<f64>(&still, &u0, (0.0, 2.0), &[], &saveat, &[]).unwrap();
+    assert_eq!(hard.len(), 2);
+    for p in &hard {
+        assert_eq!(p.u, u0, "t = {}", p.t);
+    }
+}
+
 #[test]
 fn a_dormant_state_is_left_out_and_every_live_one_kept() {
     use crate::ode::linear::DORMANT_STATES;

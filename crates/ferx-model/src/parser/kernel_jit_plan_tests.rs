@@ -1647,7 +1647,7 @@ fn every_dose_field_a_recording_reads_keys_the_plan() {
 fn a_kept_forward_is_adopted_only_by_the_plan_that_made_it() {
     let _resets = resets_shared();
     let (a, b) = (square_plan(), square_plan());
-    assert!(a.chunky && b.chunky && a.layout == b.layout);
+    assert!(a.exact && b.exact && a.layout == b.layout);
     assert_ne!(a.serial, b.serial, "serials are unique");
     let owner = 0x5eed_0007usize;
     let keep = |p: &Plan| {
