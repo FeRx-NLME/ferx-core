@@ -325,3 +325,35 @@ fn a_trial_without_an_objective_forms_no_gradient() {
 
 /// The step budget at which this data's search, and nothing at its estimates, runs short.
 const RECOVERS_AT: usize = 20;
+
+/// A simulated data set has no number at a time its solve did not reach, so the fit to it is refused
+/// by name. Mutation: the positivity floor on every value (`NaN.max(0.001)` is 0.001, which the fit
+/// takes for an observation).
+#[test]
+fn a_simulation_whose_solve_did_not_finish_is_not_fitted() {
+    for (max_steps, finishes) in [(3, false), (10_000, true)] {
+        let text = format!(
+            "[parameters]\n  theta TVVM(20.0, 0.1, 500.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_VM ~ 0.09\n  sigma S ~ 0.04\n[individual_parameters]\n  \
+             VM = TVVM * exp(ETA_VM)\n  V = TVV\n[structural_model]\n  \
+             ode(obs_cmt=central, states=[central])\n[odes]\n  \
+             d/dt(central) = -VM * central / (5 * V + central)\n[scaling]\n  y = central / V\n\
+             [error_model]\n  DV ~ proportional(S)\n[fit_options]\n  method = focei\n  \
+             maxiter = 1\n  covariance = false\n  ode_method = rk45\n  \
+             ode_max_steps = {max_steps}\n[simulation]\n  n_subjects = 3\n  dose_amt = 1000.0\n  \
+             dose_cmt = 1\n  times = [1.0, 24.0, 47.0]\n  seed = 1\n"
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("m.ferx");
+        std::fs::write(&path, text).expect("write model");
+        let run = run_model_simulate(path.to_str().unwrap());
+        if finishes {
+            let (_, pop) = run.expect("simulates and fits");
+            assert!(pop.subjects.iter().all(|s| s.observations.iter().all(|&dv| dv > 0.001)));
+        } else {
+            let code =
+                run.expect_err("no data to fit").diagnostic().expect("a diagnostic").code.clone();
+            assert_eq!(code, "E_NONFINITE_DV");
+        }
+    }
+}

@@ -4143,15 +4143,17 @@ pub(crate) fn unfinished_solves_warning(
         "Every solve at the final estimates finished, but the fit was kept away from the \
          parameter values where one did not"
     } else {
-        "The subjects they belong to have NaN predictions and no usable objective at the final \
-         estimates"
+        "At the final estimates some predictions (PRED or IPRED) of the subjects they belong to \
+         may be NaN; without its individual predictions a subject has no usable objective"
     };
     let msg = format!(
         "W_ODE_SOLVE_UNFINISHED: {during} ODE solve(s) during the fit and {at} at the final \
          estimates stopped before their last requested time, most often because they used up \
          ode_max_steps ({max_steps}). The times a solve did not reach are NaN, so the point it \
          was made at is rejected, not scored. {consequence}. Raise ode_max_steps, or name a \
-         stiff ode_method (rodas5p, rodas4, rosenbrock23)."
+         stiff ode_method (rodas5p, rodas4, rosenbrock23). If a state reaches 0 and its \
+         elimination is not smooth there (a power below 1, or a switch such as if (x > 0)), no \
+         setting helps reliably: write the elimination so that it falls smoothly to 0."
     );
     let details = serde_json::json!({
         "unfinished_during_fit": during,

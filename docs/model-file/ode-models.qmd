@@ -909,6 +909,13 @@ during the whole fit, and those at the final estimates. Raise `ode_max_steps`, o
 `ode_method`. When only the first count is not zero the estimates are sound, but the fit was
 kept away from the parameter values that failed, and a better fit may lie there.
 
+**A state that empties completely** can stop any method. With an elimination by `sqrt(central)`, by
+`central^0.7`, or of zero order behind `if (central > 0)`, the amount reaches 0 at a finite time and
+the right-hand side is not smooth there. The times after it are then `NaN`, although the model has a
+solution. Write the elimination so that it falls smoothly to 0: `exp(0.7 * log(central))` for
+`central^0.7`, or `central / (central + small)` in place of the switch, which changes the model
+slightly near 0.
+
 When a state has become non-finite because the right-hand side diverged, no solver setting helps.
 That is counted apart, as a diverged segment (#1539).
 

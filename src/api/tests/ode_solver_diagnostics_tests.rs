@@ -1385,8 +1385,13 @@ fn the_fits_unfinished_solves_line_gives_both_counts_and_the_remedy() {
     assert!(unfinished_solves_warning(0, &at(2, 2), 500).is_none(), "divergences alone");
     for (during, stats, n, says) in [
         (7, at(0, 0), 0, "Every solve at the final estimates finished"),
-        (7, at(3, 1), 2, "NaN predictions and no usable objective at the final estimates"),
-        (0, at(2, 0), 2, "NaN predictions"),
+        (
+            7,
+            at(3, 1),
+            2,
+            "some predictions (PRED or IPRED) of the subjects they belong to may be NaN",
+        ),
+        (0, at(2, 0), 2, "without its individual predictions a subject has no usable objective"),
     ] {
         let (msg, entry) = unfinished_solves_warning(during, &stats, 500).expect("a warning");
         let head = format!(
@@ -1394,7 +1399,8 @@ fn the_fits_unfinished_solves_line_gives_both_counts_and_the_remedy() {
              estimates"
         );
         assert!(msg.starts_with(&head), "{msg}");
-        for want in [says, "ode_max_steps (500)", "Raise ode_max_steps", "rodas5p"] {
+        let advice = ["ode_max_steps (500)", "Raise ode_max_steps", "rodas5p", "a state reaches 0"];
+        for want in [says].into_iter().chain(advice) {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
         assert!(!msg.contains('\n') && !msg.contains("  "), "one line: {msg}");
