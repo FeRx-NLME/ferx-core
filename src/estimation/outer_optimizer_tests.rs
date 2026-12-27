@@ -6734,7 +6734,8 @@ pub(crate) mod outer_fd_fallback {
         let held = &mode_true + DVector::from_element(mode_true.len(), 0.2);
         let log = OuterFdDeclineLog::new(1);
         log.record(0);
-        let (_, mode) = declined_salvage(false, 0, &x, p, model, s, &held, &bounds, &stage, &log);
+        let (_, mode) =
+            declined_salvage(false, 0, &x, p, model, s, &held, &bounds, &stage, &log, None);
         let mode = mode.expect("an exact salvage hands its mode back");
         assert_eq!(mode.len(), mode_true.len(), "eta and every occasion's kappa");
         let (mut to_true, mut to_held) = (0.0f64, 0.0f64);
@@ -6788,6 +6789,7 @@ pub(crate) mod outer_fd_fallback {
             &bounds,
             &opts,
             &log,
+            None,
         );
         assert_eq!((g, mode), (vec![0.0; x.len()], None));
         let w = outer_fd_fallback_warning(&pop, &log).expect("a zeroed decline warns");
@@ -6836,7 +6838,7 @@ pub(crate) mod outer_fd_fallback {
         let log = OuterFdDeclineLog::new(1);
         log.record(0);
         let (served, mode) =
-            declined_salvage(false, 0, &x, p, model, s, &stacked, &bounds, &stage, &log);
+            declined_salvage(false, 0, &x, p, model, s, &stacked, &bounds, &stage, &log, None);
         assert!(log.all_declines_exact(), "served exactly");
         // The joint mode the gradient was taken at flows back like a polished one: the full
         // stacked [η̂, κ̂] width, so `adopt_polished_modes` takes the κ̂ cells too.
@@ -6886,6 +6888,7 @@ pub(crate) mod outer_fd_fallback {
             &bounds,
             &opts,
             &log,
+            None,
         );
         assert!(mode.is_none(), "a reconverged salvage has no single mode");
         let oracle =
@@ -7024,6 +7027,7 @@ pub(crate) mod outer_fd_fallback {
                 &bounds,
                 &opts,
                 &OuterFdDeclineLog::new(1),
+                None,
             )
         };
         assert_eq!(salvage(&h_repelled).0, vec![0.0; x.len()]);
@@ -8238,8 +8242,12 @@ pub(crate) mod outer_fd_fallback {
         let blown = [best[0] + 2.0 * tau * 4.0, best[1] + 2.0 * tau * 6.0];
         let ofv_blown = best_ofv + 2.0 * tau * n_total as f64;
         let trial = |ofv: f64, contribs: &[f64], incumbent: bool| -> bool {
-            let t =
-                OuterTrial { ofv, contribs, incumbent: incumbent.then_some((best_ofv, &best[..])) };
+            let t = OuterTrial {
+                ofv,
+                contribs,
+                incumbent: incumbent.then_some((best_ofv, &best[..])),
+                rejected_step: None,
+            };
             skip_fd_salvage(&t, 0, n_obs[0], n_total)
         };
         assert!(trial(ofv_blown, &blown, true), "both gates over the line: fires");
@@ -8269,12 +8277,14 @@ pub(crate) mod outer_fd_fallback {
             ofv: ofv_blown,
             contribs: &[best[0] + tau + 1e-9, blown[1]],
             incumbent: Some((best_ofv, &best[..])),
+            rejected_step: None,
         };
         assert!(skip_fd_salvage(&t, 0, 0, n_total), "n_obs = 0: excess > τ fires");
         let t = OuterTrial {
             ofv: ofv_blown,
             contribs: &[best[0] + tau - 1e-9, blown[1]],
             incumbent: Some((best_ofv, &best[..])),
+            rejected_step: None,
         };
         assert!(!skip_fd_salvage(&t, 0, 0, n_total), "n_obs = 0: excess < τ does not");
 
@@ -8286,6 +8296,7 @@ pub(crate) mod outer_fd_fallback {
             ofv: ofv_blown,
             contribs: &blown,
             incumbent: Some((best_ofv, &best[..1])),
+            rejected_step: None,
         };
         assert!(!skip_fd_salvage(&t, 0, n_obs[0], n_total), "length mismatch: no");
     }
@@ -8414,7 +8425,12 @@ pub(crate) mod outer_fd_fallback {
         let (g_same, log_same) = assemble(
             &x_inc,
             at_inc,
-            OuterTrial { ofv: ofv_inc, contribs: &c_inc, incumbent: Some((ofv_inc, &c_inc)) },
+            OuterTrial {
+                ofv: ofv_inc,
+                contribs: &c_inc,
+                incumbent: Some((ofv_inc, &c_inc)),
+                rejected_step: None,
+            },
         );
         assert_eq!(bits(&g_plain), bits(&g_same), "an ordinary point is untouched");
         assert_eq!(log_plain.declined_indices(), vec![1]);
@@ -8423,8 +8439,12 @@ pub(crate) mod outer_fd_fallback {
         assert_eq!(log_same.skipped_salvages(), 0);
 
         // 2. Blown-up rejected point: the declining subject contributes nothing.
-        let blown =
-            OuterTrial { ofv: ofv_bad, contribs: &c_bad, incumbent: Some((ofv_inc, &c_inc)) };
+        let blown = OuterTrial {
+            ofv: ofv_bad,
+            contribs: &c_bad,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_unguarded, _) = assemble(&x_bad, at_bad, OuterTrial::unknown());
         let (g_guarded, log_guarded) = assemble(&x_bad, at_bad, blown);
         assert_eq!(log_guarded.declined_indices(), vec![1], "still a decline");
@@ -8476,8 +8496,12 @@ pub(crate) mod outer_fd_fallback {
 
         // 3. Population gate: the same blown-up subject at a point claimed better than
         //    the incumbent keeps the salvage.
-        let improving =
-            OuterTrial { ofv: ofv_inc - 1.0, contribs: &c_bad, incumbent: Some((ofv_inc, &c_inc)) };
+        let improving = OuterTrial {
+            ofv: ofv_inc - 1.0,
+            contribs: &c_bad,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_improving, log_improving) = assemble(&x_bad, at_bad, improving);
         assert_eq!(log_improving.skipped_salvages(), 0, "population gate holds");
         assert_eq!(bits(&g_improving), bits(&g_unguarded));
@@ -8486,8 +8510,12 @@ pub(crate) mod outer_fd_fallback {
         //    point keeps the salvage.
         let mut c_mild = c_bad.clone();
         c_mild[1] = c_inc[1] + 0.5 * tau * n_obs_1 as f64;
-        let mild =
-            OuterTrial { ofv: ofv_bad, contribs: &c_mild, incumbent: Some((ofv_inc, &c_inc)) };
+        let mild = OuterTrial {
+            ofv: ofv_bad,
+            contribs: &c_mild,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_mild, log_mild) = assemble(&x_bad, at_bad, mild);
         assert_eq!(log_mild.skipped_salvages(), 0, "subject gate holds");
         assert_eq!(bits(&g_mild), bits(&g_unguarded));
@@ -8613,6 +8641,164 @@ pub(crate) mod outer_fd_fallback {
             st.begin_run();
             assert!(!st.undefined_step(2e20), "the start of a leg");
         }
+    }
+
+    /// A trial above the run's start is rejected by L-BFGS whatever its iterate, and only then is
+    /// the gradient's slope all that is read. The step is measured from the run's lowest point,
+    /// and a new run knows nothing of the last. Mutations: the lowest objective as the bound; the
+    /// start as the origin; `begin_run` left out; the algorithm not asked.
+    #[test]
+    fn lbfgs_rejects_a_trial_above_the_start_of_its_run() {
+        let mut st = SalvageGuardState::new(SalvageGuardPolicy::Off);
+        assert!(st.rejected_step(&[1.0, 1.0], 2e20).is_none(), "the start");
+        st.observe(&[1.0, 1.0], 100.0, vec![100.0], true, true);
+        st.observe(&[2.0, 1.0], 60.0, vec![60.0], true, true);
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 101.0), Some(vec![3.0, -1.0]));
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 99.0), None, "above the iterate only");
+        assert_eq!(st.rejected_step(&[5.0, 0.0], f64::NAN), None);
+        st.begin_run();
+        assert!(st.rejected_step(&[5.0, 0.0], 1e9).is_none());
+        st.observe(&[2.0, 1.0], 60.0, vec![60.0], true, false);
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 99.0), Some(vec![3.0, -1.0]));
+        for policy in
+            [SalvageGuardPolicy::LastGradientPointIfFresh, SalvageGuardPolicy::BestEvaluation]
+        {
+            let mut st = SalvageGuardState::new(policy);
+            st.observe(&[1.0, 1.0], 100.0, vec![100.0], true, true);
+            assert_eq!(st.rejected_step(&[5.0, 0.0], 101.0), None, "{policy:?}");
+        }
+    }
+
+    /// [`slope_along`]: the slope of the whole gradient along the step for two evaluations, one
+    /// side where the other is missing, nothing where both are. Mutations: `/ dd` left out; a
+    /// failed side taken as a value; the step of the largest coordinate rather than the smallest.
+    #[test]
+    fn a_slope_along_the_step_is_the_gradients() {
+        let f = |x: &[f64]| x[0].powi(3) + 2.0 * x[0] * x[1] - (0.3 * x[2]).sin();
+        let (x, d) = ([1.2f64, -0.7, 30.0], [0.5f64, 0.0, -4.0]);
+        let grad = [3.0 * x[0] * x[0] + 2.0 * x[1], 2.0 * x[0], -0.3 * (0.3 * x[2]).cos()];
+        let dot = |a: &[f64]| a.iter().zip(&d).map(|(a, d)| a * d).sum::<f64>();
+        let wide = PackedBounds { lower: vec![-99.0; 3], upper: vec![99.0; 3] };
+        let floor = [1.0; 3];
+        let n = std::cell::Cell::new(0);
+        let counted = |v: &[f64]| {
+            n.set(n.get() + 1);
+            for k in 0..3 {
+                assert!((v[k] - x[k]).abs() <= 1.0001e-4 * (1.0 + x[k].abs()), "{v:?}");
+            }
+            f(v)
+        };
+        let g = slope_along(&x, &d, &floor, &wide, counted);
+        assert_eq!((n.get(), g[1]), (2, 0.0));
+        // Measured: 2.0e-7 two-sided, 1.4e-3 one-sided.
+        let gap = |g: &[f64]| (dot(g) / dot(&grad) - 1.0).abs();
+        assert!(gap(&g) < 2e-6, "{:e}", gap(&g));
+        for sign in [1.0, -1.0] {
+            let half = |v: &[f64]| if sign * (v[0] - x[0]) > 0.0 { 1e20 } else { f(v) };
+            let g = slope_along(&x, &d, &floor, &wide, half);
+            eprintln!("MEASURE one-sided {:e}", gap(&g));
+            assert!(gap(&g) < 1e-2, "{sign}: {:e}", gap(&g));
+        }
+        let tight = PackedBounds { lower: vec![-99.0; 3], upper: vec![x[0], 99.0, 99.0] };
+        let inside = |v: &[f64]| {
+            assert!(v[0] <= x[0]);
+            f(v)
+        };
+        assert!(gap(&slope_along(&x, &d, &floor, &tight, inside)) < 1e-2);
+        assert_eq!(slope_along(&x, &d, &floor, &wide, |_| f64::NAN), [0.0; 3]);
+        assert_eq!(slope_along(&x, &[0.0; 3], &floor, &wide, f), [0.0; 3]);
+    }
+
+    /// A subject declined at a trial that is rejected is re-solved twice, not `2·n_free` times,
+    /// for the slope its whole reconverged gradient has along the step. Mutation: the step not
+    /// passed on.
+    #[test]
+    fn a_declined_subject_at_a_rejected_trial_gives_the_slope() {
+        let (model, _, declining) = analytic_and_declining();
+        let params = &model.default_params;
+        let PackedStart { packed: x, bounds, .. } = pack_with_bounds(params);
+        let opts = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            ..FitOptions::default()
+        };
+        let eta = DVector::from_element(model.n_eta, 0.1);
+        let d: Vec<f64> = (0..x.len()).map(|k| 0.3 - 0.2 * k as f64).collect();
+        let run = |step: Option<&[f64]>| {
+            let log = OuterFdDeclineLog::new(1);
+            log.record(0);
+            crate::estimation::inner_optimizer::record_inner_solves(|| {
+                declined_salvage(
+                    true, 0, &x, params, &model, &declining, &eta, &bounds, &opts, &log, step,
+                )
+                .0
+            })
+            .0
+        };
+        let (whole, slope) = (run(None), run(Some(&d)));
+        let dot = |g: &[f64]| g.iter().zip(&d).map(|(g, d)| g * d).sum::<f64>();
+        let gap = (dot(&slope) / dot(&whole) - 1.0).abs();
+        eprintln!("MEASURE slope {} of {}, gap {gap:.2e}", dot(&slope), dot(&whole));
+        assert!(gap < 1e-4, "{gap:e}");
+        let along = slope[0] / d[0];
+        assert!(slope.iter().zip(&d).all(|(g, d)| (g - along * d).abs() <= 1e-12 * along.abs()));
+        assert_ne!(whole, slope);
+    }
+
+    /// The same under IOV, through the assembly: a population of one declined subject has its
+    /// slope for a gradient. Mutation: the step not passed on by the IOV assembly.
+    #[test]
+    fn a_declined_iov_subject_at_a_rejected_trial_gives_the_slope() {
+        let prep = crate::prepare_run("examples/warfarin_iov.ferx", Some("data/warfarin_iov.csv"))
+            .expect("prepare");
+        let (model, p) = (&prep.parsed.model, &prep.init_params);
+        // Its own subject: the seam is process-wide and goes by content.
+        let mut subject = prep.population.subjects[0].clone();
+        subject.doses[0].amt *= 1.01;
+        let pop = mk_pop(vec![subject]);
+        crate::parser::model_parser::rhs_regcode::kernel_jit::fail_plans_of(&pop.subjects[0]);
+        let PackedStart { packed: x, bounds, .. } = pack_with_bounds(p);
+        let stage = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            ..FitOptions::default()
+        };
+        let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+            model,
+            &pop.subjects[0],
+            &unpack_params(&x, p),
+            500,
+            1e-10,
+            None,
+            None,
+            0,
+            &stage,
+        );
+        let d: Vec<f64> = (0..x.len()).map(|k| 0.3 - 0.07 * k as f64).collect();
+        let run = |rejected_step: Option<&[f64]>| {
+            let trial = OuterTrial { rejected_step, ..OuterTrial::unknown() };
+            let log = OuterFdDeclineLog::new(1);
+            let g = population_gradient_sens_iov_mixed(
+                &x,
+                p,
+                model,
+                &pop,
+                std::slice::from_ref(&ebe.eta),
+                std::slice::from_ref(&ebe.kappas),
+                &bounds,
+                &stage,
+                trial,
+                &log,
+            );
+            g.iter().zip(&d).map(|(g, d)| g * d).sum::<f64>()
+        };
+        let before = SLOPE_SALVAGES.load(Ordering::Relaxed);
+        let whole = run(None);
+        let slope = run(Some(&d));
+        assert!(SLOPE_SALVAGES.load(Ordering::Relaxed) > before);
+        let gap = (slope / whole - 1.0).abs();
+        eprintln!("MEASURE iov slope {slope} of {whole}, gap {gap:.2e}");
+        assert!(gap < 1e-3, "{gap:e}");
     }
 
     /// `for_optimizer` maps each outer optimizer to the policy its acceptance test

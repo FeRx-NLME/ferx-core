@@ -247,11 +247,25 @@ The gates are only a *rejected-trial guarantee* when the reference is the point 
 |---|---|---|
 | NLopt SLSQP | requested only at the first trial of a line search (`mode = −2`) and discarded when that trial fails the L1-merit test; later trials request no gradient; the accepted iterate is re-evaluated with its gradient (`mode = −1`) at the same point | **on** — fires only at a *fresh* point (one whose `x` differs from the previous evaluation's, i.e. a first trial) and measures against the last point at which a gradient was requested, which is then the current iterate; a first trial worse than the iterate fails the merit test and is rejected. The `line > 10` acceptance is a re-evaluation at a non-fresh point, where the guard is off by construction |
 | NLopt MMA | requested at every inner candidate, copied into the model only when `fcur < minf` | **on** — measures against the best evaluation, which with bounds only is exactly MMA's acceptance reference |
-| NLopt L-BFGS (Luksan) | requested at every trial and *read*: `pnint1` interpolates the next step length from the rejected trial's directional derivative; acceptance is relative to the current iterate, which ferx cannot observe, and a trial that passes sufficient decrease but fails the curvature condition is rejected yet can be the best evaluation seen | **off** — no reference ferx can form is a rejected-trial guarantee, so the salvage is always bought |
+| NLopt L-BFGS (Luksan) | requested at every trial and *read*: `pnint1` interpolates the next step length from the rejected trial's directional derivative; acceptance is relative to the current iterate, which ferx cannot observe, and a trial that passes sufficient decrease but fails the curvature condition is rejected yet can be the best evaluation seen | **off** — no reference ferx can form is a rejected-trial guarantee for a trial near the iterate. One above the start of the run is certain to be rejected, and there the salvage is bought [for its slope only](#slope-salvage) |
 | built-in BFGS / L-BFGS | never requested: the backtracking line search evaluates the objective alone; the gradient runs only at the accepted point, measured against the previous accepted iterate | unreachable at a rejected trial by construction |
 | Gauss-Newton, trust region, BOBYQA | never reach the per-subject assembly, or never form a gradient | not applicable |
 
-Measured on the bundled examples: under SLSQP, every fit on which the guard fires (10 examples, 1 to 13 skipped salvages each) keeps every estimate, standard error, OFV, iteration count and sdtab byte-identical to the unguarded run, at up to 4× less wall time where the salvage dominated (`mm_multistart`, 18.2 s → 4.5 s). Under NLopt L-BFGS, the default for analytic models, nothing changes. The bundled reproducer `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv` is unchanged to the byte under either optimizer: after #1519 its 15 remaining declines all sit at one trial whose excess over the incumbent is 33 units on 1,200 observations — nothing there is blown up.
+Measured on the bundled examples: under SLSQP, every fit on which the guard fires (10 examples, 1 to 13 skipped salvages each) keeps every estimate, standard error, OFV, iteration count and sdtab byte-identical to the unguarded run, at up to 4× less wall time where the salvage dominated (`mm_multistart`, 18.2 s → 4.5 s). Under NLopt L-BFGS, the default for analytic models, the guard changes nothing. The bundled reproducer `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv` is unchanged to the byte under either optimizer: after #1519 its 15 remaining declines all sit at one trial whose excess over the incumbent is 33 units on 1,200 observations — nothing there is blown up.
+
+#### Under L-BFGS a hopeless trial costs two solves {#slope-salvage}
+
+NLopt's L-BFGS accepts a trial only when it is lower than the current iterate, so its iterates
+descend from the point the run started at. A trial **above that start** is therefore rejected,
+wherever the iterate is by then. The line search reads one number from its gradient, the slope along
+the step, and the update of the Hessian approximation reads nothing. For a subject that would need
+reconverged finite differences there, ferx takes that slope with **two** re-solves along the step
+instead of `2·n_free`. The two give the same slope up to the error of the differences, so such a
+fit can take another path after the trial, and end elsewhere on an objective with several optima.
+
+The slope applies to FOCE and FOCEI, with and without IOV. Laplace and quadrature form their scores
+together with the objective, before it is known that the trial is rejected, and a mixture has its own
+salvage: they still pay in full.
 
 #### Under L-BFGS a trial without an objective costs no gradient {#undefined-trial}
 

@@ -1718,6 +1718,10 @@ impl NloptState {
 #[cfg(test)]
 pub(crate) static UNDEFINED_TRIALS: AtomicUsize = AtomicUsize::new(0);
 
+/// Declined subjects given the slope alone ([`slope_along`]), on every thread: as above.
+#[cfg(test)]
+pub(crate) static SLOPE_SALVAGES: AtomicUsize = AtomicUsize::new(0);
+
 /// Whether the EBE convergence guard rejects this outer trial:
 ///
 /// 1. **Hard reject** — any subject rejected at its inner start; its `(η, H)` is a
@@ -7496,6 +7500,10 @@ fn optimize_nlopt_attempt_probed(
                 // #1520: per the optimizer's own acceptance test (`SalvageGuardPolicy`),
                 // the incumbent the salvage guard may measure this gradient point against.
                 let guard_reference = state.salvage_guard.reference(xs);
+                let rejected_step: Option<Vec<f64>> = state
+                    .salvage_guard
+                    .rejected_step(xs, raw_ofv)
+                    .map(|d| d.iter().zip(&scale).map(|(d, s)| d * s).collect());
                 let mut grad_raw = if state.salvage_guard.undefined_step(raw_ofv) {
                     #[cfg(test)]
                     UNDEFINED_TRIALS.fetch_add(1, Ordering::Relaxed);
@@ -7540,6 +7548,7 @@ fn optimize_nlopt_attempt_probed(
                                 ofv: raw_ofv,
                                 contribs: &contribs,
                                 incumbent: guard_reference,
+                                rejected_step: rejected_step.as_deref(),
                             },
                             declines,
                             // The predictor reads the mode response only where this evaluation
@@ -9815,6 +9824,7 @@ fn optimize_bfgs(
                 ofv: ofv + nn_reg.penalty_value(&params.theta) + priors.penalty(x),
                 contribs: &contribs,
                 incumbent,
+                rejected_step: None,
             };
             // d(OFV)/d(x) = 2 · Σᵢ d(NLL_i)/d(x), and with `eta_dx` the mode response from the
             // same sweeps.
@@ -10967,7 +10977,7 @@ pub(crate) fn is_structural_decline(
 fn declined_salvage(
     structural: bool, subj_idx: usize, x: &[f64], init_params: &ModelParameters,
     model: &CompiledModel, subject: &Subject, warm: &DVector<f64>, bounds: &PackedBounds,
-    options: &FitOptions, declines: &OuterFdDeclineLog,
+    options: &FitOptions, declines: &OuterFdDeclineLog, rejected_step: Option<&[f64]>,
 ) -> (Vec<f64>, Option<Vec<f64>>) {
     if !structural {
         if let Some((g, mode)) =
@@ -10978,7 +10988,49 @@ fn declined_salvage(
         }
         declines.record_reconverged(subj_idx);
     }
+    if let Some(d) = rejected_step {
+        #[cfg(test)]
+        SLOPE_SALVAGES.fetch_add(1, Ordering::Relaxed);
+        let probe = subject_mode_probe(init_params, model, subject, warm.as_slice(), options);
+        let tol = stencil_inner_tol(options.inner_tol);
+        let floor = fd_step_floors(init_params, model);
+        return (slope_along(x, d, &floor, bounds, |xv| probe(xv, tol).0), None);
+    }
     (subject_reconverged_fd_gradient(x, init_params, model, subject, warm, bounds, options), None)
+}
+
+/// The gradient along `d` alone: `(φ′/d·d)·d` for `φ(t) = eval(x + t·d)` by one central
+/// difference, whose inner product with `d` is the full gradient's. Two evaluations for any
+/// number of parameters.
+///
+/// No coordinate moves further than its own difference in [`central_diff_packed_gated`]. A side
+/// that leaves the bounds or has no value is missing: the difference is then one-sided, and zero
+/// where neither side has one.
+fn slope_along(
+    x: &[f64], d: &[f64], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
+) -> Vec<f64> {
+    let dd: f64 = d.iter().map(|v| v * v).sum();
+    let t = (0..x.len())
+        .filter(|&k| d[k] != 0.0)
+        .map(|k| fd_step(1e-4, x[k], floor[k]) / d[k].abs())
+        .fold(f64::INFINITY, f64::min);
+    if !(dd > 0.0 && dd.is_finite() && t.is_finite()) {
+        return vec![0.0; x.len()];
+    }
+    let at = |t: f64| {
+        let xv: Vec<f64> = x.iter().zip(d).map(|(x, d)| x + t * d).collect();
+        let inside =
+            xv.iter().zip(&bounds.lower).zip(&bounds.upper).all(|((x, l), u)| l <= x && x <= u);
+        let v = if inside { eval(&xv) } else { f64::NAN };
+        crate::stats::likelihood::is_usable_subject_nll(v).then_some(v)
+    };
+    let slope = match (at(t), at(-t)) {
+        (Some(p), Some(m)) => (p - m) / (2.0 * t),
+        (Some(p), None) => at(0.0).map_or(0.0, |c| (p - c) / t),
+        (None, Some(m)) => at(0.0).map_or(0.0, |c| (c - m) / t),
+        (None, None) => 0.0,
+    };
+    d.iter().map(|d| slope / dd * d).collect()
 }
 
 /// The exact analytic outer gradient of one subject at its EBE re-solved at `x` (warm from
@@ -11028,6 +11080,7 @@ fn non_iov_declined_salvage(
     structural: bool, x: &[f64], init_params: &ModelParameters, model: &CompiledModel,
     population: &Population, subj_idx: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>,
     bounds: &PackedBounds, options: &FitOptions, declines: &OuterFdDeclineLog,
+    rejected_step: Option<&[f64]>,
 ) -> (Vec<f64>, Option<Vec<f64>>) {
     let subject = &population.subjects[subj_idx];
     let params = unpack_params(x, init_params);
@@ -11058,6 +11111,7 @@ fn non_iov_declined_salvage(
             bounds,
             options,
             declines,
+            rejected_step,
         ),
     }
 }
@@ -11363,12 +11417,15 @@ pub(crate) struct OuterTrial<'a> {
     pub contribs: &'a [f64],
     /// The incumbent's `(ofv, contribs)`, or `None` before one exists.
     pub incumbent: Option<(f64, &'a [f64])>,
+    /// The step here in packed space, where the point is certain to be rejected and only the
+    /// slope along it is read ([`SalvageGuardState::rejected_step`]).
+    pub rejected_step: Option<&'a [f64]>,
 }
 
 impl OuterTrial<'static> {
     /// No incumbent: the guard cannot fire and every declined subject takes the salvage.
     pub(crate) fn unknown() -> Self {
-        Self { ofv: f64::NAN, contribs: &[], incumbent: None }
+        Self { ofv: f64::NAN, contribs: &[], incumbent: None, rejected_step: None }
     }
 }
 
@@ -11446,18 +11503,19 @@ pub(crate) struct SalvageGuardState {
     last_gradient: Option<(f64, Vec<f64>)>,
     /// `xs` of the previous evaluation of any kind, for the freshness test.
     prev_xs: Option<Vec<f64>>,
-    /// The current optimizer run has evaluated its start.
-    started: bool,
+    /// The first objective of the current optimizer run, and the lowest with its `xs`
+    /// ([`Self::rejected_step`]). `None` until the run has evaluated its start.
+    run: Option<(f64, f64, Vec<f64>)>,
 }
 
 impl SalvageGuardState {
     pub(crate) fn new(policy: SalvageGuardPolicy) -> Self {
-        Self { policy, best: None, last_gradient: None, prev_xs: None, started: false }
+        Self { policy, best: None, last_gradient: None, prev_xs: None, run: None }
     }
 
     /// The optimizer starts again: a leg, or a retry.
     pub(crate) fn begin_run(&mut self) {
-        self.started = false;
+        self.run = None;
     }
 
     /// Whether L-BFGS has stepped to a point where a subject, and so the population, has no
@@ -11466,7 +11524,25 @@ impl SalvageGuardState {
     /// slope. The other algorithms have the guard of their own acceptance tests
     /// ([`Self::reference`]).
     pub(crate) fn undefined_step(&self, ofv: f64) -> bool {
-        self.policy == SalvageGuardPolicy::Off && self.started && ofv >= SUBJECT_SENTINEL_NLL
+        self.policy == SalvageGuardPolicy::Off && self.run.is_some() && ofv >= SUBJECT_SENTINEL_NLL
+    }
+
+    /// The step to `xs` when L-BFGS is certain to reject it, up to its length; `None` for the
+    /// other algorithms, and wherever the step may be accepted.
+    ///
+    /// `plis` accepts a trial on sufficient decrease from its iterate alone, so its iterates
+    /// descend from the run's start (a rise of `2e-13·|f|` passes as rounding) and a trial above
+    /// the start is rejected, wherever the iterate is. All the line search takes from such a
+    /// trial's gradient is its slope along the step (`p` in `ps1l01`): the update pairs are made
+    /// of accepted points. The step is measured from the lowest point of the run: the iterate
+    /// itself, or an earlier trial on the same line. A trial that was lower than the point
+    /// accepted after it makes the direction inexact, and with it one safeguarded interpolation
+    /// (0.01 to 0.9 of the bracket) between a rejected trial and the next.
+    pub(crate) fn rejected_step(&self, xs: &[f64], ofv: f64) -> Option<Vec<f64>> {
+        let (start, _, best) = self.run.as_ref()?;
+        let rejected = ofv > start + 1e-9 * (1.0 + start.abs());
+        (self.policy == SalvageGuardPolicy::Off && rejected && best.len() == xs.len())
+            .then(|| xs.iter().zip(best).map(|(x, b)| x - b).collect())
     }
 
     /// The incumbent to measure the gradient evaluation at `xs` against, or `None` when
@@ -11501,7 +11577,11 @@ impl SalvageGuardState {
         &mut self, xs: &[f64], ofv: f64, contribs: Vec<f64>, gradient_requested: bool,
         improved: bool,
     ) {
-        self.started = true;
+        match &mut self.run {
+            None => self.run = Some((ofv, ofv, xs.to_vec())),
+            Some((_, best, at)) if ofv < *best => (*best, *at) = (ofv, xs.to_vec()),
+            Some(_) => {}
+        }
         if gradient_requested {
             self.last_gradient = Some((ofv, contribs.clone()));
         }
@@ -12178,6 +12258,7 @@ pub(crate) fn population_gradient_sens_mixed_dx(
                                 bounds,
                                 options,
                                 declines,
+                                trial.rejected_step,
                             )
                         },
                     );
@@ -12324,6 +12405,7 @@ pub(crate) fn population_gradient_sens_iov_polished(
                                 bounds,
                                 options,
                                 declines,
+                                trial.rejected_step,
                             )
                         },
                     );

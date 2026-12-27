@@ -11,6 +11,7 @@ pub mod three_compartment;
 pub mod topology;
 pub mod two_compartment;
 
+use crate::math::PortableMath;
 use crate::types::{
     CompiledModel, DoseAttrMap, DoseEvent, PkModel, PkParams, ScalingSpec, Subject,
 };

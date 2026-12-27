@@ -14,7 +14,8 @@
 //!   records an evaluation, or hands the assembly `OuterTrial::unknown()`, leaves it out;
 //! - under **NLopt L-BFGS** the sentence is absent — its policy is `Off` (PR #1525 review:
 //!   no reference ferx can form is a rejected-trial guarantee for Luksan's line search),
-//!   so a wiring that fired there anyway reddens this.
+//!   so a wiring that fired there anyway reddens this. Its salvage at a trial above the run's
+//!   start is the slope along the step, and one must be.
 //!
 //! Deliberately not asserted: the OFV, which the guard must not be able to move at an
 //! accepted point, and which #1515 established is not evidence about a gradient anyway.
@@ -77,6 +78,11 @@ fn a_blown_up_first_trial_skips_the_salvage_under_slsqp_and_never_under_lbfgs() 
             verbose: false,
             ..FitOptions::default()
         };
+        let slopes = || {
+            crate::estimation::outer_optimizer::SLOPE_SALVAGES
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = slopes();
         let result = fit(&model, &pop, &start, &opts)
             .unwrap_or_else(|e| panic!("{optimizer:?}: the short fit must return Ok: {e}"));
         let fd = result
@@ -98,6 +104,7 @@ fn a_blown_up_first_trial_skips_the_salvage_under_slsqp_and_never_under_lbfgs() 
                  got: {fd}"
             );
         } else {
+            assert!(slopes() > before, "{optimizer:?}: no trial above the start took the slope");
             assert!(
                 skipped.is_none(),
                 "{optimizer:?}: the guard is off for this optimizer and must skip nothing; \
