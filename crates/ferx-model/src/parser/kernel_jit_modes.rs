@@ -767,6 +767,35 @@ impl ModeSpec {
             self.pairs += z.pairs(g);
         }
     }
+    /// Each gap as a call of its own.
+    pub(super) fn gap_by_gap(&self) -> Vec<super::GapCall<ModeSpec>> {
+        let one = |g: &Gap| {
+            let mut ins: Vec<u32> = Vec::new();
+            let mut number = |i: u32| {
+                let at = ins.iter().position(|&x| x == i).unwrap_or(ins.len());
+                if at == ins.len() {
+                    ins.push(i);
+                }
+                at as u32
+            };
+            let set: Vec<u32> = self.rates[g.set as usize].iter().map(|&i| number(i)).collect();
+            let t = number(g.t);
+            let dirs = (0..ins.len() as u32).filter(|&i| g.moves || i != t).collect();
+            let gap = Gap { t, set: 0, at: 0, ..*g };
+            let (n_in, rates, gaps) = (ins.len(), vec![set], vec![gap]);
+            let mut spec = ModeSpec {
+                n_in,
+                rates,
+                gaps,
+                modes: self.modes,
+                depot: self.depot,
+                ..Self::default()
+            };
+            spec.lay_out();
+            super::GapCall { spec, ins, dirs, at: g.at as usize }
+        };
+        self.gaps.iter().map(one).collect()
+    }
     fn sizes(&self) -> Sizes {
         let (modes, d) = (self.modes, usize::from(self.depot));
         Sizes { modes, d, nr: d + modes, fed: d * modes }

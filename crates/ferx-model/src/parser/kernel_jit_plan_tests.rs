@@ -991,6 +991,7 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         n_vars: 4,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     (cp, layout)
 }
@@ -1141,6 +1142,7 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         n_vars: 3,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     (cp, layout)
 }
@@ -1283,6 +1285,7 @@ fn neighbouring_slots_are_packed_with_the_scalar_bits() {
         n_vars: 5,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     let (idx, lits): (Vec<u32>, _) = ((0..9).collect(), [0.0f64]);
     for n in [0, 1, 3] {

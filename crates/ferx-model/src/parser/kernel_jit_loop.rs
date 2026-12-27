@@ -141,7 +141,7 @@ pub struct LoopSpec {
     tables: OnceLock<Arc<LoopTables>>,
     /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
     state_dirs: Vec<DirMask>,
-    /// The segment over its own inputs' directions, where they are fewer than the η's.
+    /// The segment over its own inputs' directions (`None` in such a one itself).
     basis: Option<Basis>,
 }
 
@@ -167,6 +167,10 @@ struct Basis {
     live: Vec<Vec<usize>>,
     /// The η directions of the plan the segment belongs to.
     n_eta: usize,
+    /// Whether they are fewer than the η directions the segment carries: a first-order run is
+    /// then along them. (A composed row sweep always is, `super::own`: every segment's kernels
+    /// are then one set, whichever η it carries.)
+    shorter: bool,
 }
 
 impl Basis {
@@ -238,7 +242,17 @@ impl LoopSpec {
     /// The directions a first-order run is along where they are the segment's own ([`Basis`]).
     #[cfg(test)]
     pub(super) fn own_directions(&self) -> Option<usize> {
-        self.basis.as_ref().map(|b| b.inputs.len())
+        self.basis.as_ref().filter(|b| b.shorter).map(|b| b.inputs.len())
+    }
+    /// The call along its own inputs' directions, and the input each of them is ([`Basis`]).
+    pub(super) fn along_inputs(&self) -> Option<(Arc<LoopSpec>, Vec<u32>)> {
+        let b = self.basis.as_ref()?;
+        Some((b.spec.clone(), b.inputs.iter().map(|&i| i as u32).collect()))
+    }
+    /// The operations of a step to each time the call stops at: the least it runs.
+    pub(super) fn step_work(&self) -> usize {
+        let step = self.bodies.methods.first().map_or(0, |m| m.step.prog.code.len());
+        step * (self.saveat.len() + self.interp_at.len())
     }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
@@ -1168,7 +1182,7 @@ pub(super) fn record_segment(
     let live = |m: &DirMask| (0..n_eta).filter(|&k| m.has(k)).collect::<Vec<_>>();
     let own: Vec<usize> = (0..n + n_read).filter(|&i| of_input[i] != DirMask::NONE).collect();
     let all = of_input.iter().fold(DirMask::NONE, |a, m| a | m);
-    let basis = (own.len() < live(&all).len()).then(|| {
+    let basis = {
         let dir = |i: usize| own.iter().position(|&x| x == i);
         let mask = |i: usize| dir(i).map_or(DirMask::NONE, |d| of_input[i].along(d));
         let dirs =
@@ -1176,13 +1190,15 @@ pub(super) fn record_segment(
         Basis {
             spec: build((0..n).map(|i| of_state(i, mask(i))).collect(), dirs, None),
             live: own.iter().map(|&i| live(&of_input[i])).collect(),
+            shorter: own.len() < live(&all).len(),
             inputs: own.clone(),
             n_eta,
         }
-    });
+    };
     #[cfg(any(test, feature = "test-support"))]
-    super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.is_some())));
-    let spec = build(u_in, of_input[n..].iter().map(|m| (m.clone(), u16::MAX)).collect(), basis);
+    super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.shorter)));
+    let caps_in = of_input[n..].iter().map(|m| (m.clone(), u16::MAX)).collect();
+    let spec = build(u_in, caps_in, Some(basis));
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
     let mut inputs: Vec<f64> = u0v.clone();
@@ -1446,6 +1462,7 @@ impl LoopKernels {
         let basis = spec.basis.as_ref().filter(|b| {
             let first = Layout { n: along.n, ..Layout::F64 };
             matches!(sweep, Sweep::Forward | Sweep::Taped | Sweep::TapedPairs | Sweep::FromTape(..))
+                && b.shorter
                 && along == first
                 && [0, b.n_eta].contains(&(along.n as usize))
         });

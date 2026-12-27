@@ -6883,22 +6883,11 @@ fn fold_vs_none(
 fn the_mu_fold_covers_iov_and_time_varying_covariates() {
     for objective in [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }] {
         // IOV: κ on CL adds to its link scale, so all three θ fold onto the η axes and the
-        // prediction plan, whose 9 axes (3 η, 3 κ, 3 θ) were no narrower than its 8
-        // directions, runs along a basis of 6.
+        // prediction plan's basis has 6 axes instead of 9 (3 η, 3 κ, 3 θ).
         let (m, s) = cf_iov_fixture(FOLD_CF_IOV);
         let (on, off, gap) = fold_vs_none(&m, &s, objective);
         assert!(gap < 1e-12, "IOV {objective:?}: fold vs none {gap:.2e}");
-        // The exact anchor's prediction plan takes a basis with the fold or without (only a basis
-        // contracts its `Q`, `CovPlan::contracted_curvature`): there the fold narrows it, 9 axes
-        // to 6; elsewhere it is what lets the plan run from a basis at all.
-        let exact = matches!(objective, Objective::Agq { exact: true, .. });
-        let narrower = |on: (usize, usize), off: (usize, usize)| {
-            if exact {
-                on.0 == off.0 && on.1 < off.1
-            } else {
-                on.0 > off.0
-            }
-        };
+        let narrower = |on: (usize, usize), off: (usize, usize)| on.0 == off.0 && on.1 < off.1;
         assert!(
             narrower(on, off),
             "IOV {objective:?}: (plans from a basis, axes) {on:?} vs {off:?}"
@@ -6918,6 +6907,88 @@ fn the_mu_fold_covers_iov_and_time_varying_covariates() {
         assert!(gap < 1e-12, "κ in the typical value {objective:?}: fold vs none {gap:.2e}");
         assert!(narrower(on, off), "κ in the typical value {objective:?}: {on:?} vs {off:?}");
     }
+}
+
+/// The covariance Hessian with the row sweeps composed of each call's run along its own inputs,
+/// or along the effects throughout (`off`), and the row forwards that were composed.
+fn composed_cov_hessian(
+    m: &CompiledModel, s: &Subject, eta: &[f64], objective: Objective, off: bool,
+) -> (DMatrix<f64>, usize) {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{COMPOSED, PIECES_OFF};
+    let params = moved_params(m);
+    let x = pack_params(&params);
+    std::thread::scope(|scope| {
+        let run = || {
+            PIECES_OFF.set(off);
+            COMPOSED.set(0);
+            let h = subject_adjoint_cov_hessian(m, s, &params, &x, eta, objective);
+            (h.expect("in scope"), COMPOSED.get())
+        };
+        let thread = std::thread::Builder::new().stack_size(crate::FIT_RAYON_STACK_SIZE);
+        thread.spawn_scoped(scope, run).expect("spawn").join().expect("join")
+    })
+}
+
+/// A call run along its own inputs with the chain rule at its boundary gives the lanes, and the
+/// adjoints, of a run along the effects: the covariance Hessian is the same either way. Every
+/// subject has three occasions with a dose on residual drug in each; the cells cover closed
+/// forms, an ODE, a lagged and repeated dose, absorption functions, a κ outside the link scale
+/// (no fold, so θ are axes of their own) and parameters without an effect. The last column:
+/// whether the calls' own inputs are the shorter basis (`Pieces::shorter`), so that they compose.
+#[test]
+fn row_sweeps_composed_of_calls_are_those_along_the_effects() {
+    let saturable =
+        ODE_IOV.replace("(CL/V) * central", "(CL/V) * central / (1 + 0.1 * central / V)");
+    assert_ne!(saturable, ODE_IOV);
+    // A lag and a bioavailability with effects of their own, on residual drug.
+    let moving_dose = |src: &str| {
+        let to = "  KA = TVKA\n  LAGTIME = 0.2 * TVKA * exp(ETA_V + KAPPA_CL)\n  F = 1 / (1 + exp(KAPPA_V))\n";
+        let out = src.replace("  KA = TVKA\n", to);
+        assert_ne!(out, src);
+        out
+    };
+    let unfolded =
+        FOLD_CF_IOV.replace("TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL) + KAPPA_CL");
+    let cells = [
+        ("closed form", CF_IOV.to_string(), true),
+        ("ODE", ODE_IOV.to_string(), false),
+        ("transit", TRANSIT_IOV_GAMMA.to_string(), false),
+        ("inverse Gaussian", IG_IOV.to_string(), false),
+        ("lag and F, ODE", moving_dose(ODE_IOV), false),
+        ("lag and F, nonlinear ODE", moving_dose(&saturable), true),
+        (
+            "lag, closed form",
+            CF_IOV.replace("ka=KA)", "ka=KA, lagtime=LAG)").replace(
+                "  KA = TVKA\n",
+                "  KA = TVKA\n  LAG = 0.2 * TVKA * exp(ETA_V + KAPPA_CL)\n",
+            ),
+            true,
+        ),
+        ("fold", FOLD_CF_IOV.to_string(), true),
+        ("no fold", unfolded, true),
+    ];
+    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let agq = Objective::Agq { n_agq: 3, exact: true };
+    let mut failed = Vec::new();
+    for (label, src, composed) in cells {
+        let m = parse_model_string(&src).unwrap();
+        let s = if m.n_kappa == 1 { cf_iov_fixture(&src).1 } else { iov_subject(&m) };
+        for objective in [Objective::Foce, Objective::Focei, laplace, agq] {
+            let params = moved_params(&m);
+            let eta = ebe_for(&m, &s, &params, 1e-10, objective != Objective::Foce);
+            let (h, runs) = composed_cov_hessian(&m, &s, eta.as_slice(), objective, false);
+            let (want, none) = composed_cov_hessian(&m, &s, eta.as_slice(), objective, true);
+            let gap = rel_gap(h.as_slice(), want.as_slice());
+            println!("{label} {objective:?}: {runs} composed, gap {gap:.2e}");
+            assert_eq!(none, 0, "{label}: the switch is the oracle's");
+            let peak = want.iter().fold(0.0f64, |a, x| a.max(x.abs())); // nan-ok: `rel_gap` asserts every entry finite
+            assert!(gap.is_finite() && peak > 1e-3, "{label}: {gap} on a Hessian of {peak}");
+            if gap >= 1e-10 || runs == 0 && objective == laplace && composed {
+                failed.push(format!("{label} {objective:?}: {runs} runs, {gap:.2e}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// An IOV line whose κ does not add on the link scale (`CL = TVCL·exp(η) + κ`) is not a mu
@@ -7030,7 +7101,7 @@ fn the_mu_fold_check_runs_at_every_kappa_and_record() {
     assert!(f.thetas.contains(&0) && f.thetas.contains(&1), "the parser takes both: {f:?}");
     let (on, off, gap) = fold_vs_none(&m, &s, objective);
     assert!(gap < 1e-12, "κ·TVV: fold vs none {gap:.2e}");
-    assert!(on.0 > off.0, "κ·TVV: TVCL and TVKA still fold: {on:?} vs {off:?}");
+    assert!(on.1 < off.1, "κ·TVV: TVCL and TVKA still fold: {on:?} vs {off:?}");
     assert_eq!(on.1, full.1 + 1, "κ·TVV: TVV keeps one axis ({on:?} vs full {full:?})");
 
     let src = FOLD_CF_IOV
@@ -7059,8 +7130,7 @@ fn the_mu_fold_check_cost_is_bounded() {
     let (m, s) = tvcov_records(&ode_tvcov_iov(), 40, 3);
     let (on, off, gap, runs, _) = fold_check_cost(&m, &s, objective);
     assert!(gap < 1e-12, "fold vs none {gap:.2e}");
-    // Without the fold the plan's axes are no narrower than its directions: no basis.
-    assert!(on.0 > off.0, "TVCL and TVV fold: {on:?} vs {off:?}");
+    assert!(on.1 + 2 <= off.1, "TVCL and TVV fold: {on:?} vs {off:?}");
     // 44 covariate states (the static map, 40 records, 3 doses) × 6 κ vectors = 264 points.
     // Each point: 2 structure runs, and one run per candidate still kept — TVCL, TVV and CL_WT
     // over the static map's 6 points and the point where WT first moves, TVCL and TVV after:
@@ -17330,7 +17400,7 @@ fn contracted_cov_gap(
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
-    let run = |off: bool, per_dir: bool| {
+    let run = |off: bool, per_dir: bool, pieces: bool| {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(crate::FIT_RAYON_STACK_SIZE)
@@ -17338,7 +17408,9 @@ fn contracted_cov_gap(
                     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
                         COV_CONTRACTED, COV_CONTRACT_OFF,
                     };
+                    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::PIECES_OFF;
                     use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
+                    PIECES_OFF.with(|c| c.set(!pieces));
                     COV_CONTRACT_OFF.with(|c| c.set(off));
                     STRUCT_OFF.with(|c| c.set(struct_off));
                     ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION
@@ -17360,9 +17432,13 @@ fn contracted_cov_gap(
                 .expect("join")
         })
     };
-    let ((h, g), n) = run(false, false);
-    let ((h_dense, g_dense), n_dense) = run(true, false);
-    let ((h_rpd, _), _) = run(false, true);
+    let ((h, g), n) = run(false, false, false);
+    let ((h_dense, g_dense), n_dense) = run(true, false, false);
+    let ((h_rpd, _), _) = run(false, true, false);
+    // And as production runs it: composed of the calls' own runs where those are the shorter.
+    let ((h_own, _), _) = run(false, false, true);
+    let own = rel_gap(h_own.as_slice(), h_dense.as_slice());
+    assert!(own < 1e-12, "composed of its calls against the dense lanes: {own:.2e}");
     assert_eq!(n_dense, 0, "the switch keeps every curvature on the dense lanes");
     let g = g.expect("gradient");
     let g_dense = g_dense.expect("gradient");
@@ -17665,12 +17741,11 @@ fn the_mode_response_reverses_q_free_seeds_at_the_first_order_prefix() {
     assert!(gap < 1e-12, "{gap:.2e}");
 }
 
-/// A block of the covariance Hessian over a few coordinates runs whichever way carries fewer
-/// lanes: along the block's own directions when they are few (one of an IOV model's, against a
-/// basis of all its η), contracted from the basis otherwise. Either equals the dense route's, and
-/// the whole Hessian's block.
+/// A block of the covariance Hessian over a few coordinates, from the same basis as the whole
+/// (a few directions of an IOV model's, against a basis of all its η): it equals the dense
+/// route's, and the whole Hessian's block.
 #[test]
-fn a_small_cov_block_takes_the_route_with_fewer_lanes() {
+fn a_small_cov_block_is_the_whole_ones() {
     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
         COV_CONTRACTED, COV_CONTRACT_OFF,
     };
@@ -17702,7 +17777,7 @@ fn a_small_cov_block_takes_the_route_with_fewer_lanes() {
     let few = [0usize, 1];
     let (h, n) = run(&few, false);
     let (h_dense, _) = run(&few, true);
-    assert_eq!(n, 0, "two directions against a basis of twelve η run directly");
+    assert_eq!(n, 1, "the block takes the same basis");
     let sub = DMatrix::from_fn(2, 2, |a, b| whole[(few[a], few[b])]);
     let gaps = [rel_gap(h.as_slice(), h_dense.as_slice()), rel_gap(h.as_slice(), sub.as_slice())];
     eprintln!("cov block over {few:?}: vs dense {:.2e}, vs the whole {:.2e}", gaps[0], gaps[1]);

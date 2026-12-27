@@ -71,7 +71,6 @@ pub(super) enum Lanes<'d> {
 pub(super) struct Moved {
     x: Vec<bool>,
     z: Vec<bool>,
-    n_dirs: usize,
 }
 
 /// The mu fold at one subject (#2982): θ that reach every plan only through exclusive mu lines
@@ -565,7 +564,7 @@ impl CovPlan<'_> {
     /// Before the passes: the axes some direction moves, so each plan's basis covers every axis
     /// a row is read along — not only the current pass's.
     pub(super) fn prepare(&self, dirs: &[Dir]) {
-        let mut m = Moved { x: vec![false; self.nx], z: vec![false; self.nz], n_dirs: dirs.len() };
+        let mut m = Moved { x: vec![false; self.nx], z: vec![false; self.nz] };
         for d in dirs {
             if let Some(i) = d.x.filter(|&i| i < self.nx) {
                 m.x[i] = true;
@@ -574,11 +573,7 @@ impl CovPlan<'_> {
                 m.z[z] = true;
             }
         }
-        let same = self
-            .moved
-            .borrow()
-            .as_ref()
-            .is_some_and(|o| o.x == m.x && o.z == m.z && o.n_dirs == m.n_dirs);
+        let same = self.moved.borrow().as_ref().is_some_and(|o| o.x == m.x && o.z == m.z);
         if !same {
             *self.moved.borrow_mut() = Some(m);
             self.bases.borrow_mut().clear();
@@ -621,9 +616,13 @@ impl CovPlan<'_> {
         }
     }
 
-    /// Plan `key` for a pass along `dirs`: from its basis — run along the axes on the first
-    /// pass that needs it, `run` the plan along given lanes — where the basis is narrower than
-    /// the directions; else directly along `dirs`. `eta_t(k, a)` is direction `a`'s tangent on
+    /// Plan `key` for a pass along `dirs`: from its basis, run along the axes on the first pass
+    /// that needs it (`run` the plan along given lanes), whichever of the two are more: the
+    /// mode response and every pass share it, only a basis contracts the exact anchor's `Q`
+    /// ([`Self::contracted_curvature`]), and where the plan is composed of its calls an axis
+    /// more is a few products at their boundaries (`kernel_jit::own`), while a run along the
+    /// directions would build kernels over every effect's lanes. Directly along `dirs` only
+    /// where no input moves. `eta_t(k, a)` is direction `a`'s tangent on
     /// η slot `k`, `eta_up` whether the plan's η adjoints are read (its η slots then axes).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_run(
@@ -640,28 +639,6 @@ impl CovPlan<'_> {
             return direct();
         };
         let pop_is_model = std::ptr::eq(self.sc.pop_model, self.sc.model);
-        // The fewest axes any fold leaves: the η slots where read, and the moved parameters no
-        // mu line can carry. At or above the directions the plan runs directly, fold or not,
-        // so the fold's check is not run for it.
-        let cands = &self.sc.model.indiv_param_partials.mu_fold.thetas;
-        let floor = if eta_up { n_eta } else { 0 }
-            + (0..n_par).filter(|&i| self.moved_param(m, i) && !cands.contains(&i)).count();
-        // The exact anchor's predictions can take their basis even where it is not narrower than
-        // the directions: only a basis contracts their `Q` ([`Self::contracted_curvature`]).
-        // Counted in lanes, the primal's and each tangent's, forward and back: a direct run
-        // carries the dense second-order ones both ways per direction, the basis the dense ones
-        // forward and the `2 + q` contracted ones back per axis. (A few directions against a
-        // basis of every η: the direct run is the cheaper.)
-        let narrower = |axes: usize| {
-            if !self.contracts(key) {
-                return axes < m.n_dirs;
-            }
-            let (dense, dir) = (1 + n_eta + n_eta * (n_eta + 1) / 2, 2 + n_eta);
-            (1 + axes) * (dense + dir) < (1 + m.n_dirs) * 2 * dense
-        };
-        if !narrower(floor) {
-            return direct();
-        }
         let fold = self.mu_fold().filter(|_| key.folds(pop_is_model));
         let folds = |i: usize| fold.and_then(|f| f.of(i));
         // The axes: the η slots where read (or where a folded θ lands), and the parameter slots
@@ -687,7 +664,7 @@ impl CovPlan<'_> {
                     .map(Input::Param),
             )
             .collect();
-        if axes.is_empty() || !narrower(axes.len()) {
+        if axes.is_empty() {
             return direct();
         }
         // Per direction of the pass, its tangent on every input, a folded θ's moved onto η.
@@ -831,7 +808,10 @@ impl CovPlan<'_> {
         let kept = b.runs.first()?;
         let plan = &kept.plan;
         let (ne, np) = (plan.n_eta(), plan.n_theta());
-        if ne != pn || plan.n_out() != n_out {
+        // A forward composed of its calls holds no lane block along the effects' own kernels:
+        // its reverse takes the dense weights as they are.
+        let composed = |f: &super::KeptFwd| matches!(f, super::KeptFwd::Rows(r) if r.composed());
+        if ne != pn || plan.n_out() != n_out || composed(&kept.fwd) {
             return None;
         }
         let uq: Vec<f64> =

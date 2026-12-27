@@ -1157,6 +1157,28 @@ impl LinSpec {
     pub(super) fn n_out(&self) -> usize {
         self.from.len() * self.sys.n
     }
+    /// Each gap as a call of its own: where its inputs are (among this one's inputs, then its
+    /// outputs, for the state the gap before left), which of them can carry derivatives, and
+    /// where its results start.
+    pub(super) fn gap_by_gap(&self) -> Vec<super::GapCall<LinSpec>> {
+        let (na, n) = (self.sys.src.len(), self.sys.n);
+        let gaps = na + self.starts * n;
+        let one = |(g, from): (usize, &Option<u16>)| {
+            let start = match from {
+                Some(s) => na + *s as usize * n,
+                None => self.n_in() + (g - 1) * n,
+            };
+            let ins = (0..na).chain(start..start + n).chain([gaps + g]);
+            let moving = vec![self.moving[g]];
+            super::GapCall {
+                spec: LinSpec { sys: self.sys.clone(), from: vec![Some(0)], starts: 1, moving },
+                ins: ins.map(|i| i as u32).collect(),
+                dirs: (0..(na + n + usize::from(self.moving[g])) as u32).collect(),
+                at: g * n,
+            }
+        };
+        self.from.iter().enumerate().map(one).collect()
+    }
 
     /// The call over `layout`, its exponentials shared through `store`. With `keep`, the call is
     /// kept there for its reverse, under the number returned.

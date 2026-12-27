@@ -38,6 +38,9 @@ pub mod linear;
 pub mod modes;
 #[path = "kernel_jit_loop.rs"]
 pub mod ode_loop;
+#[path = "kernel_jit_own.rs"]
+pub mod own;
+use own::GapCall;
 #[cfg(test)]
 #[path = "kernel_jit_plan_tests.rs"]
 mod plan_tests;
@@ -4467,6 +4470,8 @@ pub struct ChunkProgram {
     compiled: Mutex<HashMap<(Layout, Sweep, Option<Rank>), Option<Arc<Tiered>>>>,
     /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
     restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
+    /// Its independent parts, each over its own inputs' directions ([`own`]).
+    parts: OnceLock<Option<Vec<own::Part>>>,
 }
 
 /// A chunk program cut to the outputs one seed set reads: only the instructions in those
@@ -4591,6 +4596,7 @@ impl ChunkProgram {
                 n_vars: self.n_vars,
                 compiled: Mutex::new(HashMap::new()),
                 restricted: Mutex::new(HashMap::new()),
+                parts: OnceLock::new(),
             }),
             used,
         })
@@ -5157,6 +5163,8 @@ pub struct Plan {
     resolved: [OnceLock<Resolved>; RESOLVED_SLOTS],
     /// The contracted layout's direction order ([`Plan::th_rank`]), formed on first use.
     th_rank: OnceLock<Rank>,
+    /// Its calls in pieces ([`Plan::pieces`]), formed on first use; `None`: one has none.
+    pieces: OnceLock<Option<own::Pieces>>,
     /// The solver override an ODE plan was recorded under (`None` for a plan with no ODE
     /// segment): another phase of the fit (tighter tolerances, another method) must not run it.
     ode_override: Option<Option<crate::ode::solver::OdeSolverOverride>>,
@@ -5258,6 +5266,7 @@ pub fn build_chunk(
                 n_vars,
                 compiled: Mutex::new(HashMap::new()),
                 restricted: Mutex::new(HashMap::new()),
+                parts: OnceLock::new(),
             });
             let bucket = cache.entry(key).or_default();
             bucket.retain(|w| w.strong_count() > 0);
@@ -5728,6 +5737,7 @@ impl Recording {
             guard: p.guard,
             resolved: Default::default(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             ode_override: self.ode.then(crate::ode::solver::current_ode_override),
             declined: self.declined,
             serial: next_serial(),
@@ -6024,6 +6034,7 @@ impl Recording {
             guard,
             resolved: Default::default(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             ode_override: None,
             declined: 0,
             serial: next_serial(),
@@ -6353,12 +6364,18 @@ pub struct RowsFwd {
     logs: Vec<Vec<CallLog>>,
     /// Its linear calls' exponentials, each base lane's tangents along every seed beside it.
     lin: linear::Store,
+    /// Of a forward composed of its calls' pieces: their runs, in place of `logs` and `lin`.
+    own: Option<own::Runs>,
 }
 
 impl RowsFwd {
     /// The directions it carries.
     pub fn seeds(&self) -> usize {
         self.seeds
+    }
+    /// Whether it is composed of its calls' runs along their own inputs (`own`).
+    pub fn composed(&self) -> bool {
+        self.own.is_some()
     }
 }
 
@@ -6797,10 +6814,19 @@ impl Plan {
     pub fn forward_rows(
         &self, layout: Layout, u: &[f64], params: &[f64], tu: &[f64], seeds: usize,
     ) -> Option<RowsFwd> {
+        self.forward_rows_from(layout, u, params, tu, seeds, &mut Default::default())
+    }
+
+    /// [`Self::forward_rows`] with the method selection an earlier call of the subject left.
+    fn forward_rows_from(
+        &self, layout: Layout, u: &[f64], params: &[f64], tu: &[f64], seeds: usize,
+        auto: &mut crate::ode::solver::OdeAutoSwitchState,
+    ) -> Option<RowsFwd> {
         if layout.tan != 0 {
             return None;
         }
-        let fns = self.fns(layout, Sweep::TangentRows)?;
+        let pieces = self.pieces(layout);
+        let fns = if pieces.is_none() { Some(self.fns(layout, Sweep::TangentRows)?) } else { None };
         let l = layout.lanes();
         let stride = self.n_slots * l;
         let n_in = (self.n_eta + self.n_theta) * l;
@@ -6813,10 +6839,20 @@ impl Plan {
         }
         let mut logs: Vec<Vec<CallLog>> = (0..seeds).map(|_| Vec::new()).collect();
         let mut lin = linear::Store::default();
-        self.forward_rows_into(&fns, &mut buf, &mut tb, layout, seeds, &mut logs, &mut lin)?;
+        let mut own = None;
+        if let Some(p) = pieces {
+            own = Some(self.forward_composed(p, layout, seeds, &mut buf, &mut tb, auto)?);
+            #[cfg(any(test, feature = "test-support"))]
+            own::COMPOSED.with(|c| c.set(c.get() + 1));
+        }
+        if let Some(fns) = &fns {
+            let (b, t) = (&mut buf, &mut tb);
+            self.forward_rows_into(fns, b, t, layout, seeds, &mut logs, &mut lin, auto)?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         note_rows(0);
-        Some(RowsFwd { plan: self as *const Plan as usize, layout, seeds, buf, tb, logs, lin })
+        let plan = self as *const Plan as usize;
+        Some(RowsFwd { plan, layout, seeds, buf, tb, logs, lin, own })
     }
 
     /// The rows forward at the contracted layout `to` (`th`, `n` directions, `2 + n` lanes)
@@ -6836,7 +6872,8 @@ impl Plan {
         let n = to.n as usize;
         let packed =
             Layout { n: to.n, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
-        if from.plan != self as *const Plan as usize
+        if from.own.is_some()
+            || from.plan != self as *const Plan as usize
             || from.layout != packed
             || to != (Layout { m: 1, th: true, wide: false, tan: 0, ..to })
             || v.len() != n * n
@@ -6872,6 +6909,7 @@ impl Plan {
         #[cfg(any(test, feature = "test-support"))]
         ROWS_PROJECTED.with(|k| k.set(k.get() + 1));
         Some(RowsFwd {
+            own: None,
             plan: from.plan,
             layout: to,
             seeds: from.seeds,
@@ -6910,8 +6948,9 @@ impl Plan {
     /// [`Self::reverse_rows`] reverses.
     pub fn rows_serve(&self, layout: Layout) -> bool {
         layout.tan == 0
-            && self.fns(layout, Sweep::TangentRows).is_some()
-            && self.fns(layout, Sweep::TangentReverseRows).is_some()
+            && (self.pieces(layout).is_some()
+                || self.fns(layout, Sweep::TangentRows).is_some()
+                    && self.fns(layout, Sweep::TangentReverseRows).is_some())
     }
 
     /// Output `o`'s lanes in a kept rows forward: its values, and seed `sd`'s tangents.
@@ -6943,9 +6982,11 @@ impl Plan {
             return false;
         }
         let layout = r.layout;
-        let Some(fns) = self.fns(layout, Sweep::TangentReverseRows) else {
+        let own = r.own.as_ref().and_then(|runs| Some((self.pieces(layout)?, runs)));
+        let fns = if own.is_none() { self.fns(layout, Sweep::TangentReverseRows) } else { None };
+        if own.is_none() && fns.is_none() {
             return false;
-        };
+        }
         let (l, seeds) = (layout.lanes(), r.seeds);
         let need = self.n_slots * l;
         // Shared `[values | adjoints]`, per seed `[values' tangents | adjoints' tangents]`.
@@ -6975,7 +7016,12 @@ impl Plan {
         let mut lin = linear::Back::default();
         // The doubled slot tables, built into one buffer call after call.
         let mut idx2: Vec<u32> = Vec::new();
-        for (c, k) in self.calls.iter().zip(fns.iter()).rev() {
+        if let Some((p, runs)) = own {
+            if !self.reverse_composed(p, runs, layout, seeds, &mut sh, &mut ts) {
+                return false;
+            }
+        }
+        for (c, k) in fns.iter().flat_map(|f| self.calls.iter().zip(f.iter()).rev()) {
             match (c, k) {
                 (Call::Chunk { idx, lits, prog, .. }, Kern::Chunk(k)) => {
                     // A chunk without a rows reverse (`ir::tangent_reverse_rows` declined it):
@@ -7207,9 +7253,11 @@ impl Plan {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_rows_into(
         &self, fns: &[Kern], buf: &mut [f64], tb: &mut [f64], layout: Layout, seeds: usize,
         logs: &mut [Vec<CallLog>], lin: &mut linear::Store,
+        auto: &mut crate::ode::solver::OdeAutoSwitchState,
     ) -> Option<()> {
         if let Some(ov) = self.ode_override {
             if crate::ode::solver::current_ode_override() != ov {
@@ -7219,7 +7267,6 @@ impl Plan {
         let l = layout.lanes();
         self.lay_consts(buf, l);
         let stride = self.n_slots * l;
-        let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
         for (c, k) in self.calls.iter().zip(fns) {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, prog }, Kern::Chunk(k)) => {
@@ -7317,7 +7364,7 @@ impl Plan {
                     note_rows(2);
                     let mut log = ode_loop::Log::take();
                     if !ode_loop::run_loop_rows(
-                        spec, lk, l, &inputs, &tin, seeds, &mut out, &mut tout, &mut auto, &mut log,
+                        spec, lk, l, &inputs, &tin, seeds, &mut out, &mut tout, auto, &mut log,
                     ) {
                         return None;
                     }
@@ -7629,6 +7676,7 @@ impl Plan {
             declined: 0,
             serial: next_serial(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             subs: Mutex::new(Vec::new()),
             sub_of: Some(self.serial),
         })

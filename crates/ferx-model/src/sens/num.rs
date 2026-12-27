@@ -1210,7 +1210,7 @@ pub mod vm {
         pub th: bool,
         pub wide: bool,
         /// Forward-mode tangent directions (#2786): each slot holds the base layout's lanes,
-        /// then `tan` more blocks of them, block `j` the tangent along direction `j`
+        /// then per base lane its `tan` tangents, direction by direction
         /// (`rhs_ir::tangent_packed`). `0` for every number type.
         pub tan: u8,
     }
