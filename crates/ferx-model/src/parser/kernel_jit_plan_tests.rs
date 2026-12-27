@@ -3474,6 +3474,57 @@ fn a_pair_pass_stays_a_small_multiple_of_the_step() {
     println!("worst {worst:.2}");
 }
 
+/// The inner Hessian by pairs where a power's base is exactly zero and depends on an effect, the
+/// point every search starts from (`TKA·(1 + ECL³)` at `η = 0`): the constant arm is the one that is
+/// kept there, and nothing of the other arm may reach the pairs. Against differences of the values
+/// for exponents whose second derivative at zero is zero, and against the packed second-order
+/// forward, which takes the same arm, for all.
+#[test]
+fn pairs_at_a_base_of_zero_are_the_kept_arms() {
+    for (n, differences) in [(2.0, false), (3.0, true), (4.0, true), (2.5, true), (1.0, true)] {
+        let f = |e: &[Tr]| -> Tr {
+            let k = Tr::from_f64;
+            let base = e[0] - k(0.5) * e[1];
+            let ka = k(1.2) * (k(1.0) + k(2.0) * base.pow(k(n)));
+            ka * (k(0.3) * e[1] + e[0]).exp() + ka * ka * e[0]
+        };
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.0)).collect();
+        let y = f(&e);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let l = l2().lanes();
+        let mut u = vec![0.0; 2 * l];
+        (0..2).for_each(|k| u[k * l + 1 + k] = 1.0);
+        let packed = plan.forward_kept(l2(), &u, &[]).expect("runs");
+        let mut du = vec![0.0; 2 * 3];
+        let one_hot = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let own = plan.forward_pairs(&one_hot, &[], &mut du).expect("runs");
+        let h = plan.curvature_of(&own, &[1.0]).expect("pairs run");
+        let value = |a: f64, b: f64| {
+            let base = a - 0.5 * b;
+            let ka = 1.2 * (1.0 + 2.0 * base.powf(n));
+            ka * (0.3 * b + a).exp() + ka * ka * a
+        };
+        for (a, b) in [(0usize, 0usize), (0, 1), (1, 1)] {
+            let want = plan.kept_out(&packed, 0)[3 + b * (b + 1) / 2 + a];
+            let got = h[a * 2 + b];
+            assert!((got - want).abs() < 1e-13, "exponent {n}, ({a}, {b}): {got} vs {want}");
+            // (A base below zero has no real power of 2.5: the difference is one-sided there.)
+            if differences && n.fract() == 0.0 {
+                let d = 1e-4;
+                let at = |x: f64, y: f64| {
+                    let mut v = [0.0; 2];
+                    v[a] += x;
+                    v[b] += y;
+                    value(v[0], v[1])
+                };
+                let fd = (at(d, d) - at(d, -d) - at(-d, d) + at(-d, -d)) / (4.0 * d * d);
+                assert!((got - fd).abs() < 1e-5, "exponent {n}, ({a}, {b}): {got} vs {fd}");
+            }
+        }
+    }
+}
+
 /// Two segments, the second from where the first ends, each with parameters of its own effects
 /// (as occasions have), one of them on `θ` alone: 8 η, at most 5 inputs a segment.
 fn case_two_occasions(

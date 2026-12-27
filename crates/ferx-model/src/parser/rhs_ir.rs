@@ -1181,7 +1181,10 @@ impl<'a> Lower<'a> {
         let mut a_l = a.to_vec();
         a_l[0] = al;
         let lifted = self.unary(&a_l, pv, h1, h2);
-        let flat = self.constant(pv);
+        // For the pair pass a number of its own: it takes a relation's weight from the adjoint of
+        // its result, and `pv` would hold the constant arm's too, at the zero where that is kept.
+        let kept = if self.rels.is_some() { self.ins(Inst::Powf(av, n)) } else { pv };
+        let flat = self.constant(kept);
         let not_linear = self.ins(Inst::Cmp(Cc::Ne, n, one));
         let flat_at = self.ins(Inst::And(a_zero, not_linear));
         let const_exp = self.select(flat_at, &flat, &lifted);
