@@ -5,6 +5,7 @@ pub(crate) use crate::estimation::inner_settings::{
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
+use crate::estimation::clean_scan::{CleanScan, Scan};
 use crate::estimation::inner_metric::{
     stacked_prior_inverse, GaussNewton, Metric, Mode, StructuredMetric, MODE_SLACK,
 };
@@ -3649,7 +3650,8 @@ fn find_ebe_solve(
     // placeholder the outer loop's first evaluation passes): the outer loop warm-starts
     // the inner EBE from the previous iteration's mode, so once the basin is picked at
     // iteration 0 the warm start carries it forward — no re-scan every outer eval
-    // (~12× slower). So the scan runs on each cold solve only: the pre-flight
+    // (~12× slower). So the scan runs on cold solves only, and not again where it found
+    // nothing ([`CleanScan`]): the pre-flight
     // (`freeze_flat_thetas`), the first evaluation of each optimizer leg (a #1565 basin
     // restart is a new leg, from a fresh all-zero cache) and the final cold re-solve, each
     // under both Hessian metrics when the policy is seeded (`find_ebe_impl`). A fit's first
@@ -3676,7 +3678,16 @@ fn find_ebe_solve(
     // rather than the solves in which one ran (#2589).
     let mut screen_moved = false;
     let mut twin_moved = false;
-    if restarts > 0 && !policy.is_warm(eta_init) {
+    // A multi-start an earlier pass of the fit ran at this point, and that kept this mode, is
+    // not run again ([`CleanScan`]). A mode this search did not certify is always checked.
+    let certified = ebe_exit.is_mode();
+    let scan = (restarts > 0 && !policy.is_warm(eta_init)).then(|| {
+        let scan = Scan::new(model, params, &eta, restarts, &policy, max_iter, tol);
+        (CleanScan::of(model, subject), scan)
+    });
+    if let Some((clean, scan)) =
+        scan.filter(|(clean, scan)| !(certified && clean.answers(scan, &params.omega)))
+    {
         #[cfg(test)]
         {
             EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
@@ -3848,6 +3859,9 @@ fn find_ebe_solve(
             }
         }
         MULTISTART_PROFILE.record(twin_moved, screen_moved, axis_moved);
+        if !(twin_moved || screen_moved || axis_moved) {
+            clean.keep(scan);
+        }
     }
 
     // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
@@ -6858,6 +6872,12 @@ impl InnerExit {
     fn converged(self) -> bool {
         matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
     }
+
+    /// Whether the end point is certified as a mode: converged, and not by a stall at a large
+    /// gradient ([`Self::KinkStall`]).
+    fn is_mode(self) -> bool {
+        matches!(self, Self::Converged | Self::NmMoved)
+    }
 }
 
 /// Inner EBE minimization with an externally-provided gradient (analytic
@@ -7837,8 +7857,7 @@ const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 /// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
 /// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
 pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll: f64) {
-    let certified = matches!(exit, InnerExit::Converged | InnerExit::NmMoved);
-    if certified && !known.iter().any(|k| k.at == end) {
+    if exit.is_mode() && !known.iter().any(|k| k.at == end) {
         known.push(Mode { at: end.to_vec(), nll });
     }
 }
@@ -8097,7 +8116,7 @@ fn twin_has_non_pk_eta_reader(model: &CompiledModel) -> bool {
 
 /// `‖a − b‖` in the prior's Ω⁻¹ metric: the #2013 screen's test that a descent reached a
 /// different mode, not the incumbent's basin again.
-fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
+pub(super) fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
     let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
     ebe_prior_maha(&d, omega).sqrt()
 }
