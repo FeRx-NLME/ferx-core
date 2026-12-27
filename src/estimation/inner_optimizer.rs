@@ -3436,12 +3436,16 @@ fn find_ebe_solve(
     // `SUBJECT_SENTINEL_NLL` rail it maps an undefined point to.
     if let Some(fallback) = fallback_start.filter(|f| f.len() == eta.len()) {
         // The search takes the gradient here whatever the value is, unless the start is given up:
-        // taken first, its pass answers for the value too.
+        // taken first, its pass answers for the value too. Whether it was differenced says
+        // nothing of a search from another start.
+        let taken = fd_taken.get();
         if route_at(&eta).explicit && use_analytic && !fresh_seed {
             let g = agrad(&eta);
             *primed.borrow_mut() = Some((eta.iter().map(|v| v.to_bits()).collect(), g));
         }
-        start_at_fallback_if_unusable(obj(&eta), &mut eta, fallback);
+        if start_at_fallback_if_unusable(obj(&eta), &mut eta, fallback) {
+            fd_taken.set(taken);
+        }
     }
     let enable_stall = stall_at(&eta);
     let prime: Option<&PrimeFn<'_>> =
@@ -9127,12 +9131,15 @@ pub(crate) fn run_inner_loop_predicted_map_cached<T: Send + Default>(
 /// `pk2_big` under Laplace (#2585, ten `PERT = 0.3` starts) taking the lower one changed
 /// which starts ended in a poor optimum without changing how many (one went from −3485.208
 /// to −2688.01), the path dependence the predictor's smoothness argument predicts.
-fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64]) {
-    if !crate::stats::likelihood::is_usable_subject_nll(at_start) {
+/// Returns whether it did.
+fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64]) -> bool {
+    let given_up = !crate::stats::likelihood::is_usable_subject_nll(at_start);
+    if given_up {
         eta.copy_from_slice(fallback);
     }
 }
 
+    given_up
 /// Whether an inner solve failed outright from its start: hard-rejected there, or ending on
 /// an objective that is not usable (not finite, or on the `SUBJECT_SENTINEL_NLL` rail). Not
 /// an unconverged or Nelder–Mead-certified end: on an ODE model

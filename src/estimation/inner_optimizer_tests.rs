@@ -6543,8 +6543,8 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
         (-24.07, false),
     ] {
         let mut eta = [40.0, 40.0];
-        start_at_fallback_if_unusable(at_start, &mut eta, &fallback);
-        assert_eq!(eta == fallback, replaced, "start objective {at_start:e}");
+        let given_up = start_at_fallback_if_unusable(at_start, &mut eta, &fallback);
+        assert_eq!((given_up, eta == fallback), (replaced, replaced), "start {at_start:e}");
         let end = EbeResult {
             eta: DVector::from_vec(vec![0.0; 2]),
             h_matrix: DMatrix::zeros(0, 2),
