@@ -3574,6 +3574,32 @@ fn a_pair_pass_stays_a_small_multiple_of_the_step() {
     println!("worst {worst:.2}");
 }
 
+/// The value lane of a power whose exponent an effect moves is the same number at every layout: the
+/// value one, which is `f64`'s, and those with derivatives.
+#[test]
+fn a_power_has_one_value_at_every_layout() {
+    for (a, b) in [(0.13, -0.4), (0.7, 0.2), (-0.9, 0.55), (1.4, -1.1)] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, [a, b][i])).collect();
+        let k = Tr::from_f64;
+        let y = (k(1.0) + e[0].exp()).pow(k(0.5) * e[1].exp());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let want = crate::math::powf(1.0 + crate::math::exp(a), 0.5 * crate::math::exp(b));
+        for lay in [Layout::F64, Layout { n: 2, ..Layout::F64 }, l2()] {
+            let l = lay.lanes();
+            let mut u = vec![0.0; 2 * l];
+            for i in 0..2 {
+                u[i * l] = [a, b][i];
+                if l > 1 {
+                    u[i * l + 1 + i] = 1.0;
+                }
+            }
+            let got = plan.kept_out(&plan.forward_kept(lay, &u, &[]).expect("runs"), 0)[0];
+            assert_eq!(got.to_bits(), want.to_bits(), "{lay:?} at ({a}, {b}): {got} vs {want}");
+        }
+    }
+}
+
 /// The inner Hessian by pairs where a power's base is exactly zero and depends on an effect, the
 /// point every search starts from (`TKA·(1 + ECL³)` at `η = 0`): the constant arm is the one that is
 /// kept there, and nothing of the other arm may reach the pairs. Against differences of the values
