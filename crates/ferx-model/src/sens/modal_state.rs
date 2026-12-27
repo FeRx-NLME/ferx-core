@@ -16,8 +16,9 @@
 //! `k_21 = k_31` both its `d` are 0 and `y_2` has a pole. The characteristic polynomial at `k_21`
 //! and `k_31` gives `Π_m d_2m = k_12·k_21·δ` and `Π_m d_3m = −k_13·k_31·δ`, `δ = k_31 − k_21`: so
 //! `d_22 = −δ·e_2` and `d_32 = δ·e_3` with `e_2, e_3 > 0` formed from the outer modes, and the
-//! coordinate `δ·y_2` and its way back are smooth through `δ = 0`. It is driven by `δ·g`, a
-//! second flux. The two-compartment `d` are the roots of `d² ∓ u·d − k_12·k_21`,
+//! coordinate `δ·y_2` and its way back are smooth through `δ = 0`. (Away from it
+//! `e_2 = (λ_2 − k_21)/δ` and `e_3 = (k_31 − λ_2)/δ` are the better numbers.) It is driven by `δ·g`,
+//! a second flux. The two-compartment `d` are the roots of `d² ∓ u·d − k_12·k_21`,
 //! `u = k_10 + k_12 − k_21`: the larger as a sum of positives, the other from their product.
 //!
 //! **An infusion into the depot** at rate `r` is `g = r + g̃` with `g̃' = −KA·g̃`: a constant input
@@ -115,9 +116,9 @@ struct Basis<T> {
 /// The modes of two compartments: `(λ, into, out)`.
 fn two<T: PkNum>(pk: &PkDual<T>) -> Modes<T> {
     let (k10, k12, k21) = (pk.cl / pk.v, pk.q / pk.v, pk.q / pk.v2);
-    let (a, b, _) = super::two_cpt::macro_rates_g(pk.cl, pk.v, pk.q, pk.v2);
-    let (da, db) = super::two_cpt::offsets_g(k10, k12, k21, a - b);
-    let r = T::from_f64(1.0) / (a - b);
+    let (a, b, ab) = super::two_cpt::roots_g(k10, k12, k21);
+    let (da, db) = super::two_cpt::offsets_g(k10, k12, k21, ab);
+    let r = T::from_f64(1.0) / ab;
     let per = k12 * r;
     let less = |x: T| T::from_f64(0.0) - x;
     (
@@ -136,11 +137,21 @@ fn three<T: PkNum>(pk: &PkDual<T>) -> Modes<T> {
     let (ab, bg, ag) = (a - b, b - g, a - g);
     // `d_2m`, `d_3m` of the outer modes, and `e_2`, `e_3` from the products over all three.
     let (a2, a3, g2, g3) = (k21 - a, k31 - a, k21 - g, k31 - g);
-    let (e2, e3) = (less(k12 * k21 / (a2 * g2)), less(k13 * k31 / (a3 * g3)));
-    // `Π_{n≠m}(λ_n − λ_m)` of the outer modes, and `(α − β)(β − γ)`.
-    let one = T::from_f64(1.0);
-    let (pa, pb, pg) = (one / (ab * ag), one / (ab * bg), one / (ag * bg));
     let delta = k31 - k21;
+    let (one, zero) = (T::from_f64(1.0), T::from_f64(0.0));
+    // Or, `β` lying between the two, from `β` itself: `e_2 = (β − k21)/δ`, `e_3 = (k31 − β)/δ`. That
+    // loses digits as `δ` goes to 0, the products as an outer root comes near a micro rate: what is
+    // further from 0 decides, on the values. The other one's divisors are 1.
+    let size = |x: T| T::select_if(BranchCmp::Lt, x, zero, less(x), x);
+    let least = |x: T, y: T| T::select_if(BranchCmp::Lt, x, y, x, y);
+    let near = least(least(size(a2), size(a3)), least(size(g2), size(g3)));
+    let far = size(delta);
+    let pick = |x: T, y: T| T::select_if(BranchCmp::Gt, far, near, x, y);
+    let d = pick(delta, one);
+    let e2 = pick((b - k21) / d, less(k12 * k21 / pick(one, a2 * g2)));
+    let e3 = pick((k31 - b) / d, less(k13 * k31 / pick(one, a3 * g3)));
+    // `Π_{n≠m}(λ_n − λ_m)` of the outer modes, and `(α − β)(β − γ)`.
+    let (pa, pb, pg) = (one / (ab * ag), one / (ab * bg), one / (ag * bg));
     let is = Coef::Is;
     (
         vec![a, b, g],
