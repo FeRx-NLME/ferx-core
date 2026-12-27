@@ -904,7 +904,8 @@ thread_local! {
 }
 
 /// `preds` from the plan when [`plan_value_route`] admits the model and the plan serves the
-/// point; `false` when the native predictor must answer.
+/// point; `false` when the native predictor must answer: also where a prediction is not finite, since
+/// the native walk knows why (a dose time that cannot be ordered) and counts it for the fit's report.
 pub fn plan_value_preds(
     model: &CompiledModel, subject: &Subject,
     layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
@@ -912,6 +913,7 @@ pub fn plan_value_preds(
 ) -> bool {
     plan_value_route(model, subject)
         && crate::sens::ode_provider::adjoint::plan_values(model, subject, layout, theta, eta, out)
+        && out.iter().all(|f| f.is_finite())
 }
 
 /// [`individual_nll_into_prepared_with_schedule`] with an optional frozen residual
