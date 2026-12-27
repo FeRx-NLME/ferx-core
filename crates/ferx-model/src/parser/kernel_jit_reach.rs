@@ -575,8 +575,8 @@ fn pct(a: u64, b: u64) -> f64 {
 
 /// The share of a state's lanes at `layout` the analysis removes, from the plans' mean
 /// per-state counts: the value lane stays; a tangent block repeats the base block's lanes, so
-/// the share is the base block's. A directional second-order payload (`th`, one lane per
-/// direction) loses what the first order does; a packed one the pairs. Directions beyond the
+/// the share is the base block's. A contracted second-order payload (`th`, one lane)
+/// loses none; a packed one the pairs. Directions beyond the
 /// counted η ones (θ) are kept.
 fn layout_share(p: &Plans, layout: Layout) -> f64 {
     if p.states == 0 {
@@ -585,8 +585,7 @@ fn layout_share(p: &Plans, layout: Layout) -> f64 {
     let per = |a: u64, b: u64| (a - b) as f64 / p.states as f64;
     let r1 = per(p.dense1, p.reach1);
     let r2 = match (layout.m, layout.th) {
-        (0, _) => 0.0,
-        (_, true) => r1,
+        (0, _) | (_, true) => 0.0,
         _ => per(p.dense2, p.reach2),
     };
     let r1 = if layout.n == 0 { 0.0 } else { r1 };
@@ -1941,8 +1940,8 @@ mod tests {
 
     /// The report's lines, with the byte estimate taken per layout over the saved lanes: at a
     /// first-order layout (`n = 2`, 3 lanes) a state loses 2/3 of a lane of 3; at a packed
-    /// second-order one (`n = 2, m = 3`, 6 lanes) 2/3 + 4/3 of 6; at a directional one
-    /// (`th`, `m = 2`, 5 lanes) 2/3 + 2/3 of 5.
+    /// second-order one (`n = 2, m = 3`, 6 lanes) 2/3 + 4/3 of 6; at a contracted one
+    /// (`th`, `m = 1`, 4 lanes) 2/3 of 4.
     #[test]
     fn the_report_states_what_was_counted() {
         let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1950,10 +1949,10 @@ mod tests {
         let p = count(&rec);
         let first = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
         let packed = Layout { m: 3, ..first };
-        let th = Layout { m: 2, th: true, ..first };
+        let th = Layout { m: 1, th: true, ..first };
         assert!((layout_share(&p, first) - 2.0 / 9.0).abs() < 1e-12);
         assert!((layout_share(&p, packed) - 2.0 / 18.0 - 4.0 / 18.0).abs() < 1e-12);
-        assert!((layout_share(&p, th) - 4.0 / 15.0).abs() < 1e-12);
+        assert!((layout_share(&p, th) - 2.0 / 12.0).abs() < 1e-12);
         // A tangent block repeats the base block, so the share is the base block's.
         assert_eq!(layout_share(&p, Layout { tan: 2, ..packed }), layout_share(&p, packed));
         assert_eq!(layout_share(&p, Layout::F64), 0.0);

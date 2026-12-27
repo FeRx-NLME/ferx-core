@@ -543,12 +543,11 @@ impl Packed {
 
 pub use crate::sens::num::vm::Layout;
 
-/// The payload entries of row `k`: `(l, t)` with `h_t = ∂²/∂η_k∂η_l`.
+/// The packed payload's entries of row `k`: `(l, t)` with `h_t = ∂²/∂η_k∂η_l`. The contracted
+/// payload (`Layout::th`) is one entry of all rows, which a product adds to ([`Lower::cross`]).
 pub(super) fn pairs(layout: &Layout, k: usize) -> Vec<(usize, usize)> {
-    if layout.m == 0 {
+    if layout.m == 0 || layout.th {
         Vec::new()
-    } else if layout.th {
-        vec![(k, k)]
     } else {
         (0..=k).map(|l| (l, k * (k + 1) / 2 + l)).collect()
     }
@@ -562,7 +561,7 @@ const MAX_N: usize = 48;
 
 /// Every layout a native function can be built for has a fixed slot, so a call finds its
 /// function with one index instead of a lookup: `f64`, then the first-order duals, the
-/// packed second-order ones and the directional ones, each by direction count and by
+/// packed second-order ones and the contracted ones, each by direction count and by
 /// whether its constant operands run as full products (`wide`); the tangent layouts of `f64`
 /// (`Layout::tan`, the exact Jacobian) by direction count.
 pub(super) const N_SLOTS: usize = 2 * (1 + 4 * MAX_N);
@@ -592,7 +591,7 @@ pub(super) const fn slot(l: Layout) -> Option<usize> {
             n
         } else if !l.th && m == n * (n + 1) / 2 {
             MAX_N + n
-        } else if l.th && m == n {
+        } else if l.th && m == 1 {
             2 * MAX_N + n
         } else {
             return None;
@@ -746,6 +745,20 @@ impl<'a> Lower<'a> {
     // ── The primitives, as `f64` and the forward dual's untaped bodies compute them (`+` and `−`
     // are lane by lane). ──
 
+    /// `Σ_k a.g_k·b.g_k`: what the contracted payload of a product takes from its factors'
+    /// tangents. Two sums side by side, which the lane packer runs as one.
+    fn cross(&mut self, a: &[V], b: &[V]) -> V {
+        let mut acc: Vec<V> = Vec::with_capacity(2);
+        for k in 0..self.n() {
+            let p = self.ins(Inst::Mul(a[1 + k], b[1 + k]));
+            match acc.get(k % 2) {
+                Some(&s) => acc[k % 2] = self.ins(Inst::Add(s, p)),
+                None => acc.push(p),
+            }
+        }
+        acc.into_iter().reduce(|x, y| self.ins(Inst::Add(x, y))).expect("a direction")
+    }
+
     /// `mul_body`: `g_k = a.g_k·b.v + a.v·b.g_k`,
     /// `h_t = a.h_t·b.v + a.v·b.h_t + a.g_k·b.g_l + a.g_l·b.g_k`, left to right.
     fn mul(&mut self, a: &[V], b: &[V]) -> Lanes {
@@ -766,6 +779,13 @@ impl<'a> Lower<'a> {
                 let r = self.ins(Inst::Mul(a[1 + l], b[1 + k]));
                 out[h] = self.ins(Inst::Add(s, r));
             }
+        }
+        if self.layout.th {
+            let p = self.ins(Inst::Mul(a[1 + n], b[0]));
+            let q = self.ins(Inst::Mul(a[0], b[1 + n]));
+            let s = self.ins(Inst::Add(p, q));
+            let c = self.cross(a, b);
+            out[1 + n] = self.ins(Inst::Add(s, c));
         }
         out
     }
@@ -797,6 +817,13 @@ impl<'a> Lower<'a> {
                 let s = self.ins(Inst::Sub(s, x));
                 out[h] = self.ins(Inst::Mul(s, ib));
             }
+        }
+        if self.layout.th {
+            let c = self.cross(&out, b);
+            let s = self.ins(Inst::Sub(a[1 + n], c));
+            let x = self.ins(Inst::Mul(q, b[1 + n]));
+            let s = self.ins(Inst::Sub(s, x));
+            out[1 + n] = self.ins(Inst::Mul(s, ib));
         }
         out
     }
@@ -874,6 +901,15 @@ impl<'a> Lower<'a> {
                 let y = self.ins(Inst::Mul(y, a[1 + l]));
                 out[h] = self.ins(Inst::Add(x, y));
             }
+        }
+        if self.layout.th {
+            let h2 = h2.expect("a payload has its second derivative");
+            let x = self.ins(Inst::Mul(h1, a[1 + n]));
+            let c = self.cross(a, a);
+            let half = self.k(0.5);
+            let c = self.ins(Inst::Mul(half, c));
+            let y = self.ins(Inst::Mul(h2, c));
+            out[1 + n] = self.ins(Inst::Add(x, y));
         }
         out
     }
@@ -1031,6 +1067,20 @@ impl<'a> Lower<'a> {
                 let y = self.ins(Inst::Mul(fxx, y));
                 out[h] = self.ins(Inst::Add(acc, y));
             }
+        }
+        if self.layout.th {
+            let [faa, fax, fxx] = second.expect("a payload has its second derivatives");
+            let p = self.ins(Inst::Mul(fa, a[1 + n]));
+            let q = self.ins(Inst::Mul(fx, x[1 + n]));
+            let mut acc = self.ins(Inst::Add(p, q));
+            let half = self.k(0.5);
+            for (f, u, w, square) in [(faa, a, a, true), (fax, a, x, false), (fxx, x, x, true)] {
+                let c = self.cross(u, w);
+                let c = if square { self.ins(Inst::Mul(half, c)) } else { c };
+                let y = self.ins(Inst::Mul(f, c));
+                acc = self.ins(Inst::Add(acc, y));
+            }
+            out[1 + n] = acc;
         }
         out
     }

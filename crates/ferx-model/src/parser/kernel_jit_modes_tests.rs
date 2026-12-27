@@ -4,7 +4,7 @@ use crate::sens::dual2::Dual2;
 const PLAIN: Layout = Layout::F64;
 const FIRST: Layout = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
 const SECOND: Layout = Layout { n: 2, m: 3, th: false, wide: false, tan: 0 };
-const ALONG: Layout = Layout { n: 2, m: 2, th: true, wide: false, tan: 0 };
+const ALONG: Layout = Layout { n: 2, m: 1, th: true, wide: false, tan: 0 };
 
 fn next(seed: &mut u64) -> f64 {
     *seed ^= *seed << 13;

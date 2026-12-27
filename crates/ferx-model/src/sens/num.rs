@@ -1197,7 +1197,9 @@ pub mod vm {
     /// (`n = m = 0`), or a dual of `n` tangents and an `m`-entry second-order payload,
     /// laid out `[value, g_0 … g_{n−1}, h_0 … h_{m−1}]`.
     ///
-    /// `th` is the directional mode (`m = n`, `h_k = ∂²/∂t_k²`); otherwise a
+    /// `th` is the contracted mode (`m = 1`, `h = ½·Σ_k ∂²/∂t_k²`: the second derivatives summed
+    /// with the weights `Σ_k t_k·t_kᵀ` the tangents' directions make, halved so that a product takes
+    /// each `a_k·b_k` once); otherwise a
     /// non-empty payload is the packed lower triangle (`m = n(n+1)/2`). `wide` is
     /// [`super::outlined`]: such a dual applies a constant operand of `×`/`÷` as a full
     /// product with the constant dual, a different operation order.

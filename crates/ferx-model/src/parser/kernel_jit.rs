@@ -4451,7 +4451,7 @@ pub struct ChunkProgram {
     n_regs: usize,
     spec: Vec<(DirMask, u16)>,
     n_in: usize,
-    /// Per layout, sweep and — at the directional layout — direction order ([`Plan::th_rank`]).
+    /// Per layout, sweep and — at the contracted layout — direction order ([`Plan::th_rank`]).
     compiled: Mutex<HashMap<(Layout, Sweep, Option<Rank>), Option<Arc<Tiered>>>>,
     /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
     restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
@@ -4465,7 +4465,7 @@ pub struct Restricted {
     used: Vec<bool>,
 }
 
-/// The directional layout's direction order: `rank[k]` is η `k`'s direction ([`Plan::th_rank`]).
+/// The contracted layout's direction order: `rank[k]` is η `k`'s direction ([`Plan::th_rank`]).
 pub type Rank = Arc<[u16]>;
 
 /// The gate orders a variant can have: a second-order payload, a tangent block and a reverse.
@@ -4583,7 +4583,7 @@ impl ChunkProgram {
         })
     }
 
-    /// The input structure the kernels over `layout` are folded by: at the directional layout
+    /// The input structure the kernels over `layout` are folded by: at the contracted layout
     /// `lower_spec`'s in the order `rank`.
     fn spec_at(
         &self, layout: Layout, rank: Option<&Rank>,
@@ -4740,13 +4740,13 @@ impl ChunkProgram {
         Some((f, prefix, Some(entries)))
     }
 
-    /// The kernel over `layout` for `sweep` (built on first use); at the directional layout in
+    /// The kernel over `layout` for `sweep` (built on first use); at the contracted layout in
     /// η's own order.
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
         self.get_ranked(layout, sweep, None)
     }
 
-    /// [`Self::get`], at the directional layout with η `k` on direction `rank[k]` (identity
+    /// [`Self::get`], at the contracted layout with η `k` on direction `rank[k]` (identity
     /// without one): the fold assumes the directions `kernel_jit::lower_spec` describes in that
     /// order.
     fn get_ranked(&self, layout: Layout, sweep: Sweep, rank: Option<&Rank>) -> Option<Arc<Tiered>> {
@@ -5103,7 +5103,7 @@ pub struct Plan {
     /// Each `(layout, direction)`'s resolved kernels, claimed once by the first caller into
     /// a free slot and read without a lock after ([`Plan::fns`]).
     resolved: [OnceLock<Resolved>; RESOLVED_SLOTS],
-    /// The directional layout's direction order ([`Plan::th_rank`]), formed on first use.
+    /// The contracted layout's direction order ([`Plan::th_rank`]), formed on first use.
     th_rank: OnceLock<Rank>,
     /// The solver override an ODE plan was recorded under (`None` for a plan with no ODE
     /// segment): another phase of the fit (tighter tolerances, another method) must not run it.
@@ -6279,7 +6279,7 @@ pub fn note_rows(i: usize) {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    /// Test switch: [`Plan::rows_project`] declines, so the directional rows forward runs.
+    /// Test switch: [`Plan::rows_project`] declines, so the contracted rows forward runs.
     pub static ROWS_PROJECT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Directional rows forwards this thread took from a kept second-order one
     /// ([`Plan::rows_project`]).
@@ -6386,7 +6386,7 @@ impl Plan {
         self.resolve(layout, sweep).map(Fns::Own)
     }
 
-    /// The directional layout's direction order: η `k` runs on direction `th_rank()[k]`, and a
+    /// The contracted layout's direction order: η `k` runs on direction `th_rank()[k]`, and a
     /// caller's directions must be unit lower-triangular in that order (`lower_spec`). Picked
     /// once from the plan's chunks and loop bodies (`th_rank_of`).
     pub fn th_rank(&self) -> &[u16] {
@@ -6415,7 +6415,7 @@ impl Plan {
         }
     }
 
-    /// Run the directional layout in the order `rank` of the plan this one is a sub-plan of:
+    /// Run the contracted layout in the order `rank` of the plan this one is a sub-plan of:
     /// the lanes are that plan's. Whether it does (it takes one order for good).
     fn take_rank(&self, rank: &Rank) -> bool {
         self.th_rank.get_or_init(|| rank.clone()) == rank
@@ -6750,15 +6750,15 @@ impl Plan {
         Some(RowsFwd { plan: self as *const Plan as usize, layout, seeds, buf, tb, logs, lin })
     }
 
-    /// The rows forward at the directional layout `to` (`th`, `n` directions, `1 + 2n` lanes)
+    /// The rows forward at the contracted layout `to` (`th`, `n` directions, `2 + n` lanes)
     /// from a kept one at the packed second-order layout over the same inputs and seeds
     /// (`from`): every slot's lanes contracted with the directions `v` (`v[k·n + r]`, η `k`'s
-    /// component of direction `r`) — the value, `g_r = Σ_k v_kr·g_k`, `h_r = Σ_ab v_ar·v_br·H_ab`
-    /// — and every seed's tangents alike, the map being linear. A slot's directional lanes are
+    /// component of direction `r`) — the value, `g_r = Σ_k v_kr·g_k`, `h = ½·Σ_ab (V·Vᵀ)_ab·H_ab`
+    /// — and every seed's tangents alike, the map being linear. A slot's contracted lanes are
     /// its packed ones read along `v`, so this is what [`Self::forward_rows`] at `to` from the
     /// same inputs computes, up to rounding, without running the plan again: one pass over the
-    /// slots, `n² + n²(n+1)/2` products each. `None` where a call keeps a log of its own lanes
-    /// (an ODE loop, a fixed point, a repeat), which a directional reverse could not replay.
+    /// slots, `n² + n(n+1)/2` products each. `None` where a call keeps a log of its own lanes
+    /// (an ODE loop, a fixed point, a repeat), which a contracted reverse could not replay.
     pub fn rows_project(&self, from: &RowsFwd, to: Layout, v: &[f64]) -> Option<RowsFwd> {
         #[cfg(any(test, feature = "test-support"))]
         if ROWS_PROJECT_OFF.with(std::cell::Cell::get) {
@@ -6769,7 +6769,7 @@ impl Plan {
             Layout { n: to.n, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
         if from.plan != self as *const Plan as usize
             || from.layout != packed
-            || to != (Layout { m: to.n, th: true, wide: false, tan: 0, ..to })
+            || to != (Layout { m: 1, th: true, wide: false, tan: 0, ..to })
             || v.len() != n * n
             || from
                 .logs
@@ -6780,19 +6780,14 @@ impl Plan {
             return None;
         }
         let (ls, ld) = (packed.lanes(), to.lanes());
-        // Direction `r`'s weights on the packed payload: `v_ar·v_br`, twice off the diagonal.
-        let c: Vec<Vec<f64>> = (0..n)
-            .map(|r| {
-                let mut c = Vec::with_capacity(n * (n + 1) / 2);
-                for a in 0..n {
-                    for b in 0..=a {
-                        let w = v[a * n + r] * v[b * n + r];
-                        c.push(if a == b { w } else { 2.0 * w });
-                    }
-                }
-                c
-            })
-            .collect();
+        // The weights on the packed payload: `½(V·Vᵀ)_ab`, twice that off the diagonal.
+        let mut c = Vec::with_capacity(n * (n + 1) / 2);
+        for a in 0..n {
+            for b in 0..=a {
+                let w: f64 = (0..n).map(|r| v[a * n + r] * v[b * n + r]).sum();
+                c.push(if a == b { 0.5 * w } else { w });
+            }
+        }
         let map = |src: &[f64]| -> Vec<f64> {
             let mut out = vec![0.0; src.len() / ls * ld];
             for (s, d) in src.chunks_exact(ls).zip(out.chunks_exact_mut(ld)) {
@@ -6800,8 +6795,8 @@ impl Plan {
                 let (g, h) = s[1..].split_at(n);
                 for r in 0..n {
                     d[1 + r] = (0..n).map(|k| v[k * n + r] * g[k]).sum();
-                    d[1 + n + r] = c[r].iter().zip(h).map(|(w, x)| w * x).sum();
                 }
+                d[1 + n] = c.iter().zip(h).map(|(w, x)| w * x).sum();
             }
             out
         };
@@ -7439,7 +7434,7 @@ impl Plan {
         &self, keep: &[usize], f: &Fwd, layout: Layout, seeds: usize, u_bar: &mut [f64],
         p_bar: &mut [f64], du_bar: &[f64],
     ) -> Option<bool> {
-        // A cut would rank its own directions, not the forward's: no directional cuts.
+        // A cut would rank its own directions, not the forward's: no contracted cuts.
         if layout.th {
             return None;
         }
@@ -7810,13 +7805,12 @@ impl Plan {
     }
 }
 
-/// A chunk's input structure at the directional layout (`Layout::th`), whose directions are
+/// A chunk's input structure at the contracted layout (`Layout::th`), whose directions are
 /// the columns of a unit lower-triangular `L` (`W = L·D·Lᵀ` with η in the plan's order,
 /// `sens::ode_adjoint_agq::ldl`, [`Plan::th_rank`]): η `k` sits on direction `rank[k]`
 /// (identity without a rank), and direction `r` is zero in every η ranked before `r`, one in
-/// the η ranked `r` and dense in those after. An input that depends on η up to rank `t` (its
-/// highest) depends on directions `0..=t` only; a direct η seed has its own direction's lane
-/// one and no second-order lane, as a one-hot seed has. One that depends on no η (a θ-only
+/// the η ranked `r` (times its scale, `Dirs`) and dense in those after. An input that depends on η up to rank `t` (its
+/// highest) depends on directions `0..=t` only; a direct η seed has no second-order lane. One that depends on no η (a θ-only
 /// value) keeps its exact zero tangents.
 ///
 /// `W`'s eigenvectors would do for the contraction too, but they are dense: no input of any
@@ -7909,12 +7903,10 @@ fn chunk_known(layout: Layout, spec: &[(DirMask, u16)]) -> impl Fn(u8, u32) -> O
         } else {
             let mut t = lane - 1 - n;
             for k in 0..n {
-                let row = if layout.th { 1 } else { k + 1 };
-                if t < row {
-                    let l = if layout.th { k } else { t };
-                    return Some((k, l));
+                if t < k + 1 {
+                    return Some((k, t));
                 }
-                t -= row;
+                t -= k + 1;
             }
             None
         }
@@ -7932,8 +7924,13 @@ fn chunk_known(layout: Layout, spec: &[(DirMask, u16)]) -> impl Fn(u8, u32) -> O
         }
         let (mask, seed) = &spec[idx];
         let seed = *seed;
+        if layout.th && lane > n {
+            // The one lane of all directions.
+            return (seed != u16::MAX || (0..n).all(|k| !mask.has(k))).then_some(0.0);
+        }
         let (k, l) = lane_dir(lane)?;
-        if lane <= n && seed as usize == k {
+        // A direction's own lane of its η is the direction's scale at the contracted layout.
+        if lane <= n && seed as usize == k && !layout.th {
             return Some(1.0);
         }
         if seed != u16::MAX && lane > n {

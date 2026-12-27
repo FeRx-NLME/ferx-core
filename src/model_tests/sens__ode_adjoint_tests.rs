@@ -16652,19 +16652,19 @@ fn dose_clocks_after_a_restart_match_reconverged_fd() {
 
 // ---- the directional layout with dense seeds (Laplace contracted second order) ------------
 
-/// At the directional layout `th` over `n` directions, η seeded along the columns of `v`
-/// (tangent `r` of η_k is `v[r][k]`): each row's value, `G·v_r` and `v_rᵀ Q v_r` lanes must equal
-/// the packed second-order layout's, contracted with `v`. Returns the worst relative gap, over
-/// the value, tangent and curvature lanes. The directions are the layout's contract, unit
-/// lower-triangular in the plan's order (`v[r][k] = 0` for `rank[k] < r`, `1` at `rank[k] = r`,
-/// `Plan::th_rank`, `ode_adjoint_agq::ldl`); with `full`, every entry is live instead, which the
+/// At the contracted layout `th` over `n` directions, η seeded along the columns of `v`
+/// (tangent `r` of η_k is `v[r][k]`): each row's value, `G·v_r` and `Σ_r v_rᵀ Q v_r` lanes must
+/// equal the packed second-order layout's, contracted with `v` (the last one halved). Returns the worst relative gap, over
+/// the value, tangent and curvature lanes. The directions are the layout's contract, the scaled
+/// columns of a unit lower-triangular matrix in the plan's order (`v[r][k] = 0` for `rank[k] < r`,
+/// `Plan::th_rank`, `ode_adjoint_agq::Dirs`); with `full`, every entry is live instead, which the
 /// layout's fold does not cover.
 fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64], full: bool) -> (f64, Vec<u16>) {
     use crate::sens::num::vm::Layout;
     let n = eta.len();
     let theta = &model.default_params.theta;
     let l2 = Layout { n: n as u16, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
-    let th = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
+    let th = Layout { n: n as u16, m: 1, th: true, wide: false, tan: 0 };
     let (plan, du2, _) = plan_forward(model, s, None, theta, eta, l2).expect("layout2 served");
     // Non-orthogonal directions, every entry below the diagonal live, in the plan's order.
     let rank = plan.th_rank().to_vec();
@@ -16673,7 +16673,7 @@ fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64], full: bool) -> 
             (0..n)
                 .map(|k| match (rank[k] as usize).cmp(&r) {
                     std::cmp::Ordering::Less if !full => 0.0,
-                    std::cmp::Ordering::Equal if !full => 1.0,
+                    std::cmp::Ordering::Equal if !full => 0.7 + 0.4 * r as f64,
                     _ => ((3 * r + 2 * k + 1) as f64).sin() + 0.3,
                 })
                 .collect()
@@ -16704,15 +16704,16 @@ fn dense_th_gap(model: &CompiledModel, s: &Subject, eta: &[f64], full: bool) -> 
             worst = worst.max((got - want).abs() / (1.0 + want.abs()));
         };
         gap(rowt[0], row2[0]);
+        let mut h = 0.0;
         for r in 0..n {
             let g: f64 = (0..n).map(|a| row2[1 + a] * v[r][a]).sum();
-            let h: f64 = (0..n)
+            h += (0..n)
                 .flat_map(|a| (0..n).map(move |b| (a, b)))
                 .map(|(a, b)| v[r][a] * v[r][b] * row2[1 + n + tri(a, b)])
-                .sum();
+                .sum::<f64>();
             gap(rowt[1 + r], g);
-            gap(rowt[1 + n + r], h);
         }
+        gap(rowt[1 + n], 0.5 * h);
     }
     (worst, rank)
 }
@@ -16820,12 +16821,22 @@ fn contracted_vs_layout2_gap(model: &CompiledModel, s: &Subject, n_agq: usize) -
     let before = contracted_runs();
     let contracted = run();
     assert_eq!(contracted_runs(), before + 2, "the contracted route served both");
+    // The same with `W` in two parts, as an indefinite one is.
+    SPLIT_W.with(|c| c.set(true));
+    let split = run();
+    SPLIT_W.with(|c| c.set(false));
+    assert_eq!(contracted_runs(), before + 4, "the contracted route served both");
     set_exact_route(ExactRoute::Layout2);
     let oracle = run();
-    assert_eq!(contracted_runs(), before + 2, "the oracle is the full layout");
+    assert_eq!(contracted_runs(), before + 4, "the oracle is the full layout");
     set_exact_route(ExactRoute::Auto);
     let mut worst = 0.0f64;
-    for (c, o) in [(&contracted.0, &oracle.0), (&contracted.1, &oracle.1)] {
+    for (c, o) in [
+        (&contracted.0, &oracle.0),
+        (&contracted.1, &oracle.1),
+        (&split.0, &oracle.0),
+        (&split.1, &oracle.1),
+    ] {
         assert!(c.len() == o.len() && !o.is_empty());
         for (c, o) in c.iter().zip(o) {
             assert!(c.is_finite() && o.is_finite());

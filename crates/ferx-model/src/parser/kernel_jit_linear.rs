@@ -36,8 +36,8 @@ use super::*;
 const B: [f64; 14] = crate::ode::linear::PADE13;
 
 /// The bilinear lane table of `layout`: `(L, p, q)` with lane `L` of a product `Σ a_p·b_q`
-/// (`rhs_ir`'s `mul`: `g_k = a_k·b + a·b_k`, `h = a_h·b + a·b_h + a_k·b_l + a_l·b_k`, a tangent
-/// block by the product rule).
+/// (`rhs_ir`'s `mul`: `g_k = a_k·b + a·b_k`, `h = a_h·b + a·b_h + a_k·b_l + a_l·b_k`, or
+/// `h = a_h·b + a·b_h + Σ_k a_k·b_k` contracted; a tangent block by the product rule).
 fn kappa(layout: Layout) -> Vec<(usize, usize, usize)> {
     let base = kappa_base(layout);
     let (lb, tan) = (layout.base_lanes(), layout.tan as usize);
@@ -62,6 +62,11 @@ fn kappa_base(layout: Layout) -> Vec<(usize, usize, usize)> {
             let h = 1 + n + t;
             out.extend([(h, h, 0), (h, 0, h), (h, 1 + k, 1 + l), (h, 1 + l, 1 + k)]);
         }
+    }
+    if layout.th {
+        let h = 1 + n;
+        out.extend([(h, h, 0), (h, 0, h)]);
+        out.extend((1..=n).map(|k| (h, k, k)));
     }
     out
 }
