@@ -898,7 +898,7 @@ What a failed solve does:
   value, and the search or the sampler goes elsewhere. Under quadrature and importance sampling a
   node or draw whose solve fails has weight zero.
 - **At the starting values** nothing can be scored. The fit ends with `converged: false` and
-  `W_NONFINITE_OBJECTIVE`, or `W_NO_FEASIBLE_EVAL`.
+  `W_NONFINITE_OBJECTIVE`, or `W_NO_FEASIBLE_EVAL`, and without standard errors.
 - **At the final estimates**, in `predict()` and in `simulate()`, the rows are `NaN` and
   `W_ODE_SOLVER_DIAGNOSTICS` says why.
 - **In a simulation with a dosing controller** the run stops with an error at the first decision

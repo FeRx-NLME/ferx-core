@@ -77,7 +77,7 @@ const PROP: &str = "DV ~ proportional(S)";
 /// solve does: the first is never scored, is not converged and names the budget, and the second
 /// says nothing about it. Mutations, each on its own case: the readout of an unfinished state
 /// evaluated (`log`), the LTBS floor taken for a `NaN` prediction (`ltbs`), the bound's gate
-/// dropped (`vi`), the solver's tail padded with the last state (all).
+/// dropped (`vi`), standard errors taken there (those with a covariance step), the solver's tail padded with the last state (all).
 #[test]
 fn no_likelihood_and_no_estimator_scores_an_unfinished_solve() {
     let kappa = ("kappa KAPPA_V ~ 0.02", "TVV * exp(ETA_V + KAPPA_V)");
@@ -107,9 +107,9 @@ fn no_likelihood_and_no_estimator_scores_an_unfinished_solve() {
                 method,
                 n_agq,
                 outer_maxiter: 3,
+                run_covariance_step: ["focei", "foce", "gn", "saem", "imp", "vi"].contains(&name),
                 ode_method: crate::ode::OdeMethod::Rk45,
                 ode_max_steps: max_steps,
-                run_covariance_step: false,
                 saem_n_exploration: 3,
                 saem_n_convergence: 3,
                 imp_iterations: 2,
@@ -125,6 +125,13 @@ fn no_likelihood_and_no_estimator_scores_an_unfinished_solve() {
             // A draw far out may need more steps than any budget here, so the search's count is
             // not asserted to be 0.
             assert_eq!(unfinished(&r).1 == 0, finishes, "{name}, {max_steps} steps");
+            if opts.run_covariance_step {
+                let refused = r.warnings.iter().any(|w| {
+                    w.starts_with("Covariance step failed: the objective at the estimates is not")
+                });
+                assert_eq!(refused, !finishes, "{name}: {:?}", r.warnings);
+                assert!(finishes || r.covariance_matrix.is_none(), "{name}");
+            }
             if finishes {
                 assert!(r.subjects.iter().all(|s| s.ipred.iter().all(|p| p.is_finite())), "{name}");
             } else {
@@ -142,7 +149,6 @@ fn no_likelihood_and_no_estimator_scores_an_unfinished_solve() {
 }
 
 /// The endpoints that read the solve through a hazard, a generator or a filter reject it too.
-/// Mutation: `ode_cumhaz_hazard` clamping a `NaN` cumulative hazard to zero again.
 #[test]
 fn a_hazard_a_generator_and_a_filter_reject_an_unfinished_solve() {
     let cases = [
@@ -172,6 +178,62 @@ fn a_hazard_a_generator_and_a_filter_reject_an_unfinished_solve() {
             assert_eq!(ofv_is_valid(r.ofv), finishes, "{name}, {max_steps} steps: {}", r.ofv);
             assert_eq!(unfinished(&r).1 == 0, finishes, "{name}, {max_steps} steps");
         }
+    }
+}
+
+/// The derivative walk's readout fails with the value's: an expression that floors its operand
+/// gives no finite prediction, and no zero slope, at a time the solve did not reach. Mutation:
+/// `resolve_obs_readout` evaluating it.
+#[test]
+fn a_readout_that_floors_its_operand_is_nan_in_the_derivative_walk_too() {
+    use crate::sens::dual2::Dual2;
+    use ferx_model::sens::ode_provider::adjoint::{record_ode, ThetaLeaves};
+    let pop = population(false);
+    for (max_steps, finishes) in [(3, false), (10_000, true)] {
+        let m = model("5 + log(max(central, 0.001) / V)", "DV ~ additive(S)", "", V, max_steps);
+        let theta = &m.default_params.theta;
+        let th: Vec<Dual2<2>> = theta.iter().map(|&t| Dual2::constant(t)).collect();
+        let et = [Dual2::<2>::var(0.1, 0), Dual2::<2>::var(-0.1, 1)];
+        let leaves = ThetaLeaves::theta(&th);
+        let y = record_ode(&m, &pop.subjects[0], theta, &[0.1, -0.1], &leaves, &et).expect("walks");
+        let value = predict(&m, &pop, &m.default_params).expect("predicts")[4].pred;
+        assert_eq!(value.is_finite(), finishes, "{value}");
+        let last = &y[4];
+        for x in [last.value, last.grad[0], last.hess[1][0]] {
+            assert_eq!(x.is_finite(), finishes, "{last:?}");
+        }
+    }
+}
+
+/// No hazard beside a cumulative hazard that is `NaN`, though this one's expression floors a
+/// `NaN` concentration to a finite rate. Mutation: `ode_cumhaz_hazard` evaluating it.
+#[cfg(feature = "survival")]
+#[test]
+fn a_hazard_that_floors_its_operand_is_nan_where_the_solve_did_not_reach() {
+    let src = std::fs::read_to_string("examples/pktte_joint.ferx").expect("example");
+    let src =
+        src.replace("hazard = H0 * exp(BETA * (central / V))", "hazard = H0 * max(central, 1)");
+    for (max_steps, finishes) in [(2, false), (100_000, true)] {
+        let opts = format!("[fit_options]\n  ode_method = rk45\n  ode_max_steps = {max_steps}\n");
+        let m = parse_model_string(&src.replace("[fit_options]\n", &opts)).expect("parse");
+        assert!(src.contains("max(central, 1)"));
+        let file = "data/pktte_joint.csv";
+        let pop = read_population_for(&m, &None, file, None, None, None, &[]).expect("data").0;
+        let chz = m
+            .endpoints
+            .values()
+            .find_map(|e| match e {
+                EndpointLikelihood::Tte {
+                    hazard: HazardSpec::OdeAccumulated { chz_state },
+                    ..
+                } => Some(*chz_state),
+                _ => None,
+            })
+            .expect("an accumulated hazard");
+        let (theta, eta) = (&m.default_params.theta, vec![0.0; m.n_eta]);
+        let (cum, haz) =
+            crate::survival::ode_cumhaz_hazard(&m, &pop.subjects[0], chz, theta, &eta, &[20.0]);
+        assert_eq!((cum[0].is_finite(), haz[0].is_finite()), (finishes, finishes), "{haz:?}");
     }
 }
 

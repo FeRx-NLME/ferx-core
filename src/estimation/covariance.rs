@@ -4188,13 +4188,29 @@ thread_local! {
 /// When the gate is closed, returns an empty outcome (`matrix = None`,
 /// `wall_time_secs = 0.0`, no warnings) — exactly what the old inline `else` arm
 /// produced. `pre_msg` is only evaluated/printed when the gate is open.
+///
+/// `ofv`: what the estimator scores its estimates at (VI: its bound). Where that is not usable
+/// ([`ofv_is_valid`](crate::estimation::outer_policy::ofv_is_valid)) no step is run: it would
+/// invert the curvature of something that was rejected there. The step's own solves can be
+/// finite at such a point (they are tighter and take more steps), and then it returned standard
+/// errors for a fit that has no objective, at many times the cost of the fit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_covariance_step(
-    x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
-    eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>], kappas: &[Vec<DVector<f64>>],
-    options: &FitOptions, pre_msg: Option<&str>,
+    ofv: f64, x_hat: &[f64], template: &ModelParameters, model: &CompiledModel,
+    population: &Population, eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
+    kappas: &[Vec<DVector<f64>>], options: &FitOptions, pre_msg: Option<&str>,
 ) -> CovStepOutcome {
     if options.run_covariance_step && !crate::cancel::is_cancelled(&options.cancel) {
+        if !crate::estimation::outer_policy::ofv_is_valid(ofv) {
+            return CovStepOutcome {
+                warnings: vec![format!(
+                    "Covariance step failed: the objective at the estimates is not usable \
+                     ({ofv:?}), so it has no curvature to take standard errors from. SE \
+                     estimates not available."
+                )],
+                ..CovStepOutcome::skipped()
+            };
+        }
         #[cfg(test)]
         COVARIANCE_STEPS_RUN.lock().unwrap().push(population as *const Population as usize);
         // The step records plans of its own (third-order layouts) and keeps none of the
@@ -4207,16 +4223,7 @@ pub(crate) fn run_covariance_step(
         crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
         out
     } else {
-        CovStepOutcome {
-            matrix: None,
-            wall_time_secs: 0.0,
-            warnings: Vec::new(),
-            sir_fallback_proposal: None,
-            // No step ran, so no estimator to name (#1382).
-            method: None,
-            newton_decrement: None,
-            non_stationary_optimum: false,
-        }
+        CovStepOutcome::skipped()
     }
 }
 

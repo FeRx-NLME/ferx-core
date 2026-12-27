@@ -1046,6 +1046,7 @@ fn evaluate_at_initial_params(
     let newton_decrement;
     let (covariance_matrix, covariance_wall_time_secs, sir_fallback_proposal, covariance_method) = {
         let out = crate::estimation::covariance::run_covariance_step(
+            ofv,
             &x,
             init_params,
             model,
@@ -5484,6 +5485,7 @@ pub(crate) fn optimize_nlopt(
             newton_decrement,
             non_stationary_optimum,
         } = crate::estimation::covariance::run_covariance_step(
+            result.ofv,
             &x_hat,
             init_params,
             model,
@@ -9400,6 +9402,7 @@ fn optimize_nlopt_attempt_probed(
             crate::estimation::covariance::CovStepOutcome::skipped()
         } else {
             crate::estimation::covariance::run_covariance_step(
+                final_ofv,
                 &x0,
                 init_params,
                 model,
@@ -10216,6 +10219,7 @@ fn optimize_bfgs(
     let final_ofv = ofv_at_fixed(&x_final, &final_ehs, &final_hms, &final_kappas);
 
     let out = crate::estimation::covariance::run_covariance_step(
+        final_ofv,
         &x_final,
         init_params,
         model,

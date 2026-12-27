@@ -1298,6 +1298,7 @@ pub fn run_vi(
     // non-terminal stage of a chain — so a `method = [vi, focei]` run pays for it
     // once, at the end.
     let cov_out = crate::estimation::covariance::run_covariance_step(
+        2.0 * final_eval.neg_elbo,
         &packed_final,
         &final_params,
         model,

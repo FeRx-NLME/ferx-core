@@ -3825,7 +3825,8 @@ pub fn integrate_resolved_g<T: PkNum>(
 /// The unfinished solves of each run that has any, by [`crate::dosing::ss_run_key`]. The rule
 /// that makes them `NaN` rejects the point, so a fit can pass through many and end clean; the
 /// post-fit counters see none of those.
-fn unfinished_solves() -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, usize>> {
+pub(crate) fn unfinished_solves(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, usize>> {
     static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> =
         std::sync::OnceLock::new();
     RUNS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)

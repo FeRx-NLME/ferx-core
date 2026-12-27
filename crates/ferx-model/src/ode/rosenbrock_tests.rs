@@ -816,10 +816,11 @@ fn non_finite_rhs_terminates_and_pads_the_tail() {
 /// component, value and jets, in the `saveat` list and the `interp_at` one. `auto` is counted
 /// once, for the solve it returns. Mutations: the tail `u.clone()` again, for a finite stop or
 /// for one list only; `T::from_f64(NaN)` (zero jets); `&&` → `||` in the tail's emptiness test
-/// (no state in the tail); the run's count taken for the attempt too.
+/// (no state in the tail); a divergence counted, which no step budget repairs; the count kept
+/// after its run.
 #[test]
 fn a_solve_out_of_steps_is_nan_at_every_time_it_did_not_reach() {
-    use super::super::solver::{solve_ode_g_dense, unfinished_solves_of_run};
+    use super::super::solver::{solve_ode_g_dense, unfinished_solves, unfinished_solves_of_run};
     use crate::sens::dual2::Dual2;
     use crate::sens::num::PkNum;
     fn solve<T: PkNum>(k: T, method: OdeMethod, max_steps: usize) -> (Vec<Vec<T>>, OdeSolverStats) {
@@ -844,7 +845,7 @@ fn a_solve_out_of_steps_is_nan_at_every_time_it_did_not_reach() {
         );
         (hard.into_iter().chain(soft).map(|p| p.u).collect(), st)
     }
-    let _run = crate::dosing::run_scope();
+    let run = crate::dosing::run_scope();
     for method in [
         OdeMethod::Rk45,
         OdeMethod::Vern7,
@@ -878,6 +879,15 @@ fn a_solve_out_of_steps_is_nan_at_every_time_it_did_not_reach() {
             }
         }
     }
+    let before = unfinished_solves_of_run();
+    let mut st = OdeSolverStats::default();
+    let pole = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = u[0] * u[0];
+    let opts = OdeSolverOptions::default();
+    solve_ode_g_dense(&pole, &[1.0], (0.0, 2.0), &[], &[2.0], &[], &opts, Some(&mut st));
+    assert_eq!((st.diverged_segments, unfinished_solves_of_run()), (1, before), "{st:?}");
+    let key = crate::dosing::ss_run_key();
+    drop(run);
+    assert!(!unfinished_solves().contains_key(&key), "the count ends with the run");
 }
 
 /// A zero-state system is a degenerate but reachable configuration (a model whose ODE block
