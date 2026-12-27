@@ -2695,7 +2695,14 @@ pub struct Variants {
     plans: Vec<Entry>,
     /// The variant that served last.
     mru: AtomicUsize,
+    /// The first subject a thread kept these for in its hot table (`0`: none yet).
+    first_subject: AtomicUsize,
+    /// Copies for the threads' hot tables, by thread ([`Variants::for_thread`]).
+    copies: Mutex<Vec<Option<Kernels>>>,
 }
+
+/// Copies a design's variants keep at most; threads beyond that share one.
+const MAX_COPIES: usize = 64;
 
 impl std::ops::Deref for Variants {
     type Target = [Entry];
@@ -2712,21 +2719,65 @@ impl Variants {
         (m..self.plans.len()).chain(0..m).map(|i| (i, &self.plans[i]))
     }
 
-    /// Variant `i` served.
+    /// Variant `i` served. Written only on a change: a store takes the cache line from every
+    /// other thread reading these variants.
     pub fn hit(&self, i: usize) {
-        self.mru.store(i, Relaxed);
+        if self.mru.load(Relaxed) != i {
+            self.mru.store(i, Relaxed);
+        }
+    }
+
+    /// What this thread's hot table keeps for `subject`: a copy of these variants that only
+    /// this thread counts references on. Every hot lookup takes and drops a reference, and on
+    /// one count shared by all subjects of a design that serialized the threads (`lin1`, 5,000
+    /// subjects of one design, 16 threads: 0.82 s of estimation, 0.57 s with a copy each).
+    /// The copies belong to the original, so they are freed with it. A design only one subject
+    /// has is solved by one thread at a time and needs none.
+    fn for_thread(self: &Arc<Self>, subject: usize) -> Kernels {
+        thread_local! {
+            static THREAD: usize = {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                NEXT.fetch_add(1, Relaxed) % MAX_COPIES
+            };
+        }
+        match self.first_subject.compare_exchange(0, subject, Relaxed, Relaxed) {
+            Ok(_) => return self.clone(),
+            Err(first) if first == subject => return self.clone(),
+            Err(_) => {}
+        }
+        let i = THREAD.with(|t| *t);
+        let mut copies = self.copies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if copies.len() <= i {
+            copies.resize(i + 1, None);
+        }
+        copies[i]
+            .get_or_insert_with(|| {
+                Arc::new(Variants {
+                    plans: self.plans.clone(),
+                    mru: AtomicUsize::new(self.mru.load(Relaxed)),
+                    ..Default::default()
+                })
+            })
+            .clone()
+    }
+
+    /// Whether variant `i` served last, here or in some thread's copy.
+    fn served_last(&self, i: usize) -> bool {
+        let copies = self.copies.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mru.load(Relaxed) == i || copies.iter().flatten().any(|c| c.mru.load(Relaxed) == i)
     }
 
     /// These variants and `plan`, which serves next; past `MAX_VARIANTS` the oldest one that
-    /// did not serve last goes. Two variants whose guards both hold at a point recorded the
-    /// same branches there, so which one serves does not change a bit.
+    /// did not serve last goes (the oldest, when each served some thread last). Two variants whose
+    /// guards both hold at a point recorded the same branches there, so which one serves does not
+    /// change a bit.
     fn with(&self, plan: Entry) -> Variants {
         let mut plans = self.plans.clone();
         if plans.len() >= MAX_VARIANTS {
-            plans.remove(usize::from(self.mru.load(Relaxed) == 0));
+            plans.remove((0..plans.len()).find(|&i| !self.served_last(i)).unwrap_or(0));
         }
         plans.push(plan);
-        Variants { mru: AtomicUsize::new(plans.len() - 1), plans }
+        Variants { mru: AtomicUsize::new(plans.len() - 1), plans, ..Default::default() }
     }
 }
 
@@ -3281,7 +3332,7 @@ pub struct HotStamp {
 
 /// One thread's hot entry: what [`hot_put`] kept for a [`HotKey`]. The variants are held
 /// weakly, so a dropped scope's plans are freed when it drops them, not when this thread next
-/// looks one up; a hit upgrades (the one atomic a clone costs).
+/// looks one up; a hit upgrades, on a count of this thread's own (`Variants::for_thread`).
 pub type HotEntry = (HotKey, HotStamp, Option<Desc>, std::sync::Weak<Variants>);
 
 /// Slots of a thread's hot table (a power of two).
@@ -3371,7 +3422,7 @@ impl HotTable {
         self.release_stale(stamp);
         self.stamp = Some(stamp);
         let i = k.slot();
-        let e = (k, stamp, layout, Arc::downgrade(ks));
+        let e = (k, stamp, layout, Arc::downgrade(&ks.for_thread(k.subject)));
         match &mut self.slots[i] {
             Some(old) => **old = e,
             none => {
@@ -5298,15 +5349,31 @@ pub struct Kept {
     model: u64,
 }
 
-/// The kept forwards' table; a panic while it was held leaves it usable (it is also locked
-/// from `Drop`).
-pub fn kept_lock() -> std::sync::MutexGuard<'static, HashMap<usize, Kept, FxBuild>> {
-    kept_table().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// One part of the kept forwards' table, on cache lines of its own.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct KeptShard(Mutex<HashMap<usize, Kept, FxBuild>>);
+
+impl KeptShard {
+    /// A panic while it was held leaves it usable (it is also locked from `Drop`).
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Kept, FxBuild>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
-pub fn kept_table() -> &'static Mutex<HashMap<usize, Kept, FxBuild>> {
-    static T: OnceLock<Mutex<HashMap<usize, Kept, FxBuild>>> = OnceLock::new();
-    T.get_or_init(Default::default)
+/// Parts of the kept forwards' table (a power of two): every subject's solve and gradient lock
+/// it, so behind one lock the threads waited for each other.
+pub const KEPT_SHARDS: usize = 64;
+
+/// The part of the kept forwards' table that holds `owner`'s, locked.
+pub fn kept_lock(owner: usize) -> std::sync::MutexGuard<'static, HashMap<usize, Kept, FxBuild>> {
+    let h = (owner >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    kept_table()[h >> (usize::BITS - KEPT_SHARDS.trailing_zeros())].lock()
+}
+
+pub fn kept_table() -> &'static [KeptShard; KEPT_SHARDS] {
+    static T: OnceLock<[KeptShard; KEPT_SHARDS]> = OnceLock::new();
+    T.get_or_init(|| std::array::from_fn(|_| KeptShard::default()))
 }
 
 /// The slot lanes of `buf` hold the forward at `(theta, eta)`: lane 0 of each input slot.
@@ -5335,7 +5402,7 @@ pub fn keep_last_run(owner: usize, model: u64, theta: &[f64], eta: &[f64]) {
         Some(v)
     });
     if let Some(buf) = kept {
-        let old = kept_lock().insert(
+        let old = kept_lock(owner).insert(
             owner,
             Kept {
                 plan: last.plan,
@@ -5366,11 +5433,13 @@ pub fn adopts() -> usize {
 /// Drop the kept forwards `gone_if` names: a finished fit's (`scope`), or a dropped model's (the
 /// plans they belong to may go). Another fit's and another model's stay.
 pub fn clear_kept(gone_if: impl Fn(&Kept) -> bool) {
-    let mut t = kept_lock();
-    let gone: Vec<usize> = t.iter().filter(|(_, k)| gone_if(k)).map(|(&o, _)| o).collect();
-    for o in gone {
-        if let Some(k) = t.remove(&o) {
-            give(k.buf);
+    for shard in kept_table() {
+        let mut t = shard.lock();
+        let gone: Vec<usize> = t.iter().filter(|(_, k)| gone_if(k)).map(|(&o, _)| o).collect();
+        for o in gone {
+            if let Some(k) = t.remove(&o) {
+                give(k.buf);
+            }
         }
     }
 }
@@ -5378,7 +5447,8 @@ pub fn clear_kept(gone_if: impl Fn(&Kept) -> bool) {
 /// How many forwards `scope` keeps (test seam).
 #[cfg(test)]
 pub fn kept_in(scope: u64) -> usize {
-    kept_lock().values().filter(|k| k.scope == scope).count()
+    let kept = |s: &KeptShard| s.lock().values().filter(|k| k.scope == scope).count();
+    kept_table().iter().map(kept).sum()
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5766,7 +5836,7 @@ impl Plan {
             return None;
         }
         let me = self as *const Plan as usize;
-        let mut t = kept_lock();
+        let mut t = kept_lock(owner);
         let k = t.get(&owner)?;
         if k.plan != self.serial || k.layout != layout || k.buf.len() != self.n_slots * self.lanes {
             return None;
