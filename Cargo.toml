@@ -67,6 +67,7 @@ exclude = [
   # `src/` are prose in doc comments). Consumers who want to run the test suite
   # clone the repo; the published crate exists to be built against.
   "tests/*",
+  "bench/*",
   "nonmem_anchor/*",
   "docs/*",
   "plans/*",
