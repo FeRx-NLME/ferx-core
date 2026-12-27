@@ -51,7 +51,7 @@ fn mul(a: &Mat, b: &Mat) -> Mat {
 /// `e^A` by its series after halvings.
 fn expm(a: &Mat) -> Mat {
     let n = a.len();
-    let norm = a.iter().map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.0, f64::max);
+    let norm = a.iter().map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.0, f64::max); // nan-ok: every entry comes from finite rates, and an infinite norm is asserted below
     assert!(norm.is_finite());
     let s = (norm * 8.0).log2().ceil().max(0.0) as i32;
     let small: Mat = a.iter().map(|r| r.iter().map(|x| x / 2f64.powi(s)).collect()).collect();
@@ -193,7 +193,7 @@ impl Shape {
             // An interval has the parameters of the record that ends it.
             loop {
                 let ends = on.iter().flat_map(|w| [w.0, w.1]).chain(due.iter().map(|d| d.0));
-                let next = ends.filter(|&t| t > now && t < r.t).fold(r.t, f64::min);
+                let next = ends.filter(|&t| t > now && t < r.t).fold(r.t, f64::min); // nan-ok: record and dose times, finite by construction
                 let mid = 0.5 * (now + next);
                 let mut rates = vec![0.0; n];
                 on.iter().filter(|w| w.0 < mid && mid < w.1).for_each(|w| rates[w.2] += w.3);
@@ -434,7 +434,7 @@ fn gaps(shape: Shape, used: &[usize], m: &CompiledModel, rows: &[Row]) -> [f64; 
     let theta = &m.default_params.theta;
     let eta = vec![0.0; used.len()];
     let want = shape.walk(rows);
-    let size = want.iter().fold(1e-3, |a: f64, b| a.max(b.abs()));
+    let size = want.iter().fold(1e-3, |a: f64, b| a.max(b.abs())); // nan-ok: a NaN in `want` fails each comparison with it below
     let far = |got: &[f64]| {
         assert_eq!(got.len(), want.len());
         let each = got.iter().zip(&want).map(|(a, b)| (a - b).abs() / size);
