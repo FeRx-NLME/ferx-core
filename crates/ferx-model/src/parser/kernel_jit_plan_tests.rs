@@ -2448,8 +2448,8 @@ fn each_thread_counts_references_on_its_own_copy_of_a_shared_design() {
 }
 
 /// A full list keeps a variant that served last in some thread's copy, which is where a
-/// shared design's hits are recorded. Mutation: `served_last` reads its own `mru` alone -> the
-/// touched variant goes.
+/// shared design's hits are recorded, and still makes room when every variant did. Mutations:
+/// `served_last` reads its own `mru` alone -> the touched variant goes; no fallback -> a panic.
 #[test]
 fn a_full_variant_list_keeps_the_one_a_threads_copy_served_last() {
     let _resets = resets_shared();
@@ -2467,6 +2467,14 @@ fn a_full_variant_list_keeps_the_one_a_threads_copy_served_last() {
     assert_eq!(v.len(), MAX_VARIANTS);
     assert!(v.iter().any(|p| Arc::ptr_eq(p, &first)), "the touched one stays");
     assert!(!v.iter().any(|p| Arc::ptr_eq(p, &second)), "the oldest other one goes");
+    let copy = |mru| {
+        let mru = AtomicUsize::new(mru);
+        Some(Arc::new(Variants { plans: v.plans.clone(), mru, ..Default::default() }))
+    };
+    *v.copies.lock().unwrap() = (0..MAX_VARIANTS).map(copy).collect();
+    let v = v.with(square_plan());
+    assert_eq!(v.len(), MAX_VARIANTS);
+    assert!(!v.iter().any(|p| Arc::ptr_eq(p, &first)), "each served a thread last: the oldest");
 }
 
 /// The kept forwards of a population spread over the table's parts, so threads on different
