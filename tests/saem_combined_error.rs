@@ -291,12 +291,17 @@ fn sparse_fit(
 ///
 /// **Bounds, measured.** Over 8 seeds × 2 schedules (150/250 and 300/700) after
 /// the fix, `ADD_ERR` realises [1.112, 1.776] — worst |Δ| from truth 0.688 — and
-/// `PROP_ERR` realises [0.1338, 0.1446], worst |Δ| 0.0146. The gates below are a
-/// factor of two either side of truth for `ADD` (0.9, 3.6; the worst realised
-/// value clears the lower gate by 1.24×) and 0.05 for `PROP` (3.4× the worst
-/// realised error). The *before* column is not near those bounds in any sense:
-/// 0.0025 is 7.4 σ-floors up where truth is 5400 floors up, so there is no risk
-/// of the collapsed answer sneaking through a loose bound.
+/// `PROP_ERR` realises [0.1338, 0.1446], worst |Δ| 0.0146.
+///
+/// Eight seeds are too few to bound a single one. Over 3153 fits at 150/250 (seeds 1–1600,
+/// Linux x86_64) `ADD_ERR` of one seed has mean 1.481, sd 0.306 and range [0.729, 2.526], and
+/// 1.6 % of them end below 0.9: 26 of 1800 with `libm::exp`, 26 of 1353 with the exponential from
+/// a table.
+/// A gate of (0.9, 3.6) on each of three seeds therefore failed for a few percent of all changes
+/// of a last bit, which send every seed onto another chain. So the factor of two (0.9, 3.6) is
+/// asked of the mean over eight seeds, whose standard error is 0.11, and of each seed only 0.5,
+/// below the smallest of all those draws and above every mutation's answer. `PROP` keeps
+/// 0.05 (2.4× the worst realised error of the 3153, 0.0209).
 ///
 /// **Mutation results.** Each edit applied alone; every one reddens this test,
 /// and the last column names the Tier-1 unit test in `src/estimation/saem.rs`
@@ -317,11 +322,8 @@ fn sparse_fit(
 ///   than against FOCEI, plus a FOCEI sanity bound — FOCEI over-shoots here
 ///   (3.22 against 1.8) because the design has no low-concentration tail, and
 ///   that is exactly why FOCEI is not the anchor.
-/// * **It must not be one lucky seed.** All three seeds are asserted; before the
-///   fix all three collapsed, so a single-seed test would also have gone red,
-///   but the seed spread (0.0025 vs 0.011, a factor of 4.4) is the visible
-///   signature of a single-draw readout and is worth keeping in the assertion
-///   set.
+/// * **It must not be one lucky seed.** Every seed is asserted, and their mean;
+///   before the fix all three of the table collapsed.
 /// * **`is_finite` is not the assertion.** A collapsed σ_add is a perfectly
 ///   finite `f64` near `exp(-8)`; the bound has to be on the magnitude, and both
 ///   distances are stated above.
@@ -348,28 +350,22 @@ fn saem_sparse_combined_additive_sigma_is_not_a_single_draw() {
         "fixture must identify a non-trivial additive sigma under FOCEI: ADD={focei_add}"
     );
 
-    for seed in [1_u64, 2, 3] {
+    let seeds = 1..=8_u64;
+    let mut adds = Vec::new();
+    for seed in seeds {
         let saem = sparse_fit(EstimationMethod::Saem, &model, &pop, seed);
         let add = saem.sigma[1];
         let prop = saem.sigma[0];
+        adds.push(add);
         assert!(
             add.is_finite() && prop.is_finite(),
             "seed {seed}: sigma must be finite, got PROP={prop} ADD={add}"
         );
-        // ONE lower gate, not two. A separate `add > SIGMA_FLOOR * 1000`
-        // (= 0.335) alongside this one would reject nothing the factor-of-two
-        // bound (0.9) does not already reject — the "two redundant gates cover
-        // for each other" hole in AGENTS.md — so the floor lives in the message
-        // as a distance rather than in a predicate of its own.
         assert!(
-            add > SPARSE_TRUE_ADD / 2.0 && add < SPARSE_TRUE_ADD * 2.0,
-            "seed {seed}: ADD={add:.6} must stay within a factor of two of the simulation \
-             truth {SPARSE_TRUE_ADD}. Distances: {:.0}× the optimizer floor \
-             {SIGMA_FLOOR:.3e} (truth is 5366× it, and the #1445 collapse reached \
-             1.05× it), and |Δ| {:.3} from truth against a worst realised 0.688 over \
-             8 seeds × 2 schedules",
-            add / SIGMA_FLOOR,
-            (add - SPARSE_TRUE_ADD).abs()
+            add > 0.5,
+            "seed {seed}: ADD={add:.6}, {:.0}× the optimizer floor {SIGMA_FLOOR:.3e} (truth \
+             {SPARSE_TRUE_ADD} is 5366× it, and the #1445 collapse reached 1.05× it)",
+            add / SIGMA_FLOOR
         );
         // The proportional half must not absorb the additive term's variance
         // either — a σ_prop that ran away would be the same defect wearing the
@@ -377,9 +373,15 @@ fn saem_sparse_combined_additive_sigma_is_not_a_single_draw() {
         assert!(
             (prop - SPARSE_TRUE_PROP).abs() < 0.05,
             "seed {seed}: PROP={prop:.4} must stay near the simulation truth \
-             {SPARSE_TRUE_PROP} (worst realised |Δ| over 8 seeds × 2 schedules: 0.0146)"
+             {SPARSE_TRUE_PROP} (worst realised |Δ| over 3153 fits: 0.0209)"
         );
     }
+    let mean = adds.iter().sum::<f64>() / adds.len() as f64;
+    assert!(
+        mean > SPARSE_TRUE_ADD / 2.0 && mean < SPARSE_TRUE_ADD * 2.0,
+        "mean ADD={mean:.4} must stay within a factor of two of the simulation truth \
+         {SPARSE_TRUE_ADD}: {adds:?}"
+    );
 }
 
 /// Tier-3, #1458. The `mstep_solver = score_sa` arm on the **same** #1445
@@ -408,8 +410,8 @@ fn saem_sparse_combined_additive_sigma_is_not_a_single_draw() {
 /// schedule alone still leaves seed 1 at 0.87, under the 0.9 gate. Cross-seed sd
 /// after the fix is 0.137 against the default arm's 0.421.
 ///
-/// The bounds are the ones the default solver has to satisfy above, for the
-/// same reason: a factor of two either side of the simulation truth, with the
+/// The bounds are the ones the default solver's mean has to satisfy above (each
+/// seed here: the spread is a third of the default's), for the same reason: a factor of two either side of the simulation truth, with the
 /// collapsed answer (0.0025–0.011, i.e. 1.05× the `exp(−8)` optimizer floor)
 /// three orders of magnitude outside them. Sharing the bounds is the point —
 /// the claim being pinned is that the new solver is not worse on σ, not that it
