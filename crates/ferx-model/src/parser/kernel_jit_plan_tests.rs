@@ -2408,7 +2408,6 @@ fn the_hot_table_does_not_pin_released_variants() {
 fn each_thread_counts_references_on_its_own_copy_of_a_shared_design() {
     let _resets = resets_shared();
     let key = |s: usize| HotKey {
-        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 1,

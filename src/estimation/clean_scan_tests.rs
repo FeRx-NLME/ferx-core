@@ -220,7 +220,6 @@ fn another_mixture_class_is_scanned_again() {
 /// move it, each the only one that does.
 #[test]
 fn a_moved_subject_is_scanned_every_time() {
-    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (m, opts) = model();
     let p = &m.default_params;
     // Time-varying covariates have every coordinate seeded.
