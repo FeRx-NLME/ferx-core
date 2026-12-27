@@ -1,6 +1,8 @@
 use crate::math::PortableMath;
 use crate::pk;
-use crate::stats::residual_error::{residual_rd, residual_rd2, GaussianRows, ResidualCov};
+use crate::stats::residual_error::{
+    residual_rd, residual_rd2, GaussianRows, ResidualCov, RowVariances,
+};
 use crate::stats::special::log_normal_cdf;
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
@@ -1016,6 +1018,8 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
             None => return SUBJECT_SENTINEL_NLL,
         }
     } else {
+        let plain = ruv_mult.is_none() && residual_cov.pairs.is_empty();
+        let mut variances = RowVariances::new(&model.error_spec, sigma_values, plain);
         for (j, (&y, &f_pred)) in subject.observations.iter().zip(preds.iter()).enumerate() {
             // #905: never score a non-Gaussian-endpoint row as Gaussian. A no-op on the
             // endpoint-routed load; on a model-blind load these rows carry a NaN `f_pred` that
@@ -1046,15 +1050,18 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
             // model's declaration: this row-wise branch serves a correlated model whenever
             // it has censored or FREM rows, and its ρ must be the one being estimated.
             // Identical to `residual_variance_at_scaled` when the two coincide.
-            let v_resid = row_residual_variance(
-                model,
-                err_keys[j],
-                f_var,
-                sigma_values,
-                residual_cov.pairs,
-                ruv_mult.and_then(|m| m.get(j)).map(Vec::as_slice),
-                ruv_scale,
-            );
+            let v_resid = match variances.at(err_keys[j]) {
+                Some(r) => r.rd2(f_var).0 * ruv_scale,
+                None => row_residual_variance(
+                    model,
+                    err_keys[j],
+                    f_var,
+                    sigma_values,
+                    residual_cov.pairs,
+                    ruv_mult.and_then(|m| m.get(j)).map(Vec::as_slice),
+                    ruv_scale,
+                ),
+            };
             let v = v_resid + p_obs.get(j).copied().unwrap_or(0.0);
             let cens = subject.cens.get(j).copied().unwrap_or(0);
             if model.bloq_in_force().is_censored_row(cens) {
@@ -4190,16 +4197,23 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
             None => return SUBJECT_SENTINEL_NLL,
         }
     } else {
+        let plain = ruv_mult.is_none() && model.residual_correlations.is_empty();
+        let mut variances = RowVariances::new(&model.error_spec, sigma_values, plain);
         for (j, (&y, &f_pred)) in subject.observations.iter().zip(preds.iter()).enumerate() {
             let v = match frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
                 Some(vv) => vv,
                 None => {
-                    model.residual_variance_at_scaled(
-                        err_keys[j],
-                        frozen_var_preds.map_or(f_pred, |f0| f0[j]),
-                        sigma_values,
-                        ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                    ) * ruv_scale
+                    let f = frozen_var_preds.map_or(f_pred, |f0| f0[j]);
+                    let v = match variances.at(err_keys[j]) {
+                        Some(r) => r.rd2(f).0,
+                        None => model.residual_variance_at_scaled(
+                            err_keys[j],
+                            f,
+                            sigma_values,
+                            ruv_mult.as_ref().map(|m| m[j].as_slice()),
+                        ),
+                    };
+                    v * ruv_scale
                 }
             };
             let v = v + p_obs.get(j).copied().unwrap_or(0.0);

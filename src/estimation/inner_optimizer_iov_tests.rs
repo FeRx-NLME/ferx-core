@@ -6491,7 +6491,10 @@ fn iov_fused_value_case(mf: &str) {
         for scale in [0.0, 0.3, -0.5] {
             let b: Vec<f64> =
                 (0..layout.n_stacked()).map(|c| scale * (1.0 + 0.1 * c as f64)).collect();
-            assert!(iov_eval_route(m, s, &p.theta, &b).1, "closed form: the value is native");
+            assert!(
+                iov_eval_route(m, s, &p.theta, &b).fused_native,
+                "closed form: the value is native"
+            );
             for frozen in [None, Some(f0.as_slice())] {
                 let mut v = PassExtras::default();
                 let g = analytic_eta_nll_value_gradient_iov_frozen(

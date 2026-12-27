@@ -1466,6 +1466,18 @@ impl<'a> Carried<'a> {
     pub fn at(&self, j: usize) -> f64 {
         self.v[j * self.s]
     }
+    /// The first `c` numbers, their bounds checked once: the loops over a whole state index them
+    /// for every attempted step.
+    #[inline(always)]
+    fn first(&self, c: usize) -> impl Fn(usize) -> f64 + 'a {
+        let (v, s) = (self.v, self.s);
+        assert!(c == 0 || (c - 1) * s < v.len());
+        move |j| {
+            debug_assert!(j < c);
+            // SAFETY: the callers' `j` stay below `c`, whose last number is inside `v`.
+            unsafe { *v.get_unchecked(j * s) }
+        }
+    }
     /// The first `B` blocks of `n` numbers, where they are contiguous (values alone).
     #[inline(always)]
     fn blocks<const B: usize>(&self, n: usize) -> Option<[&'a [f64]; B]> {
@@ -1512,7 +1524,10 @@ impl CarriedLayout {
                     let u = &u[..n];
                     rk45_err_norm(n, |b, i| k[b][i], |i| u[i], dt, opts)
                 }
-                None => rk45_err_norm(n, |b, i| c.at(b * n + i), |i| u[i], dt, opts),
+                None => {
+                    let (at, u) = (c.first(9 * n), &u[..n]);
+                    rk45_err_norm(n, |b, i| at(b * n + i), |i| u[i], dt, opts)
+                }
             },
             CarriedLayout::Erk { n, tab, .. } => {
                 let un = self.u_new_at();
@@ -1619,7 +1634,10 @@ impl CarriedLayout {
         match *self {
             CarriedLayout::Rk45 { n } => match c.blocks::<9>(n) {
                 Some(k) => rk45_stiffness(n, |b, i| k[b][i], dt),
-                None => rk45_stiffness(n, |b, i| c.at(b * n + i), dt),
+                None => {
+                    let at = c.first(9 * n);
+                    rk45_stiffness(n, |b, i| at(b * n + i), dt)
+                }
             },
             CarriedLayout::Erk { .. } | CarriedLayout::Ros { .. } => None,
         }

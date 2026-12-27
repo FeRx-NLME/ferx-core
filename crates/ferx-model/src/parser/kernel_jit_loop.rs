@@ -64,6 +64,32 @@ pub struct MethodBodies {
     /// Then, for a stepper that solves, the step and these with the value solves' row swaps, and
     /// where states are coupled again with the blocks' (`linsolve::Swaps`), [`Self::swapping`].
     forced: Vec<LoopBody>,
+    /// Of a stepper whose accept only moves numbers (`next_start`): where in the carried state the
+    /// next step finds the state and the carried numbers it reads. Its accept is not run.
+    next: Option<Next>,
+}
+
+/// Where the step after an accepted one finds its inputs in the region that one wrote: `u` the
+/// state's first number, `from` each carried number's place.
+struct Next {
+    u: usize,
+    from: Vec<usize>,
+}
+
+/// [`Next`] of `method` over `n` states, `c` carried numbers: read off its `f64` stepper's own
+/// accept, run on the numbers' places. `None` where the next step computes its start.
+fn next_start(n: usize, method: OdeMethod, dense: bool, c: usize) -> Option<Next> {
+    let cl = sol::CarriedLayout::of(n, method, dense);
+    if !cl.start_kept_on_accept() {
+        return None;
+    }
+    let mut sb = sol::make_step_body::<f64>(n, method);
+    sb.set_dense_required(dense);
+    sb.set_carried(&(0..c).map(|j| j as f64).collect::<Vec<_>>());
+    sb.on_accept();
+    let mut to = Vec::new();
+    sb.carried_into(&mut to);
+    Some(Next { u: cl.u_new_at(), from: to.into_iter().map(|x| x as usize).collect() })
 }
 
 /// A segment's bodies that carry lanes.
@@ -865,6 +891,7 @@ impl StateLanes {
                 ..accept.finish(caps, |i| stepped[i].clone())
             },
             forced: s.forced.into_iter().map(step).collect(),
+            next: next_start(n, s.method, dense, c),
         }
     }
 }
@@ -1202,8 +1229,8 @@ pub(super) fn record_segment(
 /// own probes), and each method's start and step. Resolved once per plan and layout.
 pub struct LoopKernels {
     rhs_f64: Arc<Tiered>,
-    /// Per method: start, step, accept.
-    methods: Vec<[Arc<Tiered>; 3]>,
+    /// Per method: start, step and, where it is run, accept.
+    methods: Vec<Vec<Arc<Tiered>>>,
     /// Per method, per forced step (`MethodBodies::forced`): its kernel.
     forced: Vec<Vec<Arc<Tiered>>>,
     /// The switch functions at the value layout (#2649).
@@ -1238,6 +1265,9 @@ struct LoopTables {
     methods: Vec<[[Vec<u32>; 3]; 2]>,
     /// Per method, per forced step, its index tables per current carried region.
     forced: Vec<Vec<[Vec<u32>; 2]>>,
+    /// Per method that has a [`Next`], per current carried region: the step's and each forced
+    /// step's index tables after an accepted step.
+    next: Vec<[Vec<Vec<u32>>; 2]>,
     /// The switch functions' index table.
     sw: Option<Vec<u32>>,
     /// Per jump its index table.
@@ -1260,6 +1290,18 @@ impl LoopTables {
                 .methods
                 .iter()
                 .map(|mb| mb.forced.iter().map(|b| step_tables(spec, mb, b, sl)).collect())
+                .collect(),
+            next: spec
+                .bodies
+                .methods
+                .iter()
+                .map(|mb| {
+                    [0, 1].map(|r| {
+                        let steps = std::iter::once(&mb.step).chain(&mb.forced);
+                        let of = |x: &Next| steps.map(|b| next_table(mb, b, sl, x, r)).collect();
+                        mb.next.as_ref().map_or(Vec::new(), of)
+                    })
+                })
                 .collect(),
             sw: spec.sw_g.as_ref().map(|b| (0..slots(b) as u32).collect()),
             jumps: spec.bodies.jumps.iter().map(|b| table(b, sl, &vars, &outs)).collect(),
@@ -1319,6 +1361,7 @@ fn stats_of(set: &std::collections::HashSet<Arc<LoopTables>>) -> (usize, usize) 
             v(&t.rhs_idx)
                 + t.methods.iter().flatten().flatten().map(v).sum::<usize>()
                 + t.forced.iter().flatten().flatten().map(v).sum::<usize>()
+                + t.next.iter().flatten().flatten().map(v).sum::<usize>()
                 + t.sw.as_ref().map_or(0, v)
                 + t.jumps.iter().map(v).sum::<usize>()
         })
@@ -1327,7 +1370,7 @@ fn stats_of(set: &std::collections::HashSet<Arc<LoopTables>>) -> (usize, usize) 
 }
 
 impl LoopSpec {
-    /// Every body's input structure (the bodies a directional layout's kernels fold:
+    /// Every body's input structure (the bodies a contracted layout's kernels fold:
     /// [`super::Plan::th_rank`]).
     pub(super) fn body_specs(&self) -> impl Iterator<Item = &[(DirMask, u16)]> {
         self.bodies
@@ -1341,10 +1384,19 @@ impl LoopSpec {
 
 impl LoopKernels {
     /// Body `kind` of method `m` (0 start, 1 step, 2 accept, `4 + j` forced step `j`; 3 jump
-    /// `m`) with carried region `r` current: the body, its kernel, its index table.
+    /// `m`) with carried region `r` current, `next` right after a step whose accept was not run
+    /// ([`Next`]): the body, its kernel, its index table.
     fn body<'a>(
-        &'a self, spec: &'a LoopSpec, m: usize, kind: u16, r: usize,
+        &'a self, spec: &'a LoopSpec, m: usize, kind: u16, r: usize, next: bool,
     ) -> (&'a LoopBody, &'a Tiered, &'a [u32]) {
+        if next {
+            let mb = &spec.bodies.methods[m];
+            let (b, k) = match (kind as usize).checked_sub(4) {
+                None => (&mb.step, &self.methods[m][1]),
+                Some(j) => (&mb.forced[j], &self.forced[m][j]),
+            };
+            return (b, k, &self.t.next[m][r][(kind as usize).saturating_sub(3)]);
+        }
         match kind {
             0..=2 => {
                 let (mb, k) = (&spec.bodies.methods[m], kind as usize);
@@ -1393,7 +1445,10 @@ impl LoopKernels {
             .bodies
             .methods
             .iter()
-            .map(|m| Some([get(&m.start)?, get(&m.step)?, get(&m.accept)?]))
+            .map(|m| {
+                let accept = m.next.is_none().then_some(&m.accept);
+                [&m.start, &m.step].into_iter().chain(accept).map(get).collect::<Option<Vec<_>>>()
+            })
             .collect::<Option<Vec<_>>>()?;
         let forced = spec
             .bodies
@@ -1442,14 +1497,21 @@ pub enum Entry {
     NewStepper,
     /// Method `m`'s body `kind` (0 start, 1 step, 2 accept, `4 + j` forced step `j`) ran with
     /// carried region `r` current and the clock at `(t, dt)`; or, `kind` 3, jump `m` (#2649). It
-    /// kept its values from `tape` on (`Log::tape`).
-    Body { m: usize, kind: u16, r: u8, t: f64, dt: f64, tape: usize },
-    /// The current state became output point `idx` of the hard (`saveat`) or soft list.
-    Point { soft: bool, idx: usize, diverged: bool },
+    /// kept its values from `tape` on (`Log::tape`). `next`: right after an accepted step whose
+    /// accept was not run.
+    Body { m: usize, kind: u16, r: u8, next: bool, t: f64, dt: f64, tape: usize },
+    /// The step method `m` wrote into carried region `r` was accepted, its accept not run: the
+    /// state is there now ([`Next`]).
+    Accepted { m: usize, r: u8 },
+    /// The state, from slot `at` on, was copied to the state's own slots.
+    Settled { at: usize },
+    /// The current state, from slot `at` on, became output point `idx` of the hard (`saveat`) or
+    /// soft list.
+    Point { soft: bool, idx: usize, diverged: bool, at: usize },
     /// An in-step read-out of method `m`'s continuous extension: component `i` of soft sample
     /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse), off
-    /// carried region `r`.
-    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64, r: u8 },
+    /// carried region `r`; the state it started at from slot `at` on.
+    Interp { m: usize, idx: usize, i: usize, theta: f64, dt: f64, r: u8, at: usize },
 }
 
 /// Where a loop run's lanes live: one buffer of slots,
@@ -1501,6 +1563,18 @@ fn step_tables(spec: &LoopSpec, mb: &MethodBodies, b: &LoopBody, sl: Slots) -> [
         let outs: Vec<usize> = (0..c).map(|j| sl.carried[1 - r] + j).collect();
         table(b, sl, &vars, &outs)
     })
+}
+
+/// Step-shaped body `b`'s index table right after an accepted step that wrote carried region `r`:
+/// the state and the carried numbers it reads are where that step left them, `x`.
+fn next_table(mb: &MethodBodies, b: &LoopBody, sl: Slots, x: &Next, r: usize) -> Vec<u32> {
+    let n = b.n_vars - mb.c - 2;
+    let from = |j: usize| sl.carried[r] + j;
+    let mut vars: Vec<usize> = (0..n).map(|j| from(x.u + j)).collect();
+    vars.extend(x.from.iter().map(|&j| from(j)));
+    vars.extend([sl.t, sl.t + 1]);
+    let outs: Vec<usize> = (0..mb.c).map(|j| sl.carried[1 - r] + j).collect();
+    table(b, sl, &vars, &outs)
 }
 
 /// A method's index tables, per current carried region: start, step, accept.
@@ -1579,9 +1653,9 @@ pub struct Log {
     len: usize,
     /// The doubles of `tape` counted in [`HELD`].
     held: usize,
-    /// Per leg its first entry, the carried region current there and where its start is in
-    /// `starts`.
-    legs: Vec<(usize, u8, usize)>,
+    /// Per leg its first entry, the carried region current there, where its start is in `starts`
+    /// and the slot its state is at.
+    legs: Vec<(usize, u8, usize, usize)>,
     /// Per leg the state it started from, with that region where its first attempt reads it: the
     /// values' then each seed's tangents.
     starts: Vec<f64>,
@@ -1656,18 +1730,18 @@ impl Log {
         let seeds = self.seeds;
         let (mut buf, mut tb) =
             (Padded::new(kern.pad[0], w), Padded::new(kern.pad[1], seeds * stride));
-        let (from, r, start) = self.legs[i];
+        let (from, r, start, u) = self.legs[i];
         let starts = &self.starts[start..self.legs.get(i + 1).map_or(self.starts.len(), |x| x.2)];
         let (c, cw) = (sl.carried[r as usize] * l, (sl.carried[1] - sl.carried[0]) * l);
         let starts = starts.chunks_exact(starts.len() / (1 + seeds));
         let mut caps = self.caps.chunks_exact((self.caps.len() / (1 + seeds)).max(1));
         for (a, s) in std::iter::once(&mut buf[..]).chain(tb.chunks_exact_mut(stride)).zip(starts) {
-            a[sl.u * l..][..nl].copy_from_slice(&s[..nl]);
             match &s[nl..] {
                 // Written before it is read: a test's `NaN` would reach the tape.
                 [] => a[c..c + cw].fill(if cfg!(test) { f64::NAN } else { 0.0 }),
                 s => a[c..c + cw].copy_from_slice(s),
             }
+            a[u * l..][..nl].copy_from_slice(&s[..nl]);
             let k = caps.next().unwrap_or(&[]);
             a[sl.caps * l..][..k.len()].copy_from_slice(k);
         }
@@ -1678,8 +1752,11 @@ impl Log {
                 Entry::NewStepper => {
                     blocks.for_each(|a| a[sl.carried[0] * l..sl.t * l].fill(0.0));
                 }
-                Entry::Body { m, kind, r, t, dt, tape: at } => {
-                    let (b, k, table) = kern.body(spec, m, kind, r as usize);
+                Entry::Settled { at } => {
+                    blocks.for_each(|a| a.copy_within(at * l..at * l + nl, sl.u * l));
+                }
+                Entry::Body { m, kind, r, next, t, dt, tape: at } => {
+                    let (b, k, table) = kern.body(spec, m, kind, r as usize, next);
                     if kind == 3 {
                         // As the run's jump: the lanes it does not write are copied into the
                         // state too.
@@ -1730,7 +1807,8 @@ impl Log {
     }
     /// Accepted steps the log holds.
     pub(super) fn steps(&self) -> usize {
-        self.entries.iter().filter(|e| matches!(e, Entry::Body { kind: 2, .. })).count()
+        let accept = |e: &&Entry| matches!(e, Entry::Body { kind: 2, .. } | Entry::Accepted { .. });
+        self.entries.iter().filter(accept).count()
     }
     /// Whether the last of several legs holds no body.
     #[cfg(test)]
@@ -1892,6 +1970,9 @@ struct RunState {
     active_m: usize,
     /// The carried region holding the active stepper's last attempt.
     active_cur: usize,
+    /// The slot the current state is at: its own, or in the carried region of the step that was
+    /// accepted last ([`Next`]).
+    u: usize,
     /// The forced step steps take instead of the step, while a crossing is located (#2649).
     force: Option<usize>,
 }
@@ -1915,13 +1996,14 @@ impl LoopRun {
     /// start body does not, as the start makes the region it reads, nor does a jump).
     fn leg(&self, r: usize, carried: bool) {
         let mut st = self.st.borrow_mut();
+        let u = st.u;
         let Some(log) = st.log.as_mut() else { return };
         if log.legs.is_empty() || log.len >= leg_len() {
-            log.legs.push((log.entries.len(), r as u8, log.starts.len()));
+            log.legs.push((log.entries.len(), r as u8, log.starts.len(), u));
             log.len = 0;
             let (sl, l) = (self.sl, self.l);
             let mut keep = |a: &[f64]| {
-                log.starts.extend_from_slice(&a[sl.u * l..][..self.spec.n * l]);
+                log.starts.extend_from_slice(&a[u * l..][..self.spec.n * l]);
                 let c = sl.carried[r] * l;
                 if carried {
                     log.starts.extend_from_slice(&a[c..c + (sl.carried[1] - sl.carried[0]) * l]);
@@ -1931,6 +2013,25 @@ impl LoopRun {
             if let Some(r) = self.rows.as_ref() {
                 r.tb.borrow().chunks_exact(r.stride).for_each(keep);
             }
+        }
+    }
+
+    /// The current state in its own slots, where a jump reads it and a fresh stepper leaves it.
+    fn settle(&self) {
+        let mut st = self.st.borrow_mut();
+        let (at, to) = (st.u, self.sl.u);
+        if at == to {
+            return;
+        }
+        st.u = to;
+        if let Some(log) = st.log.as_mut() {
+            log.entries.push(Entry::Settled { at });
+        }
+        let (l, nl) = (self.l, self.spec.n * self.l);
+        let copy = |a: &mut [f64]| a.copy_within(at * l..at * l + nl, to * l);
+        copy(&mut self.buf.borrow_mut());
+        if let Some(r) = self.rows.as_ref() {
+            r.tb.borrow_mut().chunks_exact_mut(r.stride).for_each(copy);
         }
     }
 
@@ -1998,6 +2099,7 @@ impl LoopRun {
                 log,
                 hard: take_buf(),
                 soft: take_buf(),
+                u: sl.u,
                 ..Default::default()
             }),
         }
@@ -2005,7 +2107,10 @@ impl LoopRun {
 
     /// Run `b`'s kernel `k` in place through `table` (carried region `r` current); `false` when
     /// its guard fails. A run that keeps a log logs the body and what it kept.
-    fn run(&self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u16, r: usize) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self, b: &LoopBody, k: &Tiered, table: &[u32], m: usize, kind: u16, r: usize, next: bool,
+    ) -> bool {
         let l = self.l;
         let mut buf = self.buf.borrow_mut();
         let mut st = self.st.borrow_mut();
@@ -2014,7 +2119,7 @@ impl LoopRun {
             Some(log) if self.kern.taped => {
                 let at = log.grow(k.tape[0] + seeds * k.tape[1]);
                 let (t, dt) = (buf[self.sl.t * l], buf[(self.sl.t + 1) * l]);
-                log.entries.push(Entry::Body { m, kind, r: r as u8, t, dt, tape: at });
+                log.entries.push(Entry::Body { m, kind, r: r as u8, next, t, dt, tape: at });
                 &mut log.tape[at..]
             }
             _ => &mut [],
@@ -2054,7 +2159,8 @@ impl LoopRun {
     fn take_point(&self, st: &mut RunState, soft: bool, diverged: bool) {
         let (n, l) = (self.spec.n, self.l);
         let buf = self.buf.borrow();
-        let u = &buf[self.sl.u * l..(self.sl.u + n) * l];
+        let at = st.u;
+        let u = &buf[at * l..(at + n) * l];
         let dst = if soft { &mut st.soft } else { &mut st.hard };
         let idx = dst.len() / (n * l);
         if diverged {
@@ -2068,7 +2174,7 @@ impl LoopRun {
             let stride = r.stride;
             let mut pts = if soft { r.soft.borrow_mut() } else { r.hard.borrow_mut() };
             for (sd, d) in pts.iter_mut().enumerate() {
-                let tu = &tb[sd * stride + self.sl.u * l..sd * stride + (self.sl.u + n) * l];
+                let tu = &tb[sd * stride + at * l..sd * stride + (at + n) * l];
                 if diverged {
                     d.extend(tu.iter().map(|&v| v * f64::NAN));
                 } else {
@@ -2077,7 +2183,7 @@ impl LoopRun {
             }
         }
         if let Some(log) = st.log.as_mut() {
-            log.entries.push(Entry::Point { soft, idx, diverged });
+            log.entries.push(Entry::Point { soft, idx, diverged, at });
         }
     }
 
@@ -2113,6 +2219,7 @@ impl sol::LaneHook for Hook {
                 0
             }
         };
+        run.settle();
         let mb = &run.spec.bodies.methods[m];
         let (cl, c) = (mb.cl, mb.c);
         {
@@ -2144,6 +2251,7 @@ impl sol::LaneHook for Hook {
             m,
             cl,
             started: false,
+            next: false,
             swaps: 0,
             cur: 0,
             attempt_mark: None,
@@ -2169,6 +2277,7 @@ impl sol::LaneHook for Hook {
         let st = &mut *st;
         st.hard.clear();
         st.soft.clear();
+        st.u = run.sl.u;
         if let Some(log) = st.log.as_mut() {
             log.clear();
             log.entries.push(Entry::Begin);
@@ -2185,7 +2294,8 @@ impl sol::LaneHook for Hook {
         let st = &mut *st;
         let (m, idx) = (st.active_m, st.soft.len() / (n * l));
         if let Some(log) = st.log.as_mut() {
-            log.entries.push(Entry::Interp { m, idx, i, theta, dt, r: st.active_cur as u8 });
+            let r = st.active_cur as u8;
+            log.entries.push(Entry::Interp { m, idx, i, theta, dt, r, at: st.u });
         }
         if st.pend.len() != n * l {
             st.pend.clear();
@@ -2198,7 +2308,7 @@ impl sol::LaneHook for Hook {
         let base = sl.carried[st.active_cur] * l;
         for lane in 0..l {
             let c = sol::Carried::new(&buf[base + lane..], l);
-            let u_old = buf[(sl.u + i) * l + lane];
+            let u_old = buf[(st.u + i) * l + lane];
             st.pend[i * l + lane] = cl.interp(c, theta, u_old, dt, i);
         }
         // The extension is linear in the lanes, so each seed's tangent is the same map of its
@@ -2214,7 +2324,7 @@ impl sol::LaneHook for Hook {
                 let t = &tb[sd * stride..(sd + 1) * stride];
                 for lane in 0..l {
                     let c = sol::Carried::new(&t[base + lane..], l);
-                    let u_old = t[(sl.u + i) * l + lane];
+                    let u_old = t[(st.u + i) * l + lane];
                     p[i * l + lane] = cl.interp(c, theta, u_old, dt, i);
                 }
             }
@@ -2267,6 +2377,7 @@ impl sol::LaneHook for Hook {
         let run = &self.0;
         let m = 2 * k + usize::from(pos);
         let (n, l, sl) = (run.spec.n, run.l, run.sl);
+        run.settle();
         run.leg(0, false);
         run.buf.borrow_mut()[sl.t * l] = t;
         {
@@ -2283,7 +2394,7 @@ impl sol::LaneHook for Hook {
             }
         }
         let (kern, table) = (&run.kern.jumps[m], &run.kern.t.jumps[m]);
-        if !run.run(&run.spec.bodies.jumps[m], kern, table, m, 3, 0) {
+        if !run.run(&run.spec.bodies.jumps[m], kern, table, m, 3, 0, false) {
             run.fail();
         }
         let src = sl.carried[0] * l;
@@ -2309,6 +2420,8 @@ struct Lanes {
     cl: sol::CarriedLayout,
     /// Whether the carried state holds a step start for the current `(u, t)`.
     started: bool,
+    /// Whether the current region is an accepted step's as that step wrote it ([`Next`]).
+    next: bool,
     /// Whose rows an attempt's solves had to swap (a level of `linsolve::Swaps`): the steps after it
     /// start there, not each at none.
     swaps: usize,
@@ -2325,8 +2438,8 @@ impl Lanes {
     /// regions swap.
     fn body(&mut self, kind: usize) {
         let run = &self.run;
-        let (b, k, table) = run.kern.body(&run.spec, self.m, kind as u16, self.cur);
-        if !run.run(b, k, table, self.m, kind as u16, self.cur) {
+        let (b, k, table) = run.kern.body(&run.spec, self.m, kind as u16, self.cur, self.next);
+        if !run.run(b, k, table, self.m, kind as u16, self.cur, self.next) {
             run.fail();
         }
         self.cur = 1 - self.cur;
@@ -2399,8 +2512,17 @@ impl sol::Stepper<f64> for Lanes {
     }
     fn on_accept(&mut self) {
         self.attempt_mark = None;
+        if let Some(x) = &self.run.spec.bodies.methods[self.m].next {
+            let mut st = self.run.st.borrow_mut();
+            st.u = self.run.sl.carried[self.cur] + x.u;
+            if let Some(log) = st.log.as_mut() {
+                log.entries.push(Entry::Accepted { m: self.m, r: self.cur as u8 });
+            }
+            self.next = true;
+            return;
+        }
         self.body(2);
-        self.started = self.cl.start_kept_on_accept();
+        self.started = false;
     }
     /// A rejected attempt leaves no trace (#3065): its step body leaves the logs, and the
     /// carried region it read is current again. The trial may have produced non-finite stages
@@ -2737,15 +2859,15 @@ fn run_loop_rev_g(
     let (whole, mut leg, mut again) = (log.len > 0, log.legs.len(), take_spare());
     for (at, e) in log.entries.iter().enumerate().rev() {
         match *e {
-            Entry::Point { soft, idx, diverged } => {
+            Entry::Point { soft, idx, diverged, at: u } => {
                 let at = (if soft { n_hard + idx } else { idx }) * nl;
                 for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
-                    for (x, &g) in a[sl.u * l..][..nl].iter_mut().zip(&g[at..at + nl]) {
+                    for (x, &g) in a[u * l..][..nl].iter_mut().zip(&g[at..at + nl]) {
                         *x += if diverged { g * f64::NAN } else { g };
                     }
                 }
             }
-            Entry::Interp { m, idx, i, theta, dt, r } => {
+            Entry::Interp { m, idx, i, theta, dt, r, at: u } => {
                 let mb = &spec.bodies.methods[m];
                 // One set for a sample's components, which follow each other.
                 let key = (m, theta.to_bits(), dt.to_bits());
@@ -2757,7 +2879,7 @@ fn run_loop_rev_g(
                 let (at, c0) = ((n_hard + idx) * nl + i * l, sl.carried[r as usize]);
                 for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
                     for (x, &g) in g[at..at + l].iter().enumerate() {
-                        a[(sl.u + i) * l + x] += g * a_u;
+                        a[(u + i) * l + x] += g * a_u;
                         for (b, &c) in coef.iter().enumerate().filter(|(_, &c)| c != 0.0) {
                             a[(c0 + b * spec.n + i) * l + x] += g * c;
                         }
@@ -2767,15 +2889,31 @@ fn run_loop_rev_g(
             // The carried state starts fresh: nothing before it is read through it.
             Entry::NewStepper => fill(&mut adj, sl.carried[0], sl.t - sl.carried[0]),
             Entry::Begin => break,
-            Entry::Body { m, kind, r, tape, .. } => {
+            Entry::Settled { at } => {
+                for a in adj.chunks_exact_mut(stride) {
+                    for j in 0..nl {
+                        a[at * l + j] += std::mem::take(&mut a[sl.u * l + j]);
+                    }
+                }
+            }
+            // The region the accepted step read is dead after it: what that step, and the
+            // read-outs inside it, add there starts here.
+            Entry::Accepted { m, r } => {
+                for f in &spec.bodies.methods[m].accept.fresh {
+                    fill(&mut adj, sl.carried[1 - r as usize] + f.start, f.len());
+                }
+            }
+            Entry::Body { m, kind, r, next, tape, .. } => {
                 if !whole && (leg == log.legs.len() || at < log.legs[leg].0) {
                     // Not always the one before: a run given up on a rejected attempt can end in
                     // a leg that holds no body.
                     leg = log.legs.partition_point(|x| x.0 <= at) - 1;
                     log.retake(spec, leg, &mut again);
                 }
-                let (b, k, table) = rev.body(spec, m, kind, r as usize);
-                if kind == 3 {
+                let (b, k, table) = rev.body(spec, m, kind, r as usize, next);
+                if next {
+                    // Its region's adjoints started at its accept; a step given up has none.
+                } else if kind == 3 {
                     // The state after a jump is the copy of what the jump wrote.
                     for a in adj.chunks_exact_mut(stride) {
                         a.copy_within(sl.u * l..sl.u * l + nl, sl.carried[0] * l);
@@ -3002,6 +3140,7 @@ mod tests {
             n(&t.rhs_idx)
                 + t.methods.iter().flatten().flatten().map(n).sum::<usize>()
                 + t.forced.iter().flatten().flatten().map(n).sum::<usize>()
+                + t.next.iter().flatten().flatten().map(n).sum::<usize>()
                 + t.sw.as_ref().map_or(0, n)
                 + t.jumps.iter().map(n).sum::<usize>()
         };

@@ -837,13 +837,17 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
         plan.forward_layout(l1, &u, &[], &mut du).expect("runs");
         assert_eq!(du[y.len() * l], 1.0, "{method:?}: the plan's checks hold");
         let fwd = plan.forward_kept(l1, &u, &[]).expect("runs");
-        let inside = fwd
-            .logs
-            .iter()
-            .flat_map(|lg| match lg {
+        let entries = || {
+            fwd.logs.iter().flat_map(|lg| match lg {
                 CallLog::Ode(lg) => lg.entries.as_slice(),
                 _ => &[],
             })
+        };
+        // The explicit steppers' accept only moves numbers: the next step reads them where they are.
+        let accepts = entries().filter(|e| matches!(e, ode_loop::Entry::Body { kind: 2, .. }));
+        let moves = matches!(method, OdeMethod::Rk45 | OdeMethod::Vern7);
+        assert_eq!(accepts.count() == 0, moves, "{method:?}");
+        let inside = entries()
             .filter(|e| matches!(e, ode_loop::Entry::Interp { theta, .. } if *theta > 0.0 && *theta < 1.0))
             .count();
         assert!(inside >= 6, "{method:?}: {inside} read-outs inside a step");
