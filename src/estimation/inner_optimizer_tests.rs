@@ -270,6 +270,23 @@ fn residual_inner_obs_is_zero_where_inv_mills_underflows() {
     }
 }
 
+/// The variance the gradient pass hands to the objective's sum is the whole of the row's: the
+/// residual one under its random effect's scale, plus a stochastic state's. Mutation: without the
+/// latter.
+#[test]
+fn residual_inner_obs_returns_the_rows_whole_variance() {
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(0.2,0.001,10.0)\n  theta TVV(10.0,0.1,500.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_RUV ~ 0.05\n  sigma PROP_ERR ~ 0.2 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n  iiv_on_ruv = ETA_RUV\n",
+    )
+    .expect("parse");
+    let sigma = &model.default_params.sigma.values;
+    let (.., v) =
+        residual_inner_obs(&model, 1, 2.1, 2.0, sigma, None, 1.5, true, 0, None, 0.25, None)
+            .expect("positive variance");
+    let want = 1.5 * 0.04 * 4.0 + 0.25;
+    assert!((v - want).abs() < 1e-15, "{v} vs {want}");
+}
+
 #[test]
 fn find_ebe_uses_fd_h_matrix_when_inner_gradient_forced_fd() {
     use crate::parser::model_parser::parse_model_string;

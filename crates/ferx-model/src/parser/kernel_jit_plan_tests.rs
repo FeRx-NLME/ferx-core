@@ -820,8 +820,10 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
     use crate::ode::solver::OdeMethod;
     let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
     let l = l1.lanes();
-    for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
-        let f = case_ode_interp(method);
+    let (rk, vern) = (OdeMethod::Rk45, OdeMethod::Vern7);
+    let plain = [rk, vern, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P].map(|m| (m, false));
+    for (method, switched) in plain.into_iter().chain([(rk, true), (vern, true)]) {
+        let f = case_ode_switched(method, switched);
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
@@ -847,6 +849,10 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
         let accepts = entries().filter(|e| matches!(e, ode_loop::Entry::Body { kind: 2, .. }));
         let moves = matches!(method, OdeMethod::Rk45 | OdeMethod::Vern7);
         assert_eq!(accepts.count() == 0, moves, "{method:?}");
+        // A switch reads the state in its own slots, where an accepted step did not leave it.
+        // Mutation: the reverse dropping what `Entry::Settled` moves back.
+        let settled = entries().any(|e| matches!(e, ode_loop::Entry::Settled { .. }));
+        assert_eq!(settled, switched, "{method:?}");
         let inside = entries()
             .filter(|e| matches!(e, ode_loop::Entry::Interp { theta, .. } if *theta > 0.0 && *theta < 1.0))
             .count();
@@ -874,6 +880,79 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
             }
         }
         assert!(worst.is_finite(), "{method:?}: the gaps are finite");
+    }
+}
+
+/// A result listed twice takes both of its adjoints, at one lane as at several. Mutation: the
+/// seeding writing instead of adding.
+#[test]
+fn a_result_listed_twice_takes_both_adjoints() {
+    let _resets = resets_shared();
+    for n in [0u16, 1] {
+        let layout = Layout { n, m: 0, th: false, wide: false, tan: 0 };
+        let l = layout.lanes();
+        let _rec = begin();
+        let e = Tr::eta(0, 0.3);
+        let y = e.exp() * Tr::from_f64(2.0);
+        let rec = end(Some(vec![y.reg(), y.reg()])).expect("records");
+        let plan = rec.plan(layout, 1, 0).expect("plans");
+        let mut u = vec![0.0; l];
+        u[0] = 0.3;
+        let fwd = plan.forward_kept(layout, &u, &[]).expect("runs");
+        let mut du_bar = vec![0.0; 2 * l];
+        (du_bar[0], du_bar[l]) = (1.0, 10.0);
+        let mut ub = vec![0.0; l];
+        assert!(plan.reverse_from(&fwd, layout, 1, &mut ub, &mut [], &du_bar), "{n}");
+        let want = 11.0 * 2.0 * 0.3f64.exp();
+        assert!((ub[0] - want).abs() < 1e-13 * want, "{n}: {} vs {want}", ub[0]);
+    }
+}
+
+/// The contracted lane of a function of two arguments (the incomplete gamma), both moving with
+/// both η, is half the sum of its second derivatives along the seeded directions. Mutation: a
+/// square's cross product without its half.
+#[test]
+fn the_contracted_lane_of_an_incomplete_gamma_sums_its_second_derivatives() {
+    let _resets = resets_shared();
+    let l2 = Layout { n: 2, m: 3, th: false, wide: false, tan: 0 };
+    let th = Layout { n: 2, m: 1, th: true, wide: false, tan: 0 };
+    for upper in [false, true] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.2, -0.1][k])).collect();
+        let k = |c: f64| Tr::from_f64(c);
+        let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+        let x = k(2.0) * (e[1] - k(0.4) * e[0]).exp();
+        let y = a.gamma_pq(x, upper);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2, 2, 0).expect("plans");
+        let run = |l: Layout, dirs: [[f64; 2]; 2]| {
+            let w = l.lanes();
+            let mut u = vec![0.0; 2 * w];
+            for k in 0..2 {
+                u[k * w] = [0.2, -0.1][k];
+                (0..2).for_each(|r| u[k * w + 1 + r] = dirs[r][k]);
+            }
+            let mut du = vec![0.0; 2 * w];
+            plan.forward_layout(l, &u, &[], &mut du).expect("runs");
+            assert_eq!(du[w], 1.0);
+            du
+        };
+        let full = run(l2, [[1.0, 0.0], [0.0, 1.0]]);
+        let rank = plan.th_rank();
+        // Triangular in the plan's order, as the contracted layout's fold asks.
+        let v = [0usize, 1].map(|r| {
+            [0usize, 1].map(|k| match rank[k] as usize {
+                q if q < r => 0.0,
+                q if q == r => 0.7 + 0.4 * r as f64,
+                _ => 0.9,
+            })
+        });
+        let got = run(th, v);
+        let h = [full[3], full[4], full[5]];
+        let want: f64 = (v.iter())
+            .map(|d| 0.5 * (d[0] * d[0] * h[0] + d[1] * d[1] * h[2]) + d[0] * d[1] * h[1])
+            .sum();
+        assert!(h.iter().all(|h| h.abs() > 1e-3), "{h:?}");
+        assert!((got[3] - want).abs() < 1e-14, "upper {upper}: {} vs {want}", got[3]);
     }
 }
 
