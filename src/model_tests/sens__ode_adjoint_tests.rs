@@ -17746,9 +17746,10 @@ fn the_mode_response_reverses_q_free_seeds_at_the_first_order_prefix() {
 
 /// A block of the covariance Hessian over a few coordinates, from the same basis as the whole
 /// (a few directions of an IOV model's, against a basis of all its η): it equals the dense
-/// route's, and the whole Hessian's block.
+/// route's, and the whole Hessian's block, with the calls composed and along the effects.
 #[test]
 fn a_small_cov_block_is_the_whole_ones() {
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::PIECES_OFF;
     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
         COV_CONTRACTED, COV_CONTRACT_OFF,
     };
@@ -17758,11 +17759,12 @@ fn a_small_cov_block_is_the_whole_ones() {
     let x = pack_params(&params);
     let eta = ebe_for(&m, &s, &params, 1e-12, true);
     let obj = Objective::Agq { n_agq: 1, exact: true };
-    let run = |axes: &[usize], off: bool| {
+    let run = |axes: &[usize], composed: bool, off: bool| {
         std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(crate::FIT_RAYON_STACK_SIZE)
                 .spawn_scoped(scope, || {
+                    PIECES_OFF.set(!composed);
                     COV_CONTRACT_OFF.with(|c| c.set(off));
                     let pt = PackedPoint::new(&params, &x).expect("packed point");
                     let h = subject_adjoint_cov_block_at(&m, &s, &pt, eta.as_slice(), obj, axes)
@@ -17775,16 +17777,23 @@ fn a_small_cov_block_is_the_whole_ones() {
         })
     };
     let all: Vec<usize> = (0..x.len()).collect();
-    let (whole, n) = run(&all, false);
-    assert_eq!(n, 1, "the whole Hessian is contracted");
     let few = [0usize, 1];
-    let (h, n) = run(&few, false);
-    let (h_dense, _) = run(&few, true);
-    assert_eq!(n, 1, "the block takes the same basis");
-    let sub = DMatrix::from_fn(2, 2, |a, b| whole[(few[a], few[b])]);
-    let gaps = [rel_gap(h.as_slice(), h_dense.as_slice()), rel_gap(h.as_slice(), sub.as_slice())];
-    eprintln!("cov block over {few:?}: vs dense {:.2e}, vs the whole {:.2e}", gaps[0], gaps[1]);
-    assert!(gaps.iter().all(|g| *g < 1e-12), "{gaps:?}");
+    let (dense, _) = run(&few, false, true);
+    // The row sweeps composed of each call's run along its own inputs, and along the effects.
+    for composed in [true, false] {
+        let (whole, n) = run(&all, composed, false);
+        let (h, k) = run(&few, composed, false);
+        if !composed {
+            assert_eq!((n, k), (1, 1), "contracted, and the block takes the same basis");
+        }
+        let sub = DMatrix::from_fn(2, 2, |a, b| whole[(few[a], few[b])]);
+        let gaps = [rel_gap(h.as_slice(), dense.as_slice()), rel_gap(h.as_slice(), sub.as_slice())];
+        eprintln!(
+            "cov block, composed {composed}: vs dense {:.2e}, vs the whole {:.2e}",
+            gaps[0], gaps[1]
+        );
+        assert!(gaps.iter().all(|g| *g < 1e-12), "composed {composed}: {gaps:?}");
+    }
 }
 
 // ---- contracted-route fixtures and timing ------------------------------------------------
