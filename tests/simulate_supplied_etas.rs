@@ -93,8 +93,11 @@ fn t0_seeded_stream_without_supplied_etas_is_frozen() {
     let iov = seeded_hash(&iov_model, &iov_pop);
     let tv = seeded_hash(&tv_model, &tv_pop);
     eprintln!("T0 iov = ({}, {:#018x}), tv = ({}, {:#018x})", iov.0, iov.1, tv.0, tv.1);
-    // Measured on macOS and Linux arm64: the same bits (`ferx_model::math`, `ferx_model::dist`).
-    let (want_iov, want_tv) = ((440, 0x979e_afac_93c2_ed8au64), (144, 0x88df_81ac_57d1_d534u64));
+    // Measured on Linux x86_64 (`ferx_model::math` and `ferx_model::dist` give the same bits
+    // everywhere). The bits moved twice, by the exponential from a table and by the closed forms as
+    // steps of their modes; either alone moves them. No draw did: all 584 rows are within 1e-15
+    // of the old ones, relative, where a draw out of order moves a row by its own size.
+    let (want_iov, want_tv) = ((440, 0x52a0_e162_0de5_e22bu64), (144, 0x801d_83f1_c90e_4461u64));
     assert_eq!(iov, want_iov, "warfarin_iov seeded stream moved");
     assert_eq!(tv, want_tv, "tvcov_oral_wt seeded stream moved");
 }
