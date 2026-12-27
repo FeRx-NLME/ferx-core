@@ -819,7 +819,7 @@ pub fn add_analytical_init_with(
 /// is counted from, the time since and the parameters it decays with. Supports central and a
 /// first-order depot; peripheral inits are rejected at parse time and count for nothing, as a
 /// non-finite amount does. One walk in the modes of the disposition
-/// ([`ModalStates`](crate::sens::modal_state::ModalStates)) for predictions (`T = f64`) and every
+/// (`crate::sens::modal_state::ModalStates`) for predictions (`T = f64`) and every
 /// recording of them.
 pub fn init_concentrations_g<T: crate::sens::num::PkNum>(
     pk_model: PkModel, cmts: &[usize], laid: &[Vec<T>],

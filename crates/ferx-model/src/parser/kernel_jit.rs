@@ -7653,7 +7653,9 @@ impl Plan {
             a.resize(seeds * need, 0.0);
             let adj = &mut a[..seeds * need];
             let n_out = self.outs.len() * l;
-            for (sd, adj) in adj.chunks_exact_mut(need).enumerate() {
+            // By index: a plan without slots (no row, no effect) has blocks of length 0.
+            for sd in 0..seeds {
+                let adj = &mut adj[sd * need..][..need];
                 let from = &du_bar[sd * n_out..][..n_out];
                 if l == 1 {
                     self.outs.iter().zip(from).for_each(|(&o, d)| adj[o as usize] += d);
@@ -7746,8 +7748,8 @@ impl Plan {
                         let out_adj = if seeds == 1 {
                             &adj[ran.clone()]
                         } else {
-                            for a in adj.chunks_exact(need) {
-                                bars.0.extend_from_slice(&a[ran.clone()]);
+                            for sd in 0..seeds {
+                                bars.0.extend_from_slice(&adj[sd * need..][ran.clone()]);
                             }
                             &bars[..]
                         };

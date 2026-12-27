@@ -92,11 +92,11 @@ fn apart<T: Lanes>(got: &[T], want: &[T]) -> f64 {
         got.iter().zip(want).map(|(g, w)| (g.lanes(), w.lanes())).unzip();
     let mut worst = 0.0f64;
     for l in 0..w[0].len() {
-        let scale = w.iter().fold(0.0f64, |s, w| s.max(w[l].abs()));
+        let scale = w.iter().fold(0.0f64, |s, w| s.max(w[l].abs())); // nan-ok: every lane is asserted finite below
         for (g, w) in g.iter().zip(&w) {
             assert!(g[l].is_finite() && w[l].is_finite(), "lane {l}: {} against {}", g[l], w[l]);
             let e = (g[l] - w[l]).abs();
-            worst = worst.max(if scale > 0.0 { e / scale } else { e });
+            worst = worst.max(if scale > 0.0 { e / scale } else { e }); // nan-ok: finite, asserted above
         }
     }
     worst
@@ -208,7 +208,7 @@ fn a_steady_state_agrees_with_its_pulses() {
                 let got: Vec<T> = at.iter().map(|&k| got[k]).collect();
                 let e = apart(&got, &want[c..]);
                 assert!(e < 1e-11, "{m:?} slot {slot} dur {dur} t {t0}: {e:e}");
-                worst = worst.max(e);
+                worst = worst.max(e); // nan-ok: a NaN fails the bound above
             }
         }
         worst

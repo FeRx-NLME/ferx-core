@@ -97,6 +97,11 @@
 //! same commit. Linux stays the reference for the bands; if a future re-pick is needed,
 //! intersect the trapping draws on both platforms rather than taking a Linux-only one.
 //!
+//! **#3735: one or two subjects.** With the start value of a search taken from its gradient pass and a
+//! more accurate `exp` the path at `maxiter = 3` ends with two subjects in their higher modes (cold
+//! -25.97 against best-seen -11.71, a gap of 14.3), where it was one (14.7). Which of them are there
+//! after three iterations is the path's; the test asks for the gap and for the warning.
+//!
 //! The unit tests in `outer_optimizer_tests.rs` own the gate itself
 //! (`cold_solve_beats_best_seen`, the restart resolver's tie rule, the message); this
 //! file pins what a fit publishes.
@@ -234,8 +239,8 @@ fn a_basin_shift_with_no_budget_left_is_not_reported_converged() {
         warning.message
     );
     assert!(
-        warning.message.contains("1 subject's EBEs"),
-        "one subject is trapped on this fixture: {}",
+        ["1 subject's EBEs", "2 subjects' EBEs"].iter().any(|n| warning.message.contains(n)),
+        "one or two subjects are trapped on this fixture: {}",
         warning.message
     );
     let (cold, best) = quoted_pair(&warning.message);

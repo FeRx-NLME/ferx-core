@@ -8,7 +8,7 @@
 //! carries the amounts across every boundary and takes each interval's parameters from the
 //! record that ends it. This module decides *what* happens *when*: which record governs, where
 //! the moving breaks lie, what a sample on one reads. The arithmetic is
-//! [`modal_state`](super::modal_state)'s.
+//! `modal_state`'s.
 
 use super::modal_state::{add_rate, At, ModalStates, Pulse, Rates};
 use super::num::PkNum;
@@ -28,7 +28,7 @@ use crate::types::{DoseEvent, PkModel, PkParams, Subject};
 /// - the **superposition** closed forms drop such a dose — its contribution is 0
 ///   (`pk::single_dose_concentration` / `single_dose_states` return early);
 /// - the **event-driven walk** empties every compartment over an interval whose
-///   parameters fail it ([`ModalStates::flow`]), and reads 0 at an
+///   parameters fail it (`ModalStates::flow`), and reads 0 at an
 ///   observation whose own parameters fail it ([`observe_central_g`]).
 ///
 /// Before #2104 the walk instead *skipped* the propagation step, so the dose stayed

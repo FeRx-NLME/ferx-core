@@ -62,7 +62,7 @@ const THETA13: f64 = 5.371_920_351_148_152;
 const MAX_SQUARINGS: u32 = 64;
 
 /// The halvings that bring a norm under `θ₁₃`; `None` when it is not finite or needs more than
-/// [`MAX_SQUARINGS`].
+/// `MAX_SQUARINGS`.
 pub fn squarings(norm: f64) -> Option<usize> {
     // `⌈log₂ x⌉` off the exponent of `x > 1`, one more unless `x` is that power of two.
     let bits = (norm / THETA13).max(1.0).to_bits();

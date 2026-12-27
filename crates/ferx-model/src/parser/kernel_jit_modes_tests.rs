@@ -111,8 +111,8 @@ fn worst(a: &[f64], b: &[f64], l: usize) -> f64 {
     (0..l).fold(0.0, |m: f64, k| {
         let lane = |v: &[f64]| v.iter().skip(k).step_by(l).copied().collect::<Vec<_>>();
         let (x, y) = (lane(a), lane(b));
-        let scale = y.iter().fold(1e-300_f64, |s, v| s.max(v.abs()));
-        x.iter().zip(&y).fold(m, |m, (x, y)| m.max((x - y).abs() / scale))
+        let scale = y.iter().fold(1e-300_f64, |s, v| s.max(v.abs())); // nan-ok: all finite, asserted above
+        x.iter().zip(&y).fold(m, |m, (x, y)| m.max((x - y).abs() / scale)) // nan-ok: all finite, asserted above
     })
 }
 
@@ -140,7 +140,7 @@ fn the_entries_are_the_textbook_formulas_to_second_order() {
         let (_, got) = k.forward(SECOND, &k.inputs);
         let e = worst(&got, &want, l);
         assert!(e < 1e-12, "{}: {e:e}", k.name);
-        w = w.max(e);
+        w = w.max(e); // nan-ok: a NaN fails the bound above
         let vals: Vec<f64> = k.inputs.iter().step_by(l).copied().collect();
         let (_, plain) = k.forward(PLAIN, &vals);
         assert!(plain.iter().zip(got.iter().step_by(l)).all(|(a, b)| a.to_bits() == b.to_bits()));
@@ -167,7 +167,7 @@ fn the_gradient_is_the_values_difference() {
             let size = at(0.0).abs() / k.inputs[i];
             let e = (g[i] - fd).abs() / size;
             assert!(e < 1e-8, "{}, input {i}: {} against {fd}", k.name, g[i]);
-            w = w.max(e);
+            w = w.max(e); // nan-ok: a NaN fails the bound above
         }
     }
     eprintln!("worst difference {w:e}");
@@ -198,7 +198,7 @@ fn the_reverse_is_the_transpose_of_the_forward_over_every_layout() {
             let size: f64 = left.iter().chain(&right).map(|x| x.abs()).sum();
             let e = (left.iter().sum::<f64>() - right.iter().sum::<f64>()).abs() / size;
             assert!(e < 1e-13, "{layout:?}, {}: {e:e}", k.name);
-            w = w.max(e);
+            w = w.max(e); // nan-ok: a NaN fails the bound above
         }
     }
     eprintln!("worst {w:e}");
@@ -231,7 +231,7 @@ fn the_sweeps_agree_with_each_other() {
                 };
                 let e = worst(&pick(&got, &|x| lb + x * 2 + t), &pick(&want, &|x| x), lb);
                 assert!(e < 1e-11, "{base:?}, tangent {t}, {}: {e:e}", k.name);
-                w = w.max(e);
+                w = w.max(e); // nan-ok: a NaN fails the bound above
             }
             if base == PLAIN {
                 let same = k.back(FIRST, Sweep::Curvature, &k.inputs, &ob);

@@ -1501,7 +1501,7 @@ pub enum Entry {
     /// accept was not run.
     Body { m: usize, kind: u16, r: u8, next: bool, t: f64, dt: f64, tape: usize },
     /// The step method `m` wrote into carried region `r` was accepted, its accept not run: the
-    /// state is there now ([`Next`]).
+    /// state is there now (`Next`).
     Accepted { m: usize, r: u8 },
     /// The state, from slot `at` on, was copied to the state's own slots.
     Settled { at: usize },

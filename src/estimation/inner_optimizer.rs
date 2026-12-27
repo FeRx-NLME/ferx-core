@@ -742,7 +742,7 @@ fn analytic_inner_seed_hessian(
             let mut gradient = vec![0.0; model.n_eta];
             let m3 = matches!(model.bloq_in_force(), crate::types::BloqMethod::M3);
             let mut valid = sens.len() == n_obs && p_rows.len() == sigma.map_or(0, |_| n_obs);
-            let plain = mult.is_none() && model.residual_correlations.is_empty();
+            let plain = mult.is_none() && !model.residual_is_dense();
             let mut variances = RowVariances::new(&model.error_spec, &params.sigma.values, plain);
             for (j, obs) in sens.iter().enumerate() {
                 if !valid || obs.df_deta.len() != model.n_eta {
@@ -6025,7 +6025,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         value_ok &= model.endpoints.is_empty();
     }
     let mut data_rows = crate::stats::residual_error::GaussianRows::default();
-    let plain = mult.is_none() && model.residual_correlations.is_empty();
+    let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
@@ -6493,7 +6493,7 @@ fn iov_gradient_from_rows(
         && omega_bsv.log_det.is_finite()
         && omega_iov.log_det.is_finite();
     let mut data_rows = crate::stats::residual_error::GaussianRows::default();
-    let plain = mult.is_none() && model.residual_correlations.is_empty();
+    let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };

@@ -4197,7 +4197,7 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
             None => return SUBJECT_SENTINEL_NLL,
         }
     } else {
-        let plain = ruv_mult.is_none() && model.residual_correlations.is_empty();
+        let plain = ruv_mult.is_none() && !model.residual_is_dense();
         let mut variances = RowVariances::new(&model.error_spec, sigma_values, plain);
         for (j, (&y, &f_pred)) in subject.observations.iter().zip(preds.iter()).enumerate() {
             let v = match frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {

@@ -18,8 +18,6 @@ nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_tafd_anchors_at_the_firs
 nan-fold 2 crates/ferx-model/src/ode/ekf.rs::tests::worst_rel
 nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::expm_dual2_gradient_and_hessian_match_fd
 nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::max_rel_err
-nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::pre_expm::expm_old
-nan-fold 3 crates/ferx-model/src/ode/linear_tests.rs::pre_expm::linear_segment_old
 nan-fold 1 crates/ferx-model/src/ode/rosenbrock_tests.rs::fixed_step_run
 nan-fold 1 crates/ferx-model/src/ode/rosenbrock_tests.rs::interpolant_local_error
 nan-fold 1 crates/ferx-model/src/ode/stiffness_tests.rs::max_rel_err

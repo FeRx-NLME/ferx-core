@@ -14,7 +14,7 @@
 //! way back from the exponentials to `M` is walked once per family, whatever the number of
 //! observations: `R̄_{i−1} = W_{i−1} + R_{i−1}'·R̄_i + R̄_i·R_{i−1}'`, then the transposed Padé
 //! formulas. Adding two seeds is right only where the matrices are the same *function* of the
-//! inputs, not merely equal numbers (two occasions whose κ are both 0): a [`Group`] is one family
+//! inputs, not merely equal numbers (two occasions whose κ are both 0): a `Group` is one family
 //! read through one set of slots. Its contraction runs in the reverse of the first call that used
 //! it, when every later call has added its seeds.
 //!
@@ -24,9 +24,9 @@
 //! zero for every parameter value is never read.
 //!
 //! **Lanes.** An entry holds a layout's lanes. A product's lane arithmetic is bilinear
-//! ([`kappa`]), and so is its reverse, under every sweep ([`entries`]); [`bil`] runs any of them
+//! (`kappa`), and so is its reverse, under every sweep (`entries`); `bil` runs any of them
 //! over a list of index terms. The linear solve `Q·R = P` takes its lanes in the order they
-//! depend on each other ([`Table::levels`]), each a product with `Q₀⁻¹`, whose entries lie in the
+//! depend on each other (`Table::levels`), each a product with `Q₀⁻¹`, whose entries lie in the
 //! closure too.
 
 use super::modes::{Inputs, ModeLog, ModeSpec};
@@ -513,7 +513,7 @@ impl System {
 pub enum Segment {
     /// The matrix exponential over a list of gaps.
     Flow(Arc<LinSpec>),
-    /// The step matrices of a closed form's modes ([`modes`](super::modes)).
+    /// The step matrices of a closed form's modes ([`super::modes`]).
     Modes(Arc<ModeSpec>),
 }
 
@@ -604,7 +604,9 @@ impl Segment {
         let out_adj = if sweeps.len() == 1 {
             &adj[ran]
         } else {
-            adj.chunks_exact(stride).for_each(|a| bars.0.extend_from_slice(&a[ran.clone()]));
+            for sd in 0..sweeps.len() {
+                bars.0.extend_from_slice(&adj[sd * stride..][ran.clone()]);
+            }
             &bars[..]
         };
         let w = args.len() * l;
