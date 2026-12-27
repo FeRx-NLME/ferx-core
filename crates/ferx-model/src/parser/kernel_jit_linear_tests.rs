@@ -431,3 +431,61 @@ fn a_mapped_forward_reverses_as_the_wider_one() {
         assert!(want.iter().zip(&got).all(|(a, b)| a == b), "case {c}");
     }
 }
+
+/// A table's runs and levels, found in passes over its entries, are those of the plain searches: per
+/// entry through all runs so far, and per level from the first entry again at each change. (Those are
+/// quadratic in the lanes: a covariance step with 50 effects took 16 times as long, #3735.)
+#[test]
+fn a_tables_runs_and_levels_are_those_of_the_plain_searches() {
+    let plain_runs = |list: &[(usize, usize, usize)]| {
+        let mut out: Vec<Run> = Vec::new();
+        for &(o, u, v) in list {
+            let fits = |r: &Run| {
+                let e = r.len;
+                [Still::V, Still::U, Still::O].into_iter().find(|&s| {
+                    let at = |i: usize, still: bool| if still { i } else { i + e };
+                    let to =
+                        (at(r.o, s == Still::O), at(r.u, s == Still::U), at(r.v, s == Still::V));
+                    (e == 1 || s == r.still) && (o, u, v) == to
+                })
+            };
+            let best = (0..out.len()).filter(|&i| fits(&out[i]).is_some());
+            match best.max_by_key(|&i| out[i].len) {
+                Some(i) => {
+                    out[i].still = fits(&out[i]).unwrap();
+                    out[i].len += 1;
+                }
+                None => out.push(Run { still: Still::V, o, u, v, len: 1 }),
+            }
+        }
+        out
+    };
+    let packed = |n: u16, tan: u8| Layout { n, m: n * (n + 1) / 2, th: false, wide: false, tan };
+    let first = |n: u16, tan: u8| Layout { n, m: 0, th: false, wide: false, tan };
+    let along = |n: u16, tan: u8| Layout { n, m: 1, th: true, wide: false, tan };
+    for layout in [packed(4, 0), packed(3, 2), packed(9, 1), first(6, 3), along(5, 0), along(4, 1)]
+    {
+        for sweep in [Sweep::Forward, Sweep::Reverse] {
+            let l = layout.lanes();
+            let all = entries(layout, sweep);
+            let table = build(layout, sweep, Closed::No, &full(l), &full(l));
+            assert_eq!(table.runs, plain_runs(&all), "{layout:?} {sweep:?}");
+            let fwd = sweep == Sweep::Forward;
+            let split = |&(_, u, v): &(usize, usize, usize)| if fwd { (u, v) } else { (v, u) };
+            let rest: Vec<_> = all.iter().copied().filter(|e| split(e) != (0, e.0)).collect();
+            let mut level = vec![0; l];
+            while rest.iter().any(|e| {
+                let need = level[split(e).1] + 1;
+                let up = level[e.0] < need;
+                level[e.0] = level[e.0].max(need);
+                up
+            }) {}
+            assert_eq!(table.levels.len(), level.iter().max().unwrap() + 1, "{layout:?} {sweep:?}");
+            for (k, (own, sub)) in table.levels.iter().enumerate() {
+                let lanes: Vec<_> = (0..l).filter(|&i| level[i] == k).map(|i| (i, i, 0)).collect();
+                let of: Vec<_> = rest.iter().copied().filter(|e| level[e.0] == k).collect();
+                assert_eq!((own, sub), (&plain_runs(&lanes), &plain_runs(&of)), "{layout:?} {k}");
+            }
+        }
+    }
+}

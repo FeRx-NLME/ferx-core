@@ -147,7 +147,7 @@ pub(super) enum Still {
 }
 
 /// `len` consecutive entries of a lane table: a short vector operation.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Run {
     still: Still,
     o: usize,
@@ -159,6 +159,8 @@ pub(super) struct Run {
 /// `list` as runs, each entry extending the longest run it continues.
 fn runs(list: &[(usize, usize, usize)]) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
+    // Per entry that would extend a run, the runs it may extend: a wide layout has 10⁵ entries.
+    let mut next: HashMap<(usize, usize, usize), Vec<usize>> = HashMap::new();
     for &(o, u, v) in list {
         let fits = |r: &Run| -> Option<Still> {
             let e = r.len;
@@ -170,13 +172,26 @@ fn runs(list: &[(usize, usize, usize)]) -> Vec<Run> {
                     && v == at(r.v, s == Still::V)
             })
         };
-        let best = (0..out.len()).filter(|&i| fits(&out[i]).is_some()).max_by_key(|&i| out[i].len);
-        match best {
+        let may = next.get(&(o, u, v)).into_iter().flatten().copied();
+        let best = may.filter(|&i| fits(&out[i]).is_some());
+        let i = match best.max_by_key(|&i| (out[i].len, i)) {
             Some(i) => {
                 out[i].still = fits(&out[i]).expect("fits");
                 out[i].len += 1;
+                i
             }
-            None => out.push(Run { still: Still::V, o, u, v, len: 1 }),
+            None => {
+                out.push(Run { still: Still::V, o, u, v, len: 1 });
+                out.len() - 1
+            }
+        };
+        let one = out[i].len == 1;
+        for s in [Still::V, Still::U, Still::O] {
+            if one || s == out[i].still {
+                let to = |x: usize, still: bool| if still { x } else { x + 1 };
+                let then = (to(o, s == Still::O), to(u, s == Still::U), to(v, s == Still::V));
+                next.entry(then).or_default().push(i);
+            }
         }
     }
     out
@@ -273,12 +288,19 @@ fn build(layout: Layout, sweep: Sweep, closed: Closed, mu: &Mask, mv: &Mask) -> 
     let rest: Vec<_> = list.iter().copied().filter(|e| split(e) != (0, e.0)).collect();
     let l = layout.lanes();
     let mut level = vec![0; l];
-    while rest.iter().any(|e| {
-        let need = level[split(e).1] + 1;
-        let up = level[e.0] < need;
-        level[e.0] = level[e.0].max(need);
-        up
-    }) {}
+    // Whole passes, as many as there are levels: a search that starts again at each change is
+    // quadratic in the lanes.
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for e in &rest {
+            let need = level[split(e).1] + 1;
+            if level[e.0] < need {
+                level[e.0] = need;
+                grew = true;
+            }
+        }
+    }
     let top = level.iter().max().copied().unwrap_or(0);
     let levels = (0..=top)
         .map(|k| {
