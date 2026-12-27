@@ -7658,11 +7658,15 @@ impl Plan {
             a.resize(seeds * need, 0.0);
             let adj = &mut a[..seeds * need];
             let n_out = self.outs.len() * l;
-            for sd in 0..seeds {
-                for (i, &o) in self.outs.iter().enumerate() {
-                    for c in 0..l {
-                        adj[sd * need + o as usize * l + c] += du_bar[sd * n_out + i * l + c];
-                    }
+            for (sd, adj) in adj.chunks_exact_mut(need).enumerate() {
+                let from = &du_bar[sd * n_out..][..n_out];
+                if l == 1 {
+                    self.outs.iter().zip(from).for_each(|(&o, d)| adj[o as usize] += d);
+                    continue;
+                }
+                for (&o, d) in self.outs.iter().zip(from.chunks_exact(l)) {
+                    let to = &mut adj[o as usize * l..][..l];
+                    to.iter_mut().zip(d).for_each(|(a, d)| *a += d);
                 }
             }
             let mut li = f.logs.len();

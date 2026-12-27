@@ -751,7 +751,7 @@ fn analytic_inner_seed_hessian(
                 // Same rule as the ordinary gradient: a CENS flag is a censored kernel
                 // only under `bloq_method = m3`; otherwise the row scores Gaussian.
                 let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
-                let Some((coef, _, coef_p)) = residual_inner_obs(
+                let Some((coef, _, coef_p, _)) = residual_inner_obs(
                     model,
                     err_keys[j],
                     subject.observations[j],
@@ -5567,7 +5567,7 @@ pub(crate) fn ruv_data_dterm(eps: f64, v: f64) -> f64 {
 /// ([`analytic_eta_nll_gradient_with_schedule`]) and IOV
 /// ([`analytic_eta_nll_gradient_iov`]) inner gradients, so the residual-eta
 /// convention (scaling + the M3-censored vs Gaussian branch) lives in one place.
-/// Returns `(coef, ruv_term)`: every η gets `∂nll/∂η_k += coef·∂f/∂η_k`, and (when
+/// Returns `(coef, ruv_term, coef_p, v)`, `v` the row's variance: every η gets `∂nll/∂η_k += coef·∂f/∂η_k`, and (when
 /// `iiv_on_ruv` is active) the residual-eta axis gets `∂nll/∂η_ruv += ruv_term`. A
 /// quantified row uses the Gaussian coef + `1 − ε²/v`; an M3-censored row the single
 /// kernel eval's `h·m` (coef) + `h·z` (column). `None` on a non-positive variance.
@@ -5589,7 +5589,7 @@ pub(crate) fn ruv_data_dterm(eps: f64, v: f64) -> f64 {
 fn residual_inner_obs(
     model: &CompiledModel, cmt: usize, y: f64, f: f64, sigma: &[f64], mult: Option<&[f64]>,
     ruv_scale: f64, ruv_active: bool, cens: i8, f_frozen: Option<f64>, p: f64,
-) -> Option<(f64, f64, f64)> {
+) -> Option<(f64, f64, f64, f64)> {
     let f_var = f_frozen.unwrap_or(f);
     let mut v = match mult {
         Some(m) => model.residual_variance_at_scaled(cmt, f_var, sigma, Some(m)),
@@ -5629,7 +5629,7 @@ fn residual_inner_obs(
         let eps = y - f;
         (obs_gaussian_dterm_coef(y, f, v, dv_df), ruv_term, 0.5 * (1.0 / v - eps * eps / (v * v)))
     };
-    Some((coef, ruv_term, coef_p))
+    Some((coef, ruv_term, coef_p, v))
 }
 
 /// Censored data-term f-coefficient `∂(−logΦ)/∂f = h·m`. Production computes it
@@ -5947,7 +5947,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     {
         value_ok &= model.endpoints.is_empty();
     }
-    let mut data_ll = 0.0_f64;
+    let mut data_rows = crate::stats::residual_error::GaussianRows::default();
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
             let coef = -(subject.observations[j] - obs.f) / v;
@@ -5958,7 +5958,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         let p = p_rows.get(j);
-        let (coef, ruv_term, coef_p) = residual_inner_obs(
+        let (coef, ruv_term, coef_p, v) = residual_inner_obs(
             model,
             err_keys[j],
             subject.observations[j],
@@ -5971,9 +5971,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             frozen_var_preds.map(|f0| f0[j]),
             p.map_or(0.0, |p| p.f),
         )?;
-        for k in 0..n_eta {
-            grad[k] += coef * obs.df_deta[k];
-        }
+        grad.iter_mut().zip(&obs.df_deta).for_each(|(g, d)| *g += coef * d);
         if let Some(p) = p {
             for k in 0..n_eta {
                 grad[k] += coef_p * p.df_deta[k];
@@ -5982,26 +5980,9 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
         if value_ok {
             // The objective's own row term (`individual_nll_into_prepared_with_schedule_frozen`):
-            // the same variance, the same expression.
-            let f_var = frozen_var_preds.map_or(obs.f, |f0| f0[j]);
-            let v_resid = match mult.and_then(|m| m.get(j)).map(Vec::as_slice) {
-                Some(m) => model.error_spec.variance_at_scaled(
-                    err_keys[j],
-                    f_var,
-                    sigma,
-                    residual_cov.pairs,
-                    m,
-                ),
-                None => model.error_spec.variance_at_with_correlations(
-                    err_keys[j],
-                    f_var,
-                    sigma,
-                    residual_cov.pairs,
-                ),
-            } * ruv_scale;
-            let v = v_resid + p.map_or(0.0, |p| p.f);
-            let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.pln();
+            // the same variance (a subject with correlated rows is not scored here), the same
+            // expression.
+            data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
     if let Some(r) = ruv_idx {
@@ -6025,7 +6006,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         if value_ok {
             let density =
                 crate::stats::eta_density::correction(&model.eta_densities, eta, &omega.inv, theta);
-            let nll = 0.5 * (eta_prior + density + omega.log_det + data_ll);
+            let nll = 0.5 * (eta_prior + density + omega.log_det + data_rows.total());
             out.value = nll.is_finite().then_some(nll);
         }
     }
@@ -6431,14 +6412,14 @@ fn iov_gradient_from_rows(
         && !model.residual_cov_theta(theta).is_dense()
         && omega_bsv.log_det.is_finite()
         && omega_iov.log_det.is_finite();
-    let mut data_ll = 0.0_f64;
+    let mut data_rows = crate::stats::residual_error::GaussianRows::default();
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
         // so the two cannot drift (Gaussian coef + `1 − ε²/v`, or the M3-censored `h·m`).
         // The signed `cens` makes right-censored rows use the upper tail.
         let p = p_rows.get(j);
-        let (coef, ruv_term, coef_p) = residual_inner_obs(
+        let (coef, ruv_term, coef_p, v) = residual_inner_obs(
             model,
             err_keys[j],
             subject.observations[j],
@@ -6458,14 +6439,7 @@ fn iov_gradient_from_rows(
         if value_ok {
             // `individual_nll_iov_frozen_in`'s row term, the same expression: the variance at
             // `f₀[j]` under a frozen variance (where `ruv_scale` is 1, as there).
-            let v = model.residual_variance_at_scaled(
-                err_keys[j],
-                frozen_var_preds.map_or(obs.f, |f0| f0[j]),
-                sigma,
-                mult.and_then(|m| m.get(j)).map(Vec::as_slice),
-            ) * ruv_scale;
-            let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.pln();
+            data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
     if let Some(r) = ruv_idx {
@@ -6532,7 +6506,7 @@ fn iov_gradient_from_rows(
                 + omega_bsv.log_det
                 + kappa_prior
                 + (layout.n_groups() as f64) * omega_iov.log_det
-                + data_ll);
+                + data_rows.total());
         out.value = nll.is_finite().then_some(nll);
     }
     Some(grad)

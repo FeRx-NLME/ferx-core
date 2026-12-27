@@ -260,7 +260,7 @@ fn residual_inner_obs_is_zero_where_inv_mills_underflows() {
         let (h, z, m) = crate::stats::special::m3_censored_kernel(far, f, v, d, cens);
         assert!(h == 0.0 && z == f64::INFINITY && m.is_infinite(), "{far:e}: z={z}, m={m}");
         for y in [near, far] {
-            let (coef, ruv_term, _) =
+            let (coef, ruv_term, ..) =
                 residual_inner_obs(&model, 1, y, f, sigma, None, ruv_scale, true, cens, None, 0.0)
                     .expect("positive variance");
             assert!(coef == 0.0, "h·m at y={y:e}, cens={cens}: {coef}");

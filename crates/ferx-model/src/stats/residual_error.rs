@@ -29,6 +29,38 @@ pub fn variance_is_guarded(raw: f64) -> bool {
     !(raw >= f64::MIN_POSITIVE)
 }
 
+/// `Σ ε²/v + ln v` over Gaussian rows. The logarithms are one of a product, taken anew only where
+/// the next factor would leave the normal numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianRows {
+    sum: f64,
+    product: f64,
+}
+
+impl Default for GaussianRows {
+    fn default() -> Self {
+        GaussianRows { sum: 0.0, product: 1.0 }
+    }
+}
+
+impl GaussianRows {
+    /// A row with residual `eps` and variance `v`.
+    #[inline]
+    pub fn add(&mut self, eps: f64, v: f64) {
+        self.sum += eps * eps / v;
+        let product = self.product * v;
+        if product.is_normal() && product > 0.0 {
+            self.product = product;
+        } else {
+            self.sum += self.product.pln() + v.pln();
+            self.product = 1.0;
+        }
+    }
+    pub fn total(self) -> f64 {
+        self.sum + self.product.pln()
+    }
+}
+
 /// `raw` when it can be scored, else [`MIN_VARIANCE`] ([`variance_is_guarded`]).
 #[inline]
 pub fn guard_variance(raw: f64) -> f64 {
@@ -3059,6 +3091,31 @@ pub mod tests {
     use crate::types::{EndpointError, GradientMethod};
     use approx::assert_relative_eq;
     use std::collections::HashMap;
+
+    /// One logarithm for all rows is the sum of theirs, past the range of a product too, and a
+    /// variance no row can have shows as it did.
+    /// Mutation: the product dropped where it leaves the range.
+    #[test]
+    fn gaussian_rows_are_the_sum_of_their_terms() {
+        let sum = |rows: &[(f64, f64)]| {
+            let mut all = GaussianRows::default();
+            rows.iter().for_each(|&(e, v)| all.add(e, v));
+            (all.total(), rows.iter().map(|&(e, v)| e * e / v + v.ln()).sum::<f64>())
+        };
+        for (scale, n) in [(0.3, 1), (0.3, 40), (1e-9, 90), (1e12, 70), (1e-307, 5), (1e307, 5)] {
+            let rows: Vec<(f64, f64)> = (1..=n)
+                .map(|i| (f64::sqrt(scale) * (0.7 * i as f64).sin(), scale * i as f64 / n as f64))
+                .collect();
+            let (got, want) = sum(&rows);
+            assert!(
+                (got - want).abs() < 1e-14 * want.abs().max(n as f64),
+                "{scale}: {got}, {want}"
+            );
+        }
+        assert!(sum(&[(1.0, 0.5), (1.0, f64::NAN)]).0.is_nan());
+        assert!(sum(&[(1.0, 0.5), (1.0, -0.2)]).0.is_nan());
+        assert_eq!(sum(&[(1.0, 0.5), (1.0, f64::INFINITY)]).0, f64::INFINITY);
+    }
 
     /// `∂R/∂f_m` from `compute_dr_df_matrices` against a central difference (`h = 1e-4`) of
     /// `compute_r_matrix_with_correlations`, for every observation `m` and entry of `R`.

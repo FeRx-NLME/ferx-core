@@ -56,14 +56,25 @@ fn case(c: usize, l: usize, seed: &mut u64) -> Case {
         let jets = if i as u32 >= first && !moves { 0.0 } else { 0.3 * (1.0 + v.abs()) };
         inputs.extend((1..l).map(|_| jets * (next(seed) - 0.5)));
     }
-    let mut spec = ModeSpec { n_in: values.len(), n_out: 0, modes, depot, rates, gaps };
+    let mut spec =
+        ModeSpec { n_in: values.len(), modes, depot, rates, gaps, ..ModeSpec::default() };
     spec.lay_out();
     Case { name, spec, inputs }
 }
 
 fn cases(l: usize) -> Vec<Case> {
     let mut seed = 0x2545_F491_4F6C_DD1D;
-    (0..180).map(|c| case(c, l, &mut seed)).collect()
+    let mut all: Vec<Case> = (0..180).map(|c| case(c, l, &mut seed)).collect();
+    // Degenerate volumes: the depot is all there is.
+    let gap = |t, moves| Gap { t, moves, set: 0, infused: t == 2, at: 0 };
+    let (rates, gaps) = (vec![vec![0]], vec![gap(1, false), gap(2, true)]);
+    let mut spec = ModeSpec { n_in: 3, depot: true, rates, gaps, ..ModeSpec::default() };
+    spec.lay_out();
+    let inputs = [1.3, 0.5, 4.0].iter().enumerate().flat_map(|(i, &v)| {
+        std::iter::once(v).chain((1..l).map(move |j| if i == 1 { 0.0 } else { 0.1 * j as f64 }))
+    });
+    all.push(Case { name: "a depot alone".into(), spec, inputs: inputs.collect() });
+    all
 }
 
 impl Case {

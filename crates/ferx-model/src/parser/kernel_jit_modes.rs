@@ -41,6 +41,7 @@ use super::linear::{bil, entries_order, full, sides, table, Closed, Sides, Table
 use super::*;
 use crate::math::exp_each;
 use crate::sens::num::BranchCmp;
+use std::array::from_fn;
 
 /// How a state comes from an earlier one, before its amounts are added.
 enum From<T> {
@@ -81,6 +82,8 @@ pub struct ModeSpec {
     /// The sets of rate constants' inputs: `k` where there is a depot, then every `λ`.
     rates: Vec<Vec<u32>>,
     gaps: Vec<Gap>,
+    /// The number of `B`s.
+    pairs: usize,
 }
 
 /// A walk being put together over any number type.
@@ -339,13 +342,15 @@ const PHI2: [[f64; 2]; 8] = {
 
 /// [`PHI2`]'s sum to `z = ln 2`, where the first term left out is below a tenth of an ulp.
 #[inline(always)]
-fn phi2(z: f64) -> f64 {
-    let (z2, mut even, mut odd) = (z * z, 0.0, 0.0);
+fn phi2<const N: usize>(z: [f64; N]) -> [f64; N] {
+    let (mut even, mut odd) = ([0.0; N], [0.0; N]);
     for c in PHI2.iter().rev() {
-        even = even * z2 + c[0];
-        odd = odd * z2 + c[1];
+        for i in 0..N {
+            even[i] = even[i] * (z[i] * z[i]) + c[0];
+            odd[i] = odd[i] * (z[i] * z[i]) + c[1];
+        }
     }
-    even + z * odd
+    from_fn(|i| even[i] + z[i] * odd[i])
 }
 
 /// A sweep's product of two lane numbers. Written out where it is one of first order, so that a
@@ -606,61 +611,138 @@ impl Sizes {
 /// The infusions' driver: a rate of 0.
 const ZERO: usize = 4;
 
-/// A gap: its length and its rates by their numbers, the infusions' 0 at [`ZERO`].
-struct Rates {
-    t: f64,
-    r: [f64; 5],
+/// `B(r, q)` over the time `t` for each rate `r` with one driver of rate `q`, `er` and `eq` their
+/// exponentials, with its first and, where `second`, its second derivative to the larger rate.
+/// Step by step over all `r`, which a compiler turns into operations on pairs.
+#[inline(always)]
+fn entries<const M: usize>(
+    t: f64, (r, q): ([f64; M], f64), (er, eq): ([f64; M], f64), second: bool,
+) -> [[f64; M]; 3] {
+    let swap: [bool; M] = from_fn(|i| q < r[i]);
+    let el: [f64; M] = from_fn(|i| if swap[i] { eq } else { er[i] });
+    let eh: [f64; M] = from_fn(|i| if swap[i] { er[i] } else { eq });
+    let d: [f64; M] = from_fn(|i| (q - r[i]).abs());
+    let z: [f64; M] = from_fn(|i| d[i] * t);
+    let near: [bool; M] = from_fn(|i| z[i] < std::f64::consts::LN_2);
+    let (t2, mut o) = (t * t, [[0.0; M]; 3]);
+    if !near.iter().all(|n| *n) {
+        let v: [f64; M] = from_fn(|i| (el[i] - eh[i]) / d[i]);
+        let dv: [f64; M] = from_fn(|i| (t * eh[i] - v[i]) / d[i]);
+        (o[0], o[1]) = (v, dv);
+        if second {
+            for i in (0..M).filter(|&i| !near[i]) {
+                o[2][i] = if z[i] <= 2.0 {
+                    // Closed, it cancels: past `z = 2` by less than a factor 2.
+                    t2 * t * el[i] * crate::ode::linear::exprel_with(-z[i], 0.0, 2)
+                } else {
+                    -(t2 * eh[i] + 2.0 * dv[i]) / d[i]
+                };
+            }
+        }
+    }
+    if near.iter().any(|n| *n) {
+        let p = phi2(z);
+        let ddv: [f64; M] = from_fn(|i| t2 * t * el[i] * p[i]);
+        let dv: [f64; M] = from_fn(|i| -0.5 * (t2 * eh[i] + d[i] * ddv[i]));
+        let v: [f64; M] = from_fn(|i| t * eh[i] - d[i] * dv[i]);
+        for (o, n) in o.iter_mut().zip([v, dv, ddv]) {
+            for i in 0..M {
+                o[i] = if near[i] { n[i] } else { o[i] };
+            }
+        }
+    }
+    o
 }
 
-impl Rates {
+/// Where [`ModeSpec::values`] leaves the `B`s and their derivatives.
+struct Places<'a> {
+    l: usize,
+    out: &'a mut [f64],
+    log: &'a mut [f64],
+    second: &'a mut [f64],
+}
+
+impl Places<'_> {
+    /// The `B`s from entry `first`, number `kept`, on.
     #[inline(always)]
-    fn of(set: &[u32], t: f64, x: Inputs, l: usize) -> Self {
-        let mut r = [0.0; 5];
-        r.iter_mut().zip(set).for_each(|(r, &i)| *r = x.at(i, l)[0]);
-        Rates { t, r }
-    }
-    /// A mode's rate and its driver's, the smaller first.
-    #[inline(always)]
-    fn pair(&self, (m, drv): (usize, usize)) -> (usize, usize) {
-        if self.r[drv] < self.r[m] {
-            (drv, m)
-        } else {
-            (m, drv)
+    fn put<const M: usize>(&mut self, first: usize, kept: usize, b: [[f64; M]; 3]) {
+        for m in 0..M {
+            at_mut(self.out, first + m, self.l)[0] = b[0][m];
+        }
+        if !self.log.is_empty() {
+            let log = &mut self.log[kept * self.l..][..M * self.l];
+            (0..M).for_each(|m| log[m * self.l] = b[1][m]);
+        }
+        if !self.second.is_empty() {
+            self.second[kept..][..M].copy_from_slice(&b[2]);
         }
     }
-    /// `e(rate)` of the first `n`.
+}
+
+/// The adjoints of the smaller and of the larger rate of the `B`s with one driver, per mode.
+struct Sums<const M: usize> {
+    lo: [f64; M],
+    hi: [f64; M],
+}
+
+impl<const M: usize> Sums<M> {
+    /// Add those of one gap: `o` the `B`s' adjoints, `b` the `B`s, `bh` their derivatives.
     #[inline(always)]
-    fn exps(&self, n: usize) -> [f64; 5] {
-        let x = |k: usize| -self.r[k] * self.t;
-        let e = if n <= 2 {
-            let [a, b] = exp_each([x(0), x(1)]);
-            [a, b, 1.0, 1.0]
-        } else {
-            exp_each([x(0), x(1), x(2), x(3)])
-        };
-        [e[0], e[1], e[2], e[3], 1.0]
-    }
-    /// `B` of the rates `lo` and `hi`, and its first and, where `second`, its second
-    /// derivative to the second rate.
-    #[inline(always)]
-    fn entry(&self, ex: &[f64; 5], (lo, hi): (usize, usize), second: bool) -> [f64; 3] {
-        let (t, d, el, eh) = (self.t, self.r[hi] - self.r[lo], ex[lo], ex[hi]);
-        let (z, t2) = (d * t, t * t);
-        if z < std::f64::consts::LN_2 {
-            let bhh = t2 * t * el * phi2(z);
-            let bh = -0.5 * (t2 * eh + d * bhh);
-            return [t * eh - d * bh, bh, bhh];
+    fn add(&mut self, t: f64, o: &[f64], b: &[f64], bh: &[f64]) {
+        let (o, b, bh) = (&o[..M], &b[..M], &bh[..M]);
+        for m in 0..M {
+            let w = o[m] * bh[m];
+            self.hi[m] += w;
+            self.lo[m] -= w + o[m] * b[m] * t;
         }
-        let b = (el - eh) / d;
-        let bh = (t * eh - b) / d;
-        let bhh = match second {
-            false => 0.0,
-            // Closed, it cancels: past `z = 2` by less than a factor 2.
-            true if z <= 2.0 => t2 * t * el * crate::ode::linear::exprel_with(-z, 0.0, 2),
-            true => -(t2 * eh + 2.0 * bh) / d,
-        };
-        [b, bh, bhh]
     }
+}
+
+/// The time's adjoint of the same `B`s: `B_t = e(hi) − lo·B`, the driver's rate and exponential
+/// `q` and `eq`.
+fn time_bar(o: &[f64], b: &[f64], (r, q): (&[f64], f64), (er, eq): (&[f64], f64)) -> f64 {
+    let mut to = 0.0;
+    for (((o, b), &r), &er) in o.iter().zip(b).zip(r).zip(er) {
+        let (lo, e_hi) = if q < r { (q, er) } else { (r, eq) };
+        to += o * e_hi - o * b * lo;
+    }
+    to
+}
+
+/// The rates' numbers of a mode and its driver, the smaller rate first.
+#[inline(always)]
+fn ordered((m, d): (usize, usize), rate: impl Fn(usize) -> f64) -> (usize, usize) {
+    if rate(d) < rate(m) {
+        (d, m)
+    } else {
+        (m, d)
+    }
+}
+
+/// `$call` with `$nr` the number of rates and `$m` that of modes, known when it is compiled.
+macro_rules! with_shape {
+    ($spec:expr, |$nr:ident, $m:ident| $call:expr) => {{
+        macro_rules! shape {
+            ($a:literal, $b:literal) => {{
+                const $nr: usize = $a;
+                const $m: usize = $b;
+                $call
+            }};
+        }
+        match ($spec.depot, $spec.modes) {
+            // Degenerate volumes leave a walk without modes: its depot alone, or nothing.
+            (false, 0) => {}
+            (true, 0) => shape!(1, 0),
+            (false, 1) => shape!(1, 1),
+            (false, 2) => shape!(2, 2),
+            (false, 3) => shape!(3, 3),
+            (true, 1) => shape!(2, 1),
+            (true, 2) => shape!(3, 2),
+            (true, 3) => shape!(4, 3),
+            // No disposition has more.
+            _ => debug_assert!(false, "{} modes", $spec.modes),
+        }
+    }};
 }
 
 impl ModeSpec {
@@ -673,10 +755,11 @@ impl ModeSpec {
     /// Give every gap its place in the results.
     fn lay_out(&mut self) {
         let z = self.sizes();
-        self.n_out = 0;
+        (self.n_out, self.pairs) = (0, 0);
         for g in &mut self.gaps {
             g.at = self.n_out as u32;
             self.n_out += z.nr + z.pairs(g);
+            self.pairs += z.pairs(g);
         }
     }
     fn sizes(&self) -> Sizes {
@@ -686,14 +769,61 @@ impl ModeSpec {
     /// The entries over `layout` into `out`; what a reverse reads besides them when `keep`.
     pub fn run(&self, layout: Layout, x: Inputs, keep: bool, out: &mut [f64]) -> Option<ModeLog> {
         assert!(out.len() >= self.n_out * layout.lanes());
-        let n: usize = self.gaps.iter().map(|g| self.sizes().pairs(g)).sum();
-        let mut log = if keep { take(n * layout.lanes()) } else { Vec::new() };
-        if entries_order(layout) > 1 {
-            self.high_order(&Lanes::of(layout, Sweep::Forward), x, keep, out, &mut log);
+        let (l, high) = (layout.lanes(), entries_order(layout) > 1);
+        // First-order lanes are made of `B_hi` whether it is kept or not, the kept one's of `B_hihi`.
+        let mut log = if keep || l > 1 && !high { take(self.pairs * l) } else { Vec::new() };
+        let mut second = if keep && l > 1 && !high { take(self.pairs) } else { Vec::new() };
+        if l == 1 {
+            with_shape!(self, |NR, M| self.values::<NR, M>(1, x, out, &mut log, &mut []));
         } else {
-            with_alg!(layout, Sweep::Forward, |a| self.first_order(a, x, keep, out, &mut log));
+            with_shape!(self, |NR, M| self.values::<NR, M>(l, x, out, &mut log, &mut second));
+            if high {
+                self.high_order(&Lanes::of(layout, Sweep::Forward), x, keep, out, &mut log);
+            } else {
+                with_alg!(layout, Sweep::Forward, |a| self
+                    .first_order(a, x, out, &mut log, &second));
+            }
         }
-        keep.then_some(ModeLog { l: layout.lanes(), d: log })
+        give(second);
+        if !keep {
+            give(log);
+            return None;
+        }
+        Some(ModeLog { l, d: log })
+    }
+
+    /// The entries' values, and into `log` and `second` (a number per `B`), where they are not
+    /// empty, the derivatives to the larger rate.
+    #[inline(always)]
+    fn values<const NR: usize, const M: usize>(
+        &self, l: usize, x: Inputs, out: &mut [f64], log: &mut [f64], second: &mut [f64],
+    ) {
+        let (mut kept, mut set, mut r) = (0, u32::MAX, [0.0; NR]);
+        for gap in &self.gaps {
+            // Consecutive gaps mostly have the same rates.
+            if gap.set != set {
+                set = gap.set;
+                let rates = &self.rates[set as usize][..NR];
+                r = from_fn(|k| x.at(rates[k], l)[0]);
+            }
+            let (t, first) = (x.at(gap.t, l)[0], gap.at as usize);
+            let e = exp_each::<NR>(from_fn(|k| -r[k] * t));
+            for k in 0..NR {
+                at_mut(out, first + k, l)[0] = e[k];
+            }
+            let own = (from_fn(|m| r[NR - M + m]), from_fn(|m| e[NR - M + m]));
+            let more = !second.is_empty();
+            let mut to = Places { l, out: &mut *out, log: &mut *log, second: &mut *second };
+            if NR > M {
+                to.put(first + NR, kept, entries::<M>(t, (own.0, r[0]), (own.1, e[0]), more));
+                kept += M;
+            }
+            if gap.infused {
+                let b = entries::<M>(t, (own.0, 0.0), (own.1, 1.0), more);
+                to.put(first + NR + (NR - M) * M, kept, b);
+                kept += M;
+            }
+        }
     }
 
     /// [`Self::run`] with the inputs next to each other.
@@ -704,68 +834,70 @@ impl ModeSpec {
         self.run(layout, Inputs { buf, slots: &slots }, keep, out)
     }
 
-    /// [`Self::run`] over a value and its first derivatives: the partials times the rates' lanes.
-    fn first_order<A: Alg>(&self, a: &A, x: Inputs, keep: bool, out: &mut [f64], log: &mut [f64]) {
+    /// The first derivatives next to the values: the partials times the rates' lanes.
+    fn first_order<A: Alg>(
+        &self, a: &A, x: Inputs, out: &mut [f64], log: &mut [f64], second: &[f64],
+    ) {
         let (z, l) = (self.sizes(), a.l());
-        let mut kept = 0;
+        assert!(out.len() >= self.n_out * l && log.len() >= self.pairs * l);
+        // The infusions' rate 0 has no lanes of its own.
+        let zero = vec![0.0; l];
+        let (mut kept, mut set, mut r) = (0, u32::MAX, [&zero[..]; 5]);
         for gap in &self.gaps {
-            let (tl, rates) = (x.at(gap.t, l), &self.rates[gap.set as usize]);
-            let (t, dt) = (tl[0], gap.moves.then_some(tl));
-            let o = Rates::of(rates, t, x, l);
-            let ex = o.exps(z.nr);
-            for (k, &ri) in rates.iter().enumerate() {
-                let (r, e) = (x.at(ri, l), ex[k]);
-                let to = at_mut(out, gap.at as usize + k, l);
-                to[0] = e;
+            if gap.set != set {
+                set = gap.set;
+                r.iter_mut().zip(&self.rates[set as usize]).for_each(|(r, &i)| *r = x.at(i, l));
+            }
+            let tl = x.at(gap.t, l);
+            let (t, first) = (tl[0], gap.at as usize);
+            for (k, r) in r[..z.nr].iter().enumerate() {
+                let to = at_mut(out, first + k, l);
+                let e = to[0];
                 sum_lanes(a, to, [(-t * e, r)]);
-                if let Some(dt) = dt {
-                    add_lanes(a, to, -r[0] * e, dt);
+                if gap.moves {
+                    add_lanes(a, to, -r[0] * e, tl);
                 }
             }
             for k in 0..z.pairs(gap) {
-                let (lo, hi) = o.pair(z.pair(k));
-                let [b, bh, bhh] = o.entry(&ex, (lo, hi), l > 1 && keep);
-                let to = at_mut(out, gap.at as usize + z.nr + k, l);
-                to[0] = b;
-                let rate = |i: usize| (i != ZERO).then(|| x.at(rates[i], l));
-                let over = [rate(lo), rate(hi), dt];
-                let (rl, eh) = (o.r[lo], ex[hi]);
-                if l > 1 {
-                    partials(a, to, [-(t * b + bh), bh, eh - rl * b], over);
+                let (lo, hi) = ordered(z.pair(k), |i| r[i][0]);
+                let eh = if hi == ZERO { 1.0 } else { at(out, first + hi, l)[0] };
+                let (to, w) = (at_mut(out, first + z.nr + k, l), at_mut(log, kept, l));
+                let (b, bh, rl) = (to[0], w[0], r[lo][0]);
+                let over = ([r[lo], r[hi], tl], gap.moves);
+                partials(a, to, [-(t * b + bh), bh, eh - rl * b], over);
+                if let Some(&bhh) = second.get(kept) {
+                    partials(a, w, [-(t * bh + bhh), bhh, -t * eh - rl * bh], over);
                 }
-                if keep {
-                    let w = at_mut(log, kept, l);
-                    w[0] = bh;
-                    if l > 1 {
-                        partials(a, w, [-(t * bh + bhh), bhh, -t * eh - rl * bh], over);
-                    }
-                    kept += 1;
-                }
+                kept += 1;
             }
         }
     }
 
-    /// [`Self::run`] over any lanes: `e = exp(−r·t)` and `B = t·e(lo)·φ(z)` in their arithmetic.
+    /// Any lanes next to the values: `e = exp(−r·t)` and `B = t·e(lo)·φ(z)` in their arithmetic.
     fn high_order(&self, a: &Lanes, x: Inputs, keep: bool, out: &mut [f64], log: &mut [f64]) {
         let (z, l) = (self.sizes(), a.l());
-        out.fill(0.0);
+        // An entry's lanes, all but its value, from the terms `u·v`.
+        let lanes = |to: &mut [f64], u: &[f64], v: &[f64]| {
+            let value = to[0];
+            to.fill(0.0);
+            a.mul(1.0, to, u, v);
+            to[0] = value;
+        };
         let zero = vec![0.0; l];
         let mut work = vec![0.0; 4 * l];
         let mut kept = 0;
         for gap in &self.gaps {
             let (t, moves, rates) = (x.at(gap.t, l), gap.moves, &self.rates[gap.set as usize]);
-            let o = Rates::of(rates, t[0], x, l);
-            let ex = o.exps(z.nr);
             let (er, eb) = out[gap.at as usize * l..].split_at_mut(z.nr * l);
             for (k, &ri) in rates.iter().enumerate() {
                 let u = &mut work[..l];
                 times(a, moves, -1.0, x.at(ri, l), t, u);
-                a.lift(&[ex[k]; 5], u, at_mut(er, k, l));
+                let to = at_mut(er, k, l);
+                a.lift(&[to[0]; 5], u, to);
             }
             for k in 0..z.pairs(gap) {
-                let (lo, hi) = o.pair(z.pair(k));
-                let [b, bh, _] = o.entry(&ex, (lo, hi), false);
                 let rate = |i: usize| if i == ZERO { &zero[..] } else { x.at(rates[i], l) };
+                let (lo, hi) = ordered(z.pair(k), |i| rate(i)[0]);
                 let (zl, w) = work.split_at_mut(l);
                 let (d, w) = w.split_at_mut(l);
                 let (te, p) = w.split_at_mut(l);
@@ -783,15 +915,11 @@ impl ModeSpec {
                     times(a, moves, 1.0, at(er, lo, l), t, te);
                 }
                 a.lift(&f, zl, p);
-                let to = at_mut(eb, k, l);
-                a.mul(1.0, to, te, p);
-                to[0] = b;
+                lanes(at_mut(eb, k, l), te, p);
                 if keep {
                     a.lift(&[f[1], f[2], f[3], f[4], 0.0], zl, p);
                     times(a, moves, 1.0, te, t, d);
-                    let w = at_mut(log, kept, l);
-                    a.mul(1.0, w, d, p);
-                    w[0] = bh;
+                    lanes(at_mut(log, kept, l), d, p);
                     kept += 1;
                 }
             }
@@ -811,23 +939,91 @@ impl ModeSpec {
         let by_hi = &narrow.as_ref().unwrap_or(log).d;
         for (sweep, bars) in sweeps.zip(bars.chunks_exact_mut(stride)) {
             let (ib, ob) = bars.split_at_mut(outs);
-            with_alg!(layout, sweep, |a| self.reverse(a, by_hi, x, es, ob, ib));
+            if l == 1 {
+                with_shape!(self, |NR, M| self.values_back::<NR, M>(by_hi, x, es, ob, ib));
+            } else {
+                with_alg!(layout, sweep, |a| self.reverse(a, by_hi, x, es, ob, ib));
+            }
         }
     }
 
-    /// One seed of [`Self::run_rev`].
+    /// One seed of [`Self::run_rev`] over the values: the adjoints of a set of rates are summed
+    /// over the consecutive gaps that have it, those of the two rates of a `B` as the smaller's
+    /// and the larger's, which are told apart once per set.
+    fn values_back<const NR: usize, const M: usize>(
+        &self, by_hi: &[f64], x: Inputs, es: &[f64], ob: &[f64], ib: &mut [f64],
+    ) {
+        assert!(es.len() >= self.n_out && ob.len() >= self.n_out && by_hi.len() >= self.pairs);
+        let fed = (NR - M) * M;
+        let (mut kept, mut gaps) = (0, self.gaps.iter().peekable());
+        while let Some(set) = gaps.peek().map(|g| g.set) {
+            let rates = &self.rates[set as usize][..NR];
+            let r: [f64; NR] = from_fn(|k| x.at(rates[k], 1)[0]);
+            // Per `B` with a depot, then with an infusion.
+            let mut to = [0.0; NR];
+            let sums = || Sums { lo: [0.0; M], hi: [0.0; M] };
+            let (mut depot, mut infusion) = (sums(), sums());
+            while let Some(gap) = gaps.next_if(|g| g.set == set) {
+                let (t, first) = (x.at(gap.t, 1)[0], gap.at as usize);
+                let (o, e) = (&ob[first..self.n_out], &es[first..self.n_out]);
+                for k in 0..NR {
+                    // `e_r = −t·e`, `e_t = −r·e`.
+                    to[k] -= o[k] * e[k] * t;
+                }
+                let own = (&r[NR - M..], &e[NR - M..NR]);
+                let mut to_t = 0.0;
+                if gap.moves {
+                    (0..NR).for_each(|k| to_t -= o[k] * e[k] * r[k]);
+                }
+                if NR > M {
+                    let (o, b) = (&o[NR..][..M], &e[NR..][..M]);
+                    depot.add(t, o, b, &by_hi[kept..]);
+                    kept += M;
+                    if gap.moves {
+                        to_t += time_bar(o, b, (own.0, r[0]), (own.1, e[0]));
+                    }
+                }
+                if gap.infused {
+                    let (o, b) = (&o[NR + fed..][..M], &e[NR + fed..][..M]);
+                    infusion.add(t, o, b, &by_hi[kept..]);
+                    kept += M;
+                    if gap.moves {
+                        to_t += time_bar(o, b, (own.0, 0.0), (own.1, 1.0));
+                    }
+                }
+                if gap.moves {
+                    bar(ib, x.slots, gap.t, 1)[0] += to_t;
+                }
+            }
+            for m in 0..M {
+                let i = NR - M + m;
+                if NR > M {
+                    let (lo, hi) = (depot.lo[m], depot.hi[m]);
+                    let (own, driver) = if r[0] < r[i] { (hi, lo) } else { (lo, hi) };
+                    to[i] += own;
+                    to[0] += driver;
+                }
+                to[i] += if 0.0 < r[i] { infusion.hi[m] } else { infusion.lo[m] };
+            }
+            for (&i, to) in rates.iter().zip(to) {
+                bar(ib, x.slots, i, 1)[0] += to;
+            }
+        }
+    }
+
+    /// One seed of [`Self::run_rev`] over more lanes.
     fn reverse<A: Alg>(
         &self, a: &A, by_hi: &[f64], x: Inputs, es: &[f64], ob: &[f64], ib: &mut [f64],
     ) {
         let (z, l) = (self.sizes(), a.l());
         assert!(es.len() >= self.n_out * l && ob.len() >= self.n_out * l);
+        assert!(by_hi.len() >= self.pairs * l);
         let mut kept = 0;
         // Few lanes in local arrays: a known length there stays in registers.
         let mut wide = vec![0.0; if l > FEW { 2 * l } else { 0 }];
         for gap in &self.gaps {
             let (moves, rates) = (gap.moves, &self.rates[gap.set as usize]);
             let (t, first) = (x.at(gap.t, l), gap.at as usize);
-            let o = Rates::of(rates, t[0], x, l);
             for k in 0..z.nr + z.pairs(gap) {
                 let mut few = [0.0; 2 * FEW];
                 let work = if l > FEW { &mut wide[..] } else { &mut few[..2 * l] };
@@ -845,7 +1041,8 @@ impl ModeSpec {
                     }
                     continue;
                 }
-                let (lo, hi) = o.pair(z.pair(k - z.nr));
+                let rate = |i: usize| if i == ZERO { 0.0 } else { x.at(rates[i], l)[0] };
+                let (lo, hi) = ordered(z.pair(k - z.nr), rate);
                 a.mul(1.0, w, bar_of, at(by_hi, kept, l));
                 kept += 1;
                 if hi != ZERO {
@@ -906,17 +1103,14 @@ fn sum_lanes<A: Alg, const K: usize>(a: &A, to: &mut [f64], by: [(f64, &[f64]); 
         to[j] = s;
     }
 }
-/// The lanes of a function of a pair's two rates and the time with the partials `by`, over the
-/// lanes of those that have any.
+/// The lanes of a function of two rates and the time with the partials `by`, over the rates'
+/// lanes and, where it `moves`, the time's.
 #[inline(always)]
-fn partials<A: Alg>(a: &A, to: &mut [f64], by: [f64; 3], [lo, hi, t]: [Option<&[f64]>; 3]) {
-    match (lo, hi) {
-        (Some(lo), Some(hi)) => sum_lanes(a, to, [(by[0], lo), (by[1], hi)]),
-        (Some(x), _) => sum_lanes(a, to, [(by[0], x)]),
-        (_, Some(x)) => sum_lanes(a, to, [(by[1], x)]),
-        _ => {}
-    }
-    if let Some(t) = t {
+fn partials<A: Alg>(
+    a: &A, to: &mut [f64], by: [f64; 3], ([lo, hi, t], moves): ([&[f64]; 3], bool),
+) {
+    sum_lanes(a, to, [(by[0], lo), (by[1], hi)]);
+    if moves {
         add_lanes(a, to, by[2], t);
     }
 }

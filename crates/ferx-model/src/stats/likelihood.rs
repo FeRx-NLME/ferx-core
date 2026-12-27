@@ -1,6 +1,6 @@
 use crate::math::PortableMath;
 use crate::pk;
-use crate::stats::residual_error::{residual_rd, residual_rd2, ResidualCov};
+use crate::stats::residual_error::{residual_rd, residual_rd2, GaussianRows, ResidualCov};
 use crate::stats::special::log_normal_cdf;
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
@@ -997,6 +997,7 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
     // (`ekf_rows`, #3126), at η even when this scoring freezes it.
     let ruv_scale = if frozen_var_preds.is_some() { 1.0 } else { model.residual_var_scale(eta) };
     let mut data_ll = 0.0;
+    let mut rows = GaussianRows::default();
     let has_censored_m3 = model.bloq_in_force().has_censored_row(&subject.cens);
     let has_frem_rows = subject.fremtype.iter().any(|&ft| ft > 0);
     if residual_cov.is_dense() && !has_censored_m3 && !has_frem_rows {
@@ -1059,11 +1060,11 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
             if model.bloq_in_force().is_censored_row(cens) {
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
-                let resid = y - f_pred;
-                data_ll += resid * resid / v + v.pln();
+                rows.add(y - f_pred, v);
             }
         }
     }
+    data_ll += rows.total();
 
     // Non-Gaussian data term: −log p for each TTE endpoint plus the discrete
     // (binary/categorical) endpoints, at the 2× OFV-scale (the whole objective is halved at
@@ -4166,6 +4167,7 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
         Vec::new()
     };
     let mut data_ll = 0.0;
+    let mut rows = GaussianRows::default();
     // A dense `R` (a `correlation … by` line, #1082 PR5, or a `block_sigma`
     // off-diagonal, #979) scores the whole subject with the non-IOV objective's data
     // term, on the same predicate: `R` at `f₀` for a FOCE EBE search
@@ -4205,11 +4207,11 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
             if model.bloq_in_force().is_censored_row(cens) {
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
-                let resid = y - f_pred;
-                data_ll += resid * resid / v + v.pln();
+                rows.add(y - f_pred, v);
             }
         }
     }
+    data_ll += rows.total();
 
     // Non-Gaussian data term at 2× (the final 0.5 gives net 1.0×): TTE endpoints plus the
     // discrete (binary/categorical) term. Kappas are PK-only; the hazard param_fn uses BSV η,
