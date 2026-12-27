@@ -819,6 +819,55 @@ fn a_dose_recurrence_reads_out_of_domain_inputs_as_the_closed_form_does() {
 /// Peripheral parameters outside the domain read 0 wherever their closed form does: every
 /// three-compartment dose under `V2 ≤ 0` or `V3 ≤ 0`, and a two-compartment steady state under
 /// `V2 ≤ 0` or `Q < 0`. Without the guard the modes read up to 1.1e4 there, or `NaN`.
+/// A clearance or central volume without an answer still gives one row per time and one state per
+/// compartment, as a readout (`y = central / V`) and a `[derived]` column index them. Mutation: the
+/// peripherals not filled up (a fit whose search passed such a point aborted, #3735).
+#[test]
+fn a_degenerate_clearance_or_volume_keeps_every_row_of_states() {
+    let times = [0.5, 1.0, 3.0, 8.0, 24.0];
+    let doses = [
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(6.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    for (pk_model, n) in [
+        (PkModel::OneCptIv, 1),
+        (PkModel::OneCptOral, 2),
+        (PkModel::TwoCptIv, 2),
+        (PkModel::TwoCptOral, 3),
+        (PkModel::ThreeCptIv, 3),
+        (PkModel::ThreeCptOral, 4),
+    ] {
+        let states = |moved: Option<(usize, f64)>| {
+            let mut pk = crate::types::PkParams::default();
+            let slots = [PK_IDX_CL, PK_IDX_V, PK_IDX_Q, PK_IDX_V2, PK_IDX_Q3, PK_IDX_V3, PK_IDX_KA];
+            let base = [1.2, 12.0, 3.0, 30.0, 2.0, 60.0, 1.0];
+            for (s, v) in slots.into_iter().zip(base).chain(moved) {
+                pk.values[s] = v;
+            }
+            let map = crate::types::DoseAttrMap::default();
+            static_states(pk_model, &map, &doses, &pk, &times).expect("closed form")
+        };
+        let whole = states(None);
+        assert!(whole.iter().all(|r| r.len() == n && r[n - 1] > 0.0), "{pk_model:?}: {whole:?}");
+        for moved in [
+            (PK_IDX_CL, 0.0),
+            (PK_IDX_CL, -1.0),
+            (PK_IDX_CL, f64::INFINITY),
+            (PK_IDX_V, 0.0),
+            (PK_IDX_V, -1.0),
+            (PK_IDX_V, f64::INFINITY),
+        ] {
+            let got = states(Some(moved));
+            assert_eq!(got.len(), times.len(), "{pk_model:?} {moved:?}");
+            let central = usize::from(pk_model.is_oral());
+            for r in &got {
+                assert_eq!(r.len(), n, "{pk_model:?} {moved:?}");
+                assert!(r[central..].iter().all(|&x| x == 0.0), "{pk_model:?} {moved:?}: {r:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn out_of_domain_peripherals_read_zero() {
     let slots = [PK_IDX_CL, PK_IDX_V, PK_IDX_Q, PK_IDX_V2, PK_IDX_Q3, PK_IDX_V3, PK_IDX_KA];

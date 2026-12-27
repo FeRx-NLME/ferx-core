@@ -429,6 +429,9 @@ pub(crate) fn static_states(
         let served = served(d2.q, d2.v2) && d2.modes().is_some();
         peripherals.push(if served { [-w, w, 0.0] } else { [0.0; 3] });
     }
+    // A clearance or central volume with no answer leaves no disposition, yet every compartment is
+    // read: at 0, as the central one is.
+    peripherals.resize(n_states - usize::from(flags.oral) - 1, [0.0; 3]);
     // The compartments' readings, in the layout's order.
     let mut weights = Vec::with_capacity(n_states);
     if flags.oral {
