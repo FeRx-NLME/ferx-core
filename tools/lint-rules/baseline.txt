@@ -210,7 +210,6 @@ nan-fold 1 tests/agq.rs::focei_agq_analytic_covariance_matches_the_fd_stencil
 nan-fold 1 tests/agq.rs::focei_agq_covariance_ses_match_the_fd_stencil_at_indefinite_tail_nodes
 nan-fold 2 tests/agq.rs::gauss_newton_anchored_gradient_matches_fd
 nan-fold 2 tests/agq.rs::iov_gauss_newton_anchored_gradient_matches_fd
-nan-fold 3 tests/bayes_two_cpt_convergence.rs::run
 nan-fold 1 tests/binary_logit_levels.rs::assert_profiled_reproduces
 nan-fold 1 tests/block_sigma_iov_nonmem_anchor.rs::block_sigma_with_iov_matches_nonmem_at_its_estimates
 nan-fold 1 tests/cov_floor_identity_theta_units.rs::assert_unit_invariant

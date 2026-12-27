@@ -189,15 +189,15 @@ fn at_the_optimum(b: &ferx_core::types::BayesResult, focei: &[(&str, f64)]) {
             s.mean
         );
         if name.starts_with("OMEGA") {
-            worst_omega = worst_omega.max(in_sd);
+            worst_omega = worst_omega.max(in_sd); // nan-ok: a NaN fails the band above
         } else {
-            worst_theta = worst_theta.max(in_sd);
+            worst_theta = worst_theta.max(in_sd); // nan-ok: a NaN fails the band above
         }
     }
     eprintln!(
         "max_rhat {:.4}  min ess_bulk {:.0}  |mean − FOCEI| / sd: θ,σ {:.3}  Ω {:.3}",
         b.max_rhat,
-        b.summaries.iter().map(|s| s.ess_bulk).fold(f64::INFINITY, f64::min),
+        b.summaries.iter().map(|s| s.ess_bulk).fold(f64::INFINITY, f64::min), // nan-ok: printed only, each is asserted finite below
         worst_theta,
         worst_omega
     );
