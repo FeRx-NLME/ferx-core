@@ -279,7 +279,7 @@ fn chain(
         methods: methods.clone(),
         agq_eval_only: methods.contains(&EstimationMethod::Laplace),
         outer_maxiter: 0,
-        vi_iters: 1,
+        vi_iters: 2,
         run_covariance_step: false,
         ode_reltol: tol,
         ode_abstol: tol,
@@ -321,6 +321,15 @@ fn an_agq_readout_is_checked_on_the_objective_it_publishes() {
 /// #2994 review r1: `[vi, laplace]` + `agq_eval_only` — the recommended way to finish a VI
 /// fit — publishes the readout's objective, so it is checked even though the last estimating
 /// stage (VI) is out of scope. It used to be skipped.
+///
+/// Two VI iterations, not one. After one, σ is 148 (from 0.04, its upper guard) and the individual
+/// objectives are so flat that the integration error at 1e-3 decides whether 1 or 2 of the 10 EBE
+/// searches end unconverged. Two are more than `max_unconverged_frac`, and then the check says it
+/// could not run (`W_ODE_OFV_SETTLEMENT_UNCHECKED`) where it otherwise finds a shift of +1.27.
+/// Which of the two followed the last bits: with exponentials that differ in 7 % of their last
+/// bits, 25 of 42 runs were unchecked. After two iterations σ is 57, and all 480 runs
+/// (three exponentials, starts moved by 1e-12 and by 5 %) warn, with a shift of +0.4415 from this
+/// start and at least +0.2077 from any of them, against the threshold of 0.1.
 #[test]
 fn a_vi_fit_finished_by_an_agq_readout_is_checked() {
     let prep = mm_iv();
