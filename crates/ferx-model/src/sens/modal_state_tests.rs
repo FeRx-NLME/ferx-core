@@ -227,15 +227,38 @@ fn degenerate_parameters() {
     let none = [None; 4];
     assert!(w.flow(None, 1.0, &PkDual { cl: f64::NAN, ..good }, &none).is_none());
     let s = w.bolus(None, 1, 10.0, &PkDual { q: 0.0, ..good });
-    let still = w.flow(Some(s), 5.0, &PkDual { q: 0.0, ..good }, &none).expect("a state");
-    let r = w.read(&still);
-    let on = w.flow(Some(still), 2.0, &good, &none).expect("a state");
+    let still = w.flow(Some(s), 5.0, &PkDual { q: 0.0, ..good }, &none);
+    let r = w.read(still.as_ref().expect("a state"));
+    let side = w.branch(&still);
+    let on = w.flow(still, 2.0, &good, &none).expect("a state");
     let on = w.read(&on);
-    assert!(w.flow(Some(still), 1.0, &PkDual { v: 0.0, ..good }, &none).is_none());
+    assert!(w.flow(side, 1.0, &PkDual { v: 0.0, ..good }, &none).is_none());
     let got = w.finish();
     assert_eq!(got[r], 10.0);
     let want = amounts(PkModel::TwoCptOral, &[0.0, 10.0, 0.0], 2.0, &good, &none)[1];
     assert!((got[on] - want).abs() < 1e-13 * want, "{} against {want}", got[on]);
+}
+
+/// A second way on from a state, then the first: neither changes the other. Mutation: `branch`
+/// not telling the walk.
+#[test]
+fn a_branch_leaves_the_state_it_is_from() {
+    let p = pk::<f64>(0, false, false);
+    let mut w = ModalStates::<f64>::new(PkModel::OneCptOral, true);
+    let s = Some(w.bolus(None, 0, 10.0, &p));
+    let s = w.flow(s, 1.0, &p, &[None; 4]);
+    let mut on = [None; 4];
+    on[DEPOT] = Some(5.0);
+    let side = w.branch(&s);
+    let side = w.flow(side, 0.0, &p, &on);
+    let main = w.flow(s, 2.0, &p, &on);
+    let at = [&side, &main].map(|s| w.read(s.as_ref().expect("a state")));
+    let got = w.finish();
+    let x = amounts(PkModel::OneCptOral, &[10.0, 0.0], 1.0, &p, &[None; 4]);
+    let want = [x[1], amounts(PkModel::OneCptOral, &x, 2.0, &p, &on)[1]];
+    for (k, want) in at.into_iter().zip(want) {
+        assert!((got[k] - want).abs() < 1e-13 * want, "{} against {want}", got[k]);
+    }
 }
 
 /// A steady-state dose with no steady state says so, and one that has it does not (the note of

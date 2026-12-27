@@ -170,9 +170,35 @@ fn three<T: PkNum>(pk: &PkDual<T>) -> Modes<T> {
 
 type Modes<T> = (Vec<T>, Vec<Vec<Coef<T>>>, Vec<Vec<Coef<T>>>);
 
-/// A state of the walk; the empty system has none. One that a dose or a change of rates is added
-/// to is gone: only what comes back counts.
-#[derive(Clone, Copy)]
+/// A smaller disposition's `modes` as those of `1 + periph` compartments: its compartments are
+/// `of`'s first, and the others stand still, each a mode of its own.
+fn with_apart<T: PkNum>((mut lam, into, out): Modes<T>, of: [usize; 3], periph: usize) -> Modes<T> {
+    let (n, all) = (lam.len(), 1 + periph);
+    lam.resize(all, T::from_f64(0.0));
+    let grown = |small: &[Vec<Coef<T>>], place: &dyn Fn(usize, usize) -> (usize, usize)| {
+        let mut m = vec![vec![Coef::Zero; all]; all];
+        for i in 0..all {
+            let (r, c) = place(i, i);
+            m[r][c] = Coef::One;
+        }
+        for (i, row) in small.iter().enumerate() {
+            for (j, &x) in row.iter().enumerate() {
+                let (r, c) = place(i, j);
+                m[r][c] = x;
+            }
+        }
+        m
+    };
+    debug_assert!(n <= all);
+    // Modes keep their order, compartments their places.
+    let into = grown(&into, &|m, c| (m, of[c]));
+    let out = grown(&out, &|c, m| (of[c], m));
+    (lam, into, out)
+}
+
+/// A state of the walk; the empty system has none. A step, a dose or a change of rates takes it
+/// and gives the next one, the change perhaps made in its place: so it is no `Copy`, and a second
+/// way on from it is a [`ModalStates::branch`], after which it is not changed in place.
 pub(crate) struct At<T> {
     step: u32,
     basis: usize,
@@ -203,7 +229,15 @@ impl<T: PkNum> ModalStates<T> {
         let rate = &[0, 1, 2][..modes];
         let walk = ModeWalk::new(modes, depot.then_some(flux), infused.then_some(rate));
         let (known, bases) = (Vec::new(), Vec::new());
-        Self { n_states, depot, periph: modes - 1, walk, known, bases }
+        Self { n_states, depot, periph: modes - 1, walk, apart, known, bases }
+    }
+
+    /// `s` once more: for a second way on from it.
+    pub fn branch(&mut self, s: &Option<At<T>>) -> Option<At<T>> {
+        s.as_ref().map(|s| {
+            self.walk.branch(s.step);
+            At { step: s.step, basis: s.basis, rates: s.rates }
+        })
     }
 
     /// The basis of `pk`; `None` outside its domain (`V2`, `Q`, `V3`, `Q3` or `KA` not positive),
@@ -323,8 +357,9 @@ impl<T: PkNum> ModalStates<T> {
 
     /// `s` in the coordinates of basis `b`, with `rates` running.
     fn enter(&mut self, s: Option<At<T>>, b: usize, rates: &Rates<T>) -> At<T> {
-        let held = s.map_or([None; 4], |s| s.rates);
-        let (terms, ka) = s.map_or((Vec::new(), Coef::One), |s| self.change(s.basis, b));
+        let held = s.as_ref().map_or([None; 4], |s| s.rates);
+        let from = s.as_ref().map(|s| s.basis);
+        let (terms, ka) = from.map_or((Vec::new(), Coef::One), |from| self.change(from, b));
         let is = |r: &Option<T>| r.map_or(Coef::Zero, Coef::Is);
         let same: Vec<bool> =
             held.iter().zip(rates).map(|(o, n)| self.same(is(o), is(n))).collect();

@@ -104,7 +104,8 @@ pub struct ModeWalk<T> {
     /// The functionals `Σ weight·component`, and `(step, functional)` per reading.
     functionals: Vec<Vec<(u8, T)>>,
     outs: Vec<(u32, u32)>,
-    /// Whether anything has been taken off the last step.
+    /// Whether the last step is read, or continued more than once ([`Self::branch`]): it is then
+    /// what it is, and no change is made in its place.
     used: bool,
 }
 
@@ -186,8 +187,12 @@ impl<T: PkNum> ModeWalk<T> {
         self.used = false;
         self.steps.len() as u32 - 1
     }
+    /// The state `from` is continued from more than once.
+    pub fn branch(&mut self, from: u32) {
+        self.used |= from as usize + 1 == self.steps.len();
+    }
     /// The state `from` changed by `adds`, in its place where it is the last one and nothing has
-    /// been taken off it: `from` is not to be used again.
+    /// been taken off it: `from` is not to be used again, unless by a [`Self::branch`].
     pub fn add(&mut self, from: u32, adds: Vec<(u8, T, bool)>) -> u32 {
         if adds.is_empty() {
             return from;

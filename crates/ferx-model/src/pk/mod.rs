@@ -840,7 +840,7 @@ pub fn init_concentrations_g<T: crate::sens::num::PkNum>(
         _ => None,
     };
     let mut walk = crate::sens::modal_state::ModalStates::new(model, false);
-    let mut states = vec![None; laid.len()];
+    let mut states: Vec<Option<_>> = laid.iter().map(|_| None).collect();
     let at: Vec<Option<usize>> = reads
         .iter()
         .map(|&(k, t, ref pk)| {
@@ -850,11 +850,12 @@ pub fn init_concentrations_g<T: crate::sens::num::PkNum>(
             if states[k].is_none() {
                 for (&cmt, &a) in cmts.iter().zip(&laid[k]) {
                     if let Some(slot) = slot(cmt).filter(|_| a.br_abs_lt(f64::INFINITY)) {
-                        states[k] = Some(walk.bolus(states[k], slot, a, pk));
+                        states[k] = Some(walk.bolus(states[k].take(), slot, a, pk));
                     }
                 }
             }
-            let s = walk.flow(states[k], T::from_f64(t), pk, &[None; 4])?;
+            let from = walk.branch(&states[k]);
+            let s = walk.flow(from, T::from_f64(t), pk, &[None; 4])?;
             Some(walk.read(&s))
         })
         .collect();

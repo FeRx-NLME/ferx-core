@@ -1392,10 +1392,11 @@ pub(crate) fn event_walk_g<T: PkNum>(
             // Entering `(cur_t, ev.time]`: the `After` reads at `cur_t` off the walk's state,
             // then a branch through this interval under the record governing it.
             if let (Some(pk), Some(q)) = (&last_pk, readout_record[i]) {
-                let (due, from) = (cursor.take_through(cur_t, true), (state, cur_t));
-                read_branch(due, &mut states, &mut readings, from, pk, reset_floor, dosed);
+                let (due, from) = (cursor.take_through(cur_t, true), states.branch(&state));
+                read_branch(due, &mut states, &mut readings, (from, cur_t), pk, reset_floor, dosed);
                 let (due, pk) = (cursor.take_through(ev.time, false), record_pk(q));
                 read_branch(due, &mut states, &mut readings, from, &pk, reset_floor, dosed);
+                let from = (states.branch(&state), cur_t);
             }
         }
         if ev.kind == EventKind::Reset {
@@ -1565,7 +1566,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     here.find(|e| e.time != ev.time || e.kind == EventKind::PkOnly)
                         .is_some_and(|e| e.time == ev.time)
                 };
-                let read = match obs_boundary_correction(
+                let amount = match obs_boundary_correction(
                     eff_doses,
                     &schedule.dose_lagtimes,
                     dose_lag_dual,
@@ -1604,10 +1605,11 @@ pub(crate) fn event_walk_g<T: PkNum>(
                             strict_start && !group,
                             &dose_index,
                         );
-                        if group {
+                        let from = states.branch(&state);
+                        let at_sample = if group {
                             obs_group_reading(
                                 &mut states,
-                                state,
+                                from,
                                 &here,
                                 ev.time,
                                 rates,
@@ -1617,12 +1619,12 @@ pub(crate) fn event_walk_g<T: PkNum>(
                                 topology,
                             )
                         } else {
-                            states.flow(state, T::from_f64(0.0) - delta, &pk_now, &rates)
-                        }
+                            states.flow(from, T::from_f64(0.0) - delta, &pk_now, &rates)
+                        };
+                        at_sample.map(|s| states.read(&s))
                     }
-                    _ => state,
+                    _ => state.as_ref().map(|s| states.read(s)),
                 };
-                let amount = read.map(|s| states.read(&s));
                 let (to, cl, v) = (ReadTo::Obs(ev.orig_idx), pk_now.cl, pk_now.v);
                 readings.push(Reading { to, amount, cl, v, dosed });
             }
