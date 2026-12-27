@@ -839,7 +839,8 @@ pub fn init_concentrations_g<T: crate::sens::num::PkNum>(
         1 if model.is_oral() => Some(0),
         _ => None,
     };
-    let mut walk = crate::sens::modal_state::ModalStates::new(model, false);
+    let pks = reads.iter().map(|r| &r.2);
+    let mut walk = crate::sens::modal_state::ModalStates::over(model, false, pks);
     let mut states: Vec<Option<_>> = laid.iter().map(|_| None).collect();
     let at: Vec<Option<usize>> = reads
         .iter()
@@ -2961,3 +2962,6 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
 #[cfg(test)]
 #[path = "iov_scratch_tests.rs"]
 mod iov_scratch_tests;
+#[cfg(test)]
+#[path = "walk_reference_tests.rs"]
+mod walk_reference_tests;

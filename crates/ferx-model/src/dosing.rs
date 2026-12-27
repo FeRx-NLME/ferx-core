@@ -694,13 +694,13 @@ pub fn note_ss_nonconvergence_if_capped(
     }
 }
 
-/// Note that a closed form's `SS=1` dose has no steady state: a mode of its disposition does not
-/// decay, so what that mode would hold is left out.
+/// Note that a closed form's `SS=1` dose has no steady state: a compartment it reaches never
+/// empties, so what earlier doses would have left there is left out.
 pub fn note_no_steady_state() {
     let msg = "Steady-state (SS=1) dose without a steady state: a compartment never empties at \
-               these parameters (a clearance of zero, or a peripheral compartment without \
-               exchange), so its accumulation is unbounded and is left out. The returned SS \
-               trough is unreliable.";
+               these parameters (a clearance or an absorption rate of zero, or a dose into a \
+               peripheral compartment without exchange), so its accumulation is unbounded and is \
+               left out: the dose counts once. The returned SS trough is unreliable.";
     record_ss_nonconvergence_warning(Some(msg));
     note_ss_warning(msg.to_owned());
 }

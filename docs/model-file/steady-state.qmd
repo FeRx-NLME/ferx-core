@@ -275,9 +275,11 @@ have results from an earlier version involving `SS=1` on any of those paths, the
 worth regenerating.
 :::
 
-No pulse train is left on this path. Where a compartment never empties (`CL = 0`, or a
-peripheral compartment without exchange) no periodic steady state exists: the unbounded
-accumulation is left out, and a warning says that the trough is unreliable.
+No pulse train is left on this path. Where the dose reaches a compartment that never empties (`CL = 0`,
+`KA = 0` for a dose into the depot, `Q = 0` for a dose into that peripheral compartment) no
+periodic steady state exists: the unbounded accumulation is left out, the dose itself counts
+once, and a warning says that the trough is unreliable. A peripheral compartment without
+exchange does not matter to a dose elsewhere: the steady state is the smaller model's.
 
 ### When does the ODE path still expand the pulse train?
 

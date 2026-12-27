@@ -103,7 +103,7 @@ fn propagated(c: &Case) -> Option<D> {
         ka: at(ka),
         f: D::constant(1.0),
     };
-    let mut w = ModalStates::<D>::new(model, false);
+    let mut w = ModalStates::<D>::over(model, false, &[]);
     let s = w.bolus(None, 0, D::constant(100.0), &pk);
     let s = w.flow(Some(s), D::constant(c.t), &pk, &[None; 4])?;
     let central = w.read(&s);

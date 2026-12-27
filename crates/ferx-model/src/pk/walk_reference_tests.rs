@@ -1,0 +1,742 @@
+//! Closed-form predictions against a reference that shares nothing with them: the records walked
+//! one by one, the amounts carried by matrix exponentials, over dosing designs drawn at random.
+//!
+//! The value and the gradient of a closed form are one function, and so are the plan's value and
+//! the native one up to the event order, so a wrong state passes every parity check between them.
+//! The designs put samples on doses, on lagged arrivals and on infusion ends, doses of every kind
+//! into every compartment, steady states, resets, covariates that change, and rates of 0.
+
+use crate::parser::model_parser::parse_model_string;
+use crate::types::CompiledModel;
+
+/// `[CL, V, Q, V2, Q3, V3, KA, F, LAG, D]`, one per record.
+type Pars = [f64; 10];
+const NAMES: [&str; 10] = ["CL", "V", "Q", "V2", "Q3", "V3", "KA", "F", "LAG", "D"];
+const CL: usize = 0;
+const V: usize = 1;
+const Q: usize = 2;
+const V2: usize = 3;
+const Q3: usize = 4;
+const V3: usize = 5;
+const KA: usize = 6;
+const F: usize = 7;
+const LAG: usize = 8;
+const D: usize = 9;
+
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    t: f64,
+    evid: u8,
+    amt: f64,
+    /// 1-based.
+    cmt: usize,
+    /// As a data set's: 0 a bolus, `-2` a modelled duration, else the rate.
+    rate: f64,
+    ii: f64,
+    ss: bool,
+    p: Pars,
+}
+
+/// The `evid` of a readout: no record, it has the parameters of the next one.
+const READ: u8 = 9;
+
+type Mat = Vec<Vec<f64>>;
+
+fn mul(a: &Mat, b: &Mat) -> Mat {
+    let n = a.len();
+    let cell = |i: usize, j: usize| (0..n).map(|k| a[i][k] * b[k][j]).sum();
+    (0..n).map(|i| (0..n).map(|j| cell(i, j)).collect()).collect()
+}
+
+/// `e^A` by its series after halvings.
+fn expm(a: &Mat) -> Mat {
+    let n = a.len();
+    let norm = a.iter().map(|r| r.iter().map(|x| x.abs()).sum::<f64>()).fold(0.0, f64::max);
+    assert!(norm.is_finite());
+    let s = (norm * 8.0).log2().ceil().max(0.0) as i32;
+    let small: Mat = a.iter().map(|r| r.iter().map(|x| x / 2f64.powi(s)).collect()).collect();
+    let unit = |i: usize, j: usize| f64::from(u8::from(i == j));
+    let mut e: Mat = (0..n).map(|i| (0..n).map(|j| unit(i, j)).collect()).collect();
+    for k in (1..=14).rev() {
+        e = mul(&small, &e);
+        for (i, r) in e.iter_mut().enumerate() {
+            r.iter_mut().for_each(|x| *x /= f64::from(k));
+            r[i] += 1.0;
+        }
+    }
+    (0..s).fold(e, |e, _| mul(&e, &e))
+}
+
+fn solve(mut a: Mat, mut b: Vec<f64>) -> Vec<f64> {
+    let n = b.len();
+    for c in 0..n {
+        let p = (c..n).max_by(|&i, &j| a[i][c].abs().total_cmp(&a[j][c].abs())).unwrap();
+        a.swap(c, p);
+        b.swap(c, p);
+        for r in c + 1..n {
+            let f = a[r][c] / a[c][c];
+            for k in c..n {
+                a[r][k] -= f * a[c][k];
+            }
+            b[r] -= f * b[c];
+        }
+    }
+    for i in (0..n).rev() {
+        let known: f64 = (i + 1..n).map(|k| a[i][k] * b[k]).sum();
+        b[i] = (b[i] - known) / a[i][i];
+    }
+    b
+}
+
+/// A disposition: `nc` compartments, with a depot first where `oral`.
+#[derive(Clone, Copy)]
+struct Shape {
+    nc: usize,
+    oral: bool,
+}
+
+impl Shape {
+    fn n(self) -> usize {
+        self.nc + usize::from(self.oral)
+    }
+    fn matrix(self, p: &Pars) -> Mat {
+        let (n, c) = (self.n(), usize::from(self.oral));
+        let mut a = vec![vec![0.0; n]; n];
+        let mut from_to = |i: usize, j: usize, k: f64| {
+            a[i][i] -= k;
+            a[j][i] += k;
+        };
+        if self.oral {
+            from_to(0, 1, p[KA]);
+        }
+        for (j, (q, v)) in [(p[Q], p[V2]), (p[Q3], p[V3])].into_iter().take(self.nc - 1).enumerate()
+        {
+            from_to(c, c + 1 + j, q / p[V]);
+            from_to(c + 1 + j, c, q / v);
+        }
+        a[c][c] -= p[CL] / p[V];
+        a
+    }
+    /// The amounts `t` after `x` under the inputs `r`.
+    fn flow(self, x: &[f64], p: &Pars, r: &[f64], t: f64) -> Vec<f64> {
+        let n = self.n();
+        let mut a = self.matrix(p);
+        for (row, &r) in a.iter_mut().zip(r) {
+            row.push(r);
+        }
+        a.push(vec![0.0; n + 1]);
+        a.iter_mut().flatten().for_each(|x| *x *= t);
+        let e = expm(&a);
+        (0..n).map(|i| (0..n).map(|j| e[i][j] * x[j]).sum::<f64>() + e[i][n]).collect()
+    }
+    /// The amounts `phase` after the start of the newest of infinitely many doses, one every
+    /// `ii`, that one's own input aside where it still runs: zeros where the dose reaches a
+    /// compartment that never empties.
+    fn steady(self, p: &Pars, d: &Dose, ii: f64, phase: f64) -> Vec<f64> {
+        let n = self.n();
+        let a = self.matrix(p);
+        // What the dose reaches, each of which must empty.
+        let mut seen = vec![false; n];
+        seen[d.slot] = true;
+        for _ in 0..n {
+            for j in 0..n {
+                if (0..n).any(|i| seen[i] && a[j][i] != 0.0) {
+                    seen[j] = true;
+                }
+            }
+        }
+        if (0..n).any(|i| seen[i] && a[i][i] == 0.0) {
+            return vec![0.0; n];
+        }
+        let zero = vec![0.0; n];
+        // One dose's amounts `t` after its start, input included.
+        let one = |t: f64| -> Vec<f64> {
+            let mut x = zero.clone();
+            if d.window == 0.0 {
+                x[d.slot] = d.amt;
+                return self.flow(&x, p, &zero, t);
+            }
+            let mut r = zero.clone();
+            r[d.slot] = d.amt / d.window;
+            let x = self.flow(&x, p, &r, t.min(d.window));
+            self.flow(&x, p, &zero, (t - d.window).max(0.0))
+        };
+        // Those whose input is over are a geometric series.
+        let mut k = 0;
+        let mut x = zero.clone();
+        while phase + ii * f64::from(k) < d.window {
+            let more = one(phase + ii * f64::from(k));
+            x.iter_mut().zip(more).for_each(|(x, y)| *x += y);
+            k += 1;
+        }
+        let at: Mat = a.iter().map(|r| r.iter().map(|x| x * ii).collect()).collect();
+        let mut m = expm(&at);
+        for (i, r) in m.iter_mut().enumerate() {
+            r.iter_mut().enumerate().for_each(|(j, x)| {
+                let off = !seen[i] || !seen[j];
+                *x = f64::from(u8::from(i == j)) - if off { 0.0 } else { *x };
+            });
+        }
+        let rest = solve(m, one(phase + ii * f64::from(k)));
+        x.iter().zip(rest).map(|(a, b)| a + b).collect()
+    }
+    /// The central concentration at every `EVID=0` record (and at every [`READ`]).
+    fn walk(self, rows: &[Row]) -> Vec<f64> {
+        let n = self.n();
+        let mut x = vec![0.0; n];
+        let mut now = rows[0].t;
+        // Boluses to come, and inputs `[from, to)`.
+        let mut due: Vec<(f64, usize, f64)> = Vec::new();
+        let mut on: Vec<(f64, f64, usize, f64)> = Vec::new();
+        let mut out = Vec::new();
+        for r in rows {
+            // An interval has the parameters of the record that ends it.
+            loop {
+                let ends = on.iter().flat_map(|w| [w.0, w.1]).chain(due.iter().map(|d| d.0));
+                let next = ends.filter(|&t| t > now && t < r.t).fold(r.t, f64::min);
+                let mid = 0.5 * (now + next);
+                let mut rates = vec![0.0; n];
+                on.iter().filter(|w| w.0 < mid && mid < w.1).for_each(|w| rates[w.2] += w.3);
+                if next > now {
+                    x = self.flow(&x, &r.p, &rates, next - now);
+                    now = next;
+                }
+                due.retain(|&(t, slot, amt)| {
+                    if t <= now {
+                        x[slot] += amt;
+                    }
+                    t > now
+                });
+                if now >= r.t {
+                    break;
+                }
+            }
+            if matches!(r.evid, 3 | 4) {
+                x = vec![0.0; n];
+                due.clear();
+                on.clear();
+            }
+            if matches!(r.evid, 1 | 4) {
+                let d = Dose::of(r);
+                let rate = if d.window > 0.0 { d.amt / d.window } else { 0.0 };
+                if r.ss {
+                    due.clear();
+                    on.clear();
+                    let phase = if d.lag > 0.0 { r.ii - d.lag } else { 0.0 };
+                    x = self.steady(&r.p, &d, r.ii, phase);
+                    // At its own arrival the train ends with this dose, which comes below.
+                    if d.lag == 0.0 && d.window == 0.0 && x[d.slot] != 0.0 {
+                        x[d.slot] -= d.amt;
+                    }
+                    let mut left = d.window - phase - if d.lag > 0.0 { 0.0 } else { r.ii };
+                    while left > 0.0 {
+                        on.push((r.t, r.t + left, d.slot, rate));
+                        left -= r.ii;
+                    }
+                }
+                if d.window > 0.0 {
+                    on.push((r.t + d.lag, r.t + d.lag + d.window, d.slot, rate));
+                } else if d.lag > 0.0 {
+                    due.push((r.t + d.lag, d.slot, d.amt));
+                } else {
+                    x[d.slot] += d.amt;
+                }
+            }
+            if matches!(r.evid, 0 | READ) {
+                out.push(x[usize::from(self.oral)] / r.p[V]);
+            }
+        }
+        out
+    }
+}
+
+struct Dose {
+    slot: usize,
+    amt: f64,
+    lag: f64,
+    window: f64,
+}
+
+impl Dose {
+    /// A bare `F` and lag are the first compartment's.
+    fn of(r: &Row) -> Dose {
+        let first = r.cmt == 1;
+        let amt = if first { r.p[F] * r.amt } else { r.amt };
+        let window = match r.rate {
+            0.0 => 0.0,
+            -2.0 => r.p[D],
+            rate => amt / rate,
+        };
+        Dose { slot: r.cmt - 1, amt, lag: if first { r.p[LAG] } else { 0.0 }, window }
+    }
+}
+
+/// The model of `shape` with the parameters `used` read from the data, a random effect on each.
+fn model(shape: Shape, used: &[usize]) -> CompiledModel {
+    let mut pk = match shape.nc {
+        1 => "cl=CL, v=V".to_string(),
+        2 => "cl=CL, v1=V, q=Q, v2=V2".to_string(),
+        _ => "cl=CL, v1=V, q2=Q, v2=V2, q3=Q3, v3=V3".to_string(),
+    };
+    let central = 1 + usize::from(shape.oral);
+    let name = |k: usize| if k == D { format!("D{central}") } else { NAMES[k].to_string() };
+    for (k, arg) in [(KA, ", ka=KA"), (F, ", f=F"), (LAG, ", lagtime=LAG")] {
+        pk += if used.contains(&k) { arg } else { "" };
+    }
+    let lines = |f: &dyn Fn(usize) -> String| used.iter().map(|&k| f(k)).collect::<String>();
+    parse_model_string(&format!(
+        "[parameters]\n  theta ONE(1.0, 0.1, 10.0)\n{}  sigma ADD ~ 0.01\n[individual_parameters]\n{}\
+         [structural_model]\n  pk {}_cpt_{}({pk})\n[covariates]\n{}[error_model]\n  DV ~ additive(ADD)\n",
+        lines(&|k| format!("  omega ETA_{0} ~ 0.09\n", NAMES[k])),
+        lines(&|k| format!("  {0} = ONE * X{1} * exp(ETA_{1})\n", name(k), NAMES[k])),
+        ["one", "two", "three"][shape.nc - 1],
+        if shape.oral { "oral" } else { "iv" },
+        lines(&|k| format!("  X{0} continuous\n", NAMES[k])),
+    ))
+    .expect("the model parses")
+}
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % n
+    }
+    fn of<T: Copy>(&mut self, x: &[T]) -> T {
+        x[self.below(x.len())]
+    }
+}
+
+/// A subject's records, in the reader's order at equal times.
+fn design(g: &mut Rng, shape: Shape, used: &[usize]) -> Vec<Row> {
+    let central = 1 + usize::from(shape.oral);
+    let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 2.5];
+    for k in [F, LAG] {
+        if used.contains(&k) {
+            p[k] = if k == F { 0.8 } else { g.of(&[0.5, 0.5, 0.25]) };
+        }
+    }
+    // One of the exchanges, or the absorption, is none in some.
+    for k in [Q, Q3, KA] {
+        if g.below(6) == 0 {
+            p[k] = 0.0;
+        }
+    }
+    let moves = g.below(2) == 1;
+    let resets = g.below(3) == 0;
+    let mut rows: Vec<Row> = Vec::new();
+    let blank =
+        |t: f64, evid: u8| Row { t, evid, amt: 0.0, cmt: 1, rate: 0.0, ii: 0.0, ss: false, p };
+    let mut t = 0.0;
+    for k in 0..3 + g.below(3) {
+        let mut r = Row {
+            evid: if k > 0 && resets && g.below(3) == 0 { 4 } else { 1 },
+            amt: g.of(&[100.0, 60.0]),
+            cmt: 1 + g.below(shape.n()),
+            rate: g.of(&[0.0, 0.0, 20.0, 40.0]),
+            ..blank(t, 1)
+        };
+        if used.contains(&D) && r.cmt == central && g.below(2) == 0 {
+            r.rate = -2.0;
+        }
+        if g.below(4) == 0 {
+            (r.ss, r.ii) = (true, g.of(&[2.0, 6.0, 12.0]));
+        }
+        rows.push(r);
+        // Samples where something happens, and between.
+        let d = Dose::of(&r);
+        for at in [0.0, d.lag, d.window, d.lag + d.window, 0.25, 1.5, 4.0] {
+            if g.below(2) == 0 {
+                rows.push(blank(t + at, 0));
+            }
+        }
+        if g.below(4) == 0 {
+            rows.push(blank(t + 1.0, 2));
+        }
+        if resets && g.below(4) == 0 {
+            rows.push(blank(t + 2.0, 3));
+        }
+        t += g.of(&[0.5, 2.0, 6.0, 12.0]);
+    }
+    rows.push(blank(t + 5.0, 0));
+    let order = |r: &Row| [3, 1, 2, 0, 0][usize::from(r.evid)];
+    rows.sort_by(|a, b| a.t.total_cmp(&b.t).then(order(a).cmp(&order(b))));
+    rows.dedup_by(|a, b| a.evid == 0 && b.evid == 0 && a.t == b.t);
+    // A reset between a dose and a sample at one time would make the order the reader's own.
+    if moves {
+        // Parameters that change with the records, a rate of 0 coming and going among them.
+        let mut f = [1.0; 10];
+        let mut last = f64::NAN;
+        for r in &mut rows {
+            if r.t != last {
+                last = r.t;
+                for k in [CL, V, Q, V2, Q3, V3, KA] {
+                    f[k] = g.of(&[1.0, 0.7, 1.3]);
+                }
+                let k = g.of(&[Q, Q3, KA]);
+                f[k] = if g.below(4) == 0 { 0.0 } else { f[k] };
+            }
+            r.p.iter_mut().zip(f).for_each(|(p, f)| *p *= f);
+        }
+    }
+    rows
+}
+
+fn subject(rows: &[Row], used: &[usize], m: &CompiledModel) -> crate::types::Subject {
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,II,SS");
+    used.iter().for_each(|&k| csv += &format!(",X{}", NAMES[k]));
+    for r in rows {
+        let dose = matches!(r.evid, 1 | 4);
+        let (dv, mdv) = if r.evid == 0 { ("1", 0) } else { (".", 1) };
+        let amt = if dose { r.amt.to_string() } else { ".".into() };
+        csv += &format!(
+            "\n1,{:?},{dv},{},{amt},{},{:?},{mdv},{:?},{}",
+            r.t,
+            r.evid,
+            r.cmt,
+            r.rate,
+            r.ii,
+            u8::from(r.ss)
+        );
+        used.iter().for_each(|&k| csv += &format!(",{:?}", r.p[k]));
+    }
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("ferx_walk_{}_{k}.csv", std::process::id()));
+    std::fs::write(&path, csv + "\n").expect("written");
+    let covs: Vec<&str> = m.referenced_covariates.iter().map(String::as_str).collect();
+    let pop = crate::io::datareader::read_nonmem_csv(&path, Some(&covs), None).expect("read");
+    let _ = std::fs::remove_file(&path);
+    pop.subjects.into_iter().next().expect("a subject")
+}
+
+const SHAPES: [Shape; 6] = [
+    Shape { nc: 1, oral: false },
+    Shape { nc: 1, oral: true },
+    Shape { nc: 2, oral: false },
+    Shape { nc: 2, oral: true },
+    Shape { nc: 3, oral: false },
+    Shape { nc: 3, oral: true },
+];
+
+/// The structural parameters of `shape`, with `more`.
+fn used(shape: Shape, more: &[usize]) -> Vec<usize> {
+    let mut u: Vec<usize> = (0..2 * shape.nc).collect();
+    u.extend(shape.oral.then_some(KA));
+    u.extend(more);
+    u
+}
+
+/// The native value and the plan's against the reference, the gradient against its differences,
+/// and readouts between the records: the worst of each relative to the subject's largest prediction.
+fn gaps(shape: Shape, used: &[usize], m: &CompiledModel, rows: &[Row]) -> [f64; 4] {
+    let s = subject(rows, used, m);
+    let theta = &m.default_params.theta;
+    let eta = vec![0.0; used.len()];
+    let want = shape.walk(rows);
+    let size = want.iter().fold(1e-3, |a: f64, b| a.max(b.abs()));
+    let far = |got: &[f64]| {
+        assert_eq!(got.len(), want.len());
+        let each = got.iter().zip(&want).map(|(a, b)| (a - b).abs() / size);
+        each.fold(0.0, |w: f64, x| if x > w || x.is_nan() { x } else { w })
+    };
+    let native = far(&crate::pk::compute_predictions_with_tv(m, &s, theta, &eta));
+    let mut plan = Vec::new();
+    let served =
+        crate::sens::ode_provider::adjoint::plan_values(m, &s, None, theta, &eta, &mut plan);
+    let plan = if served { far(&plan) } else { 0.0 };
+    // Readouts between the records, which leave the walk where it is. (Not in a stretch a reset
+    // ends, which has the record's before it: `readouts::governing_records`.)
+    let mut with = Vec::new();
+    let mut at = Vec::new();
+    for w in rows.windows(2) {
+        with.push(w[0]);
+        for part in [0.25, 0.7] {
+            let t = w[0].t + part * (w[1].t - w[0].t);
+            if t > w[0].t && !matches!(w[1].evid, 3 | 4) {
+                at.push(crate::pk::readouts::Readout::after(t));
+                with.push(Row { t, evid: READ, ..w[1] });
+            }
+        }
+    }
+    with.extend(rows.last());
+    let read = crate::pk::readouts::individual_predictions_at::<Vec<f64>>(
+        m,
+        &s,
+        theta,
+        &eta,
+        &[],
+        None,
+        &at,
+    )
+    .expect("readouts");
+    let kinds = with.iter().filter(|r| matches!(r.evid, 0 | READ)).map(|r| r.evid);
+    let want_read = shape.walk(&with).into_iter().zip(kinds).filter(|x| x.1 == READ);
+    let readout = want_read.zip(&read).fold(0.0f64, |w, ((a, _), b)| {
+        let e = (a - b).abs() / size;
+        if e > w || e.is_nan() {
+            e
+        } else {
+            w
+        }
+    });
+    let grads = crate::sens::provider::subject_eta_grad(m, &s, theta, &eta).expect("a gradient");
+    let value = far(&grads.iter().map(|g| g.f).collect::<Vec<_>>());
+    // Samples where an event is: the derivative there is one side's.
+    let mut events = Vec::new();
+    for r in rows.iter().filter(|r| matches!(r.evid, 1 | 4)) {
+        let d = Dose::of(r);
+        for k in 0..if r.ss { 60 } else { 1 } {
+            let back = f64::from(k) * r.ii;
+            events.extend([r.t + d.lag, r.t + d.lag + d.window - back]);
+        }
+    }
+    // An end or an arrival that moves onto another record (any, where the parameters change with
+    // the records) changes which side of it it is on: the subject has no derivative there.
+    let lagged = used.contains(&LAG);
+    let varies = rows.iter().any(|r| r.p != rows[0].p);
+    let onto = |e: f64| rows.iter().any(|r| (varies || r.evid != 0) && (e - r.t).abs() < 1e-3);
+    let mut moving = Vec::new();
+    for r in rows.iter().filter(|r| matches!(r.evid, 1 | 4)) {
+        let d = Dose::of(r);
+        moving.extend((lagged && d.lag > 0.0).then_some(r.t + d.lag));
+        for k in 0..if d.window > 0.0 {
+            if r.ss {
+                60
+            } else {
+                1
+            }
+        } else {
+            0
+        } {
+            moving.push(r.t + d.lag + d.window - f64::from(k) * r.ii);
+        }
+    }
+    let kink = moving.iter().any(|&e| onto(e));
+    let samples: Vec<f64> = rows.iter().filter(|r| r.evid == 0).map(|r| r.t).collect();
+    let mut worst = 0.0f64;
+    for (j, &k) in used.iter().enumerate() {
+        // Off 0 by a step the reference does not see the rates vanish in.
+        let at = |h: f64| {
+            let mut rows = rows.to_vec();
+            rows.iter_mut().for_each(|r| r.p[k] *= h.exp());
+            shape.walk(&rows)
+        };
+        let h = 1e-4;
+        let (a, b, c, d) = (at(h), at(-h), at(2.0 * h), at(-2.0 * h));
+        for (i, t) in samples.iter().enumerate() {
+            if matches!(k, F | LAG | D) && kink {
+                continue;
+            }
+            if matches!(k, F | LAG | D) && events.iter().any(|e| (e - t).abs() < 1e-3) {
+                continue;
+            }
+            let want = (8.0 * (a[i] - b[i]) - (c[i] - d[i])) / (12.0 * h);
+            let e = (grads[i].df_deta[j] - want).abs() / size;
+            if e > worst || e.is_nan() {
+                worst = e;
+            }
+        }
+    }
+    [native, plan.max(value), worst, readout]
+}
+
+/// See the module. 720 designs; the worst is 1.8e-13 for the values, 3.6e-9 for the gradient (its
+/// differences' own error) and 6e-11 for the readouts, which is the reader's `RESET_TIE_GAP`: it
+/// moves a dose listed after a reset at its time by 1e-10 h.
+///
+/// Mutations, each red here: an edit in place after a branch; a compartment without exchange
+/// standing still with the rest; the dose of a steady state that does not exist dropped.
+#[test]
+fn closed_forms_agree_with_a_walk_by_matrix_exponentials() {
+    let mut worst = [0.0f64; 4];
+    let mut bad = Vec::new();
+    for (i, &shape) in SHAPES.iter().enumerate() {
+        for (j, more) in [&[][..], &[F, LAG], &[D]].into_iter().enumerate() {
+            let used = used(shape, more);
+            let m = model(shape, &used);
+            let mut g = Rng(100 * i as u64 + j as u64);
+            for n in 0..40 {
+                let rows = design(&mut g, shape, &used);
+                let e = gaps(shape, &used, &m, &rows);
+                if !(e[0] < 1e-10 && e[1] < 1e-10 && e[2] < 1e-7 && e[3] < 5e-10) {
+                    bad.push(format!("{} cpt oral {} {more:?} #{n}: {e:?}", shape.nc, shape.oral));
+                    if bad.len() == 1 {
+                        eprintln!("{rows:#?}\nwant {:?}", shape.walk(&rows));
+                    }
+                }
+                worst.iter_mut().zip(e).for_each(|(w, e)| *w = if e > *w { e } else { *w });
+                // nan-ok: listed above
+            }
+        }
+    }
+    eprintln!("worst value, plan, gradient, readout {worst:?}");
+    assert!(bad.is_empty(), "{} of 720:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// A sample exactly on the lagged arrival of an infusion into the depot, with drug left from the
+/// dose before: the state it corrects for itself was the walk's own, changed in place, and the
+/// infusion was added to it twice (0.5665 at 14 instead of 0.8499).
+#[test]
+fn a_sample_on_the_arrival_of_a_depot_infusion_leaves_the_walk_alone() {
+    let shape = Shape { nc: 1, oral: true };
+    let used = used(shape, &[LAG]);
+    let p = [5.0, 50.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.5, 0.0];
+    let row = |t: f64, evid: u8, rate: f64| Row {
+        t,
+        evid,
+        amt: 100.0,
+        cmt: 1,
+        rate,
+        ii: 0.0,
+        ss: false,
+        p,
+    };
+    let mut rows = vec![row(0.0, 1, 0.0), row(6.0, 0, 0.0), row(12.0, 1, 20.0)];
+    rows.extend([12.5, 14.0, 18.0, 24.0].map(|t| row(t, 0, 0.0)));
+    assert!((shape.walk(&rows)[2] - 0.8499).abs() < 1e-4, "the reference");
+    let e = gaps(shape, &used, &model(shape, &used), &rows);
+    assert!(e[0] < 1e-12 && e[1] < 1e-12 && e[2] < 1e-8, "{e:?}");
+}
+
+/// Every combination of `Q`, `Q3` and `KA` of 0, superposed and (with a reset) walked: single and
+/// steady-state doses into the depot and the central compartment. The random designs reach a
+/// static subject with both exchanges 0 too seldom. Mutation: the three rate constants' own
+/// formula where both are -> 0 for the one compartment left.
+#[test]
+fn rates_of_zero_superposed_and_walked() {
+    let mut worst = 0.0f64;
+    for shape in SHAPES {
+        let used = used(shape, &[]);
+        let m = model(shape, &used);
+        for off in 0..8usize {
+            let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.0];
+            for (bit, k) in [Q, Q3, KA].into_iter().enumerate() {
+                p[k] *= f64::from(u8::from(off >> bit & 1 == 0));
+            }
+            for (cmt, ii) in [(1, 0.0), (1, 12.0), (2, 0.0), (2, 12.0)] {
+                if cmt > 1 + usize::from(shape.oral) {
+                    continue;
+                }
+                let row = |t: f64, evid: u8| Row {
+                    t,
+                    evid,
+                    amt: 100.0,
+                    cmt,
+                    rate: 0.0,
+                    ii,
+                    ss: evid == 1 && ii > 0.0,
+                    p,
+                };
+                let mut rows = vec![row(0.0, 1), row(3.0, 0), row(6.0, 0)];
+                for walked in [false, true] {
+                    if walked {
+                        rows.extend([row(7.0, 3), row(8.0, 1), row(9.0, 0)]);
+                    }
+                    let e = gaps(shape, &used, &m, &rows);
+                    let fine = e[0] < 1e-12 && e[1] < 1e-12 && e[2] < 1e-8 && e[3] < 1e-12;
+                    assert!(
+                        fine,
+                        "{} oral {} {:?} cmt {cmt} ii {ii}: {e:?}",
+                        shape.nc, shape.oral, p
+                    );
+                    worst = e.into_iter().fold(worst, f64::max); // nan-ok: a NaN fails the bound
+                }
+            }
+        }
+    }
+    eprintln!("worst {worst:e}");
+}
+
+/// Two compartments whose modes nearly coincide: the discriminant as `s² − 4d` left the gradient
+/// 1e-3 to 1.8 off here. And three compartments with roots as close.
+#[test]
+fn close_modes_keep_the_gradient() {
+    let at = |p: Pars, nc: usize, oral: bool, tol: f64| {
+        let shape = Shape { nc, oral };
+        let used = used(shape, &[]);
+        let row = |t: f64, evid: u8, cmt: usize, rate: f64| Row {
+            t,
+            evid,
+            amt: 100.0,
+            cmt,
+            rate,
+            ii: 0.0,
+            ss: false,
+            p,
+        };
+        // On the walk (a record without a dose or a sample), and superposed.
+        for walked in [false, true] {
+            let mut rows = vec![row(0.0, 1, 1, 0.0), row(0.5, 0, 1, 0.0), row(1.0, 1, 1, 50.0)];
+            rows.extend([1.5, 3.0, 4.0].map(|t| row(t, 0, 1, 0.0)));
+            if walked {
+                rows.insert(4, row(2.0, 3, 1, 0.0));
+                rows.insert(5, row(2.0, 1, 1, 0.0));
+            }
+            let e = gaps(shape, &used, &model(shape, &used), &rows);
+            eprintln!("{nc} oral {oral} walked {walked} {:?}: {e:?}", &p[..6]);
+            assert!(e[0] < 1e-9 && e[1] < 1e-9 && e[2] < tol, "{nc} {oral} {walked}: {e:?}");
+        }
+    };
+    for oral in [false, true] {
+        for (q, v2) in [(1e-3, 1.0000001e-3), (1e-5, 1e-5), (1e-7, 1e-7)] {
+            let p = [50.0, 50.0, q, v2, 0.0, 0.0, 1.7, 1.0, 0.0, 0.0];
+            at(p, 2, oral, 5e-9);
+        }
+        for (q, v2, q3, v3) in [(1e-4, 1e-4, 1e-2, 0.5), (1e-4, 1e-4, 1e-4, 2e-4)] {
+            let p = [50.0, 50.0, q, v2, q3, v3, 1.7, 1.0, 0.0, 0.0];
+            at(p, 3, oral, 5e-9);
+        }
+    }
+}
+
+/// Initial amounts decay in the smaller disposition where a compartment has no exchange or the
+/// depot no way out: they stood still.
+#[test]
+fn initial_amounts_decay_without_exchange() {
+    use crate::sens::propagate::PkDual;
+    let zero = |k: usize| {
+        let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.0];
+        p[k] = 0.0;
+        p
+    };
+    use crate::types::PkModel as M;
+    let models =
+        [M::OneCptIv, M::OneCptOral, M::TwoCptIv, M::TwoCptOral, M::ThreeCptIv, M::ThreeCptOral];
+    for (shape, pk_model) in SHAPES.into_iter().zip(models) {
+        let central = 1 + usize::from(shape.oral);
+        for k in [Q, Q3, KA] {
+            let p = zero(k);
+            let pk = PkDual {
+                cl: p[CL],
+                v: p[V],
+                q: p[Q],
+                v2: p[V2],
+                ka: p[KA],
+                q3: p[Q3],
+                v3: p[V3],
+                f: 1.0,
+            };
+            let reads = [(0, 6.0, pk), (0, 12.0, pk)];
+            let got = crate::pk::init_concentrations_g(
+                pk_model,
+                &[central, 1],
+                &[vec![100.0, 30.0]],
+                &reads,
+            );
+            let mut x = vec![0.0; shape.n()];
+            x[central - 1] += 100.0;
+            // On a model without a depot both amounts are the central compartment's.
+            x[0] += 30.0;
+            for (got, t) in got.into_iter().zip([6.0, 12.0]) {
+                let zeros = vec![0.0; shape.n()];
+                let want = shape.flow(&x, &p, &zeros, t)[central - 1] / p[V];
+                assert!(
+                    (got - want).abs() < 1e-12 * want,
+                    "{pk_model:?} {}: {got} {want}",
+                    NAMES[k]
+                );
+            }
+        }
+    }
+}

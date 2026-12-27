@@ -29,6 +29,11 @@ pub fn macro_rates_three_cpt_g<T: PkNum>(
     let s2 = k10 + k12 + k13 + k21 + k31;
     let s1 = k10 * k21 + k10 * k31 + k21 * k31 + k12 * k31 + k13 * k21;
     let s0 = k10 * k21 * k31;
+    // Neither peripheral compartment exchanges: one compartment, and two roots of 0.
+    if s1.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
+        let zero = T::from_f64(0.0);
+        return (s2, zero, zero, k21, k31);
+    }
 
     // Each root is polished in `T` by three Newton steps on the cubic from a start computed on
     // the values (`value_only`): from a jet-free start each step doubles the orders its jets are
@@ -98,14 +103,19 @@ impl<T: PkNum> ThreeCpt<T> {
 
     /// The disposition modes `(c, λ)` of the central impulse response `(1/V1)·Σ c·e^{−λt}`,
     /// `c_λ = (λ − k21)(λ − k31)/Π_{μ≠λ}(λ − μ)` — all `≥ 0` (the roots interlace `k21`,
-    /// `k31`), so no closed form built on them cancels. `None` at a repeated root, which needs
-    /// a zero inter-compartmental clearance (a positive one keeps the roots of the
-    /// irreducible arrowhead generator distinct).
+    /// `k31`), so no closed form built on them cancels. Without exchange with either compartment
+    /// the one mode is `k10`'s. `None` at any other repeated root, which only parameters out of
+    /// the domain have (a positive clearance keeps the roots of the irreducible arrowhead
+    /// generator distinct).
     pub fn modes(&self) -> Option<[(T, T); 3]> {
         let ThreeCpt { alpha: a, beta: b, gamma: g, k21, k31, .. } = *self;
         use crate::sens::num::BranchCmp::Le;
-        if (a - b).br_cmp_c(Le, 0.0) || (b - g).br_cmp_c(Le, 0.0) {
+        if (a - b).br_cmp_c(Le, 0.0) {
             return None;
+        }
+        if (b - g).br_cmp_c(Le, 0.0) {
+            let zero = T::from_f64(0.0);
+            return b.br_cmp_c(Le, 0.0).then_some([(T::from_f64(1.0), a), (zero, b), (zero, g)]);
         }
         let c = |l: T, m: T, n: T| (l - k21) * (l - k31) / ((l - m) * (l - n));
         Some([(c(a, b, g), a), (c(b, a, g), b), (c(g, a, b), g)])

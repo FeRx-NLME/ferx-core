@@ -3086,21 +3086,34 @@ pub mod tests {
         }
     }
 
-    /// Outside the disposition's domain (`Q = 0`, `Q3 = 0`) there is no steady state: the dose
-    /// is dropped, as superposition drops it, while the walk serves a single one.
+    /// A peripheral compartment without exchange (`Q = 0`, `Q3 = 0`) takes no part: a steady
+    /// state into the central compartment is the smaller disposition's, 2.120 for one
+    /// compartment at 3 h, and a single dose decays as there.
     #[test]
-    fn no_steady_state_exists_outside_the_domain() {
+    fn a_steady_state_without_exchange_is_the_smaller_dispositions() {
         let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
         let once = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
-        for (model, pk) in [
-            (PkModel::ThreeCptIv, pk_three(5.0, 50.0, 3.0, 80.0, 0.0, 60.0)),
-            (PkModel::TwoCptIv, pk_two(5.0, 50.0, 0.0, 80.0)),
+        for (model, pk, small, one) in [
+            (
+                PkModel::ThreeCptIv,
+                pk_three(5.0, 50.0, 3.0, 80.0, 0.0, 60.0),
+                PkModel::TwoCptIv,
+                pk_two(5.0, 50.0, 3.0, 80.0),
+            ),
+            (PkModel::TwoCptIv, pk_two(5.0, 50.0, 0.0, 80.0), PkModel::OneCptIv, pk_one(5.0, 50.0)),
         ] {
-            let at = |d: &DoseEvent| {
+            let at = |m, d: &DoseEvent, pk| {
                 let subj = make_subject(vec![d.clone()], vec![3.0]);
-                event_driven_predictions(model, &subj, &[pk], &[pk], &[])[0]
+                event_driven_predictions(m, &subj, &[pk], &[pk], &[])[0]
             };
-            assert_eq!((at(&ss), at(&once)), (0.0, 2.0), "{model:?}");
+            for d in [&ss, &once] {
+                assert_relative_eq!(at(model, d, pk), at(small, d, one), max_relative = 1e-14);
+            }
+            if small == PkModel::OneCptIv {
+                let want = 2.0 * (-0.3f64).exp() / (1.0 - (-1.2f64).exp());
+                assert_relative_eq!(at(model, &ss, pk), want, max_relative = 1e-14);
+                assert!((want - 2.120).abs() < 1e-3);
+            }
         }
     }
 

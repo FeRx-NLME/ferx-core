@@ -1199,7 +1199,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
     }
     let topology = pk_model.topology();
     let infuses = |d: &DoseEvent| d.rate > 0.0 && d.duration > 0.0;
-    let mut states = ModalStates::new(pk_model, eff_doses.iter().any(infuses));
+    let pks = pk_at_dose.iter().chain(pk_at_obs).chain(pk_at_pk_only);
+    let mut states = ModalStates::over(pk_model, eff_doses.iter().any(infuses), pks);
 
     // Whether a modeled dose infuses at all is read off its resolved `eff_doses` entry, a plain
     // value: a recording keeps it as the structure, with no guard of its own. A window that
@@ -1395,8 +1396,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 let (due, from) = (cursor.take_through(cur_t, true), states.branch(&state));
                 read_branch(due, &mut states, &mut readings, (from, cur_t), pk, reset_floor, dosed);
                 let (due, pk) = (cursor.take_through(ev.time, false), record_pk(q));
-                read_branch(due, &mut states, &mut readings, from, &pk, reset_floor, dosed);
                 let from = (states.branch(&state), cur_t);
+                read_branch(due, &mut states, &mut readings, from, &pk, reset_floor, dosed);
             }
         }
         if ev.kind == EventKind::Reset {
@@ -1520,8 +1521,9 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let (pulse, now) = (pulse_g(d, inf, &dose_pk), T::from_f64(0.0));
                     state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, now);
-                    // Where there is none, the dose is dropped, as superposition drops it.
-                    landed = bolus;
+                    // Where there is none, this dose lands on the empty system: what a lagged
+                    // one, seeded at its record, finds at its arrival.
+                    landed = bolus && state.is_some();
                 } else if let Some(gap) = gap.filter(|_| bolus) {
                     state = states.flow(state, T::from_f64(0.0) - gap, &pk_now, &none);
                 }

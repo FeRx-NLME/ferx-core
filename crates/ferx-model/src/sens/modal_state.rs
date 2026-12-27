@@ -24,6 +24,12 @@
 //! **An infusion into the depot** at rate `r` is `g = r + g̃` with `g̃' = −KA·g̃`: a constant input
 //! `r` like the central one, and a step of `∓r` in `g̃` where it starts and ends.
 //!
+//! **A compartment without exchange** (`Q` or its volume not positive, or a depot with `KA` not
+//! positive) has nothing to do with the others: its amount is a coordinate of its own that stands
+//! still, and the rest is the smaller disposition. No flux may drive it, so a walk that meets such
+//! parameters ([`ModalStates::over`]) has a flux for every mode, whose multiples may be 0, beside
+//! the depot's own; the depot's is then its amount itself.
+//!
 //! **A steady state** is each mode's own geometric train, in closed form.
 
 use super::num::{bateman_ss, ss_factor, BranchCmp, PkNum};
@@ -102,7 +108,7 @@ struct Basis<T> {
     /// and no time ever passes.
     rates: Option<u32>,
     lam: Vec<T>,
-    /// The depot's flux over its amount.
+    /// The depot's flux over its amount; [`Coef::One`], the amount itself, where it has none.
     ka: Coef<T>,
     /// Per mode, its coordinate of a unit amount in each compartment, central first; the first
     /// is also what drives it, over the depot's flux.
@@ -213,19 +219,35 @@ pub(crate) struct ModalStates<T> {
     depot: bool,
     periph: usize,
     walk: ModeWalk<T>,
-    /// Per parameter set met, the inputs that say which and its basis (`None`: outside the
-    /// domain).
-    known: Vec<(Vec<u32>, Option<usize>)>,
+    /// Whether every mode has a flux of its own, beside the depot's.
+    apart: bool,
+    /// Per parameter set met, the inputs that say which and its basis.
+    known: Vec<(Vec<u32>, usize)>,
     bases: Vec<Basis<T>>,
 }
 
 impl<T: PkNum> ModalStates<T> {
-    /// Over `pk_model`'s compartments, with infusions where `infused`.
-    pub fn new(pk_model: PkModel, infused: bool) -> Self {
+    /// Over `pk_model`'s compartments, with infusions where `infused`, for a walk that meets the
+    /// parameter sets `pks`: more of them only where every compartment exchanges.
+    pub fn over<'p>(
+        pk_model: PkModel, infused: bool, pks: impl IntoIterator<Item = &'p PkDual<T>>,
+    ) -> Self {
         let (n_states, central) = pk_model.topology().state_layout();
         let (depot, modes) = (central == 1, n_states - central);
+        // value-read-ok: a shape that serves both; `basis` guards each set's own.
+        let none = |x: T| x.probe_value() <= 0.0;
+        let apart = depot
+            && pks.into_iter().any(|p| {
+                none(p.ka)
+                    || (modes > 1 && (none(p.q) || none(p.v2)))
+                    || (modes > 2 && (none(p.q3) || none(p.v3)))
+            });
         // Three compartments drive their middle mode with a multiple of the flux of its own.
-        let flux: &[u8] = if modes == 3 { &[0, 1, 0] } else { &[0; 2][..modes] };
+        let flux: &[u8] = match (apart, modes) {
+            (true, _) => &[1, 2, 3][..modes],
+            (_, 3) => &[0, 1, 0],
+            _ => &[0; 2][..modes],
+        };
         let rate = &[0, 1, 2][..modes];
         let walk = ModeWalk::new(modes, depot.then_some(flux), infused.then_some(rate));
         let (known, bases) = (Vec::new(), Vec::new());
@@ -240,25 +262,37 @@ impl<T: PkNum> ModalStates<T> {
         })
     }
 
-    /// The basis of `pk`; `None` outside its domain (`V2`, `Q`, `V3`, `Q3` or `KA` not positive),
-    /// where the amounts stand still. `CL` and `V` are the caller's to check.
-    fn basis(&mut self, pk: &PkDual<T>) -> Option<usize> {
+    /// The basis of `pk`. `CL` and `V` are the caller's to check.
+    fn basis(&mut self, pk: &PkDual<T>) -> usize {
         let mut key = [pk.cl, pk.v, pk.q, pk.v2, pk.q3, pk.v3][..2 + 2 * self.periph].to_vec();
         key.extend(self.depot.then_some(pk.ka));
         let ids: Vec<u32> = key.iter().map(|&x| self.walk.number(x)).collect();
         if let Some(k) = self.known.iter().rev().find(|k| k.0 == ids) {
             return k.1;
         }
-        let outside = key[2..].iter().any(|x| x.br_cmp_c(BranchCmp::Le, 0.0));
-        let b = (!outside).then(|| {
-            let (lam, into, out) = match self.periph {
-                0 => (vec![pk.cl / pk.v], vec![vec![Coef::One]], vec![vec![Coef::One]]),
-                1 => two(pk),
-                _ => three(pk),
-            };
-            let rates = Some(self.walk.rates(self.depot.then_some(pk.ka), &lam));
-            self.keep(Basis { rates, lam, ka: Coef::Is(pk.ka), into, out, reads: Vec::new() })
-        });
+        let some = |x: T| !x.br_cmp_c(BranchCmp::Le, 0.0);
+        let first = self.periph > 0 && some(pk.q) && some(pk.v2);
+        let second = self.periph > 1 && some(pk.q3) && some(pk.v3);
+        let (lam, into, out) = match (first, second) {
+            (true, true) => three(pk),
+            (true, false) => with_apart(two(pk), [0, 1, 2], self.periph),
+            (false, true) => {
+                let p = PkDual { q: pk.q3, v2: pk.v3, ..*pk };
+                with_apart(two(&p), [0, 2, 1], self.periph)
+            }
+            (false, false) => with_apart(
+                (vec![pk.cl / pk.v], vec![vec![Coef::One]], vec![vec![Coef::One]]),
+                [0, 1, 2],
+                self.periph,
+            ),
+        };
+        let feeds = self.depot && some(pk.ka);
+        let (k, ka) = match feeds {
+            true => (pk.ka, Coef::Is(pk.ka)),
+            false => (T::from_f64(0.0), Coef::One),
+        };
+        let rates = Some(self.walk.rates(self.depot.then_some(k), &lam));
+        let b = self.keep(Basis { rates, lam, ka, into, out, reads: Vec::new() });
         self.known.push((ids, b));
         b
     }
@@ -278,8 +312,19 @@ impl<T: PkNum> ModalStates<T> {
         self.keep(Basis { rates: None, lam: Vec::new(), ka: Coef::One, into, out, reads: vec![] })
     }
 
+    /// Whether the depot empties into the central compartment in basis `b`.
+    fn feeds(&self, b: usize) -> bool {
+        matches!(self.bases[b].ka, Coef::Is(_))
+    }
+
     /// Per flux of the walk, its multiple of the depot's in basis `b`.
     fn fluxes(&self, b: usize) -> Vec<Coef<T>> {
+        if self.apart {
+            // The amounts as coordinates ([`Self::amounts`]) are never driven either.
+            let feeds = self.feeds(b);
+            let into = self.bases[b].into.iter().map(|w| if feeds { w[0] } else { Coef::Zero });
+            return std::iter::once(Coef::One).chain(into).collect();
+        }
         let own = [Coef::One, if self.periph == 2 { self.bases[b].into[1][0] } else { Coef::One }];
         own[..if self.depot { 1 + usize::from(self.periph == 2) } else { 0 }].to_vec()
     }
@@ -304,8 +349,9 @@ impl<T: PkNum> ModalStates<T> {
     /// The infusions in every mode's coordinate; one into the depot is one into the central
     /// compartment (and a step of its flux, [`Self::enter`]).
     fn rate_adds(&self, b: usize, rates: &Rates<T>) -> Vec<(u8, T, bool)> {
+        let fed = rates[DEPOT].filter(|_| self.feeds(b));
         let of = |w: &Vec<Coef<T>>| {
-            let each = (0..=self.periph).map(|c| (c, rates[c])).chain([(0, rates[DEPOT])]);
+            let each = (0..=self.periph).map(|c| (c, rates[c])).chain([(0, fed)]);
             let parts = each.filter_map(|(c, r)| w[c].of(r?));
             parts.fold(None, |s: Option<T>, x| Some(s.map_or(x, |s| s + x)))
         };
@@ -369,11 +415,16 @@ impl<T: PkNum> ModalStates<T> {
         {
             adds = self.rate_adds(b, rates);
             if !(same[DEPOT] && matches!(ka, Coef::One)) {
-                // The walk's flux is the depot's less the rate into it: the old one back in, the
-                // new one out.
+                // The walk's flux is the depot's less the rate into it, where it has one: the old
+                // one back in, the new one out.
                 let zero = T::from_f64(0.0);
-                let back = held[DEPOT].and_then(|r| ka.of(r));
-                adds.extend(self.flux_adds(b, back.unwrap_or(zero) - rates[DEPOT].unwrap_or(zero)));
+                let was = held[DEPOT].filter(|_| s.as_ref().is_some_and(|s| self.feeds(s.basis)));
+                let (back, off) =
+                    (was.and_then(|r| ka.of(r)), rates[DEPOT].filter(|_| self.feeds(b)));
+                if back.is_some() || off.is_some() {
+                    let g = back.unwrap_or(zero) - off.unwrap_or(zero);
+                    adds.extend(self.flux_adds(b, g));
+                }
             }
         }
         let step = match s {
@@ -391,17 +442,18 @@ impl<T: PkNum> ModalStates<T> {
     ///   drops a dose with such parameters (#2104).
     /// - The empty system with nothing running stays empty, whatever the parameters: a `NaN` in
     ///   them reaches neither a reading before the first dose nor a later dose with valid ones.
-    /// - Outside the domain of the other parameters the amounts stand still.
     pub fn flow(
         &mut self, s: Option<At<T>>, dt: T, pk: &PkDual<T>, rates: &Rates<T>,
     ) -> Option<At<T>> {
         if cl_or_v_degenerate_g(pk.cl, pk.v) || s.is_none() && rates.iter().all(Option::is_none) {
             return None;
         }
-        let Some(b) = self.basis(pk) else { return s };
+        let b = self.basis(pk);
         let s = self.enter(s, b, rates);
         let set = self.bases[b].rates.expect("a parameter set's basis");
-        Some(At { step: self.walk.flow(s.step, dt, set, Vec::new()), ..s })
+        // A depot that does not empty keeps what runs into it.
+        let kept = rates[DEPOT].filter(|_| !self.feeds(b)).map(|r| self.flux_adds(b, r * dt));
+        Some(At { step: self.walk.flow(s.step, dt, set, kept.unwrap_or_default()), ..s })
     }
 
     /// `s` with `amount` more in compartment `slot` of the state layout; `pk` are the parameters
@@ -412,15 +464,16 @@ impl<T: PkNum> ModalStates<T> {
             return At { step: self.walk.add(s.step, adds), ..s };
         }
         let valid = !cl_or_v_degenerate_g(pk.cl, pk.v);
-        let basis = valid.then(|| self.basis(pk)).flatten().unwrap_or_else(|| self.amounts());
+        let basis = if valid { self.basis(pk) } else { self.amounts() };
         let step = self.walk.start(self.amount_adds(basis, slot, amount));
         At { step, basis, rates: [None; 4] }
     }
 
     /// The steady state of `pulse` into compartment `slot` every `ii`, `t` after its newest pulse
-    /// (that one included); an infusion's running pulses are the caller's to carry on. Empty
-    /// where there is none: `CL` or `V` degenerate, or parameters outside the domain. That, and a
-    /// mode that does not decay (its train left out), is noted for the user.
+    /// (that one included); an infusion's running pulses are the caller's to carry on. `None`
+    /// where there is none, which is noted for the user: `CL` or `V` degenerate, or a compartment
+    /// that never empties. What it would hold is left out, and the newest pulse is the caller's,
+    /// an ordinary dose into the empty system.
     pub fn steady(
         &mut self, pk: &PkDual<T>, slot: usize, pulse: &Pulse<T>, ii: f64, t: T,
     ) -> Option<At<T>> {
@@ -428,20 +481,27 @@ impl<T: PkNum> ModalStates<T> {
         if slot >= self.n_states {
             return None;
         }
+        let fed = self.depot && slot == 0;
+        let c = if fed { 0 } else { slot - usize::from(self.depot) };
         let b = match cl_or_v_degenerate_g(pk.cl, pk.v) {
             true => None,
-            false => self.basis(pk),
+            false => Some(self.basis(pk)).filter(|&b| {
+                // The modes the pulse reaches. (The comparison is `ss_factor`'s own: no further
+                // guard in a recording.)
+                let at = &self.bases[b];
+                let mut modes = at.into.iter().zip(&at.lam);
+                let stays = |(w, lam): (&Vec<Coef<T>>, &T)| {
+                    !matches!(w[c], Coef::Zero) && lam.br_cmp_c(BranchCmp::Le, 0.0)
+                };
+                !(fed && !self.feeds(b) || modes.any(stays))
+            }),
         };
-        // (The comparison is `ss_factor`'s own: no further guard in a recording.)
-        let stays = |lam: &T| lam.br_cmp_c(BranchCmp::Le, 0.0);
-        if b.is_none_or(|b| self.bases[b].lam.iter().any(stays)) {
+        let Some(b) = b else {
             crate::dosing::note_no_steady_state();
-        }
-        let b = b?;
+            return None;
+        };
         let (basis, ka) = (&self.bases[b], pk.ka);
-        let fed = self.depot && slot == 0;
         let train = |rate: T| (-(rate * t)).exp() * ss_factor(rate, ii);
-        let c = if fed { 0 } else { slot - usize::from(self.depot) };
         let mode = |lam: T| match *pulse {
             Pulse::Bolus(amt) if fed => ka * amt * bateman_ss(lam, ka, t, ii),
             Pulse::Bolus(amt) => amt * train(lam),

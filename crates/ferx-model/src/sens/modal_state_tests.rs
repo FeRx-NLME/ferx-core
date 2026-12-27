@@ -106,7 +106,7 @@ fn apart<T: Lanes>(got: &[T], want: &[T]) -> f64 {
 /// parameters changing at every interval: all amounts after every interval.
 fn walk<T: Lanes>(m: PkModel, same: bool, ka_moves: bool, infused: bool) -> f64 {
     let (n, c) = m.topology().state_layout();
-    let mut w = ModalStates::<T>::new(m, infused);
+    let mut w = ModalStates::<T>::over(m, infused, &[]);
     let mut s = None;
     let mut x = vec![T::from_f64(0.0); n];
     let (mut at, mut want) = (Vec::new(), Vec::new());
@@ -168,7 +168,7 @@ fn a_steady_state_agrees_with_its_pulses() {
                 let (amt, d) = (T::moved(100.0, 0), T::moved(dur, 0));
                 let pulse =
                     if dur == 0.0 { Pulse::Bolus(amt) } else { Pulse::Infusion(amt / d, d) };
-                let mut w = ModalStates::<T>::new(m, dur > 0.0);
+                let mut w = ModalStates::<T>::over(m, dur > 0.0, &[]);
                 let mut s = w.steady(&p, slot, &pulse, ii, t);
                 assert!(s.is_some());
                 // Carried on with what runs then, so that the depot counts too.
@@ -218,25 +218,61 @@ fn a_steady_state_agrees_with_its_pulses() {
     }
 }
 
-/// Outside the parameters' domain: degenerate `CL` or `V` empty the system, another one stands
-/// still, and the empty system asks nothing of its parameters.
+/// Degenerate `CL` or `V` empty the system, and the empty system asks nothing of its parameters.
 #[test]
 fn degenerate_parameters() {
     let good = pk::<f64>(0, false, false);
-    let mut w = ModalStates::<f64>::new(PkModel::TwoCptOral, false);
+    let mut w = ModalStates::<f64>::over(PkModel::TwoCptOral, false, &[]);
     let none = [None; 4];
     assert!(w.flow(None, 1.0, &PkDual { cl: f64::NAN, ..good }, &none).is_none());
-    let s = w.bolus(None, 1, 10.0, &PkDual { q: 0.0, ..good });
-    let still = w.flow(Some(s), 5.0, &PkDual { q: 0.0, ..good }, &none);
-    let r = w.read(still.as_ref().expect("a state"));
-    let side = w.branch(&still);
-    let on = w.flow(still, 2.0, &good, &none).expect("a state");
-    let on = w.read(&on);
-    assert!(w.flow(side, 1.0, &PkDual { v: 0.0, ..good }, &none).is_none());
-    let got = w.finish();
-    assert_eq!(got[r], 10.0);
-    let want = amounts(PkModel::TwoCptOral, &[0.0, 10.0, 0.0], 2.0, &good, &none)[1];
-    assert!((got[on] - want).abs() < 1e-13 * want, "{} against {want}", got[on]);
+    let s = w.bolus(None, 1, 10.0, &good);
+    assert!(w.flow(Some(s), 1.0, &PkDual { v: 0.0, ..good }, &none).is_none());
+}
+
+/// Compartments that stop exchanging and start again, the depot's way out among them, with doses
+/// and infusions into every one: all amounts after every interval, against the matrix
+/// exponential.
+#[test]
+fn a_compartment_without_exchange_stands_still_alone() {
+    let mut worst = 0.0f64;
+    for m in MODELS {
+        let (n, c) = m.topology().state_layout();
+        for first in 0..8usize {
+            let sets: Vec<PkDual<f64>> = (0..8)
+                .map(|i| {
+                    let (mut p, off) = (pk::<f64>(i % 3, false, true), (first * i + i / 2) % 8);
+                    p.q *= f64::from(u8::from(off & 1 == 0));
+                    p.q3 *= f64::from(u8::from(off & 2 == 0));
+                    p.ka *= f64::from(u8::from(off & 4 == 0));
+                    p
+                })
+                .collect();
+            let mut w = ModalStates::<f64>::over(m, true, &sets);
+            let (mut s, mut x) = (None, vec![0.0; n]);
+            let (mut at, mut want) = (Vec::new(), Vec::new());
+            for (i, p) in sets.iter().enumerate() {
+                let slot = i % n;
+                s = Some(w.bolus(s, slot, 100.0, p));
+                x[slot] += 100.0;
+                let mut rates = [None; 4];
+                if i % 3 != 2 {
+                    let k = (i / 2) % n;
+                    rates[if k < c { DEPOT } else { k - c }] = Some(12.0);
+                }
+                s = w.flow(s, 1.5, p, &rates);
+                x = amounts(m, &x, 1.5, p, &rates);
+                for (k, x) in x.iter().enumerate().skip(c) {
+                    at.push(w.read_slot(s.as_ref().expect("a state"), k));
+                    want.push(*x);
+                }
+            }
+            let got = w.finish();
+            let e = apart(&at.iter().map(|&k| got[k]).collect::<Vec<_>>(), &want);
+            assert!(e < 1e-12, "{m:?} {first}: {e:e}");
+            worst = worst.max(e); // nan-ok: a NaN fails the bound above
+        }
+    }
+    eprintln!("worst {worst:e}");
 }
 
 /// A second way on from a state, then the first: neither changes the other. Mutation: `branch`
@@ -244,7 +280,7 @@ fn degenerate_parameters() {
 #[test]
 fn a_branch_leaves_the_state_it_is_from() {
     let p = pk::<f64>(0, false, false);
-    let mut w = ModalStates::<f64>::new(PkModel::OneCptOral, true);
+    let mut w = ModalStates::<f64>::over(PkModel::OneCptOral, true, &[&p].map(|p| *p));
     let s = Some(w.bolus(None, 0, 10.0, &p));
     let s = w.flow(s, 1.0, &p, &[None; 4]);
     let mut on = [None; 4];
@@ -261,23 +297,33 @@ fn a_branch_leaves_the_state_it_is_from() {
     }
 }
 
-/// A steady-state dose with no steady state says so, and one that has it does not (the note of
-/// the dose before it is cleared first, so neither half passes on the other's).
+/// A steady-state dose with no steady state says so and has none, and one that has it does not
+/// (the note of the dose before it is cleared first, so neither half passes on the other's). Only
+/// a compartment the dose reaches counts.
 #[test]
 fn a_steady_state_that_does_not_exist_is_noted() {
     use crate::dosing::{last_ss_equilibration_warned, record_ss_nonconvergence_warning};
     let good = pk::<f64>(0, false, false);
-    let noted = |m: PkModel, pk: &PkDual<f64>| {
+    let noted = |m: PkModel, slot: usize, pk: &PkDual<f64>| {
         record_ss_nonconvergence_warning(None);
-        let _ = ModalStates::<f64>::new(m, false).steady(pk, 0, &Pulse::Bolus(10.0), 12.0, 1.0);
-        last_ss_equilibration_warned()
+        let mut w = ModalStates::<f64>::over(m, false, [pk]);
+        let s = w.steady(pk, slot, &Pulse::Bolus(10.0), 12.0, 1.0);
+        assert_eq!(s.is_none(), last_ss_equilibration_warned());
+        s.is_none()
     };
     for m in MODELS {
-        assert!(!noted(m, &good), "{m:?}");
-        assert!(noted(m, &PkDual { cl: 0.0, ..good }), "{m:?}: CL = 0");
+        let (n, c) = m.topology().state_layout();
+        for slot in 0..n {
+            assert!(!noted(m, slot, &good), "{m:?}");
+            assert!(noted(m, slot, &PkDual { cl: 0.0, ..good }), "{m:?}: CL = 0");
+            let ka = noted(m, slot, &PkDual { ka: 0.0, ..good });
+            assert_eq!(ka, slot < c, "{m:?} {slot}: KA = 0");
+            let q = n > c + 1 && noted(m, slot, &PkDual { q: 0.0, ..good });
+            assert_eq!(q, n > c + 1 && slot == c + 1, "{m:?} {slot}: Q = 0");
+            let q3 = n > c + 2 && noted(m, slot, &PkDual { q3: 0.0, ..good });
+            assert_eq!(q3, n > c + 2 && slot == c + 2, "{m:?} {slot}: Q3 = 0");
+        }
     }
-    assert!(noted(PkModel::TwoCptIv, &PkDual { q: 0.0, ..good }), "Q = 0");
-    assert!(noted(PkModel::ThreeCptIv, &PkDual { q3: 0.0, ..good }), "Q3 = 0");
 }
 
 /// Shapes with nothing in them answer, they do not panic: a steady-state infusion into a
@@ -287,7 +333,7 @@ fn an_empty_shape_answers() {
     let good = pk::<f64>(0, false, false);
     for m in MODELS {
         let n = m.topology().state_layout().0;
-        let mut w = ModalStates::<f64>::new(m, true);
+        let mut w = ModalStates::<f64>::over(m, true, &[]);
         assert!(w.steady(&good, n, &Pulse::Infusion(1.0, 2.0), 12.0, 1.0).is_none(), "{m:?}");
         let s = w.bolus(None, 0, 10.0, &good);
         assert!(w.flow(Some(s), 1.0, &good, &[None; 4]).is_some());
