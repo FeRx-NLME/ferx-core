@@ -188,7 +188,7 @@ fn rosenbrock_methods_reproduce_the_brute_force_rk45_trajectory() {
 }
 
 /// The premise of the test above: on this system the explicit method at the *default* step
-/// budget cannot reach the end of the span, so its late predictions are materially wrong.
+/// budget cannot reach the end of the span, so it has no late predictions.
 /// If this ever stops holding, the model is no longer stiff and the comparison above has
 /// quietly stopped testing anything.
 ///
@@ -203,13 +203,15 @@ fn the_explicit_method_is_stability_limited_on_this_system() {
     let default_budget =
         predictions("  ode_method = rk45\n  ode_reltol = 1e-8\n  ode_abstol = 1e-10\n", &pop);
 
+    // The reference gets there; the default budget runs out on the way, and a time that was not
+    // reached has no prediction (#3738; it used to repeat the state the solve stopped in).
     let (t_last, p_last) = *default_budget.last().unwrap();
     let (_, r_last) = *reference.last().unwrap();
-    let rel = (p_last - r_last).abs() / r_last.abs();
+    assert!(r_last.is_finite(), "the reference ends at t={t_last}: {r_last}");
     assert!(
-        rel > 1e-3,
-        "RK45 on the default budget landed within 0.1% at t={t_last} (rel {rel:.2e}) — this \
-         system is no longer stiff enough for the ode_method comparison to mean anything"
+        p_last.is_nan(),
+        "RK45 on the default budget reached t={t_last} ({p_last} against {r_last}): this system is \
+         no longer stiff enough for the ode_method comparison to mean anything"
     );
 }
 
