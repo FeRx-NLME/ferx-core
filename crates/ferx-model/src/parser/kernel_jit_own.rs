@@ -60,7 +60,7 @@ impl Pieces {
     }
 }
 
-/// An independent part of a chunk: outputs that share no computed value with the others.
+/// A part of a chunk: some of its results, with all they are made of ([`parts`]).
 pub(super) struct Part {
     prog: Arc<ChunkProgram>,
     /// Positions among the chunk's inputs, outputs and literals.
@@ -88,21 +88,13 @@ pub(super) struct Runs {
     live: Vec<Vec<u64>>,
 }
 
-/// `f` as the chunk's independent parts, each over its own inputs' directions. `None` for a chunk
+/// `p` in parts, each over its own inputs' directions. `None` for a chunk
 /// with an effect the split would not see.
 fn parts(p: &ChunkProgram) -> Option<Vec<Part>> {
     let n = p.n_regs;
     let mut input = vec![u32::MAX; n];
     // A register no derivative goes through: a literal's, a comparison's.
     let mut flat = vec![false; n];
-    let mut group: Vec<u32> = (0..n as u32).collect();
-    fn root(g: &mut [u32], mut r: u32) -> u32 {
-        while g[r as usize] != r {
-            g[r as usize] = g[g[r as usize] as usize];
-            r = g[r as usize];
-        }
-        r
-    }
     let mut defs = vec![usize::MAX; n];
     let mut outs = Vec::new();
     for (i, f) in p.code.iter().enumerate() {
@@ -135,70 +127,131 @@ fn parts(p: &ChunkProgram) -> Option<Vec<Part>> {
         flat[d] = logic
             || matches!(f, Flat::Not { .. } | Flat::Present { .. } | Flat::HostOut { .. })
             || reads().all(constant);
-        for r in reads().filter(|&r| input[r as usize] == u32::MAX && !flat[r as usize]) {
-            let (a, b) = (root(&mut group, r), root(&mut group, d as u32));
-            group[a as usize] = b;
-        }
     }
-    let mut parts: Vec<(u32, Vec<(u32, u32)>)> = Vec::new();
-    for (r, state) in outs.into_iter().filter(|&(r, _)| !flat[r as usize]) {
-        let g = root(&mut group, r);
-        match parts.iter_mut().find(|p| p.0 == g) {
-            Some(p) => p.1.push((r, state)),
-            None => parts.push((g, vec![(r, state)])),
-        }
-    }
-    let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let build = |(_, outs): (u32, Vec<(u32, u32)>)| {
-        // What the outputs read, `through` it a derivative; and an analysis whole, where one of
-        // its results is read (its arguments come before it, its results after).
-        let (mut need, mut through) = (vec![false; n], vec![false; n]);
-        outs.iter().for_each(|&(r, _)| (need[r as usize], through[r as usize]) = (true, true));
-        let (mut kept, mut host) = (vec![false; p.code.len()], false);
-        for (i, f) in p.code.iter().enumerate().rev() {
-            let read = def(f).map(|d| d as usize).filter(|&d| defs[d] == i && need[d]);
-            kept[i] = match f {
-                Flat::HostArg { .. } | Flat::Host { .. } => host,
-                _ => read.is_some(),
-            };
-            if let Flat::HostOut { .. } = f {
-                host |= read.is_some();
-            }
-            if kept[i] {
-                let on = read.is_some_and(|d| through[d] && !flat[d]);
-                for r in uses(f).into_iter().flatten() {
-                    need[r as usize] = true;
-                    through[r as usize] |= on;
+    let moves = |i: u32| {
+        let m = &p.spec[i as usize].0;
+        *m != DirMask::NONE && *m != DirMask::HELD
+    };
+    // Per result what it is made of, a bit a register, and its inputs that carry derivatives.
+    let words = n.div_ceil(64);
+    let cone = |r: u32| {
+        let (mut all, mut next) = (vec![0u64; words], vec![r]);
+        while let Some(r) = next.pop() {
+            let (w, bit) = (r as usize / 64, 1 << (r % 64));
+            if all[w] & bit == 0 {
+                all[w] |= bit;
+                if defs[r as usize] != usize::MAX && !flat[r as usize] {
+                    next.extend(uses(&p.code[defs[r as usize]]).into_iter().flatten());
                 }
             }
-            // (The arguments of the analysis before belong to that one's results.)
-            if matches!(f, Flat::HostArg { .. })
-                && !matches!(p.code[..i].last(), Some(Flat::HostArg { .. }))
-            {
-                host = false;
+        }
+        all
+    };
+    let mut carried = vec![0u64; words];
+    for (r, &i) in input.iter().enumerate().filter(|x| *x.1 != u32::MAX) {
+        carried[r / 64] |= u64::from(moves(i)) << (r % 64);
+    }
+    // A part's work: its operations on the lanes its directions need, for as many seeds
+    // ([`Pieces::shorter`]).
+    let work = |c: &dyn Fn(usize) -> u64| {
+        let of = |mask: &dyn Fn(usize) -> u64| {
+            (0..words).map(|w| (c(w) & mask(w)).count_ones() as usize).sum::<usize>()
+        };
+        let d = of(&|w| carried[w]);
+        of(&|_| !0) * (1 + d + d * (d + 1) / 2) * (1 + d)
+    };
+    // Every result a part of its own; it joins the one before it that shares a value with it
+    // where the two cost less as one than with that value computed in each. So what occasions have in
+    // common does not make them one part.
+    let mut parts: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut cones: Vec<(Vec<u64>, usize)> = Vec::new();
+    for (r, state) in outs.into_iter().filter(|&(r, _)| !flat[r as usize]) {
+        let new = cone(r);
+        let alone = work(&|w| new[w]);
+        let gain = |(at, (have, cost)): (usize, &(Vec<u64>, usize))| {
+            let both = work(&|w| have[w] | new[w]);
+            (both <= cost + alone).then(|| (cost + alone - both, at, both))
+        };
+        let shares = |c: &(usize, &(Vec<u64>, usize))| (0..words).any(|w| c.1 .0[w] & new[w] != 0);
+        match cones.iter().enumerate().filter(shares).filter_map(gain).max() {
+            Some((_, at, both)) => {
+                parts[at].push((r, state));
+                cones[at].0.iter_mut().zip(&new).for_each(|(x, y)| *x |= y);
+                cones[at].1 = both;
+            }
+            None => {
+                parts.push(vec![(r, state)]);
+                cones.push((new, alone));
             }
         }
-        let regs: Vec<u32> =
-            (0..n as u32).filter(|&r| need[r as usize] && input[r as usize] != u32::MAX).collect();
+    }
+    // What a part has read, `through` it a derivative: marked with the part's number, so that a
+    // part costs its own length and not the chunk's.
+    let (mut need, mut through) = (vec![0u32; n], vec![0u32; n]);
+    let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let build = |(at, outs): (usize, Vec<(u32, u32)>)| {
+        let me = at as u32 + 1;
+        let (mut kept, mut regs): (Vec<usize>, Vec<u32>) = Default::default();
+        let mut next: Vec<(u32, bool)> = outs.iter().map(|&(r, _)| (r, true)).collect();
+        while let Some((r, on)) = next.pop() {
+            let at = r as usize;
+            let first = need[at] != me;
+            if !first && (!on || through[at] == me) {
+                continue;
+            }
+            need[at] = me;
+            if on {
+                through[at] = me;
+            }
+            if input[at] != u32::MAX {
+                if first {
+                    regs.push(r);
+                }
+                continue;
+            }
+            let i = defs[at];
+            let on = on && !flat[at];
+            next.extend(uses(&p.code[i]).into_iter().flatten().map(|r| (r, on)));
+            if !first {
+                continue;
+            }
+            kept.push(i);
+            // An analysis goes whole: its arguments, itself, then its results.
+            if let Flat::HostOut { .. } = p.code[i] {
+                let of = |k: &usize| !matches!(p.code[*k], Flat::Host { .. });
+                let mut k = (0..i).rev().find(|k| !of(k)).expect("a result has its analysis");
+                kept.push(k);
+                while k > 0 && matches!(p.code[k - 1], Flat::HostArg { .. }) {
+                    k -= 1;
+                    kept.push(k);
+                    next.extend(uses(&p.code[k]).into_iter().flatten().map(|r| (r, false)));
+                }
+            }
+        }
+        kept.sort_unstable();
+        kept.dedup();
+        regs.sort_unstable();
         let ins: Vec<u32> = regs.iter().map(|&r| input[r as usize]).collect();
-        let moves = |i: u32| {
-            let m = &p.spec[i as usize].0;
-            *m != DirMask::NONE && *m != DirMask::HELD
-        };
-        let carries = |i: u32| through[regs[i as usize] as usize] && moves(ins[i as usize]);
+        let carries = |i: u32| through[regs[i as usize] as usize] == me && moves(ins[i as usize]);
         let dirs: Vec<u32> = (0..ins.len() as u32).filter(|&i| carries(i)).collect();
         let own = |i: usize| match dirs.iter().position(|&d| d as usize == i) {
             Some(a) => (DirMask::eta(a), a as u16),
             None => (DirMask::NONE, u16::MAX),
         };
-        let body: Vec<Flat> = p.code.iter().zip(&kept).filter(|x| *x.1).map(|x| *x.0).collect();
+        let body: Vec<Flat> = kept.iter().map(|&i| p.code[i]).collect();
         let out_regs: Vec<u32> = outs.iter().map(|o| o.0).collect();
         let spec = (0..ins.len()).map(own).collect();
         let (prog, lits) = build_chunk(&body, &regs, regs.len(), &out_regs, spec, &mut cache);
         Part { prog, ins, outs: outs.iter().map(|o| o.1).collect(), lits, dirs }
     };
     // (A part nothing moves is its values, which the chunk's value kernel gives.)
-    Some(parts.into_iter().map(build).filter(|p| !p.dirs.is_empty()).collect())
+    Some(parts.into_iter().enumerate().map(build).filter(|p| !p.dirs.is_empty()).collect())
+}
+
+/// Per part of `p` its instructions and its directions.
+#[cfg(test)]
+pub(super) fn parts_of(p: &ChunkProgram) -> Option<Vec<(usize, usize)>> {
+    Some(parts(p)?.iter().map(|p| (p.prog.code.len(), p.dirs.len())).collect())
 }
 
 /// The lanes of slot `s`'s first `K` and packed `K × K` derivatives into `one` and `two`: whether
@@ -739,10 +792,10 @@ impl Plan {
         }
         let mut values: Vec<f64> = (0..self.n_slots).map(|s| buf[s * l]).collect();
         let mut calls = Vec::with_capacity(self.calls.len());
-        for (c, ps) in self.calls.iter().zip(&pieces.calls) {
-            if let Call::Chunk { prog, idx, lits, guard } = c {
+        let value_kernels = self.fns(Layout::F64, Sweep::Forward)?;
+        for ((c, k), ps) in self.calls.iter().zip(value_kernels.iter()).zip(&pieces.calls) {
+            if let (Call::Chunk { prog, idx, lits, guard }, Kern::Chunk(k)) = (c, k) {
                 // Every output's value, a comparison's and the guard's too.
-                let k = prog.get(Layout::F64, Sweep::Forward)?;
                 // SAFETY: as every chunk call: `values` holds a lane per slot.
                 unsafe {
                     k.call(values.as_mut_ptr(), std::ptr::null_mut(), idx.as_ptr(), lits.as_ptr())

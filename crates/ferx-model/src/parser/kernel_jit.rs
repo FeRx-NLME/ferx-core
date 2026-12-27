@@ -4470,7 +4470,7 @@ pub struct ChunkProgram {
     compiled: Mutex<HashMap<(Layout, Sweep, Option<Rank>), Option<Arc<Tiered>>>>,
     /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
     restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
-    /// Its independent parts, each over its own inputs' directions ([`own`]).
+    /// Its parts, each over its own inputs' directions ([`own`]).
     parts: OnceLock<Option<Vec<own::Part>>>,
 }
 

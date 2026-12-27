@@ -3525,6 +3525,51 @@ fn pairs_at_a_base_of_zero_are_the_kept_arms() {
     }
 }
 
+/// What the parts of a chunk hold grows with the chunk alone, and no part with the occasions: 6 and
+/// 24 occasions of parameters with functions in them that all share computed values, and a sum
+/// that reads every effect, which stays a part of its own.
+#[test]
+fn the_parts_of_a_chunk_hold_it_once() {
+    let mut last = None;
+    for occasions in [6usize, 24] {
+        let _rec = begin();
+        let k = Tr::from_f64;
+        let n = 2 + 2 * occasions;
+        let e: Vec<Tr> = (0..n).map(|i| Tr::eta(i, 0.01 * i as f64)).collect();
+        let mut out = Vec::new();
+        for o in 0..occasions {
+            let cl = k(5.0) * (e[0] + e[2 + 2 * o]).exp() * e[0].exp().pow(k(0.75));
+            let v = k(50.0) * (e[1] + e[3 + 2 * o]).exp() / (k(1.0) + (-e[1]).exp());
+            out.extend([(cl / v).ln(), v.sqrt() * (k(1.0) + v).ln()]);
+        }
+        let all = e.iter().fold(k(0.0), |a, &x| a + x * x);
+        out.push(all);
+        let rec = end(Some(out.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), n, 0).expect("plans");
+        let (mut held, mut whole, mut wide) = (0, 0, 0);
+        for c in &plan.calls {
+            let Call::Chunk { prog, .. } = c else { continue };
+            let parts = own::parts_of(prog).expect("no effect stands in the way");
+            whole += prog.code.len();
+            for (code, dirs) in parts {
+                held += code;
+                wide += usize::from(dirs > 4);
+            }
+        }
+        println!(
+            "{occasions} occasions: the parts hold {held} of {whole} instructions, {wide} wide"
+        );
+        assert_eq!(wide, 1, "only the sum over every effect has more than an occasion's inputs");
+        // What parts share is computed in each: the inputs' loads, `exp(η)` and a power of it.
+        assert!(held < 3 * whole, "{held} instructions in the parts of {whole}");
+        if let Some((o, h)) = last {
+            let grew = held as f64 / h as f64;
+            assert!(grew < 1.2 * (occasions as f64 / o as f64), "{h} -> {held}");
+        }
+        last = Some((occasions, held));
+    }
+}
+
 /// Two segments, the second from where the first ends, each with parameters of its own effects
 /// (as occasions have), one of them on `θ` alone: 8 η, at most 5 inputs a segment.
 fn case_two_occasions(
