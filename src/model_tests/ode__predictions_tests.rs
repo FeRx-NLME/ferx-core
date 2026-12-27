@@ -13474,10 +13474,8 @@ fn unanchored_dose_clock_error_is_silent_when_the_derivative_does_not_depend_on_
 fn unanchored_dose_clock_error_is_silent_when_the_state_arrived_non_finite() {
     // #1534 review round 2, finding A (2), and #1570's review, row 2. A state that arrived with
     // a non-finite component was broken before this segment — by `init(...)`, a `NaN` bolus at
-    // the break, or an earlier segment's divergence, whose other components the solver then
-    // padded with their last values (#1539). Its finite components are that pad, not an
-    // integrated state, so it is not probed: no verdict rests on it, and none depends on what
-    // the pad holds.
+    // the break, or an earlier segment's divergence. It is not probed: no verdict rests
+    // on it, and none depends on what its finite components hold.
     //
     // Two components, because one would not do: here `central` is finite and reads `TAD` in a
     // comparison whose arms differ at 50, so probing this `u_start` WOULD find a dependence. The

@@ -251,9 +251,7 @@ fn auto_leaves_the_stats_counters_alone_under_a_named_method() {
 fn the_guard_re_solves_an_escalation_that_stalled_at_min_dt() {
     // `du/dt = u²` from `u₀ = 1e6` blows up at `t* = 1e-6`, long before the requested horizon.
     // The probe reads `|Re λ|max = 2e6` and escalates; the stiff method then clamps at
-    // `min_dt`, and the driver freeze-pads the tail — so the escalated answer comes back
-    // *finite* (4.8e282) and wrong. That is the case the guard exists for, and the reason it
-    // cannot be a non-finite test alone: the escalated result is discarded and the explicit
+    // `min_dt` and stops (at 4.8e282, a finite state). The escalated result is discarded and the explicit
     // re-solve is what the caller receives.
     let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = u[0] * u[0];
     let mut stats = OdeSolverStats::default();
@@ -274,7 +272,7 @@ fn the_guard_re_solves_an_escalation_that_stalled_at_min_dt() {
 /// `stiff_abort_after` and the `auto` guard compose the way they must: an escalation that
 /// trips the budget is still *discarded* (the guard's trigger is `min_step_clamped_steps > 0`,
 /// which an abort has by construction), so the budget makes the failed escalation cheaper
-/// without making the caller keep its freeze-padded trajectory.
+/// without making the caller keep its truncated trajectory.
 #[test]
 fn a_budgeted_abort_inside_an_escalation_is_still_rejected_by_the_guard() {
     // Same blow-up fixture as `the_guard_re_solves_an_escalation_that_stalled_at_min_dt`.
@@ -319,8 +317,8 @@ fn a_budgeted_abort_inside_an_escalation_is_still_rejected_by_the_guard() {
 }
 
 /// The third way an escalation fails, and the one no clamp or non-finite test can see: a stiff
-/// method that exhausts `max_steps` without ever reaching `min_dt` returns a finite,
-/// freeze-padded, partially-integrated trajectory with every other counter at zero. Before the
+/// method that exhausts `max_steps` without ever reaching `min_dt` returns a
+/// partially-integrated trajectory with every other counter at zero. Before the
 /// guard was widened this was returned unguarded and was indistinguishable from an unfinished
 /// *explicit* solve, whose remedy is the opposite one (#1080 review).
 #[test]
@@ -353,7 +351,8 @@ fn the_guard_re_solves_an_escalation_that_ran_out_of_steps_without_clamping() {
     );
     assert_eq!(stats.unfinished_segments, 2, "one attempt per method");
     assert_eq!(stats.discarded_unfinished_segments, 1, "only the stiff attempt was discarded");
-    assert_eq!(sol.len(), 1, "the saveat contract remains freeze-padded");
+    assert_eq!(sol.len(), 1);
+    assert!(sol[0].u.iter().all(|v| v.is_nan()), "neither attempt reached t = 5: {:?}", sol[0].u);
 }
 
 /// The widened test must not reject an escalation that simply *worked*: a stiff attempt that
@@ -823,8 +822,8 @@ fn max_rel_err(reference: &[crate::ode::SolPoint], got: &[crate::ode::SolPoint])
 /// Jacobian is benign at the entry state and stiff an hour later.
 ///
 /// The pinned-explicit assertions are not decoration. Both runtime signals #1080 proposed as
-/// triggers are blind here — this segment produces **zero** min-`dt` clamps while returning a
-/// median 143% relative error — so if the explicit run ever stops being wrong, the trigger this
+/// triggers are blind here — this segment produces **zero** min-`dt` clamps while running out of
+/// steps — so if the explicit run ever finishes, the trigger this
 /// feature is built on needs re-deriving rather than the test re-tuning.
 #[test]
 fn auto_switches_in_place_when_a_segment_turns_stiff_mid_way() {
@@ -850,14 +849,12 @@ fn auto_switches_in_place_when_a_segment_turns_stiff_mid_way() {
         &pinned,
         Some(&mut explicit_stats),
     );
-    assert!(
-        max_rel_err(&reference, &explicit) > 1.0,
-        "premise: the explicit stepper must get this segment badly wrong"
-    );
     assert_eq!(
-        explicit_stats.min_step_clamped_steps, 0,
-        "premise: and it must do so without clamping — the counter #708 reads is blind here"
+        (explicit_stats.unfinished_segments, explicit_stats.min_step_clamped_steps),
+        (1, 0),
+        "premise: the explicit stepper runs out of steps here, without one clamp"
     );
+    assert!(explicit.last().unwrap().u.iter().all(|v| v.is_nan()), "and says so in its result");
 
     let mut stats = OdeSolverStats::default();
     let switched =
@@ -893,9 +890,11 @@ fn disabling_the_switch_reproduces_the_segment_start_decision_bit_for_bit() {
     let got =
         solve_ode_with_stats(&rhs, &u0, (0.0, 24.0), &[], &saveat, &no_switch, Some(&mut stats));
     assert_eq!(stats.auto_switched_segments, 0, "{stats:?}");
-    for (a, b) in explicit.iter().zip(&got) {
-        assert_eq!(a.u, b.u, "t={}", a.t);
-    }
+    let bits = |sol: &[crate::ode::SolPoint]| -> Vec<u64> {
+        sol.iter().flat_map(|p| &p.u).map(|v| v.to_bits()).collect()
+    };
+    assert!(explicit[0].u.iter().all(|v| v.is_finite()), "some of it is integrated");
+    assert_eq!(bits(&explicit), bits(&got));
 }
 
 /// A benign segment is never switched, and — because the re-probe only reads the state, never

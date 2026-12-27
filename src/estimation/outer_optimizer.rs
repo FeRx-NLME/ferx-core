@@ -2589,8 +2589,8 @@ pub(crate) fn nonfinite_objective_message(ofv: f64, reason: &str) -> String {
          derived from the objective (OFV, AIC, BIC, standard errors, any likelihood-ratio \
          comparison) is meaningless. Look for the subject or record that poisons the \
          objective — a non-finite dose time, lagtime, bioavailability or infusion duration, \
-         a covariate model that overflows at an observed covariate value, or a residual \
-         variance driven to zero — and fix the data or the model rather than the optimizer \
+         a covariate model that overflows at an observed covariate value, a residual \
+         variance driven to zero, or an [odes] system that ran out of ode_max_steps — and fix the data or the model rather than the optimizer \
          settings."
     )
 }
@@ -4523,7 +4523,7 @@ fn per_subject_outer_gradients(
 }
 
 /// Did one subject's integrations solve the trajectory the decrement assumes (#2143 review)?
-/// Not when a segment stopped short and kept its padded tail (a stop the driver discarded
+/// Not when a segment stopped short (a stop the driver discarded
 /// and re-solved does not count, as in the post-fit `kept_unfinished_segments`), diverged, or
 /// — on a model routed to the exact path — was declined by the matrix exponential and
 /// integrated instead, at the fit's tolerance and outside the tight re-solve.
@@ -4541,9 +4541,8 @@ struct MixtureStart<'a> {
 }
 
 /// [`per_subject_outer_gradients`], and with `require_complete` also `None` when any
-/// subject's integration stopped short of its horizon (#2143): the driver pads an exhausted
-/// segment with its last state (#603), giving a finite gradient of a trajectory never
-/// integrated. Counted per worker ([`crate::ode::solver::SolverStatsScope`] is per thread).
+/// subject's integration stopped short of its horizon (#2143), whatever its gradient reads.
+/// Counted per worker ([`crate::ode::solver::SolverStatsScope`] is per thread).
 #[allow(clippy::too_many_arguments)]
 fn per_subject_outer_gradients_checked(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],

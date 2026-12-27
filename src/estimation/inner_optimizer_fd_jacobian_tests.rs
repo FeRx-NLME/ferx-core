@@ -378,11 +378,10 @@ fn a_non_finite_tight_jacobian_is_redone_at_the_fits_tolerance() {
     assert_eq!(FD_H_REDONE.with(|c| c.get()), redone_before + 1);
 }
 
-/// #2701 review: a tight pass truncated by its step budget stays **finite**, freeze-padded, so
-/// finiteness alone would accept it. The solves here are real ones, cut to 3 steps a segment
-/// while the Jacobian's tolerance is armed.
+/// #2701 review: a tight pass truncated by its step budget is redone at the fit's tolerance. The
+/// solves here are real ones, cut to 3 steps a segment while the Jacobian's tolerance is armed.
 #[test]
-fn a_truncated_but_finite_tight_jacobian_is_redone() {
+fn a_truncated_tight_jacobian_is_redone() {
     let model = chain_model();
     let spec = model.ode_spec.as_ref().unwrap();
     let fit_reltol = spec.effective_solver_opts().reltol;
@@ -413,8 +412,8 @@ fn a_truncated_but_finite_tight_jacobian_is_redone() {
         m
     });
     let truncated = tight_pass.expect("the tight pass ran");
-    assert!(truncated.iter().all(|v| v.is_finite()), "this fixture needs a finite truncated pass");
-    assert_ne!(h, truncated, "the truncated pass must not be returned");
+    assert!(truncated.iter().any(|v| v.is_nan()), "this fixture needs a truncated pass");
+    assert!(h.iter().all(|v| v.is_finite()), "the truncated pass must not be returned");
 }
 
 /// A chain model pinned where its fit-tolerance solves fit the step budget and the Jacobian's

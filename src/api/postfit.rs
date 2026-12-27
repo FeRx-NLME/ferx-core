@@ -4124,6 +4124,44 @@ impl SolverStatsPhase {
 /// say) would otherwise promote this note to a `Warning`.
 const ODE_SOLVER_INFO_TOKEN: &str = "W_ODE_SOLVER_ESCALATION_NOTE";
 
+/// The fit's count of solves that stopped short of their last requested time, or `None` when
+/// every solve finished: `during` over the whole run up to the post-fit pass (the starts, the
+/// searches, the samplers, the covariance step), and those of `at_estimates`, that pass's own.
+///
+/// The post-fit counters cannot tell the first half: such a solve makes its point unusable, so
+/// a fit passes through it and ends where every solve finishes, having been turned away from
+/// points that may be good ones. Divergences are not counted, on either side: no step budget
+/// repairs them, and `W_ODE_SOLVER_DIAGNOSTICS` reports the ones at the estimates.
+pub(crate) fn unfinished_solves_warning(
+    during: usize, at_estimates: &crate::ode::OdeSolverStats, max_steps: usize,
+) -> Option<(String, WarningEntry)> {
+    let at = at_estimates.stopped_short_segments();
+    if during == 0 && at == 0 {
+        return None;
+    }
+    let consequence = if at == 0 {
+        "Every solve at the final estimates finished, but the fit was kept away from the \
+         parameter values where one did not"
+    } else {
+        "The subjects they belong to have NaN predictions and no usable objective at the final \
+         estimates"
+    };
+    let msg = format!(
+        "W_ODE_SOLVE_UNFINISHED: {during} ODE solve(s) during the fit and {at} at the final \
+         estimates stopped before their last requested time, most often because they used up \
+         ode_max_steps ({max_steps}). The times a solve did not reach are NaN, so the point it \
+         was made at is rejected, not scored. {consequence}. Raise ode_max_steps, or name a \
+         stiff ode_method (rodas5p, rodas4, rosenbrock23)."
+    );
+    let details = serde_json::json!({
+        "unfinished_during_fit": during,
+        "unfinished_at_estimates": at,
+        "ode_max_steps": max_steps,
+    });
+    let entry = warning_entry(WarningCode::OdeSolver, msg.clone(), Some(details));
+    Some((msg, entry))
+}
+
 /// Whether a fit integrates an `[odes]` system at all — and therefore whether the post-fit
 /// pass has any solver statistics to collect.
 ///
@@ -4448,8 +4486,8 @@ pub(crate) fn with_solver_stats<T>(
 ///   fallback also failed, a segment ended before its requested horizon, a segment was cut
 ///   short by `ode_stiff_abort_after`, or a walk was abandoned before integrating because its
 ///   timeline could not be ordered (#1234). Each means part of some subject's trajectory was
-///   freeze-padded, re-solved, or — in the last case — never produced at all, i.e. the
-///   integration was not clean.
+///   stepped over the tolerance, re-solved, or never produced, i.e. the integration was not
+///   clean.
 /// * **Info** — `auto` escalated and everything worked. Routine on a stiff model (the TMDD
 ///   `cr` testdata escalates 240 of 580 segments) and not a problem, but it *is* a decision
 ///   the user never asked for and could not otherwise see.
@@ -4472,10 +4510,10 @@ pub(crate) fn ode_solver_diagnostics_warning(
     stats: &crate::ode::OdeSolverStats, options: &FitOptions, phase: SolverStatsPhase,
 ) -> Option<(String, WarningEntry)> {
     // Clamps taken inside escalations the guard discarded describe a trajectory nobody
-    // received — the explicit re-solve replaced it — so they must not drive the freeze-padding
+    // received — the explicit re-solve replaced it — so they must not drive the clamp
     // clause below. They are reported through `auto_stiff_rejected` instead. A stall *is* the
     // rejection trigger, so without this subtraction every rejected escalation would be told
-    // its predictions were padded when the guard had just repaired them.
+    // its predictions were inaccurate when the guard had just repaired them.
     let clamped = stats.kept_clamped_steps();
     let rejected = stats.auto_stiff_rejected;
     // The rejections only a dual solve could have taken (#1204): never set by `fit_inner`,
@@ -4499,11 +4537,16 @@ pub(crate) fn ode_solver_diagnostics_warning(
     // overlap is described in the wording below.)
     // Segments that stopped because a state went non-finite (#1539). Counted by the solver on
     // returned results only (a discarded escalation's are zeroed), disjoint from `aborted`, and a
-    // subset of `unfinished_kept` — so it comes out of the remainder too. Their tails are `NaN`,
-    // not freeze-padded, which is the whole reason they get a clause of their own.
+    // subset of `unfinished_kept` — so it comes out of the remainder too. No solver setting
+    // repairs one, which is why they get a clause of their own.
     let diverged = stats.diverged_segments;
-    let unfinished_other = unfinished_kept.saturating_sub(aborted).saturating_sub(diverged);
-    // Every damaged result is a divergence: no finite unfinished or aborted segment, and every
+    // Handed a non-finite state, so never started: the segments after one of the stops above,
+    // which that stop's clause already covers, or a subject whose state was non-finite before
+    // any solve (a dose or an initial condition), which only this count shows.
+    let entered = stats.entered_non_finite_segments;
+    let unfinished_other = stats.stopped_short_segments().saturating_sub(aborted);
+    let never_started = if diverged + unfinished_other + aborted == 0 { entered } else { 0 };
+    // Every damaged result is non-finite by the model's doing: no finite unfinished or aborted segment, and every
     // discarded escalation's explicit re-solve failed too (so none was repaired by the
     // fallback, which is the case the `rodas5p` advice is about). Then no `ode_method` or
     // tolerance advice is true — no stepper integrates `x → ∞` — and the clauses that carry it
@@ -4512,8 +4555,10 @@ pub(crate) fn ode_solver_diagnostics_warning(
     // A jet rejection (`rejected_jets`) is deliberately not a conjunct: its own clause already
     // says a different `ode_method` will not help, so keeping the knob advice beside it would
     // only restore a contradiction (#1577 review, row 1).
-    let only_diverged =
-        diverged > 0 && unfinished_other == 0 && aborted == 0 && rejected == fallback_failed;
+    let only_diverged = diverged + never_started > 0
+        && unfinished_other == 0
+        && aborted == 0
+        && rejected == fallback_failed;
     // Walks abandoned before a driver was ever called, because the timeline could not be
     // ordered (#1189, counted since #1234). Disjoint from every counter above by construction:
     // those all describe a segment that *started*, and here none did — which is exactly why it
@@ -4588,6 +4633,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
         "stiff_aborted_segments": aborted,
         "abandoned_non_finite_timeline": abandoned,
         "diverged_segments": diverged,
+        "entered_non_finite_segments": entered,
     }));
 
     if !unclean {
@@ -4601,7 +4647,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
              on a model that is not stiff. To skip the probe, name the stiff method \
              (ode_method = {stiff}, the one auto escalated to), which then runs every segment. \
              Pin {explicit} only if those segments are not stiff: on a stiff system it can \
-             exhaust its step budget, freeze-pad them and return {wrong}, which \
+             exhaust its step budget and leave them unfinished, or return {wrong}, which \
              W_ODE_SOLVER_DIAGNOSTICS reports. \
              Compare the results against a stiff method before keeping it.",
             explicit = crate::ode::OdeMethod::EXPLICIT_FALLBACK.as_str(),
@@ -4626,9 +4672,7 @@ pub(crate) fn ode_solver_diagnostics_warning(
     }
 
     let mut parts: Vec<String> = Vec::new();
-    // The two clauses that report predictions which are `NaN` rather than merely inaccurate
-    // come first: every other outcome returns a finite trajectory that was freeze-padded or
-    // re-solved. A diverged segment (#1539) returns an integrated prefix and a `NaN` tail.
+    // A segment that stopped short returns an integrated prefix and a `NaN` tail.
     if diverged > 0 {
         parts.push(format!(
             "{diverged} returned segment(s) had a state become non-finite — the [odes] \
@@ -4636,6 +4680,13 @@ pub(crate) fn ode_solver_diagnostics_warning(
              than an integrated value. The NaN covers every state of the segment, not only the \
              one that diverged: the states are integrated together, so none of them was \
              integrated past that point"
+        ));
+    }
+    if never_started > 0 {
+        parts.push(format!(
+            "{never_started} segment(s) were handed a state that was already non-finite, so \
+             nothing was integrated and every output time in them is NaN. Check the doses, the \
+             [initial_conditions] and any bioavailability that feeds them"
         ));
     }
     // An abandoned walk returns no trajectory at all.
@@ -4654,15 +4705,12 @@ pub(crate) fn ode_solver_diagnostics_warning(
         ));
     }
     if clamped > 0 {
-        // When every damaged segment diverged, the one this clause would call freeze-padded
-        // is `NaN`-padded instead, and the "stability-limited" reading is the stepper chasing
-        // a non-finite error norm down to `min_dt` — so only the mechanism is stated.
+        // When every damaged segment diverged, the "stability-limited" reading is the stepper
+        // chasing a non-finite error norm down to `min_dt` — so only the mechanism is stated.
         let reading = if only_diverged {
             ""
         } else {
-            ", so those segments are stability-limited rather than accuracy-limited, and any \
-             output times left in a segment the solver could not finish are freeze-padded with \
-             the last state (finite, but not integrated)"
+            ", so those segments are stability-limited rather than accuracy-limited"
         };
         parts.push(format!(
             "{clamped} step(s) clamped at the minimum step size — the local-error test failed \
@@ -4756,17 +4804,16 @@ pub(crate) fn ode_solver_diagnostics_warning(
     }
     if unfinished_other > 0 {
         parts.push(format!(
-            "{unfinished_other} returned segment(s) stopped before their requested end time and \
-             freeze-padded the remaining output times with the last state — they exhausted \
-             ode_max_steps, or could not form a step at the minimum step size; segments \
-             abandoned by ode_stiff_abort_after are counted in their own clause instead of \
-             this one"
+            "{unfinished_other} returned segment(s) stopped before their requested end time, so \
+             every output time after that point is NaN — they exhausted ode_max_steps, or could \
+             not form a step at the minimum step size; segments abandoned by \
+             ode_stiff_abort_after are counted in their own clause instead of this one"
         ));
     }
     if aborted > 0 {
         parts.push(format!(
             "{aborted} segment(s) were abandoned early by ode_stiff_abort_after{budget}, which \
-             bounds their cost and freeze-pads their tails",
+             bounds their cost and leaves their remaining output times NaN",
             budget = options.ode_stiff_abort_after.map(|b| format!(" = {b}")).unwrap_or_default(),
         ));
     }
@@ -4790,9 +4837,8 @@ pub(crate) fn ode_solver_diagnostics_warning(
     let knob_advice_applies =
         clamped > 0 || rejected > 0 || fallback_failed > 0 || unfinished_kept > 0 || aborted > 0;
     let solver_knob_advice = if knob_advice_applies && !only_diverged {
-        " For the segments that did integrate, consider a different ode_method, a looser \
-         ode_reltol / ode_abstol, or checking the parameter estimates that produce these \
-         dynamics."
+        " Consider a different ode_method, a larger ode_max_steps, a looser ode_reltol / \
+         ode_abstol, or checking the parameter estimates that produce these dynamics."
     } else {
         ""
     };

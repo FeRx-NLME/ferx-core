@@ -8771,9 +8771,8 @@ fn fd_jacobian_ode_override(
 /// one subject's work, on one worker.
 ///
 /// A tighter solve can fail where the fit's own does not, and a failed one need not look
-/// failed: a segment that runs out of `ode_max_steps` or `ode_stiff_abort_after` is padded with
-/// its last state, and a step force-accepted at `min_dt` finishes the segment over the error
-/// test, so either way the difference stays finite without meeting the tolerance. So the pass
+/// failed: a step force-accepted at `min_dt` finishes the segment over the error test, so the
+/// difference stays finite without meeting the tolerance. So the pass
 /// is accepted only if it is finite and the trajectories it **kept** have no unfinished segment
 /// and no clamped step. An `auto` attempt the guard discarded and re-solved cleanly does not
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and

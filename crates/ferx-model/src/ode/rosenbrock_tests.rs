@@ -526,8 +526,7 @@ fn binding_rhs(u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]) {
 
 /// On the stiff system the Rosenbrock methods finish inside a normal step budget and agree
 /// with a brute-force RK45 reference, while RK45 at the same budget cannot even reach the
-/// end of the span — the failure mode is silent (the tail is freeze-padded), which is
-/// exactly why a stiff option had to exist.
+/// end of the span, which is exactly why a stiff option had to exist.
 #[test]
 fn rosenbrock_solves_a_stiff_binding_system_that_exhausts_rk45() {
     let saveat = vec![1.0, 6.0, 24.0];
@@ -574,12 +573,7 @@ fn rosenbrock_solves_a_stiff_binding_system_that_exhausts_rk45() {
         rk_stats.attempted_steps, 10_000,
         "RK45 was expected to exhaust its step budget on this stiff system"
     );
-    let rk_final_err = (rk[2].u[1] - reference[2].u[1]).abs() / reference[2].u[1].abs();
-    assert!(
-        rk_final_err > 1e-3,
-        "RK45 unexpectedly landed within 0.1% at t=24 ({rk_final_err:.2e}) — the stiffness \
-         premise of this test no longer holds"
-    );
+    assert!(rk[2].u.iter().all(|v| v.is_nan()), "and so to have no value at t=24: {:?}", rk[2]);
 
     for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
         let mut stats = OdeSolverStats::default();
@@ -788,7 +782,7 @@ fn dual_dense_path_interpolates_values_and_derivatives() {
 // ---------------------------------------------------------------------------------------
 
 /// A right-hand side that goes non-finite makes the Jacobian — and therefore `W` — singular.
-/// The stepper must give up and freeze-pad the remaining save points rather than spin to the
+/// The stepper must give up on the remaining save points rather than spin to the
 /// step budget or advance on a garbage stage solve. Mirrors RK45's divergence break.
 #[test]
 fn non_finite_rhs_terminates_and_pads_the_tail() {
@@ -817,30 +811,73 @@ fn non_finite_rhs_terminates_and_pads_the_tail() {
     }
 }
 
-/// A solve that stops for a finite reason (the step budget) pads the `saveat` times it did not
-/// reach with the last state, one entry per component. With no `interp_at` times (every
-/// `solve_ode` caller) the tail is built because `saveat` is pending, whatever `interp_at`
-/// says. Mutation: `&&` → `||` in the tail's emptiness test in `integrate_dense_g` (`save_idx
-/// >= saveat.len() && interp_idx >= interp_at.len()`) → the padded points have no state and the
-/// length row fails.
+/// A solve that runs out of steps, by every method, on values and on duals: the times it reached
+/// keep the bits of the solve given enough steps, and every one it did not is `NaN` in each
+/// component, value and jets, in the `saveat` list and the `interp_at` one. `auto` is counted
+/// once, for the solve it returns. Mutations: the tail `u.clone()` again, for a finite stop or
+/// for one list only; `T::from_f64(NaN)` (zero jets); `&&` → `||` in the tail's emptiness test
+/// (no state in the tail); the run's count taken for the attempt too.
 #[test]
-fn a_step_budget_stop_pads_the_unreached_saveat_times_with_the_last_state() {
-    let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -u[0];
-    let saveat = [0.5, 1000.0, 2000.0];
-    let got = solve_ode(
-        &rhs,
-        &[1.0],
-        (0.0, 2000.0),
-        &[],
-        &saveat,
-        &OdeSolverOptions { max_steps: 3, ..Default::default() },
-    );
-    assert_eq!(got.len(), saveat.len());
-    for p in &got {
-        assert_eq!(p.u.len(), 1, "t = {}: one entry per component", p.t);
-        assert!(p.u[0].is_finite(), "t = {}: {}", p.t, p.u[0]);
+fn a_solve_out_of_steps_is_nan_at_every_time_it_did_not_reach() {
+    use super::super::solver::{solve_ode_g_dense, unfinished_solves_of_run};
+    use crate::sens::dual2::Dual2;
+    use crate::sens::num::PkNum;
+    fn solve<T: PkNum>(k: T, method: OdeMethod, max_steps: usize) -> (Vec<Vec<T>>, OdeSolverStats) {
+        // A rotation (no method outgrows it) beside a decay.
+        let rhs = |u: &[T], p: &[T], _t: f64, du: &mut [T]| {
+            du[0] = u[1] * p[0];
+            du[1] = -(u[0] * p[0]);
+            du[2] = -(u[2] * p[0]);
+        };
+        let u0 = [1.0, 0.0, 1.0].map(T::from_f64);
+        let opts = OdeSolverOptions { method, max_steps, ..Default::default() };
+        let mut st = OdeSolverStats::default();
+        let (hard, soft) = solve_ode_g_dense(
+            &rhs,
+            &u0,
+            (0.0, 40.0),
+            &[k],
+            &[0.05, 30.0, 40.0],
+            &[0.03, 20.0],
+            &opts,
+            Some(&mut st),
+        );
+        (hard.into_iter().chain(soft).map(|p| p.u).collect(), st)
     }
-    assert_eq!(got[1].u[0], got[2].u[0], "the unreached times carry the same last state");
+    let _run = crate::dosing::run_scope();
+    for method in [
+        OdeMethod::Rk45,
+        OdeMethod::Vern7,
+        OdeMethod::Rosenbrock23,
+        OdeMethod::Rodas4,
+        OdeMethod::Rodas5P,
+        OdeMethod::Auto,
+    ] {
+        let before = unfinished_solves_of_run();
+        let (full, st) = solve(Dual2::<1>::var(10.0, 0), method, 1_000_000);
+        assert_eq!(st.unfinished_segments, 0, "{method:?}: the control finishes");
+        assert!(full.iter().flatten().all(|v| v.value.is_finite() && v.hess[0][0].is_finite()));
+        assert_eq!(unfinished_solves_of_run(), before, "{method:?}: nothing to count");
+        let (short, st) = solve(Dual2::<1>::var(10.0, 0), method, 40);
+        assert_eq!(st.stopped_short_segments(), 1, "{method:?}: {st:?}");
+        assert_eq!(unfinished_solves_of_run(), before + 1, "{method:?}: one solve, one count");
+        let (plain, _) = solve(10.0f64, method, 40);
+        for (i, (s, f)) in short.iter().zip(&full).enumerate() {
+            assert_eq!(s.len(), 3, "{method:?}, point {i}: a state per component");
+            for ((s, f), p) in s.iter().zip(f).zip(&plain[i]) {
+                let (s, f) =
+                    ([s.value, s.grad[0], s.hess[0][0]], [f.value, f.grad[0], f.hess[0][0]]);
+                if [0, 3].contains(&i) {
+                    assert_eq!(s.map(f64::to_bits), f.map(f64::to_bits), "{method:?}, point {i}");
+                    // Measured: 4.2e-12 (`rosenbrock23`), the dual's Jacobian rounding.
+                    assert_relative_eq!(*p, s[0], max_relative = 1e-10);
+                } else {
+                    assert!(s.iter().all(|x| x.is_nan()), "{method:?}, point {i}: {s:?}");
+                    assert!(p.is_nan(), "{method:?}, point {i}: {p}");
+                }
+            }
+        }
+    }
 }
 
 /// A zero-state system is a degenerate but reachable configuration (a model whose ODE block
@@ -968,10 +1005,8 @@ fn nan_rhs(_u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]) {
 /// A Rosenbrock integration that stalls — `W` unusable even at `min_dt` — must say so in
 /// [`OdeSolverStats::min_step_clamped_steps`].
 ///
-/// This is the failure mode with no other tell. The driver stops and freeze-pads the
-/// remaining `saveat` points with the last state, so the returned trajectory is finite,
-/// positive and entirely plausible; the stats block is the only place the stall is visible,
-/// and `min_step_clamped_steps` is the counter the `ode_method` docs send users to. Counting
+/// The driver stops and the remaining `saveat` points are `NaN`; the stats block is where the
+/// reason is visible, and `min_step_clamped_steps` is the counter the `ode_method` docs send users to. Counting
 /// the stall as a plain rejection (as it once was) left a stalled run presenting the same
 /// clean `min_step_clamped_steps == 0` a healthy one does.
 #[test]
@@ -989,11 +1024,10 @@ fn a_stalled_rosenbrock_step_reports_a_min_step_clamp() {
             Some(&mut stats),
         );
 
-        // The tail is padded, not dropped — which is exactly why the stats have to speak.
         assert_eq!(got.len(), saveat.len(), "[{method:?}] saveat count");
         assert!(
             stats.min_step_clamped_steps > 0,
-            "[{method:?}] a stall that freeze-pads the tail must be visible in \
+            "[{method:?}] a stall must be visible in \
              min_step_clamped_steps, got {stats:?}"
         );
     }

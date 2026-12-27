@@ -4475,14 +4475,14 @@ fn from_spec_runs_the_shipped_tdm_example() {
 // ── diagnostics on the adaptive path (#1280 / #1304) ─────────────────────────
 
 /// `[fit_options] ode_max_steps` starved to a handful of steps, so the driver's segments give
-/// up and freeze-pad their tails. Same structural model as `ODE_NO_IIV`.
+/// up. Same structural model as `ODE_NO_IIV`.
 const ODE_STARVED_BUDGET: &str = crate::test_models::ODE_4;
 
 /// `simulate_adaptive` opens a `SolverStatsScope`, so its runs carry the ODE-solver
 /// diagnostics (#1304 item 2) and the model/data bundle (#1280).
 ///
 /// This is the entry point where a silent solver diagnostic matters most: the controller reads
-/// the simulated state to pick the next dose, so a freeze-padded segment does not merely
+/// the simulated state to pick the next dose, so an inaccurate segment does not merely
 /// mis-plot — it feeds the wrong signal into the next decision and the realized ledger
 /// inherits it. Before this, `ode_predictions_adaptive_impl` and `adaptive_frozen_replay_tv`
 /// recorded into an inactive sink on every path a user could take.
@@ -4494,15 +4494,17 @@ const ODE_STARVED_BUDGET: &str = crate::test_models::ODE_4;
 /// The straddle is the second arm: the identical call on the same model with an ordinary
 /// budget must come back silent, so the assertion is about the starved solve and not about a
 /// message the function always emits.
+///
+/// A decision after the budget ran out has no state to read: the run is refused there, and the
+/// error names the budget.
 #[test]
 fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
-    let decisions = vec![0.0, 24.0];
     let obs = vec![6.0, 30.0, 54.0];
     let pop = population(vec![subj("1", obs.clone(), vec![])]);
-    let opts = AdaptiveSimulateOptions {
+    let mut opts = AdaptiveSimulateOptions {
         seed: Some(1),
-        decision_times: decisions.clone(),
-        // The frozen-replay verifier compares two freeze-padded trajectories on the starved
+        decision_times: vec![0.0],
+        // The frozen-replay verifier compares two unfinished trajectories on the starved
         // model; it is not what is under test here and its outcome is not the assertion.
         verify: false,
         ..Default::default()
@@ -4534,6 +4536,11 @@ fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
         "and a clean one must carry no solver diagnostic: {:?}",
         clean.warnings
     );
+    opts.decision_times = vec![0.0, 24.0];
+    let err = simulate_adaptive(&starved, &pop, &starved.default_params, 1, fixed_bolus, &opts)
+        .expect_err("no state to decide on at t=24");
+    let err = err.to_string();
+    assert!(err.contains("t=24") && err.contains("ode_max_steps"), "{err}");
     // The steady-state non-convergence note is excluded: it comes from a process-global sink
     // this driver drains (#1652), and lib-binary writers take no guard (#1289), so a concurrent
     // test capping an equilibration can land it here. Its absence is pinned under a binary-local

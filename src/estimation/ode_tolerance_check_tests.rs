@@ -409,7 +409,7 @@ fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable()
     assert_eq!(crate::types::classify_warning(&bad).severity, WarningSeverity::Warning);
     // The unreliable wording prescribes no solver knob: the failure may be a diverged segment
     // or an abandoned timeline, which no ode_method or step budget repairs (#3154 review).
-    for knob in ["rodas5p", "ode_max_steps", "freeze-padded"] {
+    for knob in ["rodas5p", "ode_max_steps", "NaN"] {
         assert!(!bad.contains(knob), "{knob:?} in {bad}");
     }
 
@@ -543,7 +543,7 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(!msg.contains("not reliable"), "{msg}");
 
     // The other side of the pair: at 1e-9 the fit-side re-solve clamps too, so the published
-    // objective rests on freeze-padded trajectories and must not be called unaffected (#3154).
+    // objective rests on inaccurate trajectories and must not be called unaffected (#3154).
     let r = evaluate(&prep, 1e-9);
     let msg = r
         .warnings

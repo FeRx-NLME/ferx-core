@@ -1094,6 +1094,10 @@ pub fn ode_cumhaz_hazard(
     let dose_lagtimes =
         crate::ode::predictions::dose_lagtimes_reading(subject, ode, pk.dose_reads());
     for (i, &t) in times.iter().enumerate() {
+        // As `shared_tte_curves`: a hazard expression can floor a `NaN` state to a finite rate.
+        if states[i].iter().any(|x| !x.is_finite()) {
+            continue;
+        }
         cum[i] = states[i][chz_state];
         let rhs_params = crate::ode::predictions::rhs_ext_params_at(
             ode,

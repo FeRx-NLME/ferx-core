@@ -13,14 +13,14 @@
 //!   `simulate_with_options_diag()` returned its rows with `warnings == []`.
 //! * **#1304 / the residual of #959.** On a stiff two-state model at `ode_max_steps = 500`,
 //!   `predict()` returned `49.98522138377198` at **t = 0.5, 2, 8 and 24** — four identical
-//!   numbers to 17 figures on a decaying curve, which is the #959 freeze-pad signature — and
+//!   numbers to 17 figures on a decaying curve, the last state served as a solution (#959) — and
 //!   `simulate_with_options_diag()` again returned `warnings == []`. Nothing on either path
 //!   distinguished those rows from a healthy solve.
 //!
 //! After this change the same two calls carry
 //! `W_STEADY_STATE_ABSOLUTE_TIME` + `W_ODE_SOLVER_DIAGNOSTICS`, and the stiff one carries
-//! `"2 returned segment(s) stopped before their requested end time and freeze-padded the
-//! remaining output times with the last state"`.
+//! `"2 returned segment(s) stopped before their requested end time"`. The rows past the stop
+//! are `NaN` since.
 //!
 //! # Tiering
 //!
@@ -126,7 +126,8 @@ fn without_ss_sink_note(warnings: &[String]) -> Vec<&String> {
 
 const SS_II: &str = "SS=1 doses with missing or non-positive II";
 const SOLVER: &str = "W_ODE_SOLVER_DIAGNOSTICS";
-const FREEZE_PAD: &str = "stopped before their requested end time and freeze-padded";
+const STOPPED_SHORT: &str =
+    "stopped before their requested end time, so every output time after that point is NaN";
 
 // ── #1280: the model/data bundle reaches the non-fit entry points ────────────
 
@@ -263,7 +264,7 @@ fn predict_returns_exactly_the_diag_forms_rows() {
 
 // ── #1304: the ODE solver diagnostics reach the non-fit entry points ─────────
 
-/// The #959 residual, on `predict()`: a budget-starved segment freeze-pads its tail and the
+/// The #959 residual, on `predict()`: a budget-starved segment has a `NaN` tail and the
 /// call now says so.
 ///
 /// Regression this catches: no `SolverStatsScope` open around the prediction pass, which is
@@ -271,27 +272,28 @@ fn predict_returns_exactly_the_diag_forms_rows() {
 /// unconditionally, and this test and its two siblings below fail while every model/data test
 /// above stays green.
 ///
-/// The assertion is on the **freeze-pad clause**, not merely on the token: a message that
+/// The assertion is on the **stopped-short clause**, not merely on the token: a message that
 /// fired for some other reason (a clamped step, an escalation note) would satisfy a
-/// token-only check while saying nothing about the padded rows that are the defect.
+/// token-only check while saying nothing about the rows it did not integrate.
 #[test]
-fn predict_reports_a_freeze_padded_segment_instead_of_serving_it_silently() {
+fn predict_reports_an_unfinished_segment_and_serves_its_tail_as_nan() {
     // 20 steps is nowhere near enough for this exchange rate, so the segment gives up almost
     // immediately — the diagnostic without the grind.
     let m = ode_model(1e5, 20);
     let out = predict_diag(&m, &pop(2), &m.default_params).unwrap();
     assert!(
-        has(&out.warnings, SOLVER) && has(&out.warnings, FREEZE_PAD),
-        "a segment that stopped early and padded its tail must be named: {:?}",
+        has(&out.warnings, SOLVER) && has(&out.warnings, STOPPED_SHORT),
+        "a segment that stopped early must be named: {:?}",
         out.warnings
     );
+    assert!(out.results.iter().all(|r| r.pred.is_nan()), "20 steps reach no row");
     // The straddle. Same model source, same population, same code path — only the budget and
     // the stiffness differ, and a solve that finishes must say nothing. Under the old behaviour
     // *both* sides were silent, so this pair is what makes the assertion above a test of the
     // scope rather than of a constant.
     //
     // Each arm runs at **its own** `default_params`. Handing the clean model the starved one's
-    // θ (`KFAST = 1e5`) put the stiffness back and made this arm report two padded segments of
+    // θ (`KFAST = 1e5`) put the stiffness back and made this arm report two unfinished segments of
     // its own — a straddle that does not straddle, caught here rather than shipped.
     let clean_m = ode_model(1.0, 10_000);
     let clean = predict_diag(&clean_m, &pop(2), &clean_m.default_params).unwrap();
@@ -310,13 +312,13 @@ fn predict_reports_a_freeze_padded_segment_instead_of_serving_it_silently() {
 /// Deleting `with_solver_stats` from `simulate_with_options_diag` leaves the `predict` test
 /// green and fails this one.
 #[test]
-fn simulate_reports_a_freeze_padded_segment_instead_of_serving_it_silently() {
+fn simulate_reports_an_unfinished_segment_and_serves_its_tail_as_nan() {
     let opts = SimulateOptions { seed: Some(3), ..Default::default() };
     let m = ode_model(1e5, 20);
     let out = simulate_with_options_diag(&m, &pop(2), &m.default_params, 1, &opts).expect("sim");
     assert!(
-        has(&out.warnings, SOLVER) && has(&out.warnings, FREEZE_PAD),
-        "simulate must name a freeze-padded segment: {:?}",
+        has(&out.warnings, SOLVER) && has(&out.warnings, STOPPED_SHORT),
+        "simulate must name an unfinished segment: {:?}",
         out.warnings
     );
     let clean_m = ode_model(1.0, 10_000);
@@ -334,14 +336,14 @@ fn simulate_reports_a_freeze_padded_segment_instead_of_serving_it_silently() {
 /// under-counts.
 ///
 /// Asserted as a **ratio against the single-subject count**, because the absolute step counts
-/// are stepper-dependent. One subject produces `n` padded segments; sixteen identical subjects
+/// are stepper-dependent. One subject produces `n` unfinished segments; sixteen identical subjects
 /// must produce `16n`, and a hoisted scope would produce far fewer.
 #[test]
 fn predicts_solver_counters_cover_every_subject_not_just_the_calling_threads() {
     let m = ode_model(1e5, 20);
     let one = predict_diag(&m, &pop(1), &m.default_params).unwrap();
     let many = predict_diag(&m, &pop(16), &m.default_params).unwrap();
-    let n_one = segment_count(&one.warnings).expect("one subject must report padded segments");
+    let n_one = segment_count(&one.warnings).expect("one subject must report unfinished segments");
     let n_many = segment_count(&many.warnings).expect("sixteen subjects must report them too");
     assert_eq!(
         n_many,
@@ -353,8 +355,8 @@ fn predicts_solver_counters_cover_every_subject_not_just_the_calling_threads() {
 
 /// The `N` from `"N returned segment(s) stopped before their requested end time"`.
 fn segment_count(warnings: &[String]) -> Option<usize> {
-    let w = warnings.iter().find(|w| w.contains(FREEZE_PAD))?;
-    let head = &w[..w.find(FREEZE_PAD)?];
+    let w = warnings.iter().find(|w| w.contains(STOPPED_SHORT))?;
+    let head = &w[..w.find(STOPPED_SHORT)?];
     head.rsplit(|c: char| !c.is_ascii_digit()).find(|s| !s.is_empty())?.parse().ok()
 }
 
@@ -496,8 +498,8 @@ fn simulate_adaptive_reports_both_halves_of_the_bundle() {
     };
     let opts = AdaptiveSimulateOptions {
         seed: Some(1),
-        decision_times: vec![0.0, 24.0],
-        // The frozen-replay verifier compares two freeze-padded trajectories here; it is not
+        decision_times: vec![0.0],
+        // The frozen-replay verifier compares two unfinished trajectories here; it is not
         // what is under test and its outcome is not the assertion.
         verify: false,
         ..Default::default()
@@ -849,7 +851,8 @@ fn the_escalation_note_does_not_offer_rk45_as_a_safe_pin() {
                 ", which then runs every segment",
                 "can be wrong on a model that is not stiff",
                 "Pin rk45 only if those segments are not stiff",
-                format!("can exhaust its step budget, freeze-pad them and return {wrong}").as_str(),
+                format!("can exhaust its step budget and leave them unfinished, or return {wrong}")
+                    .as_str(),
                 "W_ODE_SOLVER_DIAGNOSTICS",
                 "Compare the results against a stiff method",
             ] {
@@ -1489,7 +1492,7 @@ fn divergent_x_pop() -> Population {
 ///
 /// Engine: `predict_diag` → `ode_predictions` → `integrate_dense_g`, `T = f64`. Mutations that
 /// redden it: revert the tail pad (the `is_nan` legs); drop the diverged clause, or any one of
-/// its sentences (the clause legs); keep the knob / `rodas5p` / freeze-pad wording when every
+/// its sentences (the clause legs); keep the knob / `rodas5p` wording when every
 /// damaged segment diverged (the negative legs).
 #[test]
 fn predict_serves_nan_past_a_diverged_state_and_says_so() {
@@ -1541,10 +1544,10 @@ pub(super) const DIVERGED_CLAUSE_SENTENCES: [&str; 8] = [
 
 /// The solver advice that is false for a segment whose state went non-finite.
 pub(super) const ADVICE_A_DIVERGENCE_MUST_NOT_GET: [&str; 6] = [
-    "consider a different ode_method",
+    "onsider a different ode_method",
     "rodas5p",
     "the stiff method it picked could not integrate",
     "which auto fell back to",
-    "freeze-padded with the last state",
+    "larger ode_max_steps",
     "stability-limited",
 ];

@@ -1219,6 +1219,12 @@ pub fn run_vi(
         &eta_means,
         &kappa_means,
     );
+    // `ofv` is `NaN` here by design, so the gate on it below is not asked: the bound is what
+    // was minimised, and one held at the failed-subject value is flat, which reads as settled.
+    warnings.extend(crate::estimation::outer_optimizer::gate_converged_on_objective(
+        &mut converged,
+        2.0 * final_eval.neg_elbo,
+    ));
     let bad_basin_stop = if let Some(warning) = bad_basin_warning(&mut converged, &tightness) {
         warnings.push(warning);
         true

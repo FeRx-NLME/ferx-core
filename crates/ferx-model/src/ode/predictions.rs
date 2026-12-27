@@ -3373,12 +3373,22 @@ impl OdeReadout {
 /// `OdeReadout::PerCmt` is in use; the simpler variants ignore it. `time` is the
 /// observation time a `TIME`-referencing Form C readout resolves against (#1028)
 /// — see `OdeReadout::eval`.
+///
+/// A state the solve did not reach is `NaN` in every component (`integrate_dense_g`), and so is
+/// its readout. The expression is not asked: its `log` and `sqrt` floor a `NaN` operand and its
+/// comparisons answer one way on it, so `log(central / V)` would read a failed solve as
+/// `log(1e-30)`, a finite prediction.
 #[inline]
 pub fn read_observable(
     ode: &OdeSpec, u: &[f64], pk_params_flat: &[f64], theta: &[f64], eta: &[f64],
     covariates: &HashMap<String, f64>, obs_cmt: usize, time: f64,
 ) -> f64 {
-    ode.readout.eval(u, pk_params_flat, theta, eta, covariates, obs_cmt, time)
+    match ode.readout {
+        OdeReadout::Single(_) | OdeReadout::PerCmt(_) if u.first().is_some_and(|x| x.is_nan()) => {
+            f64::NAN
+        }
+        _ => ode.readout.eval(u, pk_params_flat, theta, eta, covariates, obs_cmt, time),
+    }
 }
 
 /// Record `read_observable` into `predictions[obs_idx]` for every observation
@@ -6863,9 +6873,11 @@ pub fn ode_predictions_adaptive_impl(
                         .collect();
                     return Err(AdaptiveDriverError::Runtime(format!(
                         "decision {decision_index} at t={t_start}: the ODE state is non-finite \
-                         ({}), so there is no value to decide on; an init() expression or the \
-                         [odes] right-hand side produced a non-finite value. Check them and the \
-                         parameter values.",
+                         ({}), so there is no value to decide on: an init() expression or the \
+                         [odes] right-hand side produced a non-finite value, or the solver \
+                         ran out of steps before this time. Check them and the parameter values. \
+                         For a solver out of steps, raise ode_max_steps or name a stiff \
+                         ode_method.",
                         names.join(", ")
                     )));
                 }
@@ -7750,8 +7762,9 @@ pub fn verify_adaptive_frozen_replay(
             return Err(format!(
                 "prediction {j} is NaN in both the reactive run and the frozen-schedule \
                  replay, so the replay cannot confirm it. A NaN prediction usually means an \
-                 ODE state became non-finite (the [odes] right-hand side diverged): check the \
-                 right-hand side and the parameter values"
+                 ODE state became non-finite (the [odes] right-hand side diverged) or that the \
+                 solver ran out of ode_max_steps: check the right-hand side, the parameter \
+                 values and the solver settings"
             ));
         }
         let diff = (got - want).abs();

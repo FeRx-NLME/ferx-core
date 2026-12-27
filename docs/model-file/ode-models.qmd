@@ -844,11 +844,8 @@ one whose *coefficients* are arbitrary functions of `θ`, `η`, and covariates.
 ### Stiff systems
 
 An explicit method like RK45 is *stability*-limited on a stiff system: it keeps shrinking
-the step to stay stable, not to meet your tolerance. The symptom is a fit that crawls, or an
-integration that silently exhausts `ode_max_steps` and freeze-pads the remainder of the
-segment. That freeze-pad applies only to a stop on a *finite* state. When a state has gone
-non-finite (the right-hand side diverged), the rest of the segment is `NaN` in **every** state
-instead, since nothing past that point was integrated, and no `ode_method` can fix it (#1539).
+the step to stay stable, not to meet your tolerance. The symptom is a fit that crawls, or a
+solve that [runs out of steps](#unfinished-solves).
 Stiffness in PK/PD models typically comes from a wide separation of time scales:
 
 - fast reversible binding on top of slow elimination (TMDD and quasi-equilibrium models);
@@ -882,6 +879,38 @@ A stiff step is more expensive than an explicit one — it builds the right-hand
 (a forward tangent of the compiled `[odes]` program along each state and the clock) and factorizes an `n × n` matrix once per step —
 so on a non-stiff one- to three-compartment model RK45 remains faster. Switch only when
 stiffness, not accuracy, is what is capping the step size.
+
+### A solve that does not finish {#unfinished-solves}
+
+A solve can stop before the last time it was asked for: it uses up `ode_max_steps`, it cannot form
+a step at the minimum step size, or `ode_stiff_abort_after` ends it. It then counts as failed. The
+times it reached keep their values, and every later time of that subject is `NaN` in **every**
+state, up to the next reset (`EVID=3` or `4`). This holds for every `ode_method`, `auto` and its
+explicit re-solve included, and for the derivatives as for the predictions.
+
+Earlier versions of ferx filled the times that were not reached with the state the solve stopped in. Those
+values were finite and looked like predictions, and they were scored like predictions, so an OFV
+could be wrong by orders of magnitude.
+
+What a failed solve does:
+
+- **During a fit** the parameter values are rejected: the subject's likelihood takes the failure
+  value, and the search or the sampler goes elsewhere. Under quadrature and importance sampling a
+  node or draw whose solve fails has weight zero.
+- **At the starting values** nothing can be scored. The fit ends with `converged: false` and
+  `W_NONFINITE_OBJECTIVE`, or `W_NO_FEASIBLE_EVAL`.
+- **At the final estimates**, in `predict()` and in `simulate()`, the rows are `NaN` and
+  `W_ODE_SOLVER_DIAGNOSTICS` says why.
+- **In a simulation with a dosing controller** the run stops with an error at the first decision
+  that has no state to read.
+
+A fit reports both counts in one line, `W_ODE_SOLVE_UNFINISHED`: the solves that did not finish
+during the whole fit, and those at the final estimates. Raise `ode_max_steps`, or name a stiff
+`ode_method`. When only the first count is not zero the estimates are sound, but the fit was
+kept away from the parameter values that failed, and a better fit may lie there.
+
+When a state has become non-finite because the right-hand side diverged, no solver setting helps.
+That is counted apart, as a diverged segment (#1539).
 
 ### A binding root compiles without cancellation {#stable-quadratic-root}
 
@@ -926,8 +955,8 @@ pin a stepper, name one:
 ```
 
 Pinning `rk45` on a model that is stiff does not skip a cost, it can change the answer: `rk45`
-can exhaust its step budget on the stiff segments and freeze-pad them, and the OFV can then be
-wrong by orders of magnitude (#3154), which `W_ODE_SOLVER_DIAGNOSTICS` reports. The `W_ODE_SOLVER_ESCALATION_NOTE` says how many segments
+can exhaust its step budget on the stiff segments, and the fit then rejects parameter values that
+`auto` can score (#3154), which `W_ODE_SOLVER_DIAGNOSTICS` reports. The `W_ODE_SOLVER_ESCALATION_NOTE` says how many segments
 `auto` escalated; compare the OFV against a stiff method before pinning `rk45`.
 
 Before each integration, ferx builds the Jacobian `J = ∂f/∂u` of your `[odes]` right-hand
@@ -959,8 +988,8 @@ a stiff region of parameter space switches with it.
 Every stiff method in ferx has been measured
 diverging on *some* model where the explicit family stayed clean, and those failures differ
 between methods — so `auto` treats a bad escalation as an expected outcome, not an impossible
-one. If the stiff solve comes back non-finite, **or** clamps at the minimum step (the
-freeze-pad failure described above — finite output, silently wrong), the result is discarded
+one. If the stiff solve comes back non-finite, **or** clamps at the minimum step, **or** stops
+before its end, the result is discarded
 and the segment is re-solved explicitly. When the fallback integrates cleanly, that bounds the
 result to "the explicit answer, at twice the cost" rather than a corrupted objective function.
 If it also fails, `auto_fallback_failed` reports that neither attempt produced a usable
@@ -1037,12 +1066,10 @@ Four more counters close the guard's last ambiguity. Unlike the three above, the
 recorded under *every* `ode_method`, not just `auto` — an `rk45` fit that runs out of steps shows
 them too.
 
-- **unfinished segments** — attempts that stopped before their requested end and freeze-padded
-  the remaining output times with the last state (or `NaN`-padded them, for the diverged
-  subset below).
-- **diverged segments** — the unfinished segments that stopped because a state went non-finite.
-  Their remaining output times are `NaN` in every state, not freeze-padded, including a
-  decoupled observed state that would otherwise have been served frozen at a finite value
+- **unfinished segments** — attempts that stopped before their requested end, so that their
+  remaining output times are `NaN` in every state. The segments after a failed one are counted
+  too, and also apart in `entered_non_finite_segments`: they were handed a `NaN` state and not started.
+- **diverged segments** — the unfinished segments that stopped because a state went non-finite
   (#1539). No solver setting repairs this: check the `[odes]` right-hand side and the
   parameter values. The warning drops its `ode_method` / tolerance advice when every damaged
   segment diverged.
@@ -1117,8 +1144,7 @@ not exist until both drug and target are present. A depot-absorption binding mod
 drug has been absorbed and target has accumulated.
 
 That gap is not merely slow. Integrated explicitly at default tolerances, the same 24-hour
-segment exhausts `ode_max_steps` and comes back with a **median relative error of 143 %** in the
-central compartment, while `rodas4` integrates it to `7e-8` in 79 steps. And it does so
+segment exhausts `ode_max_steps` and has no value at its later times, while `rodas4` integrates it to `7e-8` in 79 steps. And it does so
 *quietly*: the segment produces **zero** minimum-step clamps and a **lower** step-rejection rate
 than the accurate cases, so neither the min-step counter nor a rejection-rate detector can see
 it. A stage-based stability estimate or a fresh Jacobian can.
@@ -1159,7 +1185,7 @@ and not at θ+h, and the two trajectories differ by far more than the solver tol
 start-of-segment probe and the escalation guard have the same property — re-probing adds one
 more decision per segment, the step at which it escalates. Unlike `ode_stiff_abort_after` this is
 still on by default, because on a segment that actually turns stiff the alternative is not a
-slightly different trajectory but a 143 %-wrong one. If a covariance step returns implausible
+slightly different trajectory but a failed solve. If a covariance step returns implausible
 standard errors on a model whose `ode_solver` warning reports mid-segment switches, re-run it
 with `ode_auto_switch = false`, or with a named stiff method (pinned, and so free of both the
 probe and the guard), to see whether the switching is what moved them.
@@ -1189,9 +1215,7 @@ limited. Run your model and look at the solver's step counts:
   A **non-zero min-step count is the one number worth checking after switching, too.** If a
   Rosenbrock method cannot form a step at all at the minimum step size — a singular
   `W = I/(γh) − J`, or one whose solution would be rounding, which a badly scaled or discontinuous right-hand side can produce — the
-  integration stops there and pads the remaining output times with the last state it reached.
-  Those predictions are finite and look perfectly ordinary; the min-step count is the only
-  place that failure is reported.
+  integration stops there and the remaining output times are `NaN`.
 - **Accuracy-limited.** Almost every step is accepted, nothing is min-step clamped, and
   tightening `ode_reltol` is what drives the step count up. A stiff method will not help; what
   helps is a *higher-order* method, or a looser tolerance if the model can afford it.
@@ -1209,7 +1233,7 @@ timeline could not be ordered — and, at `Info` severity, when `auto` escalated
 and everything worked, so an escalation is never invisible. Either way it says how many
 segments changed stepper part-way through, because that changes how the step counts above it
 read: the steps before a switch were taken by a different method than the ones after it. Clamps taken inside an escalation
-the guard *discarded* are reported as part of that rejection rather than as freeze-padding:
+the guard *discarded* are reported as part of that rejection:
 the trajectory they produced was thrown away and re-solved explicitly. A **rejected** escalation is the
 most actionable line ferx prints about the solver: the stiff method could not integrate the
 segment and the `rk45` re-solve did. The warning advises naming `ode_method = rk45` only when
@@ -1280,19 +1304,16 @@ have clamped:
   ode_stiff_abort_after = 25
 ```
 
-It is off by default, and that is deliberate. Aborting freeze-pads the segment's remaining
-output times with the last state, so it trades a slow-but-eventually-integrated segment for a
-padded one — and it does so on **every likelihood evaluation**, not just the final prediction
-pass. That makes the objective *discontinuous* in θ: a segment that clamps `N-1` times at θ and
-`N` times at a perturbed θ comes back truncated at a different place, which is exactly the kind
-of step the outer optimizer's line search and the covariance step's finite-difference Hessian
-cannot cope with. So read a fit whose `ode_solver` warning reports a non-zero abort count as a
+It is off by default, and that is deliberate. Aborting makes the solve a
+[failed one](#unfinished-solves), so it trades a slow-but-eventually-integrated segment for a
+rejected parameter point — and it does so on **every likelihood evaluation**, not just the final prediction
+pass. A segment that clamps `N-1` times at θ and `N` times at a perturbed θ is scored at the first
+and rejected at the second, which the covariance step's finite-difference Hessian cannot cope with. So read a fit whose `ode_solver` warning reports a non-zero abort count as a
 *diagnosis* — "these segments are stability-limited" — and not as an estimate: fix the grinding
 with a stiff method, then turn the budget back off.
 
 (On the time-to-event path, where the integration returns an event time rather than a
-trajectory, an abort is reported as a failed segment instead of being padded — a padded
-crossing would be laundered into the likelihood as though it had been integrated. A step that
+trajectory, an abort is reported as a failed search. A step that
 clamps *and* brackets the crossing still returns its crossing; the budget bounds cost, it does
 not discard an answer the solver already found.)
 
