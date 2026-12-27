@@ -8503,7 +8503,7 @@ pub enum WarningCode {
     /// eval-1 optimizer `Failure` (#826).
     FlatParameter,
     /// An ODE-solver diagnostic from the post-fit pass (#1080 Part B): steps clamped at the
-    /// minimum step size (a stability-limited, freeze-padded segment), a stiff escalation the
+    /// minimum step size (a stability-limited segment), a segment that stopped short, a stiff escalation the
     /// `auto` guard discarded, or a segment cut short by `ode_stiff_abort_after`. Distinct
     /// from the optimizer codes — it says the *integration* under the final estimates was not
     /// clean, whatever the optimizer made of it.
@@ -8894,6 +8894,10 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // placed with the other token arm, ahead of the prose ones — the message names
         // methods and quotes counters, and "did not converge" style prose could plausibly be
         // added to it later without anyone remembering this chain exists.
+        (WarningSeverity::Warning, WarningCode::OdeSolver)
+    } else if lower.contains("w_ode_solve_unfinished") {
+        // Solves that stopped short, during the fit and at its estimates. Its own token, ahead
+        // of the prose arms: the message says "objective" and "final estimates".
         (WarningSeverity::Warning, WarningCode::OdeSolver)
     } else if lower.contains("w_fd_jacobian_not_tightened") {
         // #2701: a finite-difference `H` at the final estimates ran at the fit's tolerance
@@ -10712,9 +10716,9 @@ pub struct FitOptions {
     ///
     /// A clamp means the step failed its error test and was accepted anyway because `dt`
     /// could not shrink further, i.e. the segment is stability-limited rather than
-    /// accuracy-limited. Setting a budget bounds what such a segment costs; the tail it
-    /// did not integrate is freeze-padded with the last state, so this is a
-    /// cost/accuracy trade, not a free win — the fit's ODE-solver warning reports how
+    /// accuracy-limited. Setting a budget bounds what such a segment costs; the output
+    /// times it did not reach are `NaN`, so the parameter point is rejected: a trade, not a
+    /// free win — the fit's ODE-solver warning reports how
     /// many segments were cut short. Prefer `ode_method = auto` (the default) or a named
     /// stiff method first; reach for this when a fit is grinding and you want it to say
     /// so quickly. Copied onto `OdeSpec::solver_opts` via

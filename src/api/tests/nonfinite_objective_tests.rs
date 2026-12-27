@@ -959,7 +959,8 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         ("src/estimation/profile.rs", (1, 1)),
         ("src/estimation/saem.rs", (1, 1)),
         ("src/estimation/trust_region.rs", (1, 1)),
-        ("src/estimation/vi/run.rs", (1, 1)),
+        // The `ofv` it publishes, and the bound it minimised where that is `NaN` by design.
+        ("src/estimation/vi/run.rs", (1, 2)),
         // Two synthetic evaluation-only `OuterResult`s (the AGQ readout and
         // standalone `imp_eval_only`) plus the one `FitResult` fit() publishes.
         ("src/api/fit.rs", (3, 3)),

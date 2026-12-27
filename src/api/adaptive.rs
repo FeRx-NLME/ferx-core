@@ -233,8 +233,8 @@ pub struct AdaptiveSimulationResult {
     /// built once by `postfit::non_fit_diagnostics`, which documents what it leaves out.
     ///
     /// Adaptive dosing is the path where a silent solver diagnostic matters most: the
-    /// controller reads the simulated state to choose the next dose, so a segment that
-    /// freeze-padded its tail does not merely mis-plot — it feeds the wrong signal into the
+    /// controller reads the simulated state to choose the next dose, so a segment
+    /// stepped over its tolerance does not merely mis-plot — it feeds the wrong signal into the
     /// next decision, and the realized ledger inherits it.
     ///
     /// Ahead of the bundle comes this run's steady-state (`SS=1`) equilibration

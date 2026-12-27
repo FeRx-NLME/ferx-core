@@ -823,9 +823,11 @@ pub fn run_model_simulate_with_overrides(
             if j < subject.observations.len() {
                 // Under LTBS the simulated DV is on the log scale and may be
                 // negative, so the positivity floor only applies to natural-scale
-                // simulation.
+                // simulation. A `NaN` (an ODE solve that did not get there, #3738) stays one:
+                // `max` would make it 0.001, a number the fit then takes for data.
                 let v = s.outcome.continuous_value();
-                subject.observations[j] = if parsed.model.log_transform { v } else { v.max(0.001) };
+                let keep = parsed.model.log_transform || v.is_nan();
+                subject.observations[j] = if keep { v } else { v.max(0.001) };
             }
         }
 

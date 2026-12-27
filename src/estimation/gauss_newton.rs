@@ -790,6 +790,7 @@ pub fn run_foce_gn(
 
         // Pure GN — skip FOCEI polish, go directly to covariance step
         let out = crate::estimation::covariance::run_covariance_step(
+            gn_ofv_clean,
             &x,
             &gn_params,
             model,
@@ -958,6 +959,7 @@ pub fn run_foce_gn(
 
     // ---- Covariance step ----
     let out = crate::estimation::covariance::run_covariance_step(
+        final_ofv,
         &final_packed,
         &final_params,
         model,

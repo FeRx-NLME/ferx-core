@@ -69,11 +69,10 @@ pub const E7: f64 = -1.0 / 40.0;
 /// the one that diverged — a runaway state *decoupled* from the observed one left the
 /// observed compartment frozen at a finite value that was served, fitted and verified as a
 /// real prediction (#1539). So a stop on a non-finite state now pads its tail with `NaN` in
-/// every component (`integrate_dense_g`, [`OdeSolverStats::diverged_segments`]).
-/// A *finite* error above tolerance at `min_dt` is merely a stiff or under-resolved segment —
-/// truncating it would freeze-pad the remaining save points with finite (but wrong) values
-/// that the likelihood would silently accept, so those are left to run to `max_steps` as
-/// before (#603 review #4).
+/// every component (`integrate_dense_g`, [`OdeSolverStats::diverged_segments`]), as every
+/// solve that ends before its last requested time does.
+/// A *finite* error above tolerance at `min_dt` is merely a stiff or under-resolved segment,
+/// which may still reach its end: those are left to run to `max_steps` (#603 review #4).
 pub const MAX_CONSECUTIVE_MIN_STEP_CLAMPS: usize = 64;
 
 /// Accepted steps between mid-segment stiffness re-probes under [`OdeMethod::Auto`] (#1080 Part C).
@@ -133,6 +132,10 @@ pub struct OdeAutoSwitchState {
     one_solve: bool,
     /// The solve ends once its last `saveat` time is saved, short of the span's end.
     ends_at_last_save: bool,
+    /// The last segment stopped short on a finite state: [`integrate_resolved_g`] takes it and
+    /// counts the run's unfinished solves ([`note_unfinished_solve`]). A discarded `auto`
+    /// attempt leaves none: the guard restores the entry state before its re-solve.
+    stopped_short: bool,
 }
 
 impl OdeAutoSwitchState {
@@ -299,6 +302,11 @@ impl OdeMethod {
     /// trying to undo.
     pub const EXPLICIT_FALLBACK: OdeMethod = OdeMethod::Rk45;
 
+    /// A Rosenbrock method: stable at any step.
+    fn implicit(self) -> bool {
+        matches!(self, OdeMethod::Rosenbrock23 | OdeMethod::Rodas4 | OdeMethod::Rodas5P)
+    }
+
     /// Parse the `[fit_options] ode_method` token (case-insensitive). Aliases: `ros23` /
     /// `ode23s` for [`Rosenbrock23`](OdeMethod::Rosenbrock23).
     pub fn parse(s: &str) -> Option<Self> {
@@ -347,13 +355,13 @@ pub struct OdeSolverOptions {
     ///
     /// A clamp is the solver saying "I cannot meet tolerance here and am advancing anyway"; a segment
     /// with a handful of them is stability-limited and the remaining thousands of steps buy only wall
-    /// time. Aborting freeze-pads the segment's tail as the existing unrecoverable-clamp break does (no
-    /// more wrong than the ground-out one, only cheaper) and bumps
+    /// time. Aborting leaves the segment unfinished (the output times it did not reach are `NaN`, as
+    /// for any solve that stops short) and bumps
     /// [`OdeSolverStats::stiff_aborted_segments`] so the fit's solver-diagnostics warning can say so.
     ///
     /// `None` (the default) grinds to `max_steps`, the pre-#1080 behaviour bit for bit. Deliberately
     /// **not** on by default: an early abort trades a slow-but-eventually-integrated segment for a
-    /// freeze-padded one, a change to the objective, not only its cost.
+    /// failed one, a change to the objective, not only its cost.
     ///
     /// Independent of [`OdeMethod::Auto`]: under `auto` an escalation that trips the budget is discarded
     /// by the guard like any other stalled escalation (the trigger is
@@ -384,6 +392,23 @@ pub struct OdeSolverOptions {
 }
 
 impl OdeSolverOptions {
+    /// The step below which a step from `t` that failed its tests is not taken again, shorter.
+    ///
+    /// A [`min_dt`](Self::min_dt) somebody set. The default is a length of time, in whatever unit
+    /// the model has, and no property of the problem: a fast enough transfer needs shorter steps
+    /// until it is over. A Rosenbrock method, whose steps grow again at once, then goes as far as the
+    /// clock resolves (`10 ε |t|`, Hairer's `rodas.f`) and a matrix can be judged
+    /// ([`super::rosenbrock::SHORTEST_STEP`]). An explicit method would have to stay there, so it does
+    /// not.
+    fn floor(&self, method: OdeMethod, t: f64) -> f64 {
+        if method.implicit() && self.min_dt == DEFAULT_MIN_DT {
+            let clock = 10.0 * f64::EPSILON * t.abs();
+            clock.max(super::rosenbrock::SHORTEST_STEP).min(self.min_dt)
+        } else {
+            self.min_dt
+        }
+    }
+
     /// These options as a *stepping* driver should read them: [`OdeMethod::Linear`] becomes
     /// [`OdeMethod::Auto`], everything else is unchanged.
     ///
@@ -399,8 +424,66 @@ impl OdeSolverOptions {
     }
 }
 
+/// The refusals of a matrix a solve may meet at steps under `min_dt` before it ends, as `rodas.f`'s
+/// `NSING`: a pool that empties leaves its matrix behind, two that exchange never do.
+const MAX_SINGULAR: usize = 5;
+
+/// How short a step may still be tried ([`OdeSolverOptions::floor`]), over one solve.
+struct Floor {
+    at: f64,
+    /// Matrices refused right after a step that was taken, and whether the last one was.
+    refused: usize,
+    stepped: bool,
+}
+
+impl Floor {
+    fn new(opts: &OdeSolverOptions) -> Self {
+        Self { at: opts.min_dt, refused: 0, stepped: false }
+    }
+
+    /// Steps under `min_dt` are being taken.
+    fn short(&self, opts: &OdeSolverOptions) -> bool {
+        self.at < opts.min_dt
+    }
+
+    /// An attempt from `t` was `usable` and `passed` its error test, or not.
+    fn tried(
+        &mut self, opts: &OdeSolverOptions, method: OdeMethod, (t, dt): (f64, f64), usable: bool,
+        passed: bool,
+    ) {
+        if dt <= opts.min_dt && self.stepped && !usable {
+            self.refused += 1;
+        }
+        self.stepped = passed;
+        if self.refused >= MAX_SINGULAR {
+            self.at = opts.min_dt;
+        } else if dt <= self.at && !passed {
+            self.at = opts.floor(method, t);
+        }
+    }
+
+    /// The next step is `dt`, and the next time that is asked for `ahead`.
+    fn next(&mut self, opts: &OdeSolverOptions, dt: f64, ahead: f64) {
+        if dt >= opts.min_dt && ahead > opts.min_dt {
+            self.at = opts.min_dt;
+        }
+    }
+
+    /// How far from a time that is asked for a step may end and be there: rounding, where the state
+    /// moves within `min_dt`.
+    fn near(&self, opts: &OdeSolverOptions) -> f64 {
+        if self.short(opts) {
+            self.at.max(1e-15)
+        } else {
+            1e-12
+        }
+    }
+}
+
 /// The default `ode_reltol`.
 pub const DEFAULT_RELTOL: f64 = 1e-4;
+/// `min_dt` where nobody set one.
+const DEFAULT_MIN_DT: f64 = 1e-12;
 
 impl Default for OdeSolverOptions {
     fn default() -> Self {
@@ -410,7 +493,7 @@ impl Default for OdeSolverOptions {
             reltol: DEFAULT_RELTOL,
             max_steps: 10000,
             initial_dt: 0.1,
-            min_dt: 1e-12,
+            min_dt: DEFAULT_MIN_DT,
             method: OdeMethod::Auto,
             stiff_abort_after: None,
             auto_switch: true,
@@ -638,7 +721,7 @@ pub struct OdeSolverStats {
     ///   `dt_eff <= min_dt`; and
     /// * a **linearly implicit** method whose `W = I/(γh) − J` was singular at `min_dt`, so
     ///   no `u_new` existed to force-accept and the driver had to stop. The remaining
-    ///   `saveat` points are then freeze-padded with the last state — finite, but wrong.
+    ///   `saveat` points are then `NaN`.
     pub min_step_clamped_steps: usize,
     /// Of [`min_step_clamped_steps`](Self::min_step_clamped_steps), the ones taken while a
     /// **stiff** stepper was the active one — i.e. the clamps that are the stiff method's own
@@ -678,7 +761,7 @@ pub struct OdeSolverStats {
     /// were taken by a different method than the ones after it.
     pub auto_switched_segments: usize,
     /// Escalated integrations whose stiff solve was thrown away — it came back non-finite, or
-    /// it clamped at `min_dt` and freeze-padded — and were re-solved with the explicit default,
+    /// it clamped at `min_dt`, or it stopped before its end — and were re-solved with the explicit default,
     /// whose result is what the caller receives.
     ///
     /// A subset of [`auto_stiff_segments`](Self::auto_stiff_segments). The stiff attempt's
@@ -719,9 +802,12 @@ pub struct OdeSolverStats {
     /// (TTE / adaptive dosing) is not counted here and a zero is not by itself proof that every
     /// solve in the fit was clean.
     pub auto_fallback_failed: usize,
-    /// Integration attempts that stopped before reaching the end of their segment and freeze-padded the
-    /// remaining output times with the last state (or with `NaN` when the stop was on a state that had
-    /// gone non-finite; those are also in [`diverged_segments`](Self::diverged_segments), #1539).
+    /// Integration attempts that stopped before reaching the end of their segment. Every output time
+    /// they did not reach is `NaN` in every component: the state a solve stopped in is not its value
+    /// at a later time, and nothing downstream could tell the two apart. The stops on a state that had
+    /// gone non-finite are also in [`diverged_segments`](Self::diverged_segments) (#1539), and the
+    /// segments never started because they were handed a non-finite state in
+    /// [`entered_non_finite_segments`](Self::entered_non_finite_segments).
     ///
     /// This counts attempts, including stiff attempts the `auto` guard later discarded; subtract
     /// [`discarded_unfinished_segments`](Self::discarded_unfinished_segments) for the unfinished
@@ -740,17 +826,15 @@ pub struct OdeSolverStats {
     /// [`OdeSolverOptions::stiff_abort_after`] (#708, #1080 Part B).
     ///
     /// Always zero unless that budget is set. A non-zero value means the segment's remaining
-    /// `saveat` points were freeze-padded with the last state rather than integrated — the
-    /// same tail a ground-out stability-limited segment produces, reached sooner. It is the
-    /// counter that distinguishes "this fit was cheap" from "this fit was cheap because it
-    /// stopped integrating", so a fit that sets the budget must read it.
+    /// `saveat` points are `NaN` rather than integrated. It is the counter that distinguishes
+    /// "this fit was cheap" from "this fit was cheap because it stopped integrating", so a fit
+    /// that sets the budget must read it.
     ///
     /// Counts truncated **results**, not truncated attempts: an abort inside an `auto`
     /// escalation that the guard then discarded is not counted, because the caller received
     /// the explicit re-solve instead. A segment whose final step clamps but which still
     /// reaches the end of its span is likewise not counted — nothing was abandoned. Nor is a
-    /// budgeted stop on a state that had already gone non-finite: that segment's tail is `NaN`,
-    /// not freeze-padded, and it is counted in
+    /// budgeted stop on a state that had already gone non-finite: it is counted in
     /// [`diverged_segments`](Self::diverged_segments) instead (#1539).
     pub stiff_aborted_segments: usize,
     /// Of [`min_step_clamped_steps`](Self::min_step_clamped_steps), the ones taken inside an
@@ -758,12 +842,12 @@ pub struct OdeSolverStats {
     /// trajectory nobody received.
     ///
     /// Exists because the two halves mean different things to a user. A clamp in a *kept*
-    /// solve says part of the returned trajectory was freeze-padded rather than integrated; a
+    /// solve says part of the returned trajectory was stepped over the error tolerance; a
     /// clamp in a discarded escalation says only that the escalation failed, which
     /// [`auto_stiff_rejected`](Self::auto_stiff_rejected) already reports and which the
     /// explicit re-solve then repaired. Since a stall *is* the rejection trigger, every
     /// rejected escalation contributes clamps here, and a diagnostic that did not separate
-    /// them would tell every such fit its predictions were freeze-padded when they were not.
+    /// them would tell every such fit its predictions were inaccurate when they were not.
     pub discarded_clamped_steps: usize,
     /// Of [`unfinished_segments`](Self::unfinished_segments), the attempts discarded by the
     /// `auto` escalation guard before it re-solved the segment explicitly.
@@ -803,15 +887,14 @@ pub struct OdeSolverStats {
     /// counter is recorded by the guard directly and is unaffected.
     pub abandoned_non_finite_timeline: usize,
     /// Segments whose integration stopped short **because a state went non-finite** — the
-    /// right-hand side diverged — so the output times it did not reach were padded with `NaN`
-    /// in every component rather than with the last state (#1539).
+    /// right-hand side diverged (#1539).
     ///
     /// A subset of [`unfinished_segments`](Self::unfinished_segments), disjoint from
     /// [`stiff_aborted_segments`](Self::stiff_aborted_segments), that counts **results**, not
     /// attempts: like `stiff_aborted_segments`, a diverged
     /// `auto` escalation the guard discarded is not counted, because the caller received the
-    /// explicit re-solve instead. It also covers a segment that *entered* already non-finite
-    /// (the one after the divergence), which stops the same way.
+    /// explicit re-solve instead. A segment that *entered* already non-finite is not one: it is
+    /// in [`entered_non_finite_segments`](Self::entered_non_finite_segments).
     ///
     /// It is the one unfinished shape no `ode_method` or tolerance can repair — no stepper
     /// integrates `x → ∞` — so the fit's `ode_solver` warning reports it apart and drops the
@@ -830,6 +913,11 @@ pub struct OdeSolverStats {
     /// routed to the exact path: some of its predictions carry integrator error. A zero-length
     /// segment is not counted — it is returned unchanged by either route.
     pub linear_declined_segments: usize,
+    /// Of [`unfinished_segments`](Self::unfinished_segments), the segments handed a non-finite
+    /// state: nothing was integrated and every output time is `NaN` (#2788). Mostly the rest of
+    /// a subject's timeline after a segment that stopped short for a reason another counter
+    /// names; on its own, a dose or an initial condition that is not finite.
+    pub entered_non_finite_segments: usize,
 }
 
 impl OdeSolverStats {
@@ -861,6 +949,14 @@ impl OdeSolverStats {
         self.unfinished_segments.saturating_sub(self.discarded_unfinished_segments)
     }
 
+    /// Of the kept unfinished segments, those that stopped on a finite state: the ones a larger
+    /// step budget or another method may finish.
+    pub(crate) fn stopped_short_segments(&self) -> usize {
+        self.kept_unfinished_segments()
+            .saturating_sub(self.diverged_segments)
+            .saturating_sub(self.entered_non_finite_segments)
+    }
+
     /// Accumulate another integration's counters into these, for a caller that splits one
     /// logical solve across more than one driver call (the `auto` finite-guard's escalated
     /// attempt and its explicit re-solve).
@@ -884,6 +980,7 @@ impl OdeSolverStats {
             abandoned_non_finite_timeline,
             diverged_segments,
             linear_declined_segments,
+            entered_non_finite_segments,
         } = *other;
         self.attempted_steps += attempted_steps;
         self.accepted_steps += accepted_steps;
@@ -902,14 +999,14 @@ impl OdeSolverStats {
         self.abandoned_non_finite_timeline += abandoned_non_finite_timeline;
         self.diverged_segments += diverged_segments;
         self.linear_declined_segments += linear_declined_segments;
+        self.entered_non_finite_segments += entered_non_finite_segments;
     }
 
     /// Record an attempt that produced no usable step at `min_dt` (a singular Rosenbrock
-    /// `W`), after which the driver stops and freeze-pads the tail.
+    /// `W`), after which the driver stops and the tail is `NaN`.
     ///
     /// This is a rejection — nothing advanced — but it is *also* a min-step clamp, and
-    /// counting it only as the former is what would let a stalled-and-frozen integration
-    /// present the same clean stats block as a healthy one.
+    /// counted only as the former it would not name the method's own stall.
     #[inline]
     pub(crate) fn record_min_step_failure(&mut self) {
         self.attempted_steps += 1;
@@ -1148,7 +1245,8 @@ pub trait LaneHook {
     fn interp(&self, theta: f64, dt: f64, i_state: usize);
     /// The interpolated point's state is complete (every component read).
     fn interp_done(&self);
-    /// A point the solve did not reach, padded with the last state (`NaN` lanes when diverged).
+    /// A requested point past the loop: the last state where the solve finished, `NaN` lanes
+    /// where it was `unfinished`.
     fn tail(&self, soft: bool, diverged: bool);
     /// How many moving switches the segment watches (#2649).
     fn switches(&self) -> usize;
@@ -1447,6 +1545,8 @@ pub trait StepBody<T: PkNum>: Stepper<T> {
     fn carried_into(&self, out: &mut Vec<T>);
     /// Set the carried state, the start included.
     fn set_carried(&mut self, v: &[T]);
+    /// The tolerances of the solve the step is recorded for, where it reads them.
+    fn set_tolerances(&mut self, _opts: &OdeSolverOptions) {}
 }
 
 /// A carried state ([`StepBody::carried_into`]'s order) read in place at a stride: component
@@ -2516,12 +2616,17 @@ pub fn integrate_dense_g<T: PkNum>(
     // Their rates over the last accepted step.
     let mut g_slope: Vec<f64> = Vec::new();
 
+    // The shortest step before one is forced: `opts.min_dt`, and [`OdeSolverOptions::floor`] from
+    // where a step that long failed until the steps are longer again.
+    let mut floor = Floor::new(opts);
     let mut steps_left = opts.max_steps;
     while steps_left > 0 {
         // A run of plain attempts, in a frame of its own; it hands back the first one that
         // needs this driver, attempted but not committed.
         let mut pending = None;
-        if let (Some(b), false, 0, 0) = (&bound, probe, sw.k, consecutive_min_step_clamps) {
+        if let (Some(b), false, 0, 0, false) =
+            (&bound, probe, sw.k, consecutive_min_step_clamps, floor.short(opts))
+        {
             let mut c = Burst {
                 bound: b,
                 rhs,
@@ -2566,7 +2671,7 @@ pub fn integrate_dense_g<T: PkNum>(
         let (dt_eff, mut err_norm) = match pending {
             Some(p) => p,
             None => {
-                let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, opts.min_dt);
+                let dt_eff = next_dt_eff(dt, t, tf, saveat, save_idx, floor.at);
                 let e = match &bound {
                     Some(b) => stepper.attempt_bound(b, rhs, &u, params, t, dt_eff, opts),
                     None => stepper.attempt(rhs, &u, params, t, dt_eff, opts),
@@ -2577,15 +2682,14 @@ pub fn integrate_dense_g<T: PkNum>(
         let mut dt_eff = dt_eff;
         let usable = stepper.attempt_usable();
 
+        floor.tried(opts, method, (t, dt_eff), usable, usable && err_norm <= 1.0);
+
         // An unusable attempt at `min_dt` is unrecoverable: the step cannot be shrunk further
-        // and there is no `u_new` to force-accept. Stop and let the tail pad: freeze-padded when
-        // the carried state is finite, `NaN`-padded when it has already gone non-finite (#1539).
+        // and there is no `u_new` to force-accept. Stop: the segment is unfinished and its tail `NaN`.
         //
-        // Recorded as a min-step *clamp*, not a plain rejection. The freeze-padded tail below
-        // is finite and plausible, so the stats block is the only place this failure is
-        // visible at all — and `min_step_clamped_steps` is precisely the counter the
-        // `ode_method` docs send users to when a fit looks stability-limited.
-        if !usable && dt_eff <= opts.min_dt {
+        // Recorded as a min-step *clamp*, not a plain rejection: `min_step_clamped_steps` is
+        // the counter the `ode_method` docs send users to when a fit looks stability-limited.
+        if !usable && dt_eff <= floor.at {
             if let Some(s) = stats.as_deref_mut() {
                 s.record_min_step_failure();
             }
@@ -2595,7 +2699,7 @@ pub fn integrate_dense_g<T: PkNum>(
             break;
         }
 
-        let accepted = usable && (err_norm <= 1.0 || dt_eff <= opts.min_dt);
+        let mut accepted = usable && (err_norm <= 1.0 || dt_eff <= floor.at);
         if !accepted {
             stepper.on_reject();
         }
@@ -2651,9 +2755,18 @@ pub fn integrate_dense_g<T: PkNum>(
                 }
             }
         }
+        // The step to a crossing was committed whatever its error, as one of this length is forced.
+        // Where a shorter one can still be tried it is, and the crossing comes later.
+        if event.is_some() && !(err_norm <= 1.0) && dt_eff <= opts.min_dt {
+            floor.at = opts.floor(method, t);
+            if dt_eff > floor.at {
+                (accepted, event, g_end) = (false, None, None);
+                stepper.on_reject();
+            }
+        }
         // Mirrors `OdeSolverStats::record`'s clamp test, so the abort budget below counts
         // exactly the steps `min_step_clamped_steps` reports.
-        if accepted && !(err_norm <= 1.0) && dt_eff <= opts.min_dt {
+        if accepted && !(err_norm <= 1.0) && dt_eff <= floor.at {
             min_step_clamps += 1;
             if method != OdeMethod::EXPLICIT_FALLBACK {
                 stiff_min_step_clamps += 1;
@@ -2661,19 +2774,25 @@ pub fn integrate_dense_g<T: PkNum>(
         }
         // Only a force-accept at `min_dt` with a *non-finite* error counts toward the
         // pathological-divergence break (#603 review #4); a finite-but-stiff clamp is left to
-        // run rather than freeze-padded into a silently-accepted wrong trajectory.
-        let nonfinite_min_step = accepted && dt_eff <= opts.min_dt && !err_norm.is_finite();
+        // run rather than failed.
+        let nonfinite_min_step = accepted && dt_eff <= floor.at && !err_norm.is_finite();
         if let Some(s) = stats.as_deref_mut() {
-            s.record(accepted, err_norm, dt_eff, opts.min_dt);
+            s.record(accepted, err_norm, dt_eff, floor.at);
+        }
+        // `auto` keeps no stiff attempt with a forced step (`integrate_resolved_g_inner`): nobody
+        // reads the rest of it.
+        if stiff_min_step_clamps > 0 && opts.method == OdeMethod::Auto {
+            break;
         }
 
         if accepted {
             let stiffness_indicator = stepper.stiffness_indicator(dt_eff);
+            let near = floor.near(opts);
             // Soft sampling: read every `interp_at` time in this just-accepted step's
             // half-open span `(t, t+dt_eff]` off the method's continuous extension, *before*
             // `u` advances and the stepper recycles its stages. This only reads committed
             // step data, so it cannot affect the step sequence.
-            while interp_idx < interp_at.len() && interp_at[interp_idx] <= t + dt_eff + 1e-12 {
+            while interp_idx < interp_at.len() && interp_at[interp_idx] <= t + dt_eff + near {
                 let ti = interp_at[interp_idx];
                 let theta = ((ti - t) / dt_eff).clamp(0.0, 1.0);
                 let ui: Vec<T> = (0..n)
@@ -2709,7 +2828,7 @@ pub fn integrate_dense_g<T: PkNum>(
                 stepper.set_dense_required(!interp_at.is_empty());
             }
 
-            while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < 1e-12 {
+            while save_idx < saveat.len() && (t - saveat[save_idx]).abs() < near {
                 if let Some(h) = &hook {
                     h.point(false);
                 }
@@ -2795,7 +2914,7 @@ pub fn integrate_dense_g<T: PkNum>(
 
         // Stiff-abort budget (#708): a segment that has clamped this many times is
         // stability-limited, and the rest of its `max_steps` allowance buys wall time, not
-        // accuracy. Stop here and let the tail freeze-pad — the same outcome the unusable-
+        // accuracy. Stop here, unfinished — the same outcome the unusable-
         // attempt break above produces, only cheaper to reach. Checked after the accept block
         // so the clamped step's own `saveat` values are still saved.
         //
@@ -2807,8 +2926,8 @@ pub fn integrate_dense_g<T: PkNum>(
             && opts.stiff_abort_after.is_some_and(|budget| min_step_clamps >= budget.max(1))
         {
             // A budgeted stop on a state that has already gone non-finite is a divergence, and
-            // is counted as one below (`diverged_segments`) rather than here: its tail is
-            // `NaN`, not freeze-padded, so the two counters partition the stopped segments.
+            // is counted as one below (`diverged_segments`) rather than here, so the two
+            // counters partition the stopped segments.
             if let Some(s) = stats.as_deref_mut() {
                 if u.iter().all(|v| v.plain().is_finite()) {
                     s.stiff_aborted_segments += 1;
@@ -2828,7 +2947,8 @@ pub fn integrate_dense_g<T: PkNum>(
             5.0
         };
         dt = dt_eff * factor.clamp(0.2, 5.0);
-        dt = dt.max(opts.min_dt);
+        dt = dt.max(floor.at);
+        floor.next(opts, dt, saveat.get(save_idx).map_or(f64::INFINITY, |s| s - t));
     }
 
     // A segment that stopped short with a non-finite component in its carried state diverged
@@ -2848,20 +2968,21 @@ pub fn integrate_dense_g<T: PkNum>(
             s.diverged_segments += 1;
         }
     }
+    auto_state.stopped_short = unfinished && !diverged;
     auto_state.accepted_since_probe = accepted_since_probe;
 
-    // Fill any remaining saveat / interp times the integrator did not reach. A stop for a
-    // finite reason (the step budget, `stiff_abort_after`, an unusable attempt on a finite
-    // state) pads with the last state, as decided in #603 / #959. A diverged stop pads with
-    // `NaN` in every component, jets included (#1539): the RK stages couple every component
-    // through `u`, so once one state is non-finite no component past that point is an
-    // integrated value — and a decoupled, observed state frozen at a finite value is exactly
-    // the prediction nothing downstream can tell from a real one.
+    // Fill the saveat / interp times the loop did not save. An unfinished solve never reached
+    // them, whatever stopped it (the step budget, `stiff_abort_after`, an unusable attempt, a
+    // state gone non-finite): they are `NaN` in every component, jets included, so the value and
+    // the gradient fail together. The state it stopped in is not the solution at a later time,
+    // and served as one it is exactly the prediction nothing downstream can tell from a real
+    // one (#1539). A finished solve is within round-off of the times left, which take its
+    // last state.
     // Built only when a time is left to pad: a segment that reached every requested time
     // (the usual one) builds no tail.
     let tail: Vec<T> = if save_idx >= saveat.len() && interp_idx >= interp_at.len() {
         Vec::new()
-    } else if diverged {
+    } else if unfinished {
         // `v · NaN` rather than `from_f64(NaN)`: a dual constant carries zero jets, while the
         // product rule puts `NaN` into the gradient and the Hessian block as well.
         u.iter().map(|&v| v * T::from_f64(f64::NAN)).collect()
@@ -2870,14 +2991,14 @@ pub fn integrate_dense_g<T: PkNum>(
     };
     while save_idx < saveat.len() {
         if let Some(h) = &hook {
-            h.tail(false, diverged);
+            h.tail(false, unfinished);
         }
         results.push(SolPointG { t: saveat[save_idx], u: tail.clone() });
         save_idx += 1;
     }
     while interp_idx < interp_at.len() {
         if let Some(h) = &hook {
-            h.tail(true, diverged);
+            h.tail(true, unfinished);
         }
         interp_results.push(SolPointG { t: interp_at[interp_idx], u: tail.clone() });
         interp_idx += 1;
@@ -3096,7 +3217,7 @@ fn threshold_search(
     // `Failed` is the loud half. The quiet half is a **clamp**: this driver force-accepts at
     // `min_dt` and keeps going, so a stiff method that could not form a step still returns an
     // ordinary-looking `Crossed`/`ReachedEnd` built on a trajectory it did not actually
-    // integrate. That is the same freeze-pad shape (#959) the dense guard was widened for, and
+    // integrate. That is the same shape (#959) the dense guard was widened for, and
     // here it means a wrong simulated event time — or, worse, a censoring laundered out of a
     // diverged solve. Nothing downstream can tell; the flag is the only trace.
     //
@@ -3215,6 +3336,8 @@ pub fn until_threshold_with(
     // and is integrated badly does not merely cost accuracy in a prediction.
     let switching = opts.method == OdeMethod::Auto && opts.auto_switch;
     let mut accepted_since_probe = 0usize;
+    // As in the dense driver.
+    let mut floor = Floor::new(opts);
     let mut ran_stiff = method != OdeMethod::EXPLICIT_FALLBACK;
 
     for _step in 0..opts.max_steps {
@@ -3225,15 +3348,16 @@ pub fn until_threshold_with(
         let dt_eff = dt.min(tf - t);
         let err_norm = stepper.attempt(rhs, u, params, t, dt_eff, opts);
         let usable = stepper.attempt_usable();
-        let accepted = usable && (err_norm <= 1.0 || dt_eff <= opts.min_dt);
+        floor.tried(opts, method, (t, dt_eff), usable, usable && err_norm <= 1.0);
+        let accepted = usable && (err_norm <= 1.0 || dt_eff <= floor.at);
         let clamps_before = stats.min_step_clamped_steps;
         // An attempt that cannot be formed at `min_dt` is a clamp and a rejection, as the dense
         // driver counts it; any other clamp is a force-accept whose error test did not pass.
-        let unformable = !usable && dt_eff <= opts.min_dt;
+        let unformable = !usable && dt_eff <= floor.at;
         if unformable {
             stats.record_min_step_failure();
         } else {
-            stats.record(accepted, err_norm, dt_eff, opts.min_dt);
+            stats.record(accepted, err_norm, dt_eff, floor.at);
         }
         let clamped = stats.min_step_clamped_steps > clamps_before;
         let stiff = method != OdeMethod::EXPLICIT_FALLBACK;
@@ -3251,6 +3375,10 @@ pub fn until_threshold_with(
         if clamped {
             stiff_min_step_clamped |= stiff;
             clamps += 1;
+            // `auto` keeps no such search (`threshold_search`), as in the dense driver.
+            if stiff && opts.method == OdeMethod::Auto {
+                return failed("a stiff step was forced".into(), ran_stiff);
+            }
         }
         if accepted {
             let y0 = u[monitor];
@@ -3339,9 +3467,8 @@ pub fn until_threshold_with(
         }
 
         // Stiff-abort budget (#708), in this driver's own shape: a stability-limited crossing
-        // search reports `Failed` rather than freeze-padding, because the outcome here *is*
-        // the answer (an event time, or a censoring) and a padded one would be laundered into
-        // the likelihood as if it had been integrated.
+        // search reports `Failed`, because the outcome here *is* the answer (an event time, or
+        // a censoring).
         //
         // Checked *after* the accept block for the same reason the dense driver checks after
         // its saves: a clamped step can still be the step that brackets the crossing, and the
@@ -3374,7 +3501,8 @@ pub fn until_threshold_with(
         } else {
             5.0
         };
-        dt = (dt_eff * factor.clamp(0.2, 5.0)).max(opts.min_dt);
+        dt = (dt_eff * factor.clamp(0.2, 5.0)).max(floor.at);
+        floor.next(opts, dt, f64::INFINITY);
     }
 
     return failed(
@@ -3645,7 +3773,7 @@ pub fn note_linear_declines(n: usize) {
 
 /// `NaN` in every component, jets included, at every `saveat` and `interp_at` time: what a
 /// segment entered with a non-finite state returns without stepping (#2788). `v · NaN`, as in
-/// `integrate_dense_g`'s diverged tail, so a dual's gradient and Hessian block are `NaN` too.
+/// `integrate_dense_g`'s unfinished tail, so a dual's gradient and Hessian block are `NaN` too.
 pub fn nan_trajectory<T: PkNum>(
     u0: &[T], saveat: &[f64], interp_at: &[f64],
 ) -> (Vec<SolPointG<T>>, Vec<SolPointG<T>>) {
@@ -3668,9 +3796,11 @@ pub fn integrate_resolved_g<T: PkNum>(
     // A recording type's solve (#2786) records a plan, which happens or not by what the plan
     // cache holds: not an integration the counters describe.
     if !stats_sink_active() || T::RECORDS_BRANCHES {
-        return integrate_resolved_g_inner(
+        let out = integrate_resolved_g_inner(
             rhs, u0, t_span, params, saveat, interp_at, opts, stats, auto_state,
         );
+        note_unfinished_solve(auto_state);
+        return out;
     }
     let mut local = OdeSolverStats::default();
     let out = integrate_resolved_g_inner(
@@ -3684,11 +3814,45 @@ pub fn integrate_resolved_g<T: PkNum>(
         Some(&mut local),
         auto_state,
     );
+    note_unfinished_solve(auto_state);
     record_to_stats_sink(&local);
     if let Some(s) = stats {
         s.merge(&local);
     }
     out
+}
+
+/// The unfinished solves of each run that has any, by [`crate::dosing::ss_run_key`]. The rule
+/// that makes them `NaN` rejects the point, so a fit can pass through many and end clean; the
+/// post-fit counters see none of those.
+pub(crate) fn unfinished_solves(
+) -> std::sync::MutexGuard<'static, std::collections::HashMap<u64, usize>> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Count the segment just returned for the run on this thread, if it stopped short on a finite
+/// state. One flag read on every other segment. Not a divergence (`diverged_segments`), which
+/// no step budget repairs, nor the segments after the stop, which are never started. Outside a
+/// run there is nobody to read the count, and nothing is kept.
+fn note_unfinished_solve(auto_state: &mut OdeAutoSwitchState) {
+    if std::mem::take(&mut auto_state.stopped_short) {
+        let run = crate::dosing::ss_run_key();
+        if run != 0 {
+            *unfinished_solves().entry(run).or_default() += 1;
+        }
+    }
+}
+
+/// How many solves the calling thread's run has returned unfinished so far.
+pub fn unfinished_solves_of_run() -> usize {
+    unfinished_solves().get(&crate::dosing::ss_run_key()).copied().unwrap_or(0)
+}
+
+/// Forget run `run`'s count (its scope ended).
+pub(crate) fn drop_unfinished_solves(run: u64) {
+    unfinished_solves().remove(&run);
 }
 
 /// [`integrate_dense_g`] with the method resolved first, and the guard that makes
@@ -3740,8 +3904,8 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
     // of hundreds of RHS evaluations, and an inner line search probing an absurd η reaches it
     // on every later segment of the subject: measured on the melphalan 2-cpt model at a FOCEI
     // plateau, 64% of the declined linear segments started all-`NaN`. Return that result
-    // directly, counted as the stepper counted it — an unfinished segment that diverged — so
-    // the fit's `ode_solver` warning reads the same. A zero-length span is left alone: no
+    // directly, counted as an unfinished segment that was entered non-finite: what stopped the
+    // subject is the earlier segment's to name. A zero-length span is left alone: no
     // stepper runs there, and it returns `u0` as it was.
     if (t_span.1 - t_span.0).abs() >= 1e-15
         && u0.iter().any(|&v| {
@@ -3752,7 +3916,7 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
     {
         if let Some(s) = stats.as_deref_mut() {
             s.unfinished_segments += 1;
-            s.diverged_segments += 1;
+            s.entered_non_finite_segments += 1;
         }
         return nan_trajectory(u0, saveat, interp_at);
     }
@@ -3849,9 +4013,8 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
     let out = run(method, opts, Some(&mut attempt), auto_state);
 
     // Two ways an escalation goes wrong, and the second is the one that bites. A non-finite
-    // trajectory is loud. A stiff method that clamps at `min_dt` is not: the driver stops and
-    // freeze-pads the remaining saves with the last state, so the result comes back finite,
-    // plausible, and wrong (#959) — measured at 4.8e282 on a system whose true solution had
+    // trajectory is loud. A stiff method that clamps at `min_dt` need not be: its last save may
+    // already be taken, and what it saved can be finite, plausible, and wrong (#959) — measured at 4.8e282 on a system whose true solution had
     // already blown up. Both are the same failure to the caller, so both discard the result.
     //
     // A clamp means the *stiff* method could not form a step, which is the one thing it was
@@ -3872,8 +4035,8 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
     // the exact result the escalation avoided.
     //
     // A third failure shape, and the one neither test above can see (#1080 review): a stiff
-    // method can exhaust `max_steps` without ever reaching `min_dt`, which returns a finite,
-    // freeze-padded, partially-integrated trajectory with every other counter at zero. Reject
+    // method can exhaust `max_steps` without ever reaching `min_dt`, which returns a
+    // partially-integrated trajectory with every other counter at zero. Reject
     // it like the other two. Left unguarded it was indistinguishable from an unfinished
     // *explicit* solve, whose remedy is the opposite one — raise `max_steps` or loosen the
     // tolerances, rather than name a different stiff method.
@@ -3922,7 +4085,7 @@ pub fn integrate_resolved_g_inner<T: PkNum>(
         // The clamps were taken, so they stay in `min_step_clamped_steps`; they are *also*
         // recorded as discarded, because the trajectory they damaged is about to be thrown
         // away and re-solved. Without this split every rejected escalation would read, to a
-        // caller, as "the answer you got was freeze-padded" — the opposite of what the guard
+        // caller, as "the answer you got was not integrated" — the opposite of what the guard
         // just did. For the same reason a budgeted abort inside a discarded attempt is not a
         // truncated *result*: it truncated an attempt nobody receives, so it is not counted.
         attempt.discarded_clamped_steps = attempt.min_step_clamped_steps;

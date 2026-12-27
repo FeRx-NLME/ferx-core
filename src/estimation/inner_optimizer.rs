@@ -5,6 +5,7 @@ pub(crate) use crate::estimation::inner_settings::{
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
+use crate::estimation::clean_scan::{CleanScan, Scan};
 use crate::estimation::inner_metric::{
     stacked_prior_inverse, GaussNewton, Metric, Mode, StructuredMetric, MODE_SLACK,
 };
@@ -3230,6 +3231,9 @@ fn find_ebe_solve(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+        if !has_value(&obj, e) {
+            return no_gradient(n_eta);
+        }
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
     };
     // The gradient a fused pass ([`PrimeFn`]) took at the exact bits of its point.
@@ -3649,7 +3653,8 @@ fn find_ebe_solve(
     // placeholder the outer loop's first evaluation passes): the outer loop warm-starts
     // the inner EBE from the previous iteration's mode, so once the basin is picked at
     // iteration 0 the warm start carries it forward — no re-scan every outer eval
-    // (~12× slower). So the scan runs on each cold solve only: the pre-flight
+    // (~12× slower). So the scan runs on cold solves only, and not again where it found
+    // nothing ([`CleanScan`]): the pre-flight
     // (`freeze_flat_thetas`), the first evaluation of each optimizer leg (a #1565 basin
     // restart is a new leg, from a fresh all-zero cache) and the final cold re-solve, each
     // under both Hessian metrics when the policy is seeded (`find_ebe_impl`). A fit's first
@@ -3676,7 +3681,16 @@ fn find_ebe_solve(
     // rather than the solves in which one ran (#2589).
     let mut screen_moved = false;
     let mut twin_moved = false;
-    if restarts > 0 && !policy.is_warm(eta_init) {
+    // A multi-start an earlier pass of the fit ran at this point, and that kept this mode, is
+    // not run again ([`CleanScan`]). A mode this search did not certify is always checked.
+    let certified = ebe_exit.is_mode();
+    let scan = (restarts > 0 && !policy.is_warm(eta_init)).then(|| {
+        let scan = Scan::new(model, params, &eta, restarts, &policy, max_iter, tol);
+        (CleanScan::of(model, subject), scan)
+    });
+    if let Some((clean, scan)) =
+        scan.filter(|(clean, scan)| !(certified && clean.answers(scan, &params.omega)))
+    {
         #[cfg(test)]
         {
             EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
@@ -3848,6 +3862,9 @@ fn find_ebe_solve(
             }
         }
         MULTISTART_PROFILE.record(twin_moved, screen_moved, axis_moved);
+        if !(twin_moved || screen_moved || axis_moved) {
+            clean.keep(scan);
+        }
     }
 
     // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
@@ -4506,6 +4523,9 @@ fn find_ebe_iov_seeded(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        if !has_value(&obj, p) {
+            return no_gradient(n_flat);
+        }
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
     };
     // The gradient a fused trial ([`PrimeFn`]) took at the exact bits of its point.
@@ -6858,6 +6878,12 @@ impl InnerExit {
     fn converged(self) -> bool {
         matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
     }
+
+    /// Whether the end point is certified as a mode: converged, and not by a stall at a large
+    /// gradient ([`Self::KinkStall`]).
+    fn is_mode(self) -> bool {
+        matches!(self, Self::Converged | Self::NmMoved)
+    }
 }
 
 /// Inner EBE minimization with an externally-provided gradient (analytic
@@ -7837,8 +7863,7 @@ const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 /// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
 /// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
 pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll: f64) {
-    let certified = matches!(exit, InnerExit::Converged | InnerExit::NmMoved);
-    if certified && !known.iter().any(|k| k.at == end) {
+    if exit.is_mode() && !known.iter().any(|k| k.at == end) {
         known.push(Mode { at: end.to_vec(), nll });
     }
 }
@@ -8097,7 +8122,7 @@ fn twin_has_non_pk_eta_reader(model: &CompiledModel) -> bool {
 
 /// `‖a − b‖` in the prior's Ω⁻¹ metric: the #2013 screen's test that a descent reached a
 /// different mode, not the incumbent's basin again.
-fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
+pub(super) fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
     let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
     ebe_prior_maha(&d, omega).sqrt()
 }
@@ -8655,6 +8680,18 @@ fn gradient_fd(obj: &dyn Fn(&[f64]) -> f64, x: &[f64], n: usize) -> Vec<f64> {
     gradient_fd_step(obj, x, None, n, FD_GRADIENT_STEP)
 }
 
+/// The gradient where the objective has no value: none, which ends a search there. A difference
+/// between two such points is that same zero, at the price of `4n` failed solves, and next to the
+/// domain it is the height of the `1e20` rail over the step length, not a slope.
+fn no_gradient(n: usize) -> Vec<f64> {
+    vec![0.0; n]
+}
+
+/// Whether the objective has a value at `x`.
+fn has_value(obj: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> bool {
+    crate::stats::likelihood::is_usable_subject_nll(obj(x))
+}
+
 /// The inner search's FD gradient: [`gradient_fd`] on an objective that never integrates, the
 /// given `integrating_step` on one that does — `Some` exactly when
 /// [`model_integrating_fd_step`] gives one and the inner solve's per-iterate
@@ -8771,9 +8808,8 @@ fn fd_jacobian_ode_override(
 /// one subject's work, on one worker.
 ///
 /// A tighter solve can fail where the fit's own does not, and a failed one need not look
-/// failed: a segment that runs out of `ode_max_steps` or `ode_stiff_abort_after` is padded with
-/// its last state, and a step force-accepted at `min_dt` finishes the segment over the error
-/// test, so either way the difference stays finite without meeting the tolerance. So the pass
+/// failed: a step force-accepted at `min_dt` finishes the segment over the error test, so the
+/// difference stays finite without meeting the tolerance. So the pass
 /// is accepted only if it is finite and the trajectories it **kept** have no unfinished segment
 /// and no clamped step. An `auto` attempt the guard discarded and re-solved cleanly does not
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and

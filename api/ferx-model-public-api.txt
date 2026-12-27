@@ -791,6 +791,7 @@ pub ferx_model::ode::solver::OdeSolverStats::auto_switched_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::discarded_clamped_steps: usize
 pub ferx_model::ode::solver::OdeSolverStats::discarded_unfinished_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::diverged_segments: usize
+pub ferx_model::ode::solver::OdeSolverStats::entered_non_finite_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::linear_declined_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::min_step_clamped_steps: usize
 pub ferx_model::ode::solver::OdeSolverStats::rejected_steps: usize
@@ -863,6 +864,7 @@ pub ferx_model::ode::OdeSolverStats::auto_switched_segments: usize
 pub ferx_model::ode::OdeSolverStats::discarded_clamped_steps: usize
 pub ferx_model::ode::OdeSolverStats::discarded_unfinished_segments: usize
 pub ferx_model::ode::OdeSolverStats::diverged_segments: usize
+pub ferx_model::ode::OdeSolverStats::entered_non_finite_segments: usize
 pub ferx_model::ode::OdeSolverStats::linear_declined_segments: usize
 pub ferx_model::ode::OdeSolverStats::min_step_clamped_steps: usize
 pub ferx_model::ode::OdeSolverStats::rejected_steps: usize

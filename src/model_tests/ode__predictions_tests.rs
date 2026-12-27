@@ -13474,10 +13474,8 @@ fn unanchored_dose_clock_error_is_silent_when_the_derivative_does_not_depend_on_
 fn unanchored_dose_clock_error_is_silent_when_the_state_arrived_non_finite() {
     // #1534 review round 2, finding A (2), and #1570's review, row 2. A state that arrived with
     // a non-finite component was broken before this segment — by `init(...)`, a `NaN` bolus at
-    // the break, or an earlier segment's divergence, whose other components the solver then
-    // padded with their last values (#1539). Its finite components are that pad, not an
-    // integrated state, so it is not probed: no verdict rests on it, and none depends on what
-    // the pad holds.
+    // the break, or an earlier segment's divergence. It is not probed: no verdict rests
+    // on it, and none depends on what its finite components hold.
     //
     // Two components, because one would not do: here `central` is finite and reads `TAD` in a
     // comparison whose arms differ at 50, so probing this `u_start` WOULD find a dependence. The
@@ -16911,11 +16909,14 @@ fn predict_two_states(
 }
 
 /// Through a parsed model: a state growing as its square from 3.8 has no value at 5 h (it leaves
-/// every bound at 0.83 h; `auto` had answered `-0.76`), and an absorption at the rate 1e54 has
-/// the bolus's or none (it had lost the dose). The wrong answers are those of two solver rules that
-/// were tried and dropped; the guard and the pivot tolerance themselves are pinned, with their
-/// mutations, by `a_solution_that_leaves_every_bound_is_never_continued_past_it` and
-/// `a_transfer_too_fast_for_the_step_loses_nothing_unsaid` in `ode/stiffness_tests.rs`.
+/// every bound at 0.83 h; `auto` had answered `-0.76`), and an absorption at the rate 1e54 has the
+/// bolus's (the rate stands in the equation: a theta stops at 1e9). An output inside the transfer
+/// has the amount moved by then. The wrong answers are those of two solver rules that were tried
+/// and dropped; the guard and the pivot tolerance themselves are pinned, with their mutations, by
+/// `a_solution_that_leaves_every_bound_is_never_continued_past_it` and
+/// `a_transfer_too_fast_for_the_step_loses_nothing_unsaid` in `ode/stiffness_tests.rs`. Mutations
+/// here: no weighing; the floor left at `min_dt`; the fast frame of the driver taken while steps are
+/// shorter than that (the output inside the transfer).
 #[test]
 fn a_solve_that_cannot_be_trusted_gives_no_number() {
     let dose = |amt: f64| format!("1,0,0,1,{amt},1,1,0,0");
@@ -16927,13 +16928,20 @@ fn a_solve_that_cannot_be_trusted_gives_no_number() {
     assert!(!auto.is_finite() || auto.abs() > 1e6, "{auto}");
     assert!(auto == explicit || (auto.is_nan() && explicit.is_nan()), "{auto} vs {explicit}");
 
-    let odes = "  d/dt(a) = -KA * a\n  d/dt(b) = KA * a - KE * b";
-    let want = 100.0 * (-0.2f64).exp();
-    for ka in [1e3, 1e54] {
-        let typical = [("KA", ka), ("KE", 0.1)];
-        let got = predict_two_states(&typical, odes, "b", "auto", &dose(100.0), 2.0);
-        assert!((got / want - 1.0).abs() < 1e-3 || (ka > 1e3 && !got.is_finite()), "{ka:e}: {got}");
+    // `b' = -KE b²` from 100 once the depot is empty (a linear system is not stepped).
+    let want = 100.0 / (1.0 + 100.0 * 0.01 * 2.0);
+    for ka in ["1e7", "1e13", "1e54", "1e80"] {
+        let odes = format!("  d/dt(a) = -K * {ka} * a\n  d/dt(b) = K * {ka} * a - KE * b * b");
+        let typical = [("K", 1.0), ("KE", 0.01)];
+        let got = predict_two_states(&typical, &odes, "b", "auto", &dose(100.0), 2.0);
+        assert!((got / want - 1.0).abs() < 1e-3, "{ka}: {got}");
     }
+    let odes = "  d/dt(a) = -K * 1e13 * a\n  d/dt(b) = K * 1e13 * a - KE * b * b";
+    let typical = [("K", 1.0), ("KE", 0.01)];
+    let got = predict_two_states(&typical, odes, "b", "rodas4", &dose(100.0), 3e-13);
+    let want = 100.0 * (1.0 - (-3.0f64).exp());
+    eprintln!("inside the transfer: {got} for {want}");
+    assert!((got / want - 1.0).abs() < 1e-3, "inside the transfer: {got} for {want}");
 }
 
 /// Through a parsed model: a state that only accumulates has no steady state, whatever rounding

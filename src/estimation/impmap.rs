@@ -2833,6 +2833,7 @@ fn run_mcem(
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
     let out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
@@ -3834,6 +3835,7 @@ fn run_mcem_mixture(
     // ---- Covariance step (mixture-aware) ----
     let packed = pack_params(&final_params);
     let cov_out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,

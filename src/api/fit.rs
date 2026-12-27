@@ -3096,6 +3096,8 @@ fn fit_inner(
         .filter(|_| mixest_classes.is_none())
         .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
     let t_subject_results = std::time::Instant::now();
+    // Read before the pass, which counts its own.
+    let unfinished_during_fit = crate::ode::solver::unfinished_solves_of_run();
     // The SS non-convergence notes this fit reports are this pass's, at its estimates (#1522).
     let ((mut subjects, ode_solver_stats), ss_notes) = crate::dosing::ss_notes_at_estimates(|| {
         compute_subject_results(
@@ -3714,6 +3716,16 @@ fn fit_inner(
     ) {
         warnings.push(msg);
         native_warnings.push(entry);
+    }
+    if let Some(spec) = model.integrator_spec() {
+        if let Some((msg, entry)) = super::postfit::unfinished_solves_warning(
+            unfinished_during_fit,
+            &ode_solver_stats,
+            spec.effective_solver_opts().max_steps,
+        ) {
+            warnings.push(msg);
+            native_warnings.push(entry);
+        }
     }
     // The final `H` of an integrated model on the FD route, where the tighter solve the
     // Jacobian runs at could not finish (#2701). That solve is no part of the prediction

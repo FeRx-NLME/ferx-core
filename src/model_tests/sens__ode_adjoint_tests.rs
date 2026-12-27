@@ -17132,7 +17132,10 @@ fn the_curvature_sweep_matches_a_reverse_per_row() {
     );
     assert_ne!(branch, MM_ODE);
     let m = tight(parse_model_string(&branch).unwrap());
-    let s = subject(&m, vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)], &TIMES, &[0.05; 3]);
+    // Up to 12 h: at about 17 h the square root has emptied the compartment, and no step crosses 0.
+    // A solve that stops there has no later prediction (#3738), so no gradient either.
+    let dose = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    let s = subject(&m, dose, &TIMES[..8], &[0.05; 3]);
     cases.push(("ODE, a branch on a state", m, s));
     let mut worst = 0.0f64;
     for (name, m, s) in cases {

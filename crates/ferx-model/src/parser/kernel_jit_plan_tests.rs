@@ -319,7 +319,7 @@ fn a_singular_block_is_flagged_and_leaves_finite_values() {
         let k = |c: f64| Tr::from_f64(c);
         let mut m = [e[0], k(0.0), k(0.0), k(3.0), e[1], k(1.0), k(4.0), k(1.0), k(2.0)];
         let mut piv = vec![k(0.0); lu_piv_len::<Tr>(3)];
-        let ok = lu_factor_flag_g(&mut m, &mut piv, 3);
+        let ok = lu_factor_flag_g(&mut m, &mut piv, 3, &[]);
         let mut x = [k(1.0), k(2.0), k(3.0)];
         lu_solve_in_place_g(&m, &piv, 3, &mut x);
         vec![ok, x[0], x[1], x[2]]
@@ -1740,7 +1740,7 @@ fn a_kept_forward_is_adopted_only_by_the_plan_that_made_it() {
     assert_ne!(a.serial, b.serial, "serials are unique");
     let owner = 0x5eed_0007usize;
     let keep = |p: &Plan| {
-        kept_lock().insert(
+        kept_lock(owner).insert(
             owner,
             Kept {
                 plan: p.serial,
@@ -1860,7 +1860,7 @@ fn a_finished_fits_templates_and_kept_forwards_leave_with_its_scope() {
         |s: &[crate::types::Subject]| registered(s.as_ptr() as usize).expect("registered").1;
     let scope_b = scope_of(&b);
     let keep = |owner: usize, scope: u64| {
-        kept_lock().insert(
+        kept_lock(owner).insert(
             owner,
             Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: m.plan_id.get() },
         );
@@ -1915,17 +1915,15 @@ fn drop_model_clears_only_its_own_kept_forwards() {
     let (oa, ob) = (0x7a_1001usize, 0x7a_1002usize);
     let scope = 0x7a_5c0e_u64;
     let put = |o: usize, model: u64| {
-        kept_lock().insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
+        kept_lock(o).insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
     };
     put(oa, ma);
     put(ob, mb);
     drop_model(ma);
-    let t = kept_lock();
-    assert!(!t.contains_key(&oa), "the dropped model's forward is gone");
-    assert!(t.contains_key(&ob), "another model's forward stays");
-    drop(t);
+    assert!(!kept_lock(oa).contains_key(&oa), "the dropped model's forward is gone");
+    assert!(kept_lock(ob).contains_key(&ob), "another model's forward stays");
     drop_model(mb);
-    assert!(!kept_lock().contains_key(&ob));
+    assert!(!kept_lock(ob).contains_key(&ob));
 }
 
 /// `reset_model` is `reset` for one model: it forgets that model's unregistered (scope `0`)
@@ -1953,11 +1951,11 @@ fn reset_model_forgets_only_its_own_unregistered_state() {
     // (forward address, scope, model): A's unregistered, A's under a fit, B's unregistered.
     let entries = [(0x7a_2001usize, 0, ma), (0x7a_2002, fit_scope, ma), (0x7a_2003, 0, mb)];
     for &(o, scope, model) in &entries {
-        kept_lock().insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
+        kept_lock(o).insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
         bad_models().write().unwrap().insert((scope, model), "test".into());
     }
     reset_model(&a);
-    let kept: Vec<bool> = entries.iter().map(|e| kept_lock().contains_key(&e.0)).collect();
+    let kept: Vec<bool> = entries.iter().map(|e| kept_lock(e.0).contains_key(&e.0)).collect();
     let bad: Vec<bool> =
         entries.iter().map(|e| bad_models().read().unwrap().contains_key(&(e.1, e.2))).collect();
     assert_eq!(kept, [false, true, true], "kept forwards: A's unregistered one only");
@@ -1965,25 +1963,25 @@ fn reset_model_forgets_only_its_own_unregistered_state() {
     drop(a);
     drop(b);
     drop_scope(fit_scope);
-    assert!(entries.iter().all(|e| !kept_lock().contains_key(&e.0)), "cleaned up");
+    assert!(entries.iter().all(|e| !kept_lock(e.0).contains_key(&e.0)), "cleaned up");
 }
 
 /// The kept table's lock is taken from `Drop` (`drop_scope`, `Prints::drop`): one poisoned by a
 /// panic elsewhere must not turn a drop into a second panic (#2786 round 2, finding 9).
-/// Mutation: `.lock().unwrap()` in `kept_lock` -> the drop panics.
+/// Mutation: `.lock().unwrap()` in `KeptShard::lock` -> the drop panics.
 #[test]
 fn a_poisoned_kept_table_does_not_panic_a_scope_drop() {
     let _resets = resets_shared();
     let h = std::thread::spawn(|| {
-        let _g = kept_table().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = kept_table()[0].lock();
         panic!("poison the kept table");
     });
     assert!(h.join().is_err());
-    assert!(kept_table().is_poisoned());
+    assert!(kept_table()[0].0.is_poisoned());
     drop_scope(0x7a_ffff);
     drop_model(0x7a_fffe);
     assert_eq!(kept_in(0x7a_ffff), 0);
-    kept_table().clear_poison();
+    kept_table()[0].0.clear_poison();
 }
 
 /// Each scope settles its own way: a point's failure is counted (the call took finite
@@ -2847,6 +2845,108 @@ fn the_hot_table_does_not_pin_released_variants() {
     assert!(t.get(&key, stamp, None).is_none(), "an entry whose variants were dropped misses");
 }
 
+/// Subjects of one design share its variants, and each thread's hot table counts references on
+/// a copy of its own: two threads do not get the same allocation, one thread gets the same one
+/// for every later subject, and the copies serve the same plans and go when the original does,
+/// with no further lookup. The first subject alone needs no copy. Mutations: keep `ks` itself
+/// in `put` -> the "own copy" rows fail; keep the copies strongly in the table -> the last
+/// row; copy for a lone subject too -> the "lone subject" row.
+#[test]
+fn each_thread_counts_references_on_its_own_copy_of_a_shared_design() {
+    let _resets = resets_shared();
+    let key = |s: usize| HotKey {
+        fit: 0,
+        model: 0x1000,
+        subject: 0x40_0000 + s * 0x40,
+        n: 1,
+        n_in: 2,
+        kind: 0,
+        class: 0,
+    };
+    let stamp = HotStamp { prints: 1, gen: 7 };
+    let plan = square_plan();
+    let a: Kernels = Arc::new(Variants::default().with(plan.clone()));
+    let mut t = HotTable::default();
+    let mut served = |s: usize| {
+        t.put(key(s), stamp, None, &a);
+        t.get(&key(s), stamp, None).expect("served")
+    };
+    assert!(Arc::ptr_eq(&served(0), &a), "a lone subject uses the original");
+    assert!(Arc::ptr_eq(&served(0), &a), "also when it is kept again");
+    let (one, two) = (served(1), served(2));
+    assert!(!Arc::ptr_eq(&one, &a), "a second subject: this thread's own copy");
+    assert!(Arc::ptr_eq(&one, &two), "one copy per thread, not per subject");
+    assert!(Arc::ptr_eq(&one[0], &plan), "the copy serves the same plan");
+    let other = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut t = HotTable::default();
+            t.put(key(3), stamp, None, &a);
+            t.get(&key(3), stamp, None).expect("served")
+        });
+        h.join().unwrap()
+    });
+    assert!(!Arc::ptr_eq(&other, &one), "another thread: its own copy");
+    assert!(!Arc::ptr_eq(&other, &a));
+    drop((one, two, other));
+    assert_eq!(Arc::strong_count(&a), 1, "the table holds no strong reference");
+    drop(a);
+    assert!(t.get(&key(1), stamp, None).is_none(), "the copies go with the original");
+    assert_eq!(Arc::strong_count(&plan), 1, "and so do their plans");
+}
+
+/// A full list keeps a variant that served last in some thread's copy, which is where a
+/// shared design's hits are recorded, and still makes room when every variant did. Mutations:
+/// `served_last` reads its own `mru` alone -> the touched variant goes; no fallback -> a panic.
+#[test]
+fn a_full_variant_list_keeps_the_one_a_threads_copy_served_last() {
+    let _resets = resets_shared();
+    let first = square_plan();
+    let second = square_plan();
+    let mut v = Variants::default().with(first.clone()).with(second.clone());
+    for _ in 2..MAX_VARIANTS {
+        v = v.with(square_plan());
+    }
+    let v = Arc::new(v);
+    v.for_thread(0x10);
+    v.for_thread(0x20).hit(0);
+    assert_eq!(v.mru.load(Relaxed), MAX_VARIANTS - 1, "fixture: only the copy saw the hit");
+    let v = v.with(square_plan());
+    assert_eq!(v.len(), MAX_VARIANTS);
+    assert!(v.iter().any(|p| Arc::ptr_eq(p, &first)), "the touched one stays");
+    assert!(!v.iter().any(|p| Arc::ptr_eq(p, &second)), "the oldest other one goes");
+    let copy = |mru| {
+        let mru = AtomicUsize::new(mru);
+        Some(Arc::new(Variants { plans: v.plans.clone(), mru, ..Default::default() }))
+    };
+    *v.copies.lock().unwrap() = (0..MAX_VARIANTS).map(copy).collect();
+    let v = v.with(square_plan());
+    assert_eq!(v.len(), MAX_VARIANTS);
+    assert!(!v.iter().any(|p| Arc::ptr_eq(p, &first)), "each served a thread last: the oldest");
+}
+
+/// The kept forwards of a population spread over the table's parts, so threads on different
+/// subjects seldom wait for each other. Mutation: `kept_lock` always takes part 0 -> one part.
+#[test]
+fn kept_forwards_of_neighbouring_subjects_use_different_locks() {
+    let _resets = resets_shared();
+    let size = std::mem::size_of::<crate::types::Subject>();
+    let scope = 0x7a_5a4d_u64;
+    let owners: Vec<usize> = (0..256).map(|i| 0x7b_0000_0000 + i * size).collect();
+    for &o in &owners {
+        kept_lock(o)
+            .insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: 0x7a_0003 });
+    }
+    let parts: Vec<usize> = kept_table()
+        .iter()
+        .map(|s| s.lock().values().filter(|k| k.scope == scope).count())
+        .collect();
+    assert_eq!((parts.iter().sum::<usize>(), kept_in(scope)), (256, 256));
+    let used = parts.iter().filter(|&&n| n > 0).count();
+    assert!(used >= KEPT_SHARDS / 2, "{used} parts used");
+    drop_scope(scope);
+    assert_eq!(kept_in(scope), 0, "every part is cleared");
+}
+
 /// A thread that only looks plans up (no put follows) lets go of a dropped scope's plans: a
 /// `get` under a newer stamp releases every entry filled under the old one, for either half of
 /// the stamp. Mutation: drop `release_stale` from `get` → the `weak_count` rows fail.
@@ -3097,7 +3197,7 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
             })
             .expect("records");
             rec.plan(l2(), 2, 0).expect("plans");
-            kept_lock().insert(
+            kept_lock(s.as_ptr() as usize).insert(
                 s.as_ptr() as usize,
                 Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: m.plan_id.get() },
             );
@@ -3842,17 +3942,18 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
 }
 
 /// A run given up on a rejected attempt can end in a leg that holds no body, and its reverse
-/// reads the leg before it: at every length of the run, the adjoints of a run of many legs are
-/// those of a run of one, bit for bit.
+/// reads the leg before it. Such a run is unfinished, so its adjoints are `NaN` whatever its
+/// legs; those of a run that finishes are, in many legs, those in one, bit for bit.
 ///
-/// Mutation: `run_loop_rev` stepping back one leg at a time.
+/// Mutations: `run_loop_rev` stepping back one leg at a time; the tail's points reversed as
+/// saved ones.
 #[test]
 fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
     let _resets = resets_shared();
     use crate::ode::solver::OdeMethod;
-    let mut empty = 0;
+    let (mut empty, mut finished) = (0, 0);
     for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rodas5P] {
-        for max_steps in 1..12 {
+        for max_steps in 1..24 {
             let _rec = begin();
             let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
             let y = case_ode_steps(m, max_steps)(&et);
@@ -3862,6 +3963,7 @@ fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
             let mut run = |leg: usize| {
                 ode_loop::LEG_AT.with(|c| c.set(leg));
                 let fwd = plan.forward_kept(Layout::F64, &[1.6, 1.2], &[]).expect("runs");
+                let whole = (0..plan.n_out()).all(|i| plan.kept_out(&fwd, i)[0].is_finite());
                 for lg in &fwd.logs {
                     if let CallLog::Ode(lg) = lg {
                         empty += usize::from(lg.ends_in_an_empty_leg());
@@ -3872,14 +3974,21 @@ fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
                 let mut g = [0.0; 2];
                 assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &du));
                 ode_loop::LEG_AT.with(|c| c.set(1 << 20));
-                g.map(f64::to_bits)
+                (whole, g)
             };
-            let one = run(usize::MAX);
-            assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?} {max_steps}");
-            assert_eq!(one, run(1), "{m:?}, {max_steps} steps");
+            let (one, many) = (run(usize::MAX), run(1));
+            let at = format!("{m:?}, {max_steps} steps");
+            if one.0 {
+                finished += 1;
+                assert!(one.1.iter().all(|g| g.is_finite()), "{at}: {one:?}");
+                assert_eq!(one.1.map(f64::to_bits), many.1.map(f64::to_bits), "{at}");
+            } else {
+                assert!(one.1.iter().chain(&many.1).all(|g| g.is_nan()), "{at}: {one:?} {many:?}");
+            }
         }
     }
     assert!(empty > 0, "no run ended in an empty leg");
+    assert!(finished >= 3, "{finished} runs finished");
 }
 
 /// A small run handed a large run's buffer keeps its own tape and holds no more than that needs,

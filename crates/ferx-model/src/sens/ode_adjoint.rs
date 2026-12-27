@@ -1317,7 +1317,7 @@ pub fn apply_expression_scale<T: VmNum>(
         for y in preds.iter_mut() {
             // Production's order: the scale, then the LTBS log (`apply_output_transform`
             // left it for here).
-            *y = crate::sens::ode_provider::ltbs_readout(*y);
+            *y = crate::pk::ltbs_log_g(*y);
         }
     }
     Some(preds)

@@ -7678,6 +7678,7 @@ pub fn run_saem(
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
     let out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
