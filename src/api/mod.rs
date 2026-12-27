@@ -445,6 +445,9 @@ mod tests_param_corr;
 #[cfg(test)]
 #[path = "tests/ode_solver_diagnostics_tests.rs"]
 mod ode_solver_diagnostics_tests;
+#[cfg(test)]
+#[path = "tests/unfinished_solve_tests.rs"]
+mod unfinished_solve_tests;
 
 #[cfg(test)]
 #[path = "tests/non_fit_diagnostics_tests.rs"]

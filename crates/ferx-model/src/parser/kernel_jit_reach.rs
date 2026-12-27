@@ -1044,7 +1044,16 @@ mod tests {
             let auto = || recorded(rate, max_steps, OdeMethod::Auto);
             let (lanes, grads) = lanes_and_grads_at(auto(), lay, 2, &[0.0; 2]);
             let alone = lanes_and_grads_at(recorded(rate, max_steps, kept), lay, 2, &[0.0; 2]);
-            assert_eq!((&lanes, &grads), (&alone.0, &alone.1), "rate {rate}, {max_steps}");
+            let bits = |l: &[Vec<f64>], g: &[Vec<f64>]| {
+                l.iter().chain(g).flatten().map(|x| x.to_bits()).collect::<Vec<_>>()
+            };
+            if max_steps > 20 {
+                assert_eq!(
+                    bits(&lanes, &grads),
+                    bits(&alone.0, &alone.1),
+                    "rate {rate}, {max_steps}"
+                );
+            }
             let plan = auto().plan(Layout::F64, 2, 0).expect("plans");
             let rows =
                 plan.forward_rows(Layout::F64, &[0.0; 2], &[], &[1.0, 0.0, 0.0, 1.0], 2).unwrap();
@@ -1056,9 +1065,16 @@ mod tests {
                 let (mut ub, mut ut) = ([0.0; 2], [0.0; 4]);
                 assert!(plan.reverse_rows(&rows, &bar, None, &mut ub, &mut [], &mut ut, &mut []));
                 let got = [grads[i][..].to_vec(), vec![a.1[0], b.1[0]], ub.to_vec()];
-                assert_eq!(a.0[0], w[0]);
+                assert!(a.0[0] == w[0] || max_steps == 20 && a.0[0].is_nan());
                 for (at, got) in got.iter().enumerate() {
                     for (g, w) in got.iter().zip(&w[1..]) {
+                        // Out of steps, the re-solve reaches neither time: the value, its
+                        // tangents and every adjoint it feeds are `NaN` together.
+                        if max_steps == 20 {
+                            assert!(lanes[i][0].is_nan() && w.is_nan(), "output {i}: {w}");
+                            assert!(g.is_nan(), "output {i}, reader {at}: {g}");
+                            continue;
+                        }
                         let gap = (g - w).abs() / (1.0 + w.abs());
                         assert!(gap.is_finite());
                         worst[at] = worst[at].max(gap);
@@ -1068,6 +1084,227 @@ mod tests {
             eprintln!("rate {rate}, {max_steps}: reverse, rows, their reverse vs lanes {worst:?}");
             assert!(worst.iter().all(|w| *w < 1e-13), "rate {rate}, {max_steps}: {worst:?}");
         }
+    }
+
+    /// A recorded segment weighs a step as the dual solve does: a depot emptied at 1e3 to 1e80, beside two states in units 1e14 apart, by
+    /// every stiff method, whose matrix the pivot tolerance refuses. The same steps leave the same
+    /// numbers to rounding (`ode23s`, no attempt of which is close to its limit); where the last digit
+    /// of an error estimate tips one, both are the solution. Mutation: the host's
+    /// `LU_WEIGHED` read as a refusal; the blocks of such a matrix put to the pivot tolerance again.
+    #[test]
+    fn a_recorded_segment_weighs_a_step_as_the_dual_solve_does() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::rosenbrock::{JacFnG, RhsGuard};
+        use crate::ode::solver::OdeMethod;
+        use crate::sens::dual2::Dual2;
+        use crate::sens::num::PkNum;
+        fn solve<T: PkNum>(
+            e: [T; 2], (ka, unit): (f64, f64), method: OdeMethod, record: bool,
+        ) -> Vec<T> {
+            let k = |c: f64| T::from_f64(c);
+            let vol = 1e10 / unit;
+            let opts = OdeSolverOptions { method, ..Default::default() };
+            let p = [k(ka / unit) * e[0].exp(), k(0.1 / unit) * e[1].exp()];
+            let u0 = [k(100.0), k(0.0), k(0.0), k(100.0), k(0.0)];
+            let rhs = |u: &[T], p: &[T], _t: T, du: &mut [T]| {
+                du[0] = u[0] * p[0] * k(-1.0);
+                du[1] = u[0] * p[0] - u[1] * p[1];
+                du[2] = u[1] * k(vol);
+                // An amount against a concentration in a volume of 1e-14.
+                let flow = u[3] * k(0.1 / unit) - u[4] * k(1e-15 / unit);
+                (du[3], du[4]) = (flow * k(-1.0), flow * k(1e14));
+            };
+            let jac = |_: &[T], p: &[T], _: T, j: &mut [T], ft: &mut [T]| {
+                j.fill(k(0.0));
+                ft.fill(k(0.0));
+                (j[0], j[5], j[6], j[11]) = (p[0] * k(-1.0), p[0], p[1] * k(-1.0), k(vol));
+                (j[18], j[19]) = (k(-0.1 / unit), k(1e-15 / unit));
+                (j[23], j[24]) = (k(1e13 / unit), k(-0.1 / unit));
+                true
+            };
+            let (mut auto, span, at) =
+                (OdeAutoSwitchState::default(), (0.0, 2.0 * unit), [2.0 * unit]);
+            let (h, _) = if record {
+                T::ode_segment(&rhs, &u0, span, &p, &at, &[], &opts, &mut auto)
+                    .expect("records as a loop call")
+            } else {
+                let jac: &JacFnG<'_, T> = &jac;
+                let _g = RhsGuard::register_jac_g::<T>(&rhs, &jac);
+                crate::ode::solver::integrate_resolved_g(
+                    &rhs,
+                    &u0,
+                    span,
+                    &p,
+                    &at,
+                    &[],
+                    &opts,
+                    None,
+                    &mut auto,
+                )
+            };
+            h[0].u[1..].to_vec()
+        }
+        let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let (mut worst, mut off) = (0.0f64, [0.0f64; 2]);
+        for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
+            // The last in a unit of time in which every `1/(γh)` is under 1e-12.
+            for (ka, unit) in [1e3, 1e11, 1e13, 1e17, 1e24, 1e54, 1e80]
+                .map(|k| (k, 1.0))
+                .into_iter()
+                .chain([(1e3, 1e14)])
+            {
+                FORCE.with(|f| f.set(true));
+                let _rec = begin();
+                let y = solve([Tr::eta(0, 0.0), Tr::eta(1, 0.0)], (ka, unit), method, true);
+                let rec = end(Some(y.iter().map(|x| x.reg()).collect())).expect("records");
+                let (lanes, _) = lanes_and_grads_at(rec, lay, 2, &[0.0; 2]);
+                let at = [Dual2::<2>::var(0.0, 0), Dual2::<2>::var(0.0, 1)];
+                let dual = solve(at, (ka, unit), method, false);
+                // The central state and the area under it, over 1e-10; `∂/∂ log` of `ka` and `ke`.
+                let b = 100.0 * (-0.2f64).exp();
+                let area = 1e13 * (1.0 - (-0.2f64).exp() - 0.1 / ka);
+                let half = 50.0 * (1.0 + (-0.4f64).exp());
+                let far = (100.0 - half) * 1e14;
+                let want = [
+                    [b, 0.0, -0.2 * b],
+                    [area, 0.0, 2e10 * b - area],
+                    [half, 0.0, 0.0],
+                    [far, 0.0, 0.0],
+                ];
+                for ((l, d), w) in lanes.iter().zip(&dual).zip(want) {
+                    let d = [d.value, d.grad[0], d.grad[1]];
+                    for k in 0..3 {
+                        let gap = (l[k] - d[k]).abs() / w[0];
+                        let (el, ed) = ((l[k] - w[k]).abs() / w[0], (d[k] - w[k]).abs() / w[0]);
+                        assert!(gap.is_finite() && el.is_finite(), "{method:?} {ka:e}");
+                        if method == OdeMethod::Rosenbrock23 {
+                            worst = worst.max(gap);
+                        }
+                        off = [off[0].max(el), off[1].max(ed)];
+                    }
+                }
+            }
+        }
+        eprintln!("recorded vs dual {worst:.1e}, each from the solution {off:?}");
+        assert!(off[0] < 2e-3 && off[1] < 1e-2, "{off:?}");
+        assert!(worst < 1e-9, "{worst:.1e}");
+    }
+
+    /// The plain, the dual and the compiled loop decide alike on every step of a chain of one, two
+    /// and three states emptied at rates from 1e3 to 1e40 (the last two of the three exchanging):
+    /// as many attempts, as many of them rejected. From 1e14 on the pivot tolerance refuses `W` at
+    /// a step the error allows, and in a unit of time of 1e-14 it refuses every small entry of a
+    /// long step, that of a one-state block too. Then the step has to be weighed, which the compiled
+    /// loop does a level further on (`linsolve::Swaps::Value`). A dual divides by multiplying with
+    /// the reciprocal, so its last bit can tip one step.
+    ///
+    /// Mutations, each red here: what the step without row swaps refuses, the matrix or a one-state
+    /// block of it, taken for singular; a one-state block of a weighed matrix put to the tolerance.
+    #[test]
+    fn the_three_loops_decide_alike_where_the_pivot_tolerance_refuses() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::ode::rosenbrock::{JacFnG, RhsGuard};
+        use crate::ode::solver::{with_solver_stats, OdeMethod};
+        use crate::sens::dual2::Dual2;
+        use crate::sens::num::PkNum;
+        fn solve<T: PkNum>(
+            e: [T; 2], n: usize, (ka, unit): (f64, f64), method: OdeMethod, record: bool,
+        ) -> Vec<T> {
+            let k = |c: f64| T::from_f64(c);
+            let opts = OdeSolverOptions { method, ..Default::default() };
+            let p = [k(ka / unit) * e[0].exp(), k(0.3 / unit) * e[1].exp()];
+            let back = k(0.2 / unit);
+            let u0: Vec<T> = (0..n).map(|i| k(if i == 0 { 100.0 } else { 0.0 })).collect();
+            let rhs = |u: &[T], p: &[T], _t: T, du: &mut [T]| {
+                du[0] = u[0] * p[0] * k(-1.0);
+                if u.len() == 2 {
+                    du[1] = u[0] * p[0] - u[1] * p[1];
+                } else if u.len() == 3 {
+                    let flow = u[1] * p[1] - u[2] * back;
+                    du[1] = u[0] * p[0] - flow;
+                    du[2] = flow;
+                }
+            };
+            let jac = |u: &[T], p: &[T], _: T, j: &mut [T], ft: &mut [T]| {
+                j.fill(k(0.0));
+                ft.fill(k(0.0));
+                let n = u.len();
+                j[0] = p[0] * k(-1.0);
+                if n > 1 {
+                    (j[n], j[n + 1]) = (p[0], p[1] * k(-1.0));
+                }
+                if n == 3 {
+                    (j[5], j[7], j[8]) = (back, p[1], back * k(-1.0));
+                }
+                true
+            };
+            let (mut auto, span, at) =
+                (OdeAutoSwitchState::default(), (0.0, 2.0 * unit), [2.0 * unit]);
+            let (h, _) = if record {
+                T::ode_segment(&rhs, &u0, span, &p, &at, &[], &opts, &mut auto)
+                    .expect("records as a loop call")
+            } else {
+                let jac: &JacFnG<'_, T> = &jac;
+                let _g = RhsGuard::register_jac_g::<T>(&rhs, &jac);
+                crate::ode::solver::integrate_resolved_g(
+                    &rhs,
+                    &u0,
+                    span,
+                    &p,
+                    &at,
+                    &[],
+                    &opts,
+                    None,
+                    &mut auto,
+                )
+            };
+            h[0].u.clone()
+        }
+        let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let (mut apart, mut worst) = (0, 0.0f64);
+        for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
+            for n in 1..=3 {
+                let rates = [1e3, 1e11, 1e14, 1e20, 1e40].map(|k| (k, 1.0));
+                for ka in rates.into_iter().chain([(1.0, 1e14)]) {
+                    let at = [Dual2::<2>::var(0.0, 0), Dual2::<2>::var(0.0, 1)];
+                    let (plain, a) = with_solver_stats(|| solve([0.0f64; 2], n, ka, method, false));
+                    let (dual, b) = with_solver_stats(|| solve(at, n, ka, method, false));
+                    FORCE.with(|f| f.set(true));
+                    let rec = {
+                        let _rec = begin();
+                        let y = solve([Tr::eta(0, 0.0), Tr::eta(1, 0.0)], n, ka, method, true);
+                        end(Some(y.iter().map(|x| x.reg()).collect())).expect("records")
+                    };
+                    let plan = rec.plan(lay, 2, 0).expect("plans");
+                    let u = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                    let (fwd, c) =
+                        with_solver_stats(|| plan.forward_kept(lay, &u, &[]).expect("runs"));
+                    let n_of = |s: &crate::ode::solver::OdeSolverStats| {
+                        [s.attempted_steps, s.rejected_steps, s.kept_unfinished_segments()]
+                    };
+                    let case = format!("{method:?}, {n} states, {ka:?}");
+                    eprintln!("{case}: {:?} {:?} {:?}", n_of(&a), n_of(&b), n_of(&c));
+                    assert_eq!(n_of(&a), n_of(&c), "{case}: plain and compiled");
+                    assert!(a.attempted_steps.abs_diff(b.attempted_steps) <= 1, "{case}: dual");
+                    apart += usize::from(n_of(&a) != n_of(&b));
+                    assert!(
+                        a.attempted_steps < 1000 && a.kept_unfinished_segments() == 0,
+                        "{case}"
+                    );
+                    for i in 0..n {
+                        for g in [dual[i].value, plan.kept_out(&fwd, i)[0]] {
+                            let gap = (g - plain[i]).abs();
+                            assert!(gap.is_finite(), "{case}");
+                            worst = worst.max(gap);
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("MEASURE worst {worst:.1e}, dual apart {apart}");
+        // Measured: 1.4e-3 of 55 where the dual takes one step fewer, 1.4e-7 elsewhere; the
+        // tolerance is 1e-4 of the value.
+        assert!(worst < 5e-3 && apart <= 2, "{worst:.1e} {apart}");
     }
 
     /// A recorded segment of one, two and three decaying states is the dual solve by the same

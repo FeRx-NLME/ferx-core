@@ -1000,6 +1000,7 @@ pub(super) fn record_segment(
             vals.push(dt0);
             record_body(&vals, caps, |v| {
                 let mut sb = sol::make_step_body::<Tr>(n, m);
+                sb.set_tolerances(&opts);
                 sb.set_dense_required(!interp_at.is_empty());
                 sb.set_carried(&v[n..n + c]);
                 // The driver's own numbers: no derivative goes through them.
@@ -1507,7 +1508,7 @@ pub enum Entry {
     Settled { at: usize },
     /// The current state, from slot `at` on, became output point `idx` of the hard (`saveat`) or
     /// soft list.
-    Point { soft: bool, idx: usize, diverged: bool, at: usize },
+    Point { soft: bool, idx: usize, unfinished: bool, at: usize },
     /// An in-step read-out of method `m`'s continuous extension: component `i` of soft sample
     /// `idx`, at abscissa `theta` of a step of size `dt` (both constants of the reverse), off
     /// carried region `r`; the state it started at from slot `at` on.
@@ -2156,14 +2157,14 @@ impl LoopRun {
     }
 
     /// Take the current state's lanes as a point.
-    fn take_point(&self, st: &mut RunState, soft: bool, diverged: bool) {
+    fn take_point(&self, st: &mut RunState, soft: bool, unfinished: bool) {
         let (n, l) = (self.spec.n, self.l);
         let buf = self.buf.borrow();
         let at = st.u;
         let u = &buf[at * l..(at + n) * l];
         let dst = if soft { &mut st.soft } else { &mut st.hard };
         let idx = dst.len() / (n * l);
-        if diverged {
+        if unfinished {
             // `v · NaN` in every lane, as the dual tail is formed.
             dst.extend(u.iter().map(|&v| v * f64::NAN));
         } else {
@@ -2175,7 +2176,7 @@ impl LoopRun {
             let mut pts = if soft { r.soft.borrow_mut() } else { r.hard.borrow_mut() };
             for (sd, d) in pts.iter_mut().enumerate() {
                 let tu = &tb[sd * stride + at * l..sd * stride + (at + n) * l];
-                if diverged {
+                if unfinished {
                     d.extend(tu.iter().map(|&v| v * f64::NAN));
                 } else {
                     d.extend_from_slice(tu);
@@ -2183,7 +2184,7 @@ impl LoopRun {
             }
         }
         if let Some(log) = st.log.as_mut() {
-            log.entries.push(Entry::Point { soft, idx, diverged, at });
+            log.entries.push(Entry::Point { soft, idx, unfinished, at });
         }
     }
 
@@ -2340,9 +2341,9 @@ impl sol::LaneHook for Hook {
             }
         }
     }
-    fn tail(&self, soft: bool, diverged: bool) {
+    fn tail(&self, soft: bool, unfinished: bool) {
         let mut st = self.0.st.borrow_mut();
-        self.0.take_point(&mut st, soft, diverged);
+        self.0.take_point(&mut st, soft, unfinished);
     }
     fn switches(&self) -> usize {
         self.0.spec.bodies.jumps.len() / 2
@@ -2859,11 +2860,11 @@ fn run_loop_rev_g(
     let (whole, mut leg, mut again) = (log.len > 0, log.legs.len(), take_spare());
     for (at, e) in log.entries.iter().enumerate().rev() {
         match *e {
-            Entry::Point { soft, idx, diverged, at: u } => {
+            Entry::Point { soft, idx, unfinished, at: u } => {
                 let at = (if soft { n_hard + idx } else { idx }) * nl;
                 for (a, g) in adj.chunks_exact_mut(stride).zip(out_adj.chunks_exact(out_w)) {
                     for (x, &g) in a[u * l..][..nl].iter_mut().zip(&g[at..at + nl]) {
-                        *x += if diverged { g * f64::NAN } else { g };
+                        *x += if unfinished { g * f64::NAN } else { g };
                     }
                 }
             }

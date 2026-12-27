@@ -671,6 +671,7 @@ impl Drop for SsRunScope {
     fn drop(&mut self) {
         if let Some((id, _)) = &self.0 {
             drop_ss_run(*id);
+            crate::ode::solver::drop_unfinished_solves(*id);
         }
     }
 }

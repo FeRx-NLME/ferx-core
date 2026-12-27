@@ -6972,7 +6972,8 @@ fn ebe_gradient_fd_takes_the_roundoff_step_where_a_solve_is_unfinished() {
 
 /// #3145 through the production objective: the counters the gate reads are the ones a subject's
 /// own inner solve leaves. One model, one subject, both sides: at the default step budget every
-/// FD gradient takes the integrating step, and on a budget no segment can finish within, none.
+/// FD gradient takes the integrating step, and on a budget no segment can finish within the
+/// objective has no value, so none is taken.
 #[test]
 fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes() {
     let (_, subject, _) = tmdd_2868_fixture();
@@ -6988,7 +6989,7 @@ fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes()
     .expect("one-compartment ODE parses");
     model.gradient_method = GradientMethod::Fd;
     let params = model.default_params.clone();
-    for (max_steps, want) in [(None, Some(1e-3)), (Some(1), None)] {
+    for (max_steps, finishes) in [(None, true), (Some(1), false)] {
         let _fit =
             crate::ode::solver::arm_ode_solver_override(crate::ode::solver::OdeSolverOverride {
                 method: Some(crate::ode::OdeMethod::Rk45),
@@ -7000,8 +7001,8 @@ fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes()
         find_ebe(&model, &subject, &params, 20, 1e-5, None, None, 0);
         let calls = take_ebe_fd_calls();
         assert!(
-            !calls.is_empty() && calls.iter().all(|c| *c == (want, None)),
-            "max_steps {max_steps:?}: want step {want:?}, {calls:?}"
+            calls.is_empty() != finishes && calls.iter().all(|c| *c == (Some(1e-3), None)),
+            "max_steps {max_steps:?}: {calls:?}"
         );
     }
 }

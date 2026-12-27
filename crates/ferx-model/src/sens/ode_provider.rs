@@ -30,7 +30,6 @@
 //! `parity` in `src/sens/ode_adjoint_tests.rs`.
 #![allow(clippy::needless_range_loop)]
 
-use crate::math::PortableMath;
 use crate::ode::predictions::{input_rate_consumes_cmt, OdeReadout, OdeSpec, PreparedForcings};
 use crate::ode::solver::{solve_ode_g_certified, solve_ode_g_with_auto_state, OdeAutoSwitchState};
 use crate::pk::absorption::{InputRateForcing, PreparedInputRate};
@@ -665,27 +664,9 @@ pub fn apply_output_transform<T: crate::sens::num::vm::VmNum>(model: &CompiledMo
     let deferred =
         matches!(model.scaling, ScalingSpec::ExpressionScale { .. } | ScalingSpec::PerCmt(_));
     if model.log_transform && !deferred {
-        ltbs_readout(p)
-    } else {
-        p
-    }
-}
-
-/// The LTBS log of a dual readout. The value goes through the shared generic transform —
-/// the same floor-then-log production runs on f64 (#451). The gradient keys on the strict
-/// `> LTBS_FLOOR` boundary, matching the analytical path (`provider.rs`) and
-/// `apply_log_transform`'s clamp semantics: at or below the floor the readout is clamped to
-/// a constant so its derivatives vanish, rather than `guard_floor` retaining the jet exactly
-/// at the floor (#460 review). Above the floor the dual `ln` carries the jet (and
-/// `ltbs_log_g` is then just `p.ln()`). A `NaN` stays `NaN`.
-pub fn ltbs_readout<T: crate::sens::num::PkNum>(p: T) -> T {
-    if p.br_is_nan() {
-        p
-    } else if p.br_cmp_c(crate::sens::num::BranchCmp::Gt, crate::pk::LTBS_FLOOR) {
         crate::pk::ltbs_log_g(p)
     } else {
-        // At or below the floor: `ln` of the floor itself (`guard_floor`).
-        T::from_f64(crate::pk::LTBS_FLOOR.pln())
+        p
     }
 }
 
@@ -727,6 +708,12 @@ fn resolve_obs_readout<T: crate::sens::num::vm::VmNum>(
     // linearise the same expression under stacked resets too.
     let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(subject.readout_time(j));
     let raw = match &ode.readout {
+        // As `read_observable`: no expression may read a state the solve did not reach.
+        OdeReadout::Single(_) | OdeReadout::PerCmt(_)
+            if st.first().is_some_and(|x| x.br_is_nan()) =>
+        {
+            st[0]
+        }
         OdeReadout::ObsCmt(idx) => st.get(*idx).copied().unwrap_or(T::from_f64(0.0)),
         OdeReadout::Single(_) => ode
             .readout_program

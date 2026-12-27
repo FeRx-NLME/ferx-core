@@ -319,7 +319,7 @@ fn a_singular_block_is_flagged_and_leaves_finite_values() {
         let k = |c: f64| Tr::from_f64(c);
         let mut m = [e[0], k(0.0), k(0.0), k(3.0), e[1], k(1.0), k(4.0), k(1.0), k(2.0)];
         let mut piv = vec![k(0.0); lu_piv_len::<Tr>(3)];
-        let ok = lu_factor_flag_g(&mut m, &mut piv, 3);
+        let ok = lu_factor_flag_g(&mut m, &mut piv, 3, &[]);
         let mut x = [k(1.0), k(2.0), k(3.0)];
         lu_solve_in_place_g(&m, &piv, 3, &mut x);
         vec![ok, x[0], x[1], x[2]]
@@ -3695,17 +3695,18 @@ fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
 }
 
 /// A run given up on a rejected attempt can end in a leg that holds no body, and its reverse
-/// reads the leg before it: at every length of the run, the adjoints of a run of many legs are
-/// those of a run of one, bit for bit.
+/// reads the leg before it. Such a run is unfinished, so its adjoints are `NaN` whatever its
+/// legs; those of a run that finishes are, in many legs, those in one, bit for bit.
 ///
-/// Mutation: `run_loop_rev` stepping back one leg at a time.
+/// Mutations: `run_loop_rev` stepping back one leg at a time; the tail's points reversed as
+/// saved ones.
 #[test]
 fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
     let _resets = resets_shared();
     use crate::ode::solver::OdeMethod;
-    let mut empty = 0;
+    let (mut empty, mut finished) = (0, 0);
     for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rodas5P] {
-        for max_steps in 1..12 {
+        for max_steps in 1..24 {
             let _rec = begin();
             let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
             let y = case_ode_steps(m, max_steps)(&et);
@@ -3715,6 +3716,7 @@ fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
             let mut run = |leg: usize| {
                 ode_loop::LEG_AT.with(|c| c.set(leg));
                 let fwd = plan.forward_kept(Layout::F64, &[1.6, 1.2], &[]).expect("runs");
+                let whole = (0..plan.n_out()).all(|i| plan.kept_out(&fwd, i)[0].is_finite());
                 for lg in &fwd.logs {
                     if let CallLog::Ode(lg) = lg {
                         empty += usize::from(lg.ends_in_an_empty_leg());
@@ -3725,14 +3727,21 @@ fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
                 let mut g = [0.0; 2];
                 assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &du));
                 ode_loop::LEG_AT.with(|c| c.set(1 << 20));
-                g.map(f64::to_bits)
+                (whole, g)
             };
-            let one = run(usize::MAX);
-            assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?} {max_steps}");
-            assert_eq!(one, run(1), "{m:?}, {max_steps} steps");
+            let (one, many) = (run(usize::MAX), run(1));
+            let at = format!("{m:?}, {max_steps} steps");
+            if one.0 {
+                finished += 1;
+                assert!(one.1.iter().all(|g| g.is_finite()), "{at}: {one:?}");
+                assert_eq!(one.1.map(f64::to_bits), many.1.map(f64::to_bits), "{at}");
+            } else {
+                assert!(one.1.iter().chain(&many.1).all(|g| g.is_nan()), "{at}: {one:?} {many:?}");
+            }
         }
     }
     assert!(empty > 0, "no run ended in an empty leg");
+    assert!(finished >= 3, "{finished} runs finished");
 }
 
 /// A small run handed a large run's buffer keeps its own tape and holds no more than that needs,

@@ -3231,6 +3231,9 @@ fn find_ebe_solve(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+        if !has_value(&obj, e) {
+            return no_gradient(n_eta);
+        }
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
     };
     // The gradient a fused pass ([`PrimeFn`]) took at the exact bits of its point.
@@ -4520,6 +4523,9 @@ fn find_ebe_iov_seeded(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        if !has_value(&obj, p) {
+            return no_gradient(n_flat);
+        }
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
     };
     // The gradient a fused trial ([`PrimeFn`]) took at the exact bits of its point.
@@ -8674,6 +8680,18 @@ fn gradient_fd(obj: &dyn Fn(&[f64]) -> f64, x: &[f64], n: usize) -> Vec<f64> {
     gradient_fd_step(obj, x, None, n, FD_GRADIENT_STEP)
 }
 
+/// The gradient where the objective has no value: none, which ends a search there. A difference
+/// between two such points is that same zero, at the price of `4n` failed solves, and next to the
+/// domain it is the height of the `1e20` rail over the step length, not a slope.
+fn no_gradient(n: usize) -> Vec<f64> {
+    vec![0.0; n]
+}
+
+/// Whether the objective has a value at `x`.
+fn has_value(obj: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> bool {
+    crate::stats::likelihood::is_usable_subject_nll(obj(x))
+}
+
 /// The inner search's FD gradient: [`gradient_fd`] on an objective that never integrates, the
 /// given `integrating_step` on one that does — `Some` exactly when
 /// [`model_integrating_fd_step`] gives one and the inner solve's per-iterate
@@ -8790,9 +8808,8 @@ fn fd_jacobian_ode_override(
 /// one subject's work, on one worker.
 ///
 /// A tighter solve can fail where the fit's own does not, and a failed one need not look
-/// failed: a segment that runs out of `ode_max_steps` or `ode_stiff_abort_after` is padded with
-/// its last state, and a step force-accepted at `min_dt` finishes the segment over the error
-/// test, so either way the difference stays finite without meeting the tolerance. So the pass
+/// failed: a step force-accepted at `min_dt` finishes the segment over the error test, so the
+/// difference stays finite without meeting the tolerance. So the pass
 /// is accepted only if it is finite and the trajectories it **kept** have no unfinished segment
 /// and no clamped step. An `auto` attempt the guard discarded and re-solved cleanly does not
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and

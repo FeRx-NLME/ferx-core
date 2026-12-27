@@ -11,6 +11,7 @@ pub mod three_compartment;
 pub mod topology;
 pub mod two_compartment;
 
+use crate::math::PortableMath;
 use crate::types::{
     CompiledModel, DoseAttrMap, DoseEvent, PkModel, PkParams, ScalingSpec, Subject,
 };
@@ -1630,13 +1631,20 @@ pub fn apply_log_transform(model: &CompiledModel, preds: &mut [f64]) {
     }
 }
 
-/// The LTBS log transform, generic over `T: PkNum`, shared by the `f64` predictor and the
-/// dual walks (#438 review #4 / #451): `p.max(LTBS_FLOOR).ln()` for `f64`. `guard_floor`
-/// floors `NaN` too (like `f64::max`); dual callers that must keep a `NaN` visible
-/// pre-check it.
+/// The LTBS log transform `ln(max(p, LTBS_FLOOR))`, generic over `T: PkNum`: the one copy the
+/// `f64` predictor and every sensitivity walk run (#438 review #4 / #451). At or below the
+/// floor the prediction is clamped to a constant, so its derivatives vanish (#460 review). A
+/// `NaN` stays `NaN`: `f64::max` would turn the prediction of a failed solve into the finite
+/// `ln(LTBS_FLOOR)`, which scores as a value (#449 review).
 #[inline]
 pub fn ltbs_log_g<T: crate::sens::num::PkNum>(p: T) -> T {
-    p.guard_floor(LTBS_FLOOR).ln()
+    if p.br_cmp_c(crate::sens::num::BranchCmp::Gt, LTBS_FLOOR) {
+        p.ln()
+    } else if p.br_is_nan() {
+        p
+    } else {
+        T::from_f64(LTBS_FLOOR.pln())
+    }
 }
 
 /// IOV predictions with per-dose occasion accounting (#104): per-event PK parameters carry

@@ -427,6 +427,31 @@ fn lu_factor_body<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> bool {
     true
 }
 
+/// `m` eliminated down its diagonal in place, whatever its entries' size: `false` at a pivot that
+/// is zero or not finite. What a solve with these factors loses is the caller's to bound
+/// ([`crate::ode::rosenbrock::weigh`]). `piv` as [`lu_solve_in_place_g`] reads it.
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn lu_factor_diagonal_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> bool {
+    for col in 0..n {
+        let pivot = m[col * n + col];
+        if pivot.plain() == 0.0 || !pivot.plain().is_finite() {
+            return false;
+        }
+        piv[col] = T::from_f64(col as f64);
+        for r in col + 1..n {
+            let factor = m[r * n + col] / pivot;
+            m[r * n + col] = factor;
+            for c in col + 1..n {
+                m[r * n + c] = m[r * n + c] - factor * m[col * n + c];
+            }
+        }
+    }
+    if let Some(piv) = as_f64_mut(piv) {
+        piv[n] = FULL;
+    }
+    true
+}
+
 /// The pivot storage [`lu_factor_in_place_g`] needs for `T`: the pivot rows, for `f64` its
 /// factors' entries besides (`lu_factor_masked`), and for a
 /// recording type (#2786) also the values' LU and the matrix itself
@@ -444,13 +469,30 @@ pub fn lu_piv_len<T: PkNum>(n: usize) -> usize {
 
 /// The [`HostFn::LuFactor`](crate::sens::num::HostFn) analysis: `args = [A (n·n), n]` →
 /// `out = [ok, piv₀ … piv_{n−1}, LU (n·n)]`, [`lu_factor_in_place_g`] on these values.
+///
+/// Between `A` and `n` a stepper's call has what the step is weighed by where that refuses the
+/// matrix (`ode::rosenbrock::weigh`'s `args`), and `ok` is then `LU_WEIGHED`; a block of a matrix
+/// has whether the whole was (`block_host`).
 pub fn lu_factor_host(args: &[f64], out: &mut Vec<f64>) {
     let n = args[args.len() - 1] as usize;
     let mut m = args[..n * n].to_vec();
     let mut piv = vec![0.0; lu_piv_len::<f64>(n)];
-    let ok = lu_factor_in_place_g(&mut m, &mut piv, n);
+    let by = &args[n * n..args.len() - 1];
+    let mut ok = 0.0;
+    if by != [1.0] && lu_factor_in_place_g(&mut m, &mut piv, n) {
+        ok = 1.0;
+    } else if !by.is_empty() {
+        m.copy_from_slice(&args[..n * n]);
+        if lu_factor_diagonal_g(&mut m, &mut piv, n) {
+            ok = match by.len() {
+                1 => by[0],
+                _ if crate::ode::rosenbrock::weigh(&m, n, by) => LU_WEIGHED,
+                _ => 0.0,
+            };
+        }
+    }
     out.clear();
-    out.push(ok as u8 as f64);
+    out.push(ok);
     out.extend_from_slice(&piv[..n]);
     out.extend_from_slice(&m);
 }
@@ -471,7 +513,7 @@ fn lu_factor_recorded<T: PkNum>(m: &[T], piv: &mut [T], n: usize) -> bool {
     let blocks = scc_blocks(&m[..n * n], n);
     if blocks.len() > 1 {
         for b in &blocks {
-            let out = block_host(&m[..n * n], n, b);
+            let out = block_host(&m[..n * n], n, b, None);
             if !out[0].br_cmp_c(crate::sens::num::BranchCmp::Eq, 1.0) {
                 return false;
             }
@@ -484,6 +526,9 @@ fn lu_factor_recorded<T: PkNum>(m: &[T], piv: &mut [T], n: usize) -> bool {
 /// The verdict of [`lu_factor_flag_g`] when partial pivoting would swap rows of a block the
 /// recording eliminates down its diagonal: neither regular (`1`) nor singular (`0`).
 pub const LU_SWAPS: f64 = -1.0;
+/// The verdict of [`lu_factor_host`] on a matrix refused for the size of its entries whose step is
+/// accurate all the same: factored down its diagonal.
+pub(crate) const LU_WEIGHED: f64 = 2.0;
 
 thread_local! {
     /// The structure of the matrix a recorded stepper factors (`W = I/(γh) − J`): which of its
@@ -706,19 +751,25 @@ fn least_fill<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<usize> {
 
 /// The factorization of block `b` of `a`, as values: `[ok, pivots (k), LU (k·k)]`. A block of one
 /// entry is its own (every block of a feed-forward system), regular where the host's would be:
-/// past its tolerance, `1e-12·max(|a|, 1)`.
-fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize]) -> Vec<T> {
+/// past its tolerance, `1e-12·max(|a|, 1)`. `weighed`: 1 where the whole matrix was
+/// ([`LU_WEIGHED`]), whose blocks have passed with it.
+fn block_host<T: PkNum>(a: &[T], n: usize, b: &[usize], weighed: Option<T>) -> Vec<T> {
     let k = b.len();
     if let [i] = *b {
         let (d, one, zero) = (a[i * n + i].value_only(), T::from_f64(1.0), T::from_f64(0.0));
         let tol = T::from_f64(1e-12);
-        let ok = T::select_if(crate::sens::num::BranchCmp::Gt, d.abs(), tol, one, zero);
+        use crate::sens::num::BranchCmp::{Eq, Gt};
+        let mut ok = T::select_if(Gt, d.abs(), tol, one, zero);
+        if let Some(w) = weighed {
+            ok = T::select_if(Eq, w, one, one, ok);
+        }
         return vec![ok.value_only(), zero, d];
     }
-    let mut args: Vec<T> = Vec::with_capacity(k * k + 1);
+    let mut args: Vec<T> = Vec::with_capacity(k * k + 2);
     for &i in b {
         args.extend(b.iter().map(|&j| a[i * n + j]));
     }
+    args.extend(weighed);
     args.push(T::from_f64(k as f64));
     T::host(crate::sens::num::HostFn::LuFactor, &args)
 }
@@ -838,8 +889,9 @@ fn structured_substitute<T: PkNum>(piv: &[T], n: usize, blocks: &[Vec<usize>], x
 /// place. A recording type (#2786) takes the verdict as data rather than a guard — the
 /// caller decides on it at run time (a Rosenbrock attempt is then rejected, as the value path
 /// rejects it) — and factors a singular matrix as the identity, so a rejected attempt
-/// computes finite values whose reverse carries no `0 · ∞`.
-pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
+/// computes finite values whose reverse carries no `0 · ∞`. `by`: what a step over `m` is weighed
+/// by (`ode::rosenbrock::weigh`).
+pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize, by: &[T]) -> T {
     if !T::RECORDS_BRANCHES {
         return T::from_f64(if lu_factor_in_place_g(m, piv, n) { 1.0 } else { 0.0 });
     }
@@ -849,17 +901,23 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
     let id = |i: usize, n: usize| if i / n == i % n { one } else { zero };
     let a = m[..n * n].to_vec();
     piv[n + n * n..n + 2 * n * n].copy_from_slice(&a);
-    let mut ok;
+    let (mut ok, weighed);
+    // What is refused without the swaps goes on to the host's call, which weighs the step.
+    let refused = if none_swapped(n) { T::from_f64(LU_SWAPS) } else { zero };
     if none_swapped(n) {
         let lu;
         (ok, lu) = factor_down(&a, n, &(0..n).collect::<Vec<_>>(), false);
+        weighed = None;
         (0..n).for_each(|i| piv[i] = number(i));
         piv[n..n + n * n].copy_from_slice(&lu);
     } else {
         let mut args = a.clone();
+        args.extend_from_slice(by);
         args.push(number(n));
         let out = T::host(crate::sens::num::HostFn::LuFactor, &args);
-        ok = out[0];
+        let w = T::select_if(Eq, out[0], T::from_f64(LU_WEIGHED), one, zero);
+        ok = T::select_if(Eq, w, one, one, out[0]);
+        weighed = Some(w);
         for i in 0..n {
             piv[i] = T::select_if(Eq, ok, one, out[1 + i], number(i));
         }
@@ -882,12 +940,12 @@ pub fn lu_factor_flag_g<T: PkNum>(m: &mut [T], piv: &mut [T], n: usize) -> T {
             out[1 + k..].copy_from_slice(&lu);
             ok = T::select_if(Eq, ok, one, stands, ok);
         } else {
-            let host = block_host(&a, n, b);
+            let host = block_host(&a, n, b, weighed);
             for i in 1..out.len() {
                 let same = if i <= k { out[i] } else { id(i - 1 - k, k) };
                 out[i] = T::select_if(Eq, host[0], one, host[i], same);
             }
-            ok = T::select_if(Eq, host[0], one, ok, zero);
+            ok = T::select_if(Eq, host[0], one, ok, refused);
         }
         store_block(piv, n, b, &out);
     }
