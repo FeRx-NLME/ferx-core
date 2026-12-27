@@ -988,6 +988,7 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         n_regs: 8,
         spec,
         n_in: 4,
+        n_vars: 4,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
     };
@@ -1137,6 +1138,7 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         n_regs: 10,
         spec: vec![(DirMask::ALL, u16::MAX); 3],
         n_in: 3,
+        n_vars: 3,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
     };
@@ -1278,6 +1280,7 @@ fn neighbouring_slots_are_packed_with_the_scalar_bits() {
         n_regs: 25,
         spec: vec![(DirMask::ALL, u16::MAX); 5],
         n_in: 5,
+        n_vars: 5,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
     };
@@ -3195,7 +3198,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     ];
     for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
         cases.push((format!("{m:?}"), Box::new(case_ode_interp(m))));
+        cases.push((format!("{m:?} switched"), Box::new(case_ode_switched(m, true))));
     }
+    cases.push(("functions".into(), Box::new(case_functions)));
     let l1 = Layout { n: 2, ..Layout::F64 };
     let mut worst = 0.0f64;
     for (name, f) in &cases {
@@ -3207,7 +3212,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
         let no = plan.n_out();
         // Two weights an output and, per direction, those weights' tangents.
         let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
-        for eta in [[0.15, -0.1], [0.9, 0.6]] {
+        // A switch crossed as at the recording's point.
+        let far = if name.contains("switched") { [0.05, -0.15] } else { [0.9, 0.6] };
+        for eta in [[0.15, -0.1], far] {
             // `η`'s lanes at `lay`: its own direction's tangent one, at either kind of layout.
             let seeded = |lay: Layout| {
                 let l = lay.lanes();
@@ -3240,7 +3247,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
             let tan = Layout { tan: 2, ..Layout::F64 };
             for lay in [Layout::F64, l1, l2(), tan, Layout { tan: 2, ..l1 }] {
                 let l = lay.lanes();
-                let fwd = plan.forward_kept(lay, &seeded(lay), &[]).expect("runs");
+                let fwd = plan
+                    .forward_kept(lay, &seeded(lay), &[])
+                    .unwrap_or_else(|| panic!("{name} at {eta:?}: no forward at {lay:?}"));
                 // The value layout's reverse, two seeds at once.
                 let du: Vec<f64> = (0..2 * no).map(w).collect();
                 let mut g = [0.0; 4];
@@ -3308,6 +3317,18 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
                         });
                         check(&format!("{lay:?} joined gradient {k}"), both[k * 3], want);
                     }
+                    if lay == l1 {
+                        let c: Vec<f64> = (0..no).map(w).collect();
+                        assert!(plan.curvature_of(&fwd, &c).is_none(), "another sweep's tape");
+                        let mut du = vec![0.0; (no + 1) * l];
+                        let own = plan.forward_pairs(&seeded(l1), &[], &mut du).expect("runs");
+                        let pairs = plan.curvature_of(&own, &c);
+                        let pairs = pairs.expect("pairs run");
+                        for (i, &h) in pairs.iter().enumerate() {
+                            let (a, b) = (i / 2, i % 2);
+                            check(&format!("pairs {a}{b}"), h, sum(&|o| w(o) * hes(o, a, b)));
+                        }
+                    }
                 }
             }
             if !plan.rows_serve(Layout::F64) {
@@ -3330,6 +3351,31 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
         }
     }
     eprintln!("worst reverse vs forward: {worst:.2e}");
+}
+
+/// The functions of one and two numbers a chunk records, each of arguments both η move, one
+/// inside another and squared; and an `if` of two arms.
+fn case_functions(e: &[Tr]) -> Vec<Tr> {
+    use crate::sens::num::BranchCmp;
+    let k = Tr::from_f64;
+    let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+    let x = k(2.0) + e[1] - k(0.4) * e[0] * e[1];
+    let s = k(0.3) * (e[0] - e[1]) + k(0.1) * e[0] * e[0];
+    let arm = Tr::select_if(BranchCmp::Gt, x, k(0.0), k(1.0) / x, a.ln());
+    vec![
+        a.gamma_pq(x, false) * a,
+        a.gamma_pq(x, true),
+        a.pow(x),
+        x.pow(k(1.7)) / (a + x),
+        (a * x).ln() * x.sqrt(),
+        s.cos() * a.sin(),
+        s.acos() - s.abs() * s,
+        s.inv_logit().logit() * s.inv_logit(),
+        a.ln_gamma() * x.ln_gamma(),
+        s.exprel(4) * x,
+        arm * arm,
+        (s * s).exp() / (x * x),
+    ]
 }
 
 /// Two segments, the second from where the first ends, each with parameters of its own effects
@@ -3409,7 +3455,7 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
         });
         assert_eq!(own.collect::<Vec<_>>(), [Some(4), Some(5)], "{m:?}");
         let (l, no) = (1 + Q, plan.n_out());
-        let at = |lay: Layout, eta: &[f64], theta: &[f64]| {
+        let at_for = |sweep: Sweep, lay: Layout, eta: &[f64], theta: &[f64]| {
             let l = lay.lanes();
             let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
             for k in 0..Q {
@@ -3419,8 +3465,9 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
                 }
             }
             (0..2).for_each(|j| p[j * l] = theta[j]);
-            plan.forward_kept(lay, &u, &p).expect("runs")
+            plan.forward_for(sweep, lay, &u, &p).expect("runs")
         };
+        let at = |lay: Layout, eta: &[f64], theta: &[f64]| at_for(Sweep::Taped, lay, eta, theta);
         let (one, wide) = (at(l1, &eta, &theta), at(two, &eta, &theta));
         if leg == 1 {
             let held = one.logs.iter().map(|lg| match lg {
@@ -3468,6 +3515,14 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
         let (mut u2, mut p2) = (vec![0.0; 2 * Q * l], vec![0.0; 4 * l]);
         assert!(plan.reverse_gradient_from(&one, &mut u2, &mut p2, &[&du[..], &dw].concat()));
         let alone: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let dy: Vec<f64> = (0..no).map(w).collect();
+        let own = at_for(Sweep::TapedPairs, l1, &eta, &theta);
+        for (i, h) in plan.curvature_of(&own, &dy).expect("pairs run").iter().enumerate() {
+            let (a, b) = ((i / Q).max(i % Q), (i / Q).min(i % Q));
+            let at = 1 + Q + a * (a + 1) / 2 + b;
+            let want = (0..no).map(|o| dy[o] * plan.kept_out(&wide, o)[at]).sum::<f64>();
+            check(&format!("pairs {a} {b}"), *h, want);
+        }
         let joined: Vec<&[f64]> = u2[Q * l..].chunks(l).chain(p2[2 * l..].chunks(l)).collect();
         for x in 0..Q + 2 {
             for (k, row) in rows.iter().enumerate() {

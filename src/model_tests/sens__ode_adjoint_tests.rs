@@ -9573,7 +9573,7 @@ fn hessian_route(s: &Subject, f: &dyn Fn()) -> (usize, usize) {
 /// where a row reads η directly. Both routes give the same Hessian, so without this the
 /// route is invisible: a site that silently fell back (a wrong width, a widened decline)
 /// would lose the speedup with every value test green. Sites: `exact_inner_hessian` (the inner
-/// loop's terminal Hessian and the quadrature objective), the Laplace gradient (its taped anchor;
+/// loop's terminal Hessian and the quadrature objective, by pairs), the Laplace gradient (its taped anchor;
 /// its untaped `H` is the contracted route's reverse), and the Laplace covariance step.
 /// Mutation, run: declining every subject (`reads_eta_directly` → `true`) reddens each site.
 #[test]
@@ -9595,7 +9595,8 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let r = hessian_route(&s, &|| {
         exact_inner_hessian(&one, &s, &params, eta.as_slice()).expect("served");
     });
-    assert_eq!(r, (1, 0), "exact_inner_hessian");
+    // Neither routine: the seeds are the rows' own and `Σ_j w_j·Q_j` the plan's pairs.
+    assert_eq!(r, (0, 0), "exact_inner_hessian");
     let r = hessian_route(&s, &|| {
         subject_adjoint_gradient(&one, &s, &params, &x, eta.as_slice(), laplace).expect("served");
     });
@@ -9634,7 +9635,7 @@ fn production_sites_take_the_closed_form_inner_hessian() {
     let r = hessian_route(&fs, &|| {
         let _ = exact_inner_hessian(&frem, &fs, &frem.default_params, &[0.1, -0.05, 0.15, 0.2]);
     });
-    assert!(r.0 == 0 && r.1 >= 1, "a FREM row takes the generic path: {r:?}");
+    assert_eq!(r, (0, 0), "a FREM row's seeds are its own too");
 }
 
 /// Rows that read η other than through their prediction decline the closed form — a FREM
@@ -9736,7 +9737,7 @@ fn exact_inner_hessian_matches_fd_on_m3_and_combined_rows() {
         let route = hessian_route(s, &|| {
             exact_inner_hessian(model, s, p, &eta).expect("exact Hessian");
         });
-        assert_eq!(route, (1, 0), "{label}: on the closed form");
+        assert_eq!(route, (0, 0), "{label}: by pairs, no second-order forward");
         let l = |e: &[f64]| {
             let mut scratch = crate::pk::EventPkParams::with_capacity_for(s);
             crate::stats::likelihood::individual_nll_into_with_schedule_cov(
@@ -13652,9 +13653,35 @@ fn a_wrong_width_eta_has_no_exact_inner_hessian() {
     assert!(exact_inner_hessian_or_decline(&m, &s, p, &[0.0; 3]).is_ok());
 }
 
+/// The exact Hessian reads the Ω it is asked at: a kernel of coupled rows is kept while Ω moves,
+/// and the prior's part of `H` is `Ω⁻¹` whatever the rows are. Mutation: Ω's factor as constants
+/// of the kernel (`StackedOmega::by_entry` placing nothing) -> the second Ω reads the first's.
+#[test]
+fn the_exact_inner_hessian_follows_omega() {
+    for (name, m, s) in ruv_dense_fixtures() {
+        let eta = [0.08, -0.06, 0.45];
+        let at = |scale: f64| {
+            let mut p = m.default_params.clone();
+            let w = &p.omega.matrix * scale;
+            p.omega = crate::types::OmegaMatrix::from_matrix_with_mask(
+                w,
+                p.omega.eta_names.clone(),
+                p.omega.diagonal,
+                p.omega.free_mask.clone(),
+            );
+            (exact_inner_hessian(&m, &s, &p, &eta).expect("a Hessian"), p.omega.inv.clone())
+        };
+        let ((h1, i1), (h2, i2)) = (at(1.0), at(2.0));
+        let gap = ((&h2 - &h1) - (&i2 - &i1)).amax();
+        assert!(gap.is_finite() && gap < 1e-9 * h1.amax(), "{name}: {gap:e}");
+        assert!((&i2 - &i1).amax() > 0.1, "the premise: the prior moves");
+    }
+}
+
 /// The property that makes a deleted FD Hessian safe: wherever the exact Hessian declines, the
-/// value path does not score the point either (non-finite, or the sentinel). Checked at an
-/// overflowing η on a closed form and at a zero Ω (the parser accepts `omega ~ 0`, whose
+/// value path does not score the point either (non-finite, or the sentinel), or a parameter is
+/// infinite there (the callers' difference serves it). Checked at an
+/// overflowing η on a closed form, at large parameters short of it (served) and at a zero Ω (the parser accepts `omega ~ 0`, whose
 /// Cholesky diagonal is the `Omega` decline). Mutation: decline at a point the value path
 /// scores -> the assertion names it.
 #[test]
@@ -13684,8 +13711,13 @@ fn where_the_exact_hessian_declines_the_objective_repels() {
         eprintln!("eta {extreme:?}: hessian declined = {}, objective usable = {ok}", why.is_err());
         if why.is_err() {
             n_declined += 1;
-            assert!(!ok, "{extreme:?}: the Hessian declines ({why:?}) where the objective scores");
+            let infinite = extreme.iter().any(|e| f64::exp(*e).is_infinite());
+            assert!(!ok || infinite, "{extreme:?}: declined ({why:?}) where the objective scores");
         }
+    }
+    for large in [[300.0, 300.0, 300.0], [0.0, 0.0, 300.0], [0.0, 300.0, 0.0]] {
+        let why = exact_inner_hessian_or_decline(&m, &s, p, &large);
+        assert!(why.is_ok() || !usable(&m, &s, p, &large), "{large:?}: {why:?}");
     }
     eprintln!("{n_declined} of 3 overflow points decline");
     // A zero variance: the parser takes it but floors it (the Cholesky diagonal stays positive),

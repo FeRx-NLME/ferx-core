@@ -135,6 +135,7 @@ fn every_op_chunk() -> ChunkProgram {
             (DirMask::eta(3), 3),
         ],
         n_in: 4,
+        n_vars: 4,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
     }
