@@ -2771,7 +2771,7 @@ fn analytical_lag_mapping_read_in_scaling_is_rejected() {
 #[test]
 fn analytical_dose_attr_read_in_initial_conditions_is_accepted() {
     // Scope floor, and the one surface the #1004 rule must NOT claim. An analytical
-    // init amount is not a dose: `pk::analytical_init_concentration_g` propagates it
+    // init amount is not a dose: `pk::init_concentrations_g` propagates it
     // with `F = 1` and no lag ("an initial condition is not an absorbed dose, so
     // bioavailability does not apply"), so `init(depot) = F * 500` — the
     // bioavailable residue of a pre-study 500 mg dose — applies `F` exactly once,

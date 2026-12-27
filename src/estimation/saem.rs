@@ -1940,13 +1940,19 @@ fn scalar_residual_sse(
     model: &CompiledModel, population: &Population, theta: &[f64], etas: &[Vec<f64>],
     residual_model: ScalarResidualModel,
 ) -> Option<(f64, usize)> {
+    use crate::stats::likelihood::plan_value_preds;
     let per_subject: Vec<Option<(f64, usize)>> = crate::par::map_init(
         population.subjects.len().min(etas.len()),
         EventPkParams::default,
         |scratch, idx| {
             let (subject, eta) = (&population.subjects[idx], &etas[idx]);
-            let predictions =
-                crate::pk::compute_predictions_with_tv_into(model, subject, theta, eta, scratch);
+            // From the compiled plan where that serves.
+            let mut predictions = Vec::new();
+            if !plan_value_preds(model, subject, None, theta, eta, &mut predictions) {
+                predictions = crate::pk::compute_predictions_with_tv_into(
+                    model, subject, theta, eta, scratch,
+                );
+            }
             if predictions.len() != subject.observations.len() {
                 return None;
             }

@@ -10,12 +10,14 @@
 //!
 //! with `B` the Bateman function. A bolus adds to `A` or `y`, an infusion's start and end change
 //! `R`, and a steady-state record arrives with its whole train. So the state is carried from
-//! event to event and an observation reads the latest one: a set of exponentials per event and
-//! one per observation, where superposition takes one per (dose, observation) pair. Every term is
-//! positive, so nothing cancels.
+//! event to event and an observation reads the latest one: a set of exponentials per distinct
+//! time between them, where superposition takes one per (dose, observation) pair. Every term is
+//! positive, so nothing cancels. The history lists the events and what they add; the arithmetic
+//! is one call (`kernel_jit::modes`), for values and recordings alike.
 
-use super::num::{bateman, bateman_ss, one_minus_exp_rel, ss_factor, BranchCmp, PkNum};
+use super::num::{bateman_ss, ss_factor, BranchCmp, PkNum};
 use super::one_cpt::mode_infusion_ss;
+use crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeWalk;
 use crate::types::DoseEvent;
 
 /// What the doses act on.
@@ -57,17 +59,11 @@ struct Event {
     dose: usize,
 }
 
-/// The amounts just after an event; `None`: none yet.
-#[derive(Clone, Copy)]
-struct State<T> {
-    depot: Option<T>,
-    modes: Option<[T; 3]>,
-    rate: Option<T>,
-}
-
 /// What an observation reads ([`DoseHistory::seek`]).
-pub(crate) struct Reading<T> {
-    state: Option<(State<T>, T)>,
+struct Reading<T> {
+    /// The walk's state after the last event and the time since.
+    state: Option<(u32, T)>,
+    /// Trains outside that state, and the time since the newest pulse of each.
     tails: Vec<(usize, T)>,
 }
 
@@ -82,8 +78,9 @@ pub(crate) struct DoseHistory<'a, T> {
     events: Vec<Event>,
     /// The live steady-state infusions that arrive as a train, by arrival.
     trains: Vec<usize>,
-    /// After each event, as far as an observation has read.
-    states: Vec<State<T>>,
+    /// The walk's state after each event, as far as an observation has read.
+    states: Vec<u32>,
+    walk: ModeWalk<T>,
     /// The infusions running after the last of `states`: dose and rate.
     running: Vec<(usize, T)>,
 }
@@ -97,7 +94,13 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         doses: &'a [DoseEvent], disposition: Disposition<T>, lag_val: f64, lag: T,
         input: impl Fn(&DoseEvent) -> DoseInput<T>,
     ) -> Self {
-        let inputs = doses.iter().map(input).collect();
+        let inputs: Vec<DoseInput<T>> = doses.iter().map(input).collect();
+        let lam: Vec<T> = disposition.modes.iter().map(|m| m.1).collect();
+        let infused = doses.iter().zip(&inputs).any(|(d, i)| d.is_infusion() && i.duration > 0.0);
+        let each = vec![0; lam.len()];
+        let of = |drives: bool| drives.then_some(&each[..]);
+        let mut walk = ModeWalk::new(lam.len(), of(disposition.ka.is_some()), of(infused));
+        walk.rates(disposition.ka, &lam);
         Self {
             doses,
             inputs,
@@ -108,6 +111,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
             events: Vec::new(),
             trains: Vec::new(),
             states: Vec::new(),
+            walk,
             running: Vec::new(),
         }
     }
@@ -209,62 +213,44 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         n
     }
 
-    /// Mode `λ`'s amount `dt` after `s`.
-    fn mode_after(&self, s: &State<T>, m: usize, dt: T) -> Option<T> {
-        let lam = self.disposition.modes[m].1;
-        let mut y = s.modes.map(|a| a[m] * (-(lam * dt)).exp());
-        if let (Some(a), Some(ka)) = (s.depot, self.disposition.ka) {
-            y = plus(y, ka * a * bateman(lam, ka, dt));
-        }
-        if let Some(r) = s.rate {
-            y = plus(y, r * dt * one_minus_exp_rel(lam * dt));
-        }
-        y
-    }
-
-    fn depot_after(&self, s: &State<T>, dt: T) -> Option<T> {
-        Some(s.depot? * (-(self.disposition.ka? * dt)).exp())
-    }
-
-    /// Add `y(λ)` to every mode of `s`.
-    fn add_modes(&self, s: &mut State<T>, y: impl Fn(T) -> T) {
-        let mut own = s.modes;
-        for (m, &(_, lam)) in self.disposition.modes.iter().enumerate() {
-            let y = y(lam);
-            let a = own.get_or_insert([T::from_f64(0.0); 3]);
-            a[m] = if s.modes.is_some() { a[m] + y } else { y };
-        }
-        s.modes = own;
-    }
-
-    fn apply(&mut self, e: usize, s: &mut State<T>) {
+    /// What event `e` changes: `(component, amount, whether it replaces the component's)`.
+    fn changes(&mut self, e: usize) -> Vec<(u8, T, bool)> {
+        T::chunk_mark();
         let Event { kind, dose: k, .. } = self.events[e];
         let (d, inp) = (&self.doses[k], &self.inputs[k]);
         let (train, ii) = (self.arrives_as_train(k), d.ii);
+        let flux = ModeWalk::<T>::flux(0);
+        let modes = |y: &dyn Fn(T) -> T| -> Vec<(u8, T, bool)> {
+            let modes = self.disposition.modes.iter().enumerate();
+            modes.map(|(m, &(_, lam))| (self.walk.mode(m), y(lam), false)).collect()
+        };
         match kind {
             Kind::Bolus => {
                 let amt = inp.f * T::from_f64(d.amt);
                 match self.ka_of(k) {
                     // A depot that releases nothing (`KA ≤ 0`) counts for nothing.
-                    Some(ka) if ka.br_cmp_c(BranchCmp::Le, 0.0) => {}
+                    Some(ka) if ka.br_cmp_c(BranchCmp::Le, 0.0) => Vec::new(),
                     Some(ka) if train => {
                         let zero = T::from_f64(0.0);
-                        s.depot = plus(s.depot, amt * ss_factor(ka, ii));
                         // The train's amounts at its newest pulse, that pulse in the depot.
-                        self.add_modes(s, |lam| ka * amt * bateman_ss(lam, ka, zero, ii));
+                        let mut a = modes(&|lam| ka * amt * bateman_ss(lam, ka, zero, ii));
+                        a.push((flux, ka * amt * ss_factor(ka, ii), false));
+                        a
                     }
-                    Some(_) => s.depot = plus(s.depot, amt),
-                    None if train => self.add_modes(s, |lam| amt * ss_factor(lam, ii)),
-                    None => self.add_modes(s, |_| amt),
+                    Some(ka) => vec![(flux, ka * amt, false)],
+                    None if train => modes(&|lam| amt * ss_factor(lam, ii)),
+                    None => modes(&|_| amt),
                 }
             }
-            Kind::Start => {
-                self.running.push((k, inp.f * T::from_f64(inp.rate)));
-                s.rate = self.running.iter().fold(None, |r, x| plus(r, x.1));
-            }
-            Kind::End => {
-                self.running.retain(|x| x.0 != k);
-                s.rate = self.running.iter().fold(None, |r, x| plus(r, x.1));
+            Kind::Start | Kind::End => {
+                if kind == Kind::Start {
+                    self.running.push((k, inp.f * T::from_f64(inp.rate)));
+                } else {
+                    self.running.retain(|x| x.0 != k);
+                }
+                // The sum of what runs, not a difference: it is 0 once nothing does.
+                let rate = self.running.iter().fold(None, |r, x| plus(r, x.1));
+                vec![(self.walk.rate(0), rate.unwrap_or(T::from_f64(0.0)), true)]
             }
         }
     }
@@ -274,7 +260,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
     /// yet to arrive, or one that runs on from the record past `lag = II`), with the time since
     /// their newest pulse. At most one of them has its record by `t`, since it resets what
     /// precedes it; under a negative lag others arrive ahead of theirs.
-    pub fn seek(&mut self, t: f64, reset_floor: f64) -> Reading<T> {
+    fn seek(&mut self, t: f64, reset_floor: f64) -> Reading<T> {
         let cutoff = crate::dosing::ss_reset_cutoff(self.doses, t);
         if self.live != Some((reset_floor, cutoff)) {
             self.restart((reset_floor, cutoff));
@@ -282,19 +268,14 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         let n = self.reached(t);
         while self.states.len() < n {
             let i = self.states.len();
-            T::chunk_mark();
-            let mut next = State { depot: None, modes: None, rate: None };
-            if let Some(prev) = self.states.last() {
-                let dt = T::from_f64(self.events[i].when - self.events[i - 1].when);
-                next.depot = self.depot_after(prev, dt);
-                next.rate = prev.rate;
-                for m in 0..self.disposition.modes.len() {
-                    if let Some(y) = self.mode_after(prev, m, dt) {
-                        next.modes.get_or_insert([T::from_f64(0.0); 3])[m] = y;
-                    }
+            let changes = self.changes(i);
+            let next = match self.states.last() {
+                None => self.walk.start(changes),
+                Some(&s) => {
+                    let gap = self.events[i].when - self.events[i - 1].when;
+                    self.walk.flow(s, T::from_f64(gap), 0, changes)
                 }
-            }
-            self.apply(i, &mut next);
+            };
             self.states.push(next);
         }
         let state = n
@@ -337,56 +318,90 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         Reading { state, tails }
     }
 
-    /// What every compartment reads under a degenerate disposition.
-    pub fn fixed(&self, r: &Reading<T>) -> Option<T> {
-        let dosed = r.state.is_some() || !r.tails.is_empty();
-        self.disposition.fixed.map(|c| if dosed { c } else { T::from_f64(0.0) })
-    }
-
-    /// The amount of every mode.
-    pub fn amounts(&self, r: &Reading<T>) -> [Option<T>; 3] {
-        let mut amounts = [None; 3];
-        for (m, amount) in amounts.iter_mut().enumerate().take(self.disposition.modes.len()) {
-            let mut y = r.state.as_ref().and_then(|(s, tau)| self.mode_after(s, m, *tau));
-            for &(k, tau) in &r.tails {
-                if let Some(x) = self.train(k, self.disposition.modes[m].1, tau) {
-                    y = plus(y, x);
+    /// The readings `Σ_m w_m·y_m + d·A` at every `(time, reset floor)`: per time one number per
+    /// entry `(w, d)` of `weights`, `A` the depot's amount, passed through `done(entry, ·)`. Under
+    /// a degenerate disposition every one of them is its constant.
+    pub fn read(
+        mut self, at: impl Iterator<Item = (f64, f64)>, weights: &[(Vec<T>, bool)],
+        done: &dyn Fn(usize, T) -> T,
+    ) -> Vec<T> {
+        let zero = T::from_f64(0.0);
+        if let Some(c) = self.disposition.fixed {
+            let each = |(t, floor)| {
+                let r = self.seek(t, floor);
+                let dosed = r.state.is_some() || !r.tails.is_empty();
+                vec![if dosed { c } else { zero }; weights.len()]
+            };
+            return at.flat_map(each).collect();
+        }
+        // `A` is the flux over `KA`; a depot that releases nothing holds nothing.
+        let ka = self.disposition.ka.filter(|ka| !ka.br_cmp_c(BranchCmp::Le, 0.0));
+        let functionals: Vec<u32> = weights
+            .iter()
+            .map(|(w, depot)| {
+                let mut f: Vec<_> =
+                    w.iter().enumerate().map(|(m, &w)| (self.walk.mode(m), w)).collect();
+                if let Some(ka) = ka.filter(|_| *depot) {
+                    f.push((ModeWalk::<T>::flux(0), T::from_f64(1.0) / ka));
                 }
+                self.walk.functional(f)
+            })
+            .collect();
+        // Per reading, whether the walk has a part in it, and the trains outside its state.
+        let mut parts: Vec<(bool, Option<T>)> = Vec::new();
+        for (t, floor) in at {
+            let r = self.seek(t, floor);
+            let step = r.state.map(|(s, tau)| self.walk.flow(s, tau, 0, Vec::new()));
+            for ((w, depot), &f) in weights.iter().zip(&functionals) {
+                let mut tail = None;
+                for &(k, tau) in &r.tails {
+                    T::chunk_mark();
+                    for (&w, &(_, lam)) in w.iter().zip(&self.disposition.modes) {
+                        if let Some(x) = self.train(k, lam, tau) {
+                            tail = plus(tail, w * x);
+                        }
+                    }
+                    if let Some(ka) = self.ka_of(k).and(ka).filter(|_| *depot) {
+                        let d = &self.doses[k];
+                        let amt = self.inputs[k].f * T::from_f64(d.amt);
+                        tail = plus(tail, amt * (-(ka * tau)).exp() * ss_factor(ka, d.ii));
+                    }
+                }
+                parts.push((step.map(|s| self.walk.read(s, f)).is_some(), tail));
             }
-            *amount = y;
         }
-        amounts
-    }
-
-    /// The depot's amount.
-    pub fn depot(&self, r: &Reading<T>) -> T {
-        let mut depot = r.state.as_ref().and_then(|(s, tau)| self.depot_after(s, *tau));
-        for &(k, tau) in &r.tails {
-            let d = &self.doses[k];
-            if let Some(ka) = self.ka_of(k).filter(|ka| !ka.br_cmp_c(BranchCmp::Le, 0.0)) {
-                let amt = self.inputs[k].f * T::from_f64(d.amt);
-                depot = plus(depot, amt * (-(ka * tau)).exp() * ss_factor(ka, d.ii));
-            }
-        }
-        depot.unwrap_or_else(|| T::from_f64(0.0))
-    }
-
-    /// `Σ c·y(λ)/V`: the central concentration of `amounts`.
-    pub fn central(&self, amounts: &[Option<T>; 3]) -> T {
-        let sum =
-            amounts.iter().zip(&self.disposition.modes).fold(None, |sum, (y, &(c, _))| match y {
-                Some(y) => plus(sum, c * *y),
-                None => sum,
+        let of: Vec<usize> = (0..parts.len()).filter(|&p| parts[p].0).collect();
+        let entry = |p: usize| p % weights.len();
+        let walked = self.walk.finish_with(&mut |i, x| {
+            let p = of[i];
+            done(entry(p), parts[p].1.map_or(x, |tail| x + tail))
+        });
+        let mut walked = walked.into_iter();
+        let mut all = Vec::with_capacity(parts.len());
+        for (p, &(has, tail)) in parts.iter().enumerate() {
+            all.push(match (has, tail) {
+                (true, _) => walked.next().unwrap_or(zero),
+                (false, Some(tail)) => done(entry(p), tail),
+                (false, None) => zero,
             });
-        sum.map_or(T::from_f64(0.0), |s| s / self.disposition.v)
+        }
+        all
     }
 
-    /// The central concentration at `t` in the segment from `reset_floor`.
-    pub fn concentration(&mut self, t: f64, reset_floor: f64) -> T {
-        let r = self.seek(t, reset_floor);
-        self.fixed(&r).unwrap_or_else(|| {
-            T::chunk_mark();
-            self.central(&self.amounts(&r))
+    /// The central concentrations `Σ c·y(λ)/V` at every `(time, reset floor)`, none below 0.
+    pub fn concentrations(self, at: impl Iterator<Item = (f64, f64)>) -> Vec<T> {
+        let v = self.disposition.v;
+        let w = self.disposition.modes.iter().map(|m| m.0).collect();
+        // The sum over `V`, not weights `c/V`: those overflow at a `V` where the amounts, which
+        // shrink with it, still give a concentration.
+        self.read(at, &[(w, false)], &|_, sum| {
+            let c = sum / v;
+            // Production's `conc.max(0.0)`; a `NaN` passes.
+            if c.br_cmp_c(BranchCmp::Lt, 0.0) {
+                T::from_f64(0.0)
+            } else {
+                c
+            }
         })
     }
 
@@ -395,7 +410,7 @@ impl<'a, T: PkNum> DoseHistory<'a, T> {
         let (d, inp) = (&self.doses[k], &self.inputs[k]);
         if self.infuses(k) {
             let rate = inp.f * T::from_f64(inp.rate);
-            return Some(mode_infusion_ss(lam, rate, inp.duration, d.ii, t));
+            return Some(mode_infusion_ss(lam, rate, T::from_f64(inp.duration), d.ii, t));
         }
         let amt = inp.f * T::from_f64(d.amt);
         match self.ka_of(k) {

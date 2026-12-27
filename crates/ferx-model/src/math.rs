@@ -4,7 +4,8 @@
 //! and glibc's differ in the last bit on a fraction of a percent of inputs, and a fit
 //! amplifies that: the same model and data stopped at different estimates on macOS and
 //! Linux. These call the pure-Rust `libm` crate instead, which is compiled into the
-//! library, so its result depends on the input alone.
+//! library, so its result depends on the input alone. The exponential, a fifth of a fit, is
+//! written out here (`exp_by_table`) from operations IEEE 754 rounds exactly.
 //!
 //! Library code uses these and never the `f64` methods; `clippy.toml` lists the banned
 //! methods and `tools/preflight.sh clippy` denies them. `sqrt`, `abs`, `mul_add`, `floor`
@@ -27,7 +28,7 @@ macro_rules! portable_math {
 
 portable_math! {
     /// `e^x`.
-    pexp, exp() -> f64 = libm::exp;
+    pexp, exp() -> f64 = exp_by_table;
     /// `e^x - 1`, accurate near zero.
     pexp_m1, exp_m1() -> f64 = libm::expm1;
     /// Natural logarithm.
@@ -66,6 +67,99 @@ portable_math! {
     phypot, hypot(y) -> f64 = libm::hypot;
 }
 
+/// `e^x = 2^(k/128)·e^r`, `|r| ≤ ln 2/256`: a table of the 128 fractions and five terms of a
+/// series, whose sixth is below 6e-19. A third of the work of `libm::exp`, which takes the
+/// argument to `ln 2/2` only, and the last bit is right more often.
+fn exp_by_table(x: f64) -> f64 {
+    let [e] = exp_each([x]);
+    e
+}
+
+/// [`exp`] of each of a few numbers. The steps are loops over all of them, which a compiler turns
+/// into operations on pairs.
+#[inline(always)]
+pub(crate) fn exp_each<const N: usize>(x: [f64; N]) -> [f64; N] {
+    // Past this a result can leave the normal numbers. (`all`, not `any`: a `NaN` fails it.)
+    if !x.iter().all(|x| x.abs() < 708.0) {
+        return x.map(|x| if N > 1 && x.abs() < 708.0 { exp(x) } else { libm::exp(x) });
+    }
+    // 1.5·2^52. Adding it rounds to an integer, which the low bits of the sum then hold.
+    const ROUND: f64 = 6_755_399_441_055_744.0;
+    // `ln 2/128` as 33 bits, so that `k` times it is exact, and the rest.
+    const HI: f64 = f64::from_bits((LN_2 / 128.0).to_bits() & !0xf_ffff);
+    const LO: f64 = (LN_2 / 128.0 - HI) + LN_2_LOW / 128.0;
+    let bits = x.map(|x| (x * (128.0 / LN_2) + ROUND).to_bits());
+    let mut e = [0.0; N];
+    let mut scale = [0.0; N];
+    for i in 0..N {
+        let (value, rest) = EXP2[(bits[i] % 128) as usize];
+        // `2^(k div 128)` into the exponent.
+        scale[i] = f64::from_bits(value.to_bits().wrapping_add((bits[i] >> 7) << 52));
+        e[i] = rest;
+    }
+    for i in 0..N {
+        let k = f64::from_bits(bits[i]) - ROUND;
+        let r = (x[i] - k * HI) - k * LO;
+        let r2 = r * r;
+        let more =
+            e[i] + r + r2 * (0.5 + r * (1.0 / 6.0)) + r2 * r2 * (1.0 / 24.0 + r * (1.0 / 120.0));
+        e[i] = scale[i] + scale[i] * more;
+    }
+    e
+}
+
+use std::f64::consts::LN_2;
+/// `ln 2 − LN_2`.
+const LN_2_LOW: f64 = 2.319_046_813_846_299_6e-17;
+
+/// `2^(i/128)` as the nearest number and what is left of it, relative to that number.
+static EXP2: [(f64, f64); 128] = {
+    let (mut table, mut i) = ([(1.0, 0.0); 128], 1);
+    while i < 128 {
+        // The series of `exp(i·ln 2/128)`, from its last term in, on pairs of numbers.
+        let x = times((LN_2, LN_2_LOW), (i as f64 / 128.0, 0.0));
+        let (mut sum, mut n) = ((1.0, 0.0), 30);
+        while n > 0 {
+            let term = over(times(x, sum), n as f64);
+            let (one, low) = two_sum(1.0, term.0);
+            sum = two_sum(one, low + term.1);
+            n -= 1;
+        }
+        table[i] = (sum.0, sum.1 / sum.0);
+        i += 1;
+    }
+    table
+};
+
+/// `a + b` and its rounding error.
+const fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// `a·b` and its rounding error, over halves of 26 bits.
+const fn two_product(a: f64, b: f64) -> (f64, f64) {
+    const fn high(a: f64) -> f64 {
+        let c = 134_217_729.0 * a; // 2^27 + 1
+        c - (c - a)
+    }
+    let (p, ah, bh) = (a * b, high(a), high(b));
+    let (al, bl) = (a - ah, b - bh);
+    (p, ((ah * bh - p) + ah * bl + al * bh) + al * bl)
+}
+
+const fn times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (p, e) = two_product(a.0, b.0);
+    two_sum(p, e + (a.0 * b.1 + a.1 * b.0))
+}
+
+const fn over(a: (f64, f64), n: f64) -> (f64, f64) {
+    let q = a.0 / n;
+    let (p, e) = two_product(q, n);
+    two_sum(q, ((a.0 - p) - e + a.1) / n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,7 +168,7 @@ mod tests {
 
     /// Each function, the system's version of it, an input range, and [`sweep`]'s digest.
     const FUNCTIONS: [(&str, Unary, Unary, [f64; 2], u64); 18] = [
-        ("exp", exp, f64::exp, [-30.0, 30.0], 0x2414_8f21_2323_dc53),
+        ("exp", exp, f64::exp, [-30.0, 30.0], 0xf0e9_d321_08fe_b48f),
         ("exp_m1", exp_m1, f64::exp_m1, [-3.0, 3.0], 0x3393_f99e_e80b_59ba),
         ("ln", ln, f64::ln, [1e-6, 50.0], 0x2a0f_8c99_cd7c_e84a),
         ("ln_1p", ln_1p, f64::ln_1p, [-0.9, 5.0], 0xb649_3cfc_29aa_89d7),
@@ -118,6 +212,27 @@ mod tests {
             FUNCTIONS.iter().map(|(name, f, _, range, _)| (*name, sweep(*f, *range).1)).collect();
         let want: Vec<(&str, u64)> = FUNCTIONS.iter().map(|f| (f.0, f.4)).collect();
         assert_eq!(got, want, "{got:#x?}");
+    }
+
+    /// The exponential's last bit: `e` itself, products that must return their factors' result
+    /// to two roundings, and the ends of the range, which `libm` answers.
+    #[test]
+    fn the_exponential_is_right_to_its_last_bit() {
+        assert_eq!(exp(1.0).to_bits(), std::f64::consts::E.to_bits());
+        assert_eq!((exp(0.0), exp(-0.0), exp(1e-320)), (1.0, 1.0, 1.0));
+        for x in sweep(exp, [-700.0, 700.0]).0 {
+            let (a, b) = (exp(x), libm::exp(x));
+            assert!((a - b).abs() <= 1.5 * f64::EPSILON * b, "exp({x}) = {a} vs {b}");
+            assert!((a * exp(-x) - 1.0).abs() <= 2.0 * f64::EPSILON, "exp({x})");
+        }
+        for (x, y) in [(710.0, f64::INFINITY), (-746.0, 0.0), (f64::NEG_INFINITY, 0.0)] {
+            assert_eq!(exp(x), y);
+        }
+        assert!(exp(f64::NAN).is_nan() && exp(-745.0) > 0.0);
+        // Several at once are the same numbers, one of them out of range or not.
+        for x in [[-3.0, 0.1, -40.0, 0.0], [-3.0, -900.0, -40.0, -720.0]] {
+            assert_eq!(exp_each(x).map(f64::to_bits), x.map(|x| exp(x).to_bits()));
+        }
     }
 
     /// Each name maps to its own function, to a few ulps of the system's.

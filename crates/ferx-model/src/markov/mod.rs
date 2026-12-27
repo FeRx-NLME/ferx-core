@@ -250,7 +250,7 @@ enum GapOutcome<T> {
 /// Fails loud on a structural gap error (times decrease, or a zero-length gap
 /// between *different* states); otherwise classifies the gap as [`GapOutcome`].
 /// The `expm` argument's value is guarded for both non-finiteness and magnitude
-/// (see [`MAX_EXP_ARG_ABS`]); `Expm::exp`'s own guards (squaring count, a singular Padé
+/// (see [`MAX_EXP_ARG_ABS`]); the exponential's own guards (squaring count, a singular Padé
 /// denominator, a non-finite jet) are the degenerate case too.
 fn gap_transition<T: crate::sens::num::PkNum>(
     q: &[T], s: usize, a: StateObs, b: StateObs, i: usize,
@@ -281,14 +281,15 @@ fn gap_transition<T: crate::sens::num::PkNum>(
     }) {
         return Ok(GapOutcome::Degenerate);
     }
-    // `Expm::exp` reads its argument row-major. Handed the column-major `Q·Δt` it sees the
-    // transpose, and `exp(Aᵀ) = exp(A)ᵀ`, so its row-major result read column-major is
-    // `exp(Q·Δt)`: entry `(from, to)` sits at `from + to·S`.
-    let mut expm = crate::ode::linear::Expm::new(s);
-    let Some(slot) = expm.exp(&arg) else {
+    // The row-major `x' = A·x` of the column-major `Q` is `x' = Qᵀ·x`: from the unit vector of
+    // `from`, state `to` is `exp(Q·Δt)[from, to]`.
+    let zero = vec![T::from_f64(0.0); s];
+    let mut x0 = zero.clone();
+    x0[a.state] = T::from_f64(1.0);
+    let Some(x) = T::linear_flow(q, &zero, &x0, &[Some(0)], &[T::from_f64(dt)]) else {
         return Ok(GapOutcome::Degenerate);
     };
-    let p = expm.get(slot)[a.state + b.state * s];
+    let p = x[b.state];
     // Underflow / non-positive probability for an *observed* transition:
     // this is the degenerate case, not a hard error — repel the optimizer.
     if !p.br_abs_lt(f64::INFINITY) || p.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {

@@ -410,7 +410,7 @@ fn the_reverse_pass_is_the_forward_tangents_transposed_on_random_programs() {
         Layout { n: 2, m: 0, th: false, wide: false, tan: 0 },
         Layout { n: 8, m: 0, th: false, wide: true, tan: 0 },
         Layout { n: 2, m: 3, th: false, wide: false, tan: 0 },
-        Layout { n: 2, m: 2, th: true, wide: false, tan: 0 },
+        Layout { n: 2, m: 1, th: true, wide: false, tan: 0 },
     ];
     let mut worst = 0.0f64;
     for case in 0..60 {
@@ -1546,7 +1546,7 @@ fn sqrt_derivatives_match_finite_differences() {
     for l in [
         Layout::F64,
         Layout { n: 2, m: 0, th: false, wide: false, tan: 0 },
-        Layout { n: 2, m: 2, th: true, wide: false, tan: 0 },
+        Layout { n: 2, m: 1, th: true, wide: false, tan: 0 },
     ] {
         let w = check_reverse(reg, l, &mut rng, &format!("{l:?}"));
         assert!(w.is_finite(), "{l:?}: {w}");

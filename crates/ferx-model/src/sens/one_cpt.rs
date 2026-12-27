@@ -273,7 +273,7 @@ pub fn one_cpt_infusion_ss_g<T: PkNum>(
     if dur <= 0.0 {
         return one_cpt_iv_bolus_ss_g(amt, t, ii, cl, v);
     }
-    mode_infusion_ss(cl / v, T::from_f64(rate) / v, dur, ii, t)
+    mode_infusion_ss(cl / v, T::from_f64(rate) / v, T::from_f64(dur), ii, t)
 }
 
 // ── One disposition mode ─────────────────────────────────────────────────────
@@ -304,45 +304,49 @@ pub fn mode_infusion<T: PkNum>(lam: T, r_v: T, dur: T, t: T) -> T {
 pub fn mode_dose<T: PkNum>(dose: &DoseEvent, lam: T, t: T) -> T {
     let (rate, dur, ii) = (T::from_f64(dose.rate), dose.duration, dose.ii);
     match (dose.is_infusion() && dur > 0.0, dose.ss && ii > 0.0) {
-        (true, true) => mode_infusion_ss(lam, rate, dur, ii, t),
+        (true, true) => mode_infusion_ss(lam, rate, T::from_f64(dur), ii, t),
         (true, false) => mode_infusion(lam, rate, T::from_f64(dur), t),
         (false, true) => T::from_f64(dose.amt) * (-(lam * t)).exp() * ss_factor(lam, ii),
         (false, false) => T::from_f64(dose.amt) * (-(lam * t)).exp(),
     }
 }
 
+/// How many pulses of a steady-state infusion of length `dur` every `ii` still run `t` after the
+/// newest began: the integer `N ≥ 0` with `dur − N·II < t ≤ dur − (N−1)·II` (just `t > dur` at
+/// `N = 0`), one more than `⌊(dur − t)/II⌋`. A recording counts through guards (#2949).
+pub fn running_pulses<T: PkNum>(dur: T, ii: f64, t: T) -> f64 {
+    let left = dur - t;
+    let whole =
+        if T::RECORDS_BRANCHES { left.br_floor_div(ii) } else { (left.plain() / ii).floor() };
+    (whole + 1.0).max(0.0)
+}
+
 /// [`mode_infusion`] at steady state (interval `ii`), for any `dur` — including overlapping
 /// pulses (`dur > ii`), where the `N` pulses still infusing at phase `t` are summed one by one
 /// (`N` depends on `t` only through its value, a locally-constant integer seeded as a
 /// constant) and the ended train decays geometrically.
-pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: f64, ii: f64, t: T) -> T {
-    if dur == f64::INFINITY {
+pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: T, ii: f64, t: T) -> T {
+    use crate::sens::num::BranchCmp as B;
+    if dur.br_cmp_c(B::Eq, f64::INFINITY) {
         // Endless pulses reach no steady state (and would be summed one by one below).
         return T::from_f64(f64::NAN);
     }
-    let (s, dd) = (ss_factor(lam, ii), T::from_f64(dur));
-    let infused = r_v * dd * one_minus_exp_rel(lam * dd);
-    if dur > ii {
-        let n_active = if T::RECORDS_BRANCHES {
-            // A recording counts through guards, not a value (#2949): `N` is the integer with
-            // `dur − N·II < t ≤ dur − (N−1)·II` (just `t > dur` at `N = 0`), i.e. one more than
-            // `⌊(dur − t)/II⌋`, whose two comparisons `br_floor_div` records.
-            ((T::from_f64(dur) - t).br_floor_div(ii) + 1.0).max(0.0)
-        } else {
-            (((dur - t.plain()) / ii).floor() + 1.0).max(0.0)
-        };
+    let s = ss_factor(lam, ii);
+    let infused = r_v * dur * one_minus_exp_rel(lam * dur);
+    if dur.br_cmp_c(B::Gt, ii) {
+        let n_active = running_pulses(dur, ii, t);
         let active = (0..n_active as usize).fold(T::from_f64(0.0), |acc, j| {
             let tj = t + T::from_f64(j as f64 * ii);
             acc + r_v * tj * one_minus_exp_rel(lam * tj)
         });
-        return active + infused * (-(lam * (t - dd + T::from_f64(n_active * ii)))).exp() * s;
+        return active + infused * (-(lam * (t - dur + T::from_f64(n_active * ii)))).exp() * s;
     }
-    // Past pulses (n ≥ 1) are always "after-infusion".
-    let past = infused * (-(lam * (t + T::from_f64(ii - dur)))).exp() * s;
-    if t.br_cmp_c(crate::sens::num::BranchCmp::Le, dur) {
+    if t.br_cmp(B::Le, dur) {
+        // Past pulses (n ≥ 1) are always "after-infusion".
+        let past = infused * (-(lam * (t + (T::from_f64(ii) - dur)))).exp() * s;
         r_v * t * one_minus_exp_rel(lam * t) + past
     } else {
-        infused * (-(lam * (t - dd))).exp() * s
+        infused * (-(lam * (t - dur))).exp() * s
     }
 }
 

@@ -954,3 +954,25 @@ fn a_covariate_nn_fit_reaches_the_same_optimum_with_the_metric() {
         assert!((metric - plain).abs() < 1e-3, "start x{scale}: {metric} against {plain}");
     }
 }
+
+/// Four rows a pass are one row a pass, bit for bit, whatever is left over at the end.
+/// Mutation: what is left over dropped.
+#[test]
+fn rank_one_updates_four_at_a_time_are_the_single_ones() {
+    for (n, rows) in [(1, 5), (3, 4), (6, 11), (7, 2), (4, 0)] {
+        let g: Vec<Vec<f64>> = (0..rows)
+            .map(|r| (0..n).map(|i| ((3 * r + 7 * i + 1) as f64).sin()).collect())
+            .collect();
+        let start: Vec<f64> = (0..n * n).map(|i| (i as f64 * 0.37).cos()).collect();
+        let (mut one, mut four) = (start.clone(), start);
+        let mut sum = RankOnes::default();
+        for (r, g) in g.iter().enumerate() {
+            let w = 0.3 + r as f64;
+            rank_one(&mut one, w, g);
+            sum.add(&mut four, w, g);
+        }
+        sum.end(&mut four);
+        let bits = |h: &[f64]| h.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&one), bits(&four), "{n} effects, {rows} rows");
+    }
+}

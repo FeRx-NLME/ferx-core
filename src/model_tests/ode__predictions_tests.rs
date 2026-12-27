@@ -14385,13 +14385,16 @@ fn an_ss_record_resets_the_absorption_forcing_in_both_walkers() {
 /// train (say `t > record` on its `j = 0` term, or a cutoff that cancelled the record itself)
 /// would move the trough while every tolerance-based SS test stayed green. The bits below
 /// were recorded on `a1084260`, before the argument existed, for both kernels at the model's
-/// default tolerances.
+/// default tolerances. They moved by 1 ulp (first-order) and 3 ulp (transit) with the
+/// exponential from a table (`ferx_model::math::exp`; `libm::exp` gives the old bits back). The
+/// first-order trough is 1.8e-12 of the closed form's away from it before and after, which is the
+/// integration's error.
 #[test]
 fn the_ss_equilibration_trough_is_bit_identical_under_the_reset_gate() {
     let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
     let kernels: [(InputRateKind, &[usize], [f64; 2], [u64; 1]); 2] = [
-        (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397140]),
-        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333972]),
+        (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397139]),
+        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333975]),
     ];
     for (kind, slots, args, bits) in kernels {
         let mut ode = first_order_one_cpt_spec();

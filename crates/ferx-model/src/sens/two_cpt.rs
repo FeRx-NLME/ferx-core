@@ -17,8 +17,22 @@ pub fn macro_rates_g<T: PkNum>(cl: T, v1: T, q: T, v2: T) -> (T, T, T) {
     let k10 = cl / v1;
     let k12 = q / v1;
     let k21 = q / v2;
-    let (alpha, beta) = quadratic_roots(k10 + k12 + k21, k10 * k21);
+    let (alpha, beta, _) = roots_g(k10, k12, k21);
     (alpha, beta, k21)
+}
+
+/// `(α, β, α − β)` of the micro rates: the roots of `λ² − (k10 + k12 + k21)·λ + k10·k21`. The
+/// discriminant is `(k10 + k12 − k21)² + 4·k12·k21`, two terms that do not cancel however close
+/// the roots are; as `s² − 4d` it loses the digits the roots share, and its square root's
+/// derivatives twice as many.
+pub fn roots_g<T: PkNum>(k10: T, k12: T, k21: T) -> (T, T, T) {
+    let u = k10 + k12 - k21;
+    let x = u * u + T::from_f64(4.0) * k12 * k21;
+    let some = |x: T, lo: f64| x.br_cmp_c(crate::sens::num::BranchCmp::Gt, lo);
+    let zero = T::from_f64(0.0);
+    let r = if some(x, 0.0) { x.sqrt() } else { zero };
+    let alpha = (k10 + k12 + k21 + r) * T::from_f64(0.5);
+    (alpha, if some(alpha, 1e-30) { k10 * k21 / alpha } else { zero }, r)
 }
 
 /// The roots `α ≥ β` of `λ² − s·λ + d` (`s, d ≥ 0`), the larger as a sum of positives and the
@@ -41,6 +55,18 @@ pub fn quadratic_roots<T: PkNum>(s: T, d: T) -> (T, T) {
     (alpha, beta)
 }
 
+/// `(α − k21, k21 − β)`, `r = α − β`: the roots of `d² ∓ u·d − k12·k21`, `u = k10 + k12 − k21`,
+/// the larger as a sum of positives and the other from their product, so neither cancels. Which
+/// is the larger is a selection, so that one recording serves both signs of `u`.
+pub fn offsets_g<T: PkNum>(k10: T, k12: T, k21: T, r: T) -> (T, T) {
+    use crate::sens::num::BranchCmp::Ge;
+    let zero = T::from_f64(0.0);
+    let u = k10 + k12 - k21;
+    let large = (r + T::select_if(Ge, u, zero, u, zero - u)) * T::from_f64(0.5);
+    let small = k12 * k21 / large;
+    (T::select_if(Ge, u, zero, large, small), T::select_if(Ge, u, zero, small, large))
+}
+
 /// A two-compartment disposition: the micro parameters and their macro rates
 /// ([`macro_rates_g`]), computed once for a parameter set and shared by every dose and
 /// observation evaluated at it.
@@ -52,13 +78,16 @@ pub struct TwoCpt<T> {
     pub v2: T,
     pub alpha: T,
     pub beta: T,
+    /// `α − β`.
+    gap: T,
     pub k21: T,
 }
 
 impl<T: PkNum> TwoCpt<T> {
     pub fn new(cl: T, v1: T, q: T, v2: T) -> Self {
-        let (alpha, beta, k21) = macro_rates_g(cl, v1, q, v2);
-        Self { cl, v1, q, v2, alpha, beta, k21 }
+        let k21 = q / v2;
+        let (alpha, beta, gap) = roots_g(cl / v1, q / v1, k21);
+        Self { cl, v1, q, v2, alpha, beta, gap, k21 }
     }
 
     /// The disposition modes `(c, λ)` of the central impulse response `(1/V1)·Σ c·e^{−λt}`:
@@ -66,14 +95,12 @@ impl<T: PkNum> TwoCpt<T> {
     /// built on them cancels. `None` at `α = β`, which needs `CL = Q = 0` (a non-physical
     /// disposition the discriminant clamp reaches only from `Q < 0`).
     pub fn modes(&self) -> Option<[(T, T); 2]> {
-        let diff = self.alpha - self.beta;
+        let diff = self.gap;
         if diff.br_cmp_c(crate::sens::num::BranchCmp::Le, 0.0) {
             return None;
         }
-        Some([
-            ((self.alpha - self.k21) / diff, self.alpha),
-            ((self.k21 - self.beta) / diff, self.beta),
-        ])
+        let (da, db) = offsets_g(self.cl / self.v1, self.q / self.v1, self.k21, diff);
+        Some([(da / diff, self.alpha), (db / diff, self.beta)])
     }
 }
 
@@ -489,7 +516,7 @@ pub fn two_cpt_infusion_ss_d<T: PkNum>(
         return T::from_f64(0.0);
     };
     let r_v1 = T::from_f64(rate) / v1;
-    modal_sum(&m, |lam| mode_infusion_ss(lam, r_v1, dur, ii, t))
+    modal_sum(&m, |lam| mode_infusion_ss(lam, r_v1, T::from_f64(dur), ii, t))
 }
 
 /// Central-compartment concentration contribution of a single dose at elapsed

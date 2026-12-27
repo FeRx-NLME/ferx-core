@@ -18,8 +18,6 @@ nan-fold 1 crates/ferx-model/src/ode/ekf.rs::tests::ekf_tafd_anchors_at_the_firs
 nan-fold 2 crates/ferx-model/src/ode/ekf.rs::tests::worst_rel
 nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::expm_dual2_gradient_and_hessian_match_fd
 nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::max_rel_err
-nan-fold 1 crates/ferx-model/src/ode/linear_tests.rs::pre_expm::expm_old
-nan-fold 3 crates/ferx-model/src/ode/linear_tests.rs::pre_expm::linear_segment_old
 nan-fold 1 crates/ferx-model/src/ode/rosenbrock_tests.rs::fixed_step_run
 nan-fold 1 crates/ferx-model/src/ode/rosenbrock_tests.rs::interpolant_local_error
 nan-fold 1 crates/ferx-model/src/ode/stiffness_tests.rs::max_rel_err
@@ -212,7 +210,6 @@ nan-fold 1 tests/agq.rs::focei_agq_analytic_covariance_matches_the_fd_stencil
 nan-fold 1 tests/agq.rs::focei_agq_covariance_ses_match_the_fd_stencil_at_indefinite_tail_nodes
 nan-fold 2 tests/agq.rs::gauss_newton_anchored_gradient_matches_fd
 nan-fold 2 tests/agq.rs::iov_gauss_newton_anchored_gradient_matches_fd
-nan-fold 3 tests/bayes_two_cpt_convergence.rs::run
 nan-fold 1 tests/binary_logit_levels.rs::assert_profiled_reproduces
 nan-fold 1 tests/block_sigma_iov_nonmem_anchor.rs::block_sigma_with_iov_matches_nonmem_at_its_estimates
 nan-fold 1 tests/cov_floor_identity_theta_units.rs::assert_unit_invariant

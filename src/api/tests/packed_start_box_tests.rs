@@ -2083,18 +2083,24 @@ fn a_fit_estimate_on_a_log_packed_bound_is_not_a_start_outside_it_2896() {
     let hits = crate::estimation::parameterization::theta_outside_declared_range(&r.default_params);
     assert_eq!(hits.count(), 1, "identity θ one ULP past 10");
     // Where the round trip moves `ln b` (#3053 review), only the packed walk sees the start,
-    // and no cap is involved: no diagnostic.
-    let b = 1.990401_f64;
+    // and no cap is involved: no diagnostic. Which bounds do that is up to the last bits of `ln`
+    // and `exp` (1.990401, once written here, stopped when `exp` became more accurate; about one
+    // in 25,000 between 1.9 and 2 still does), so the fixture looks for them.
+    let bound = |moved: fn(f64, f64) -> bool| {
+        (0..2_000_000)
+            .map(|i| 1.9 + 5e-8 * f64::from(i))
+            .find(|&b| moved(rt(b), b) && ln(rt(b)) != ln(b))
+            .expect("fixture: some round trip moves `ln b`")
+    };
+    let b = bound(|there_and_back, b| there_and_back > b);
     let mut s = model_with_parameters(&format!("  theta TVCL(1.0, 0.001, {b:?})\n{rest}"));
     s.default_params.theta[0] = rt(b);
-    assert!(rt(b) > b && ln(rt(b)) != ln(b), "fixture: the round trip moves `ln b`");
     let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
     assert!(d.is_empty(), "{d:#?}");
     // The mirror on a lower bound (#3053 review r2).
-    let b = 1.9900708_f64;
+    let b = bound(|there_and_back, b| there_and_back < b);
     let mut s = model_with_parameters(&format!("  theta TVCL(5.0, {b:?}, 10.0)\n{rest}"));
     s.default_params.theta[0] = rt(b);
-    assert!(rt(b) < b && ln(rt(b)) != ln(b), "fixture: the round trip moves `ln b`");
     let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
     assert!(d.is_empty(), "lower {b:?}: {d:#?}");
 }

@@ -2552,6 +2552,17 @@ mod tests {
         assert_eq!(hi, 5.0);
     }
 
+    /// Equal resamples (one draw carries all the weight) give an interval of that value. Blending
+    /// them rounds: the value below then read 1 ulp higher at the lower end than at the upper.
+    #[test]
+    fn test_percentile_ci_of_equal_values_is_that_value() {
+        for v in [0.380469654302278470, -0.1, 1.0 / 3.0, 1.158756975170603498] {
+            for n in [2, 10, 199] {
+                assert_eq!(percentile_ci(&vec![v; n]), (v, v), "{n} times {v}");
+            }
+        }
+    }
+
     #[test]
     fn test_percentile_ci_empty() {
         let (lo, hi) = percentile_ci(&[]);
