@@ -3316,12 +3316,16 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
 
 /// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
 /// every record (the static walk has no per-record disposition, #1920) and the static walk's
-/// scope. Anything else takes the event-driven walk.
+/// scope. Anything else takes the event-driven walk. Not the predictions' condition
+/// (`static_walk_subject_supported`): the hazard's own value solve goes on through a reset.
 #[cfg(feature = "survival")]
 pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
     !subject.has_ss_doses()
+        && !subject.has_cmt_toggles()
+        && model.n_kappa == 0
+        && !subject.has_tv_covariates()
         && !crate::pk::subject_needs_per_event_pk(model, subject)
-        && static_walk_subject_supported(model, subject)
+        && crate::sens::ode_provider::plain_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there

@@ -2836,9 +2836,6 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
     // A transit subject the closed form can't serve routes to its ODE twin (which ignores
     // the cached analytical `schedule`); every other model is unchanged (#486).
     let model = effective_model_for_eval(model, subject, theta, eta);
-    let has_tv = subject.has_tv_covariates();
-    let uses_time = model_uses_time_anywhere(model);
-
     let mut preds = if model.is_algebraic() {
         // Compartment-free model (#811): the readout is the prediction; these zeros are
         // overwritten by `apply_analytic_readout`.
@@ -2849,7 +2846,7 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
         // ODE path. Resets (EVID=3/4) need the state-propagating event-driven
         // walker too, even without time-varying covariates — the plain
         // `ode_predictions` loop has no reset event.
-        if has_tv || subject.has_state_events() || uses_time {
+        if !ode_single_pass(model, subject) {
             compute_event_pk_params_into(model, subject, theta, eta, scratch);
             crate::ode::predictions::event_driven_walk(
                 ode,
