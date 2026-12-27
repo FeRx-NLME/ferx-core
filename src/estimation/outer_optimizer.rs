@@ -1713,6 +1713,11 @@ impl NloptState {
     }
 }
 
+/// Trials whose gradient was not formed because the population has no objective there, on every
+/// thread. Read as a delta by a fit-level test's premise.
+#[cfg(test)]
+pub(crate) static UNDEFINED_TRIALS: AtomicUsize = AtomicUsize::new(0);
+
 /// Whether the EBE convergence guard rejects this outer trial:
 ///
 /// 1. **Hard reject** — any subject rejected at its inner start; its `(η, H)` is a
@@ -7491,7 +7496,12 @@ fn optimize_nlopt_attempt_probed(
                 // #1520: per the optimizer's own acceptance test (`SalvageGuardPolicy`),
                 // the incumbent the salvage guard may measure this gradient point against.
                 let guard_reference = state.salvage_guard.reference(xs);
-                let mut grad_raw = if let Some(mev) = &mixeval {
+                let mut grad_raw = if state.salvage_guard.undefined_step(raw_ofv) {
+                    #[cfg(test)]
+                    UNDEFINED_TRIALS.fetch_add(1, Ordering::Relaxed);
+                    state.n_grad_evals += 1;
+                    vec![0.0; n]
+                } else if let Some(mev) = &mixeval {
                     crate::estimation::mixture::mixture_outer_gradient(
                         model,
                         population,
@@ -8420,6 +8430,7 @@ fn optimize_nlopt_attempt_probed(
             // re-solve of them and a subject the cold solve left unconverged is not what
             // the guard judges (#2645).
             state.restart_from_modes(held);
+            state.salvage_guard.begin_run();
             // A mixture's classes start at the incumbent's own modes too, which
             // [`keep_verify_leg`] put back if the last leg was dropped (#2837 r1 #5); cold when
             // the held state is another point's.
@@ -8684,6 +8695,7 @@ fn optimize_nlopt_attempt_probed(
                 // what ended it, and must not latch this one on its first eval.
                 state.last_improvement_eval = state.n_evals;
                 state.best_at_last_improvement = state.best_ofv;
+                state.salvage_guard.begin_run();
                 let mut leg =
                     nlopt::Nlopt::new(algo, n, &objective, nlopt::Target::Minimize, state);
                 leg.set_lower_bounds(&lower_s).unwrap();
@@ -11434,11 +11446,27 @@ pub(crate) struct SalvageGuardState {
     last_gradient: Option<(f64, Vec<f64>)>,
     /// `xs` of the previous evaluation of any kind, for the freshness test.
     prev_xs: Option<Vec<f64>>,
+    /// The current optimizer run has evaluated its start.
+    started: bool,
 }
 
 impl SalvageGuardState {
     pub(crate) fn new(policy: SalvageGuardPolicy) -> Self {
-        Self { policy, best: None, last_gradient: None, prev_xs: None }
+        Self { policy, best: None, last_gradient: None, prev_xs: None, started: false }
+    }
+
+    /// The optimizer starts again: a leg, or a retry.
+    pub(crate) fn begin_run(&mut self) {
+        self.started = false;
+    }
+
+    /// Whether L-BFGS has stepped to a point where a subject, and so the population, has no
+    /// objective (`SUBJECT_SENTINEL_NLL`): it reads no gradient there. `plis` bisects at
+    /// `f >= 1e20` (`maxf`), and where that value bounds a later interpolation it outweighs any
+    /// slope. The other algorithms have the guard of their own acceptance tests
+    /// ([`Self::reference`]).
+    pub(crate) fn undefined_step(&self, ofv: f64) -> bool {
+        self.policy == SalvageGuardPolicy::Off && self.started && ofv >= SUBJECT_SENTINEL_NLL
     }
 
     /// The incumbent to measure the gradient evaluation at `xs` against, or `None` when
@@ -11473,6 +11501,7 @@ impl SalvageGuardState {
         &mut self, xs: &[f64], ofv: f64, contribs: Vec<f64>, gradient_requested: bool,
         improved: bool,
     ) {
+        self.started = true;
         if gradient_requested {
             self.last_gradient = Some((ofv, contribs.clone()));
         }

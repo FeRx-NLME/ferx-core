@@ -3230,6 +3230,9 @@ fn find_ebe_solve(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+        if !has_value(&obj, e) {
+            return no_gradient(n_eta);
+        }
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
     };
     // The gradient a fused pass ([`PrimeFn`]) took at the exact bits of its point.
@@ -4506,6 +4509,9 @@ fn find_ebe_iov_seeded(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        if !has_value(&obj, p) {
+            return no_gradient(n_flat);
+        }
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
     };
     // The gradient a fused trial ([`PrimeFn`]) took at the exact bits of its point.
@@ -8653,6 +8659,18 @@ fn model_integrating_fd_step(model: &CompiledModel) -> Option<f64> {
 /// Central finite difference gradient (optimized step size)
 fn gradient_fd(obj: &dyn Fn(&[f64]) -> f64, x: &[f64], n: usize) -> Vec<f64> {
     gradient_fd_step(obj, x, None, n, FD_GRADIENT_STEP)
+}
+
+/// The gradient where the objective has no value: none, which ends a search there. A difference
+/// between two such points is that same zero, at the price of `4n` failed solves, and next to the
+/// domain it is the height of the `1e20` rail over the step length, not a slope.
+fn no_gradient(n: usize) -> Vec<f64> {
+    vec![0.0; n]
+}
+
+/// Whether the objective has a value at `x`.
+fn has_value(obj: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> bool {
+    crate::stats::likelihood::is_usable_subject_nll(obj(x))
 }
 
 /// The inner search's FD gradient: [`gradient_fd`] on an objective that never integrates, the

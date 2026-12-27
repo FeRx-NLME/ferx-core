@@ -253,6 +253,13 @@ The gates are only a *rejected-trial guarantee* when the reference is the point 
 
 Measured on the bundled examples: under SLSQP, every fit on which the guard fires (10 examples, 1 to 13 skipped salvages each) keeps every estimate, standard error, OFV, iteration count and sdtab byte-identical to the unguarded run, at up to 4× less wall time where the salvage dominated (`mm_multistart`, 18.2 s → 4.5 s). Under NLopt L-BFGS, the default for analytic models, nothing changes. The bundled reproducer `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv` is unchanged to the byte under either optimizer: after #1519 its 15 remaining declines all sit at one trial whose excess over the incumbent is 33 units on 1,200 observations — nothing there is blown up.
 
+#### Under L-BFGS a trial without an objective costs no gradient {#undefined-trial}
+
+At a trial where a subject has **no objective at all** (an ODE solve
+[did not finish](../model-file/ode-models.qmd#unfinished-solves), or the prediction is not finite)
+the optimizer bisects and reads no gradient, so none is formed. An inner search that starts at such
+a point ends there, instead of taking finite differences between failed solves.
+
 ### Analytic scope: models and readouts {#analytic-scope-models-and-readouts}
 
 The analytic route serves the analytical 1-/2-/3-cpt PK models and — since #410 — in-scope user-`[odes]` models (via the compiled per-subject plans over the ODE solver), including multi-endpoint **per-CMT** Form-C readouts (`y[CMT=N] = …`, since #439) and Form-C readouts that reference a θ/η **directly** (e.g. `y = central/V1 * (1 + ETA_CL) + TVBASE`, since #486 — each bare θ/η in the readout is desugared into a hidden individual parameter so its `∂y/∂θ`/`∂y/∂η` rides the same individual-parameter sensitivity chain; a readout referencing a neural-network output or a generated network weight is served too, the weights being θ leaves of the plan).

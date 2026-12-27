@@ -263,5 +263,65 @@ fn a_fit_that_meets_unfinished_solves_recovers_and_counts_them() {
     assert!((short.ofv - long.ofv).abs() < 1e-3, "{} {}", short.ofv, long.ofv);
 }
 
+/// Where the start of an inner search has no value there is no gradient to take: the search ends
+/// after that evaluation instead of differencing one failed solve against another. Measured, for
+/// an evaluation of the population: 537 unfinished solves, 793 with the differences; under IOV
+/// 101 and 169. Mutation: the finite-difference gradient taken anyway, in either search.
+#[test]
+fn a_search_from_an_undefined_start_takes_no_differences() {
+    let pop = population(false);
+    let kappa = ("kappa KAPPA_V ~ 0.02", "TVV * exp(ETA_V + KAPPA_V)");
+    for ((omega, v), most) in [(("", V), 650), (kappa, 130)] {
+        let model = model("central / V", PROP, omega, v, 3);
+        let opts = FitOptions {
+            method: EstimationMethod::FoceI,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_max_steps: 3,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_ofv_check: false,
+            threads: Some(1),
+            ..Default::default()
+        };
+        let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
+        let (n, _) = unfinished(&r);
+        eprintln!("MEASURE {omega}: {n} unfinished solves");
+        assert!(n > 0 && n < most, "{omega}: {n}");
+    }
+}
+
+/// A trial of the outer search at which a subject has no objective is rejected without a gradient,
+/// and the fit goes on to the optimum of the larger budget. Mutation: the gradient formed anyway.
+#[test]
+fn a_trial_without_an_objective_forms_no_gradient() {
+    let pop = population(false);
+    let model = model("central / V", PROP, "", V, 10_000);
+    let run = |max_steps: usize, vm: f64| {
+        let mut start = model.default_params.clone();
+        start.theta[0] = vm;
+        let opts = FitOptions {
+            method: EstimationMethod::FoceI,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_max_steps: max_steps,
+            run_covariance_step: false,
+            threads: Some(1),
+            ..Default::default()
+        };
+        let before = crate::estimation::outer_optimizer::UNDEFINED_TRIALS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let r = fit(&model, &pop, &start, &opts).expect("fits");
+        let n = crate::estimation::outer_optimizer::UNDEFINED_TRIALS
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        (r, n)
+    };
+    let ((short, n), (long, _)) = (run(12, 200.0), run(100_000, 200.0));
+    eprintln!("MEASURE {n} undefined trials, {:x} {:?}", short.ofv.to_bits(), unfinished(&short));
+    assert!(n > 0, "the search must meet such a trial");
+    assert!(short.converged && unfinished(&short).0 > 0, "{:?}", short.warnings);
+    // Measured: 1.4e-14.
+    assert!((short.ofv - long.ofv).abs() < 1e-6, "{} {}", short.ofv, long.ofv);
+}
+
 /// The step budget at which this data's search, and nothing at its estimates, runs short.
 const RECOVERS_AT: usize = 20;

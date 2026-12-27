@@ -8597,6 +8597,24 @@ pub(crate) mod outer_fd_fallback {
         assert!(st.reference(&[2.0]).is_none(), "but it was an evaluation, so its xs is not fresh");
     }
 
+    /// L-BFGS alone, and only after the start of a run. Mutations: the algorithm not asked; the
+    /// start not asked; `begin_run` left out.
+    #[test]
+    fn lbfgs_reads_no_gradient_at_a_step_without_an_objective() {
+        for (policy, applies) in [
+            (SalvageGuardPolicy::Off, true),
+            (SalvageGuardPolicy::LastGradientPointIfFresh, false),
+            (SalvageGuardPolicy::BestEvaluation, false),
+        ] {
+            let mut st = SalvageGuardState::new(policy);
+            assert!(!st.undefined_step(2e20), "the start");
+            st.observe(&[1.0], 100.0, vec![100.0], true, true);
+            assert!(st.undefined_step(2e20) == applies && !st.undefined_step(1e19), "{policy:?}");
+            st.begin_run();
+            assert!(!st.undefined_step(2e20), "the start of a leg");
+        }
+    }
+
     /// `for_optimizer` maps each outer optimizer to the policy its acceptance test
     /// justifies; everything not listed is `Off`.
     #[test]
