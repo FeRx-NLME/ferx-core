@@ -477,7 +477,7 @@ fn a_tables_runs_and_levels_are_those_of_the_plain_searches() {
             while rest.iter().any(|e| {
                 let need = level[split(e).1] + 1;
                 let up = level[e.0] < need;
-                level[e.0] = level[e.0].max(need);
+                level[e.0] = level[e.0].max(need); // nan-ok: whole numbers
                 up
             }) {}
             assert_eq!(table.levels.len(), level.iter().max().unwrap() + 1, "{layout:?} {sweep:?}");
