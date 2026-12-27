@@ -3611,9 +3611,9 @@ fn find_ebe_solve(
     let mut twin_moved = false;
     // A multi-start an earlier pass of the fit ran at this point, and that kept this mode, is
     // not run again ([`CleanScan`]). A mode this search did not certify is always checked.
-    let certified = matches!(ebe_exit, InnerExit::Converged | InnerExit::NmMoved);
+    let certified = ebe_exit.is_mode();
     let scan = (restarts > 0 && !policy.is_warm(eta_init)).then(|| {
-        let scan = Scan::new(params, &eta, restarts, &policy, max_iter, tol);
+        let scan = Scan::new(model, params, &eta, restarts, &policy, max_iter, tol);
         (CleanScan::of(model, subject), scan)
     });
     if let Some((clean, scan)) =
@@ -6809,6 +6809,12 @@ impl InnerExit {
     fn converged(self) -> bool {
         matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
     }
+
+    /// Whether the end point is certified as a mode: converged, and not by a stall at a large
+    /// gradient ([`Self::KinkStall`]).
+    fn is_mode(self) -> bool {
+        matches!(self, Self::Converged | Self::NmMoved)
+    }
 }
 
 /// Inner EBE minimization with an externally-provided gradient (analytic
@@ -7788,8 +7794,7 @@ const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 /// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
 /// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
 pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll: f64) {
-    let certified = matches!(exit, InnerExit::Converged | InnerExit::NmMoved);
-    if certified && !known.iter().any(|k| k.at == end) {
+    if exit.is_mode() && !known.iter().any(|k| k.at == end) {
         known.push(Mode { at: end.to_vec(), nll });
     }
 }

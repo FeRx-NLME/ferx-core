@@ -3015,12 +3015,13 @@ impl Variants {
         }
     }
 
-    /// What this thread's hot table keeps for `subject`: a copy of these variants that only
-    /// this thread counts references on. Every hot lookup takes and drops a reference, and on
-    /// one count shared by all subjects of a design that serialized the threads (`lin1`, 5,000
-    /// subjects of one design, 16 threads: 0.82 s of estimation, 0.57 s with a copy each).
-    /// The copies belong to the original, so they are freed with it. A design only one subject
-    /// has is solved by one thread at a time and needs none.
+    /// What this thread's hot table keeps for `subject`: a copy of these variants that no other
+    /// thread counts references on (past `MAX_COPIES` threads, few others). Every hot lookup
+    /// takes and drops a reference, and on one count shared by all subjects of a design that
+    /// serialized the threads (`lin1`, 5,000 subjects of one design, 16 threads: 0.92 s of
+    /// estimation, 0.44 s with a copy each and the kept forwards' table split). The copies
+    /// belong to the original, so they are freed with it. A design only one subject has is
+    /// solved by one thread at a time and needs none.
     fn for_thread(self: &Arc<Self>, subject: usize) -> Kernels {
         thread_local! {
             static THREAD: usize = {

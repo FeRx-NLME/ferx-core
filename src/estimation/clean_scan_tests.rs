@@ -4,9 +4,11 @@
 use super::*;
 use crate::estimation::inner_optimizer::{
     arm_inner_settings, cacheable_schedule, find_ebe_cached, EbeResult, EBE_MULTISTARTS_STARTED,
+    MULTISTART_MOVES,
 };
 use crate::parser::model_parser::parse_full_model;
-use crate::types::{DoseEvent, FitOptions, InnerOptimizer};
+use crate::parser::model_parser::MixtureClassGuard;
+use crate::types::{arm_fd_lift, DoseEvent, FitOptions, InnerOptimizer};
 
 const TIMES: [f64; 9] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 24.0, 48.0, 96.0];
 
@@ -124,7 +126,7 @@ fn a_moved_parameter_is_scanned_again() {
     let subjects = [subject(1.0)];
     let _fit = kernel_jit::register(&m, &subjects);
     for kind in ["theta", "omega", "sigma"] {
-        for (d, scans) in [(1e-8, false), (1e-5, true)] {
+        for (d, scans) in [(0.9e-6, false), (1.1e-6, true)] {
             solve(&m, &subjects[0], &m.default_params, &opts);
             let (_, n) = solve(&m, &subjects[0], &shifted(&m.default_params, kind, d), &opts);
             assert_eq!(n > 0, scans, "{kind} moved by {d}");
@@ -139,11 +141,12 @@ fn another_setting_is_scanned_again() {
     let (m, opts) = model();
     let subjects = [subject(1.0)];
     let p = &m.default_params;
-    let rows: [(&str, fn(&mut FitOptions), bool); 8] = [
+    let rows: [(&str, fn(&mut FitOptions), bool); 9] = [
         ("nothing", |_| {}, false),
         ("inner_restarts", |o| o.inner_restarts = 2, true),
         ("inner_screen", |o| o.inner_screen = 50, true),
         ("inner_twin_seed", |o| o.inner_twin_seed = !o.inner_twin_seed, true),
+        ("inner_kick", |o| o.inner_kick = InnerKick::Never, true),
         ("a tighter inner_tol", |o| o.inner_tol *= 0.1, true),
         ("a looser inner_tol", |o| o.inner_tol *= 10.0, false),
         ("a larger inner_maxiter", |o| o.inner_maxiter += 1, true),
@@ -163,6 +166,42 @@ fn another_setting_is_scanned_again() {
     assert!(solve(&m, &subjects[0], p, &opts).1 > 0, "another inner optimizer");
 }
 
+/// A pass at other ODE solver settings scores another objective: the tight re-solve behind a
+/// Newton decrement and the covariance step's both run inside the fit.
+#[test]
+fn another_solver_tolerance_is_scanned_again() {
+    use crate::ode::solver::arm_ode_solver_override;
+    let (m, opts) = model();
+    let subjects = [subject(1.0)];
+    let _fit = kernel_jit::register(&m, &subjects);
+    let scans = || solve(&m, &subjects[0], &m.default_params, &opts).1;
+    let tight = |reltol| OdeSolverOverride { reltol: Some(reltol), ..Default::default() };
+    assert_eq!([scans(), scans()], [1, 0], "the fit's own");
+    {
+        let _tight = arm_ode_solver_override(tight(1e-9));
+        assert_eq!([scans(), scans()], [1, 0], "tight");
+        let _tighter = arm_ode_solver_override(tight(1e-10));
+        assert_eq!(scans(), 1, "tighter");
+    }
+    assert_eq!(scans(), 1, "the fit's own again");
+}
+
+/// A FOCE verification leg of a `gradient = fd` fit takes the exact gradient, and what it found
+/// does not answer for a search on finite differences.
+#[test]
+fn another_gradient_route_is_scanned_again() {
+    let (mut m, opts) = model();
+    m.gradient_method = GradientMethod::Fd;
+    let subjects = [subject(1.0)];
+    let _fit = kernel_jit::register(&m, &subjects);
+    let scans = || solve(&m, &subjects[0], &m.default_params, &opts).1;
+    {
+        let _exact = arm_fd_lift(true);
+        assert_eq!([scans(), scans()], [1, 0], "exact");
+    }
+    assert_eq!([scans(), scans()], [1, 0], "finite differences");
+}
+
 /// Two mixture classes can share every parameter and differ in `MIXNUM` alone.
 #[test]
 fn another_mixture_class_is_scanned_again() {
@@ -177,22 +216,38 @@ fn another_mixture_class_is_scanned_again() {
 }
 
 /// A subject the multi-start moved is searched again on every pass: its cold search still ends
-/// in the shallower mode, and only the multi-start takes it out.
+/// in the shallower mode, and only the multi-start takes it out. One row per search that can
+/// move it, each the only one that does.
 #[test]
 fn a_moved_subject_is_scanned_every_time() {
     let _plain = crate::estimation::inner_optimizer::plain_metric();
     let (m, opts) = model();
-    let subjects = [subject(0.02)];
     let p = &m.default_params;
-    let off = FitOptions { inner_restarts: 0, ..opts.clone() };
-    let trapped = solve(&m, &subjects[0], p, &off).0.nll;
-    let (free, n_free) = solve(&m, &subjects[0], p, &opts);
-    assert!(free.nll < trapped - 1.0, "premise: moved from {trapped} to {}", free.nll);
-    let _fit = kernel_jit::register(&m, &subjects);
-    for pass in 0..3 {
-        let (r, n) = solve(&m, &subjects[0], p, &opts);
-        assert_eq!(n, n_free, "pass {pass}");
-        assert_eq!(bits(&r), bits(&free), "pass {pass}");
+    // Time-varying covariates have every coordinate seeded.
+    let mut axis = subject(0.02);
+    axis.obs_covariates =
+        TIMES.iter().map(|_| std::collections::HashMap::from([("X".into(), 1.0)])).collect();
+    let rows = [
+        ("twin seed", subject(0.02), 0, true, [true, false, false]),
+        ("screen", subject(0.02), 100, false, [false, true, false]),
+        ("axis seeds", axis, 0, false, [false, false, true]),
+    ];
+    for (what, s, inner_screen, inner_twin_seed, mover) in rows {
+        let subjects = [s];
+        let on = FitOptions { inner_screen, inner_twin_seed, ..opts.clone() };
+        let off = FitOptions { inner_restarts: 0, ..on.clone() };
+        let trapped = solve(&m, &subjects[0], p, &off).0.nll;
+        let free = solve(&m, &subjects[0], p, &on).0;
+        assert!(free.nll < trapped - 1.0, "{what}: premise, {trapped} to {}", free.nll);
+        let _fit = kernel_jit::register(&m, &subjects);
+        for pass in 0..3 {
+            let before = MULTISTART_MOVES.with(|n| n.get());
+            let (r, _) = solve(&m, &subjects[0], p, &on);
+            let after = MULTISTART_MOVES.with(|n| n.get());
+            let moved = [0, 1, 2].map(|k| after[k] > before[k]);
+            assert_eq!(moved, mover, "{what}, pass {pass}");
+            assert_eq!(bits(&r), bits(&free), "{what}, pass {pass}");
+        }
     }
 }
 
@@ -218,13 +273,13 @@ fn a_record_answers_only_its_own_mode_and_objective() {
         vec![crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 0, rho: 0.5 }];
     let policy = InnerSolvePolicy::for_stage(&opts, &m);
     let scan = |p: &ModelParameters, eta: [f64; 3], policy: &InnerSolvePolicy| {
-        Scan::new(p, &eta, 1, policy, 100, 1e-5)
+        Scan::new(&m, p, &eta, 1, policy, 100, 1e-5)
     };
     let kept = scan(&p, [0.1, 0.0, 0.0], &policy);
     let answers = |next: Scan| kept.answers(&next, &p.omega);
-    // One prior SD of ETA_CL is 0.2.
-    assert!(answers(scan(&p, [0.1 + 1e-4, 0.0, 0.0], &policy)));
-    assert!(!answers(scan(&p, [0.1 + 1e-3, 0.0, 0.0], &policy)));
+    // One prior SD of ETA_CL is 0.2, so these are 0.95e-3 and 1.05e-3 away.
+    assert!(answers(scan(&p, [0.1 + 1.9e-4, 0.0, 0.0], &policy)));
+    assert!(!answers(scan(&p, [0.1 + 2.1e-4, 0.0, 0.0], &policy)));
     assert!(!answers(scan(&p, [f64::NAN, 0.0, 0.0], &policy)));
     let mut q = p.clone();
     q.residual_correlations[0].rho = 0.6;
