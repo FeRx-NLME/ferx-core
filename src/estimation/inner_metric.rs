@@ -13,6 +13,7 @@ use super::inner_optimizer::RUNAWAY_EBE_MAHA_PER_ETA;
 use crate::sens::focei_kernel::OmegaT;
 use crate::sens::provider::ObsGrad;
 use crate::stats::eta_density::EtaDensity;
+use crate::stats::residual_error::RowVariances;
 use crate::types::{CompiledModel, ModelParameters, Subject};
 use ferx_model::internal::CompiledModelInternal;
 use nalgebra::DMatrix;
@@ -268,19 +269,26 @@ impl GaussNewton<'_> {
         let mut dv = crate::scratch::take::<f64>();
         dv.resize(n, 0.0);
         let mut ok = true;
+        let plain = self.mult.is_none();
+        let mut variances = RowVariances::new(&self.model.error_spec, sigma, plain);
+        let mut sum = RankOnes::default();
         for (j, o) in preds.iter().enumerate() {
             let g = &o.df_deta;
             let fixed = frem.as_ref().and_then(|f| f[j]);
             let (mut v, d, d2) = match fixed {
                 Some(v) => (v, 0.0, 0.0),
                 None => {
-                    let (v, d, d2) = crate::stats::residual_error::residual_rd2(
-                        &self.model.error_spec,
-                        self.err_keys[j],
-                        self.frozen.map_or(o.f, |f| f[j]),
-                        sigma,
-                        self.mult.and_then(|m| m.get(j)).map(Vec::as_slice),
-                    );
+                    let f = self.frozen.map_or(o.f, |f| f[j]);
+                    let (v, d, d2) = match variances.at(self.err_keys[j]) {
+                        Some(r) => r.rd2(f),
+                        None => crate::stats::residual_error::residual_rd2(
+                            &self.model.error_spec,
+                            self.err_keys[j],
+                            f,
+                            sigma,
+                            self.mult.and_then(|m| m.get(j)).map(Vec::as_slice),
+                        ),
+                    };
                     let live = if self.frozen.is_some() { 0.0 } else { scale };
                     (v * scale, d * live, d2 * live)
                 }
@@ -304,7 +312,7 @@ impl GaussNewton<'_> {
             // `∇R ∝ g` unless the variance has an η of its own.
             let p = p.filter(|_| self.frozen.is_none());
             if by_ruv.is_none() && p.is_none() {
-                rank_one(h, a + b * d * d, g);
+                sum.add(h, a + b * d * d, g);
                 continue;
             }
             for k in 0..n {
@@ -313,9 +321,11 @@ impl GaussNewton<'_> {
             if let Some((r, two_v)) = by_ruv {
                 dv[r] += two_v;
             }
+            sum.end(h);
             rank_one(h, a, g);
             rank_one(h, b, &dv);
         }
+        sum.end(h);
         crate::scratch::give(dv);
         ok && self.densities(eta, h)
     }
@@ -357,6 +367,39 @@ fn rank_one(h: &mut [f64], w: f64, g: &[f64]) {
         for (h, g) in col[j..].iter_mut().zip(&g[j..]) {
             *h += c * g;
         }
+    }
+}
+
+/// A run of [`rank_one`] updates, four at a time: each entry adds the same terms in the same order.
+#[derive(Default)]
+struct RankOnes<'g> {
+    held: [(f64, &'g [f64]); 4],
+    k: usize,
+}
+
+impl<'g> RankOnes<'g> {
+    fn add(&mut self, h: &mut [f64], w: f64, g: &'g [f64]) {
+        self.held[self.k] = (w, g);
+        self.k += 1;
+        if self.k < 4 {
+            return;
+        }
+        self.k = 0;
+        let n = g.len();
+        let [a, b, c, d] = self.held.map(|(_, g)| &g[..n]);
+        let w = self.held.map(|(w, _)| w);
+        for (j, col) in h.chunks_exact_mut(n).enumerate() {
+            let [x, y, z, t] = [w[0] * a[j], w[1] * b[j], w[2] * c[j], w[3] * d[j]];
+            let col = &mut col[..n];
+            for i in j..n {
+                col[i] = col[i] + x * a[i] + y * b[i] + z * c[i] + t * d[i];
+            }
+        }
+    }
+    /// The updates not yet made.
+    fn end(&mut self, h: &mut [f64]) {
+        self.held[..self.k].iter().for_each(|&(w, g)| rank_one(h, w, g));
+        self.k = 0;
     }
 }
 

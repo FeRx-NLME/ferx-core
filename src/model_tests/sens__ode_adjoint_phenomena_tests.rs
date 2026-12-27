@@ -6109,7 +6109,7 @@ const MR_JAC_BOUND: f64 = 1.5e-10;
 const MR_GRAD_BOUND: f64 = 1.5e-7;
 
 /// The plan's value pass is the value path's bits, and serving it at all says the plan holds
-/// no solver loop (`plan_values` declines a plan that is not `chunks_only`, and the default
+/// no solver loop (`plan_values` declines a plan that is not `is_exact`, and the default
 /// RK45 twin of these models is one). Mutation: the hook in `record_ode` removed -> the ODE
 /// twin is recorded, `plan_values` declines and the model is "not served".
 #[test]

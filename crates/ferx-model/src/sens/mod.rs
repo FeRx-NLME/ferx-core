@@ -14,6 +14,7 @@ pub mod dual2;
 pub mod focei_kernel;
 pub mod jet;
 pub mod linsolve;
+pub(crate) mod modal_state;
 pub mod num;
 pub mod ode_provider;
 pub mod one_cpt;

@@ -2270,12 +2270,12 @@ fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Opti
 /// The subject's predictions at `eta` (the stacked `[η, κ]` under IOV) into `out`, from the
 /// compiled plan's value-only forward ([`kj_fwd::Plan::run_values`]) instead of the native
 /// predictor; `false` leaves the native predictor to answer. Served only where the plan is
-/// straight-line code (`chunks_only`): a closed form, or an `[odes]` model on the exact linear
+/// exact (`is_exact`): a closed form, or an `[odes]` model on the exact linear
 /// path. Both are one implementation with the native walk (the same generic kernels over `f64`
 /// and over the recording type, host analyses shared), so the values are bit-equal to it (pinned
 /// by `plan_values_are_bit_equal_to_the_native_predictor` and
 /// `linear_ode_plan_values_are_bit_equal_to_the_native_predictor`). A nonlinear ODE drives a
-/// solver loop, so its plan is not `chunks_only` and declines; so do a closed form rerouted to
+/// solver loop, so its plan is not exact and declines; so do a closed form rerouted to
 /// its ODE twin, an SDE and a FREM model, and a recording that is open.
 pub fn plan_values(
     model: &CompiledModel, subject: &Subject,
@@ -2308,7 +2308,7 @@ pub fn plan_values(
                 return None;
             }
             // Declined, not unserved: the plan is fine for the gradient, and must not be marked bad.
-            if !plan.chunks_only() {
+            if !plan.is_exact() {
                 return Some(false);
             }
             plan.run_values(theta, &eta_p, out).then_some(true)
@@ -2764,6 +2764,8 @@ use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_tr;
 
 #[path = "ode_adjoint_agq.rs"]
 mod agq;
+#[cfg(any(test, feature = "test-support"))]
+pub use agq::SPLIT_W;
 
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_fwd;
 
@@ -4845,7 +4847,7 @@ pub fn run_agq(
         contracted_route(),
         &not_served,
     );
-    // A contracted kernel (the Hessian's reverse, the row weights, the directional forward or
+    // A contracted kernel (the Hessian's reverse, the row weights, the contracted forward or
     // reverse) did not serve, where the full second-order layout may: take it once, rather than
     // lose the exact gradient. Not a cost gate: the contracted route is the route.
     #[cfg(any(test, feature = "test-support"))]
@@ -4902,7 +4904,7 @@ fn run_agq_via(
     // The exact anchor differentiates through `H`, whose second-order content `Σⱼ ½ℓⱼ′·Qⱼ`
     // the contracted route never forms as `Q` (design: `ode_adjoint_agq.rs`): it runs first
     // order, takes `H` from one curvature sweep and contracts `Q` with `W` in one
-    // directional forward. The full second-order layout, which forms `Q`, is the test oracle
+    // contracted forward. The full second-order layout, which forms `Q`, is the test oracle
     // (`ExactRoute::Layout2`) and the fallback of a kernel that did not serve; a subject with no
     // prediction rows has no `Q`. The Gauss-Newton anchor never reads
     // `Q`: it runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
@@ -5055,8 +5057,8 @@ pub fn set_exact_route(r: ExactRoute) {
 /// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
 /// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
 /// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
-/// first-order reverse 2; directional ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
-/// lanes stand in for reverse 2), the directional forward and reverse over `1 + 2q` lanes, and
+/// first-order reverse 2; contracted ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
+/// lanes stand in for reverse 2), the contracted forward and reverse (over `1 + 2q` lanes then, `2 + q` now), and
 /// the row-weight kernel, adopting the inner solve's first-order forward. Measured
 /// (`bench_contracted_routes`: interleaved, min of 600, Laplace, `ci-fast`, the fixture
 /// registered and the inner solve's forward kept as in a fit; µs dense → directional, two runs):

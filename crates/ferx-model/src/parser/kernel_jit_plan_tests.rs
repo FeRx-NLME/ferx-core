@@ -216,9 +216,7 @@ fn a_recorded_matrix_exponential_squares_as_often_as_the_values_ask() {
     let f = |e: &[Tr]| -> Vec<Tr> {
         let k = |c: f64| Tr::from_f64(c);
         let a = [k(-4.0) * e[0] * e[0] - k(6.0), k(0.0), k(0.0), k(-3.0) * e[0] * e[1] - k(5.0)];
-        let mut x = crate::ode::linear::Expm::<Tr>::new(2);
-        let slot = x.exp(&a).expect("exponentiates");
-        let p = x.get(slot);
+        let p = crate::ode::linear::expm_g(&a, 2).expect("exponentiates");
         vec![p[0], p[3]]
     };
     for eta in [[0.3, 0.2], [1.5, 1.8]] {
@@ -280,9 +278,7 @@ fn rev_grads(f: impl Fn(&[Tr]) -> Vec<Tr>, record_at: [f64; 2], eta: [f64; 2]) -
 fn case_expm(e: &[Tr]) -> Vec<Tr> {
     let k = |c: f64| Tr::from_f64(c);
     let a = [k(-4.0) * e[0] * e[0] - k(6.0), k(0.5) * e[1], k(0.0), k(-3.0) * e[0] * e[1] - k(5.0)];
-    let mut x = crate::ode::linear::Expm::<Tr>::new(2);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
+    crate::ode::linear::expm_g(&a, 2).expect("exponentiates")
 }
 
 /// The fixed point of a contraction whose constant term depends on η: the fixed-point call.
@@ -824,8 +820,10 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
     use crate::ode::solver::OdeMethod;
     let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
     let l = l1.lanes();
-    for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
-        let f = case_ode_interp(method);
+    let (rk, vern) = (OdeMethod::Rk45, OdeMethod::Vern7);
+    let plain = [rk, vern, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P].map(|m| (m, false));
+    for (method, switched) in plain.into_iter().chain([(rk, true), (vern, true)]) {
+        let f = case_ode_switched(method, switched);
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
@@ -841,13 +839,21 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
         plan.forward_layout(l1, &u, &[], &mut du).expect("runs");
         assert_eq!(du[y.len() * l], 1.0, "{method:?}: the plan's checks hold");
         let fwd = plan.forward_kept(l1, &u, &[]).expect("runs");
-        let inside = fwd
-            .logs
-            .iter()
-            .flat_map(|lg| match lg {
+        let entries = || {
+            fwd.logs.iter().flat_map(|lg| match lg {
                 CallLog::Ode(lg) => lg.entries.as_slice(),
                 _ => &[],
             })
+        };
+        // The explicit steppers' accept only moves numbers: the next step reads them where they are.
+        let accepts = entries().filter(|e| matches!(e, ode_loop::Entry::Body { kind: 2, .. }));
+        let moves = matches!(method, OdeMethod::Rk45 | OdeMethod::Vern7);
+        assert_eq!(accepts.count() == 0, moves, "{method:?}");
+        // A switch reads the state in its own slots, where an accepted step did not leave it.
+        // Mutation: the reverse dropping what `Entry::Settled` moves back.
+        let settled = entries().any(|e| matches!(e, ode_loop::Entry::Settled { .. }));
+        assert_eq!(settled, switched, "{method:?}");
+        let inside = entries()
             .filter(|e| matches!(e, ode_loop::Entry::Interp { theta, .. } if *theta > 0.0 && *theta < 1.0))
             .count();
         assert!(inside >= 6, "{method:?}: {inside} read-outs inside a step");
@@ -874,6 +880,79 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
             }
         }
         assert!(worst.is_finite(), "{method:?}: the gaps are finite");
+    }
+}
+
+/// A result listed twice takes both of its adjoints, at one lane as at several. Mutation: the
+/// seeding writing instead of adding.
+#[test]
+fn a_result_listed_twice_takes_both_adjoints() {
+    let _resets = resets_shared();
+    for n in [0u16, 1] {
+        let layout = Layout { n, m: 0, th: false, wide: false, tan: 0 };
+        let l = layout.lanes();
+        let _rec = begin();
+        let e = Tr::eta(0, 0.3);
+        let y = e.exp() * Tr::from_f64(2.0);
+        let rec = end(Some(vec![y.reg(), y.reg()])).expect("records");
+        let plan = rec.plan(layout, 1, 0).expect("plans");
+        let mut u = vec![0.0; l];
+        u[0] = 0.3;
+        let fwd = plan.forward_kept(layout, &u, &[]).expect("runs");
+        let mut du_bar = vec![0.0; 2 * l];
+        (du_bar[0], du_bar[l]) = (1.0, 10.0);
+        let mut ub = vec![0.0; l];
+        assert!(plan.reverse_from(&fwd, layout, 1, &mut ub, &mut [], &du_bar), "{n}");
+        let want = 11.0 * 2.0 * 0.3f64.exp();
+        assert!((ub[0] - want).abs() < 1e-13 * want, "{n}: {} vs {want}", ub[0]);
+    }
+}
+
+/// The contracted lane of a function of two arguments (the incomplete gamma), both moving with
+/// both η, is half the sum of its second derivatives along the seeded directions. Mutation: a
+/// square's cross product without its half.
+#[test]
+fn the_contracted_lane_of_an_incomplete_gamma_sums_its_second_derivatives() {
+    let _resets = resets_shared();
+    let l2 = Layout { n: 2, m: 3, th: false, wide: false, tan: 0 };
+    let th = Layout { n: 2, m: 1, th: true, wide: false, tan: 0 };
+    for upper in [false, true] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.2, -0.1][k])).collect();
+        let k = |c: f64| Tr::from_f64(c);
+        let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+        let x = k(2.0) * (e[1] - k(0.4) * e[0]).exp();
+        let y = a.gamma_pq(x, upper);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2, 2, 0).expect("plans");
+        let run = |l: Layout, dirs: [[f64; 2]; 2]| {
+            let w = l.lanes();
+            let mut u = vec![0.0; 2 * w];
+            for k in 0..2 {
+                u[k * w] = [0.2, -0.1][k];
+                (0..2).for_each(|r| u[k * w + 1 + r] = dirs[r][k]);
+            }
+            let mut du = vec![0.0; 2 * w];
+            plan.forward_layout(l, &u, &[], &mut du).expect("runs");
+            assert_eq!(du[w], 1.0);
+            du
+        };
+        let full = run(l2, [[1.0, 0.0], [0.0, 1.0]]);
+        let rank = plan.th_rank();
+        // Triangular in the plan's order, as the contracted layout's fold asks.
+        let v = [0usize, 1].map(|r| {
+            [0usize, 1].map(|k| match rank[k] as usize {
+                q if q < r => 0.0,
+                q if q == r => 0.7 + 0.4 * r as f64,
+                _ => 0.9,
+            })
+        });
+        let got = run(th, v);
+        let h = [full[3], full[4], full[5]];
+        let want: f64 = (v.iter())
+            .map(|d| 0.5 * (d[0] * d[0] * h[0] + d[1] * d[1] * h[2]) + d[0] * d[1] * h[1])
+            .sum();
+        assert!(h.iter().all(|h| h.abs() > 1e-3), "{h:?}");
+        assert!((got[3] - want).abs() < 1e-14, "upper {upper}: {} vs {want}", got[3]);
     }
 }
 
@@ -1548,9 +1627,7 @@ fn k_expm<T: PkNum>(e: &[T], aug: bool, scale: f64) -> Vec<T> {
             -(k(0.4) * e[1].exp()) * k(scale),
         ]
     };
-    let mut x = crate::ode::linear::Expm::<T>::new(2);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
+    crate::ode::linear::expm_g(&a, 2).expect("exponentiates")
 }
 
 fn k_solve<T: PkNum>(e: &[T]) -> Vec<T> {
@@ -1653,7 +1730,7 @@ fn every_dose_field_a_recording_reads_keys_the_plan() {
 fn a_kept_forward_is_adopted_only_by_the_plan_that_made_it() {
     let _resets = resets_shared();
     let (a, b) = (square_plan(), square_plan());
-    assert!(a.chunky && b.chunky && a.layout == b.layout);
+    assert!(a.exact && b.exact && a.layout == b.layout);
     assert_ne!(a.serial, b.serial, "serials are unique");
     let owner = 0x5eed_0007usize;
     let keep = |p: &Plan| {
@@ -2816,56 +2893,26 @@ fn the_hot_table_compares_the_layout_structure() {
     assert!(t.get(&key, stamp, Some(&l_a)).is_none(), "none vs layout");
 }
 
-/// A matrix call or a repeat call whose record-time run overflows is at a point the value path
-/// cannot score (its own `exp` returns `None` on the non-finite power), so the recording fails
-/// as repelled, not counted as a plan failure: a diverged trial point (an extreme η) made the
-/// squaring of a Padé approximant overflow and the subject reported `W_PLAN_FD_FALLBACK` for a
-/// point nothing needed a derivative at (#3004). The controls on the other side of each gate
-/// stay the point's: a count out of range (the repeat) and a finite product that is simply
-/// recorded. Mutation: stop `MatSpec::run` noting a non-finite result to an open recording
-/// -> the product row and the repeat row both read `Point`.
+/// A linear call whose record-time run overflows is at a point the value path cannot score, so
+/// the recording fails as repelled, not counted as a plan failure (#3004): a diverged trial point
+/// (an extreme η) otherwise reported `W_PLAN_FD_FALLBACK` for a point nothing needed a derivative
+/// at. The controls: a finite call records, and one with no exponential at finite values (a
+/// negative length) stays the point's.
+/// Mutation: stop `LinSpec::run` noting a non-finite result -> the overflow row reads `Point`.
 #[test]
-fn an_overflowing_matrix_or_repeat_call_is_repelled_and_its_controls_keep_their_scope() {
+fn an_overflowing_linear_call_is_repelled_and_its_controls_keep_their_scope() {
     let _resets = resets_shared();
     use crate::sens::num::RecHooks;
-    let square = |v: &[Tr]| <Tr as RecHooks>::mat_mul(v, v, 1).flatten().expect("records");
-    let repeat = |x: f64, count: f64| {
+    let run = |x: f64, h: f64| {
         let _rec = begin();
-        let (x0, n) = (Tr::eta(0, x), Tr::eta(1, count));
-        let out = <Tr as RecHooks>::repeat(&[x0], n, &square);
-        assert_eq!(matches!(out, Some(Some(_))), x.abs() < 1e50 && count <= 64.0);
-        end(Some(vec![]))
+        let (x0, h) = (Tr::eta(0, x), Tr::eta(1, h));
+        let out =
+            <Tr as RecHooks>::linear_flow(&[Tr::k(2.0)], &[Tr::k(0.0)], &[x0], &[Some(0)], &[h]);
+        (out.is_some(), end(Some(vec![])).err().map(|e| e.1))
     };
-    // The product: finite records, an overflow is repelled.
-    let _rec = begin();
-    let x = Tr::eta(0, 2.0);
-    assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_some());
-    assert!(end(Some(vec![])).is_ok(), "a finite product records");
-    let _rec = begin();
-    let x = Tr::eta(0, 1e200);
-    assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_none());
-    assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Repelled);
-    // The repeat: finite records, an overflowing iterate is repelled, a count out of range is
-    // the point's.
-    assert!(repeat(2.0, 3.0).is_ok(), "a finite repeat records");
-    assert_eq!(repeat(1e100, 3.0).err().expect("fails").1, FailScope::Repelled);
-    assert_eq!(repeat(2.0, 100.0).err().expect("fails").1, FailScope::Point);
-    // A body whose inner solve is singular at a later iterate (`x -> (x-1)²/(x-1)`, singular at
-    // `x = 1`): a real failure of the point, not an overflow, so it stays the point's. Mutation:
-    // note a non-finite result unconditionally in `RepeatSpec::run` (the old reading of every
-    // body `None`) -> this row reads `Repelled`.
-    let solve_body = |v: &[Tr]| {
-        let q = v[0] - Tr::k(1.0);
-        <Tr as RecHooks>::mat_solve(&[q], &[q * q], 1).flatten().expect("records")
-    };
-    let _rec = begin();
-    let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 3.0), &solve_body);
-    assert!(matches!(out, Some(None)), "the third iterate is singular");
-    assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Point);
-    let _rec = begin();
-    let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 2.0), &solve_body);
-    assert!(matches!(out, Some(Some(_))), "two iterates are regular");
-    assert!(end(Some(vec![])).is_ok());
+    assert_eq!(run(2.0, 3.0), (true, None));
+    assert_eq!(run(1e300, 300.0), (false, Some(FailScope::Repelled)));
+    assert_eq!(run(2.0, -1.0), (false, Some(FailScope::Point)));
 }
 
 /// A plan's kernels keep only what runs and lowers them (#3010): each compiled kernel's
@@ -3089,8 +3136,7 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
 /// thread's (#3077): each keeps the largest a pass ever needed. Mutations: release only the
 /// calling thread (drop the `rayon::broadcast`) -> the other worker still holds its buffers;
 /// leave one pool out of `ode_loop::release_thread_buffers` (`LOGS`) -> its log stays; leave
-/// `matrix::release_thread_tables` out -> each worker keeps its matrix calls' lane tables
-/// (#3003).
+/// `linear::release_thread` out -> each worker keeps its linear calls' exponentials.
 #[test]
 fn a_phase_boundary_frees_every_workers_pooled_buffers() {
     let _resets = resets_shared();
@@ -3101,7 +3147,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
-            + super::matrix::cached_tables()
+            + super::linear::kept()
     };
     let counts = pool.install(|| {
         let guard = register(&m, &subs);
@@ -3113,7 +3159,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
+            super::linear::flow_f64(&[-1.0], &[0.0], &[1.0], &[Some(0)], &[1.0]).expect("runs");
         });
         let before = rayon::broadcast(|_| pooled());
         release_fit_plans();
@@ -3666,7 +3712,7 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
-            + super::matrix::cached_tables()
+            + super::linear::kept()
     };
     let guard = register(&m, &subs);
     let fit = guard.fit;
@@ -3678,7 +3724,7 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
+            super::linear::flow_f64(&[-1.0], &[0.0], &[1.0], &[Some(0)], &[1.0]).expect("runs");
         });
         rayon::broadcast(|_| pooled())
     });
@@ -3821,120 +3867,51 @@ fn a_nested_recording_leaves_the_open_one_intact() {
     }
 }
 
-/// `exp(A·24)` of the #3003 repro's generator in η: a parent into two metabolites and its own
-/// urine sink, each metabolite into its sink at one shared rate (6 states, Padé throughout).
-fn k_parent_metabolites(e: &[Tr]) -> Vec<Tr> {
-    let k = |c: f64| Tr::from_f64(c);
-    let (ka, kb, kr, ku) = (k(0.3) * e[0].exp(), k(0.5) * e[1].exp(), k(0.2), k(0.4));
-    let n = 6;
-    let mut a = vec![k(0.0); n * n];
-    // States: parent, m1, m2, u1, u0, u2; `a[r·n + c]` the rate from `c` into `r`.
-    a[0] = -(ka + kb + kr);
-    a[n] = ka;
-    a[n + 1] = -ku;
-    a[2 * n] = kb;
-    a[2 * n + 2] = -ku;
-    a[3 * n + 1] = ku;
-    a[4 * n] = kr;
-    a[5 * n + 2] = ku;
-    let a: Vec<Tr> = a.into_iter().map(|x| x * k(24.0)).collect();
-    let mut x = crate::ode::linear::Expm::<Tr>::new(n);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
-}
-
-/// The compiled plan of a sparse Padé runs a fraction of the dense kernels' multiply-adds, and
-/// builds its lane tables once per layout (#3003, which those two regressions made 3–10×
-/// slower per iteration). Counted, not timed. Measured on this fixture: forward and reverse
-/// together run 6,692 multiply-adds where the dense kernels ran 28,062 (23.8%; the bound is
-/// 50%). Swapping the dense loops back in runs all 28,062, and rebuilding the tables per call
-/// builds 478 on the second run.
+/// Two segments of a recording that form their system anew, each in its own chunk, read one set
+/// of slots, so their call's reverse shares the exponential; systems equal in
+/// value whose derivatives differ stay two. Against the closed form `x·e^{a·t}`.
+/// Mutation: hash-consing restarted at a chunk mark -> two groups for one function.
 #[test]
-fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
-    use super::matrix::{MAT_TERMS, TABLE_BUILDS};
-    let eta = [0.1, -0.2];
-    let run = || {
-        MAT_TERMS.with(|c| c.set((0, 0)));
-        let builds = TABLE_BUILDS.with(|c| c.get());
-        run2(k_parent_metabolites, eta, eta);
-        rev_grads(k_parent_metabolites, eta, eta);
-        (MAT_TERMS.with(|c| c.get()), TABLE_BUILDS.with(|c| c.get()) - builds)
-    };
-    let _ = run();
-    let ((terms, dense), builds) = run();
-    let ratio = terms as f64 / dense as f64;
-    eprintln!("sparse Padé: {terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
-    assert!(dense > 0, "the products ran as matrix calls");
-    assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
-    assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
-}
-
-/// A matrix call on the bits of an earlier one in the same pass copies its result and computes
-/// nothing, in a forward over lanes and in one along several directions at once. Matrices equal in
-/// value whose derivatives differ are two results, and so are a product and a solve on the same bits.
-/// Against the products written out. Mutations: no call finds an earlier one; the derivative lanes,
-/// the directions' blocks or the operation not compared.
-#[test]
-fn a_repeated_matrix_call_copies_the_earlier_result() {
-    use super::matrix::MAT_TERMS;
+fn segments_that_form_one_system_share_its_exponential() {
     use crate::sens::num::RecHooks;
     let _resets = resets_shared();
     let eta = [0.3, 0.25];
-    // `[d, o; 0, e₁ + 2]·[e₁, 1; e₀, 3]` for `(d, o)`: as `scale` is 2 the second is the first,
-    // and the last two differ in the derivative of `o` alone.
-    let run = |scale: f64| {
+    let run = |same: bool| {
         let _rec = begin();
-        let k = Tr::k;
         let e = [Tr::eta(0, eta[0]), Tr::eta(1, eta[1])];
-        let (d, o) = (e[0].exp(), e[0] * e[1]);
-        let again = (e[0] * k(scale) * k(0.5)).exp();
-        let one = e[1] + k(0.75);
-        let held = (one * e[0]) / e[0] - one + k(1.0);
-        let mut out = Vec::new();
-        for (d, o) in [(d, o), (again, o), (d, one), (d, held)] {
-            let (a, b) = ([d, o, k(0.0), e[1] + k(2.0)], [e[1], k(1.0), e[0], k(3.0)]);
-            out.extend(<Tr as RecHooks>::mat_mul(&a, &b, 2).flatten().expect("records"));
-            if out.len() == 16 {
-                out.extend(<Tr as RecHooks>::mat_solve(&a, &b, 2).flatten().expect("records"));
-            }
-        }
-        let rec = end(Some(out.iter().map(|x| x.reg()).collect())).expect("records");
+        let rate = |k: usize| {
+            Tr::chunk_mark();
+            // `e₁·e₀/e₁` is `e₀` as a number here and another function.
+            -if k == 0 || same { e[0].exp() } else { (e[0] * e[1] / Tr::k(eta[1])).exp() }
+        };
+        let step = |a: Tr, x: Tr| {
+            let (z, h) = (Tr::k(0.0), Tr::k(1.0));
+            <Tr as RecHooks>::linear_flow(&[a], &[z], &[x], &[Some(0)], &[h]).expect("records")[0]
+        };
+        let x = step(rate(0), Tr::k(2.0));
+        let y = step(rate(1), x + Tr::k(1.0));
+        let rec = end(Some(vec![y.reg()])).expect("records");
         let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
         let plan = rec.plan(l1, 2, 0).expect("plans");
-        let mats = plan.calls.iter().filter(|c| matches!(c, Call::Loop { .. })).count();
-        assert_eq!(mats, 5, "four products and a solve");
-        let mut lanes = vec![0.0; 20 * 3];
-        MAT_TERMS.with(|c| c.set((0, 0)));
-        assert!(plan.run(&[], &eta, &mut lanes));
-        let by_lanes = MAT_TERMS.with(|c| c.replace((0, 0)).0);
-        let rows = plan.forward_rows(Layout::F64, &eta, &[], &[1.0, 0.0, 0.0, 1.0], 2).unwrap();
-        let by_rows = MAT_TERMS.with(|c| c.get().0);
-        let rows: Vec<[f64; 2]> =
-            (0..20).map(|i| [0, 1].map(|sd| plan.rows_out(&rows, i, sd).1[0])).collect();
-        (lanes, rows, [by_lanes, by_rows])
+        let fwd = plan.forward_kept(Layout::F64, &eta, &[]).expect("runs");
+        let mut g = [0.0; 2];
+        assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &[1.0]));
+        (fwd.lin.shared(), plan.kept_out(&fwd, 0)[0], g)
     };
-    let ((lanes, rows, shared), (.., apart)) = (run(2.0), run(3.0));
-    // Entry (0, 0): `d·e₁ + o·e₀`.
-    let (d, [e0, e1]) = (eta[0].exp(), eta);
-    let first = [d * e1 + e0 * e1 * e0, d * e1 + 2.0 * e0 * e1, d + e0 * e0];
-    // The solve's: `(e₁ − e₀/(e₁ + 2))/d`.
-    let (w, x) = (1.0 / (e1 + 2.0), (e1 - e0 / (e1 + 2.0)) / d);
-    let solve = [x, -w / d - x, (1.0 + e0 * w * w) / d];
-    let [value, by_e0] = [d * e1 + e0, d * e1 + 1.0];
-    let want = [first, first, [value, by_e0, d + e0], [value, by_e0, d], solve];
-    for (c, want) in want.iter().enumerate() {
-        for (x, want) in want.iter().enumerate() {
-            close(lanes[4 * c * 3 + x], *want, &format!("call {c}, lane {x}"));
-        }
-        for sd in 0..2 {
-            close(rows[4 * c][sd], want[1 + sd], &format!("call {c}, direction {sd}"));
-        }
-    }
-    assert!(lanes[..12].iter().zip(&lanes[12..24]).all(|(a, b)| a.to_bits() == b.to_bits()));
-    eprintln!("multiply-adds with one call repeated {shared:?}, with none {apart:?}");
-    for (s, a) in shared.iter().zip(apart) {
-        assert!(*s > 0 && 4 * s <= 3 * a + a / 8, "{shared:?} of {apart:?}");
-    }
+    let a = -eta[0].exp();
+    let (e, x) = (a.exp(), 2.0 * a.exp());
+    // `y = (2e^a + 1)·e^{a′}`: through the first system `2e^a·e^{a′}·a`, the second `y·a′`.
+    let (y, first, second) = ((x + 1.0) * e, x * e * a, (x + 1.0) * e * a);
+    let (groups, v, g) = run(true);
+    assert_eq!(groups, (1, 1));
+    close(v, y, "value");
+    close(g[0], first + second, "one system, ∂0");
+    assert_eq!(g[1], 0.0);
+    let (groups, v, g) = run(false);
+    assert_eq!(groups.1, 2, "two functions");
+    close(v, y, "value");
+    close(g[0], first + second, "two systems, ∂0");
+    close(g[1], second * eta[0] / eta[1], "two systems, ∂1");
 }
 
 /// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two

@@ -10664,8 +10664,13 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
 ///
 /// A gap survives from about one nearby start in four: over 120 starts (omega and sigma × 0.95
 /// to 1.05, macOS arm64) 28 ended with one before the portable math library (#1688) and 35 with
-/// it (exact test p = 0.38), and every one of the 240 fits ended below −1194. The example's own
-/// start is one of those with a gap since #1688, so the fit starts at omega × 0.98.
+/// it (exact test p = 0.38), and every one of the 240 fits ended below −1194. Which start has one
+/// is up to the last bits: of 40 starts moved by 1e-12 `main` reached a converged fit
+/// without a gap from 32 with `libm::exp` and from 33 with the exponential from a table, and with
+/// the closed forms as steps of their modes it was 48 and 50 of 60 (all 200 below −1209).
+/// So three fits without one are asked for, from at most ten starts around omega × 0.98 that
+/// differ by 1e-9: at a share of 0.8 fewer than three have a chance of 8e-5, at 0.1 one of 93 %.
+/// Every one of them must end below the bound.
 ///
 /// The gap this test is about is the cold re-solve scoring worse than the optimizer's EBEs
 /// (#833), the trace a trapped basin leaves. On CI the final point also has one subject (7)
@@ -10682,42 +10687,50 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_warfarin_dcm_fit_converges_with_no_start_dependence_left() {
     use crate::types::WarningCode;
-    let src = std::fs::read_to_string("examples/warfarin_dcm.ferx").expect("example");
-    let src: String = src
-        .lines()
-        .map(|l| match l.trim_start().strip_prefix("omega ") {
-            Some(decl) => {
-                let (name, value) = decl.split_once('~').expect("omega NAME ~ value");
-                let value: f64 = value.split_whitespace().next().unwrap().parse().expect("value");
-                format!("  omega {name}~ {}\n", 0.98 * value)
-            }
-            None => format!("{l}\n"),
-        })
-        .collect();
+    let example = std::fs::read_to_string("examples/warfarin_dcm.ferx").expect("example");
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("warfarin_dcm.ferx");
-    std::fs::write(&path, src).expect("write model");
-    let r = crate::fit_from_files(
-        path.to_str().expect("utf-8 path"),
-        Some("data/warfarin_dcm.csv"),
-        None,
-        None,
-    )
-    .expect("warfarin_dcm fits");
-    println!("warfarin_dcm at omega × 0.98: OFV {:.6}, converged {}", r.ofv, r.converged);
-    assert!(r.converged, "the fit must converge (OFV {})", r.ofv);
-    assert!(
-        r.ofv.is_finite() && r.ofv < -1190.0,
-        "OFV {} — measured −1219.092774 on Linux x86_64 (−231.5 was the bare head's \
-         basin, −1154.59 unconverged the #2093 failure)",
-        r.ofv
-    );
-    assert!(
-        !r.warnings_structured.iter().any(|w| w.category == WarningCode::EbeStartDependent
-            && !w.message.contains("Sobol screen (`inner_screen`)")),
-        "no start-dependence gap survives: {:?}",
-        r.warnings
-    );
+    let (mut clean, mut seen) = (0, Vec::new());
+    for i in 0..10 {
+        let factor = 0.98 * (1.0 + 1e-9 * f64::from(i));
+        let src: String = example
+            .lines()
+            .map(|l| match l.trim_start().strip_prefix("omega ") {
+                Some(decl) => {
+                    let (name, value) = decl.split_once('~').expect("omega NAME ~ value");
+                    let value: f64 =
+                        value.split_whitespace().next().unwrap().parse().expect("value");
+                    format!("  omega {name}~ {}\n", factor * value)
+                }
+                None => format!("{l}\n"),
+            })
+            .collect();
+        std::fs::write(&path, src).expect("write model");
+        let r = crate::fit_from_files(
+            path.to_str().expect("utf-8 path"),
+            Some("data/warfarin_dcm.csv"),
+            None,
+            None,
+        )
+        .expect("warfarin_dcm fits");
+        assert!(
+            r.ofv.is_finite() && r.ofv < -1190.0,
+            "start {i}: OFV {} — measured −1219.092774 on Linux x86_64 (−231.5 was the bare \
+             head's basin, −1154.59 unconverged the #2093 failure)",
+            r.ofv
+        );
+        let gap = r.warnings_structured.iter().any(|w| {
+            w.category == WarningCode::EbeStartDependent
+                && !w.message.contains("Sobol screen (`inner_screen`)")
+        });
+        println!("start {i}: OFV {:.6}, converged {}, gap {gap}", r.ofv, r.converged);
+        seen.push((r.ofv, r.converged, gap));
+        clean += usize::from(r.converged && !gap);
+        if clean == 3 {
+            return;
+        }
+    }
+    panic!("three converged fits with no start-dependence gap: {seen:?} (OFV, converged, gap)");
 }
 
 /// The restart chain (#2093): a basin-shift restart repeats while each one is adopted and
@@ -17019,8 +17032,9 @@ fn ground(legs: &[UnprofiledLeg]) -> bool {
 }
 
 /// The pair a #2645 slow test compares — the fit with the passes `off` and the fit with the
-/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) whose `off` fit
-/// does not grind and on which the test's `premise` (its straddle: the kind of leg it is about
+/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) where neither fit
+/// grinds (a kept leg may, and is then rightly not verified: one of 24 starts of
+/// `newton_wins.csv`, while 10 of 24 ground in the `off` fit before #3735) and on which the test's `premise` (its straddle: the kind of leg it is about
 /// actually ran) holds; the claims are then asserted on that pair. These fixtures have subjects with second EBE modes, so which trajectory a
 /// start takes is chaotic: measured (#2706) over starts moved by a relative 1e-9, 3 of 10
 /// grind on `both_rounds.csv` and 31 of 50 on `cold_loses.csv` on unchanged code (22 of 50
@@ -17041,7 +17055,7 @@ fn cold_mode_pair(
         // The `on` fit's final restore is the one a test reads the probe of.
         HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
         let (on_fit, on_legs) = cold_mode_fit(csv, on, jitter);
-        if !premise(&off_legs, &on_legs) {
+        if ground(&on_legs) || !premise(&off_legs, &on_legs) {
             tried.push((on_fit.ofv, on_legs.len()));
             continue;
         }

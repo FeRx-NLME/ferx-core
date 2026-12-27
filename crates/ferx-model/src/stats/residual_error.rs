@@ -29,6 +29,38 @@ pub fn variance_is_guarded(raw: f64) -> bool {
     !(raw >= f64::MIN_POSITIVE)
 }
 
+/// `Σ ε²/v + ln v` over Gaussian rows. The logarithms are one of a product, taken anew only where
+/// the next factor would leave the normal numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianRows {
+    sum: f64,
+    product: f64,
+}
+
+impl Default for GaussianRows {
+    fn default() -> Self {
+        GaussianRows { sum: 0.0, product: 1.0 }
+    }
+}
+
+impl GaussianRows {
+    /// A row with residual `eps` and variance `v`.
+    #[inline]
+    pub fn add(&mut self, eps: f64, v: f64) {
+        self.sum += eps * eps / v;
+        let product = self.product * v;
+        if product.is_normal() && product > 0.0 {
+            self.product = product;
+        } else {
+            self.sum += self.product.pln() + v.pln();
+            self.product = 1.0;
+        }
+    }
+    pub fn total(self) -> f64 {
+        self.sum + self.product.pln()
+    }
+}
+
 /// `raw` when it can be scored, else [`MIN_VARIANCE`] ([`variance_is_guarded`]).
 #[inline]
 pub fn guard_variance(raw: f64) -> f64 {
@@ -1071,6 +1103,22 @@ impl ErrorSpec {
         }
     }
 
+    /// [`RowVariance`] of the rows with key `cmt`; `None` for an error model whose loadings are not
+    /// affine in `f`, and where `Self::endpoint` has none.
+    fn row_variance(&self, cmt: usize, sigma: &[f64]) -> Option<RowVariance> {
+        let (em, sigma) = match self {
+            ErrorSpec::Single(em) => {
+                let mut own = [0.0; 2];
+                for (k, s) in own.iter_mut().take(em.n_sigma()).enumerate() {
+                    *s = *sigma.get(k)?;
+                }
+                (*em, own)
+            }
+            _ => self.endpoint(cmt, sigma).map(|(em, own, _)| (em, own))?,
+        };
+        (!matches!(em, ErrorModel::LogCombined)).then_some(RowVariance { em, sigma })
+    }
+
     /// The endpoint registered for `cmt`: its error model and that model's own sigmas (one for
     /// additive and proportional, two for combined; on the stack, as it is read per observation).
     /// `None` for `Single`, an unregistered `cmt` and a malformed spec or sigma length.
@@ -1085,6 +1133,57 @@ impl ErrorSpec {
             *slot = *sigma.get(*ep.sigma_idx.get(k)?)?;
         }
         Some((ep.error_model, own, n))
+    }
+}
+
+/// The residual variance of one endpoint's rows as a function of the prediction, its error model
+/// and sigmas looked up: [`residual_rd2`] without a magnitude, bit for bit.
+#[derive(Clone, Copy)]
+pub struct RowVariance {
+    em: ErrorModel,
+    sigma: [f64; 2],
+}
+
+impl RowVariance {
+    /// `R`, `∂R/∂f` and `∂²R/∂f²` at `f`.
+    #[inline(always)]
+    pub fn rd2(self, f: f64) -> (f64, f64, f64) {
+        let raw = residual_variance_raw(self.em, f, &self.sigma);
+        if variance_is_guarded(raw) {
+            return (guard_variance(raw), 0.0, 0.0);
+        }
+        let s = self.sigma[0];
+        match self.em {
+            ErrorModel::Additive => (raw, 0.0, 0.0),
+            _ => (raw, 2.0 * f * s * s, 2.0 * s * s),
+        }
+    }
+}
+
+/// The [`RowVariance`] of a subject's rows in turn: one look-up per run of rows with one endpoint.
+pub struct RowVariances<'a> {
+    /// `None`: the rows' variance is more than their endpoint's (a magnitude, correlations).
+    of: Option<(&'a ErrorSpec, &'a [f64])>,
+    last: Option<(usize, Option<RowVariance>)>,
+}
+
+impl<'a> RowVariances<'a> {
+    /// For rows whose variance their endpoint and `sigma` give, when `plain`.
+    pub fn new(spec: &'a ErrorSpec, sigma: &'a [f64], plain: bool) -> Self {
+        RowVariances { of: plain.then_some((spec, sigma)), last: None }
+    }
+    /// That of a row with endpoint key `key`; `None` where the general functions must answer.
+    #[inline]
+    pub fn at(&mut self, key: usize) -> Option<RowVariance> {
+        let (spec, sigma) = self.of?;
+        match self.last {
+            Some((k, r)) if k == key => r,
+            _ => {
+                let r = spec.row_variance(key, sigma);
+                self.last = Some((key, r));
+                r
+            }
+        }
     }
 }
 
@@ -3059,6 +3158,71 @@ pub mod tests {
     use crate::types::{EndpointError, GradientMethod};
     use approx::assert_relative_eq;
     use std::collections::HashMap;
+
+    /// A row's variance looked up once per endpoint is the general functions', bit for bit, on rows
+    /// that alternate between endpoints, at the floor, and left to them where it must be.
+    /// Mutation: the first row's endpoint kept for all.
+    #[test]
+    fn a_rows_variance_is_the_general_functions() {
+        let ep =
+            |error_model, idx: &[usize]| EndpointError { error_model, sigma_idx: idx.to_vec() };
+        let two = ErrorSpec::PerCmt(std::collections::HashMap::from([
+            (1, ep(ErrorModel::Combined, &[2, 0])),
+            (2, ep(ErrorModel::Proportional, &[1])),
+            (3, ep(ErrorModel::Additive, &[3])),
+            (4, ep(ErrorModel::LogCombined, &[1, 0])),
+        ]));
+        let sigma = [0.7, 0.13, 0.21, 1.9];
+        let single = [
+            ErrorModel::Additive,
+            ErrorModel::Proportional,
+            ErrorModel::Combined,
+            ErrorModel::LogCombined,
+        ]
+        .map(ErrorSpec::Single);
+        for spec in single.iter().chain([&two]) {
+            let mut rows = RowVariances::new(spec, &sigma, true);
+            for (i, f) in [3.7, 0.0, -2.5, 1e-9, 41.0, 1e6, 0.3, 2.0].into_iter().enumerate() {
+                for cmt in [1 + i % 4, 1 + i % 4, 1 + (i + 1) % 4, 9] {
+                    let Some(r) = rows.at(cmt) else {
+                        let left = matches!(spec, ErrorSpec::Single(ErrorModel::LogCombined))
+                            || matches!(spec, ErrorSpec::PerCmt(_)) && matches!(cmt, 4 | 9);
+                        assert!(left, "{spec:?} {cmt}");
+                        continue;
+                    };
+                    let (a, b) = (r.rd2(f), residual_rd2(spec, cmt, f, &sigma, None));
+                    let bits = |x: (f64, f64, f64)| [x.0, x.1, x.2].map(f64::to_bits);
+                    assert_eq!(bits(a), bits(b), "{spec:?} {cmt} {f}: {a:?} {b:?}");
+                }
+            }
+        }
+        assert!(RowVariances::new(&two, &sigma, false).at(1).is_none());
+    }
+
+    /// One logarithm for all rows is the sum of theirs, past the range of a product too, and a
+    /// variance no row can have shows as it did.
+    /// Mutation: the product dropped where it leaves the range.
+    #[test]
+    fn gaussian_rows_are_the_sum_of_their_terms() {
+        let sum = |rows: &[(f64, f64)]| {
+            let mut all = GaussianRows::default();
+            rows.iter().for_each(|&(e, v)| all.add(e, v));
+            (all.total(), rows.iter().map(|&(e, v)| e * e / v + v.ln()).sum::<f64>())
+        };
+        for (scale, n) in [(0.3, 1), (0.3, 40), (1e-9, 90), (1e12, 70), (1e-307, 5), (1e307, 5)] {
+            let rows: Vec<(f64, f64)> = (1..=n)
+                .map(|i| (f64::sqrt(scale) * (0.7 * i as f64).sin(), scale * i as f64 / n as f64))
+                .collect();
+            let (got, want) = sum(&rows);
+            assert!(
+                (got - want).abs() < 1e-14 * want.abs().max(n as f64),
+                "{scale}: {got}, {want}"
+            );
+        }
+        assert!(sum(&[(1.0, 0.5), (1.0, f64::NAN)]).0.is_nan());
+        assert!(sum(&[(1.0, 0.5), (1.0, -0.2)]).0.is_nan());
+        assert_eq!(sum(&[(1.0, 0.5), (1.0, f64::INFINITY)]).0, f64::INFINITY);
+    }
 
     /// `∂R/∂f_m` from `compute_dr_df_matrices` against a central difference (`h = 1e-4`) of
     /// `compute_r_matrix_with_correlations`, for every observation `m` and entry of `R`.

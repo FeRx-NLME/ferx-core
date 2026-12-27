@@ -690,15 +690,31 @@ pub fn note_ss_nonconvergence_if_capped(
     // Recorded on every call so a converged run clears an earlier warning (#1289).
     record_ss_nonconvergence_warning(warning.as_deref());
     if let Some(msg) = warning {
-        // No fit collecting (every search): no second lock on the note path.
-        if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
-            if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
-                set.insert(msg.clone());
-            }
-        }
-        ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
+        note_ss_warning(msg);
     }
+}
+
+/// Note that a closed form's `SS=1` dose has no steady state: a compartment it reaches never
+/// empties, so what earlier doses would have left there is left out.
+pub fn note_no_steady_state() {
+    let msg = "Steady-state (SS=1) dose without a steady state: a compartment never empties at \
+               these parameters (a clearance or an absorption rate of zero, or a dose into a \
+               peripheral compartment without exchange), so its accumulation is unbounded and is \
+               left out: the dose counts once. The returned SS trough is unreliable.";
+    record_ss_nonconvergence_warning(Some(msg));
+    note_ss_warning(msg.to_owned());
+}
+
+/// Hand `msg` to the fit collecting its notes at the estimates and to the run's set.
+fn note_ss_warning(msg: String) {
+    // No fit collecting (every search): no second lock on the note path.
+    if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+        if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
+            set.insert(msg.clone());
+        }
+    }
+    ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
 }
 
 /// The fits collecting the notes of their pass at the reported estimates, and those notes

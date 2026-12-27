@@ -208,8 +208,10 @@ fn across(
     let mut made: HashSet<(V, V), FxBuild> = HashSet::default();
     let mut work = Vec::new();
     for ((arg, off), x) in stores {
-        let next = off + if ir::tape_pair(arg) { 1 } else { lanes as u32 };
-        let Some(&y) = at.get(&(arg, next)) else { continue };
+        let step = if ir::tape_pair(arg) { 1 } else { lanes as u32 };
+        let Some(&y) = off.checked_add(step).and_then(|next| at.get(&(arg, next))) else {
+            continue;
+        };
         let first = g.members.len();
         let (mut cost, mut new) = (0isize, Vec::new());
         work.push((x, y));

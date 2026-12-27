@@ -5972,18 +5972,40 @@ fn adaptive_tad_consumed_by_a_comparison_is_refused() {
 
     // The advice is true for this class too: a controller dose at the subject's first record
     // (t=0) leaves no unanchored window, and the run is valid and equal to `predict()`.
+    //
+    // The RHS switches arm at `TAD` = 5, so t = 5 and 17 are observed: a step of both engines ends
+    // there. Without them one step straddles the switch, and its error depends on where in the
+    // step the switch falls, which the last bit of the step-size controller's exponential decides
+    // (`error_step_scale`; at a tolerance of 1e-12 the error estimate itself carries rounding).
+    // Over 202 exponentials of equal accuracy the two engines then differed by up to 2.1e-10
+    // (median 6.8e-11), each up to 1.7e-10 from the closed form. With a step ending on the switch
+    // they differ by at most 1.9e-14 over the same 202, so the routes agree; the bound is 50 times
+    // that. Each is 8.5e-12 from the closed form in all of them, bound 1e-10.
+    let doses = [0.0, 12.0, 36.0];
+    let obs = vec![0.0, 5.0, 6.0, 17.0, 20.0, 40.0];
     let (fixed, fixed_static) =
-        tad_oracle_cell(ODE_TAD_IN_A_COMPARISON, &[0.0, 12.0, 36.0], vec![0, 1, 2], &obs, vec![]);
-    // Measured worst rel 5.1e-12, at t=20: the RHS switches arm at `TAD` = 5 (t = 5 and 17),
-    // which neither engine breaks on, so the gap is their two step sequences' error across it
-    // at `ode_reltol = 1e-12` — as in the untaken-branch cell at default tolerances. The bound
-    // carries 20× headroom, against the factor-3.3 gap the unanchored run had at t=6.
+        tad_oracle_cell(ODE_TAD_IN_A_COMPARISON, &doses, vec![0, 1, 2], &obs, vec![]);
     let vs_static = worst_rel(&fixed, &fixed_static, "advice applied: adaptive vs predict()");
     assert!(
-        vs_static <= 1e-10,
+        vs_static <= 1e-12,
         "with the advice applied the run must match predict(): worst rel {vs_static:e} \
          (adaptive={fixed:?}, static={fixed_static:?})"
     );
+    // `50` at the origin, `100` per dose, decay at 3k for 5 h after a dose and at k from there on.
+    let decay = |dt: f64| (-0.3 * dt.min(5.0) - 0.1 * (dt - 5.0).max(0.0)).exp();
+    let closed: Vec<f64> = obs
+        .iter()
+        .map(|&t| {
+            let given: Vec<f64> = doses.iter().copied().filter(|&d| d <= t).collect();
+            let mut c = 50.0;
+            for (i, &d) in given.iter().enumerate() {
+                c = (c + 100.0) * decay(given.get(i + 1).copied().unwrap_or(t) - d);
+            }
+            c
+        })
+        .collect();
+    let vs_closed = worst_rel(&fixed, &closed, "advice applied: adaptive vs closed form");
+    assert!(vs_closed <= 1e-10, "adaptive vs closed form: worst rel {vs_closed:e} ({fixed:?})");
 }
 
 /// Finite where `predict()` evaluates the clock (pre-dose `TAD` ≤ 0), overflowing where the

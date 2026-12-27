@@ -299,7 +299,8 @@ exponential of a scaled-down matrix, so `exp(A·4)` is often `exp(A·2)` squared
 sampling design such as 0.5, 1, 2, 4, 8, 12, 24 h pays for roughly half its gaps in full. The
 work is also kept between the segments a thread solves (the cycles of a steady-state run-in,
 subjects with equal parameters), up to a bounded number of approximants. The result is
-bit-identical to computing each gap on its own.
+bit-identical to computing each gap on its own. Gradients share it in the same way: a parameter's
+derivative goes through each distinct exponential once, however many observations use it.
 
 ### What counts as linear {#linear-exact-scope}
 
