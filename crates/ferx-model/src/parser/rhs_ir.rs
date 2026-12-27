@@ -1110,11 +1110,7 @@ impl<'a> Lower<'a> {
             out[1 + n] = acc;
         }
         self.note(&out, || {
-            Rel::OfTwo(
-                a.to_vec(),
-                x.to_vec(),
-                (0..4).map(|i| [0, 1, 2, 3].map(|j| part(i, j))).collect(),
-            )
+            Rel::OfTwo(a.to_vec(), x.to_vec(), [0, 1, 2].map(|i| [0, 1, 2].map(|j| part(i, j))))
         });
         out
     }
@@ -2016,7 +2012,7 @@ enum Rel {
     /// `φ(a)`: `φ′`, and `φ″` where the layout has it.
     Of(Lanes, V, Option<V>),
     /// `f(a, x)`: its partials, `[i][j]` the `i`-th in `a` and `j`-th in `x`.
-    OfTwo(Lanes, Lanes, Vec<[Inst; 4]>),
+    OfTwo(Lanes, Lanes, [[Inst; 3]; 3]),
 }
 
 struct Relation {
@@ -2076,11 +2072,20 @@ fn slopes(b: &mut Func, inst: Inst, r: V) -> Vec<(V, Slope)> {
     }
 }
 
-/// The derivative of `root`, a function of `x` made after it, in `x`.
+/// The derivative of `root`, a function of `x` made after it, in `x`. Only of the numbers `root`
+/// is made of: between the two there may be a whole program that reads `x` too.
 fn derivative(b: &mut Func, root: V, x: V) -> Option<V> {
+    let mut of: std::collections::BTreeSet<V> = Default::default();
+    let mut next = vec![root];
+    while let Some(i) = next.pop() {
+        if i > x && of.insert(i) {
+            let (ops, k) = operands(&b.insts[i as usize]);
+            next.extend_from_slice(&ops[..k]);
+        }
+    }
     let mut d: std::collections::BTreeMap<V, V> = Default::default();
     d.insert(x, b.k(1.0));
-    for i in x + 1..=root {
+    for i in of {
         let inst = b.insts[i as usize];
         let (ops, k) = operands(&inst);
         if !ops[..k].iter().any(|o| d.contains_key(o)) {
@@ -2121,9 +2126,9 @@ fn along(b: &mut Func, (x, n): Signed, s: Slope) -> Signed {
     }
 }
 
-/// A number whose tangents a pair reads: a value (lane 0) or one of its first-order lanes, of the
-/// `.0`-th distinct set of lanes. Numbers that differ by a constant are one.
-type Node = (usize, usize);
+/// A number whose tangents a pair reads: by its place among the distinct sets of first-order lanes. Numbers
+/// that differ by a constant are one.
+type Node = usize;
 
 /// The pairs of a pair pass: `Σ c·(u_a·v_b + u_b·v_a)` over nodes `u`, `v`.
 #[derive(Default)]
@@ -2148,17 +2153,14 @@ impl Pairs {
     }
 }
 
-/// The reverse of the program `code` with the sums `Σ_j ȳ_j·∂²y_j/∂a∂b` over its results `y`, along
-/// every pair of the forward layout's directions. At a first-order `layout` the results are the
-/// values; at a second-order one the values and their first-order lanes, so the sums are the
-/// second derivative of a functional that reads first derivatives too.
+/// The reverse of the program `code` over the values with the sums `Σ_j ȳ_j·∂²y_j/∂a∂b` over its
+/// results `y`, along every pair of the first-order `layout`'s directions.
 ///
 /// The discrete solve is a program of sums, products and functions of one or two numbers. Its
 /// second derivative along `a` and `b`, contracted with the adjoints, is a sum over the products
-/// and functions alone: `z = u·v` adds `z̄·(u_a·v_b + u_b·v_a)`; its lane `z_l = u_l·v + u·v_l`, a
-/// number like any other, `z̄_l·(u_la·v_b + u_lb·v_a + u_a·v_lb + u_b·v_la)`; `z = u/v` is
-/// `z·v = u`. The adjoints are the values' and the lanes', no tangent of an adjoint is formed,
-/// and of the tangents only those a pair names.
+/// and functions alone: `z = u·v` adds `z̄·(u_a·v_b + u_b·v_a)`, `z = φ(u)` adds `z̄·φ″·u_a·u_b`, and
+/// `z = u/v` is `z·v = u`. The adjoints are the values', no tangent of an adjoint is formed, and of
+/// the tangents only those a pair names.
 ///
 /// A pair is moved to where it is cheap: `z_a` is a combination of its operands' tangents, so a
 /// pair of `z` is one of each operand, and every pair that depends on one input which varies ends
@@ -2171,28 +2173,20 @@ pub(super) fn pairs_reverse(
     own: impl Fn(usize) -> bool, skip: impl Fn(usize) -> bool, out: usize,
 ) -> Func {
     let n = layout.n as usize;
-    let first = Layout { m: 0, ..layout };
-    let lower = |layout: Layout| {
-        let mut f = Func::new(4);
-        let mut l = Lower::new(&mut f, layout, n_regs);
-        l.rels = Some(Vec::new());
-        for (at, i) in code.iter().enumerate() {
-            l.flat(at, i, [0, 1, 2, 3]);
-        }
-        l.reach(code.len());
-        let rels = l.rels.take().expect("set");
-        (f, rels)
-    };
-    // The numbers with every tangent a pair can read, then the reverse of the first-order
-    // program over them (at a first-order layout of its values alone).
-    let (p, rels) = lower(layout);
-    let (mut f1, rels1) = if layout == first { (p.clone(), Vec::new()) } else { lower(first) };
-    let (w, w1) = (layout.lanes() as u32, 1 + n as u32);
-    if layout == first {
-        for i in &mut f1.insts {
-            if matches!(*i, Inst::Store { off, .. } if off % w1 != 0) {
-                *i = Inst::Const(0);
-            }
+    let mut p = Func::new(4);
+    let mut l = Lower::new(&mut p, layout, n_regs);
+    l.rels = Some(Vec::new());
+    for (at, i) in code.iter().enumerate() {
+        l.flat(at, i, [0, 1, 2, 3]);
+    }
+    l.reach(code.len());
+    let rels = l.rels.take().expect("set");
+    // The numbers with every tangent a pair can read, then the reverse of the values over them.
+    let w = layout.lanes() as u32;
+    let mut f1 = p.clone();
+    for i in &mut f1.insts {
+        if matches!(*i, Inst::Store { off, .. } if off % w != 0) {
+            *i = Inst::Const(0);
         }
     }
     let (g, _, adj) = reverse_maps(&f1);
@@ -2204,10 +2198,7 @@ pub(super) fn pairs_reverse(
     let mut gm: Vec<V> = Vec::with_capacity(g.insts.len());
     for &i in &g.insts {
         gm.push(b.push(match remap(i, |x| gm[x as usize]) {
-            Inst::Load { arg: arg @ (0 | 2), off } => {
-                Inst::Load { arg, off: off / w1 * w + off % w1 }
-            }
-            Inst::Store { arg: 4, off, v } if skip((off / w1) as usize) => {
+            Inst::Store { arg: 4, off, v } if skip((off / w) as usize) => {
                 Inst::Store { arg: 6, off, v }
             }
             i => i,
@@ -2270,113 +2261,36 @@ pub(super) fn pairs_reverse(
     }
     // The pairs, from the last relation to the first.
     let mut pairs = Pairs::default();
-    let bar = |i: usize, l: usize| -> Option<Signed> {
-        let out = if rels1.is_empty() { &rels[i].out } else { &rels1[i].out };
-        adj[out[l] as usize].map(|(a, neg)| (gm[a as usize], neg))
-    };
-    debug_assert!(rels1.is_empty() || rels1.len() == rels.len());
-    let second = layout != first;
-    for (i, r) in rels.iter().enumerate().rev() {
-        let (z, ops) = &made[i];
+    for (r, (z, ops)) in rels.iter().zip(&made).rev() {
         if !tangents(*z) || matches!(r.rel, Rel::Input(_)) {
             continue;
         }
-        let bars: Vec<Option<Signed>> = (0..=n).map(|l| bar(i, l)).collect();
+        let bar = adj[r.out[0] as usize].map(|(a, neg)| (gm[a as usize], neg));
         let mut seeds: Vec<(Node, Node, Signed)> = Vec::new();
-        // `Σ_l z̄_l·x_l`.
-        let dot = |b: &mut Func, bars: &[Option<Signed>], x: &[V]| {
-            let mut sum = None;
-            for (l, w) in bars.iter().enumerate().skip(1) {
-                if let Some(w) = w.filter(|_| live[x[l] as usize]) {
-                    let d = along(b, w, Slope::Of(x[l], false));
-                    add_to(b, &mut sum, d);
-                }
-            }
-            sum
-        };
         let b = &mut b;
-        // The second derivatives of a function, each a pair of operands: `z̄·c + Σ_l z̄_l·c_l`.
-        let mut squares =
-            |b: &mut Func, (x, y): (usize, usize), same: bool, c: V, up: Option<Signed>| {
-                let mut v = bars[0].map(|w| along(b, w, Slope::Of(c, false)));
-                if let Some(up) = up {
-                    add_to(b, &mut v, up);
-                }
-                if let Some(mut v) = v {
-                    if same {
+        let of = |v: V| Slope::Of(v, false);
+        if let Some(w) = bar {
+            match &r.rel {
+                Rel::Input(_) | Rel::Sum(_) => {}
+                Rel::Mul(..) => seeds.push((ops[0], ops[1], w)),
+                Rel::Div(_, _, ib) => seeds.push((*z, ops[1], along(b, w, Slope::Of(*ib, true)))),
+                Rel::Of(x, h1, h2) => {
+                    if let Some(h2) = h2.or_else(|| derivative(b, *h1, x[0])) {
+                        let c = along(b, w, of(h2));
                         let half = b.k(0.5);
-                        v = along(b, v, Slope::Of(half, false));
+                        seeds.push((ops[0], ops[0], along(b, c, of(half))));
                     }
-                    seeds.push(((x, 0), (y, 0), v));
                 }
-                for l in 1..=n {
-                    if let Some(w) = bars[l] {
-                        let w = along(b, w, Slope::Of(c, false));
-                        seeds.push(((x, l), (y, 0), w));
-                        if !same {
-                            seeds.push(((x, 0), (y, l), w));
+                Rel::OfTwo(_, _, part) => {
+                    for (p, q, (i, j)) in [(0, 0, (2, 0)), (0, 1, (1, 1)), (1, 1, (0, 2))] {
+                        let c = b.push(part[i][j]);
+                        let mut c = along(b, w, of(c));
+                        if p == q {
+                            let half = b.k(0.5);
+                            c = along(b, c, of(half));
                         }
+                        seeds.push((ops[p], ops[q], c));
                     }
-                }
-            };
-        // `φ″` of a relation, for its pairs and its slopes.
-        let mut h2 = None;
-        match &r.rel {
-            Rel::Input(_) | Rel::Sum(_) => {}
-            Rel::Mul(..) => {
-                for l in 0..=n {
-                    if let Some(w) = bars[l] {
-                        seeds.push(((ops[0], l), (ops[1], 0), w));
-                        if l > 0 {
-                            seeds.push(((ops[0], 0), (ops[1], l), w));
-                        }
-                    }
-                }
-            }
-            Rel::Div(_, y, ib) => {
-                let ib = Slope::Of(*ib, true);
-                let mut down = vec![None; n + 1];
-                for l in 1..=n {
-                    down[l] = bars[l].map(|w| along(b, w, ib));
-                }
-                let mut v = bars[0];
-                if let Some(d) = dot(b, &down, y) {
-                    add_to(b, &mut v, d);
-                }
-                down[0] = v.map(|v| along(b, v, ib));
-                for (l, w) in down.into_iter().enumerate() {
-                    if let Some(w) = w {
-                        seeds.push(((*z, l), (ops[1], 0), w));
-                        if l > 0 {
-                            seeds.push(((*z, 0), (ops[1], l), w));
-                        }
-                    }
-                }
-            }
-            Rel::Of(x, h1, given) => {
-                h2 = given.or_else(|| derivative(b, *h1, x[0]));
-                if let Some(h2) = h2 {
-                    let up = dot(b, &bars, x);
-                    let up = match (up, derivative(b, h2, x[0]).filter(|_| second)) {
-                        (Some(d), Some(h3)) => Some(along(b, d, Slope::Of(h3, false))),
-                        _ => None,
-                    };
-                    squares(b, (ops[0], ops[0]), true, h2, up);
-                }
-            }
-            Rel::OfTwo(x, y, part) => {
-                let (dx, dy) = (dot(b, &bars, x), dot(b, &bars, y));
-                for (p, q, at) in [(0, 0, (2, 0)), (0, 1, (1, 1)), (1, 1, (0, 2))] {
-                    let c = b.push(part[at.0][at.1]);
-                    let mut up = None;
-                    for (d, i, j) in [(dx, at.0 + 1, at.1), (dy, at.0, at.1 + 1)] {
-                        if let Some(d) = d {
-                            let h3 = b.push(part[i][j]);
-                            let t = along(b, d, Slope::Of(h3, false));
-                            add_to(b, &mut up, t);
-                        }
-                    }
-                    squares(b, (ops[p], ops[q]), p == q, c, up);
                 }
             }
         }
@@ -2388,12 +2302,8 @@ pub(super) fn pairs_reverse(
             }
             None => (v, neg),
         };
-        let has = |(k, l): Node| match l {
-            0 => tangents(k),
-            l => (0..n).any(|a| live[nodes[k][packed(n, l - 1, a)] as usize]),
-        };
         for (u, v, c) in seeds {
-            if has(u) && has(v) {
+            if tangents(u) && tangents(v) {
                 let c = masked(b, c);
                 pairs.add(b, u, v, c);
             }
@@ -2401,75 +2311,48 @@ pub(super) fn pairs_reverse(
         if on[*z] == Some(*z) {
             continue;
         }
-        // Its own pairs, on its operands: the lanes' first, whose tangents read the value's.
-        for l in (0..=if second { n } else { 0 }).rev() {
-            let moved = pairs.of((*z, l));
-            if moved.is_empty() {
-                continue;
+        // Its own pairs, on its operands.
+        let moved = pairs.of(*z);
+        if moved.is_empty() {
+            continue;
+        }
+        let mut to: Vec<(Node, Slope)> = match &r.rel {
+            Rel::Input(_) => vec![],
+            Rel::Sum(t) => ops.iter().zip(t).map(|(&o, &(_, s))| (o, s)).collect(),
+            Rel::Mul(x, y) => vec![(ops[0], of(y[0])), (ops[1], of(x[0]))],
+            Rel::Div(_, _, ib) => {
+                let q = b.push(Inst::Mul(r.out[0], *ib));
+                vec![(ops[0], of(*ib)), (ops[1], Slope::Of(q, true))]
             }
-            let of = |v: V| Slope::Of(v, false);
-            let mut to: Vec<(Node, Slope)> = Vec::new();
-            match &r.rel {
-                Rel::Input(_) => {}
-                Rel::Sum(t) => to.extend(ops.iter().zip(t).map(|(&o, &(_, s))| ((o, l), s))),
-                Rel::Mul(x, y) => {
-                    to.extend([((ops[0], l), of(y[0])), ((ops[1], l), of(x[0]))]);
-                    if l > 0 {
-                        to.extend([((ops[1], 0), of(x[l])), ((ops[0], 0), of(y[l]))]);
-                    }
-                }
-                Rel::Div(_, y, ib) => {
-                    let q = b.push(Inst::Mul(r.out[0], *ib));
-                    to.extend([((ops[0], l), of(*ib)), ((ops[1], l), Slope::Of(q, true))]);
-                    if l > 0 {
-                        for (o, v) in [(ops[1], r.out[l]), (*z, y[l])] {
-                            let v = b.push(Inst::Mul(v, *ib));
-                            to.push(((o, 0), Slope::Of(v, true)));
-                        }
-                    }
-                }
-                Rel::Of(x, h1, _) => {
-                    to.push(((ops[0], l), of(*h1)));
-                    if let Some(h2) = h2.filter(|_| l > 0) {
-                        to.push(((ops[0], 0), of(b.push(Inst::Mul(h2, x[l])))));
-                    }
-                }
-                Rel::OfTwo(x, y, part) => {
-                    let mut p = |i: usize, j: usize| b.push(part[i][j]);
-                    let (fx, fy) = (p(1, 0), p(0, 1));
-                    let second = [[p(2, 0), p(1, 1)], [p(1, 1), p(0, 2)]];
-                    to.extend([((ops[0], l), of(fx)), ((ops[1], l), of(fy))]);
-                    for (o, [c, d]) in ops.iter().zip(second).filter(|_| l > 0) {
-                        let s = b.push(Inst::Mul(c, x[l]));
-                        let t = b.push(Inst::Mul(d, y[l]));
-                        to.push(((*o, 0), of(b.push(Inst::Add(s, t)))));
-                    }
-                }
+            Rel::Of(_, h1, _) => vec![(ops[0], of(*h1))],
+            Rel::OfTwo(_, _, part) => {
+                let (fx, fy) = (b.push(part[1][0]), b.push(part[0][1]));
+                vec![(ops[0], of(fx)), (ops[1], of(fy))]
             }
-            to.retain(|&(o, _)| has(o));
-            for (j, c) in moved {
-                for (at, &(x, s)) in to.iter().enumerate() {
-                    let cx = along(b, c, s);
-                    if j != (*z, l) {
-                        let cx = masked(b, cx);
-                        pairs.add(b, x, j, cx);
-                        continue;
+        };
+        to.retain(|&(o, _)| tangents(o));
+        for (j, c) in moved {
+            for (at, &(x, s)) in to.iter().enumerate() {
+                let cx = along(b, c, s);
+                if j != *z {
+                    let cx = masked(b, cx);
+                    pairs.add(b, x, j, cx);
+                    continue;
+                }
+                // A square is one of the sum: each term's, and twice each two terms'.
+                for (at2, &(y, t)) in to.iter().enumerate().skip(at) {
+                    let mut cxy = along(b, cx, t);
+                    if at2 > at {
+                        cxy.0 = b.push(Inst::Add(cxy.0, cxy.0));
                     }
-                    // A square is one of the sum: each term's, and twice each two terms'.
-                    for (at2, &(y, t)) in to.iter().enumerate().skip(at) {
-                        let mut cxy = along(b, cx, t);
-                        if at2 > at {
-                            cxy.0 = b.push(Inst::Add(cxy.0, cxy.0));
-                        }
-                        let cxy = masked(b, cxy);
-                        pairs.add(b, x, y, cxy);
-                    }
+                    let cxy = masked(b, cxy);
+                    pairs.add(b, x, y, cxy);
                 }
             }
         }
     }
-    let lane = |(k, l): Node, a: usize| {
-        let v = nodes[k][if l == 0 { 1 + a } else { packed(n, l - 1, a) }];
+    let lane = |k: Node, a: usize| {
+        let v = nodes[k][1 + a];
         live[v as usize].then_some(v)
     };
     // The sums around the nodes most pairs share: `h_ab += u_a·g_b + u_b·g_a`, `g = Σ_v c·v`.
@@ -2511,18 +2394,12 @@ pub(super) fn pairs_reverse(
         }
     }
     for (t, h) in tri.into_iter().enumerate().filter_map(|(t, h)| Some((t, h?))) {
-        let off = out as u32 * w1 + t as u32;
+        let off = out as u32 * w + t as u32;
         let mut s = Some((b.push(Inst::Load { arg: 7, off }), false));
         add_to(&mut b, &mut s, h);
         b.push(Inst::Store { arg: 7, off, v: s.expect("set").0 });
     }
     b
-}
-
-/// Where a second-order layout over `n` directions has `∂²/∂η_k∂η_l`.
-fn packed(n: usize, k: usize, l: usize) -> usize {
-    let (k, l) = (k.max(l), k.min(l));
-    1 + n + k * (k + 1) / 2 + l
 }
 
 /// An instruction's value operands, as a list (tests).

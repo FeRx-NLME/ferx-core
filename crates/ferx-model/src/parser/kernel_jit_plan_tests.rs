@@ -3381,6 +3381,99 @@ fn case_functions(e: &[Tr]) -> Vec<Tr> {
     ]
 }
 
+/// Right-hand sides with powers, functions and a Hill term, by how many of them a step meets.
+fn rhs_with_functions(kind: &str, u: &[Tr], p: &[Tr], du: &mut [Tr]) {
+    let k = Tr::from_f64;
+    let c = u[1] / p[1];
+    let kind_of = |c: Tr| match kind {
+        "linear" => c,
+        "one power" => c * c.pow(k(0.3)),
+        "two powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4))),
+        "three powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4)) + c.pow(k(2.2))),
+        "power with an effect" => c.pow(p[0] * k(0.2)),
+        "exp" => c * (k(1.0) + (-c).exp()),
+        "log" => c * (k(1.0) + c).ln(),
+        "Hill" => {
+            let (e, x) = (p[1].pow(p[2]), u[1].pow(p[2]));
+            c * (k(1.0) + x / (e + x))
+        }
+        other => unreachable!("{other}"),
+    };
+    du[0] = -p[2] * u[0];
+    du[1] = p[2] * u[0] - p[0] * kind_of(c);
+}
+
+const RHS_KINDS: [&str; 8] = [
+    "linear",
+    "one power",
+    "two powers",
+    "three powers",
+    "power with an effect",
+    "exp",
+    "log",
+    "Hill",
+];
+
+/// A step's pair pass is a small multiple of the step's first-order forward, as it is written and
+/// not only as it is folded: a pass that differentiates, per function, everything between the
+/// function's argument and the end of the program doubles with each function and runs out of memory
+/// at a few powers and five stages. Measured: at most 3.6 times, whatever the functions.
+#[test]
+fn a_pair_pass_stays_a_small_multiple_of_the_step() {
+    use crate::ode::solver::OdeMethod;
+    let mut worst = 0.0f64;
+    for m in [OdeMethod::Rosenbrock23, OdeMethod::Rk45, OdeMethod::Rodas5P, OdeMethod::Vern7] {
+        for kind in RHS_KINDS {
+            let _rec = begin();
+            let k = Tr::from_f64;
+            let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.1)).collect();
+            let p = [k(1.1) * e[0].exp(), k(2.0) * e[1].exp(), k(0.9)];
+            let u0 = [k(3.0), k(0.7)];
+            let rhs =
+                |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| rhs_with_functions(kind, u, p, du);
+            let opts = crate::ode::solver::OdeSolverOptions {
+                method: m,
+                auto_switch: false,
+                ..Default::default()
+            };
+            let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+            let (y, _) = Tr::ode_segment(&rhs, &u0, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                .expect("records");
+            let regs = y.iter().flat_map(|s| s.u.iter().map(|v| v.reg())).collect();
+            let rec = end(Some(regs)).expect("records");
+            let mut steps = 0;
+            for c in &rec.loops {
+                let CallKind::Ode(spec) = c else { continue };
+                for (_, cp) in spec.step_programs() {
+                    let n = 2;
+                    let layout = Layout { n, ..Layout::F64 };
+                    let code = resolve_gates(&cp.code, cp.n_regs, 2).unwrap_or(cp.code.clone());
+                    let first = ir::forward(&code, cp.n_regs, layout).insts.len();
+                    let own = |i: usize| i >= cp.n_vars;
+                    let known = chunk_known(layout, &cp.spec);
+                    let pairs = ir::pairs_reverse(
+                        &code,
+                        cp.n_regs,
+                        layout,
+                        &known,
+                        own,
+                        |_| false,
+                        cp.n_out(),
+                    );
+                    let ratio = pairs.insts.len() as f64 / first as f64;
+                    assert!(ratio.is_finite());
+                    println!("{m:?} {kind}: {first} -> {} ({ratio:.1})", pairs.insts.len());
+                    assert!(ratio < 7.0, "{m:?}, {kind}: {first} -> {}", pairs.insts.len());
+                    worst = worst.max(ratio);
+                    steps += 1;
+                }
+            }
+            assert!(steps > 0, "{m:?} {kind}: no step recorded");
+        }
+    }
+    println!("worst {worst:.2}");
+}
+
 /// Two segments, the second from where the first ends, each with parameters of its own effects
 /// (as occasions have), one of them on `θ` alone: 8 η, at most 5 inputs a segment.
 fn case_two_occasions(
