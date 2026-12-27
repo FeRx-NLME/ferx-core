@@ -17032,8 +17032,9 @@ fn ground(legs: &[UnprofiledLeg]) -> bool {
 }
 
 /// The pair a #2645 slow test compares — the fit with the passes `off` and the fit with the
-/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) whose `off` fit
-/// does not grind and on which the test's `premise` (its straddle: the kind of leg it is about
+/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) where neither fit
+/// grinds (a kept leg may, and is then rightly not verified: one of 24 starts of
+/// `newton_wins.csv`, while 10 of 24 ground in the `off` fit before #3735) and on which the test's `premise` (its straddle: the kind of leg it is about
 /// actually ran) holds; the claims are then asserted on that pair. These fixtures have subjects with second EBE modes, so which trajectory a
 /// start takes is chaotic: measured (#2706) over starts moved by a relative 1e-9, 3 of 10
 /// grind on `both_rounds.csv` and 31 of 50 on `cold_loses.csv` on unchanged code (22 of 50
@@ -17054,7 +17055,7 @@ fn cold_mode_pair(
         // The `on` fit's final restore is the one a test reads the probe of.
         HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
         let (on_fit, on_legs) = cold_mode_fit(csv, on, jitter);
-        if !premise(&off_legs, &on_legs) {
+        if ground(&on_legs) || !premise(&off_legs, &on_legs) {
             tried.push((on_fit.ofv, on_legs.len()));
             continue;
         }
