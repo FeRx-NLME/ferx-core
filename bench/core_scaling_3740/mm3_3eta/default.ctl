@@ -1,0 +1,43 @@
+$PROBLEM mm3_3eta default (ferx FOCEI benchmark)
+$INPUT ID TIME DV EVID AMT CMT MDV
+$DATA data.csv IGNORE=@
+$SUBROUTINE ADVAN13 TOL=6
+$MODEL
+  COMP=(DEPOT, DEFDOSE)
+  COMP=(CENTRAL)
+  COMP=(P1)
+  COMP=(P2)
+$PK
+  VMAX = THETA(1) * EXP(ETA(1))
+  KM = THETA(2)
+  V = THETA(3) * EXP(ETA(2))
+  KA = THETA(4) * EXP(ETA(3))
+  Q = THETA(5)
+  V2 = THETA(6)
+  Q3 = THETA(7)
+  V3 = THETA(8)
+$DES
+  DADT(1) = -KA*A(1)
+  DADT(2) = KA*A(1)/V-VMAX*A(2)/(KM+A(2))-(Q/V)*(A(2)-A(3))-(Q3/V)*(A(2)-A(4))
+  DADT(3) = (Q/V2)*(A(2)-A(3))
+  DADT(4) = (Q3/V3)*(A(2)-A(4))
+$ERROR
+  IPRED = A(2)
+  Y = IPRED * (1 + EPS(1))
+$THETA
+  (0.003, 0.45, 30)  ; TVVMAX
+  (0.03, 2.1, 300)  ; TVKM
+  (0.11, 16.5, 1100)  ; TVV
+  (0.013, 0.91, 130)  ; TVKA
+  (0.015, 2.25, 150)  ; TVQ
+  (0.15, 10.5, 1500)  ; TVV2
+  (0.005, 0.75, 50)  ; TVQ3
+  (0.3, 21, 3000)  ; TVV3
+$OMEGA
+  0.18  ; ETA_VMAX
+  0.12  ; ETA_V
+  0.32  ; ETA_KA
+$SIGMA
+  0.0225  ; PROP_ERR variance (ferx declares the sd)
+$ESTIMATION METHOD=1 INTERACTION MAXEVAL=9999 NSIG=2 SIGL=6 NOABORT PRINT=5 FORMAT=s1PE23.16
+$COVARIANCE MATRIX=R UNCONDITIONAL PRINT=E SIGL=6

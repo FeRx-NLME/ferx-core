@@ -1,0 +1,53 @@
+[parameters]
+  theta TVCL(0.3, 0.002, 20)
+  theta TVV1(2.1, 0.03, 300)
+  theta TVQ(0.75, 0.005, 50)
+  theta TVV2(1.75, 0.025, 250)
+  theta TVKSS(1.5, 0.01, 100)
+  theta TVKINT(0.035, 0.0005, 5)
+  theta TVKSYN(0.6, 0.004, 40)
+  theta TVKDEG(0.14, 0.002, 20)
+  omega ETA_CL ~ 0.18
+  omega ETA_V1 ~ 0.08
+  omega ETA_KSYN ~ 0.18
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V1 = TVV1 * exp(ETA_V1)
+  Q = TVQ
+  V2 = TVV2
+  KSS = TVKSS
+  KINT = TVKINT
+  KSYN = TVKSYN * exp(ETA_KSYN)
+  KDEG = TVKDEG
+
+[structural_model]
+  ode(obs_cmt=atot, states=[atot, periph, rtot])
+
+[odes]
+  CT = atot / V1
+  B = CT - rtot - KSS
+  C = 0.5 * (B + sqrt(B * B + 4 * KSS * CT))
+  init(rtot) = KSYN / KDEG
+  d/dt(atot) = -CL * C - KINT * rtot * C / (KSS + C) * V1 - Q * C + Q * periph / V2
+  d/dt(periph) = Q * C - Q * periph / V2
+  d/dt(rtot) = KSYN - KDEG * rtot - (KINT - KDEG) * rtot * C / (KSS + C)
+
+[scaling]
+  CT = atot / V1
+  B = CT - rtot - KSS
+  C = 0.5 * (B + sqrt(B * B + 4 * KSS * CT))
+  y = C
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  ode_reltol = 1e-6
+  ode_abstol = 1e-12
+  method = focei
+  maxiter = 2000
+  covariance = true
+  gradient = auto
+  checkpoint = false
