@@ -3578,9 +3578,9 @@ fn find_ebe_solve(
     let mut twin_moved = false;
     // A multi-start an earlier pass of the fit ran at this point, and that kept this mode, is
     // not run again ([`CleanScan`]). A mode this search did not certify is always checked.
-    let certified = matches!(ebe_exit, InnerExit::Converged | InnerExit::NmMoved);
+    let certified = ebe_exit.is_mode();
     let scan = (restarts > 0 && !policy.is_warm(eta_init)).then(|| {
-        let scan = Scan::new(params, &eta, restarts, &policy, max_iter, tol);
+        let scan = Scan::new(model, params, &eta, restarts, &policy, max_iter, tol);
         (CleanScan::of(model, subject), scan)
     });
     if let Some((clean, scan)) =
@@ -6649,6 +6649,12 @@ impl InnerExit {
 
     fn converged(self) -> bool {
         matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
+    }
+
+    /// Whether the end point is certified as a mode: converged, and not by a stall at a large
+    /// gradient ([`Self::KinkStall`]).
+    fn is_mode(self) -> bool {
+        matches!(self, Self::Converged | Self::NmMoved)
     }
 }
 

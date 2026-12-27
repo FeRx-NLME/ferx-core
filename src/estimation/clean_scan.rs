@@ -14,21 +14,24 @@ use super::inner_optimizer::{
     current_inner_settings, omega_distance, EbeVariance, InnerSolvePolicy,
 };
 use super::inner_settings::InnerSettings;
-use crate::parser::model_parser::{rhs_regcode::kernel_jit, MixtureClassGuard};
-use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Subject};
-use ferx_model::internal::PlanIdInternal;
+use crate::ode::solver::{current_ode_override, OdeSolverOverride};
+use crate::parser::model_parser::{current_mixture_class, rhs_regcode::kernel_jit};
+use crate::types::{
+    CompiledModel, GradientMethod, InnerKick, ModelParameters, OmegaMatrix, Subject,
+};
+use ferx_model::internal::{GradientMethodInternal, PlanIdInternal};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Largest relative difference of any parameter at which two passes are at the same point. The
 /// final passes of one leg differ by up to 1e-8 (the best-seen point against the verified one).
 const SAME_POINT_REL: f64 = 1e-6;
 
-/// Largest Ω⁻¹ distance at which two incumbents are the same mode: 1/500 of the distance at which
-/// the screen counts two apart.
+/// Largest Ω⁻¹ distance at which two incumbents are the same mode: 1/500 of the distance at
+/// which the screen counts two apart.
 const SAME_MODE_DIST: f64 = 1e-3;
 
-/// A multi-start, by everything its outcome depends on besides the model, its mixture
-/// class and the subject.
+/// A multi-start, by everything its outcome depends on besides the model, its mixture class and
+/// the subject.
 #[derive(Clone, Debug)]
 pub(super) struct Scan {
     /// θ, Ω, σ and the residual correlations.
@@ -39,15 +42,20 @@ pub(super) struct Scan {
     screen: usize,
     twin_seed: bool,
     ebe_variance: EbeVariance,
+    kick: InnerKick,
     inner: InnerSettings,
+    /// The solver settings armed over the model's own, which a fit tightens for some passes.
+    ode: Option<OdeSolverOverride>,
+    /// Whether the search runs on finite differences: a verification leg lifts `gradient = fd`.
+    forced_fd: bool,
     max_iter: usize,
     tol: f64,
 }
 
 impl Scan {
     pub(super) fn new(
-        params: &ModelParameters, incumbent: &[f64], restarts: usize, policy: &InnerSolvePolicy,
-        max_iter: usize, tol: f64,
+        model: &CompiledModel, params: &ModelParameters, incumbent: &[f64], restarts: usize,
+        policy: &InnerSolvePolicy, max_iter: usize, tol: f64,
     ) -> Self {
         let rho = params.residual_correlations.iter().map(|c| c.rho);
         Self {
@@ -61,7 +69,10 @@ impl Scan {
             screen: policy.screen,
             twin_seed: policy.twin_seed,
             ebe_variance: policy.ebe_variance,
+            kick: policy.kick,
             inner: current_inner_settings(),
+            ode: current_ode_override(),
+            forced_fd: GradientMethod::forced_fd(model),
             max_iter,
             tol,
         }
@@ -74,7 +85,10 @@ impl Scan {
             && self.screen == next.screen
             && self.twin_seed == next.twin_seed
             && self.ebe_variance == next.ebe_variance
+            && self.kick == next.kick
             && self.inner == next.inner
+            && self.ode == next.ode
+            && self.forced_fd == next.forced_fd
             && self.max_iter >= next.max_iter
             && self.tol <= next.tol
             && self.point.len() == next.point.len()
@@ -84,14 +98,15 @@ impl Scan {
     }
 }
 
-/// The last multi-start of one subject, in one mixture class, that kept its incumbent, for as long as the fit runs. A
-/// subject no fit registered has a record of its own on every solve, so nothing is reused.
+/// The last multi-start of one subject, in one mixture class, that kept its incumbent, for as
+/// long as the fit runs. A subject no fit registered has a record of its own on every solve, so
+/// nothing is reused.
 pub(super) struct CleanScan(Arc<Mutex<Option<Scan>>>);
 
 impl CleanScan {
     pub(super) fn of(model: &CompiledModel, subject: &Subject) -> Self {
         // `MIXNUM` selects the class's objective from the thread, not from the parameters.
-        let class = MixtureClassGuard::current();
+        let class = current_mixture_class();
         let key = ("clean_scan", model.n_eta, class, model.plan_id.get());
         Self(kernel_jit::prepared(subject, key, || Mutex::new(None)))
     }

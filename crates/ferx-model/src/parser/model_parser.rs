@@ -21119,11 +21119,6 @@ impl MixtureClassGuard {
         let prev = MIXTURE_CLASS.with(|cell| cell.replace(class));
         MixtureClassGuard(prev)
     }
-
-    /// The class (1-based) `MIXNUM` reads on this thread; 1 where no guard is held.
-    pub fn current() -> usize {
-        MIXTURE_CLASS.with(|cell| cell.get())
-    }
 }
 
 impl Drop for MixtureClassGuard {
