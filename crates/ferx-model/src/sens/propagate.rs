@@ -625,6 +625,11 @@ pub struct WalkedEnd<T> {
     rate: T,
 }
 
+/// Whether [`walked_ends`] can have any on `subject`: no reset and no steady-state dose.
+pub(crate) fn may_walk_ends(subject: &Subject) -> bool {
+    subject.reset_times.is_empty() && !subject.doses.iter().any(|d| d.ss)
+}
+
 /// The windows of `eff_doses` the walk can carry without a break at their end (#3033): a
 /// modeled window (its end moves with `D`/`R`, or with `F` on a rate-defined dose) on a subject
 /// with no lag in scope, no steady-state dose and no reset, whose dose is the only infusion
@@ -640,8 +645,7 @@ fn walked_ends<T: PkNum>(
     use crate::sens::num::BranchCmp as B;
     if !dose_lag_dual.is_empty()
         || !dose_inf_dual.iter().any(Option::is_some)
-        || !subject.reset_times.is_empty()
-        || eff_doses.iter().any(|d| d.ss)
+        || !may_walk_ends(subject)
     {
         return Vec::new();
     }

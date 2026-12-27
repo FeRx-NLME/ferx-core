@@ -872,22 +872,28 @@ pub fn population_variance_preds_iov(
 /// Whether value-only predictions may come from the compiled plan
 /// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
 /// cheaper ([`plan_value_bit_equal`]).
-pub fn plan_value_route(model: &CompiledModel) -> bool {
+pub fn plan_value_route(model: &CompiledModel, subject: &Subject) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if PLAN_VALUES_OFF.with(|c| c.get()) {
         return false;
     }
-    plan_value_bit_equal(model)
+    plan_value_bit_equal(model, subject)
 }
 
 /// The one predicate for "the plan's value is bit-equal to the native objective": a closed-form
 /// model (both sides pick the engine by [`crate::sens::provider::closed_form_walks`]), or an `[odes]` model on the exact linear path without lagtime (whose onset
-/// arithmetic is up to 5 ulp off the native walk's, measured). Shared by
+/// arithmetic is up to 5 ulp off the native walk's, measured). Not a closed-form subject whose
+/// plan carries a moving infusion end without a break
+/// ([`crate::sens::provider::closed_form_walks_ends`]; 2 ulp, measured). Shared by
 /// [`plan_value_route`] and `find_ebe_solve`'s memo and fused line search.
-pub fn plan_value_bit_equal(model: &CompiledModel) -> bool {
-    model.ode_spec.as_ref().is_none_or(|o| {
-        !model.has_lagtime() && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
-    })
+pub fn plan_value_bit_equal(model: &CompiledModel, subject: &Subject) -> bool {
+    match &model.ode_spec {
+        None => !crate::sens::provider::closed_form_walks_ends(model, subject),
+        Some(o) => {
+            !model.has_lagtime()
+                && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -904,7 +910,7 @@ pub fn plan_value_preds(
     layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
     out: &mut Vec<f64>,
 ) -> bool {
-    plan_value_route(model)
+    plan_value_route(model, subject)
         && crate::sens::ode_provider::adjoint::plan_values(model, subject, layout, theta, eta, out)
 }
 

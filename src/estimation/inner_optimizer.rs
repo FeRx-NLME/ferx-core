@@ -1836,7 +1836,7 @@ impl EvalRoute {
         let ode = eff.ode_spec.is_some();
         EvalRoute {
             ode,
-            fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff),
+            fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff, subject),
             explicit: ode && steps_explicitly(eff) && fixed_timeline(eff, subject),
         }
     }
@@ -2912,8 +2912,10 @@ impl Walked {
     /// The value held for `e`, or `walk`'s. A model whose value drives no solver
     /// ([`crate::stats::likelihood::plan_value_bit_equal`]) is evaluated again for less than
     /// holding its values costs.
-    fn or_walk(&self, model: &CompiledModel, e: &[f64], walk: impl FnOnce() -> f64) -> f64 {
-        if crate::stats::likelihood::plan_value_bit_equal(model) {
+    fn or_walk(
+        &self, model: &CompiledModel, subject: &Subject, e: &[f64], walk: impl FnOnce() -> f64,
+    ) -> f64 {
+        if crate::stats::likelihood::plan_value_bit_equal(model, subject) {
             return walk();
         }
         let key: Vec<u64> = e.iter().map(|x| x.to_bits()).collect();
@@ -3140,7 +3142,7 @@ fn find_ebe_solve(
         }
         let held = best_walk.borrow().held(e);
         let v = held.unwrap_or_else(|| {
-            walked.or_walk(model, e, || {
+            walked.or_walk(model, subject, e, || {
                 let v = obj_uncached(e);
                 best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
                 v
@@ -4391,7 +4393,7 @@ fn find_ebe_iov_seeded(
         if let Some(v) = memo_get(p) {
             return v;
         }
-        let v = walked.or_walk(model, p, || obj_uncached(p));
+        let v = walked.or_walk(model, subject, p, || obj_uncached(p));
         memo_put(p, v);
         v
     };
@@ -9137,9 +9139,9 @@ fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64
     if given_up {
         eta.copy_from_slice(fallback);
     }
+    given_up
 }
 
-    given_up
 /// Whether an inner solve failed outright from its start: hard-rejected there, or ending on
 /// an objective that is not usable (not finite, or on the `SUBJECT_SENTINEL_NLL` rail). Not
 /// an unconverged or Nelder–Mead-certified end: on an ODE model

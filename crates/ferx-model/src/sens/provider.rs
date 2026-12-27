@@ -1579,6 +1579,17 @@ pub fn closed_form_walks(model: &CompiledModel, subject: &Subject) -> bool {
                 || super::ode_provider::adjoint::closed_form_init_reseeds_per_row(model, subject))
 }
 
+/// Whether a recording of this closed-form subject carries a moving infusion end without a break
+/// (`propagate::walked_ends`), so that its plan outlives the end's moves. The native walk breaks
+/// there: the two add the same flows over other intervals, a few ulp apart.
+pub fn closed_form_walks_ends(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.has_lagtime()
+        && (!subject.all_doses_fixed() || f_shapes_infusions(model, subject))
+        && super::propagate::may_walk_ends(subject)
+        && (closed_form_walks(model, subject)
+            || crate::pk::absorption_walk::walk_eligible(model, subject))
+}
+
 /// True when a subject must be served by the event-driven per-event walk rather than
 /// dose superposition: it carries **time-varying covariates**, an **oral infusion**
 /// (#350/#400 forced responses), or the model reads the **`TIME` built-in** in a

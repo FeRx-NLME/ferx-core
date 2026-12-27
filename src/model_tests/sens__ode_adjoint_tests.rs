@@ -12394,7 +12394,7 @@ fn plan_values_are_bit_equal_to_the_native_predictor() {
     let theta = moved_params(&cf).theta;
     let native = |e: &[f64]| crate::pk::compute_predictions_with_tv(&cf, &s, &theta, e);
     assert!(plan_values_vs_native(&cf, &s, None, &etas3, &native), "closed form served");
-    assert!(plan_value_route(&cf));
+    assert!(plan_value_route(&cf, &s));
     // A linear `[odes]` model is served and routed (bit-equal; its shapes are pinned by
     // `linear_ode_plan_values_are_bit_equal_to_the_native_predictor`); a nonlinear one and a
     // linear one forced onto RK45 drive a solver loop, so the plan declines and they are not routed.
@@ -12414,10 +12414,10 @@ fn plan_values_are_bit_equal_to_the_native_predictor() {
             served,
             "{label} served: {served}"
         );
-        assert_eq!(plan_value_route(&src), served, "{label} routed: {served}");
+        assert_eq!(plan_value_route(&src, &s), served, "{label} routed: {served}");
     }
     // The lagged linear model is not routed whatever the plan serves.
-    assert!(!plan_value_route(&parse_model_string(TWOCPT_DEPOT_LINEAR_ODE).unwrap()));
+    assert!(!plan_value_route(&parse_model_string(TWOCPT_DEPOT_LINEAR_ODE).unwrap(), &s));
     // IOV: stacked [η, κ₁, κ₂, κ₃], κ ≠ 0, doses landing on residual drug across occasions.
     for (src, served) in [(CF_IOV, true), (ODE_IOV, true)] {
         let m = parse_model_string(src).unwrap();
@@ -12435,7 +12435,7 @@ fn plan_values_are_bit_equal_to_the_native_predictor() {
             served,
             "IOV model served: {served}"
         );
-        assert_eq!(plan_value_route(&m), served);
+        assert_eq!(plan_value_route(&m, &s), served);
     }
 }
 
@@ -12558,6 +12558,11 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         "pk one_cpt_ig(lagtime=ALAG, cl=CL, v=V, mat=MAT, cv2=CV2",
         "  MAT = 1.5\n  CV2 = 0.4",
     );
+    let modeled = TWO_CPT_IV_COMBINED.replace("  Q = TVQ", "  D1 = 2.5\n  Q = TVQ");
+    let lag_modeled = lag_inf.replace("  Q = TVQ", "  D1 = 2.5\n  Q = TVQ");
+    let d1 =
+        |t| DoseEvent::modeled(t, 100.0, 1, false, 0.0, crate::types::RateMode::ModeledDuration);
+    let moving = vec![d1(0.0), d1(8.0)];
     // An infusion into an oral model's central compartment, which takes neither `F` nor the lag.
     let mixed = vec![dose(0.0, 100.0, 1, 0.0, false, 0.0), dose(8.0, 100.0, 2, 20.0, false, 0.0)];
     let cases: Vec<(&str, &str, Option<Vec<DoseEvent>>)> = vec![
@@ -12580,7 +12585,11 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         ("2cpt bolus", TWO_CPT_IV_COMBINED, Some(two.clone())),
         ("2cpt infusion", TWO_CPT_IV_COMBINED, Some(infusion.clone())),
         ("tv covariate", CF_TVCOV, None),
-        ("F + rate", CF_ORAL_F, Some(infusion)),
+        ("walked end, F + rate", CF_ORAL_F, Some(infusion.clone())),
+        ("walked end, modeled duration", &modeled, Some(moving.clone())),
+        ("reset, F + rate", CF_ORAL_F, Some(infusion)),
+        ("reset, modeled duration", &modeled, Some(moving.clone())),
+        ("lag, modeled duration", &lag_modeled, Some(moving)),
         ("steady state", ONE_CPT_ORAL, Some(steady)),
     ];
     let mut off = Vec::new();
@@ -12602,11 +12611,12 @@ fn plan_values_are_bit_equal_across_the_closed_form_classes() {
         // leaves that one to the native predictor.
         let n_served = if label.contains("inverse Gaussian") { 2 } else { 3 };
         let (served, worst) = plan_values_ulps(&m, &s, None, &etas[..n_served], &native);
-        // `F` moves the end of an infusion of given rate: the plan walks the events, the native
-        // predictor superposes, and the two group the times differently. At most 2 ulp apart
-        // over 29 times at 11 values of `η`; every other class is one walk on both sides.
-        let apart = if label == "F + rate" { 4 } else { 0 };
-        if !(served && worst <= apart && crate::stats::likelihood::plan_value_route(&m)) {
+        // An end that moves with `η` is walked without a break by the plan and with one by the
+        // native predictor: a few ulp apart, and so not a value of the objective. Every other
+        // class is one walk on both sides, and the promise is kept to the bit.
+        let walked = label.starts_with("walked end");
+        let routed = crate::stats::likelihood::plan_value_route(&m, &s);
+        if !(served && worst <= if walked { 8 } else { 0 } && routed != walked) {
             off.push(format!("{label}: served {served}, {worst} ulp"));
         }
     }
@@ -14026,10 +14036,10 @@ fn plan_values_declines_a_point_no_plan_serves_without_recording() {
     use crate::stats::likelihood::plan_value_route;
     use crate::types::RateMode::ModeledDuration;
     let model = parse_model_string(ONE_CPT_D1_ODE).unwrap();
-    assert!(plan_value_route(&model));
     let d = |t| DoseEvent::modeled(t, 100.0, 1, false, 0.0, ModeledDuration);
     let times = [1.0, 2.1, 2.5, 6.0, 12.5, 14.1, 14.5, 20.0];
     let s = subject(&model, vec![d(0.0), d(12.0)], &times, &[0.0; 2]);
+    assert!(plan_value_route(&model, &s));
     let theta = moved_params(&model).theta;
     let end = |e: &[f64]| theta[2] * e[1].exp();
     let (e0, e1) = (vec![0.0, 0.0], vec![0.0, (13.0 / theta[2]).ln()]);

@@ -7560,7 +7560,7 @@ fn a_clean_walk_is_held_and_an_unfinished_one_is_not() {
         let (walked, n) = (Walked::default(), std::cell::Cell::new(0));
         let at = |e: f64| {
             with_solver_stats(|| {
-                walked.or_walk(&model, &[e], || {
+                walked.or_walk(&model, &Subject::default(), &[e], || {
                     n.set(n.get() + 1);
                     record_to_stats_sink(&stats);
                     3.0 + e
@@ -7577,11 +7577,11 @@ fn a_clean_walk_is_held_and_an_unfinished_one_is_not() {
     }
     let walked = Walked::default();
     for i in 0..Walked::MAX + 5 {
-        assert_eq!(walked.or_walk(&model, &[i as f64], || i as f64), i as f64);
+        assert_eq!(walked.or_walk(&model, &Subject::default(), &[i as f64], || i as f64), i as f64);
     }
     assert_eq!(walked.0.borrow().len(), Walked::MAX);
     let walked = Walked::default();
-    walked.or_walk(&linear, &[0.0], || 1.0);
+    walked.or_walk(&linear, &Subject::default(), &[0.0], || 1.0);
     assert!(walked.0.borrow().is_empty(), "an exact linear value drives no solver");
 }
 
