@@ -397,7 +397,7 @@ equations by default, and integrates non-stiff systems with an adaptive Dormand-
 | Setting | Value |
 |---------|-------|
 | Method | `auto` — explicit Runge-Kutta 4(5), switching to a stiff method where the system calls for one ([below](#letting-ferx-pick-the-stepper-ode_method--auto)) |
-| Absolute tolerance | 1e-6 |
+| Absolute tolerance | 1e-6; a `laplace` fit 1e-8 ([why](fit-options.qmd#ode-abstol-laplace)) |
 | Relative tolerance | 1e-4 |
 | Max steps | 10,000 |
 | Initial step size | 0.1 |

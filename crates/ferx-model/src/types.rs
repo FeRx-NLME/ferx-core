@@ -10691,8 +10691,10 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
-    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`. Where the user did not set the key, `fit()` starts from `1e-8` with
+    /// `laplace` in the method chain (#3757), and scales either down when the observations or
+    /// doses are smaller than 1 (#2960). A caller who assigns exactly `1e-6` has set it only if
+    /// `user_set_keys` names it. See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight

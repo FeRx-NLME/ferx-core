@@ -6036,14 +6036,34 @@ pub(crate) fn quadrature_polish_end(
     }
 }
 
-/// The warning for [`PolishEnd::Stalled`].
-pub(crate) fn polish_stalled_warning(predicted: f64) -> String {
+/// The warning for [`PolishEnd::Stalled`]. On a model that integrates an ODE the first suspect is the
+/// integration error of the sensitivities, which the solver's tolerances do not bound (#3757); it
+/// names the tolerances to refit with. A mode that switches is the one left for a closed form, an
+/// exact matrix exponential, and a solve already at the tightest tolerances. Read on the fit's
+/// thread, where its solver settings are armed.
+pub(crate) fn polish_stalled_warning(predicted: f64, model: &CompiledModel) -> String {
+    use crate::estimation::ode_tolerance_check::{ABSTOL_FLOOR, RELTOL_FLOOR};
+    let tighter = model.integrator_spec().map(|spec| spec.effective_solver_opts()).and_then(|o| {
+        let to = ((o.reltol / 100.0).max(RELTOL_FLOOR), (o.abstol / 100.0).max(ABSTOL_FLOOR));
+        let moves = to.0 < o.reltol || to.1 < o.abstol;
+        (o.method != crate::ode::OdeMethod::Linear && moves).then_some(to)
+    });
+    let cause = match tighter {
+        Some((reltol, abstol)) => format!(
+            "The computed objective is not smooth enough there for the line search: either the ODE \
+             solver's error, which tighter tolerances reduce, or a subject whose conditional mode \
+             switches between local minima. Refit with `ode_reltol = {reltol:.0e}` and `ode_abstol = \
+             {abstol:.0e}`; if the warning stays, compare fits from other initial estimates."
+        ),
+        None => "The objective is not smooth at that point, typically because some subjects' \
+                 conditional modes switch between local minima; re-run from other initial estimates \
+                 and compare the objective."
+            .to_string(),
+    };
     format!(
         "Outer optimization stopped where a Newton step is still predicted to lower the \
          objective by {predicted:.3e}, and a polish leg from there failed its line search \
-         without gaining, so it is not reported as converged. The objective is not smooth at that point, typically \
-         because some subjects' conditional modes switch between local minima; re-run from \
-         other initial estimates and compare the objective."
+         without gaining, so it is not reported as converged. {cause}"
     )
 }
 
@@ -8818,7 +8838,7 @@ fn optimize_nlopt_attempt_probed(
         PolishEnd::Stalled { predicted } => {
             converged = false;
             stationarity_check_pending = false;
-            warnings.push(polish_stalled_warning(predicted));
+            warnings.push(polish_stalled_warning(predicted, model));
         }
         PolishEnd::GradientUnformed { coordinates } => {
             converged = false;

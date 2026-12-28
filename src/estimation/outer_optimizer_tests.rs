@@ -17841,8 +17841,46 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
         assert_eq!(quadrature_polish_end(end, Some(38.3), &failure), end);
         assert_eq!(quadrature_polish_end(end, None, &failure), end);
     }
-    let w = polish_stalled_warning(38.3);
-    assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+}
+
+/// The stalled-polish warning asks for the tolerances to refit with where the fit integrates an ODE,
+/// 100 times below its own and not below the engine's floors, and blames a switching mode where
+/// nothing integrates or nothing is left to tighten. Mutations: the matrix exponential not asked;
+/// the floors dropped; the tolerances of the options in place of the model's.
+#[test]
+fn the_stalled_polish_warning_names_the_tolerances_of_a_model_that_integrates() {
+    let with = |structure: &str, options: &str| {
+        let model = crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(5, 0.1, 50)\n  theta TVV(50, 5, 500)\n  omega ETA_CL ~ 0.09\n  \
+             sigma S ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n\
+             [structural_model]\n  {structure}\n[error_model]\n  DV ~ proportional(S)\n\
+             [fit_options]\n  method = laplace\n{options}"
+        ))
+        .expect("parses");
+        let w = polish_stalled_warning(38.3, &model);
+        assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+        w
+    };
+    let ode = "ode(obs_cmt=central, states=[central])\n[odes]\n  \
+               d/dt(central) = -CL/V * central / (1 + 0.01 * central)";
+    let linear =
+        "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central";
+    for (structure, options, named) in [
+        (ode, "  ode_reltol = 1e-4\n  ode_abstol = 1e-8\n", Some(("1e-6", "1e-10"))),
+        (ode, "  ode_reltol = 1e-11\n  ode_abstol = 1e-14\n", Some(("1e-12", "1e-14"))),
+        (ode, "  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n", None),
+        (linear, "  ode_method = linear\n", None),
+        ("pk one_cpt_iv(cl=CL, v=V)", "", None),
+    ] {
+        let w = with(structure, options);
+        match named {
+            Some((r, a)) => {
+                let want = format!("`ode_reltol = {r}` and `ode_abstol = {a}`");
+                assert!(w.contains(&want), "{options}: {w}");
+            }
+            None => assert!(!w.contains("ode_") && w.contains("switch"), "{options}: {w}"),
+        }
+    }
 }
 
 /// #2675, #3176, #3386: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂`
