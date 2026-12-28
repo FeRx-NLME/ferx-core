@@ -103,7 +103,7 @@ const GN_STEP_MAHA_CAP: f64 = 3.0;
 /// extra Jacobian). Once the cached η̂ tracks the mode, steps fall well below
 /// this and the rebuild stops happening — which is what makes a steady-state
 /// refresh cost one gradient and one Jacobian.
-const GN_RECURVE_MAHA: f64 = 0.25;
+pub(crate) const GN_RECURVE_MAHA: f64 = 0.25;
 
 /// Newton-step length, in the same `H̃` metric, below which the MAP search is
 /// converged: the step is a rounding error on the conditional's own scale.

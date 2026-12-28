@@ -25,6 +25,8 @@ use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
+use crate::estimation::saem_hmc::{transition, Chain, Posterior, Target};
+use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{
     individual_nll, individual_nll_iov, individual_nll_iov_with_scratch_and_schedule,
@@ -4401,6 +4403,7 @@ pub(crate) fn imh_noeta_theta_warning(
 /// thread-local set in the E-step closure.
 pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool {
     options.saem_n_leapfrog > 0
+        && options.saem_kernel != crate::types::SaemKernel::Hmc
         && model.ode_spec.is_none()
         && model.tv_fn.is_some()
         && model.n_kappa == 0
@@ -4416,7 +4419,9 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 /// that condition so the banner reflects what will actually run.
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
-    if saem_uses_hmc(model, options) {
+    if options.saem_kernel == crate::types::SaemKernel::Hmc {
+        "Hamiltonian Monte Carlo at each subject's posterior scale".to_string()
+    } else if saem_uses_hmc(model, options) {
         format!("HMC ({n_leapfrog} leapfrog steps, Dual2 analytic gradients)")
     } else if n_leapfrog > 0 {
         "Metropolis-Hastings random walk \
@@ -4450,6 +4455,105 @@ pub(crate) fn saem_sampler_summary_for(
             "{base} (saem_kernel = imh declined: {ratio:.2} obs/subject/eta < {:.2})",
             imh_knobs(options).0.min_obs_per_eta
         ),
+    }
+}
+
+/// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
+/// the engine has none, and what the next transitions and M-steps start from.
+#[derive(Default)]
+struct Hmc {
+    on: bool,
+    at: Vec<Option<Posterior>>,
+    /// The gradient at each chain's state, from the pass that rescored it after the M-step.
+    gradients: Vec<Option<Vec<f64>>>,
+    /// How far Ω and σ may have moved since the posteriors were taken, in steps to their target.
+    moved: f64,
+    /// The mode-response step's damping.
+    damping: f64,
+    /// Each chain's moves in the averaging phase.
+    moves: Vec<usize>,
+}
+
+/// A chain's `[η, κ₁..κ_K]`.
+fn stacked(eta: &[f64], kappas: &[Vec<f64>]) -> Vec<f64> {
+    eta.iter().chain(kappas.iter().flatten()).copied().collect()
+}
+
+/// The M-step of the θ that no random effect carries, every draw's η moved along its mode response
+/// (`saem_shift`), before the numerical solve, which it then leaves σ and what it could not move:
+/// what it moved is pinned in `pins`. Where the response is not available nothing moves.
+#[allow(clippy::too_many_arguments)]
+fn mode_response_mstep(
+    model: &CompiledModel, population: &Population,
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], init_params: &ModelParameters,
+    state: &mut SaemState, mix: Option<&crate::estimation::saem_mixture::SaemMixture>,
+    extra: &mut [Vec<Vec<f64>>], hmc: &mut Hmc, (log_theta, log_sigma): (&mut [f64], &[f64]),
+    (lower, upper): (&[f64], &[f64]), pins: (&mut [f64], &mut [f64]), packs_log: &[bool],
+    gamma: f64, options: &FitOptions,
+) {
+    let cols: Vec<usize> = (0..log_theta.len())
+        .filter(|&t| !init_params.theta_fixed[t] && pins.0[t] < pins.1[t])
+        .collect();
+    if cols.is_empty() {
+        return;
+    }
+    let (n_eta, n_kappa, n) = (model.n_eta, model.n_kappa, state.etas.len());
+    let mut params = saem_state_to_params(state, init_params, n_kappa);
+    for (t, (v, &x)) in params.theta.iter_mut().zip(log_theta.iter()).enumerate() {
+        *v = if packs_log[t] { x.pexp() } else { x };
+    }
+    params.sigma.values = log_sigma.iter().map(|v| v.pexp()).collect();
+    let by_class: Vec<ModelParameters> = mix.map_or_else(Vec::new, |m| {
+        (0..m.n_classes)
+            .map(|c| {
+                let mut p = params.clone();
+                p.omega = m.class_omega(c).clone();
+                p.sigma.values = m.class_sigma(c).to_vec();
+                p
+            })
+            .collect()
+    });
+    let step = ShiftStep {
+        model,
+        population,
+        schedules,
+        params: &params,
+        classes: mix.map(|m| (m.classes.as_slice(), by_class.as_slice())),
+        cols: &cols,
+        packs_log,
+        lower,
+        upper,
+        gamma,
+        inner_maxiter: options.inner_maxiter,
+        inner_tol: options.inner_tol,
+    };
+    // Every draw, the occasion effects stacked under its η.
+    let mut z: Vec<Vec<f64>> =
+        state.etas.iter().zip(&state.kappas).map(|(e, ks)| stacked(e, ks)).collect();
+    if n_kappa == 0 {
+        z.extend(extra.iter().flatten().cloned());
+    }
+    let class = |i: usize| mix.map_or(0, |m| m.classes[i]);
+    let mut slots: Vec<Option<&mut Posterior>> = hmc.at.iter_mut().map(Option::as_mut).collect();
+    let modes: Option<Vec<&mut Vec<f64>>> =
+        (0..n).map(|i| slots[class(i) * n + i].take().map(|p| &mut p.mode)).collect();
+    let Some(moved) = modes.and_then(|mut m| step.run(log_theta, &mut z, &mut m, &mut hmc.damping))
+    else {
+        return;
+    };
+    let mut z = z.into_iter();
+    for (e, ks) in state.etas.iter_mut().zip(&mut state.kappas) {
+        let v = z.next().expect("one per chain");
+        e.copy_from_slice(&v[..n_eta]);
+        for (k, v) in ks.iter_mut().zip(v[n_eta..].chunks(n_kappa.max(1))) {
+            k.copy_from_slice(v);
+        }
+    }
+    for (e, v) in extra.iter_mut().flatten().zip(z) {
+        *e = v;
+    }
+    for t in moved {
+        (pins.0[t], pins.1[t]) = (log_theta[t], log_theta[t]);
     }
 }
 
@@ -4753,7 +4857,9 @@ pub fn run_saem(
         }
     };
 
-    if n_leapfrog > 0 && !using_hmc {
+    let mut hmc =
+        Hmc { on: options.saem_kernel == crate::types::SaemKernel::Hmc, ..Default::default() };
+    if n_leapfrog > 0 && !using_hmc && !hmc.on {
         // Keep the substring "HMC is unavailable" in both arms — `classify_warning`
         // keys on it to tag this as an Info/gradient_fallback warning.
         let reason = if n_kappa > 0 {
@@ -5446,7 +5552,10 @@ pub fn run_saem(
         .filter(|n| !already_explained.contains(n.as_str()))
         .collect(),
     );
-    warnings.extend(unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta));
+    // The mode-response step moves them with every η, except where it declines the model.
+    if !hmc.on || model.residual_is_dense() || model.log_transform {
+        warnings.extend(unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta));
+    }
 
     // #1011: is the numerical M-step left estimating a fixed-effect-only θ this
     // fit? A θ that is FIXed, or pinned out by the closed-form mu-ref shift, is
@@ -5742,6 +5851,93 @@ pub fn run_saem(
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        // ---- `saem_kernel = hmc`: the posteriors its transitions are scaled by ----
+        // Taken again once Ω and σ, which with the data set their curvature, can have moved the
+        // whole way: per iteration they go at most this share of it.
+        // Our own rule; f-SAEM renews at every iteration, for 1.5 to 3.6 times the work of a fit
+        // and no better estimates.
+        hmc.moved += gamma.min(SIGMA_SA_MAX_STEP);
+        if hmc.on && (k == 1 || hmc.moved >= 1.0 - f64::EPSILON.sqrt()) {
+            hmc.moved = 0.0;
+            // The chains start here, and again while Ω is held: the first M-steps can carry θ, and
+            // the posterior with it, further than a chain follows.
+            let placing = k <= omega_burnin.max(1);
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let by_class: Vec<ModelParameters> = class_omegas
+                .iter()
+                .zip(&class_sigmas)
+                .map(|(omega, sigma)| {
+                    let mut p = ModelParameters { omega: omega.clone(), ..base.clone() };
+                    p.sigma.values.clone_from(sigma);
+                    p
+                })
+                .collect();
+            let n_classes = by_class.len().max(1);
+            let at = crate::par::map(n_classes * n_subjects, |c| {
+                let (class, i) = (c / n_subjects, c % n_subjects);
+                let _class = (!by_class.is_empty())
+                    .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
+                let params = by_class.get(class).unwrap_or(&base);
+                let old = if k == 1 { None } else { Some(hmc.at[c].as_ref()?) };
+                let subject = &population.subjects[i];
+                let schedule = schedules[i].as_ref();
+                let warm = old.map(|p| p.mode.as_slice());
+                let new = Posterior::at(model, subject, params, warm, schedule, options)
+                    .or_else(|| old.cloned())?;
+                if !placing {
+                    return Some((new, 0.0));
+                }
+                let target = Target {
+                    model,
+                    subject,
+                    theta: &params.theta,
+                    omega: &params.omega,
+                    omega_iov: params.omega_iov.as_ref().filter(|_| n_kappa > 0),
+                    sigma: &params.sigma.values,
+                    schedule,
+                };
+                // A subject without a gradient at its first mode keeps the random walk throughout.
+                let nll = match old {
+                    None => target.nll_gradient(&new.mode)?.0,
+                    Some(_) => target.nll(&new.mode),
+                };
+                Some((new, nll))
+            });
+            if placing {
+                // At the mode, a mixture's chain in its likeliest class.
+                for i in 0..n_subjects {
+                    let log_p = model.mixture.as_ref().map(|spec| {
+                        crate::parser::model_parser::eval_mixing_log_probs(
+                            spec,
+                            &state.theta,
+                            &population.subjects[i].covariates,
+                        )
+                    });
+                    let evidence = |c: usize| {
+                        let (p, nll) = at[c * n_subjects + i].as_ref()?;
+                        Some(log_p.as_ref().map_or(0.0, |l| l[c]) - nll + p.log_det())
+                    };
+                    let best = (0..n_classes)
+                        .filter_map(|c| Some((evidence(c)?, c)))
+                        .max_by(|a, b| a.0.total_cmp(&b.0));
+                    let Some((_, class)) = best else { continue };
+                    let Some((p, nll)) = &at[class * n_subjects + i] else { continue };
+                    let (eta, kappas) = p.mode.split_at(n_eta);
+                    state.etas[i].copy_from_slice(eta);
+                    for (kap, v) in state.kappas[i].iter_mut().zip(kappas.chunks(n_kappa.max(1))) {
+                        kap.copy_from_slice(v);
+                    }
+                    state.nll_cache[i] = *nll;
+                    if let Some(mix) = saem_mix.as_mut() {
+                        mix.classes[i] = class;
+                    }
+                }
+                hmc.gradients = vec![None; n_subjects];
+                hmc.moves = vec![0; n_subjects];
+            }
+            hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+        }
+
         // ---- Step 1: MH simulation (parallelized) ----
         // Symmetric random-walk MH in eta_true space, identical schedule
         // throughout exploration and convergence — the only thing that
@@ -5811,6 +6007,7 @@ pub fn run_saem(
                 ))
             };
             let imh_counters_ref = &imh_counters;
+            let hmc_ref = &hmc;
             let e_step_fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
             #[cfg(test)]
             let rw_block_calls_ref = &rw_block_calls;
@@ -5829,6 +6026,7 @@ pub fn run_saem(
                 bool,
                 usize,
                 crate::estimation::saem_imh::ImhSlot,
+                Option<Vec<f64>>,
             )> = state
                 .etas
                 .par_iter()
@@ -5927,6 +6125,32 @@ pub fn run_saem(
                             } else {
                                 (omega_ref, sigma_ref.as_slice(), cw_sd_ref.as_slice())
                             };
+
+                        // ---- `saem_kernel = hmc`: one transition, and no other kernel ----
+                        let slot = hmc_ref.at.get(mix_class * n_subjects + i);
+                        if let Some(p) = slot.and_then(Option::as_ref) {
+                            let target = Target {
+                                model,
+                                subject,
+                                theta: theta_ref,
+                                omega: omega_ref,
+                                omega_iov: omega_iov_for_eta_mh,
+                                sigma: sigma_ref,
+                                schedule: schedules[i].as_ref(),
+                            };
+                            let mut chain = Chain {
+                                z: stacked(&eta_work, kappas_i),
+                                nll,
+                                gradient: hmc_ref.gradients[i].clone(),
+                            };
+                            let moved = transition(&mut chain, &p.l, &target, &mut rng);
+                            let kappas = chain.z.split_off(n_eta);
+                            #[rustfmt::skip]
+                            return (
+                                chain.z, chain.nll, usize::from(moved), 1, vec![0; n_eta], 0, true,
+                                mix_class, imh_slot, Some(kappas),
+                            );
+                        }
 
                         // ---- Kernel 1: primary block move ----
                         // Baseline for the first MH acceptance ratio is the cached
@@ -6070,6 +6294,7 @@ pub fn run_saem(
                             did_hmc,
                             mix_class,
                             imh_slot,
+                            None,
                         )
                     },
                 )
@@ -6093,9 +6318,16 @@ pub fn run_saem(
                     used_hmc,
                     mix_class,
                     imh_slot,
+                    kappas,
                 ),
             ) in results.into_iter().enumerate()
             {
+                for (kap, v) in state.kappas[i]
+                    .iter_mut()
+                    .zip(kappas.iter().flat_map(|v| v.chunks(n_kappa.max(1))))
+                {
+                    kap.copy_from_slice(v);
+                }
                 // A proposal came back <=> the IMH kernel served this subject's
                 // primary move this iteration.
                 let used_imh = imh_slot.prop.is_some();
@@ -6126,6 +6358,9 @@ pub fn run_saem(
                     state.cw_proposal_counts[i][j] += n_cw_sweeps;
                 }
                 hmc_subjects[i] |= used_hmc;
+                if hmc.on && used_hmc && k > k1 {
+                    hmc.moves[i] += n_acc;
+                }
                 // ---- Robbins-Monro step-scale adaptation (#1444, opt-in) ----
                 // Stepped every iteration from *this* iteration's own rate, so
                 // the correction is proportional to the discrepancy rather than
@@ -6213,8 +6448,8 @@ pub fn run_saem(
         }
 
         // Fold this iteration's combined tallies into the post-burn-in totals
-        // that back the end-of-run mixing warning (#895).
-        if k > omega_burnin {
+        // that back the end-of-run mixing warning (#895), which is about the random walk's scale.
+        if k > omega_burnin && !hmc.on {
             cum_mh_acc += iter_acc as u64;
             cum_mh_prop += iter_prop as u64;
             // Keep the per-iteration pair too, so the diagnostic can look at the
@@ -6260,6 +6495,10 @@ pub fn run_saem(
                 let updates: Vec<(Vec<Vec<f64>>, f64, usize, usize)> =
                     crate::par::map(n_subjects, |i| {
                         let mut kappas_i = st.kappas[i].clone();
+                        if hmc_subjects[i] && hmc.on {
+                            // Its transition moved κ with η.
+                            return (kappas_i, st.nll_cache[i], 0, 0);
+                        }
                         let subject = &population.subjects[i];
                         // Mixture (#985): κ must be sampled inside the subject's drawn
                         // class — under that class's `MIXNUM` branch and its Ω/σ.
@@ -6655,7 +6894,6 @@ pub fn run_saem(
         // the number of Robbins-Monro terms in its averages (#1458; E9 measured
         // +1450 IS −2 log L for a Newton M-step taken every third iteration).
         let run_mstep = score_sa.is_some() || k <= 5 || k % 3 == 0 || k > k1;
-        let kappas_for_mstep = if n_kappa > 0 { Some(state.kappas.as_slice()) } else { None };
         if run_mstep {
             // #1445 / #1464: the σ half of the joint θ/σ maximiser takes its
             // own Robbins-Monro step, per component. The exploration cap stays
@@ -6805,7 +7043,7 @@ pub fn run_saem(
                                             e2
                                         })
                                         .collect();
-                                    match kappas_for_mstep {
+                                    match (n_kappa > 0).then_some(state.kappas.as_slice()) {
                                         Some(kaps) => obs_nll_sum_iov(
                                             model, population, th, &sigma_now, &shifted, kaps,
                                             &schedules,
@@ -6898,11 +7136,29 @@ pub fn run_saem(
                             &schedules,
                         );
                     } else {
+                        if hmc.on {
+                            mode_response_mstep(
+                                model,
+                                population,
+                                &schedules,
+                                init_params,
+                                &mut state,
+                                saem_mix.as_ref(),
+                                &mut extra_eta_draws,
+                                &mut hmc,
+                                (&mut log_theta, &log_sigma),
+                                (&log_theta_lower, &log_theta_upper),
+                                (&mut temp_theta_lower, &mut temp_theta_upper),
+                                &theta_packs_log_mask,
+                                if k > k1 { gamma } else { 1.0 },
+                                options,
+                            );
+                        }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,
                             population,
                             &state.etas,
-                            kappas_for_mstep,
+                            (n_kappa > 0).then_some(state.kappas.as_slice()),
                             &log_theta,
                             &log_sigma,
                             &temp_theta_lower,
@@ -7009,11 +7265,29 @@ pub fn run_saem(
                 // NLopt for the remaining (non-mu-ref) thetas and sigma, still
                 // class-guarded so any class-switched theta outside the mu-ref set
                 // is estimated from its own members (#985).
+                if hmc.on {
+                    mode_response_mstep(
+                        model,
+                        population,
+                        &schedules,
+                        init_params,
+                        &mut state,
+                        saem_mix.as_ref(),
+                        &mut extra_eta_draws,
+                        &mut hmc,
+                        (&mut log_theta, &log_sigma),
+                        (&log_theta_lower, &log_theta_upper),
+                        (&mut temp_theta_lower, &mut temp_theta_upper),
+                        &theta_packs_log_mask,
+                        if k > k1 { gamma } else { 1.0 },
+                        options,
+                    );
+                }
                 let (theta_new, sigma_new) = theta_sigma_mstep_light(
                     model,
                     population,
                     &state.etas,
-                    kappas_for_mstep,
+                    (n_kappa > 0).then_some(state.kappas.as_slice()),
                     &log_theta,
                     &log_sigma,
                     &temp_theta_lower,
@@ -7066,15 +7340,35 @@ pub fn run_saem(
                             &schedules,
                         );
                     } else {
+                        let (mut temp_theta_lower, mut temp_theta_upper) =
+                            (log_theta_lower.clone(), log_theta_upper.clone());
+                        if hmc.on {
+                            mode_response_mstep(
+                                model,
+                                population,
+                                &schedules,
+                                init_params,
+                                &mut state,
+                                saem_mix.as_ref(),
+                                &mut extra_eta_draws,
+                                &mut hmc,
+                                (&mut log_theta, &log_sigma),
+                                (&log_theta_lower, &log_theta_upper),
+                                (&mut temp_theta_lower, &mut temp_theta_upper),
+                                &theta_packs_log_mask,
+                                if k > k1 { gamma } else { 1.0 },
+                                options,
+                            );
+                        }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,
                             population,
                             &state.etas,
-                            kappas_for_mstep,
+                            (n_kappa > 0).then_some(state.kappas.as_slice()),
                             &log_theta,
                             &log_sigma,
-                            &log_theta_lower,
-                            &log_theta_upper,
+                            &temp_theta_lower,
+                            &temp_theta_upper,
                             &log_sigma_lower,
                             &log_sigma_upper,
                             n_theta,
@@ -7196,7 +7490,27 @@ pub fn run_saem(
             } else {
                 (Vec::new(), Vec::new())
             };
-        if n_kappa > 0 {
+        if hmc.on && saem_mix.is_none() {
+            // The value and the gradient the next transition starts from, in one pass.
+            let params = saem_state_to_params(&state, init_params, n_kappa);
+            let rescored = crate::par::map(n_subjects, |i| {
+                let target = Target {
+                    model,
+                    subject: &population.subjects[i],
+                    theta: &params.theta,
+                    omega: &params.omega,
+                    omega_iov: params.omega_iov.as_ref().filter(|_| n_kappa > 0),
+                    sigma: &params.sigma.values,
+                    schedule: schedules[i].as_ref(),
+                };
+                let z = stacked(&state.etas[i], &state.kappas[i]);
+                match hmc.at[i].as_ref().and_then(|_| target.nll_gradient(&z)) {
+                    Some((nll, g)) => (nll, Some(g)),
+                    None => (target.nll(&z), None),
+                }
+            });
+            (state.nll_cache, hmc.gradients) = rescored.into_iter().unzip();
+        } else if n_kappa > 0 {
             // IOV NLL cache refresh — sequential rather than rayon-parallel.
             // individual_nll_iov is cheap (analytical PK, few occasions) and
             // the sequential loop avoids a second rayon scatter/gather.
@@ -7704,8 +8018,27 @@ pub fn run_saem(
     let saem_mu_ref_m_step_evals_saved =
         if use_closed_form_mstep { Some(mstep_grad_step_evals_saved) } else { None };
 
+    if hmc.on {
+        let count = |f: &dyn Fn(usize) -> bool| (0..n_subjects).filter(|&i| f(i)).count();
+        let without = count(&|i| !hmc_subjects[i]);
+        if without > 0 {
+            warnings.push(format!(
+                "SAEM: {without} of {n_subjects} subjects have no gradient or curvature from the \
+                 AD engine and were sampled by the random walk instead of saem_kernel = hmc"
+            ));
+        }
+        let still = count(&|i| k2 > 0 && hmc_subjects[i] && hmc.moves.get(i) == Some(&0));
+        if still > 0 {
+            warnings.push(format!(
+                "SAEM: the chains of {still} of {n_subjects} subjects did not move in the averaging \
+                 phase. Their posterior is far narrower than its curvature at the mode says; \
+                 compare with saem_kernel = rw"
+            ));
+        }
+    }
+
     let saem_n_subjects_hmc =
-        if using_hmc { Some(hmc_subjects.iter().filter(|&&b| b).count()) } else { None };
+        if using_hmc || hmc.on { Some(hmc_subjects.iter().filter(|&&b| b).count()) } else { None };
 
     // ---- Post-fit conditional-distribution pass (opt-in, #257) ----
     // Characterise each subject's p(η_i | y_i; θ̂) by MCMC at the fixed

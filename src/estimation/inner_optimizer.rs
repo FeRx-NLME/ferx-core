@@ -6373,7 +6373,7 @@ pub(crate) fn analytic_eta_nll_gradient_iov_frozen(
 /// finite value; `None` otherwise (the caller takes the native objective there). Under
 /// `frozen_var_preds` each row's variance is taken at `f₀[j]`, as the native objective does.
 #[allow(clippy::too_many_arguments)]
-fn analytic_eta_nll_value_gradient_iov_frozen(
+pub(crate) fn analytic_eta_nll_value_gradient_iov_frozen(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
     theta: &[f64], stacked_true: &[f64], omega_bsv: &crate::types::OmegaMatrix,
     omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
