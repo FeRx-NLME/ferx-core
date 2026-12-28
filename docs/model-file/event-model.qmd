@@ -148,7 +148,8 @@ Notes:
   are rejected at the fit boundary (the clock-forward likelihood telescopes the
   cumulative hazard across a subject's records).
 - `clock` is only valid with `type = rtte`.
-- A **drug-driven ODE hazard** (`hazard =`) with `type = rtte` fits and simulates under
+- A **drug-driven ODE hazard** (`hazard =`) with `type = rtte` is **experimental** (see
+  [Joint PK-RTTE](../estimation/tte.qmd#rtte-drug-driven)). It fits and simulates under
   `clock = forward` (#3152, #3224), so `vpc_rtte()` runs on it too. Under `clock = reset` it
   fits, reading the gap clock `TSLE` (the time since the previous record on its `cmt`; see
   [Repeated events](../estimation/tte.qmd#rtte)) and simulates, the clock restarting at each
