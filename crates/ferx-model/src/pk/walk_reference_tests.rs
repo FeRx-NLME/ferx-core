@@ -1120,3 +1120,27 @@ fn a_tie_before_a_reset_leaves_the_next_period_alone() {
     eprintln!("worst value, plan, gradient, readout {worst:?}");
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
+
+/// Two infusions with a fixed end, over together while a third runs. An `F` of the depot gives
+/// each a window of its own and none of them an end that moves, so the third is walked without a
+/// break (`walked_ends`) through the instant the other two share, which left it out.
+#[test]
+fn a_walked_infusion_runs_through_two_ends_at_one_instant() {
+    for shape in SHAPES.into_iter().filter(|s| s.oral) {
+        let used = used(shape, &[F]);
+        let m = model(shape, &used);
+        let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 0.8, 0.0, 0.0];
+        let row = |t, evid, cmt, rate| Row { t, evid, amt: 90.0, cmt, rate, ii: 0.0, ss: false, p };
+        let rows = [
+            row(0.0, 1, 1, 0.0),
+            row(1.0, 1, 2, 100.0),
+            row(1.0, 1, 2, 100.0),
+            row(1.3, 1, 2, 100.0),
+            row(1.6, 0, 1, 0.0),
+            row(2.0, 0, 1, 0.0),
+            row(5.0, 0, 1, 0.0),
+        ];
+        let e = gaps(shape, &used, &m, &rows);
+        assert!(e[0] < 1e-10 && e[1] < 1e-10 && e[2] < 1e-7, "{} cpt: {e:?}", shape.nc);
+    }
+}
