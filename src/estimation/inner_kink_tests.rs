@@ -335,29 +335,105 @@ fn a_ridge_a_saddle_on_a_kink_and_the_edge_of_a_drop_are_no_minimum() {
     assert!(kink_minimum(&drop, &valley_grad, &[0.0, 3.0]).is_none(), "the edge of a drop");
 }
 
+/// On a kink that is not parallel to an axis (a duration that reads two etas, or an occasion
+/// effect on it) every step along an axis climbs both sides, so only the walk sees the slope left
+/// along the kink; and at a large objective the look at the neighbours misses it on any kink.
+/// Both must still end at the minimum. On a sharply curved kink the walk runs out of steps: refused.
+/// Worst measured 1.9e-5 across and along the slanted kink, 4.8e-4 along the other at 500.
+/// Mutation: accept a point before the walk is asked -> each assertion.
+#[test]
+fn a_slope_left_along_a_kink_is_followed_or_refused() {
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    let slanted = |p: &[f64]| 10.0 * (p[0] + p[1]).abs() + 0.25 * (p[0] - p[1] - 6.0).powi(2);
+    let slanted_grad = |p: &[f64]| {
+        let (s, d) = (10.0 * sign(p[0] + p[1]), 0.5 * (p[0] - p[1] - 6.0));
+        vec![s + d, s - d]
+    };
+    for from in [[2.0, -2.0], [2.004, -2.0], [0.0, 0.0], [2.9, -2.9]] {
+        let at = kink_minimum(&slanted, &slanted_grad, &from).expect("a minimum on the kink");
+        let gap = [(at[0] - 3.0).abs(), (at[1] + 3.0).abs()];
+        eprintln!("slanted, from {from:?}: {gap:?}");
+        assert!(gap[0] < 1e-4 && gap[1] < 1e-4, "from {from:?}: {at:?}");
+    }
+    let raised = |p: &[f64]| 500.0 + valley(p);
+    let at = kink_minimum(&raised, &valley_grad, &[1e-9, 2.7]).expect("a minimum on the kink");
+    eprintln!("raised: {at:?}");
+    assert!((at[1] - 3.0).abs() < 5e-3, "{at:?}");
+    let curved = |p: &[f64]| 10.0 * (p[1] - 0.5 * p[0] * p[0]).abs() + 0.5 * (p[0] - 1.0).powi(2);
+    let curved_grad = |p: &[f64]| {
+        let s = 10.0 * sign(p[1] - 0.5 * p[0] * p[0]);
+        vec![-s * p[0] + p[0] - 1.0, s]
+    };
+    assert!(kink_minimum(&curved, &curved_grad, &[0.5, 0.125]).is_none(), "a curved kink");
+}
+
+/// Two equal kinks inside one bracket leave half of the gradient's change on the one the
+/// halvings end on. Mutation: `KINK_KEEPS` at 0.5 -> refused.
+#[test]
+fn two_kinks_close_together_still_hold_a_minimum() {
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    let twin = |p: &[f64]| 5.0 * (p[0].abs() + (p[0] - 4e-6).abs());
+    let twin_grad = |p: &[f64]| vec![5.0 * (sign(p[0]) + sign(p[0] - 4e-6))];
+    let at = kink_minimum(&twin, &twin_grad, &[1e-6]).expect("a minimum between the kinks");
+    assert!((-1e-9..4.001e-6).contains(&at[0]), "{at:?}");
+}
+
 /// Test 4 of `FallbackCertifier` on the valley, whose other tests one iteration cannot pass: it
 /// needs an objective that can have a kink, no solver noise floor, and an admissible end point.
-/// Mutations: each of the three conditions dropped -> its own assertion.
+/// The point it certifies is the one it found. And `certify_adopted` runs it on a refused point
+/// that is not the solve's own, under the same conditions.
+/// Mutations: each of the three conditions dropped -> its own assertion; the point not moved ->
+/// `the kink's minimum`; a condition of `certify_adopted` dropped -> its own assertion.
 #[test]
 fn the_kink_test_runs_only_on_an_exact_objective_that_can_have_one() {
-    let certified = |may_kink: bool, noisy: bool, limit: f64| {
-        let stall_at = |_: &[f64]| noisy;
-        let cert = super::FallbackCertifier {
-            grad: &valley_grad,
-            precond: None,
-            stop_precond: None,
-            stall_at: &stall_at,
-            may_kink,
-            n: 2,
-            max_iter: 1,
-            tol: 1e-8,
+    let from = vec![4e-3, 3.05];
+    let on_kink = |x: &[f64]| x[0].abs() < 1e-7 && (x[1] - 3.0).abs() < 1e-3;
+    // (certified, or for `certify_adopted` whether it ran, the end point); `adopted`: through `certify_adopted`, in place of `was`.
+    let run =
+        |may_kink: bool, noisy: bool, limit: f64, adopted: Option<(&[f64], super::InnerExit)>| {
+            let stall_at = |_: &[f64]| noisy;
+            let cert = super::FallbackCertifier {
+                grad: &valley_grad,
+                precond: None,
+                stop_precond: None,
+                stall_at: &stall_at,
+                may_kink,
+                n: 2,
+                max_iter: 1,
+                tol: 1e-8,
+            };
+            let mut x = from.clone();
+            let ok = match adopted {
+                Some((was, mut exit)) => {
+                    let ran = cert.certify_adopted(&valley, was, &mut x, &mut exit);
+                    assert!(!ran || exit.converged());
+                    ran
+                }
+                None => cert.certify_within(&valley, &mut x, &|p| p[1] > limit),
+            };
+            (ok, x)
         };
-        cert.certify_within(&valley, &mut vec![4e-3, 3.05], &|p| p[1] > limit)
-    };
-    assert!(certified(true, false, 0.0), "the kink's minimum");
-    assert!(!certified(false, false, 0.0), "no kink expected");
-    assert!(!certified(true, true, 0.0), "a noise floor");
-    assert!(!certified(true, false, 4.0), "not admissible");
+    let (ok, at) = run(true, false, 0.0, None);
+    assert!(ok && on_kink(&at), "the kink's minimum: {at:?}");
+    assert!(!run(false, false, 0.0, None).0, "no kink expected");
+    assert!(!run(true, true, 0.0, None).0, "a noise floor");
+    assert!(!run(true, false, 4.0, None).0, "not admissible");
+
+    let (other, refused) = ([1.0, 1.0], super::InnerExit::certified(false));
+    let (ok, at) = run(true, false, 0.0, Some((&other, refused)));
+    assert!(ok && on_kink(&at), "an adopted mode: {at:?}");
+    let untouched = [
+        ("no kink expected", run(false, false, 0.0, Some((&other, refused)))),
+        ("a noise floor", run(true, true, 0.0, Some((&other, refused)))),
+        ("the solve's own point", run(true, false, 0.0, Some((&from, refused)))),
+        (
+            "converged already",
+            run(true, false, 0.0, Some((&other, super::InnerExit::certified(true)))),
+        ),
+    ];
+    for (why, got) in untouched {
+        assert_eq!(got, (false, from.clone()), "adopted, {why}");
+    }
 }
 
 /// The objective can have a kink with an eta on the infusion's duration, on a flagged closed-form

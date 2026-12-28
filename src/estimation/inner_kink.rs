@@ -36,11 +36,15 @@ pub(super) const MAX_STALL_ESCAPES: usize = 25;
 const MAX_DOUBLINGS: usize = 17;
 /// A hull element this small contains zero for this purpose: the point is stationary.
 const HULL_STATIONARY: f64 = 1e-6;
-/// A neighbour lower than a point on a kink by more than this, relative to `1 + |f|`, means the
-/// point is no minimum ([`onto_kink`]): at `SAMPLE_RADIUS`, a slope of 1e-3.
+/// A neighbour lower than a point on a kink by more than this, relative to `1 + |f|`, means a
+/// maximum or saddle on the kink, or the edge of a drop ([`onto_kink`]). A slope left along the
+/// kink is for the walk to find.
 const KINK_FTOL: f64 = 1e-8;
 /// Halvings of the bracket around a kink: from `2·SAMPLE_RADIUS` to 2e-11 ([`onto_kink`]).
 const KINK_HALVINGS: usize = 20;
+/// How much of the gradient's change over the first bracket the last one still holds on a kink.
+/// A smooth change shrinks to 1e-6 of it; two equal kinks inside the bracket leave a half.
+const KINK_KEEPS: f64 = 0.1;
 /// The kick of a restart, in prior standard deviations. 0.25 is the smallest radius that found
 /// every second mode on the benchmark's clipped model; 0.5 and 1.0 found the same ones.
 const KICK_FRAC: f64 = 0.25;
@@ -264,22 +268,28 @@ fn descend_hull(
 /// estimated infusion, say, and the slope in the duration jumps from one sign to the other.
 /// Walks down from `x` against the hull's descent direction, first to the kink and then along
 /// it. Every step starts on the kink: one from beside it crosses the kink, and the walk creeps.
+/// Accepted where the walk finds nothing lower and no neighbour is.
+///
+/// Refused though a minimum: on a sharply curved kink, or a crossing of two, the walk can run
+/// out of steps; and a smooth coordinate so stiff that its gradient changes by more than the
+/// kink's jump within [`SAMPLE_RADIUS`] hides the kink.
 pub(super) fn kink_minimum(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64],
 ) -> Option<Vec<f64>> {
     let mut x = x.to_vec();
     for _ in 0..MAX_STALL_ESCAPES {
         let Around { mut hull, axis } = gradients_around(grad, &x, grad(&x))?;
+        let mut lowest = false;
         if let Some(kink) = onto_kink(obj, grad, &x, axis) {
-            if kink.lowest {
-                return Some(kink.at);
-            }
-            (x, hull) = (kink.at, min_norm_hull(&kink.sides));
+            (x, hull, lowest) = (kink.at, min_norm_hull(&kink.sides), kink.lowest);
         }
-        if l2(&hull) < HULL_STATIONARY {
-            return None;
+        let lower = (l2(&hull) >= HULL_STATIONARY)
+            .then(|| descend_hull(obj, &x, obj(&x), &hull).ok())
+            .flatten();
+        match lower {
+            Some((p, _)) => x = p,
+            None => return lowest.then_some(x),
         }
-        x = descend_hull(obj, &x, obj(&x), &hull).ok()?.0;
     }
     None
 }
@@ -316,7 +326,7 @@ fn onto_kink(
             lo = mid;
         }
     }
-    if !(distance(&lo.1, &hi.1) > 0.5 * jump) {
+    if !(distance(&lo.1, &hi.1) > KINK_KEEPS * jump) {
         return None;
     }
     let (f, at) = [0.0, lo.0, hi.0]
