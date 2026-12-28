@@ -617,7 +617,7 @@ pub fn mr_scope<'a>(
 /// Whether any route is in its flip-flop domain ([`route_flips`]) at these parameters. A
 /// compiled recording asks it of its own values, so that which engine it recorded is part
 /// of its guard: plans of the closed form and of the integration share a subject's cache
-/// entry, and each must serve only the points where [`mr_scope`] picks it (#99999). Every
+/// entry, and each must serve only the points where [`mr_scope`] picks it (#3745). Every
 /// route is asked, so one pattern of branches is one guard.
 pub(crate) fn routes_flip<T: PkNum>(spec: &OdeSpec, dp: &DispParams<T>, p: &[T]) -> bool {
     spec.input_rate.iter().fold(false, |any, f| route_flips(f, dp, p) | any)
@@ -2292,7 +2292,7 @@ pub mod tests {
     /// The closed form and the integration record different plans for one subject, chosen by
     /// the flip-flop test of the point. Each must serve only its own side of that test, or a
     /// point's predictions depend on which plan was recorded first — on several threads, on
-    /// the order subjects of one design reach the shared cache (#99999).
+    /// the order subjects of one design reach the shared cache (#3745).
     #[test]
     fn a_recorded_plan_serves_only_the_points_of_its_own_engine() {
         use crate::sens::ode_provider::adjoint::{plan_forward, MR_PLAN_OFF};

@@ -1408,7 +1408,7 @@ pub fn record_ode<T: VmNum>(
     {
         // [`mr_scope`](crate::pk::modified_release::mr_scope)'s test of the point, made on the
         // recording's values: whichever engine records below, the plan's guard holds only
-        // where a recording would pick the same one (#99999).
+        // where a recording would pick the same one (#3745).
         let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
         let params: Vec<T> =
             by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
