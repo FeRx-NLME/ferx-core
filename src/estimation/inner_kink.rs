@@ -20,7 +20,7 @@
 //!   in distance (0.01) and not reachable by any descent from the incumbent. A descent from a
 //!   small kick of each coordinate reaches it.
 
-use crate::types::{CompiledModel, InnerKick};
+use crate::types::{CompiledModel, InnerKick, Subject};
 
 /// The gradient norm above which a stall is examined. The objective-stall stop's noise floor on
 /// a smooth ODE objective is at most about 6e-3 (measured on a 40-subject fit); a kink's is
@@ -36,12 +36,11 @@ pub(super) const MAX_STALL_ESCAPES: usize = 25;
 const MAX_DOUBLINGS: usize = 17;
 /// A hull element this small contains zero for this purpose: the point is stationary.
 const HULL_STATIONARY: f64 = 1e-6;
-/// How far the gradients around a point must cancel for it to be a kink's minimum
-/// ([`kink_minimum`]).
-const KINK_CANCELS: f64 = 0.1;
-/// A step along the kink that gains less than this, relative to `1 + |f|`, ends the walk: closer
-/// than that the walk only creeps toward the kink, 1e-8 a step.
-const KINK_FTOL: f64 = 1e-7;
+/// A neighbour lower than a point on a kink by more than this, relative to `1 + |f|`, means the
+/// point is no minimum ([`onto_kink`]): at `SAMPLE_RADIUS`, a slope of 1e-3.
+const KINK_FTOL: f64 = 1e-8;
+/// Halvings of the bracket around a kink: from `2·SAMPLE_RADIUS` to 2e-11 ([`onto_kink`]).
+const KINK_HALVINGS: usize = 20;
 /// The kick of a restart, in prior standard deviations. 0.25 is the smallest radius that found
 /// every second mode on the benchmark's clipped model; 0.5 and 1.0 found the same ones.
 const KICK_FRAC: f64 = 0.25;
@@ -99,6 +98,13 @@ pub(super) fn kink_escape_allowed(model: &CompiledModel, analytic: bool, kick: b
 /// ended at −4831.005 instead of −4835.241, above the unkicked one.
 pub(super) fn kink_suspected(model: &CompiledModel, kick: bool) -> bool {
     kick || model.prediction_has_kink
+}
+
+/// Whether the individual objective of `subject` can have a kink: a random effect moves a dose
+/// time across an observation, or the model is flagged ([`kink_suspected`]). Test 4 of
+/// `FallbackCertifier` runs only there.
+pub(super) fn may_kink(model: &CompiledModel, subject: &Subject, kick: InnerKick) -> bool {
+    model.random_effect_moves_a_dose_time(subject) || kink_suspected(model, everywhere(kick))
 }
 
 /// The minimum-norm point of the convex hull of `gs` (Frank–Wolfe with an exact line search).
@@ -173,7 +179,7 @@ pub(super) fn stall_escape(
     if !(l2(&g0) >= STALL_GNORM) {
         return Stall::Clean;
     }
-    let Some(Around { hull, .. }) = gradients_around(grad, x, g0, SAMPLE_RADIUS) else {
+    let Some(Around { hull, .. }) = gradients_around(grad, x, g0) else {
         return Stall::Unchecked;
     };
     if l2(&hull) < HULL_STATIONARY {
@@ -196,36 +202,31 @@ pub(super) fn stall_escape(
     }
 }
 
-/// The gradients at a point and `±radius` along each axis.
+/// The gradients at a point and `±SAMPLE_RADIUS` along each axis.
 struct Around {
     /// The minimum-norm element of their convex hull.
     hull: Vec<f64>,
-    /// The largest norm among them.
-    largest: f64,
-    /// The largest distance of one from the point's own.
-    jump: f64,
+    /// The axis whose two samples differ most.
+    axis: usize,
 }
 
 /// `g0 = ∇f(x)` and the gradients around it; `None` where one is not finite.
-fn gradients_around(
-    grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], g0: Vec<f64>, radius: f64,
-) -> Option<Around> {
+fn gradients_around(grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], g0: Vec<f64>) -> Option<Around> {
     let mut gs = vec![g0];
     for k in 0..x.len() {
         for sgn in [1.0, -1.0] {
             let mut p = x.to_vec();
-            p[k] += sgn * radius;
+            p[k] += sgn * SAMPLE_RADIUS;
             gs.push(grad(&p));
         }
     }
     if gs.iter().flatten().any(|v| !v.is_finite()) {
         return None;
     }
-    let off = |g: &Vec<f64>| l2(&g.iter().zip(&gs[0]).map(|(a, b)| a - b).collect::<Vec<_>>());
+    let across = |k: usize| distance(&gs[2 * k + 1], &gs[2 * k + 2]);
     Some(Around {
         hull: min_norm_hull(&gs),
-        largest: gs.iter().map(|g| l2(g)).fold(0.0, f64::max), // nan-ok: checked above
-        jump: gs.iter().map(off).fold(0.0, f64::max),          // nan-ok: checked above
+        axis: (0..x.len()).max_by(|&a, &b| across(a).total_cmp(&across(b)))?,
     })
 }
 
@@ -258,42 +259,79 @@ fn descend_hull(
     Ok((at(best_t), best_f))
 }
 
-/// The minimum **on a kink** of `obj` that a search ended at or just short of, which no gradient
-/// or Newton test can certify (#3774): where a sample time meets the end of an estimated
-/// infusion, say, and the slope in the duration jumps from one sign to the other. Walks down from
-/// `x` against the hull's descent direction, first to the kink and then along it.
-///
-/// `Some` only where nothing lower than [`KINK_FTOL`] is left, the gradients around the point
-/// cancel to [`KINK_CANCELS`] of the largest, and they still differ as much at a tenth of the
-/// distance. Around a smooth mode or saddle they cancel too, but there the difference shrinks
-/// with the distance; those are for the other tests to judge.
+/// The minimum **on a kink** of `obj` that a search ended at or just short of, which a gradient
+/// or Newton test often cannot certify (#3774): where a sample time meets the end of an
+/// estimated infusion, say, and the slope in the duration jumps from one sign to the other.
+/// Walks down from `x` against the hull's descent direction, first to the kink and then along
+/// it. Every step starts on the kink: one from beside it crosses the kink, and the walk creeps.
 pub(super) fn kink_minimum(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64],
 ) -> Option<Vec<f64>> {
-    let (mut x, mut f) = (x.to_vec(), obj(x));
-    let mut settled = false;
+    let mut x = x.to_vec();
     for _ in 0..MAX_STALL_ESCAPES {
-        let g0 = grad(&x);
-        let Around { hull, largest, jump } = gradients_around(grad, &x, g0.clone(), SAMPLE_RADIUS)?;
-        let norm = l2(&hull);
-        let on_kink = norm <= KINK_CANCELS * largest;
-        let next = match on_kink && (settled || norm < HULL_STATIONARY) {
-            true => Err(false),
-            false => descend_hull(obj, &x, f, &hull),
-        };
-        match next {
-            Ok((p, fp)) => {
-                settled = f - fp <= KINK_FTOL * (1.0 + fp.abs());
-                (x, f) = (p, fp);
+        let Around { mut hull, axis } = gradients_around(grad, &x, grad(&x))?;
+        if let Some(kink) = onto_kink(obj, grad, &x, axis) {
+            if kink.lowest {
+                return Some(kink.at);
             }
-            Err(blocked) => {
-                let nearer = gradients_around(grad, &x, g0, 0.1 * SAMPLE_RADIUS)?;
-                let kink = on_kink && nearer.jump > 0.5 * jump;
-                return (kink && !blocked && f.is_finite()).then_some(x);
-            }
+            (x, hull) = (kink.at, min_norm_hull(&kink.sides));
         }
+        if l2(&hull) < HULL_STATIONARY {
+            return None;
+        }
+        x = descend_hull(obj, &x, obj(&x), &hull).ok()?.0;
     }
     None
+}
+
+/// A point on a kink.
+struct OnKink {
+    at: Vec<f64>,
+    /// The gradients on its two sides.
+    sides: [Vec<f64>; 2],
+    /// No point at `±SAMPLE_RADIUS` along an axis is lower.
+    lowest: bool,
+}
+
+/// The point on the kink that lies within [`SAMPLE_RADIUS`] of `x` along `axis`. The bracket is
+/// halved toward the larger change of the gradient; `None` where the change shrinks with it, as
+/// around a smooth mode or saddle, which are for the other tests to judge. A saddle that is
+/// smooth along the kink reads as a minimum on its ridge, where the slope along the kink is zero.
+fn onto_kink(
+    obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], axis: usize,
+) -> Option<OnKink> {
+    let moved = |from: &[f64], k: usize, t: f64| {
+        let mut p = from.to_vec();
+        p[k] += t;
+        p
+    };
+    let side = |t: f64| (t, grad(&moved(x, axis, t)));
+    let (mut lo, mut hi) = (side(-SAMPLE_RADIUS), side(SAMPLE_RADIUS));
+    let jump = distance(&lo.1, &hi.1);
+    for _ in 0..KINK_HALVINGS {
+        let mid = side(0.5 * (lo.0 + hi.0));
+        if distance(&lo.1, &mid.1) > distance(&mid.1, &hi.1) {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    if !(distance(&lo.1, &hi.1) > 0.5 * jump) {
+        return None;
+    }
+    let (f, at) = [0.0, lo.0, hi.0]
+        .map(|t| moved(x, axis, t))
+        .into_iter()
+        .map(|p| (obj(&p), p))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let floor = f - KINK_FTOL * (1.0 + f.abs());
+    let lowest = (0..x.len())
+        .all(|k| [SAMPLE_RADIUS, -SAMPLE_RADIUS].iter().all(|&t| obj(&moved(&at, k, t)) >= floor));
+    Some(OnKink { at, sides: [lo.1, hi.1], lowest })
+}
+
+fn distance(a: &[f64], b: &[f64]) -> f64 {
+    l2(&a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<_>>())
 }
 
 fn l2(v: &[f64]) -> f64 {
