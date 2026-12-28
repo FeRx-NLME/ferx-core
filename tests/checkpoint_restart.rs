@@ -155,6 +155,42 @@ fn hash_mismatch_starts_fresh() {
     checkpoint::remove(&path);
 }
 
+/// #3768: a file written before it can hold a moved `FIX` value. It is refused with the
+/// parameter's name, for a θ and for an ω; a file that holds the model's values is resumed.
+#[test]
+fn a_checkpoint_with_a_moved_fixed_value_is_refused() {
+    let _guard = fit_guard();
+    let src = MODEL_SRC
+        .replace("TVKA(1.0, 0.01, 50.0)", "TVKA(1.0, 0.01, 50.0, FIX)")
+        .replace("ETA_KA ~ 0.20", "ETA_KA ~ 0.20 FIX");
+    let model = parse_model_string(&src).expect("model parses");
+    let (_, pop) = load_model_and_pop();
+    let path = tmp_path("moved_fix");
+    let names = coordinate_names(&model.default_params);
+    let omega_ka = names.iter().position(|n| n.contains("ETA_KA")).expect("ω(KA) coordinate");
+    let mut opts = base_opts(&path);
+    opts.outer_maxiter = 0;
+
+    // Coordinate 2 is TVKA. A move far below the tolerance stands for optimizer round-off.
+    for (moved, by, resumed) in [(2, 1e-12, true), (2, -0.11, false), (omega_ka, -0.15, false)] {
+        let mut cp = checkpoint_with_tvcl(&model, 0.25);
+        cp.packed[moved] += by;
+        checkpoint::save_atomic(&path, &cp).unwrap();
+        let result = fit(&model, &pop, &model.default_params, &opts).expect("fit runs");
+
+        let tvcl = if resumed { 0.25 } else { 0.13 };
+        let case = format!("{} moved by {by}: {:?}", names[moved], result.warnings);
+        assert!((result.theta[0] - tvcl).abs() < 1e-6, "TVCL {}, {case}", result.theta[0]);
+        assert!((result.theta[2] - 1.0).abs() < 1e-11, "TVKA {}, {case}", result.theta[2]);
+        assert!((result.omega[(2, 2)] - 0.20).abs() < 1e-11, "ω {}, {case}", result.omega[(2, 2)]);
+        let said = |text: &str| result.warnings.iter().any(|w| w.contains(text));
+        assert_eq!(said("Resuming from checkpoint"), resumed, "{case}");
+        let refusal = format!("another value for the `FIX` parameter {} than", names[moved]);
+        assert_eq!(said(&refusal), !resumed, "{case}");
+    }
+    checkpoint::remove(&path);
+}
+
 #[test]
 fn disabled_ignores_existing_checkpoint() {
     let _guard = fit_guard();

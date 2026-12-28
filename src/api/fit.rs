@@ -2340,8 +2340,8 @@ fn fit_inner(
                 // magnitude *as well* makes a false positive need a `>= GUARD_PENALTY_BASE`
                 // objective **and** the box centre in every coordinate at once; `>=` rather
                 // than `<` so a `NaN` ofv does not satisfy it.
-                let packed_bounds =
-                    crate::estimation::parameterization::pack_with_bounds(init_params).bounds;
+                let start = crate::estimation::parameterization::pack_with_bounds(init_params);
+                let packed_bounds = &start.bounds;
                 let at_box_centre = cp.packed.len() == packed_bounds.lower.len()
                     && cp.packed.iter().enumerate().all(|(i, &x)| {
                         let c = (packed_bounds.lower[i] + packed_bounds.upper[i]) / 2.0;
@@ -2349,7 +2349,15 @@ fn fit_inner(
                     });
                 let objective_ok = !(at_box_centre
                     && cp.ofv >= crate::estimation::outer_optimizer::GUARD_PENALTY_BASE);
-                if hashes_ok && layout_ok && objective_ok {
+                // #3768: a build before it could move a `FIX` value, and the file then holds
+                // the moved one. Its free estimates and finished stages belong to that other
+                // model, so the file is refused, not patched. 1e-6 as above: a held value
+                // differs from the model's by the round-off of the optimizer's scaling only.
+                let moved_fix = (0..start.packed.len()).filter(|_| layout_ok).find(|&i| {
+                    let (x, held) = (cp.packed[i], start.packed[i]);
+                    start.fixed[i] && !((x - held).abs() <= 1e-6 * (1.0 + held.abs()))
+                });
+                if hashes_ok && layout_ok && objective_ok && moved_fix.is_none() {
                     stage_params =
                         crate::estimation::parameterization::unpack_params(&cp.packed, init_params);
                     start_stage = cp.stage_idx;
@@ -2390,6 +2398,12 @@ fn fit_inner(
                         "it holds the EBE guard's rejection penalty at the midpoint of \
                          the parameter bounds, so the run that wrote it had no feasible \
                          evaluation; the file is kept but not resumed from"
+                    } else if let Some(i) = moved_fix.filter(|_| hashes_ok) {
+                        &format!(
+                            "it holds another value for the `FIX` parameter {} than the model, \
+                             as a run of an earlier ferx version could write",
+                            coord_names[i]
+                        )
                     } else {
                         "its model/data integrity hashes are unavailable"
                     };

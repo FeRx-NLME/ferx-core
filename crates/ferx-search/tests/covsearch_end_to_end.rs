@@ -259,7 +259,7 @@ fn a_search_with_retries_reports_the_fixed_theta_of_its_final_model() {
     for (name, value) in [("TVV2", 80.0), ("TVKA", 1.0)] {
         let i = final_fit.theta_names.iter().position(|n| n == name).unwrap();
         assert!(final_fit.theta_fixed[i]);
-        // Relative 1e-14: packing goes through a log, so the value may be an ulp or two off.
+        // Packing goes through a log: 3.3e-16 measured, so 1e-14 leaves a factor of 30.
         let holds = |theta: &[f64]| (theta[i] / value - 1.0).abs() < 1e-14;
         assert!(holds(&final_fit.theta), "{name}: {:?}", final_fit.theta);
         for s in &final_fit.starts {
@@ -275,8 +275,10 @@ fn a_search_with_retries_reports_the_fixed_theta_of_its_final_model() {
     let refit =
         fit(&parsed.model, &base.prepared.population, &parsed.model.default_params, &options)
             .expect("refit of final.ferx");
+    // Measured: 0. The file prints its initials to 15 digits, hence not bit equality; the
+    // moved values were 517.7 off.
     assert!(
-        (refit.ofv - result.final_ofv).abs() < 1e-6,
+        (refit.ofv - result.final_ofv).abs() < 1e-8,
         "final.ferx scores {} and the search reported {}",
         refit.ofv,
         result.final_ofv

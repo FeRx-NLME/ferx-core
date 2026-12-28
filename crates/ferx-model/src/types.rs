@@ -11471,7 +11471,7 @@ pub struct FitOptions {
     /// initials; starts 1..n are perturbed by `start_sigma`.
     pub n_starts: usize,
     /// Perturbation size for starts 1..n: log-packed θ × `exp(N(0, start_sigma))`,
-    /// identity-packed θ + `start_sigma * N(0,1)`. Default `0.3`.
+    /// identity-packed θ + `start_sigma * N(0,1)`; a `FIX` θ keeps its value. Default `0.3`.
     pub start_sigma: f64,
     /// RNG seed for the multi-start perturbations (independent of `saem_seed`); `None` → 42.
     pub multi_start_seed: Option<u64>,

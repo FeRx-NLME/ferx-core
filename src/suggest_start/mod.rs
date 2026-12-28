@@ -42,7 +42,7 @@ use sweep::{sweep_slots, sweep_slots_ebe, sweep_unwritten_thetas, sweep_unwritte
 #[derive(Debug, Clone)]
 pub struct SuggestedStart {
     /// Clone of `model.default_params` with non-fixed thetas overwritten by NCA
-    /// estimates and, for the CL eta, omega updated from inter-subject variability.
+    /// estimates and, for the CL eta, a non-fixed omega updated from inter-subject variability.
     pub params: ModelParameters,
     /// Per-theta (and per-omega) notes about what was and wasn't estimated.
     pub warnings: Vec<String>,

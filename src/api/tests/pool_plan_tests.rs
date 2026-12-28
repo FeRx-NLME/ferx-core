@@ -384,7 +384,7 @@ fn a_multi_start_fit_reports_the_fixed_theta_of_the_model() {
     opts.n_starts = 4;
 
     let result = fit(&model, &population(), init, &opts).expect("fit");
-    // Packing goes through a log, so the reported value may be an ulp or two off.
+    // Packing goes through a log: 2.2e-16 measured, so 1e-14 leaves a factor of 45.
     let is_declared = |v: f64| (v / init.theta[1] - 1.0).abs() < 1e-14;
     assert_eq!(result.theta_fixed, init.theta_fixed);
     assert!(is_declared(result.theta[1]), "{:?} against {:?}", result.theta, init.theta);
