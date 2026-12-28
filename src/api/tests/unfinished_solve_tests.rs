@@ -689,6 +689,33 @@ fn foce_beside_an_event_or_a_density_rejects_the_subject_too() {
     }
 }
 
+/// The advice goes by the stages that ran, each with its own interaction flag, not by the last
+/// one, which FOCEI is here. Mutation: the flag of the last stage read for every stage.
+#[test]
+fn focei_is_advised_after_a_chain_with_a_stage_that_needs_the_solve_at_eta_zero() {
+    use EstimationMethod::{Foce, FoceGn, FoceI};
+    let model = stiff_at_zero(false, PROP, SHORT);
+    let pop = population_with_a_bad_subject();
+    for (first, interaction, advised) in
+        [(FoceGn, false, true), (FoceGn, true, false), (Foce, true, true), (FoceI, false, false)]
+    {
+        let opts = FitOptions {
+            method: FoceI,
+            methods: vec![first, FoceI],
+            interaction,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_ofv_check: false,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_max_steps: SHORT,
+            threads: Some(2),
+            ..Default::default()
+        };
+        let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
+        assert_eq!(advises_focei(&r), Some(advised), "{first:?} {interaction}: {:?}", r.warnings);
+    }
+}
+
 /// FOCE with an additive error holds no variance at `η = 0`, so its unfinished solves (here those
 /// of PRED) are no reason to name FOCEI. Mutation: the advice given to every FOCE fit.
 #[test]
