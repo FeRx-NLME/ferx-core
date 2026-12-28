@@ -114,7 +114,9 @@ pub fn pin_ode_abstol(model: &CompiledModel, population: &Population, options: &
 /// - `Some(Some(record))`: its six ODE fields, through [`ScoringSettings::ode_options`].
 /// - `Some(None)`, a fit that records none (#3579): the default options with the `ode_abstol`
 ///   `fit()` would pick for `population` (`scaled_ode_abstol`). A model whose file sets
-///   `ode_abstol` keeps its own. This approximates the fit's tolerance: `population` is the one
+///   `ode_abstol` keeps its own. The fit's method is not known here, so a Laplace fit's
+///   tighter start (`base_abstol`) is not applied. This approximates the fit's tolerance:
+///   `population` is the one
 ///   being run, not the fit's data, so the two agree only when the same quantity sets both
 ///   scales. A design without DV takes its scale from the smallest dose, where the fit's data
 ///   usually took it from max|DV|, so in the same units it can come out looser. Today such a
