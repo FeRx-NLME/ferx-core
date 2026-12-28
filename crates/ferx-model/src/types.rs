@@ -4254,6 +4254,11 @@ impl RuvMagnitude {
         self.per_endpoint.get(&spec.obs_key(subject, j))
     }
 
+    /// [`Self::reads_prediction`] for the rows of endpoint `key` alone.
+    pub(crate) fn key_reads_prediction(&self, key: usize) -> bool {
+        self.fns_for_key(key).1.iter().any(|p| p.is_some())
+    }
+
     /// The per-sigma programs endpoint `key` reads: its own when the block has an
     /// entry for it, else the single-endpoint tables.
     fn fns_for_key(&self, key: usize) -> (&[Option<RuvMagFn>], &[Option<PredMagnitude>]) {

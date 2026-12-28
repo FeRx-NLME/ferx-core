@@ -9200,8 +9200,7 @@ fn solve_failed(ebe: &EbeResult) -> bool {
 /// prediction for `η = 0`, and that solve did not finish
 /// ([`variance_preds_missing`](crate::stats::likelihood::variance_preds_missing)). It is what a
 /// search ends on whose individual solve fails everywhere: the start, unconverged, with no `H`.
-/// The `NaN` `H` keeps a marginal that does not read the population prediction (FOCE beside a
-/// non-Gaussian endpoint) from scoring the start as if it were a mode.
+/// The marginals make the same check, so none scores this start as if it were a mode.
 fn undefined_ebe(
     model: &CompiledModel, subject: &Subject, eta: &[f64], kappas: Vec<DVector<f64>>,
 ) -> EbeResult {

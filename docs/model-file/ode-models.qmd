@@ -899,7 +899,8 @@ What a failed solve does:
   node or draw whose solve fails has weight zero.
   FOCE without interaction also needs the solve at $\eta = 0$ when the residual error depends on the
   prediction, because it holds the residual variance there. If that solve fails, the subject is
-  rejected even where its individual solve finishes. FOCEI does not need it.
+  rejected even where its individual solve finishes. FOCEI does not need it, so
+  `method = focei` is a way out where more steps do not help; a looser `ode_reltol` is another.
 - **At the starting values** nothing can be scored. The fit ends with `converged: false` and
   `W_NONFINITE_OBJECTIVE`, or `W_NO_FEASIBLE_EVAL`, and without standard errors.
 - **At the final estimates**, in `predict()` and in `simulate()`, the rows are `NaN` and

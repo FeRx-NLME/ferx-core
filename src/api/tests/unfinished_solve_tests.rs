@@ -363,8 +363,12 @@ fn a_simulation_whose_solve_did_not_finish_is_not_fitted() {
 /// `BAD = 1`. The other states do not read it, so a budget that lets it finish gives the
 /// prediction the short budget misses.
 fn stiff_at_zero(kappa: bool, error: &str, max_steps: usize) -> CompiledModel {
+    parse_model_string(&stiff_at_zero_text(kappa, error, max_steps)).expect("parse")
+}
+
+fn stiff_at_zero_text(kappa: bool, error: &str, max_steps: usize) -> String {
     let (line, k) = if kappa { ("kappa KAPPA_V ~ 0.02", " + KAPPA_V") } else { ("", "") };
-    parse_model_string(&format!(
+    format!(
         "[parameters]\n  theta TVVM(20.0, 0.1, 500.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
          omega ETA_VM ~ 0.09\n  omega ETA_V ~ 0.04\n  {line}\n  sigma S ~ 0.04\n\
          [individual_parameters]\n  VM = TVVM * exp(ETA_VM)\n  V = TVV * exp(ETA_V{k})\n  \
@@ -374,8 +378,7 @@ fn stiff_at_zero(kappa: bool, error: &str, max_steps: usize) -> CompiledModel {
          d/dt(fast) = -KF * (fast - 1)\n\
          [scaling]\n  y = central / V\n[error_model]\n  {error}\n[covariates]\n  BAD continuous\n\
          [fit_options]\n  ode_method = rk45\n  ode_max_steps = {max_steps}\n"
-    ))
-    .expect("parse")
+    )
 }
 
 /// [`population`] with `BAD = 1` on subject 2 alone, whose first sample after each dose is
@@ -397,6 +400,21 @@ fn population_with_a_bad_subject() -> Population {
 const BAD: usize = 2;
 const SHORT: usize = 100;
 const LONG: usize = 10_000;
+
+/// The FOCE-family marginal of `s` at `(η, H, κ)`, stacked where the model has IOV.
+fn marginal(
+    m: &CompiledModel, s: &Subject, p: &ModelParameters,
+    at: (&DVector<f64>, &DMatrix<f64>, &[DVector<f64>]), interaction: bool,
+) -> f64 {
+    use crate::stats::likelihood::{foce_subject_nll, foce_subject_nll_iov};
+    let ((eta, h, kappas), sigma) = (at, &p.sigma.values);
+    match &p.omega_iov {
+        Some(o) => {
+            foce_subject_nll_iov(m, s, &p.theta, eta, h, &p.omega, sigma, interaction, kappas, o)
+        }
+        None => foce_subject_nll(m, s, &p.theta, eta, h, &p.omega, sigma, &[], interaction),
+    }
+}
 
 /// FOCE holds the residual variance at the prediction for `η = 0`. Where that solve does not
 /// finish, a subject whose individual solve does has no objective: not in the marginal, not in
@@ -420,30 +438,8 @@ fn foce_rejects_a_subject_whose_solve_at_eta_zero_does_not_finish() {
         let solve = |m: &CompiledModel, init: Option<&[f64]>| {
             find_ebe_with_variance(m, s, p, 200, 1e-6, init, None, 0, EbeVariance::Population)
         };
-        let nll = |m: &CompiledModel, e: &EbeResult, interaction: bool| match &p.omega_iov {
-            Some(o) => lik::foce_subject_nll_iov(
-                m,
-                s,
-                &p.theta,
-                &e.eta,
-                &e.h_matrix,
-                &p.omega,
-                &p.sigma.values,
-                interaction,
-                &e.kappas,
-                o,
-            ),
-            None => lik::foce_subject_nll(
-                m,
-                s,
-                &p.theta,
-                &e.eta,
-                &e.h_matrix,
-                &p.omega,
-                &p.sigma.values,
-                &[],
-                interaction,
-            ),
+        let nll = |m: &CompiledModel, e: &EbeResult, interaction: bool| {
+            marginal(m, s, p, (&e.eta, &e.h_matrix, &e.kappas), interaction)
         };
         let mode = solve(&long, Some(&[0.0, -0.3]));
         assert!(mode.converged && mode.eta[1].abs() > 0.1, "{kappa}: {:?}", mode.eta);
@@ -536,7 +532,8 @@ fn a_fit_names_the_subject_foce_cannot_score() {
 }
 
 /// Only a row scored with a variance that reads the missing prediction rejects its subject.
-/// Mutations: any `NaN` taken (the additive endpoint), the magnitude's arm dropped.
+/// Mutations: any `NaN` taken (the additive endpoint), the magnitude's arm dropped, and that arm
+/// asked of the model instead of the row's endpoint.
 #[test]
 fn a_missing_prediction_counts_only_where_a_variance_reads_it() {
     use crate::stats::likelihood::variance_preds_missing as missing;
@@ -547,16 +544,21 @@ fn a_missing_prediction_counts_only_where_a_variance_reads_it() {
         f[j] = f64::NAN;
         f
     };
-    let two = parse_model_string(
-        "[parameters]\n  theta TVCL(1.0, 0.1, 10.0)\n  omega ETA_CL ~ 0.09\n  sigma P ~ 0.04\n  \
-         sigma A ~ 0.04\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n\
-         [structural_model]\n  ode(states=[a, b])\n[odes]\n  d/dt(a) = -CL * a\n  \
-         d/dt(b) = CL * a\n[scaling]\n  y[CMT=1] = a\n  y[CMT=2] = b\n\
-         [error_model]\n  CMT=1: DV ~ proportional(P)\n  CMT=2: DV ~ additive(A)\n",
-    )
-    .expect("parse");
-    assert!(two.has_f_dependent_variance());
-    assert!(missing(&two, &s, Some(&at(3))) && !missing(&two, &s, Some(&at(4))));
+    let endpoints = |first: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.1, 10.0)\n  omega ETA_CL ~ 0.09\n  \
+             sigma P ~ 0.04\n  sigma A ~ 0.04\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL)\n[structural_model]\n  ode(states=[a, b])\n[odes]\n  \
+             d/dt(a) = -CL * a\n  d/dt(b) = CL * a\n[scaling]\n  y[CMT=1] = a\n  \
+             y[CMT=2] = b\n[error_model]\n  CMT=1: DV ~ {first}\n  CMT=2: DV ~ additive(A)\n"
+        ))
+        .expect("parse")
+    };
+    let two = endpoints("proportional(P)");
+    for m in [&two, &endpoints("additive(P * exp(0.1 * IPRED))")] {
+        assert!(m.has_f_dependent_variance());
+        assert!(missing(m, &s, Some(&at(3))) && !missing(m, &s, Some(&at(4))));
+    }
     assert!(!missing(&two, &s, Some(&[1.0; 5])) && !missing(&two, &s, None));
     // An additive error whose magnitude reads the prediction.
     let magnitude = |m: &str| model("central / V", &format!("DV ~ additive(S{m})"), "", V, 100);
@@ -583,8 +585,9 @@ fn a_missing_prediction_on_an_event_row_does_not_count() {
 
 /// One-node Laplace scores the conditional variance, so it has an objective where the solve at
 /// `η = 0` alone fails, but without interaction its CWRES take `R` at that prediction. They are
-/// missing for that subject, not standardised by a variance of 1e-12. Mutation: the check in
-/// `compute_subject_results`.
+/// missing for that subject, not standardised by a variance of 1e-12. Under M3 a censored row has
+/// no CWRES and takes no part in the others', so those stay where only its prediction is missing.
+/// Mutations: the check in `compute_subject_results`, its censored rows left in.
 #[test]
 fn a_scored_subject_without_a_population_prediction_has_no_cwres() {
     let pop = population_with_a_bad_subject();
@@ -607,6 +610,69 @@ fn a_scored_subject_without_a_population_prediction_has_no_cwres() {
             assert!(s.ipred.iter().chain(&s.iwres).all(|v| v.is_finite()), "{i}");
             let has = finishes || i != BAD;
             assert!(s.cwres.iter().all(|c| c.is_finite() == has), "{i}: {:?}", s.cwres);
+        }
+
+        // The rows the solve at η = 0 misses, censored.
+        let mut m3 = stiff_at_zero(false, PROP, max_steps);
+        m3.bloq_method = crate::types::BloqMethod::M3;
+        let (mut pop, theta) = (pop.clone(), &m3.default_params.theta);
+        let short = stiff_at_zero(false, PROP, SHORT);
+        let f0 = crate::stats::likelihood::population_variance_preds(
+            &short,
+            &pop.subjects[BAD],
+            theta,
+            2,
+        );
+        let cens: Vec<i8> = f0.expect("read").iter().map(|f| i8::from(f.is_nan())).collect();
+        assert!(cens.contains(&0) && cens.contains(&1), "{cens:?}");
+        pop.subjects[BAD].cens = cens.clone();
+        let opts = FitOptions { bloq_method: Some(crate::types::BloqMethod::M3), ..opts };
+        let r = fit(&m3, &pop, &m3.default_params, &opts).expect("evaluates");
+        assert!(ofv_is_valid(r.ofv), "{}", r.ofv);
+        for (c, z) in cens.iter().zip(&r.subjects[BAD].cwres) {
+            assert_eq!(z.is_finite(), *c == 0, "{cens:?} {:?}", r.subjects[BAD].cwres);
+        }
+    }
+}
+
+/// The marginals FOCE takes beside an event or under a density read no population prediction, yet
+/// their mode comes from the search that holds the variance there. With every concentration below
+/// the limit nothing else in them is undefined, so they scored the start of a search that never
+/// ran. They reject the subject too, with and without IOV. Mutation: the check moved back below
+/// either branch of either marginal.
+#[cfg(feature = "survival")]
+#[test]
+fn foce_beside_an_event_or_a_density_rejects_the_subject_too() {
+    use crate::stats::likelihood as lik;
+    use crate::types::{BloqMethod, EventType, ObsRecord};
+    let mut s = population_with_a_bad_subject().subjects.swap_remove(BAD);
+    s.cens = vec![1; 5];
+    let eta = DVector::from_vec(vec![0.0, -0.3]);
+    for kappa in [false, true] {
+        let kappas = vec![DVector::zeros(1); if kappa { 2 } else { 0 }];
+        for event in [true, false] {
+            let mut s = s.clone();
+            if event {
+                let (time, event_type) = (47.0, EventType::Exact);
+                s.obs_records =
+                    vec![ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 3 }];
+            }
+            let at = |max_steps: usize, interaction: bool| {
+                let src = stiff_at_zero_text(kappa, PROP, max_steps);
+                let src = if event {
+                    src + "[event_model]\n  cmt = 3\n  family = exponential\n  scale = 0.01\n"
+                } else {
+                    src.replace("omega ETA_VM ~ 0.09", "omega ETA_VM ~ 0.09 density logistic")
+                };
+                let mut m = parse_model_string(&src).expect("parse");
+                m.bloq_method = BloqMethod::M3;
+                let h = DMatrix::zeros(5, 2);
+                marginal(&m, &s, &m.default_params, (&eta, &h, &kappas), interaction)
+            };
+            let what = format!("kappa {kappa}, event {event}");
+            assert!(lik::is_usable_subject_nll(at(LONG, false)), "{what}");
+            assert!(lik::is_usable_subject_nll(at(SHORT, true)), "{what}");
+            assert_eq!(at(SHORT, false), lik::SUBJECT_SENTINEL_NLL, "{what}");
         }
     }
 }
