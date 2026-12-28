@@ -313,6 +313,31 @@ fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
     v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
 }
 
+/// Which doses an `SS=1` record cancels here (#3762): the `ADDL` doses, due after its
+/// `TIME`, of every dose row before it in `(TIME, file order)`. As in NONMEM, the record
+/// decides, never a lagged arrival, and the compartment does not matter
+/// (`nonmem_anchor/addl_ss1`). An explicit dose, or an implied one due earlier or at that
+/// `TIME`, is kept: the engines cancel it at the record (`dosing::ss_reset_live`), and a
+/// record listed before a co-timed `SS=1` row still sees it. An `SS=1` row without an `II`
+/// is an ordinary dose there, so it cancels nothing here. The three slices are parallel, in
+/// file order, each train behind its own row.
+fn cancelled_by_steady_state(doses: &[DoseEvent], rec: &[usize], implied: &[bool]) -> Vec<bool> {
+    let ss: Vec<usize> = (0..doses.len()).filter(|&s| doses[s].ss && doses[s].ii > 0.0).collect();
+    let mut head = 0;
+    (0..doses.len())
+        .map(|i| {
+            if !implied[i] {
+                head = i;
+                return false;
+            }
+            ss.iter().any(|&s| {
+                (doses[head].time, rec[head]) < (doses[s].time, rec[s])
+                    && doses[s].time < doses[i].time
+            })
+        })
+        .collect()
+}
+
 /// True when a CSV cell represents a missing value (blank / `.` / `NA` / `NaN`).
 /// NONMEM convention uses `.` for missing.
 fn is_missing_cell(s: &str) -> bool {
@@ -3555,8 +3580,8 @@ fn parse_subject(
     );
 
     // Sort doses by time, keeping dose_occasions and dose_covariates in sync.
-    let n_doses = doses.len();
-    let mut perm: Vec<usize> = (0..n_doses).collect();
+    let cancelled = cancelled_by_steady_state(&doses, &dose_rec, &dose_implied);
+    let mut perm: Vec<usize> = (0..doses.len()).filter(|&i| !cancelled[i]).collect();
     perm.cold_sort_by(&|&a, &b| doses[a].time.partial_cmp(&doses[b].time).unwrap());
     let mut sorted_doses: Vec<DoseEvent> = perm.iter().map(|&i| doses[i].clone()).collect();
     let sorted_dose_rec: Vec<usize> = perm.iter().map(|&i| dose_rec[i]).collect();

@@ -2121,6 +2121,66 @@ fn test_a_reset_on_an_implied_dose_cancels_it() {
     assert_eq!(dose_times(&s), vec![0.0, 12.0, 30.5]);
 }
 
+/// #3762: an `SS=1` row cancels the `ADDL` doses due after its `TIME` of every row before
+/// it, whatever the compartment and lag (`nonmem_anchor/addl_ss1`); all else stays. One due
+/// at that `TIME` stays ahead of the `SS=1` dose, for a record listed between the two.
+/// Rows are `TIME,AMT,CMT,II,SS,ADDL`, in file order.
+#[test]
+fn test_a_steady_state_row_cancels_the_addl_doses_still_due() {
+    let train = "0,1000,2,24,0,4";
+    #[rustfmt::skip]
+    let cases: &[(&str, &[&str], &[(f64, f64)])] = &[
+        ("inside a train", &[train, "30,100,2,12,1,0"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (30.0, 100.0)]),
+        ("on an implied dose", &[train, "48,100,2,12,1,0"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (48.0, 1000.0), (48.0, 100.0)]),
+        ("into the other compartment", &[train, "30,100,1,12,1,0"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (30.0, 100.0)]),
+        ("an SS train; the later SS row keeps its own", &["0,1000,2,24,1,4", "30,100,2,12,1,2"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (30.0, 100.0), (42.0, 100.0), (54.0, 100.0)]),
+        ("two trains, whose doses interleave", &["0,1000,2,24,0,2", "6,500,1,24,0,2", "30,100,2,12,1,0"],
+            &[(0.0, 1000.0), (6.0, 500.0), (24.0, 1000.0), (30.0, 500.0), (30.0, 100.0)]),
+        ("tied train row before it", &["30,1000,2,24,0,1", "30,100,2,12,1,0"],
+            &[(30.0, 1000.0), (30.0, 100.0)]),
+        ("tied train row after it", &["30,100,2,12,1,0", "30,1000,2,24,0,1"],
+            &[(30.0, 100.0), (30.0, 1000.0), (54.0, 1000.0)]),
+        ("a later train", &["30,100,2,12,1,0", "35,1000,2,24,0,1"],
+            &[(30.0, 100.0), (35.0, 1000.0), (59.0, 1000.0)]),
+        ("a later train written first (NONMEM refuses the file)", &["35,1000,2,24,0,1", "30,100,2,12,1,0"],
+            &[(30.0, 100.0), (35.0, 1000.0), (59.0, 1000.0)]),
+        ("no SS", &["0,1000,2,24,0,2", "30,100,2,12,0,0"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (30.0, 100.0), (48.0, 1000.0)]),
+        ("SS without II is an ordinary dose", &["0,1000,2,24,0,2", "30,100,2,0,1,0"],
+            &[(0.0, 1000.0), (24.0, 1000.0), (30.0, 100.0), (48.0, 1000.0)]),
+    ];
+    for (label, rows, want) in cases {
+        let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,II,SS,ADDL,X,OCC\n");
+        for row in *rows {
+            let c: Vec<&str> = row.split(',').collect();
+            // X and OCC tag the dose row, so a snapshot out of step with its dose shows.
+            let occ = if c[1] == "100" { 2 } else { 1 };
+            csv += &format!(
+                "1,{},.,1,{},{},1,{},{},{},{occ},{occ}\n",
+                c[0], c[1], c[2], c[3], c[4], c[5]
+            );
+        }
+        csv += "1,200,1,0,.,2,0,0,0,0,9,9\n";
+        let f = write_csv(&csv);
+        let s = read_nonmem_csv(f.path(), None, Some("OCC")).unwrap().subjects.remove(0);
+        let got: Vec<(f64, f64)> = s.doses.iter().map(|d| (d.time, d.amt)).collect();
+        assert_eq!(got, *want, "{label}");
+        assert_eq!((s.dose_covariates.len(), s.dose_occasions.len()), (got.len(), got.len()));
+        for (k, d) in s.doses.iter().enumerate().filter(|(_, d)| d.implied.is_none()) {
+            let occ = if d.amt == 100.0 { 2 } else { 1 };
+            assert_eq!(
+                (s.dose_covariates[k]["X"], s.dose_occasions[k]),
+                (occ as f64, occ),
+                "{label}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_a_reset_prunes_each_cancelled_doses_covariates_and_occasion_with_it() {
     // #1609: a q12h train from 0 at X = 1, OCC = 1, then a record dose at 13 at X = 5,
