@@ -926,9 +926,12 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
     let doses = [(0.0, 0.0), (50.0, 0.0), (0.0, 3.0), (50.0, 3.0), (50.0, 1.5)];
     // The first dose's own lag: past 0, a steady state is set at its record and the second dose
     // arrives there at once.
-    let cases = doses.iter().flat_map(|&(rate, ii)| [(rate, ii, 0.0), (rate, ii, 0.5)]);
+    let cases = doses.iter().flat_map(|&(rate, ii)| {
+        [(rate, ii, 0.0, false), (rate, ii, 0.5, false), (rate, ii, 0.0, true)]
+    });
+    // `changes`: the clearance changes right after the doses, so the derivative has two sides.
     let (mut bad, mut worst, mut moved) = (Vec::new(), 0.0_f64, 0);
-    for (rate, ii, lag) in cases {
+    for (rate, ii, lag, changes) in cases {
         for before in ["nothing", "a dose", "a reset"] {
             for second in [None, Some(0.0), Some(50.0)] {
                 let mut rows = vec![row(5.0, if before == "a reset" { 4 } else { 1 }, rate, ii)];
@@ -940,27 +943,42 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
                 }
                 // The clearance changes, so the subject is walked.
                 rows.last_mut().unwrap().p[CL] = 7.0;
+                if changes {
+                    rows.iter_mut().filter(|r| r.evid == 0).for_each(|r| r.p[CL] = 10.0);
+                }
                 let s = subject(&rows, &[CL, LAG], &m);
                 let g = crate::sens::provider::subject_eta_grad(&m, &s, &[1.0], &[0.0, 0.0])
                     .expect("a gradient");
                 // The doses earlier by `h`: at a sample at their time, the side where they have
-                // arrived, which is the value's.
+                // arrived, which is the value's. Where the clearance changes, the lag longer by
+                // `h`: the doses arrive under the next record's.
                 let at = |h: f64| {
                     let mut rows = rows.clone();
-                    rows.iter_mut().filter(|r| matches!(r.evid, 1 | 4)).for_each(|r| r.t -= h);
+                    for r in rows.iter_mut().filter(|r| matches!(r.evid, 1 | 4)) {
+                        if changes {
+                            r.p[LAG] += h;
+                        } else {
+                            r.t -= h;
+                        }
+                    }
                     Shape { nc: 1, oral: false }.walk(&rows)
                 };
                 let (here, one, two) = (at(0.0), at(1e-4), at(2e-4));
                 assert_eq!(g.len(), 3);
                 for (i, g) in g.iter().enumerate() {
-                    let want = (3.0 * here[i] - 4.0 * one[i] + two[i]) / 2e-4;
+                    let slope = (3.0 * here[i] - 4.0 * one[i] + two[i]) / 2e-4;
+                    let want = if changes { -slope } else { slope };
+                    // From that side the first sample comes before the dose.
+                    if changes && i == 0 {
+                        continue;
+                    }
                     let gap = (g.df_deta[1] - want).abs().max((g.f - here[i]).abs());
                     assert!(gap.is_finite());
                     moved += usize::from(want.abs() > 1e-3);
                     worst = worst.max(gap);
                     if gap > 1e-7 {
                         bad.push(format!(
-                            "rate {rate} ii {ii} lag {lag} after {before}, with {second:?}, sample {i}: {} {want}",
+                            "rate {rate} ii {ii} lag {lag} changes {changes} after {before}, with {second:?}, sample {i}: {} {want}",
                             g.df_deta[1]
                         ));
                     }
@@ -969,8 +987,8 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
         }
     }
     eprintln!("worst {worst:e}, moved {moved}");
-    // 266 of the 270 samples have a derivative to lose.
-    assert!(moved > 250, "{moved}");
+    // 356 of the 360 samples have a derivative to lose.
+    assert!(moved > 340, "{moved}");
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 

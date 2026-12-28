@@ -1427,25 +1427,31 @@ pub(crate) fn event_walk_g<T: PkNum>(
                         e.pos - own
                     });
                 let none = [None; 4];
-                // The pulses of an infusion that run once it has arrived.
-                let mut running = 1;
                 let mut landed = false;
                 // The exact complement of the `DoseRecord` seed above, read from the same
                 // predicate: the walk must not both seed and re-equilibrate (which would
                 // discard the propagation), nor do neither.
                 if crate::dosing::ss_equilibrates_at_arrival(d, lag) {
-                    // The train at its newest pulse, a bolus in; an infusion's windows are the
-                    // walk's to carry on.
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
-                    let (pulse, now) = (pulse_g(d, inf, &dose_pk), T::from_f64(0.0));
-                    state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, now);
-                    // The state is the arrival's; `gap` takes it to the record.
+                    let pulse = pulse_g(d, inf, &dose_pk);
+                    if let Some(gap) = gap {
+                        // At a record while the arrival moves: the train up to the record under
+                        // the dose's own parameters, as a lagged one is seeded there, and the
+                        // dose comes below like any other.
+                        let phase = T::from_f64(d.ii) + gap;
+                        state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, phase);
+                    } else {
+                        // The train at its newest pulse, a bolus in; an infusion's windows are
+                        // the walk's to carry on.
+                        let now = T::from_f64(0.0);
+                        state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, now);
+                        // Where there is none, this dose lands on the empty system: what a
+                        // lagged one, seeded at its record, finds at its arrival.
+                        landed = bolus && state.is_some();
+                    }
                     fresh = true;
-                    running += crate::dosing::ss_residual_infusions_g(d, lag, d.duration).1;
-                    // Where there is none, this dose lands on the empty system: what a lagged
-                    // one, seeded at its record, finds at its arrival.
-                    landed = bolus && state.is_some();
-                } else if let Some(gap) = gap.filter(|_| bolus || fresh) {
+                }
+                if let Some(gap) = gap.filter(|_| bolus || fresh) {
                     state = states.flow(state, T::from_f64(0.0) - gap, &pk_now, &none);
                 }
                 if bolus {
@@ -1462,7 +1468,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     if let Some((ch, r)) =
                         break_rate_jump(opens, eff_doses, dose_inf_dual, topology)
                     {
-                        add_rate(&mut on, ch, r * T::from_f64(running as f64));
+                        add_rate(&mut on, ch, r);
                     }
                     state = states.flow(state, gap, &pk_now, &on);
                 }
