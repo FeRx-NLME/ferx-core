@@ -497,7 +497,7 @@ fn a_variable_assigned_only_inside_an_if_is_served() {
             smooth = subject(&model, stops, &times, &[0.1, -0.05]);
             smooth.observations = s.observations.clone();
         }
-        // Measured 3.2e-7 on the state's condition, BOUND on the clock's.
+        // Measured 3.2e-7 on the state's condition, 1.5e-7 on the clock's.
         let worst = fd_gap(&model, &smooth, &params, &adj, true, 1e-3);
         eprintln!("{cond} {method}: worst relative difference {worst:.2e}");
         assert!(worst < 2e-6, "{cond} {method}: worst relative difference {worst:.2e}");
