@@ -399,10 +399,13 @@ fn add_coupled(bar: &mut [f64], f: &[Leaf], pr: &ParT<Leaf>, c: &CoupledBar) {
 
 /// Runs the objective's plan at `at` and reverses it: `F` alone, and with `grad_l` every
 /// `(∇_η l)_o` too. `kind` keeps the callers' plans apart. `None` outside the objective's domain
-/// (a variance or `H̃` that is not positive definite).
+/// (a variance or `H̃` that is not positive definite, or a variance whose prediction is missing).
 pub(super) fn objective_run(
     kind: u8, model: &CompiledModel, subject: &Subject, at: &ObjectiveAt<'_>, grad_l: bool,
 ) -> Option<ObjectiveRun> {
+    if crate::stats::likelihood::variance_preds_missing(model, subject, at.fpop) {
+        return None;
+    }
     let (n, n_rows, n_obs) = (at.eta.len(), at.f.len(), subject.observations.len());
     let ctx = at.ctx;
     let grad_l = grad_l && n > 0;

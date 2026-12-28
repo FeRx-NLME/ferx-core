@@ -2,6 +2,7 @@
 //! doc / Key Modules table for the split rationale.
 use super::*;
 use crate::diagnostics::{first_error, EngineError};
+use crate::estimation::inner_optimizer::EbeVariance;
 use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
@@ -2461,6 +2462,8 @@ fn fit_inner(
         }
     }
 
+    // A stage held the residual variance at the prediction for `η = 0` (#3767).
+    let mut foce_at_zero = false;
     for (stage_idx, &method) in chain.iter().enumerate() {
         // Resume: stages before the checkpoint's stage are already done. Record
         // zero wall time for them so `method_wall_times_secs` stays parallel to
@@ -2479,6 +2482,11 @@ fn fit_inner(
         stage_opts.methods = Vec::new();
         // Per-stage interaction flag: FOCEI=on, FOCE=off, others inherit from user options.
         stage_opts.interaction = crate::types::interaction_for(method, options.interaction);
+        foce_at_zero |= matches!(
+            method,
+            EstimationMethod::Foce | EstimationMethod::FoceGn | EstimationMethod::FoceGnHybrid
+        ) && EbeVariance::for_options(&stage_opts, model)
+            == EbeVariance::Population;
         // AGQ resolves `auto` to L-BFGS, because it *has* a gradient: the analytic
         // posterior-weighted score over the quadrature nodes (`estimation::agq`), with the
         // reconverged-FD gradient as the always-correct fallback.
@@ -3773,6 +3781,7 @@ fn fit_inner(
             unfinished_during_fit,
             &ode_solver_stats,
             spec.effective_solver_opts().max_steps,
+            foce_at_zero,
         ) {
             warnings.push(msg);
             native_warnings.push(entry);

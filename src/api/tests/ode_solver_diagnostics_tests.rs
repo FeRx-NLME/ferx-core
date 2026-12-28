@@ -1381,8 +1381,8 @@ fn the_fits_unfinished_solves_line_gives_both_counts_and_the_remedy() {
         diverged_segments: diverged,
         ..Default::default()
     };
-    assert!(unfinished_solves_warning(0, &at(0, 0), 500).is_none());
-    assert!(unfinished_solves_warning(0, &at(2, 2), 500).is_none(), "divergences alone");
+    assert!(unfinished_solves_warning(0, &at(0, 0), 500, true).is_none());
+    assert!(unfinished_solves_warning(0, &at(2, 2), 500, true).is_none(), "divergences alone");
     for (during, stats, n, says) in [
         (7, at(0, 0), 0, "Every solve at the final estimates finished"),
         (
@@ -1393,17 +1393,32 @@ fn the_fits_unfinished_solves_line_gives_both_counts_and_the_remedy() {
         ),
         (0, at(2, 0), 2, "without its individual predictions a subject has no usable objective"),
     ] {
-        let (msg, entry) = unfinished_solves_warning(during, &stats, 500).expect("a warning");
+        let (msg, entry) =
+            unfinished_solves_warning(during, &stats, 500, false).expect("a warning");
         let head = format!(
             "W_ODE_SOLVE_UNFINISHED: {during} ODE solve(s) during the fit and {n} at the final \
              estimates"
         );
         assert!(msg.starts_with(&head), "{msg}");
-        let advice = ["ode_max_steps (500)", "Raise ode_max_steps", "rodas5p", "a state reaches 0"];
+        let advice = [
+            "ode_max_steps (500)",
+            "Raise ode_max_steps",
+            "loosen ode_reltol",
+            "rodas5p",
+            "a state reaches 0",
+        ];
         for want in [says].into_iter().chain(advice) {
             assert!(msg.contains(want), "missing {want:?}: {msg}");
         }
-        assert!(!msg.contains('\n') && !msg.contains("  "), "one line: {msg}");
+        // The advice for FOCE's solve at η = 0 is one more sentence, there and nowhere else.
+        let (foce, _) = unfinished_solves_warning(during, &stats, 500, true).expect("a warning");
+        let more = " FOCE without interaction also needs the solve at eta = 0; where only that \
+                    one stops, method = focei avoids it.";
+        assert!(foce.contains(more) && !msg.contains("focei"), "{foce}");
+        assert_eq!(foce.replace(more, ""), msg);
+        for m in [&msg, &foce] {
+            assert!(!m.contains('\n') && !m.contains("  "), "one line: {m}");
+        }
         let details = entry.details.as_ref().unwrap();
         assert_eq!(details["unfinished_during_fit"], serde_json::json!(during));
         assert_eq!(details["unfinished_at_estimates"], serde_json::json!(n));
