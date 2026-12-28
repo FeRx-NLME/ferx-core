@@ -17,6 +17,18 @@ pub struct Dual2<const N: usize> {
     pub hess: [[f64; N]; N],
 }
 
+/// `aᵐ` in a derivative of a power: `0` where it is infinite, at a zero base with `m < 0`. So the
+/// `k`-th derivative of `xⁿ` at zero is `n(n−1)…(n−k+1)·0ⁿ⁻ᵏ`: `1` for the slope of `x`, `2` for
+/// the curvature of `x²`, and `0` where the true one is infinite (a Hill exponent below 1 on a
+/// concentration that starts at zero, #3158) as well as where its coefficient is.
+pub(super) fn power_below(a: f64, m: f64) -> f64 {
+    if a == 0.0 && m < 0.0 {
+        0.0
+    } else {
+        a.ppowf(m)
+    }
+}
+
 impl<const N: usize> Dual2<N> {
     pub fn constant(value: f64) -> Self {
         Dual2 { value, grad: [0.0; N], hess: [[0.0; N]; N] }
@@ -93,11 +105,8 @@ impl<const N: usize> Dual2<N> {
             return (e * self.ln()).lift2(v, v, v);
         }
         let (n, a) = (e.value, self.value);
-        if a == 0.0 {
-            // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
-            return if n == 1.0 { self } else { Self::constant(a.ppowf(n)) };
-        }
-        self.lift2(a.ppowf(n), n * a.ppowf(n - 1.0), n * (n - 1.0) * a.ppowf(n - 2.0))
+        let p = |m: f64| power_below(a, m);
+        self.lift2(a.ppowf(n), n * p(n - 1.0), n * (n - 1.0) * p(n - 2.0))
     }
 
     pub fn abs(self) -> Self {
