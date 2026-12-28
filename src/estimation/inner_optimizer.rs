@@ -3071,6 +3071,9 @@ fn find_ebe_solve(
         EbeVariance::Conditional => None,
     };
     let frozen = frozen_var_preds.as_deref();
+    if crate::stats::likelihood::variance_preds_missing(model, subject, frozen) {
+        return Some(undefined_ebe(model, subject, &eta, Vec::new()));
+    }
 
     // Objective evaluated directly at eta_true (the optimiser variable).
     //
@@ -4360,6 +4363,11 @@ fn find_ebe_iov_seeded(
         EbeVariance::Conditional => None,
     };
     let frozen = frozen_var_preds.as_deref();
+    if crate::stats::likelihood::variance_preds_missing(model, subject, frozen) {
+        let eta: Vec<f64> = x[..n_eta].iter().zip(&mu).map(|(p, m)| p - m).collect();
+        let kappas = to_kappas(&x).iter().map(|k| DVector::from_column_slice(k)).collect();
+        return undefined_ebe(model, subject, &eta, kappas);
+    }
     let schedule_cached = cacheable_schedule_iov_cached(model, subject);
     let schedule = schedule_cached.as_ref().as_ref();
 
@@ -9186,6 +9194,34 @@ fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64
 /// trajectory (`mm` 62 → 67 outer iterations, `ctmm_pd_2state` 130 → 145).
 fn solve_failed(ebe: &EbeResult) -> bool {
     ebe.hard_reject || !crate::stats::likelihood::is_usable_subject_nll(ebe.nll)
+}
+
+/// The result of a search with no objective at any `η`: FOCE's residual variance is held at the
+/// prediction for `η = 0`, and that solve did not finish
+/// ([`variance_preds_missing`](crate::stats::likelihood::variance_preds_missing)). It is what a
+/// search ends on whose individual solve fails everywhere: the start, unconverged, with no `H`.
+/// The `NaN` `H` keeps a marginal that does not read the population prediction (FOCE beside a
+/// non-Gaussian endpoint) from scoring the start as if it were a mode.
+fn undefined_ebe(
+    model: &CompiledModel, subject: &Subject, eta: &[f64], kappas: Vec<DVector<f64>>,
+) -> EbeResult {
+    EbeResult {
+        eta: DVector::from_column_slice(eta),
+        h_matrix: DMatrix::from_element(subject.obs_times.len(), model.n_eta, f64::NAN),
+        fd_h_redone: false,
+        terminal_hessian: None,
+        ipreds: None,
+        converged: false,
+        used_fallback: false,
+        nm_polished: false,
+        nll: SUBJECT_SENTINEL_NLL,
+        kappas,
+        hard_reject: false,
+        screen_moved: false,
+        twin_moved: false,
+        kink_stall: false,
+        iov_scan_moved: false,
+    }
 }
 
 /// What a subject skipped by a cooperative cancel reports in place of its EBE (#574).

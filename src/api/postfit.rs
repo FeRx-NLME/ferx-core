@@ -1084,8 +1084,13 @@ pub(crate) fn compute_subject_results(
             // Under IOV, CWRES linearizes over b = [η, κ₁…κ_K] with
             // Σ_b = blkdiag(Ω, Ω_IOV × K), as NONMEM's does (#1948); `b̂` leads with η̂,
             // so the IIV-on-RUV read of `b̂[residual_error_eta]` is unchanged.
+            // `R` is over all of a subject's rows, so where one of them has none (the solve at
+            // η = 0 did not reach it) no row can be decorrelated.
+            let undefined = !interaction
+                && crate::stats::likelihood::variance_preds_missing(model, subject, r_preds);
             let cwres = match (&iov_lin, kappas.is_empty()) {
                 (None, false) => vec![f64::NAN; subject.observations.len()],
+                _ if undefined => vec![f64::NAN; subject.observations.len()],
                 (lin, _) => {
                     let (b_hat, h_b, omega_b) = match lin {
                         Some(lin) => (&lin.b_hat, &lin.h_full, &lin.sigma_b),

@@ -357,3 +357,256 @@ fn a_simulation_whose_solve_did_not_finish_is_not_fitted() {
         }
     }
 }
+
+/// A model whose solve at `η = 0` runs out of 100 steps where the one at any `|ETA_V|` past a few
+/// hundredths does not: a decoupled state is stiff around `η = 0` alone, for a subject with
+/// `BAD = 1`. The other states do not read it, so a budget that lets it finish gives the
+/// prediction the short budget misses.
+fn stiff_at_zero(kappa: bool, error: &str, max_steps: usize) -> CompiledModel {
+    let (line, k) = if kappa { ("kappa KAPPA_V ~ 0.02", " + KAPPA_V") } else { ("", "") };
+    parse_model_string(&format!(
+        "[parameters]\n  theta TVVM(20.0, 0.1, 500.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+         omega ETA_VM ~ 0.09\n  omega ETA_V ~ 0.04\n  {line}\n  sigma S ~ 0.04\n\
+         [individual_parameters]\n  VM = TVVM * exp(ETA_VM)\n  V = TVV * exp(ETA_V{k})\n  \
+         KF = 1 + 100 * BAD * exp(0 - (50 * ETA_V)^2)\n\
+         [structural_model]\n  ode(states=[central, fast])\n\
+         [odes]\n  d/dt(central) = -VM * central / (5 * V + central)\n  \
+         d/dt(fast) = -KF * (fast - 1)\n\
+         [scaling]\n  y = central / V\n[error_model]\n  {error}\n[covariates]\n  BAD continuous\n\
+         [fit_options]\n  ode_method = rk45\n  ode_max_steps = {max_steps}\n"
+    ))
+    .expect("parse")
+}
+
+/// [`population`] with `BAD = 1` on subject 2 alone, whose first sample after each dose is
+/// high enough to put its mode at a low `V`, away from `η = 0`.
+fn population_with_a_bad_subject() -> Population {
+    let mut pop = population(false);
+    pop.covariate_names = vec!["BAD".into()];
+    for (i, s) in pop.subjects.iter_mut().enumerate() {
+        s.covariates.insert("BAD".into(), f64::from(u8::from(i == BAD)));
+        if i == BAD {
+            for j in [0, 3] {
+                s.observations[j] *= 1.8;
+            }
+        }
+    }
+    pop
+}
+
+const BAD: usize = 2;
+const SHORT: usize = 100;
+const LONG: usize = 10_000;
+
+/// FOCE holds the residual variance at the prediction for `η = 0`. Where that solve does not
+/// finish, a subject whose individual solve does has no objective: not in the marginal, not in
+/// its two exact gradients and not in the search for its EBE, with and without IOV. FOCEI, which
+/// reads no such prediction, scores it. Before, the missing variance was scored as 1e-12.
+/// Mutations, each on its own assertion: the check dropped from either marginal, from
+/// `objective_run`, from either search.
+#[test]
+fn foce_rejects_a_subject_whose_solve_at_eta_zero_does_not_finish() {
+    use crate::estimation::inner_optimizer::{find_ebe_with_variance, EbeResult, EbeVariance};
+    use crate::stats::likelihood as lik;
+    use ferx_model::sens::ode_provider::adjoint::{
+        subject_adjoint_gradient, subject_fixed_ebe_score_at, Objective, PackedPoint,
+    };
+    let pop = population_with_a_bad_subject();
+    let s = &pop.subjects[BAD];
+    for kappa in [false, true] {
+        let long = stiff_at_zero(kappa, PROP, LONG);
+        let short = stiff_at_zero(kappa, PROP, SHORT);
+        let p = &long.default_params;
+        let solve = |m: &CompiledModel, init: Option<&[f64]>| {
+            find_ebe_with_variance(m, s, p, 200, 1e-6, init, None, 0, EbeVariance::Population)
+        };
+        let nll = |m: &CompiledModel, e: &EbeResult, interaction: bool| match &p.omega_iov {
+            Some(o) => lik::foce_subject_nll_iov(
+                m,
+                s,
+                &p.theta,
+                &e.eta,
+                &e.h_matrix,
+                &p.omega,
+                &p.sigma.values,
+                interaction,
+                &e.kappas,
+                o,
+            ),
+            None => lik::foce_subject_nll(
+                m,
+                s,
+                &p.theta,
+                &e.eta,
+                &e.h_matrix,
+                &p.omega,
+                &p.sigma.values,
+                &[],
+                interaction,
+            ),
+        };
+        let mode = solve(&long, Some(&[0.0, -0.3]));
+        assert!(mode.converged && mode.eta[1].abs() > 0.1, "{kappa}: {:?}", mode.eta);
+        let mut stacked = mode.eta.as_slice().to_vec();
+        mode.kappas.iter().for_each(|k| stacked.extend(k.iter()));
+        let x = crate::estimation::parameterization::pack_params(p);
+        let pt = PackedPoint::new(p, &x).expect("packs");
+        let gradient =
+            |m: &CompiledModel, o: Objective| subject_adjoint_gradient(m, s, p, &x, &stacked, o);
+        let score = |m: &CompiledModel, interaction: bool| {
+            subject_fixed_ebe_score_at(m, s, &pt, &stacked, &mode.h_matrix, interaction)
+        };
+
+        // The premise: at the mode both budgets finish, and FOCEI scores the subject.
+        assert!(lik::is_usable_subject_nll(nll(&short, &mode, true)), "{kappa}");
+        assert!(score(&short, true).is_some(), "{kappa}");
+
+        assert!(lik::is_usable_subject_nll(nll(&long, &mode, false)), "{kappa}");
+        assert_eq!(nll(&short, &mode, false), lik::SUBJECT_SENTINEL_NLL, "{kappa}");
+        // Where the solve finishes nothing changed: the marginal is, to the bit, its own terms
+        // with `R` at `f(η = 0)`, which carry no check.
+        if !kappa {
+            let at = |eta: &[f64]| lik::model_predictions(&long, s, &p.theta, eta);
+            let terms = lik::foce_subject_nll_standard(
+                s,
+                &at(mode.eta.as_slice()),
+                &mode.eta,
+                &mode.h_matrix,
+                &p.omega,
+                &p.sigma.values,
+                &long.error_spec,
+                &[],
+                long.bloq_in_force(),
+                &[],
+                None,
+                Some(&at(&[0.0, 0.0])),
+                None,
+            );
+            assert_eq!(nll(&long, &mode, false).to_bits(), terms.to_bits());
+        }
+        assert!(gradient(&long, Objective::Foce).is_some(), "{kappa}");
+        assert!(gradient(&short, Objective::Foce).is_none(), "{kappa}");
+        assert!(score(&long, false).is_some(), "{kappa}");
+        assert!(score(&short, false).is_none(), "{kappa}");
+
+        // The search, cold and from the mode itself.
+        for init in [None, Some(stacked.as_slice())] {
+            let e = solve(&short, init);
+            assert_eq!((e.nll, e.converged), (lik::SUBJECT_SENTINEL_NLL, false), "{kappa}");
+            assert!(!e.h_matrix.is_empty() && e.h_matrix.iter().all(|h| h.is_nan()), "{kappa}");
+            assert_eq!(e.kappas.len(), mode.kappas.len(), "{kappa}");
+            assert_eq!(e.eta.as_slice(), init.map_or(&[0.0, 0.0][..], |i| &i[..2]), "{kappa}");
+        }
+    }
+}
+
+/// One such subject leaves the fit without an objective. The fit says so, names the subject and
+/// the term, and gives that subject no CWRES; the others keep theirs. With the budget its solve
+/// needs, the same fit has an objective. Mutation: the term's note.
+#[test]
+fn a_fit_names_the_subject_foce_cannot_score() {
+    let pop = population_with_a_bad_subject();
+    for kappa in [false, true] {
+        for (max_steps, finishes) in [(SHORT, false), (LONG, true)] {
+            let model = stiff_at_zero(kappa, PROP, max_steps);
+            let opts = FitOptions {
+                method: EstimationMethod::Foce,
+                outer_maxiter: 0,
+                run_covariance_step: false,
+                ode_ofv_check: false,
+                ode_method: crate::ode::OdeMethod::Rk45,
+                ode_max_steps: max_steps,
+                threads: Some(2),
+                ..Default::default()
+            };
+            let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
+            assert_eq!(ofv_is_valid(r.ofv), finishes, "{kappa}: {}", r.ofv);
+            let told = r.warnings.iter().find(|w| w.starts_with("W_NONFINITE_OBJECTIVE"));
+            assert_eq!(told.is_none(), finishes, "{kappa}: {:?}", r.warnings);
+            if let Some(w) = told {
+                let term = "failed term: residual variance at the population prediction (η = 0)";
+                assert!(w.contains("1 of 4 subjects") && w.contains(term), "{w}");
+            }
+            for (i, s) in r.subjects.iter().enumerate() {
+                let scored = finishes || i != BAD;
+                assert!(s.cwres.iter().all(|c| c.is_finite() == scored), "{kappa} {i}");
+            }
+        }
+    }
+}
+
+/// Only a row scored with a variance that reads the missing prediction rejects its subject.
+/// Mutations: any `NaN` taken (the additive endpoint), the magnitude's arm dropped.
+#[test]
+fn a_missing_prediction_counts_only_where_a_variance_reads_it() {
+    use crate::stats::likelihood::variance_preds_missing as missing;
+    let mut s = population(false).subjects.swap_remove(0);
+    s.obs_cmts = vec![1, 1, 2, 1, 2];
+    let at = |j: usize| {
+        let mut f = vec![1.0; 5];
+        f[j] = f64::NAN;
+        f
+    };
+    let two = parse_model_string(
+        "[parameters]\n  theta TVCL(1.0, 0.1, 10.0)\n  omega ETA_CL ~ 0.09\n  sigma P ~ 0.04\n  \
+         sigma A ~ 0.04\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n\
+         [structural_model]\n  ode(states=[a, b])\n[odes]\n  d/dt(a) = -CL * a\n  \
+         d/dt(b) = CL * a\n[scaling]\n  y[CMT=1] = a\n  y[CMT=2] = b\n\
+         [error_model]\n  CMT=1: DV ~ proportional(P)\n  CMT=2: DV ~ additive(A)\n",
+    )
+    .expect("parse");
+    assert!(two.has_f_dependent_variance());
+    assert!(missing(&two, &s, Some(&at(3))) && !missing(&two, &s, Some(&at(4))));
+    assert!(!missing(&two, &s, Some(&[1.0; 5])) && !missing(&two, &s, None));
+    // An additive error whose magnitude reads the prediction.
+    let magnitude = |m: &str| model("central / V", &format!("DV ~ additive(S{m})"), "", V, 100);
+    let (reads, plain) = (magnitude(" * exp(0.1 * IPRED)"), magnitude(""));
+    assert!(missing(&reads, &s, Some(&at(4))) && !missing(&plain, &s, Some(&at(4))));
+    s.fremtype = vec![0, 0, 0, 100, 0];
+    assert!(!missing(&two, &s, Some(&at(3))) && missing(&two, &s, Some(&at(1))));
+}
+
+/// An event row is not scored with the residual variance, so a missing population prediction
+/// there rejects nothing, though the model's one error model covers every compartment. Mutation:
+/// the endpoint's arm of `variance_preds_missing`.
+#[cfg(feature = "survival")]
+#[test]
+fn a_missing_prediction_on_an_event_row_does_not_count() {
+    use crate::stats::likelihood::variance_preds_missing as missing;
+    let src = std::fs::read_to_string("examples/pktte_joint.ferx").expect("example");
+    let m = parse_model_string(&src).expect("parse");
+    let mut s = population(false).subjects.swap_remove(0);
+    s.obs_cmts = vec![2, 2, 2, 2, 3];
+    let at = |j: usize| (0..5).map(|i| if i == j { f64::NAN } else { 1.0 }).collect::<Vec<_>>();
+    assert!(missing(&m, &s, Some(&at(3))) && !missing(&m, &s, Some(&at(4))));
+}
+
+/// One-node Laplace scores the conditional variance, so it has an objective where the solve at
+/// `η = 0` alone fails, but without interaction its CWRES take `R` at that prediction. They are
+/// missing for that subject, not standardised by a variance of 1e-12. Mutation: the check in
+/// `compute_subject_results`.
+#[test]
+fn a_scored_subject_without_a_population_prediction_has_no_cwres() {
+    let pop = population_with_a_bad_subject();
+    for (max_steps, finishes) in [(SHORT, false), (LONG, true)] {
+        let model = stiff_at_zero(false, PROP, max_steps);
+        let opts = FitOptions {
+            method: EstimationMethod::Laplace,
+            interaction: false,
+            outer_maxiter: 0,
+            run_covariance_step: false,
+            ode_ofv_check: false,
+            ode_method: crate::ode::OdeMethod::Rk45,
+            ode_max_steps: max_steps,
+            threads: Some(2),
+            ..Default::default()
+        };
+        let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
+        assert!(ofv_is_valid(r.ofv), "{}", r.ofv);
+        for (i, s) in r.subjects.iter().enumerate() {
+            assert!(s.ipred.iter().chain(&s.iwres).all(|v| v.is_finite()), "{i}");
+            let has = finishes || i != BAD;
+            assert!(s.cwres.iter().all(|c| c.is_finite() == has), "{i}: {:?}", s.cwres);
+        }
+    }
+}

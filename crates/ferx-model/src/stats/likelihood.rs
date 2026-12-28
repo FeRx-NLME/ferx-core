@@ -869,6 +869,42 @@ pub fn population_variance_preds_iov(
     ))
 }
 
+/// Whether a row has no residual variance because the prediction `f0` it is held at is missing.
+/// FOCE's `R⁰` reads `f(η = 0)` ([`population_variance_preds`] and its IOV twin), and that solve
+/// can stop early where the one at `η̂` finishes. The variance is then undefined, not invalid:
+/// `guard_variance` would score the row at `MIN_VARIANCE` and the EBE search would fit it
+/// exactly. The subject has no objective at this θ, as where its individual solve stops.
+///
+/// A row whose variance does not read the prediction (an additive endpoint beside a
+/// proportional one) is not missing, nor is a FREM covariate row or a row of a non-Gaussian
+/// endpoint, neither of which is scored with `R⁰`.
+pub fn variance_preds_missing(
+    model: &CompiledModel, subject: &Subject, f0: Option<&[f64]>,
+) -> bool {
+    let Some(f0) = f0.filter(|f0| f0.iter().any(|f| f.is_nan())) else {
+        return false;
+    };
+    let keys = model.error_spec.obs_keys(subject);
+    // Read for whether the variance is a number at all, which no σ changes.
+    let sigma = &model.default_params.sigma.values;
+    f0.iter().enumerate().any(|(j, &f)| {
+        #[cfg(feature = "survival")]
+        if subject.obs_cmts.get(j).is_some_and(|c| model.endpoints.contains_key(c)) {
+            return false;
+        }
+        f.is_nan()
+            && subject.fremtype.get(j).is_none_or(|&ft| ft == 0)
+            && (model.ruv_reads_prediction()
+                || model.error_spec.variance_at_raw(keys[j], f, sigma).is_nan())
+    })
+}
+
+/// The objective of a subject [`variance_preds_missing`] holds for, recorded into `parts`.
+fn undefined_variance_nll(parts: &mut PartSink<'_>) -> f64 {
+    note(parts, "residual variance at the population prediction (η = 0)", f64::NAN);
+    SUBJECT_SENTINEL_NLL
+}
+
 /// Whether value-only predictions may come from the compiled plan
 /// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
 /// cheaper ([`plan_value_bit_equal`]).
@@ -1900,6 +1936,9 @@ pub fn foce_subject_nll_cov_split(
         // linearized f0, which can extrapolate to ≤ 0 and collapse R. Skipped for additive
         // error, where both give the same R.
         let pop_preds = population_variance_preds(model, subject, theta, eta_hat.len());
+        if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+            return undefined_variance_nll(&mut parts);
+        }
         foce_subject_nll_standard_split(
             subject,
             &ipreds,
@@ -3509,6 +3548,9 @@ pub fn foce_subject_nll_iov_linearized_split(
         // FOCE: R at f(η=0, κ=0), matching the non-IOV marginal so Ω_iov→0 reduces exactly.
         // Additive error keeps f0 (bit-identical). `kappas` has one vector per occasion.
         let pop_preds = population_variance_preds_iov(model, subject, theta, n_eta, n_iov, k_occ);
+        if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+            return undefined_variance_nll(&mut parts);
+        }
         foce_subject_nll_standard_split(
             subject,
             &ipreds,
