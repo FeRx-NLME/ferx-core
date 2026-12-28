@@ -488,7 +488,7 @@ refinement runs on top:
 | `nca_ebe` | NCA + EBE sweep | Like `nca_sweep` but evaluates the grid with empirical Bayes estimates (etas ≠ 0); more accurate under large IIV (omega > ~0.2). Falls back to `nca_sweep` for ODE models. | < 500 ms (analytical) |
 
 The CL eta's omega is also updated from inter-subject CV² when ≥ 3 subjects have
-a valid NCA estimate.
+a valid NCA estimate, unless it is `FIX`.
 
 Each pooled estimate is routed to a θ in two steps: find the individual parameter
 the `[structural_model]` line binds to that PK role, then find that parameter's θ
@@ -1313,7 +1313,7 @@ warnings.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `n_starts` | `1` | Number of independent optimization runs. `1` disables multi-start (no behaviour change). When `> 1`, all starts run in parallel via rayon; the converged run with the lowest OFV is returned. Selection reads `converged`, not the [fit status](../output.qmd#fit-status): a start that is `CONVERGED WITH ISSUES` still ranks as converged. Start 0 always uses the exact initial values from the model file. |
-| `start_sigma` | `0.3` | Log-space perturbation applied to initial theta values for starts 1..n. Log-packed thetas are multiplied by `exp(N(0, start_sigma))`; thetas with negative lower bounds are shifted additively. |
+| `start_sigma` | `0.3` | Log-space perturbation applied to initial theta values for starts 1..n. Log-packed thetas are multiplied by `exp(N(0, start_sigma))`; thetas with negative lower bounds are shifted additively. A `FIX` theta keeps the value from the model file in every start. |
 | `multi_start_seed` | `42` | RNG seed for the multi-start theta perturbations. Independent of `seed` (SAEM) so that changing the SAEM seed does not silently alter which perturbed starting points are used in FOCE multi-start runs. |
 
 Multi-start is most useful for models prone to local minima: nonlinear elimination (Michaelis-Menten), full-block omega, or many covariate parameters. It is not free in wall time. The starts share the fit's thread pool with the per-subject loops, which a single fit already spreads over every worker, so the wall time grows with the number of starts. Measured 2026-12-15 on an Apple M5 Pro, whole `ferx` run, median of 5, covariance step off:

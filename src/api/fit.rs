@@ -679,7 +679,8 @@ pub(crate) fn dw_autocorrelation_warning(dw: f64, advice: &DwAdvice) -> Option<S
 ///
 /// Start 0 always returns the unmodified params. Starts 1..n multiply each
 /// log-packed theta by `exp(N(0, sigma))` and shift identity-packed thetas
-/// (negative lower bound) by `sigma * N(0,1)`. Omega and sigma are left
+/// (negative lower bound) by `sigma * N(0,1)`. A `FIX` theta keeps its value in
+/// every start, bounds clamp included (#3768). Omega and sigma are left
 /// unchanged — their starting values are typically less important than theta.
 pub(crate) fn perturb_init(
     params: &ModelParameters, start_idx: usize, sigma: f64, base_seed: u64,
@@ -694,11 +695,16 @@ pub(crate) fn perturb_init(
     let normal = StandardNormal;
     let mut p = params.clone();
     for (i, t) in p.theta.iter_mut().enumerate() {
+        let z: f64 = normal.sample(&mut rng);
+        // After the draw, so the thetas behind a `FIX` one start where they do without it.
+        if p.theta_fixed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let lower = p.theta_lower.get(i).copied().unwrap_or(0.0);
         if theta_packs_log(lower) {
-            *t *= (sigma * normal.sample(&mut rng)).pexp();
+            *t *= (sigma * z).pexp();
         } else {
-            *t += sigma * normal.sample(&mut rng);
+            *t += sigma * z;
         }
         // Clamp to bounds to avoid starting outside the feasible region
         let lo = p.theta_lower.get(i).copied().unwrap_or(f64::NEG_INFINITY);

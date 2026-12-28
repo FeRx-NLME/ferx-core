@@ -373,6 +373,27 @@ fn a_pinned_plan_also_caps_a_multi_start_fit() {
     );
 }
 
+/// #3768, through `fit()`: every start holds a `FIX` theta at the model's value, so the
+/// result reports that value whichever start wins. Lives here for the fixture.
+#[test]
+fn a_multi_start_fit_reports_the_fixed_theta_of_the_model() {
+    let mut model = one_cpt_model();
+    model.default_params.theta_fixed[1] = true;
+    let init = &model.default_params;
+    let mut opts = short_fit_opts();
+    opts.n_starts = 4;
+
+    let result = fit(&model, &population(), init, &opts).expect("fit");
+    // Packing goes through a log, so the reported value may be an ulp or two off.
+    let is_declared = |v: f64| (v / init.theta[1] - 1.0).abs() < 1e-14;
+    assert_eq!(result.theta_fixed, init.theta_fixed);
+    assert!(is_declared(result.theta[1]), "{:?} against {:?}", result.theta, init.theta);
+    assert_eq!(result.starts.len(), 4);
+    for s in &result.starts {
+        assert!(is_declared(s.theta[1]), "start {}: {:?}", s.start, s.theta);
+    }
+}
+
 /// The fit-level verdict that sits beside the #2867 summary when no start converged.
 fn lines_contain_not_converged(warnings: &[String]) -> bool {
     warnings.iter().any(|w| w.starts_with("No multi-start run converged (3 starts)"))
