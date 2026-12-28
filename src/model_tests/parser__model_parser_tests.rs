@@ -15871,9 +15871,9 @@ fn parse_indexed_expr(src: &str) -> Expression {
 }
 
 /// A sign takes the whole power after it, as in NM-TRAN and R. Expected values are by hand, at
-/// `X = 3`, `Y = 2`. Mutation: `parse_mul_div` calling `parse_power`, with the sign bound to the
-/// base. The last rows are what must not move: a base in parentheses, a sign in the exponent,
-/// and a sign in front of a product or `mod`.
+/// `X = 3`, `Y = 2`. Mutations: `parse_mul_div` calling `parse_power`; the tokenizer folding the
+/// sign into a literal base. What must not move is here too: a base in parentheses, a sign in the
+/// exponent, and a sign in front of a product or `mod`.
 #[test]
 fn a_leading_minus_applies_to_the_whole_power() {
     let rows = [
@@ -15890,6 +15890,16 @@ fn a_leading_minus_applies_to_the_whole_power() {
         ("-Y^-1", -0.5),
         ("-X * Y", -6.0),
         ("-X mod Y", 1.0),
+        // A number as the base, whose sign the tokenizer could keep for itself.
+        ("-2^2", -4.0),
+        ("- 2 ^ 2", -4.0),
+        ("--2^2", 4.0),
+        ("10 - -2^2", 14.0),
+        ("3 * -.5^Y", -0.75),
+        ("-2e0^X", -8.0),
+        ("(-2)^2", 4.0),
+        ("X^-2", 1.0 / 9.0),
+        ("-2 * Y^2", -8.0),
     ];
     for (src, want) in rows {
         let expr = parse_indexed_expr(src);

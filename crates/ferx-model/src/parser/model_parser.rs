@@ -37365,7 +37365,12 @@ pub fn tokenize(s: &str) -> Result<Vec<Token>, String> {
                     let num_str: String = chars[start..i].iter().collect();
                     let num: f64 =
                         num_str.parse().map_err(|_| format!("Bad number: {}", num_str))?;
-                    tokens.push(Token::Number(num));
+                    // Under a power the sign is not the literal's: `-2^2` is `-(2^2)`.
+                    if chars[i..].iter().find(|c| !matches!(c, ' ' | '\t')) == Some(&'^') {
+                        tokens.extend([Token::Minus, Token::Number(-num)]);
+                    } else {
+                        tokens.push(Token::Number(num));
+                    }
                 } else {
                     tokens.push(Token::Minus);
                     i += 1;
