@@ -17841,8 +17841,11 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
         assert_eq!(quadrature_polish_end(end, Some(38.3), &failure), end);
         assert_eq!(quadrature_polish_end(end, None, &failure), end);
     }
-    let w = polish_stalled_warning(38.3);
-    assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+    for integrates in [false, true] {
+        let w = polish_stalled_warning(38.3, integrates);
+        assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+        assert_eq!(w.contains("ode_abstol"), integrates, "{w}");
+    }
 }
 
 /// #2675, #3176, #3386: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂`

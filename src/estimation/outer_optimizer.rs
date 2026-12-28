@@ -6036,14 +6036,24 @@ pub(crate) fn quadrature_polish_end(
     }
 }
 
-/// The warning for [`PolishEnd::Stalled`].
-pub(crate) fn polish_stalled_warning(predicted: f64) -> String {
+/// The warning for [`PolishEnd::Stalled`]. `integrates`: the model solves an ODE numerically, so
+/// the first suspect is the integration error of the sensitivities, which the solver's
+/// tolerances do not bound (#99999); a mode that switches is the one left for a closed form.
+pub(crate) fn polish_stalled_warning(predicted: f64, integrates: bool) -> String {
+    let cause = if integrates {
+        "The computed objective is not smooth enough there for the line search: either the ODE \
+         solver's error, which a tighter `ode_abstol` / `ode_reltol` reduces, or a subject whose \
+         conditional mode switches between local minima. Refit with both tolerances 100 times \
+         smaller; if the warning stays, compare fits from other initial estimates."
+    } else {
+        "The objective is not smooth at that point, typically because some subjects' \
+         conditional modes switch between local minima; re-run from other initial estimates and \
+         compare the objective."
+    };
     format!(
         "Outer optimization stopped where a Newton step is still predicted to lower the \
          objective by {predicted:.3e}, and a polish leg from there failed its line search \
-         without gaining, so it is not reported as converged. The objective is not smooth at that point, typically \
-         because some subjects' conditional modes switch between local minima; re-run from \
-         other initial estimates and compare the objective."
+         without gaining, so it is not reported as converged. {cause}"
     )
 }
 
@@ -8818,7 +8828,8 @@ fn optimize_nlopt_attempt_probed(
         PolishEnd::Stalled { predicted } => {
             converged = false;
             stationarity_check_pending = false;
-            warnings.push(polish_stalled_warning(predicted));
+            let integrates = decrement_ode_override(model, options).is_some();
+            warnings.push(polish_stalled_warning(predicted, integrates));
         }
         PolishEnd::GradientUnformed { coordinates } => {
             converged = false;
