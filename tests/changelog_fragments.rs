@@ -190,6 +190,21 @@ fn check_rejects_each_malformed_fragment_and_accepts_its_twin() {
 /// A fragment is a plain file directly under `changelog.d/`. A reserved name is skipped
 /// only as a plain file, so a `.gitkeep/` directory cannot smuggle paths past `check`.
 #[cfg(unix)]
+/// A fragment longer than a pipe's buffer is judged like a short one. A check that stops
+/// reading at its first match must not end the writer with SIGPIPE, which `pipefail` turns into
+/// "no match". Mutations: `printf '%s' "$body" | grep` for the reference (the good one is
+/// refused) or for the CR (the bad one passes).
+#[test]
+fn check_reads_a_long_fragment_to_its_verdict() {
+    let rest = "  more words\n".repeat(30_000);
+    let good = format!("- A fix (#12).\n{rest}");
+    let bad = format!("- A fix (#12).\r\n{rest}");
+    let o = run(&tree("long-ok", &[("12.fixed.md", &good)]), &["check"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let o = run(&tree("long-cr", &[("12.fixed.md", &bad)]), &["check"]);
+    assert!(!o.status.success() && stderr(&o).contains("CR line endings"), "{}", stderr(&o));
+}
+
 #[test]
 fn check_rejects_directories_and_symlinks() {
     let t = tree("nonregular-dir", &[("1.fixed.md", "- x (#1).\n")]);
