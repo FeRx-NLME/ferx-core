@@ -64,7 +64,7 @@ on their reference page:
 | Simulation | **stable** | [Simulation](model-file/simulation.qmd) |
 | Individual parameters DSL | **beta** | [Individual Parameters](model-file/individual-parameters.qmd) |
 | Random-effect shape transforms (`boxcox` / `tdist` / `johndraper`, `[eta_shape]`) | **experimental** | [Random-Effect Shapes](model-file/eta-shape.qmd) |
-| Random-effect distributions and copulas (`density` on an `omega` line, copula blocks) | **experimental** | [Random-Effect Distributions](model-file/random-effect-distributions.qmd) |
+| Random-effect distributions and copulas (`density` on an `omega` or `kappa` line or block, `copula (…) ~ FAMILY(…)` lines) | **experimental** | [Random-Effect Distributions](model-file/random-effect-distributions.qmd) |
 | BLOQ / censored observations (M3) | **beta** | [BLOQ](model-file/bloq.qmd) |
 | ODE models (Dormand-Prince RK45) | **beta** | [ODE Models](model-file/ode-models.qmd) |
 | Stiff ODE steppers (`ode_method` = Rosenbrock23 / Rodas4 / Rodas5P) | **beta** | [Stiff systems](model-file/ode-models.qmd#stiff-systems) |
