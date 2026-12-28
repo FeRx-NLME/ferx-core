@@ -1177,36 +1177,101 @@ impl<T: PkNum> RosWorkspace<T> {
             self.err[i] = (self.ks[0][i] - self.ks[1][i] * two + k3) * sixth_h;
         }
     }
-
-    /// RMS error norm over the scale band `abstol + reltol·max(|u_new|, |u|)`, on **values
-    /// only** — identical in form to the RK45 control so a model that converges under one
-    /// integrator sees the same accuracy contract under the other.
-    /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
-    fn err_norm(&self, u: &[T], opts: &OdeSolverOptions) -> f64 {
-        ros_err_norm(
-            self.n,
-            |i| self.u_new[i].plain(),
-            |i| self.err[i].plain(),
-            |i| u[i].plain(),
-            opts,
-        )
-    }
 }
 
-/// `RosWorkspace::err_norm` over accessors: the stepper's own, and a compiled run's off its
-/// value lane (#2786).
+/// The error norm of a step over accessors: what the driver reads off a compiled run's value lane
+/// (#2786), but for [`err_norm_over_tolerance`].
 #[inline(always)]
 pub fn ros_err_norm(
     n: usize, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64, u: impl Fn(usize) -> f64,
     opts: &OdeSolverOptions,
 ) -> f64 {
-    let mut acc = 0.0;
+    ros_err_norms(n, u_new, err, u, |_| 0.0, 0.0, opts).0
+}
+
+/// The error norm, and the largest it could be with other slopes ([`err_norm_over_tolerance`]):
+/// that of `(1 + gh·|slope|)·err`. A `NaN` slope counts as none.
+#[inline(always)]
+fn ros_err_norms(
+    n: usize, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64, u: impl Fn(usize) -> f64,
+    slope: impl Fn(usize) -> f64, gh: f64, opts: &OdeSolverOptions,
+) -> (f64, f64) {
+    let (mut acc, mut most) = (0.0, 0.0);
     for i in 0..n {
         let scale = scale_tol(opts.abstol, opts.reltol, u_new(i), u(i));
         let e = err(i) / scale;
-        acc += e * e;
+        let e2 = e * e;
+        acc += e2;
+        // Multiplied first: the square of either may be out of range.
+        let m = (1.0 + gh * slope(i).abs()) * e;
+        let m = m * m;
+        most += if m > e2 { m } else { e2 };
     }
-    (acc / n as f64).sqrt()
+    ((acc / n as f64).sqrt(), most / n as f64)
+}
+
+/// The error norm of a step, judged by the slope each state has over its own tolerance instead of
+/// the slope at the one point `J` was taken at.
+///
+/// Every number a step computes went through `W⁻¹ = (I/(γh) − J)⁻¹`, its error estimate too: an
+/// amount `r` the step misses in state `i` shows in the estimate as `r/(1 + γhλ)`, `λ = |J_ii|`.
+/// That is right where `λ` is the rate at which a deviation dies out. The error test admits
+/// deviations up to the state's `scale`, and over that distance the rate is the secant's,
+/// `λ_s = |f_i(u + scale·e_i) − f_i(u)|/scale`. For `c' = q − k·cᵖ`, `p = 0.7`, at `c = 1e-30` the
+/// two are about 1e9 and 60: `W` says that any inflow `q` leaves at once, every stage stays at
+/// `q/λ`, the estimate is about `q/λ` and the inflow of the whole step is lost unseen. What is
+/// missing is the same `r` over the secant's rate, so the estimate of state `i` is multiplied by
+/// `(1 + γhλ)/(1 + γhλ_s)` where that is more than 1.
+///
+/// Where a slope holds over the tolerance the factor is 1 (up to rounding, for a linear field), and
+/// the norm is returned as it came unless the new one fails the test. The secant is taken only
+/// where a step that passed could fail with some slope. It leads away from zero, the way that stays
+/// inside the field's domain; a `NaN` from it, or in a diagonal entry nobody filled, changes nothing.
+///
+/// `at(i, x)` is `f_i` with state `i` at `x`, the others and the time at the step's start.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn err_norm_over_tolerance(
+    n: usize, method: OdeMethod, dt: f64, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64,
+    u: impl Fn(usize) -> f64, slope: impl Fn(usize) -> f64, f0: impl Fn(usize) -> f64,
+    at: impl FnMut(usize, f64) -> f64, opts: &OdeSolverOptions,
+) -> f64 {
+    let gh = method_gamma(method) * dt;
+    let (norm, most) = ros_err_norms(n, &u_new, &err, &u, &slope, gh, opts);
+    if norm <= 1.0 && most > 1.0 {
+        return with_secants(norm, n, gh, u_new, err, u, slope, f0, at, opts);
+    }
+    norm
+}
+
+/// [`err_norm_over_tolerance`] where a slope decides.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn with_secants(
+    norm: f64, n: usize, gh: f64, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64,
+    u: impl Fn(usize) -> f64, slope: impl Fn(usize) -> f64, f0: impl Fn(usize) -> f64,
+    mut at: impl FnMut(usize, f64) -> f64, opts: &OdeSolverOptions,
+) -> f64 {
+    let mut acc = norm * norm * n as f64;
+    for i in 0..n {
+        let scale = scale_tol(opts.abstol, opts.reltol, u_new(i), u(i));
+        let (e, damped) = (err(i) / scale, 1.0 + gh * slope(i).abs());
+        // The states left out stay at or below 1 whatever their slope.
+        if damped * e.abs() > 1.0 {
+            let away = if u(i) < 0.0 { -scale } else { scale };
+            let secant = (at(i, u(i) + away) - f0(i)).abs() / scale;
+            let more = damped / (1.0 + gh * secant);
+            if more > 1.0 {
+                acc += (e * more) * (e * more) - e * e;
+            }
+        }
+    }
+    let seen = (acc / n as f64).sqrt();
+    if seen > 1.0 {
+        seen
+    } else {
+        norm
+    }
 }
 
 /// The stage count of a Rosenbrock `method`'s workspace (`ode23s` stores only k₁ and k₂: k₃
@@ -1297,6 +1362,7 @@ impl<T: PkNum> RosStepper<T> {
 impl<T: PkNum> RosStepper<T> {
     /// [`Stepper::attempt`](super::solver::Stepper::attempt) over any [`StageRhs`], so the
     /// direct path is monomorphized and inlined; `rhs` keys the registrations.
+    /// Non-recording: an attempt is judged on the value lane. A recording type records `StepBody::step`, which judges nothing; the `f64` driver runs it.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn attempt_with<R: StageRhs<T> + ?Sized>(
@@ -1329,7 +1395,27 @@ impl<T: PkNum> RosStepper<T> {
                 unreachable!("{other:?} does not use the Rosenbrock stepper")
             }
         }
-        self.ws.err_norm(u, opts)
+        let RosWorkspace { n, jac, f0, u_new, err, u_tmp, f_tmp, .. } = &mut self.ws;
+        let n = *n;
+        // The stages are done with `u_tmp` and `f_tmp`: every read-out is off `u_new` and `ks`.
+        let at = |i: usize, x: f64| {
+            u_tmp[..n].copy_from_slice(&u[..n]);
+            u_tmp[i] = T::from_f64(x);
+            stage.call(u_tmp, params, clock.start(), f_tmp);
+            f_tmp[i].plain()
+        };
+        err_norm_over_tolerance(
+            n,
+            self.method,
+            dt,
+            |i| u_new[i].plain(),
+            |i| err[i].plain(),
+            |i| u[i].plain(),
+            |i| jac[i * n + i].plain(),
+            |i| f0[i].plain(),
+            at,
+            opts,
+        )
     }
 }
 

@@ -1372,6 +1372,121 @@ mod tests {
         }
     }
 
+    /// Zero-order input `R` into a pool that has emptied by a power (`c' = R − k cᵖ`, from 1e-6 to
+    /// 1e-100): a compiled run takes the steps the prediction takes, so its value is the
+    /// prediction's and its derivatives in `ln k` and `ln R`, forward and reverse, are those of the
+    /// solution. The reference is Runge-Kutta from an empty pool in `s`, `t = T s⁸`, differenced.
+    /// Mutation: the compiled stepper's norm returned as `CarriedLayout::err` gives it (then
+    /// `rosenbrock23` and `rodas4` lose the inflow, value and derivatives).
+    #[test]
+    fn a_compiled_run_sees_an_inflow_into_an_emptied_pool() {
+        let _g = TOTALS.lock().unwrap_or_else(PoisonError::into_inner);
+        use crate::sens::dual2::Dual2;
+        use crate::sens::num::PkNum;
+        fn rhs<T: PkNum>(u: &[T], p: &[T], _t: T, du: &mut [T]) {
+            du[0] = p[1] - p[0] * u[0].pow(p[2]);
+        }
+        let (k, rate, stop) = (2.0f64, 20.0f64, 0.5);
+        let (mut value, mut slope) = (0.0f64, 0.0f64);
+        for p in [0.3, 0.5, 0.7, 0.9] {
+            let reference = |k: f64, r: f64| {
+                let g = |s: f64, c: f64| (r - k * c.max(0.0).powf(p)) * stop * 8.0 * s.powi(7);
+                let h = 1.0 / 4000.0;
+                (0..4000).fold(0.0, |c, i| {
+                    let s = i as f64 * h;
+                    let a = g(s, c);
+                    let b = g(s + h / 2.0, c + h / 2.0 * a);
+                    let d = g(s + h / 2.0, c + h / 2.0 * b);
+                    c + h / 6.0 * (a + 2.0 * b + 2.0 * d + g(s + h, c + h * d))
+                })
+            };
+            let want = reference(k, rate);
+            let (up, down) = (1e-4f64.exp(), (-1e-4f64).exp());
+            let dk = (reference(k * up, rate) - reference(k * down, rate)) / 2e-4;
+            let dr = (reference(k, rate * up) - reference(k, rate * down)) / 2e-4;
+            for start in [1e-6, 1e-12, 1e-20, 1e-30, 1e-60, 1e-100] {
+                for method in &METHODS[2..5] {
+                    let at = format!("{method:?}, c^{p} from {start:e}");
+                    let opts = OdeSolverOptions { method: *method, ..Default::default() };
+                    let f = rhs::<f64>;
+                    let jac = move |u: &[f64], _: &[f64], _: f64, j: &mut [f64], ft: &mut [f64]| {
+                        (j[0], ft[0]) = (-k * p * u[0].powf(p - 1.0), 0.0);
+                        true
+                    };
+                    let f = move |u: &[f64], p: &[f64], t: f64, du: &mut [f64]| f(u, p, t, du);
+                    let plain = {
+                        let _j = crate::ode::rosenbrock::RhsGuard::register(&f, Some(&jac), None);
+                        let ps = [k, rate, p];
+                        crate::ode::solver::solve_ode(
+                            &f,
+                            &[start],
+                            (0.0, stop),
+                            &ps,
+                            &[stop],
+                            &opts,
+                        )
+                    };
+                    FORCE.with(|f| f.set(true));
+                    let rec = {
+                        let _rec = begin();
+                        let ln = |i: usize, v: f64| {
+                            Tr::from_f64(v) * (Tr::eta(i, 0.1) - Tr::from_f64(0.1)).exp()
+                        };
+                        let ps = [ln(0, k), ln(1, rate), Tr::from_f64(p)];
+                        let mut auto = OdeAutoSwitchState::default();
+                        let u0 = [Tr::from_f64(start)];
+                        let (h, _) = Tr::ode_segment(
+                            &rhs,
+                            &u0,
+                            (0.0, stop),
+                            &ps,
+                            &[stop],
+                            &[],
+                            &opts,
+                            &mut auto,
+                        )
+                        .expect("records as a loop call");
+                        end(Some(vec![h[0].u[0].reg()])).expect("records")
+                    };
+                    let lay = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+                    let (lanes, grads) = lanes_and_grads(rec, lay, 2);
+                    let (got, back) = (&lanes[0], &grads[0]);
+                    assert!((got[0] - plain[0].u[0]).abs() < 1e-9, "{at}: {got:?} {plain:?}");
+                    let off = (got[0] - want).abs() / want;
+                    assert!(off < 5e-4, "{at}: {} for {want}", got[0]);
+                    assert!(off.is_finite());
+                    value = value.max(off);
+                    let ps = [Dual2::<2>::var(0.0, 0).exp(), Dual2::<2>::var(0.0, 1).exp()];
+                    let ps = [
+                        ps[0] * Dual2::from_f64(k),
+                        ps[1] * Dual2::from_f64(rate),
+                        Dual2::from_f64(p),
+                    ];
+                    let dual = crate::ode::solver::solve_ode_g(
+                        &|u: &[Dual2<2>], p: &[Dual2<2>], _: f64, du: &mut [Dual2<2>]| {
+                            rhs(u, p, Dual2::from_f64(0.0), du)
+                        },
+                        &[Dual2::from_f64(start)],
+                        (0.0, stop),
+                        &ps,
+                        &[stop],
+                        &opts,
+                    );
+                    let dual = dual[0].u[0];
+                    assert!((dual.value - want).abs() / want < 5e-4, "{at}: dual {}", dual.value);
+                    let all = got[1..].iter().chain(back).chain(&dual.grad);
+                    for (g, w) in all.zip([dk, dr, dk, dr, dk, dr]) {
+                        let off = (g - w).abs() / want;
+                        assert!(off < 5e-3, "{at}: {got:?} {back:?} {dual:?} for {dk} {dr}");
+                        assert!(off.is_finite());
+                        slope = slope.max(off);
+                    }
+                }
+            }
+        }
+        eprintln!("MEASURE value {value:.1e}, derivatives {slope:.1e} of the amount");
+    }
+
     /// The block solve's lanes are the dense elimination's to round-off, under every stepper,
     /// stiff or not (measured worst relative difference over these 24 cases: 0, bit-identical; the bound
     /// leaves a few ulp of headroom for another libm). Mutation:

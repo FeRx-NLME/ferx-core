@@ -2493,7 +2493,7 @@ impl Lanes {
 
 impl sol::Stepper<f64> for Lanes {
     fn attempt(
-        &mut self, _rhs: &sol::RhsG<'_, f64>, u: &[f64], _params: &[f64], t: f64, dt: f64,
+        &mut self, rhs: &sol::RhsG<'_, f64>, u: &[f64], params: &[f64], t: f64, dt: f64,
         opts: &OdeSolverOptions,
     ) -> f64 {
         {
@@ -2541,7 +2541,36 @@ impl sol::Stepper<f64> for Lanes {
         for (i, x) in self.u_new.iter_mut().enumerate() {
             *x = buf[(un + i) * l];
         }
-        self.cl.err(sol::Carried::new(&buf[base * l..], l), u, dt, opts)
+        let c = sol::Carried::new(&buf[base * l..], l);
+        let sol::CarriedLayout::Ros { n, method } = self.cl else {
+            return self.cl.err(c, u, dt, opts);
+        };
+        if !self.cl.usable(c) {
+            return f64::INFINITY;
+        }
+        // The step's start (`f0`, `J`) is in the region the step read.
+        let s = sol::Carried::new(&buf[self.run.sl.carried[1 - self.cur] * l..], l);
+        let (un, mut x, mut f) = (self.cl.u_new_at(), Vec::new(), Vec::new());
+        let at = |i: usize, xi: f64| {
+            x.clear();
+            x.extend_from_slice(&u[..n]);
+            x[i] = xi;
+            f.resize(n, 0.0);
+            rhs(&x, params, t, &mut f);
+            f[i]
+        };
+        crate::ode::rosenbrock::err_norm_over_tolerance(
+            n,
+            method,
+            dt,
+            |i| c.at(un + i),
+            |i| c.at(un + n + i),
+            |i| u[i],
+            |i| s.at(n + i * n + i),
+            |i| s.at(i),
+            at,
+            opts,
+        )
     }
     fn u_new(&self) -> &[f64] {
         &self.u_new
