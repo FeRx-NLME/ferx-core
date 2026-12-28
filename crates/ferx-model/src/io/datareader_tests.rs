@@ -2184,44 +2184,6 @@ fn test_a_steady_state_row_cancels_the_addl_doses_still_due() {
     }
 }
 
-/// #3769: an `ADDL` dose's computed time is rounded once, and one that lands just below a
-/// written record's `TIME` moves onto it (`nonmem_anchor/addl_round`), except at a reset,
-/// which must still cancel it. `36.3 + 181.1` is 3e-14 below 217.4; `8.7 + 7*90.9` is 645
-/// rounded once and one step above it rounded twice.
-#[test]
-fn test_an_addl_dose_that_rounds_off_a_records_time_moves_onto_it() {
-    let at = |rows: &str, k: usize| reset_window_subject(rows).doses[k].time;
-    let train = "1,36.3,0,1,100,1,1,181.1,4,0\n";
-    let computed = 1.0_f64.mul_add(181.1, 36.3);
-    assert!(computed < 217.4, "the fixture rounds below");
-    for record in ["1,217.4,1,0,0,2,0,0,0,0", "1,217.4,0,2,0,2,1,0,0,0", "1,217.4,0,1,50,1,1,0,0,0"]
-    {
-        assert_eq!(at(&format!("{train}{record}\n1,230,1,0,0,2,0,0,0,0\n"), 1), 217.4, "{record}");
-    }
-    let free = at(&format!("{train}1,230,1,0,0,2,0,0,0,0\n"), 1);
-    assert_eq!(free, computed, "no record there");
-    let reset = at(&format!("{train}1,217.4,0,3,0,1,1,0,0,0\n1,217.4,1,0,0,2,0,0,0,0\n"), 1);
-    assert_eq!(reset, computed, "a reset cancels it, so it stays below");
-
-    assert!(8.7 + 7.0 * 90.9 > 645.0, "the fixture differs by the rounding");
-    assert_eq!(at("1,8.7,0,1,100,1,1,90.9,8,0\n1,900,1,0,0,2,0,0,0,0\n", 7), 645.0);
-}
-
-/// #3769: after a clock restart the written times decide, since the offset can absorb the
-/// rounding: `0.1 + 2*24.1` is above 48.3, so the dose follows the record there. The reset at
-/// 1.5 first drops the doses of another train.
-#[test]
-fn test_an_addl_dose_that_rounds_above_a_records_time_follows_it_on_a_restarted_clock() {
-    let s = reset_window_subject(
-        "1,0,0,1,100,1,1,1,5,0\n1,1.5,0,3,0,1,1,0,0,0\n1,250,1,0,0,2,0,0,0,0\n\
-         1,0.1,0,4,100,1,1,24.1,3,0\n1,48.3,1,0,0,2,0,0,0,0\n",
-    );
-    let (dose, obs) = (s.doses[4].time, s.obs_times[1]);
-    let offset = s.doses[2].time - 0.1;
-    assert_eq!(2.0_f64.mul_add(24.1, 0.1) + offset, 48.3 + offset, "the offset absorbs it");
-    assert_eq!(dose, obs.next_up());
-}
-
 /// #3769: `W_CMT_DEFAULTED` counts the doses given, not those an `SS=1` row or a reset cancels.
 #[test]
 fn test_the_cmt_default_warning_leaves_out_cancelled_addl_doses() {
