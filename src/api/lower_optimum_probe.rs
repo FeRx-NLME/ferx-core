@@ -37,7 +37,8 @@ fn near_singular_correlation(
                 && !init.omega_fixed.get(i).copied().unwrap_or(true)
                 && !init.omega_fixed.get(j).copied().unwrap_or(true);
             let denom = (omega[(i, i)] * omega[(j, j)]).sqrt();
-            if !free || !(denom > 0.0) {
+            let usable = denom > 0.0; // false for a NaN too
+            if !free || !usable {
                 continue;
             }
             let rho = omega[(i, j)] / denom;
