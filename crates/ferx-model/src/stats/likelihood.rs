@@ -2924,7 +2924,7 @@ pub fn gaussian_foce_accum(
 ///
 /// Built from the same `gaussian_foce_accum` loop as the FOCEI objective, for the
 /// SAEM f-SAEM kernel (`estimation::saem_imh`, #1449). Scope: Gaussian rows with
-/// diagonal R (SDE `p_obs` added η-independently); FREM overrides, `block_sigma` and
+/// diagonal R (SDE `p_obs` added η-independently), a FREM row's its own; `block_sigma` and
 /// IIV-on-RUV are gated out by the caller. `None` on a non-finite/non-positive variance.
 #[allow(clippy::too_many_arguments)]
 pub fn conditional_eta_precision(
@@ -2934,6 +2934,7 @@ pub fn conditional_eta_precision(
 ) -> Option<DMatrix<f64>> {
     let n_eta = eta_hat.len();
     let ruv_mult = model.ruv_obs_mult(subject, theta);
+    let frem = build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
     let terms = gaussian_foce_accum(
         subject,
         ipreds,
@@ -2943,7 +2944,7 @@ pub fn conditional_eta_precision(
         model.bloq_in_force(),
         p_obs,
         n_eta,
-        None,
+        frem.as_deref(),
         model.residual_error_eta,
         ruv_scale_from(eta_hat, model.residual_error_eta),
         ruv_mult.as_deref(),
