@@ -558,12 +558,13 @@ fn propagate_bounds_g<T: PkNum>(
         } else {
             Vec::new()
         };
+        let cut = walked.iter().find(|we| we.start <= w[0] && w[1] <= we.until);
+        let mut step = |state, a: T, b: T, rates: &Rates<T>| match cut {
+            Some(we) => walk_cut(states, state, a, b, we, pk, *rates),
+            None => states.flow(state, b - a, pk, rates),
+        };
         if group.len() < 2 {
-            let (a, b) = (dual_pos(w[0]), dual_pos(w[1]));
-            state = match walked.iter().find(|we| we.start <= w[0] && w[1] <= we.until) {
-                Some(we) => walk_cut(states, state, a, b, we, pk, rates),
-                None => states.flow(state, b - a, pk, &rates),
-            };
+            state = step(state, dual_pos(w[0]), dual_pos(w[1]), &rates);
             continue;
         }
         // Several breaks at this instant, each carrying its own jet. The flow is linear in
@@ -574,7 +575,7 @@ fn propagate_bounds_g<T: PkNum>(
         let mut rates = rates;
         for &i in &group {
             let (_, dual, kind) = moving_bounds[i];
-            state = states.flow(state, dual - at, pk, &rates);
+            state = step(state, at, dual, &rates);
             at = dual;
             if let Some((ch, r)) = break_rate_jump(kind, doses, dose_inf_dual, topology) {
                 add_rate(&mut rates, ch, r);
