@@ -313,12 +313,14 @@ fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
     v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
 }
 
-/// Which doses an `SS=1` record cancels here (#3762): the `ADDL` doses, due after its
-/// `TIME`, of every dose row before it in `(TIME, file order)`. As in NONMEM, the record
+/// Which doses an `SS=1` record cancels here (#3762): the `ADDL` doses due after it,
+/// of every dose row before it, both in `(TIME, file order)`. As in NONMEM, the record
 /// decides, never a lagged arrival, and the compartment does not matter
 /// (`nonmem_anchor/addl_ss1`). An explicit dose, or an implied one due earlier or at that
 /// `TIME`, is kept: the engines cancel it at the record (`dosing::ss_reset_live`), and a
-/// record listed before a co-timed `SS=1` row still sees it. An `SS=1` row without an `II`
+/// record listed before a co-timed `SS=1` row still sees it. One due at that `TIME` whose row
+/// comes later in the file (a file not sorted by time) sorts behind the `SS=1` dose, where
+/// the engines would keep it, so it goes here too. An `SS=1` row without an `II`
 /// is an ordinary dose there, so it cancels nothing here. The three slices are parallel, in
 /// file order, each train behind its own row.
 fn cancelled_by_steady_state(doses: &[DoseEvent], rec: &[usize], implied: &[bool]) -> Vec<bool> {
@@ -332,7 +334,7 @@ fn cancelled_by_steady_state(doses: &[DoseEvent], rec: &[usize], implied: &[bool
             }
             ss.iter().any(|&s| {
                 (doses[head].time, rec[head]) < (doses[s].time, rec[s])
-                    && doses[s].time < doses[i].time
+                    && (doses[s].time, rec[s]) < (doses[i].time, rec[i])
             })
         })
         .collect()
