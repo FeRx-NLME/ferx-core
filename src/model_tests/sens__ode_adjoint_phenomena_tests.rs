@@ -4442,8 +4442,7 @@ fn one_sided_jacobian(
 /// two coincident breaks reads them as a single break does (arrivals landed, ends still
 /// contributing). `∂f/∂η` against the one-sided second-order difference of the production
 /// predictor, which is how the kinked cells are read. Mutations, each failing this test:
-/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g` (the covariate-change
-/// cells); `obs_group_reading` returning the state unflowed (the sample cells).
+/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g`.
 #[test]
 fn breaks_on_a_fixed_record_are_served_and_match_one_sided_fd() {
     for ode in [false, true] {
@@ -7225,9 +7224,8 @@ fn near_tie_cells() -> Vec<NearTie> {
 ///
 /// Mutations, each failing this test: a `1e-9` h tolerance back in
 /// `compute_propagation_bounds`' merge, in `propagate_bounds_g`'s break positions, its left edge,
-/// its covariate-change edges, or its two groupings of coincident breaks together (either one
-/// alone changes nothing), or in any of `obs_boundary_correction`'s three matches (arrival,
-/// window end, earlier pulse); `active_rates_g` deciding at the midpoint (the rounding-step
+/// its record edges, or its two groupings of coincident breaks together (either one alone
+/// changes nothing); `active_rates_g` deciding at the midpoint (the rounding-step
 /// cell); the reach of `ResetGate::at_segment_indexed` back to `EVENT_MATCH_TOL` (the
 /// steady-state record cell); the first pulse end past the last event left out of the guards
 /// (the last-sample cell).
