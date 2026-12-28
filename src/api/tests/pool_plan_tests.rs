@@ -16,17 +16,32 @@ use crate::api::fit;
 
 use super::*;
 
+/// A closed-form pass needs eight subjects per worker, an `[odes]` pass one (#3740): 50 ODE
+/// subjects on 8 workers used to be scored on one thread. A closed form that only integrates
+/// for some subjects (transit) keeps the limit of eight.
 #[test]
-fn cheap_subject_dispatch_requires_enough_rows_per_active_worker() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    pool.install(|| {
-        assert!(!parallelize_cheap_subject_pass(1));
-        assert!(!parallelize_cheap_subject_pass(31));
-        assert!(parallelize_cheap_subject_pass(32));
-    });
-
-    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    serial.install(|| assert!(!parallelize_cheap_subject_pass(20)));
+fn cheap_subject_dispatch_requires_enough_work_per_active_worker() {
+    let parse = crate::parser::model_parser::parse_model_string;
+    let closed = parse(include_str!("../../../examples/one_cpt_iv.ferx")).unwrap();
+    let ode = parse(include_str!("../../../examples/mm_iv.ferx")).unwrap();
+    let transit = parse(include_str!("../../../examples/one_cpt_transit.ferx")).unwrap();
+    assert!(!closed.is_ode_based() && ode.is_ode_based());
+    assert!(transit.honors_ode_solver_opts(), "the transit model has an ODE fallback");
+    let on = |workers: usize, model: &crate::types::CompiledModel, n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        pool.install(|| parallelize_cheap_subject_pass(model, n))
+    };
+    assert!(!on(4, &closed, 1));
+    for model in [&closed, &transit] {
+        assert!(!on(4, model, 31));
+        assert!(on(4, model, 32));
+    }
+    assert!(!on(4, &ode, 3));
+    assert!(on(4, &ode, 4));
+    assert!(on(8, &ode, 50));
+    for model in [&closed, &ode] {
+        assert!(!on(1, model, 1000), "one worker never fans out");
+    }
 }
 
 #[test]

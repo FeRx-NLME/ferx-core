@@ -1252,7 +1252,7 @@ fn subject_nlls(
             interaction,
         )
     };
-    if crate::pool::parallelize_cheap_subject_pass(population.subjects.len()) {
+    if crate::pool::parallelize_cheap_subject_pass(model, population.subjects.len()) {
         let subjects = &population.subjects;
         crate::par::map(subjects.len(), |i| eval((i, &subjects[i])))
     } else {

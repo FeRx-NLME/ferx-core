@@ -792,13 +792,17 @@ pub(crate) fn thread_warnings(
 /// those loops can contain enough work to benefit from every available worker only when the
 /// algorithm exposes finer-grained parallelism.
 ///
-/// Eight subjects per worker are required: below that granularity the fixed scheduling/join
-/// cost dominates the small closed-form fixtures used by interactive and test callers. The
-/// threshold scales with pool width and leaves expensive subject kernels free to use their
-/// existing parallel paths.
-pub(crate) fn parallelize_cheap_subject_pass(n_subjects: usize) -> bool {
+/// A closed-form model needs eight subjects per worker: below that granularity the fixed
+/// scheduling/join cost dominates the small fixtures used by interactive and test callers.
+/// An `[odes]` model needs one, because each subject integrates (#3740). Measured on 8 workers
+/// of an Apple M5 Pro, serial against parallel, with Michaelis-Menten ODE models: 8 subjects
+/// 100 against 29 us, 50 of them 607 against 121 us; closed form: 32 subjects 21 against 20 us,
+/// 64 of them 40 against 23 us. A small linear ODE subject costs about as much as a closed-form
+/// one (1 to 2 us); there the choice made no measurable difference to a whole fit.
+pub(crate) fn parallelize_cheap_subject_pass(model: &CompiledModel, n_subjects: usize) -> bool {
     let workers = rayon::current_num_threads();
-    workers > 1 && n_subjects >= workers.saturating_mul(8)
+    let per_worker = if model.is_ode_based() { 1 } else { 8 };
+    workers > 1 && n_subjects >= workers.saturating_mul(per_worker)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
