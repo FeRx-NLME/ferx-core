@@ -270,10 +270,10 @@ fn fits_of_another_ferx_version_are_refused_for_resume_and_reuse() {
     let refused = |json: &serde_json::Value, there: &str| {
         std::fs::write(&path, json.to_string()).expect("write");
         let disk = SearchManifest::read(&path).expect("an older manifest still reads");
-        for refusal in [
-            manifest.check_compatible(&disk, dir.path()).expect_err("resume"),
-            manifest.same_fits(&disk, dir.path()).expect_err("reuse"),
-        ] {
+        let resume = manifest.check_compatible(&disk, dir.path()).expect_err("resume");
+        assert!(resume.ends_with("Run the search again without `--resume`."), "{resume}");
+        assert!(!resume.contains("Point `--resume`"), "{resume}");
+        for refusal in [resume, manifest.same_fits(&disk, dir.path()).expect_err("reuse")] {
             assert!(refusal.contains("the ferx version differs"), "{refusal}");
             assert!(refusal.contains(there) && refusal.contains(&now), "{refusal}");
         }

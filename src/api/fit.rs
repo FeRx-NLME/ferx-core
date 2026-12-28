@@ -1356,6 +1356,14 @@ fn fit_unstamped(
     // opposite of what the penalty asks for. `+ 0.0` when unregularized.
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
     let rank_ofv = |r: &FitResult| r.ofv + nn_reg.penalty_value(&r.theta);
+    // Only start 0 reads the checkpoint, and only the winner's warnings are returned: keep
+    // what start 0 said about the file, or a fit another start wins would not say it.
+    let checkpoint_note = results.first().and_then(|(_, r)| r.as_ref().ok()).and_then(|r| {
+        let says = |w: &&String| {
+            w.starts_with("Resuming from checkpoint") || w.starts_with("Ignoring checkpoint")
+        };
+        r.warnings.iter().find(says).cloned()
+    });
     let (best, failed_starts, starts) = select_start(results, rank_ofv, nn_reg.is_active());
 
     match best {
@@ -1369,6 +1377,9 @@ fn fit_unstamped(
         ))),
         Some((k, mut result)) => {
             result.warnings.splice(0..0, pre_warnings);
+            if k != 0 {
+                result.warnings.extend(checkpoint_note);
+            }
             if !failed_starts.is_empty() {
                 result.warnings.push(format!(
                     "Multi-start: {} of {n} starts failed: {}",

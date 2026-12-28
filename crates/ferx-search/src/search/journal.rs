@@ -451,11 +451,14 @@ impl SearchManifest {
             ))
         };
         if disk.ferx_version != self.ferx_version {
-            return refuse(
-                "the ferx version",
+            // Not `refuse`: the user is in the directory the search was created in.
+            return Err(format!(
+                "cannot resume the search in `{}`: the ferx version differs (on disk: {}, \
+                 now: {}). Run the search again without `--resume`.",
+                dir.display(),
                 describe_version(&disk.ferx_version),
-                describe_version(&self.ferx_version),
-            );
+                describe_version(&self.ferx_version)
+            ));
         }
         if disk.criterion != self.criterion {
             return refuse("the ranking criterion", disk.criterion.clone(), self.criterion.clone());

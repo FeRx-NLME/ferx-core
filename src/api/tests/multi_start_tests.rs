@@ -154,6 +154,7 @@ fn per_start_options_reseed_the_samplers_the_chain_runs_and_share_the_is_seeds()
         imp_seed: Some(5),
         impmap_seed: None,
         global_search: true,
+        checkpoint: true,
         ..FitOptions::default()
     };
     for k in 1..6 {
@@ -168,6 +169,7 @@ fn per_start_options_reseed_the_samplers_the_chain_runs_and_share_the_is_seeds()
         assert_eq!(o.imp_seed, Some(5));
         assert_eq!(o.impmap_seed, None);
         assert!(!o.global_search);
+        assert!(!o.checkpoint);
     }
     let seeds: std::collections::HashSet<_> =
         (1..6).map(|k| per_start_options(&sampled, k).saem_seed).collect();
