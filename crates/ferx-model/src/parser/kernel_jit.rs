@@ -2035,16 +2035,15 @@ pub fn tangent(g: &Flat, h: &impl Fn(u32) -> Tr, tan: &HashMap<u32, Tr, FxBuild>
             y
         }),
         Flat::Pow { d, a, e } => {
-            // `e·aᵉ⁻¹`; at a zero base `1` for `e = 1` and `0` otherwise, as the forward duals
-            // and the native tangent (`rhs_ir`'s `powf_base_slope`) have it: taken literally,
-            // `0.56·0^(−0.44)` is `inf`, a `NaN` once a zero tangent multiplies it (#3158). The
-            // power reads `1` off the zero base, so the arm not taken stays finite, and there
-            // `e·1^(e−1)` is already the `1` that `e = 1` keeps.
+            // `e·aᵉ⁻¹`; at a zero base `0` for `e < 1`, as the forward duals and the native tangent
+            // (`rhs_ir`'s `powf_base_slope`) have it: taken literally, `0.56·0^(−0.44)` is `inf`, a
+            // `NaN` once a zero tangent multiplies it (#3158). The power reads `1` there, so the arm
+            // not taken stays finite.
             let at0 = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Eq, h(a), Tr::k(0.0), x, y);
-            let linear = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Eq, h(e), Tr::k(1.0), x, y);
+            let below = |x: Tr, y: Tr| Tr::select_if(BranchCmp::Lt, h(e), Tr::k(1.0), x, y);
             let base = t(a).map(|x| {
-                let d = h(e) * at0(Tr::k(1.0), h(a)).pow(h(e) - Tr::k(1.0));
-                at0(linear(d, Tr::k(0.0)), d) * x
+                let d = h(e) * at0(below(Tr::k(1.0), h(a)), h(a)).pow(h(e) - Tr::k(1.0));
+                at0(below(Tr::k(0.0), d), d) * x
             });
             let expo = t(e).map(|y| {
                 // `aᵉ·ln a`, defined for `a > 0`; `0^e` is flat in `e` there. A selection, not

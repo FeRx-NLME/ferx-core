@@ -402,14 +402,14 @@ impl Func {
     fn k(&mut self, c: f64) -> V {
         self.push(Inst::Const(c.to_bits()))
     }
-    /// `∂(xʸ)/∂x = y·x^(y−1)`; at a zero base, `1` for `y = 1` (`x¹` is `x`) and `0` for every
-    /// other exponent: the forward duals' convention at `x = 0` (`DualT::pow`, `Dual2::powd`,
-    /// `Taylor::pow`, the lane `pow` above), which [`tangent`] and [`reverse`] must share. Taken
-    /// literally, `0.56·0^(−0.44)` is `inf`, and `inf` times a zero tangent is `NaN`: a
-    /// Rosenbrock `J` with a `NaN` entry leaves `W` singular at every step size, so a Hill term
-    /// below 1 on a concentration that starts at zero never took a stiff step (#3158). The power
-    /// runs on `1` at the zero base, so the discarded arm stays finite, and there `y·1^(y−1)`
-    /// is already the `1` that `y = 1` keeps.
+    /// `∂(xʸ)/∂x = y·x^(y−1)`; at a zero base, `0` for `y < 1`, where that is infinite: the forward
+    /// duals' convention at `x = 0` (`DualT::pow`, `Dual2::powd`, `Taylor::pow`, the lane `pow`
+    /// above), which [`tangent`] and [`reverse`] must share. Taken literally, `0.56·0^(−0.44)` is
+    /// `inf`, and `inf` times a zero tangent is `NaN`: a Rosenbrock `J` with a `NaN` entry leaves
+    /// `W` singular at every step size, so a Hill term below 1 on a concentration that starts at
+    /// zero never took a stiff step (#3158). The power runs on `1` there, so the discarded arm
+    /// stays finite. Every other exponent keeps the formula, whose own derivative is then right
+    /// too: `2` for the curvature of `x²`.
     ///
     /// The flat `0` assumes the base has no sensitivity where it is exactly 0, as a state before
     /// its first input does. A base that reaches exactly 0 while depending on a parameter gets a
@@ -418,12 +418,12 @@ impl Func {
     fn powf_base_slope(&mut self, x: V, y: V) -> V {
         let (z, one) = (self.k(0.0), self.k(1.0));
         let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
-        let xs = self.push(Inst::Select(at0, one, x));
+        let below = self.push(Inst::Cmp(Cc::Lt, y, one));
+        let flat = self.push(Inst::And(at0, below));
+        let xs = self.push(Inst::Select(flat, one, x));
         let ym1 = self.push(Inst::Sub(y, one));
         let p = self.push(Inst::Powf(xs, ym1));
         let d = self.push(Inst::Mul(y, p));
-        let not_linear = self.push(Inst::Cmp(Cc::Ne, y, one));
-        let flat = self.push(Inst::And(at0, not_linear));
         self.push(Inst::Select(flat, z, d))
     }
 
@@ -1135,9 +1135,20 @@ impl<'a> Lower<'a> {
         self.note_sum(&o, &[(a, Slope::One(true))]);
         o
     }
+    /// `c·aⁿ⁻ᵏ`, and `0` where the power is infinite: at a zero base with `n < k`.
+    fn times_power(&mut self, c: V, (a, a_zero): (V, V), n: V, k: f64) -> V {
+        let (z, one, k) = (self.k(0.0), self.k(1.0), self.k(k));
+        let below = self.ins(Inst::Cmp(Cc::Lt, n, k));
+        let flat = self.ins(Inst::And(a_zero, below));
+        let safe = self.ins(Inst::Select(flat, one, a));
+        let m = self.ins(Inst::Sub(n, k));
+        let p = self.ins(Inst::Powf(safe, m));
+        let d = self.ins(Inst::Mul(c, p));
+        self.ins(Inst::Select(flat, z, d))
+    }
     /// the forward dual's `pow`: a constant exponent (no tangent) is `powf` lifted with
-    /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)` (the constant `powf(a,
-    /// n)` at `a = 0`, except `n = 1`, which stays the lifted `a`: `x¹` is `x`, #3158);
+    /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)`, a power that is infinite
+    /// (at `a = 0`) taken as `0` (`dual2::power_below`, #3158);
     /// otherwise the derivatives of `exp(e · ln a)` on `powf`'s value, except at `a = 0`, where it is
     /// that same constant-exponent arm (#3194).
     ///
@@ -1164,36 +1175,19 @@ impl<'a> Lower<'a> {
             });
         }
         let pv = self.ins(Inst::Powf(av, n));
-        // The lifted arm, kept for `a ≠ 0`.
-        let al = self.ins(Inst::Select(a_zero, one, av));
-        let nm1 = self.ins(Inst::Sub(n, one));
-        let pm1 = self.ins(Inst::Powf(al, nm1));
-        let h1 = self.ins(Inst::Mul(n, pm1));
+        let h1 = self.times_power(n, (av, a_zero), n, 1.0);
         let h2 = (self.layout.m > 0).then(|| {
-            let one = self.k(1.0);
             let nm1 = self.ins(Inst::Sub(n, one));
             let nn = self.ins(Inst::Mul(n, nm1));
-            let two = self.k(2.0);
-            let nm2 = self.ins(Inst::Sub(n, two));
-            let pm2 = self.ins(Inst::Powf(al, nm2));
-            self.ins(Inst::Mul(nn, pm2))
+            self.times_power(nn, (av, a_zero), n, 2.0)
         });
-        let mut a_l = a.to_vec();
-        a_l[0] = al;
-        let lifted = self.unary(&a_l, pv, h1, h2);
-        // For the pair pass a number of its own: it takes a relation's weight from the adjoint of
-        // its result, and `pv` would hold the constant arm's too, at the zero where that is kept.
-        let kept = if self.rels.is_some() { self.ins(Inst::Powf(av, n)) } else { pv };
-        let flat = self.constant(kept);
-        let not_linear = self.ins(Inst::Cmp(Cc::Ne, n, one));
-        let flat_at = self.ins(Inst::And(a_zero, not_linear));
-        let const_exp = self.select(flat_at, &flat, &lifted);
+        let const_exp = self.unary(a, pv, h1, h2);
         let Some(cond) = all_zero else {
             return const_exp;
         };
         // The general arm, kept when the exponent carries a tangent and `a ≠ 0`. At `a = 0`
         // it would read `ln 0 = −∞` (a `0/0` tangent, #3194); there the constant-exponent
-        // arm's flat `0ᵉ` is kept, the same convention, and `ln` runs on the safe `1`.
+        // arm is kept, `0ᵉ` being flat in `e`, and `ln` runs on the safe `1`.
         let keep = self.ins(Inst::Or(cond, a_zero));
         let ones = self.constant(one);
         let a_g = self.select(keep, &ones, a);
