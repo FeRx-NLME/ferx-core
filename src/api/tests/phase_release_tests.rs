@@ -52,6 +52,7 @@ fn a_fit_whose_settle_check_does_not_apply_leaves_its_workers_empty() {
             &population,
             &model.default_params,
             &options,
+            0,
         )
         .expect("the fit");
         assert!(r.sir_ess.is_some(), "fixture: SIR ran: {:?}", r.warnings);

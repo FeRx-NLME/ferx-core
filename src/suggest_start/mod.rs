@@ -42,7 +42,7 @@ use sweep::{sweep_slots, sweep_slots_ebe, sweep_unwritten_thetas, sweep_unwritte
 #[derive(Debug, Clone)]
 pub struct SuggestedStart {
     /// Clone of `model.default_params` with non-fixed thetas overwritten by NCA
-    /// estimates and, for the CL eta, omega updated from inter-subject variability.
+    /// estimates and, for the CL eta, a non-fixed omega updated from inter-subject variability.
     pub params: ModelParameters,
     /// Per-theta (and per-omega) notes about what was and wasn't estimated.
     pub warnings: Vec<String>,
@@ -1156,11 +1156,13 @@ fn build_params(
         }
     }
 
-    // Update omega for CL eta if we have inter-subject CV².
+    // Update omega for CL eta if we have inter-subject CV², unless it is `FIX` (#3768).
     // Update the single diagonal element in-place so that block_omega off-diagonal
     // entries (correlated etas) are not discarded.
     if let Some(cv2) = pop.cl_cv2 {
-        if let Some(cl_eta_idx) = cl_eta_omega_idx {
+        if let Some(cl_eta_idx) =
+            cl_eta_omega_idx.filter(|&k| !params.omega_fixed.get(k).copied().unwrap_or(false))
+        {
             let omega_var = cv2.clamp(0.01, 2.0);
             let mut m = params.omega.matrix.clone();
             m[(cl_eta_idx, cl_eta_idx)] = omega_var;
@@ -1266,6 +1268,26 @@ mod tests {
         let population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
         let result = inits_from_nca(&model, &population, NcaInit::Nca).unwrap();
         assert_eq!(result.params.theta[0], original_val, "fixed theta must not be overwritten");
+    }
+
+    /// #3768: the CL ω read from the between-subject CV² of the NCA clearances replaced a
+    /// `FIX` value, which the fit then held and reported as fixed.
+    #[test]
+    fn nca_leaves_a_fixed_cl_omega_and_still_writes_a_free_one() {
+        let mut model = parse_model_file(Path::new("examples/warfarin.ferx")).unwrap();
+        let population = read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).unwrap();
+        let declared = model.default_params.omega.matrix.clone();
+        for method in [NcaInit::Nca, NcaInit::Sweep, NcaInit::Ebe] {
+            model.default_params.omega_fixed[0] = false;
+            let free = inits_from_nca(&model, &population, method).unwrap().params;
+            assert_ne!(free.omega.matrix[(0, 0)], declared[(0, 0)], "premise: NCA writes ω(CL)");
+
+            model.default_params.omega_fixed[0] = true;
+            let fixed = inits_from_nca(&model, &population, method).unwrap().params;
+            assert_eq!(fixed.omega.matrix, declared);
+            // Only the ω is held: the NCA clearance is still written.
+            assert_ne!(fixed.theta[0], model.default_params.theta[0]);
+        }
     }
 
     // The early returns of `nca_with_sweep` / `nca_with_ebe` below return `Ok` since
