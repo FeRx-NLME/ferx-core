@@ -524,12 +524,14 @@ pub fn is_closed_form_kind(kind: InputRateKind) -> bool {
 /// its presence declines the whole model from the closed-form path — mirroring
 /// the single-route flip-flop reroute (`absorption_flip_flop_at`). `first_order`
 /// never flips (the `ka ≈ ke` limit is handled inside the kernel).
-// `!(ke < bound)` is deliberate (not `ke >= bound`): it declines a transient `NaN`
-// `ke`/`bound` too (`NaN < x` is false → `!false` = true → decline), matching the
-// kernels' own `!(ke < ktr)` NaN-safe guards. Suppress the partial-ord lint that
-// would "simplify" it to the NaN-unsafe `>=` form.
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn route_flips(f: &InputRateForcing, dp: &DispParams<f64>, p: &[f64]) -> bool {
+///
+/// `!(ke < bound)` is deliberate (not `ke >= bound`): it declines a transient `NaN`
+/// `ke`/`bound` too (`NaN < x` is false → `!false` = true → decline), matching the
+/// kernels' own `!(ke < ktr)` NaN-safe guards.
+///
+/// Generic over the number type so a compiled recording makes these decisions on its own
+/// values ([`routes_flip`]).
+fn route_flips<T: PkNum>(f: &InputRateForcing, dp: &DispParams<T>, p: &[T]) -> bool {
     match dp.periph {
         None => {
             // One-compartment: the convergence bound is on `ke = CL/V`, matching
@@ -541,12 +543,18 @@ fn route_flips(f: &InputRateForcing, dp: &DispParams<f64>, p: &[f64]) -> bool {
                     // `NaN` parameter declines.
                     let n = forcing_arg(f, p, 0, 0.0);
                     let mtt = forcing_arg(f, p, 1, 1.0);
-                    !(mtt > 0.0 && n >= 0.0) || ke.is_nan()
+                    !(mtt.br_cmp_c(BranchCmp::Gt, 0.0) && n.br_cmp_c(BranchCmp::Ge, 0.0))
+                        || !ke.br_cmp(BranchCmp::Le, ke) // `ke` is `NaN`
                 }
                 InputRateKind::InverseGaussian => {
                     let mat = forcing_arg(f, p, 0, 1.0);
                     let cv2 = forcing_arg(f, p, 1, 1.0);
-                    mat <= 0.0 || cv2 <= 0.0 || !(ke < 1.0 / (2.0 * mat * cv2))
+                    mat.br_cmp_c(BranchCmp::Le, 0.0)
+                        || cv2.br_cmp_c(BranchCmp::Le, 0.0)
+                        || !ke.br_cmp(
+                            BranchCmp::Lt,
+                            T::from_f64(1.0) / (T::from_f64(2.0) * mat * cv2),
+                        )
                 }
                 _ => false,
             }
@@ -561,13 +569,13 @@ fn route_flips(f: &InputRateForcing, dp: &DispParams<f64>, p: &[f64]) -> bool {
                 InputRateKind::Transit => {
                     let n = forcing_arg(f, p, 0, 0.0);
                     let mtt = forcing_arg(f, p, 1, 1.0);
-                    crate::sens::two_cpt::transit_2cpt_domain_ok::<f64>(dp.cl, dp.v, q, v2, n, mtt)
+                    crate::sens::two_cpt::transit_2cpt_domain_ok::<T>(dp.cl, dp.v, q, v2, n, mtt)
                         .is_none()
                 }
                 InputRateKind::InverseGaussian => {
                     let mat = forcing_arg(f, p, 0, 1.0);
                     let cv2 = forcing_arg(f, p, 1, 1.0);
-                    crate::sens::two_cpt::ig_2cpt_domain_ok::<f64>(dp.cl, dp.v, q, v2, mat, cv2)
+                    crate::sens::two_cpt::ig_2cpt_domain_ok::<T>(dp.cl, dp.v, q, v2, mat, cv2)
                         .is_none()
                 }
                 _ => false,
@@ -599,6 +607,24 @@ pub struct MrScope<'a> {
 /// `dose_attr_map`); and no route in its flip-flop domain (`route_flips`). Returns `None`
 /// when out of scope, and the caller falls back to the ODE path (always correct).
 pub fn mr_scope<'a>(
+    model: &'a crate::types::CompiledModel, subject: &crate::types::Subject, theta: &[f64],
+    eta: &[f64],
+) -> Option<MrScope<'a>> {
+    mr_scope_any_domain(model, subject, theta, eta)
+        .filter(|s| !routes_flip(s.spec, &s.dp, &s.pk.values))
+}
+
+/// Whether any route is in its flip-flop domain ([`route_flips`]) at these parameters. A
+/// compiled recording asks it of its own values, so that which engine it recorded is part
+/// of its guard: plans of the closed form and of the integration share a subject's cache
+/// entry, and each must serve only the points where [`mr_scope`] picks it (#3745). Every
+/// route is asked, so one pattern of branches is one guard.
+pub(crate) fn routes_flip<T: PkNum>(spec: &OdeSpec, dp: &DispParams<T>, p: &[T]) -> bool {
+    spec.input_rate.iter().fold(false, |any, f| route_flips(f, dp, p) | any)
+}
+
+/// [`mr_scope`] without its one test of the parameter point, the flip-flop domain.
+pub(crate) fn mr_scope_any_domain<'a>(
     model: &'a crate::types::CompiledModel, subject: &crate::types::Subject, theta: &[f64],
     eta: &[f64],
 ) -> Option<MrScope<'a>> {
@@ -672,9 +698,6 @@ pub fn mr_scope<'a>(
         return None;
     }
     let dp = recover_disp_params_g::<f64>(spec, &disp, &pk.values, &subject.covariates)?;
-    if spec.input_rate.iter().any(|f| route_flips(f, &dp, &pk.values)) {
-        return None;
-    }
     Some(MrScope { spec, disp, dp, pk })
 }
 
@@ -2264,6 +2287,66 @@ pub mod tests {
             mr_predictions(&ig, &subject, &theta, &[0.0]).is_none(),
             "an igd route past its flip-flop bound must decline"
         );
+    }
+
+    /// The closed form and the integration record different plans for one subject, chosen by
+    /// the flip-flop test of the point. Each must serve only its own side of that test, or a
+    /// point's predictions depend on which plan was recorded first — on several threads, on
+    /// the order subjects of one design reach the shared cache (#3745).
+    #[test]
+    fn a_recorded_plan_serves_only_the_points_of_its_own_engine() {
+        use crate::sens::ode_provider::adjoint::{plan_forward, MR_PLAN_OFF};
+        const IG: &str = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 100.0)
+  theta TVV(50.0, 5.0, 500.0)
+  theta TVMAT(4.0, 0.05, 24.0)
+  theta TVCV2(0.5, 0.001, 10.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP_ERR ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV
+  MAT = TVMAT
+  CV2 = TVCV2
+[structural_model]
+  ode(states=[central])
+[odes]
+  d/dt(central) = igd(mat=MAT, cv2=CV2) - CL/V*central
+[scaling]
+  y = central / V
+[error_model]
+  DV ~ proportional(PROP_ERR)
+"#;
+        let subject = mk_subject(
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+            vec![0.5, 1.0, 2.0, 4.0, 8.0, 16.0],
+        );
+        // `ke = CL/V` against the bound `1/(2·MAT·CV²) = 0.25`.
+        let closed = [5.0, 50.0, 4.0, 0.5];
+        let flipped = [20.0, 50.0, 4.0, 0.5];
+        let eta = [0.1];
+        assert!(mr_scope(&parse(IG), &subject, &closed, &eta).is_some());
+        assert!(mr_scope(&parse(IG), &subject, &flipped, &eta).is_none());
+        let bits = |model: &crate::types::CompiledModel, theta: &[f64]| -> Vec<u64> {
+            let layout = crate::sens::num::vm::Layout::F64;
+            let (_, y, _) = plan_forward(model, &subject, None, theta, &eta, layout).unwrap();
+            y.iter().map(|v| v.to_bits()).collect()
+        };
+        // Each point on a model of its own: nothing recorded before it.
+        let alone = |theta: &[f64]| bits(&parse(IG), theta);
+        MR_PLAN_OFF.with(|c| c.set(true));
+        let integrated = alone(&closed);
+        MR_PLAN_OFF.with(|c| c.set(false));
+        assert_ne!(alone(&closed), integrated, "the two engines must differ in bits here");
+
+        for (first, then) in [(&flipped, &closed), (&closed, &flipped)] {
+            let model = parse(IG);
+            assert_eq!(bits(&model, first), alone(first));
+            assert_eq!(bits(&model, then), alone(then), "after a plan recorded at {first:?}");
+            // And back, with both plans cached and the other one the last to serve.
+            assert_eq!(bits(&model, first), alone(first), "after a plan recorded at {then:?}");
+        }
     }
 
     #[test]

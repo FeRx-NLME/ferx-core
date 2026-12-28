@@ -1403,10 +1403,24 @@ pub fn record_ode<T: VmNum>(
     let mr_off = MR_PLAN_OFF.with(|c| c.get());
     #[cfg(not(any(test, feature = "test-support")))]
     let mr_off = false;
-    if let Some(s) =
-        crate::pk::modified_release::mr_scope(model, subject, theta, eta).filter(|_| !mr_off)
+    if let Some(s) = crate::pk::modified_release::mr_scope_any_domain(model, subject, theta, eta)
+        .filter(|_| !mr_off)
     {
-        return record_modified_release(model, subject, &s, th, et, prog);
+        // [`mr_scope`](crate::pk::modified_release::mr_scope)'s test of the point, made on the
+        // recording's values: whichever engine records below, the plan's guard holds only
+        // where a recording would pick the same one (#3745).
+        let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
+        let params: Vec<T> =
+            by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
+        let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
+            s.spec,
+            &s.disp,
+            &params,
+            &subject.covariates,
+        )?;
+        if !crate::pk::modified_release::routes_flip(s.spec, &dp, &params) {
+            return record_modified_release(model, subject, &s, th, et, &by_slot, &params, &dp);
+        }
     }
     if static_walk_subject_supported(model, subject) {
         let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
@@ -1476,31 +1490,24 @@ thread_local! {
 /// Admission (`mr_scope`) is the value path's own gate, so value and plan serve one set of
 /// subjects; a point where a recorded branch (a flip-flop domain, a non-positive slope) flips
 /// fails the plan's guard and is re-recorded, where the gate declines to the ODE walk.
+#[allow(clippy::too_many_arguments)]
 pub fn record_modified_release<T: VmNum>(
     model: &CompiledModel, subject: &Subject, s: &crate::pk::modified_release::MrScope<'_>,
-    th: &ThetaLeaves<'_, T>, et: &[T], prog: &crate::parser::model_parser::IndivParamProgram,
+    th: &ThetaLeaves<'_, T>, et: &[T], by_slot: &[Option<T>], params: &[T],
+    dp: &crate::pk::modified_release::DispParams<T>,
 ) -> Option<Vec<T>> {
     use crate::types::{PK_IDX_F, PK_IDX_LAGTIME};
-    let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
-    let params: Vec<T> =
-        by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
-    let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
-        s.spec,
-        &s.disp,
-        &params,
-        &subject.covariates,
-    )?;
     let (lag_cmt, f_bio) = (params[PK_IDX_LAGTIME], params[PK_IDX_F]);
     let preds: Vec<T> = subject
         .obs_times
         .iter()
         .map(|&t| {
             let y = crate::pk::modified_release::mr_observable_g(
-                &dp,
+                dp,
                 &s.spec.input_rate,
                 &subject.doses,
                 T::from_f64(t),
-                &params,
+                params,
                 lag_cmt,
                 f_bio,
             );

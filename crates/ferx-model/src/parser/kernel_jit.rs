@@ -3073,6 +3073,8 @@ impl Variants {
     /// did not serve last goes (the oldest, when each served some thread last). Two variants whose
     /// guards both hold at a point recorded the same branches there, so which one serves does not
     /// change a bit.
+    /// A recorder that chooses between engines on the values must therefore make that choice
+    /// on the recording type, so it is part of the guard (`record_ode`, #3745).
     fn with(&self, plan: Entry) -> Variants {
         let mut plans = self.plans.clone();
         if plans.len() >= MAX_VARIANTS {
