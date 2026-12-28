@@ -3067,6 +3067,37 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
     }
 }
 
+/// Steady-state pulses that overlap more than `PULSES_INDIVIDUAL` times: 21 with `D1 = 5` h every
+/// 0.25 h. One entry then carries the count, and every derivative with it.
+#[test]
+fn many_overlapping_steady_state_pulses_match_reconverged_fd() {
+    for case in ["D1", "R1"] {
+        let (jac, grad) = ss_window_gaps(case, false, false, false, false, true, 0.25);
+        assert!(jac < 2e-9, "{case}: ∂f/∂η {jac:.2e}");
+        assert!(grad < 1e-7, "{case}: gradient {grad:.2e}");
+    }
+}
+
+/// A search that drives a modeled rate toward 0 makes the infusion outlast its interval any
+/// number of times over. A recording that listed every running pulse held an addition for each in
+/// every segment: 83,333 pulses took 1.2 GB for one subject, and a fit used all memory.
+#[test]
+fn a_recording_does_not_grow_with_the_overlapping_steady_state_pulses() {
+    let m = ss_window_model("D1", false, false, false, false);
+    let s = ss_window_subject(&m, "D1", true, 12.0);
+    let d1 = m.theta_names.iter().position(|n| n == "TVD1").expect("the duration");
+    // Hours of infusion every 12 h: all but two of the pulses end after the last sample.
+    let size = |hours: f64| {
+        let mut theta = m.default_params.theta.clone();
+        theta[d1] = hours;
+        let run = plan_forward(&m, &s, None, &theta, &probe_eta(m.n_eta), terms::layout1(m.n_eta));
+        run.expect("the subject records and serves").0.n_insts()
+    };
+    let (few, many) = (size(2_400.0), size(240_000.0));
+    // 2094 and 2490: the search for the ends in reach takes a step more per doubling.
+    assert!(many < 2 * few, "{few} instructions at 200 pulses, {many} at 20000");
+}
+
 /// The same windows on the closed-form event walk, with and without `SS=1`. A recording
 /// keeps the walk's break order, which the moving window ends decide as much as a lagged
 /// arrival does: before every adjacent pair of breaks was guarded, a plan recorded with the
