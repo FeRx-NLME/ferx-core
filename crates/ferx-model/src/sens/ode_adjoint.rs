@@ -2632,6 +2632,17 @@ pub fn plan_forward_in(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    plan_forward_as(model, subject, lay, theta, sigma, eta, layout, false)
+}
+
+/// [`plan_forward_in`]; `pairs`: at the first-order layout, kept for the predictions' curvature
+/// ([`kj_fwd::Plan::curvature_of`]).
+#[allow(clippy::too_many_arguments)]
+fn plan_forward_as(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
+    sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout, pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let (n, n_obs) = (eta.len(), subject.observations.len());
     let n_out = if sigma.is_some() { 2 * n_obs } else { n_obs };
     let l = layout.lanes();
@@ -2662,7 +2673,7 @@ pub fn plan_forward_in(
                 return Some((plan.clone(), du, fwd));
             }
         }
-        serve_forward(plan, layout, &u, &p, n_out)
+        serve_forward_as(plan, layout, &u, &p, n_out, pairs)
     })
 }
 
@@ -2671,9 +2682,19 @@ pub fn plan_forward_in(
 pub fn serve_forward(
     plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    serve_forward_as(plan, layout, u, p, n_obs, false)
+}
+
+fn serve_forward_as(
+    plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
+    pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let l = layout.lanes();
     let mut du = vec![0.0; (n_obs + 1) * l];
-    let fwd = plan.forward_layout(layout, u, p, &mut du)?;
+    let fwd = match pairs {
+        true => plan.forward_pairs(u, p, &mut du)?,
+        false => plan.forward_layout(layout, u, p, &mut du)?,
+    };
     if du[n_obs * l] != 1.0 {
         return None;
     }
@@ -3302,12 +3323,16 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
 
 /// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
 /// every record (the static walk has no per-record disposition, #1920) and the static walk's
-/// scope. Anything else takes the event-driven walk.
+/// scope. Anything else takes the event-driven walk. Not the predictions' condition
+/// (`static_walk_subject_supported`): the hazard's own value solve goes on through a reset.
 #[cfg(feature = "survival")]
 pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
     !subject.has_ss_doses()
+        && !subject.has_cmt_toggles()
+        && model.n_kappa == 0
+        && !subject.has_tv_covariates()
         && !crate::pk::subject_needs_per_event_pk(model, subject)
-        && static_walk_subject_supported(model, subject)
+        && crate::sens::ode_provider::plain_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
@@ -3804,8 +3829,9 @@ pub fn iov_frem_mismatch(model: &CompiledModel, subject: &Subject) -> bool {
 /// Why [`exact_inner_hessian_or_decline`] has no Hessian at a point. Each is a *value*
 /// condition at that `(θ, η)` or a shape the caller never builds, none a scope exclusion of a
 /// parsed model: the objective the Hessian belongs to is itself repelled (or never asked) there,
-/// so a consumer repels too. A decline at a point the objective *does* score is a plan defect,
-/// and only that takes the consumers' finite-difference safety net (`agq::anchor_hessian`,
+/// so a consumer repels too. Where a parameter is itself infinite (`exp(800)`) the objective may
+/// still score, at predictions of 0, while the Hessian's reverse has `0·∞`: that point, and a plan
+/// defect, take the consumers' finite-difference safety net (`agq::anchor_hessian`,
 /// `stats::likelihood`'s non-Gaussian curvature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HessianDecline {
@@ -3853,31 +3879,37 @@ pub fn exact_inner_hessian_or_decline(
         )
     };
     // An endpoint-only subject has no Gaussian rows to record.
-    let p = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
-        PredLanes::new(Vec::new(), w, true)
+    let fwd = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
+        None
     } else {
-        canonical_jets(
-            model,
-            subject,
-            lay.as_deref(),
-            &params.theta,
-            Some(&params.sigma.values),
-            &eta,
+        let sigma = sde_sigma(model, Some(&params.sigma.values)).ok_or(D::Predictions)?;
+        let lay = lay.as_deref();
+        let at = terms::layout1(w);
+        Some(
+            plan_forward_as(model, subject, lay, &params.theta, sigma, &eta, at, w > 0)
+                .ok_or(D::Predictions)?,
         )
-        .ok_or(D::Predictions)?
     };
+    let p = PredLanes::new(fwd.as_ref().map_or(&[][..], |f| f.1.as_slice()), w, false);
     let ctx = LikCtx::new(model, subject, params);
-    let omega = crate::sens::focei_kernel::OmegaT::from_chol_cached(stacked_chol(
-        model, subject, params, w,
-    ))
-    .ok_or(D::Omega)?;
+    let so = StackedOmega::by_entry(stacked_chol(model, subject, params, w));
+    let omega =
+        crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone()).ok_or(D::Omega)?;
     let pv = ParT::of_with_omega(model, subject, params, omega);
-    let f: Vec<f64> = (0..p.rows()).map(|j| p.v(j)).collect();
-    let g: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_g(j).to_vec()).collect();
-    let q: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_q(j).to_vec()).collect();
-    let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f, &g, &q, &eta, &pv)
-        .ok_or(D::Kernel)?;
-    let mut h = DMatrix::from_fn(w, w, |a, b| h[a][b]);
+    let (seeds, mut h) =
+        agq::hessian_seeds(model, subject, &ctx, &so, &pv, &p, &eta).ok_or(D::Kernel)?;
+    let rows = p.rows();
+    for a in 0..w {
+        for b in 0..w {
+            h[(a, b)] += (0..rows).map(|j| seeds[a * rows + j].0 * p.g(j, b)).sum::<f64>();
+        }
+    }
+    let mut h = (&h + h.transpose()) * 0.5;
+    if let Some((plan, _, fwd)) = fwd.as_ref().filter(|_| w > 0) {
+        let weights: Vec<f64> = seeds[..rows].iter().map(|s| s.1).collect();
+        let c = plan.curvature_of(fwd, &weights).ok_or(D::Predictions)?;
+        h.iter_mut().zip(&c).for_each(|(h, c)| *h += c);
+    }
     if !h.iter().all(|v| v.is_finite()) {
         return Err(D::Kernel);
     }
@@ -4034,6 +4066,14 @@ impl StackedOmega {
     /// No prior: for a kernel that scores the data term alone.
     fn empty() -> Self {
         StackedOmega { chol: Vec::new(), placed: Vec::new() }
+    }
+    /// The factor `chol` alone, each entry a number of its own: a kernel, which is kept while Ω
+    /// moves, reads it. (An entry that is not placed is a constant of the kernel.)
+    fn by_entry(chol: Vec<Vec<f64>>) -> Self {
+        let entries = (0..chol.len()).flat_map(|r| (0..=r).map(move |c| (r, c)));
+        let placed = entries.filter(|&(r, c)| chol[r][c] != 0.0);
+        let placed = placed.map(|at| (usize::MAX, vec![at], 1.0)).collect();
+        StackedOmega { chol, placed }
     }
 }
 

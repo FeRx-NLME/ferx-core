@@ -141,7 +141,7 @@ pub struct LoopSpec {
     tables: OnceLock<Arc<LoopTables>>,
     /// Per state the η directions it can carry, at any time of the span (`StateLanes`).
     state_dirs: Vec<DirMask>,
-    /// The segment over its own inputs' directions, where they are fewer than the η's.
+    /// The segment over its own inputs' directions (`None` in such a one itself).
     basis: Option<Basis>,
 }
 
@@ -167,6 +167,10 @@ struct Basis {
     live: Vec<Vec<usize>>,
     /// The η directions of the plan the segment belongs to.
     n_eta: usize,
+    /// Whether they are fewer than the η directions the segment carries: a first-order run is
+    /// then along them. (A composed row sweep always is, `super::own`: every segment's kernels
+    /// are then one set, whichever η it carries.)
+    shorter: bool,
 }
 
 impl Basis {
@@ -185,6 +189,26 @@ impl Basis {
         for ((x, &i), live) in x.iter_mut().zip(&self.inputs).zip(&self.live) {
             let zb = &z[i * l + 1..(i + 1) * l];
             *x += live.iter().map(|&k| y[k] * zb[k]).sum::<f64>();
+        }
+    }
+    /// A triangle over this basis' `n` directions as one over the η, added to `to`: `Zᵀ·T·Z`.
+    fn square(&self, n: usize, tri: &[f64], z: &[f64], l: usize, to: &mut [f64]) {
+        let mut half = vec![0.0; n * (l - 1)];
+        for a in 0..n {
+            for b in 0..=a {
+                let t = tri[a * (a + 1) / 2 + b];
+                for (a, b) in [(a, b), (b, a)].into_iter().take(1 + usize::from(a != b)) {
+                    let zb = &z[self.inputs[b] * l + 1..];
+                    self.live[b].iter().for_each(|&k| half[a * (l - 1) + k] += t * zb[k]);
+                }
+            }
+        }
+        for (a, h) in half.chunks_exact(l - 1).enumerate() {
+            let za = &z[self.inputs[a] * l + 1..];
+            for &k in &self.live[a] {
+                let row = &mut to[k * (k + 1) / 2..][..=k];
+                row.iter_mut().zip(h).for_each(|(t, h)| *t += za[k] * h);
+            }
         }
     }
 }
@@ -218,7 +242,17 @@ impl LoopSpec {
     /// The directions a first-order run is along where they are the segment's own ([`Basis`]).
     #[cfg(test)]
     pub(super) fn own_directions(&self) -> Option<usize> {
-        self.basis.as_ref().map(|b| b.inputs.len())
+        self.basis.as_ref().filter(|b| b.shorter).map(|b| b.inputs.len())
+    }
+    /// The call along its own inputs' directions, and the input each of them is ([`Basis`]).
+    pub(super) fn along_inputs(&self) -> Option<(Arc<LoopSpec>, Vec<u32>)> {
+        let b = self.basis.as_ref()?;
+        Some((b.spec.clone(), b.inputs.iter().map(|&i| i as u32).collect()))
+    }
+    /// The operations of a step to each time the call stops at: the least it runs.
+    pub(super) fn step_work(&self) -> usize {
+        let step = self.bodies.methods.first().map_or(0, |m| m.step.prog.code.len());
+        step * (self.saveat.len() + self.interp_at.len())
     }
     /// The states the call carries.
     pub(super) fn n_state(&self) -> usize {
@@ -579,7 +613,8 @@ impl Pending {
             .map(|(i, &r)| if i < self.n_vars { (var_mask(i), u16::MAX) } else { caps(r) })
             .collect();
         let mut cache = chunk_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (prog, lits) = build_chunk(&self.body, &self.ins, &self.outs_r, spec, &mut cache);
+        let (prog, lits) =
+            build_chunk(&self.body, &self.ins, self.n_vars, &self.outs_r, spec, &mut cache);
         LoopBody {
             prog,
             lits: lits.iter().map(|&k| self.pool[k as usize]).collect(),
@@ -1148,7 +1183,7 @@ pub(super) fn record_segment(
     let live = |m: &DirMask| (0..n_eta).filter(|&k| m.has(k)).collect::<Vec<_>>();
     let own: Vec<usize> = (0..n + n_read).filter(|&i| of_input[i] != DirMask::NONE).collect();
     let all = of_input.iter().fold(DirMask::NONE, |a, m| a | m);
-    let basis = (own.len() < live(&all).len()).then(|| {
+    let basis = {
         let dir = |i: usize| own.iter().position(|&x| x == i);
         let mask = |i: usize| dir(i).map_or(DirMask::NONE, |d| of_input[i].along(d));
         let dirs =
@@ -1156,13 +1191,15 @@ pub(super) fn record_segment(
         Basis {
             spec: build((0..n).map(|i| of_state(i, mask(i))).collect(), dirs, None),
             live: own.iter().map(|&i| live(&of_input[i])).collect(),
+            shorter: own.len() < live(&all).len(),
             inputs: own.clone(),
             n_eta,
         }
-    });
+    };
     #[cfg(any(test, feature = "test-support"))]
-    super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.is_some())));
-    let spec = build(u_in, of_input[n..].iter().map(|m| (m.clone(), u16::MAX)).collect(), basis);
+    super::OWN_SEGMENTS.with(|c| c.set(c.get() + usize::from(basis.shorter)));
+    let caps_in = of_input[n..].iter().map(|m| (m.clone(), u16::MAX)).collect();
+    let spec = build(u_in, caps_in, Some(basis));
     // The record-time values: a run at the value-only layout.
     let vals = rec(|r| r.vals.clone());
     let mut inputs: Vec<f64> = u0v.clone();
@@ -1425,7 +1462,8 @@ impl LoopKernels {
         let along = if let Sweep::FromTape(_, hi) = sweep { hi } else { layout };
         let basis = spec.basis.as_ref().filter(|b| {
             let first = Layout { n: along.n, ..Layout::F64 };
-            matches!(sweep, Sweep::Forward | Sweep::Taped | Sweep::FromTape(..))
+            matches!(sweep, Sweep::Forward | Sweep::Taped | Sweep::TapedPairs | Sweep::FromTape(..))
+                && b.shorter
                 && along == first
                 && [0, b.n_eta].contains(&(along.n as usize))
         });
@@ -1464,7 +1502,7 @@ impl LoopKernels {
         let jumps = spec.bodies.jumps.iter().map(get).collect::<Option<Vec<_>>>()?;
         let sl = Slots::of(spec);
         let t = spec.tables.get_or_init(|| interned(LoopTables::of(spec, sl))).clone();
-        let taped = matches!(sweep, Sweep::Taped | Sweep::TapedRows);
+        let taped = matches!(sweep, Sweep::Taped | Sweep::TapedPairs | Sweep::TapedRows);
         let mut pad = [0; 2];
         if matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows) {
             for k in methods.iter().flatten().chain(forced.iter().flatten()).chain(&jumps) {
@@ -2784,15 +2822,17 @@ fn interp_coefs(
 ///
 /// Of a rows run ([`run_loop_rows`], [`super::Sweep::FromTapeRows`]) block 0 is the adjoints'
 /// values, which every seed shares, and block `1 + s` seed `s`'s tangents of them.
+///
+/// `tri`: a pair sweep's triangle ([`super::Sweep::Pairs`]), added to; empty for any other.
 pub fn run_loop_rev(
     spec: &LoopSpec, rev: &LoopKernels, log: &Log, blocks: usize, out_adj: &[f64],
-    in_adj: &mut [f64],
+    in_adj: &mut [f64], tri: &mut [f64],
 ) -> bool {
     let Some(b) = spec.basis.as_ref().filter(|_| rev.own) else {
-        return run_loop_rev_g(spec, rev, log, blocks, out_adj, in_adj);
+        return run_loop_rev_g(spec, rev, log, blocks, out_adj, in_adj, tri);
     };
     if rev.l == 1 {
-        return run_loop_rev_g(&b.spec, rev, log, blocks, out_adj, in_adj);
+        return run_loop_rev_g(&b.spec, rev, log, blocks, out_adj, in_adj, tri);
     }
     // The run's lanes, then the caller's.
     let (w, l) = (rev.l, 1 + b.n_eta);
@@ -2800,6 +2840,7 @@ pub fn run_loop_rev(
     let curved = |blk: usize| match rev.back {
         Some(super::Back::Curvature) => true,
         Some(super::Back::Gradient) => blk == 1,
+        Some(super::Back::Pairs) => true,
         _ => false,
     };
     let (mut oa, mut ia) = (take_buf(), take_buf());
@@ -2813,7 +2854,11 @@ pub fn run_loop_rev(
             }
         }
     }
-    let ok = run_loop_rev_g(&b.spec, rev, log, blocks, &oa, &mut ia);
+    let mut own_tri = vec![0.0; if tri.is_empty() { 0 } else { super::tri_slots(w) * w }];
+    let ok = run_loop_rev_g(&b.spec, rev, log, blocks, &oa, &mut ia, &mut own_tri);
+    if !own_tri.is_empty() {
+        b.square(w - 1, &own_tri, &log.z, l, tri);
+    }
     let adj = ia.chunks_exact(ni * w).zip(out_adj.chunks_exact(no * l));
     for (blk, (z, (own, y))) in in_adj.chunks_exact_mut(ni * l).zip(adj).enumerate() {
         for (z, own) in z.chunks_exact_mut(l).zip(own.chunks_exact(w)) {
@@ -2841,11 +2886,12 @@ pub fn run_loop_rev(
 /// [`run_loop_rev`] over the directions `rev`'s bodies are along.
 fn run_loop_rev_g(
     spec: &LoopSpec, rev: &LoopKernels, log: &Log, blocks: usize, out_adj: &[f64],
-    in_adj: &mut [f64],
+    in_adj: &mut [f64], tri: &mut [f64],
 ) -> bool {
     let (sl, l, nl) = (rev.sl, rev.l, spec.n * rev.l);
-    // A block's slots, then room for the next one's tape.
-    let (w, stride) = (sl.total * l, sl.total * l + rev.pad[1]);
+    // A block's slots (a pair sweep's triangle the last), then room for the next one's tape.
+    let slots = sl.total + tri.len() / l;
+    let (w, stride) = (slots * l, slots * l + rev.pad[1]);
     let mut adj = Padded::new(rev.pad[0].max(rev.pad[1]), blocks * stride);
     let fill = |adj: &mut [f64], at: usize, slots: usize| {
         for a in adj.chunks_exact_mut(stride) {
@@ -2943,6 +2989,13 @@ fn run_loop_rev_g(
                     k.doubled(table, sl.total as u32, &mut twice);
                     (&twice[..], 2 * stride, 1, kept[..k.tape[0]].as_ptr() as *mut f64)
                 } else {
+                    let mut table = table;
+                    if !tri.is_empty() {
+                        twice.clear();
+                        twice.extend_from_slice(table);
+                        twice.extend(sl.total as u32..slots as u32);
+                        table = &twice;
+                    }
                     (table, stride, blocks, kept[..k.tape[0]].as_ptr() as *mut f64)
                 };
                 let first = blocks - seeds * (stride / (w + rev.pad[1]));
@@ -2968,6 +3021,7 @@ fn run_loop_rev_g(
             }
         }
     }
+    tri.iter_mut().zip(&adj[sl.total * l..]).for_each(|(t, x)| *t += x);
     let in_w = in_adj.len() / blocks;
     for (a, g) in adj.chunks_exact(stride).zip(in_adj.chunks_exact_mut(in_w)) {
         let (u, caps) = (&a[sl.u * l..][..nl], &a[sl.caps * l..][..spec.n_caps * l]);

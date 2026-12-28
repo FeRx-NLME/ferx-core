@@ -82,12 +82,15 @@ impl<const N: usize> Dual2<N> {
     }
 
     /// `self^e`: a constant exponent is the power rule (exact for any base sign with
-    /// integer `n`); otherwise `exp(e·ln(self))` (needs `self.value > 0`).
+    /// integer `n`); otherwise that value with the derivatives of
+    /// `exp(e·ln(self))` (needs `self.value > 0`).
     pub fn powd(self, e: Self) -> Self {
         let const_exp =
             e.grad.iter().all(|&g| g == 0.0) && e.hess.iter().flatten().all(|&h| h == 0.0);
         if !const_exp {
-            return (e * self.ln()).exp();
+            // Its derivatives, on the value `f64` takes.
+            let v = self.value.ppowf(e.value);
+            return (e * self.ln()).lift2(v, v, v);
         }
         let (n, a) = (e.value, self.value);
         if a == 0.0 {
