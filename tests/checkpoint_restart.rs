@@ -155,6 +155,101 @@ fn hash_mismatch_starts_fresh() {
     checkpoint::remove(&path);
 }
 
+/// #3768: a file written before it can hold a moved `FIX` value. It is refused with the
+/// parameter's name, for a θ and for an ω; a file that holds the model's values is resumed.
+#[test]
+fn a_checkpoint_with_a_moved_fixed_value_is_refused() {
+    let _guard = fit_guard();
+    let src = MODEL_SRC
+        .replace("TVKA(1.0, 0.01, 50.0)", "TVKA(1.0, 0.01, 50.0, FIX)")
+        .replace("ETA_KA ~ 0.20", "ETA_KA ~ 0.20 FIX");
+    let model = parse_model_string(&src).expect("model parses");
+    let (_, pop) = load_model_and_pop();
+    let path = tmp_path("moved_fix");
+    let names = coordinate_names(&model.default_params);
+    let omega_ka = names.iter().position(|n| n.contains("ETA_KA")).expect("ω(KA) coordinate");
+    let mut opts = base_opts(&path);
+    opts.outer_maxiter = 0;
+
+    // Coordinate 2 is TVKA. A move far below the tolerance stands for optimizer round-off.
+    for (moved, by, resumed) in [(2, 1e-12, true), (2, -0.11, false), (omega_ka, -0.15, false)] {
+        let mut cp = checkpoint_with_tvcl(&model, 0.25);
+        cp.packed[moved] += by;
+        checkpoint::save_atomic(&path, &cp).unwrap();
+        let result = fit(&model, &pop, &model.default_params, &opts).expect("fit runs");
+
+        let tvcl = if resumed { 0.25 } else { 0.13 };
+        let case = format!("{} moved by {by}: {:?}", names[moved], result.warnings);
+        assert!((result.theta[0] - tvcl).abs() < 1e-6, "TVCL {}, {case}", result.theta[0]);
+        assert!((result.theta[2] - 1.0).abs() < 1e-11, "TVKA {}, {case}", result.theta[2]);
+        assert!((result.omega[(2, 2)] - 0.20).abs() < 1e-11, "ω {}, {case}", result.omega[(2, 2)]);
+        let said = |text: &str| result.warnings.iter().any(|w| w.contains(text));
+        assert_eq!(said("Resuming from checkpoint"), resumed, "{case}");
+        let refusal = format!("another value for the `FIX` parameter {} than", names[moved]);
+        assert_eq!(said(&refusal), !resumed, "{case}");
+    }
+    checkpoint::remove(&path);
+}
+
+/// There is one checkpoint file, so only start 0 of a multi-start fit resumes it: the other
+/// starts begin where they do without a checkpoint. All of them used to load it, which put
+/// every start on one point (review of #3775).
+#[test]
+fn only_start_0_of_a_multi_start_fit_resumes_the_checkpoint() {
+    let _guard = fit_guard();
+    let (model, pop) = load_model_and_pop();
+    let path = tmp_path("multi_start");
+    let mut opts = base_opts(&path);
+    opts.outer_maxiter = 0; // each start's row holds the point it began at
+    opts.n_starts = 3;
+    let starts = || {
+        let r = fit(&model, &pop, &model.default_params, &opts).expect("fit runs");
+        r.starts.iter().map(|s| s.theta.clone()).collect::<Vec<_>>()
+    };
+
+    checkpoint::remove(&path);
+    let fresh = starts();
+    checkpoint::save_atomic(&path, &checkpoint_with_tvcl(&model, 0.25)).unwrap();
+    let resumed = starts();
+
+    assert!((fresh[0][0] - 0.13).abs() < 1e-6, "{fresh:?}");
+    assert!((resumed[0][0] - 0.25).abs() < 1e-6, "{resumed:?}");
+    assert_eq!(resumed[1..], fresh[1..]);
+    assert_ne!(fresh[1], fresh[2]);
+    assert!(checkpoint::load(&path).is_none(), "a finished fit leaves no checkpoint");
+}
+
+/// Start 0 alone reads the checkpoint, so what it said about the file must reach the result
+/// when another start wins, for a resumed file and for a refused one, and once when start 0
+/// wins itself (round 2 of the review of #3775).
+#[test]
+fn a_multi_start_fit_says_what_it_did_with_the_checkpoint_whichever_start_wins() {
+    let _guard = fit_guard();
+    let (model, pop) = load_model_and_pop();
+    let path = tmp_path("multi_start_note");
+    let notes = |tvcl: f64, hash: &str| {
+        checkpoint::save_atomic(&path, &checkpoint_with_tvcl(&model, tvcl)).unwrap();
+        let mut opts = base_opts(&path);
+        opts.outer_maxiter = 0;
+        opts.n_starts = 3;
+        opts.checkpoint_model_hash = Some(hash.to_string());
+        // A poor TVCL, so that a perturbed start beats start 0 when that starts fresh.
+        let mut init = model.default_params.clone();
+        init.theta[0] = 1.0;
+        let r = fit(&model, &pop, &init, &opts).expect("fit runs");
+        let winner = r.starts.iter().position(|s| s.selected).expect("a winner");
+        let said = |text: &str| r.warnings.iter().filter(|w| w.starts_with(text)).count();
+        (winner, said("Resuming from checkpoint"), said("Ignoring checkpoint"))
+    };
+    // TVCL 9.0 is a worse start than any perturbed one, 0.13 a better one.
+    let (winner, resuming, ignoring) = notes(9.0, "MODELHASH");
+    assert!(winner != 0 && (resuming, ignoring) == (1, 0), "{winner} {resuming} {ignoring}");
+    let (winner, resuming, ignoring) = notes(9.0, "ANOTHER_MODEL");
+    assert!(winner != 0 && (resuming, ignoring) == (0, 1), "{winner} {resuming} {ignoring}");
+    assert_eq!(notes(0.13, "MODELHASH"), (0, 1, 0));
+    checkpoint::remove(&path);
+}
+
 #[test]
 fn disabled_ignores_existing_checkpoint() {
     let _guard = fit_guard();

@@ -97,7 +97,8 @@ fn near_singular_correlation_reads_free_entries_at_the_threshold() {
 
 #[test]
 fn a_lower_refit_warns_with_its_whole_estimate_and_marks_the_status() {
-    let (result, p, opts) = (fit_at(0.998), init(), FitOptions::default());
+    let (result, p) = (fit_at(0.998), init());
+    let opts = FitOptions { inits_from_nca: Some(crate::NcaInit::Nca), ..FitOptions::default() };
     let mut seen: Option<(ModelParameters, FitOptions)> = None;
     let refit_result = FitResult {
         sigma: vec![0.07],
@@ -145,6 +146,8 @@ fn a_lower_refit_warns_with_its_whole_estimate_and_marks_the_status() {
     assert!(!o.run_covariance_step && !o.sir && !o.checkpoint && !o.global_search);
     assert!(!o.report_final_gradient && !o.optimizer_trace && !o.verbose);
     assert_eq!((o.npde_nsim, o.n_starts), (0, 1));
+    // NCA values would replace the start asserted above.
+    assert_eq!(o.inits_from_nca, None);
 
     // Critical under its own code, typed at source and by its token alike, so the status
     // says so and `converged` stays.

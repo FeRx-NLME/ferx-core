@@ -679,7 +679,8 @@ pub(crate) fn dw_autocorrelation_warning(dw: f64, advice: &DwAdvice) -> Option<S
 ///
 /// Start 0 always returns the unmodified params. Starts 1..n multiply each
 /// log-packed theta by `exp(N(0, sigma))` and shift identity-packed thetas
-/// (negative lower bound) by `sigma * N(0,1)`. Omega and sigma are left
+/// (negative lower bound) by `sigma * N(0,1)`. A `FIX` theta keeps its value in
+/// every start, bounds clamp included (#3768). Omega and sigma are left
 /// unchanged — their starting values are typically less important than theta.
 pub(crate) fn perturb_init(
     params: &ModelParameters, start_idx: usize, sigma: f64, base_seed: u64,
@@ -694,11 +695,16 @@ pub(crate) fn perturb_init(
     let normal = StandardNormal;
     let mut p = params.clone();
     for (i, t) in p.theta.iter_mut().enumerate() {
+        let z: f64 = normal.sample(&mut rng);
+        // After the draw, so the thetas behind a `FIX` one start where they do without it.
+        if p.theta_fixed.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let lower = p.theta_lower.get(i).copied().unwrap_or(0.0);
         if theta_packs_log(lower) {
-            *t *= (sigma * normal.sample(&mut rng)).pexp();
+            *t *= (sigma * z).pexp();
         } else {
-            *t += sigma * normal.sample(&mut rng);
+            *t += sigma * z;
         }
         // Clamp to bounds to avoid starting outside the feasible region
         let lo = p.theta_lower.get(i).copied().unwrap_or(f64::NEG_INFINITY);
@@ -706,6 +712,12 @@ pub(crate) fn perturb_init(
         *t = t.clamp(lo, hi);
     }
     p
+}
+
+/// Where multi-start start `k` begins when start 0 begins at `params`: [`perturb_init`]
+/// under the fit's own `start_sigma` and `multi_start_seed`.
+fn start_point(params: &ModelParameters, k: usize, options: &FitOptions) -> ModelParameters {
+    perturb_init(params, k, options.start_sigma, options.multi_start_seed.unwrap_or(42))
 }
 
 /// The seed of one sampler (SAEM, Bayes, IMP, IMPMAP) on multi-start start `k`: start 0
@@ -734,6 +746,8 @@ pub(crate) fn per_start_seed(base: u64, k: usize) -> u64 {
 /// - `global_search`: CRS2-LM ignores the starting point and samples freely in
 ///   `[lower, upper]`, so running it on starts 1..n overrides the perturbation and makes
 ///   multi-start a no-op for those starts. It runs on start 0 only.
+/// - `checkpoint`: there is one checkpoint file, so only start 0 writes and resumes it.
+///   Shared, every start resumed from the same point and the spread was gone (#3768).
 pub(crate) fn per_start_options(options: &FitOptions, k: usize) -> FitOptions {
     let chain = if options.methods.is_empty() {
         std::slice::from_ref(&options.method)
@@ -760,6 +774,7 @@ pub(crate) fn per_start_options(options: &FitOptions, k: usize) -> FitOptions {
             crate::estimation::bayes::BAYES_DEFAULT_SEED,
         ),
         global_search: false,
+        checkpoint: false,
         ..options.clone()
     }
 }
@@ -1255,16 +1270,20 @@ fn fit_unstamped(
             penalized: nn_reg.is_active(),
         };
         let run = || {
-            fit_inner(model, scored_ref, pop_ref, population, init_params, options).map(|result| {
-                let probe = super::lower_optimum_probe::lower_optimum_warning(
-                    &result,
-                    init_params,
-                    options,
-                    &ranking,
-                    |start, opts| fit_inner(model, scored_ref, pop_ref, population, start, opts),
-                );
-                (result, probe)
-            })
+            fit_inner(model, scored_ref, pop_ref, population, init_params, options, 0).map(
+                |result| {
+                    let probe = super::lower_optimum_probe::lower_optimum_warning(
+                        &result,
+                        init_params,
+                        options,
+                        &ranking,
+                        |start, opts| {
+                            fit_inner(model, scored_ref, pop_ref, population, start, opts, 0)
+                        },
+                    );
+                    (result, probe)
+                },
+            )
         };
         // A pinned positive `threads` builds a fit-scoped pool sized to it (and surfaces a
         // build failure as `Err`, as before). The unpinned default reuses the shared
@@ -1291,9 +1310,7 @@ fn fit_unstamped(
     // pins `threads` from a `PoolPlan` and also sets `n_starts > 1` would otherwise get its
     // replicate-level pool *and* the full-width shared pool underneath every replicate
     // (#1115). Unpinned, the shared big-stack pool handles both levels as before.
-    let base_seed: u64 = options.multi_start_seed.unwrap_or(42);
     let n = options.n_starts;
-    let sigma = options.start_sigma;
 
     // Warn once (before the parallel section) that global_search only runs on start 0.
     let mut pre_warnings: Vec<String> = ltbs_warnings;
@@ -1310,7 +1327,7 @@ fn fit_unstamped(
 
     let par_starts = || -> Vec<(usize, Result<FitResult, EngineError>)> {
         crate::par::map(n, |k| {
-            let init_k = perturb_init(init_params, k, sigma, base_seed);
+            let init_k = start_point(init_params, k, options);
             let opts_k_storage;
             let opts_ref: &FitOptions = if k == 0 {
                 options
@@ -1318,7 +1335,12 @@ fn fit_unstamped(
                 opts_k_storage = per_start_options(options, k);
                 &opts_k_storage
             };
-            (k, fit_inner(model, scored_ref, pop_ref, population, &init_k, opts_ref))
+            // The checkpoint sink is per thread, and a worker waiting inside start 0 can
+            // pick up another start: set start 0's aside, or it would lose it.
+            let result = crate::io::checkpoint::suspended(|| {
+                fit_inner(model, scored_ref, pop_ref, population, &init_k, opts_ref, k)
+            });
+            (k, result)
         })
     };
 
@@ -1334,6 +1356,14 @@ fn fit_unstamped(
     // opposite of what the penalty asks for. `+ 0.0` when unregularized.
     let nn_reg = crate::estimation::nn_reg::NnRegularizer::build(model, population, options);
     let rank_ofv = |r: &FitResult| r.ofv + nn_reg.penalty_value(&r.theta);
+    // Only start 0 reads the checkpoint, and only the winner's warnings are returned: keep
+    // what start 0 said about the file, or a fit another start wins would not say it.
+    let checkpoint_note = results.first().and_then(|(_, r)| r.as_ref().ok()).and_then(|r| {
+        let says = |w: &&String| {
+            w.starts_with("Resuming from checkpoint") || w.starts_with("Ignoring checkpoint")
+        };
+        r.warnings.iter().find(says).cloned()
+    });
     let (best, failed_starts, starts) = select_start(results, rank_ofv, nn_reg.is_active());
 
     match best {
@@ -1347,6 +1377,9 @@ fn fit_unstamped(
         ))),
         Some((k, mut result)) => {
             result.warnings.splice(0..0, pre_warnings);
+            if k != 0 {
+                result.warnings.extend(checkpoint_note);
+            }
             if !failed_starts.is_empty() {
                 result.warnings.push(format!(
                     "Multi-start: {} of {n} starts failed: {}",
@@ -1748,9 +1781,11 @@ fn kappa_occasion_labels(
 /// `[derived]` outputs, whose grids run past the last observation. `values` is
 /// `all_records` before `fitted_population` pruned it: the covariate values the
 /// `[derived]` and `[output]` columns read (#3456).
+///
+/// `start` is the multi-start index `init_params` was perturbed for (0 for a single fit).
 fn fit_inner(
     model: &CompiledModel, population: &Population, all_records: &Population, values: &Population,
-    init_params: &ModelParameters, options: &FitOptions,
+    init_params: &ModelParameters, options: &FitOptions, start: usize,
 ) -> Result<FitResult, EngineError> {
     // `SS=1` doses into a `zero_order()` compartment are lowered to the infusions they are
     // once, here, not by a clone of the subject in every walk (#2786). Validation has seen
@@ -2200,7 +2235,8 @@ fn fit_inner(
         // can fail on are in `check_model_data_rule`, whose first error `fit()` has already
         // returned before entering this function. No test covers it for that reason.
         let suggested = crate::suggest_start::inits_from_nca(model, population, method)?;
-        stage_params = suggested.params;
+        // These replace `init_params`, so its perturbation is applied to them instead.
+        stage_params = start_point(&suggested.params, start, options);
         accumulated_warnings.extend(suggested.warnings);
     }
 
@@ -2334,8 +2370,8 @@ fn fit_inner(
                 // magnitude *as well* makes a false positive need a `>= GUARD_PENALTY_BASE`
                 // objective **and** the box centre in every coordinate at once; `>=` rather
                 // than `<` so a `NaN` ofv does not satisfy it.
-                let packed_bounds =
-                    crate::estimation::parameterization::pack_with_bounds(init_params).bounds;
+                let start = crate::estimation::parameterization::pack_with_bounds(init_params);
+                let packed_bounds = &start.bounds;
                 let at_box_centre = cp.packed.len() == packed_bounds.lower.len()
                     && cp.packed.iter().enumerate().all(|(i, &x)| {
                         let c = (packed_bounds.lower[i] + packed_bounds.upper[i]) / 2.0;
@@ -2343,7 +2379,16 @@ fn fit_inner(
                     });
                 let objective_ok = !(at_box_centre
                     && cp.ofv >= crate::estimation::outer_optimizer::GUARD_PENALTY_BASE);
-                if hashes_ok && layout_ok && objective_ok {
+                // #3768: a build before it could move a `FIX` value, and the file then holds
+                // the moved one. Its free estimates and finished stages belong to that other
+                // model, so the file is refused, not patched. 1e-6 as above: a held value
+                // differs from the model's by the round-off of the optimizer's scaling only.
+                let moved_fix = (0..start.packed.len()).filter(|_| layout_ok).find(|&i| {
+                    let (x, held) = (cp.packed[i], start.packed[i]);
+                    let unmoved = (x - held).abs() <= 1e-6 * (1.0 + held.abs());
+                    start.fixed[i] && !unmoved
+                });
+                if hashes_ok && layout_ok && objective_ok && moved_fix.is_none() {
                     stage_params =
                         crate::estimation::parameterization::unpack_params(&cp.packed, init_params);
                     start_stage = cp.stage_idx;
@@ -2384,6 +2429,12 @@ fn fit_inner(
                         "it holds the EBE guard's rejection penalty at the midpoint of \
                          the parameter bounds, so the run that wrote it had no feasible \
                          evaluation; the file is kept but not resumed from"
+                    } else if let Some(i) = moved_fix.filter(|_| hashes_ok) {
+                        &format!(
+                            "it holds another value for the `FIX` parameter {} than the model, \
+                             as a run of an earlier ferx version could write",
+                            coord_names[i]
+                        )
                     } else {
                         "its model/data integrity hashes are unavailable"
                     };

@@ -44,7 +44,7 @@
 //!   generations — is read, and a candidate whose canonical hash a fit there
 //!   carries is **re-scored** under this run's criterion and gate rather than
 //!   fitted again. Those directories are read-only and never locked; what
-//!   makes a fit reusable is the same dataset, start count and fit settings
+//!   makes a fit reusable is the same ferx version, dataset, start count and fit settings
 //!   ([`SearchManifest::same_fits`]), and a directory that fails that test is
 //!   skipped with a warning naming why.
 //! * **Cancellation.** A flipped [`CancelFlag`] stops the run *between*

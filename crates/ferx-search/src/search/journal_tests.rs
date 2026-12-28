@@ -256,6 +256,34 @@ fn each_difference_is_refused_by_name() {
     }
 }
 
+/// Fits of another ferx version are neither resumed nor reused, and a manifest written
+/// before the version was recorded counts as another version (review of #3775).
+#[test]
+fn fits_of_another_ferx_version_are_refused_for_resume_and_reuse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let manifest = SearchManifest::new(&options(), &population(&["1", "2"]));
+    let path = manifest_path(dir.path());
+    let mut json = serde_json::to_value(&manifest).expect("json");
+    let now = json["ferx_version"].as_str().expect("the version is recorded").to_string();
+    assert!(manifest.same_fits(&manifest, dir.path()).is_ok());
+
+    let refused = |json: &serde_json::Value, there: &str| {
+        std::fs::write(&path, json.to_string()).expect("write");
+        let disk = SearchManifest::read(&path).expect("an older manifest still reads");
+        let resume = manifest.check_compatible(&disk, dir.path()).expect_err("resume");
+        assert!(resume.ends_with("Run the search again without `--resume`."), "{resume}");
+        assert!(!resume.contains("Point `--resume`"), "{resume}");
+        for refusal in [resume, manifest.same_fits(&disk, dir.path()).expect_err("reuse")] {
+            assert!(refusal.contains("the ferx version differs"), "{refusal}");
+            assert!(refusal.contains(there) && refusal.contains(&now), "{refusal}");
+        }
+    };
+    json["ferx_version"] = "0.0.1".into();
+    refused(&json, "0.0.1");
+    json.as_object_mut().expect("object").remove("ferx_version");
+    refused(&json, "not recorded, so an earlier one");
+}
+
 #[test]
 fn the_data_fingerprint_moves_with_the_data_and_not_with_anything_else() {
     let a = SearchManifest::new(&options(), &population(&["1", "2"]));
