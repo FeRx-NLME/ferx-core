@@ -332,9 +332,11 @@ pub fn running_pulses<T: PkNum>(dur: T, ii: f64, t: T) -> (f64, T) {
 ///
 /// `r_v·(N + (e^{−λe} − e^{−λt})/(1 − e^{−λ·II}))/λ`
 ///
-/// at the cost of one pulse whatever `N` is (a search tries durations of 1e20 h, #3761). Written
-/// through `φ(x) = (1 − e^{−λx})/λ` it has no pole at `λ = 0`, and the subtraction loses no
-/// digits: at least one pulse always runs, so the bracket is at least a third of its terms' sum.
+/// at the cost of one pulse whatever `N` is (a search tries durations of 1e20 h, #3761). Through
+/// `φ(x) = (1 − e^{−λx})/λ` the bracket neither cancels nor has a pole at small `λ·II`, where the
+/// value itself grows as `r_v·dur/(λ·II)`; its subtraction loses no digits either: at least one
+/// pulse always runs, so the bracket is at least a third of its terms' sum. `λ ≤ 0` has no steady
+/// state and gives 0 ([`ss_factor`]).
 pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: T, ii: f64, t: T) -> T {
     use crate::sens::num::BranchCmp as B;
     if dur.br_cmp_c(B::Eq, f64::INFINITY) {
@@ -830,7 +832,7 @@ pub mod tests {
     #[test]
     #[rustfmt::skip]
     fn overlapping_ss_infusion_matches_the_high_precision_reference() {
-        let cases: [(f64, f64, f64, f64, [f64; 10]); 13] = [
+        let cases: [(f64, f64, f64, f64, [f64; 10]); 14] = [
         (8.333333333333334e-11, 30.0, 5.0, 3.0, [30000000000.999996, -3.5999999999999993e+20, 999999999.5833333, 0.49999999991666666, 8.639999999999997e+30, -1.1999999999999998e+19, -1.0000000002083334, 0.08333333329861112, -0.08333333329861112, -4.1666666659722225e-11]),
         (8.333333333333334e-11, 3600.5, 0.25, 301.0, [3600499999999.9995, -4.3205999999999994e+22, 999999999.5208333, 0.9583333333333334, 1.0369439999999997e+33, -1.1999999999999998e+19, -7.819733796296298e-11, 0.08333333329340278, -0.08333333329340278, -7.986111111111112e-11]),
         (8.333333333333334e-06, 13.0, 1.5, 1.0, [130000.41667120943, -15599999999.454872, 10000.458339670107, -0.08333680559341199, 3743999999999998.0, -1199999999.2395906, -0.41667575215928365, 0.08333715283058424, -0.08333715283058424, 6.944733799451e-07]),
@@ -844,6 +846,8 @@ pub mod tests {
         (3.3333333333333335, 50.0, 11.75, 4.0, [1.2000000000000022, -0.3600000000000231, 7.681204685202084e-15, -7.671429324484686e-15, 0.2160000000002325, -7.489174568072032e-14, 7.477688519229089e-14, 2.5604015617340282e-14, -2.5604015617340282e-14, 2.557143108161562e-14]),
         (75.0, 30.0, 5.0, 3.0, [0.04, -0.0005333333333333334, 0.0, 0.0, 1.4222222222222222e-05, 0.0, 0.0, 0.0, 0.0, -1.034261955190604e-161]),
         (75.0, 30.0, 7.0, 2.0, [0.02666666666666667, -0.00035555555555555557, 2.6786369618080778e-33, -2.6786369618080778e-33, 9.481481481481481e-06, -2.6786369618080778e-33, 2.6786369618080778e-33, 2.0089777213560585e-31, -2.0089777213560585e-31, 2.0089777213560585e-31]),
+            // No pulse running and `dur > II`: the ended train alone, `λ·t = 40` after its last.
+            (0.09999999999999999, 36.5, 400.0, 0.0, [2.2782532670584403e-15, -8.604920710684362e-13, 2.339047758571121e-16, -2.2782532670584401e-16, 3.253532916932426e-10, -8.623417734223861e-14, 8.377095383978516e-14, 2.339047758571121e-17, -2.339047758571121e-17, 2.2782532670584398e-17]),
         ];
         let mut worst = 0.0;
         for (lam, dur, t, n, want) in cases {
@@ -912,7 +916,8 @@ pub mod tests {
                 .recv_timeout(std::time::Duration::from_secs(20))
                 .expect("a steady-state infusion that long is still being summed");
             let mean = dur / (lam * 12.0);
-            assert!((got[0] / mean - 1.0).abs() < 1e-11, "dur {dur} λ {lam} t {t}: {got:?}");
+            // Measured 7.0e-12, at 1e12 h: what is left of the phase, one pulse in 1e11.
+            assert!((got[0] / mean - 1.0).abs() < 1e-10, "dur {dur} λ {lam} t {t}: {got:?}");
             assert!(got.iter().all(|x| x.is_finite()), "dur {dur} λ {lam} t {t}: {got:?}");
         }
         for dur in [f64::INFINITY, f64::NAN] {
