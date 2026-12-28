@@ -95,7 +95,29 @@ pub(super) fn exact_hessian_by_reverse(
 ) -> Option<ExactRev> {
     let n = eta.len();
     let n_rows = p1.rows();
-    // Per component `o` and row `j`, `(d_oj, w_j)`.
+    let (seeds, own) = hessian_seeds(model, subject, ctx, so, pv, p1, eta)?;
+    let np = fwd.0.n_theta();
+    let Some(rev) = curvature_rows(&fwd.0, &fwd.2, n, |o, j| seeds[o * n_rows + j]) else {
+        not_served.set(true);
+        return None;
+    };
+    let u = DMatrix::from_fn(n, n, |o, k| rev.eta(o, k));
+    let c = DMatrix::from_fn(n, n, |o, k| {
+        u[(o, k)] - (0..n_rows).map(|j| seeds[o * n_rows + j].0 * p1.g(j, k)).sum::<f64>()
+    });
+    let sym = |m: DMatrix<f64>| (m.clone() + m.transpose()) * 0.5;
+    let theta = (0..n * np).map(|i| rev.theta(i / np, i % np)).collect();
+    Some(ExactRev { h: sym(own + u), c: sym(c), theta, np })
+}
+
+/// What the exact inner Hessian is of a subject's rows: per component `o` of `∇_η l` and row `j`,
+/// `(d_oj, w_j)`, the component's adjoint of the prediction and `∂l/∂f_j`, and `∇_η l`'s derivative
+/// in η itself, its predictions held: `H = own + Σ_j d_oj·G_jk + Σ_j w_j·Q_j`.
+pub(super) fn hessian_seeds(
+    model: &CompiledModel, subject: &Subject, ctx: &LikCtx, so: &StackedOmega, pv: &ParT<f64>,
+    p1: &PredLanes<&[f64]>, eta: &[f64],
+) -> Option<(Vec<(f64, f64)>, DMatrix<f64>)> {
+    let (n, n_rows) = (eta.len(), p1.rows());
     let mut seeds = vec![(0.0, 0.0); n * n_rows];
     // `∇_η l`'s derivative in η itself, its predictions held.
     let own = if crate::sens::focei_kernel::hessian_through_predictions(ctx) {
@@ -150,18 +172,7 @@ pub(super) fn exact_hessian_by_reverse(
         }
         DMatrix::from_fn(n, n, |o, k| er[k].adj(&adj[o]))
     };
-    let np = fwd.0.n_theta();
-    let Some(rev) = curvature_rows(&fwd.0, &fwd.2, n, |o, j| seeds[o * n_rows + j]) else {
-        not_served.set(true);
-        return None;
-    };
-    let u = DMatrix::from_fn(n, n, |o, k| rev.eta(o, k));
-    let c = DMatrix::from_fn(n, n, |o, k| {
-        u[(o, k)] - (0..n_rows).map(|j| seeds[o * n_rows + j].0 * p1.g(j, k)).sum::<f64>()
-    });
-    let sym = |m: DMatrix<f64>| (m.clone() + m.transpose()) * 0.5;
-    let theta = (0..n * np).map(|i| rev.theta(i / np, i % np)).collect();
-    Some(ExactRev { h: sym(own + u), c: sym(c), theta, np })
+    Some((seeds, own))
 }
 
 /// The symmetric `W` of a packed adjoint `adj` of a symmetric matrix's lower triangle, with
