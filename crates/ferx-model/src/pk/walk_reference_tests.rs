@@ -648,6 +648,309 @@ fn rates_of_zero_superposed_and_walked() {
     eprintln!("worst {worst:e}");
 }
 
+/// An infusion that ends as the next dose arrives, the two times equal or an ULP apart by how they
+/// round: the walk crossed both breaks once at each of two bounds. Every start in tenths of an
+/// hour is the same subject later, so its gradient is that of the first. Not at the sample on the
+/// tie: it is on a kink, one ULP to either side of it or on it by the rounding, and has that
+/// side's derivative, which `a_moving_break_on_a_record_has_a_one_sided_derivative` checks.
+#[test]
+fn a_tie_up_to_rounding_is_a_tie() {
+    /// The sample on the tie.
+    const TIE: usize = 1;
+    let mut worst = [0.0f64; 5];
+    let mut signs = [0usize; 3];
+    let mut early = 0;
+    let mut bad = Vec::new();
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        for (more, cmt, rate) in [(&[F, LAG][..], 1, 100.0), (&[D], central, -2.0)] {
+            let used = used(shape, more);
+            let m = model(shape, &used);
+            let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
+            p[LAG] = if used.contains(&LAG) { 0.3 } else { 0.0 };
+            for next in [100.0, 0.0] {
+                let mut first: Option<Vec<Vec<f64>>> = None;
+                for start in [101, 103, 104, 152, 159, 310, 319] {
+                    let at = |tenths: i32| f64::from(start + tenths) / 10.0;
+                    let row = |t: f64, evid: u8, rate: f64| Row {
+                        t,
+                        evid,
+                        amt: 90.0,
+                        cmt,
+                        rate,
+                        ii: 0.0,
+                        ss: false,
+                        p,
+                    };
+                    // On the arrival, or for an infusion as its time in tenths reads.
+                    let on_tie = at(9) + p[LAG];
+                    let read = at(9 + (10.0 * p[LAG]) as i32);
+                    let sample = if next > 0.0 { read } else { on_tie };
+                    early += usize::from(sample < on_tie);
+                    // The reset keeps a modeled end a break of the walk (`may_walk_ends`).
+                    let rows = [
+                        row(at(-60), 1, 0.0),
+                        row(at(-40), 4, 0.0),
+                        row(at(-10), 0, 0.0),
+                        row(at(0), 1, rate),
+                        row(at(9), 1, next),
+                        row(sample, 0, 0.0),
+                        row(at(24), 0, 0.0),
+                        row(at(60), 0, 0.0),
+                    ];
+                    let gap = (at(0) + p[LAG] + 0.9) - (at(9) + p[LAG]);
+                    assert!(gap.abs() < 1e-13);
+                    signs[if gap < 0.0 { 0 } else { 1 + usize::from(gap > 0.0) }] += 1;
+                    let e = gaps(shape, &used, &m, &rows);
+                    let s = subject(&rows, &used, &m);
+                    let eta = vec![0.0; used.len()];
+                    let theta = &m.default_params.theta;
+                    let grads = crate::sens::provider::subject_eta_grad(&m, &s, theta, &eta);
+                    let grads: Vec<Vec<f64>> =
+                        grads.expect("a gradient").into_iter().map(|g| g.df_deta).collect();
+                    let first = first.get_or_insert_with(|| grads.clone());
+                    let moved = grads.iter().zip(first).enumerate().filter(|(i, _)| *i != TIE);
+                    let moved = moved.flat_map(|(_, (a, b))| a.iter().zip(b.iter()));
+                    let moved = moved.fold(0.0, |w: f64, (a, b)| {
+                        let e = (a - b).abs();
+                        if e > w || e.is_nan() {
+                            e
+                        } else {
+                            w
+                        }
+                    });
+                    let e = [e[0], e[1], e[2], e[3], moved];
+                    let fine = e[0] < 1e-11 && e[1] < 1e-11 && e[2] < 1e-7 && e[3] < 1e-11;
+                    if !(fine && moved < 1e-11) {
+                        let of = format!("{} cpt oral {} {more:?}", shape.nc, shape.oral);
+                        bad.push(format!("{of}, next at {next}, from {}: {gap:e} {e:?}", at(0)));
+                    }
+                    worst.iter_mut().zip(e).for_each(|(w, e)| *w = if e > *w { e } else { *w });
+                    // nan-ok: listed above
+                }
+            }
+        }
+    }
+    eprintln!("worst value, plan, gradient, readout, shift {worst:?}; before, at, after {signs:?}");
+    assert!(signs.iter().all(|&n| n > 0) && early > 0, "one rounding only: {signs:?} {early}");
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// More breaks an ULP or the reader's `RESET_TIE_GAP` apart. A sample on the end of a steady
+/// state's earlier pulse, which rounds to above it, onto it and below it. And two resets at one
+/// time, each with a modeled infusion, whose ends tie with a fixed one's.
+#[test]
+fn a_pulse_end_and_two_resets_that_tie_up_to_rounding() {
+    let mut worst = [0.0f64; 4];
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 2.5];
+        let row = |t: f64, evid: u8, cmt: usize, rate: f64| {
+            let (amt, ii, ss) = (100.0, 0.0, false);
+            Row { t, evid, amt, cmt, rate, ii, ss, p }
+        };
+        let mut check = |more: &[usize], rows: &[Row]| {
+            let used = used(shape, more);
+            let e = gaps(shape, &used, &model(shape, &used), rows);
+            let fine = e[0] < 1e-11 && e[1] < 1e-11 && e[2] < 1e-7 && e[3] < 5e-10;
+            assert!(fine, "{} cpt oral {} {more:?} {rows:?}: {e:?}", shape.nc, shape.oral);
+            worst.iter_mut().zip(e).for_each(|(w, e)| *w = w.max(e)); // nan-ok: a NaN fails above
+        };
+        // 1.8 h every 1.2 h, 0.3 h late: the earlier pulse ends 0.9 h after the record.
+        for start in [30, 40, 152] {
+            let at = |tenths: i32| f64::from(start + tenths) / 10.0;
+            let mut rows = [
+                Row { amt: 90.0, ii: 1.2, ss: true, ..row(at(0), 1, 1, 50.0) },
+                row(at(9), 0, 1, 0.0),
+                row(at(28), 0, 1, 0.0),
+                row(at(50), 0, 1, 0.0),
+            ];
+            rows.iter_mut().for_each(|r| r.p[LAG] = 0.3);
+            check(&[F, LAG], &rows);
+        }
+        check(
+            &[D],
+            &[
+                row(0.0, 1, central, 0.0),
+                row(5.0, 4, central, -2.0),
+                row(5.0, 4, central, -2.0),
+                row(5.0, 1, central, 40.0),
+                row(6.0, 0, 1, 0.0),
+                row(8.25, 0, 1, 0.0),
+            ],
+        );
+    }
+    eprintln!("worst value, plan, gradient, readout {worst:?}");
+}
+
+/// The largest gap between `∂f/∂η` and the derivative of the reference from the nearer side,
+/// relative to the largest prediction: a sample on a moving break has either one.
+fn one_sided_gap(shape: Shape, used: &[usize], m: &CompiledModel, rows: &[Row]) -> f64 {
+    let s = subject(rows, used, m);
+    let eta = vec![0.0; used.len()];
+    let grads = crate::sens::provider::subject_eta_grad(m, &s, &m.default_params.theta, &eta);
+    let grads = grads.expect("a gradient");
+    let size = shape.walk(rows).iter().fold(1e-3, |a: f64, b| a.max(b.abs())); // nan-ok: a NaN fails below, where the walk is differenced
+    let mut worst = 0.0f64;
+    for (j, &k) in used.iter().enumerate() {
+        let side = |h: f64| {
+            let at = |h: f64| {
+                let mut rows = rows.to_vec();
+                rows.iter_mut().for_each(|r| r.p[k] *= h.exp());
+                shape.walk(&rows)
+            };
+            let (a, b, c, d) = (at(h), at(2.0 * h), at(3.0 * h), at(4.0 * h));
+            let d3 = |i: usize| -13.0 / 3.0 * a[i] + 9.5 * b[i] - 7.0 * c[i] + 11.0 / 6.0 * d[i];
+            (0..a.len()).map(|i| d3(i) / h).collect::<Vec<_>>()
+        };
+        for ((g, r), l) in grads.iter().zip(side(1e-4)).zip(side(-1e-4)) {
+            let (r, l) = ((g.df_deta[j] - r).abs() / size, (g.df_deta[j] - l).abs() / size);
+            assert!(r.is_finite() && l.is_finite());
+            worst = worst.max(r.min(l));
+        }
+    }
+    worst
+}
+
+/// A moving infusion end, an earlier steady-state pulse's end or an arrival at the time of a
+/// record, equal or up to rounding, with covariates that change at every record and without. The
+/// parameters switch at the record's own time, which does not move. The walk held the end there
+/// for `EVID=2` records only, so after any other it went on from the end's position and moved the
+/// switch with it: `∂f/∂F` 4 % off at a later sample (#3764).
+///
+/// Mutation, red here: `rec_right` or `on_record` for `PkOnly` records only.
+#[test]
+fn a_moving_break_on_a_record_has_a_one_sided_derivative() {
+    let mut worst = 0.0f64;
+    let mut bad = Vec::new();
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        for (more, varies) in
+            [(&[F, LAG][..], false), (&[F, LAG], true), (&[F], false), (&[D], false), (&[D], true)]
+        {
+            let used = used(shape, more);
+            let m = model(shape, &used);
+            let lagged = more.contains(&LAG);
+            let (cmt, rate) = if more.contains(&D) { (central, -2.0) } else { (1, 100.0) };
+            let late = if lagged { 3 } else { 0 };
+            // The end at an ULP before the record, on it and after it.
+            for start in [100, 101, 152] {
+                let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
+                p[LAG] = if lagged { 0.3 } else { 0.0 };
+                let row = |x: i32, evid: u8, rate: f64| Row {
+                    t: f64::from(start + x) / 10.0,
+                    evid,
+                    amt: 90.0,
+                    cmt,
+                    rate,
+                    ii: 0.0,
+                    ss: false,
+                    p,
+                };
+                let end = 9 + late;
+                let mut cases = vec![
+                    ("sample, record", vec![row(end, 0, 0.0), row(end, 2, 0.0)]),
+                    ("record, sample", vec![row(end, 2, 0.0), row(end, 0, 0.0)]),
+                ];
+                for next in [0.0, 100.0] {
+                    cases.push(("record, dose", vec![row(end, 2, 0.0), row(end, 1, next)]));
+                    cases.push(("sample, dose", vec![row(end, 0, 0.0), row(end, 1, next)]));
+                    cases.push(("arrival, record", vec![row(9, 1, next), row(end, 2, 0.0)]));
+                }
+                let twice = vec![row(end, 1, rate), row(end + 12, 0, 0.0)];
+                cases.push(("no reset, dose", twice.clone()));
+                cases.push(("no reset, record, dose", [vec![row(end, 2, 0.0)], twice].concat()));
+                // A pulse as long as its interval, with `F` alone: the next commit.
+                let trains = if more == [F] { &[1.2][..] } else { &[1.2, 0.9 + p[LAG], 0.9] };
+                for &ii in trains {
+                    let train = Row { ii, ss: true, ..row(20, 1, rate) };
+                    cases.push(("train first", vec![train]));
+                    cases.push(("trough, train", vec![row(end, 0, 0.0), row(20, 0, 0.0), train]));
+                }
+                for (label, tie) in cases {
+                    let mut rows =
+                        vec![row(-60, 1, 0.0), row(-40, 4, 0.0), row(-10, 0, 0.0), row(0, 1, rate)];
+                    if label == "train first" {
+                        rows.clear();
+                    }
+                    if label.starts_with("no reset") {
+                        // A subject with no reset, no lag and no steady state carries a moving end
+                        // without a break of its own (`walked_ends`).
+                        rows[1].evid = 1;
+                    }
+                    rows.extend(tie);
+                    rows.extend([row(24, 0, 0.0), row(60, 0, 0.0)]);
+                    if varies {
+                        for (i, r) in rows.iter_mut().enumerate() {
+                            r.p[CL] *= [1.0, 0.7, 1.3][i % 3];
+                            r.p[V] *= [1.0, 1.3, 0.8][i % 3];
+                        }
+                    }
+                    let gap = one_sided_gap(shape, &used, &m, &rows);
+                    worst = worst.max(gap);
+                    if gap > 1e-7 {
+                        let of = format!("{} cpt oral {} {more:?}", shape.nc, shape.oral);
+                        bad.push(format!("{of} {label} from {start}, varies {varies}: {gap:e}"));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("worst {worst:e}");
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// A lag that is 0 here and moves: the arrival is at the dose's own record, which is the first
+/// event or a reset, so no interval ends on it.
+#[test]
+fn a_lag_of_zero_that_moves_has_its_derivative_after_a_reset() {
+    let src = "[parameters]\n  theta ONE(1.0, 0.1, 50)\n  omega E1 ~ 0.1\n  omega E2 ~ 0.1\n  \
+               sigma ADD ~ 0.01\n[individual_parameters]\n  CL = ONE*XCL*exp(E1)\n  V = 50\n  \
+               LAGTIME = E2\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V, lagtime=LAGTIME)\n\
+               [covariates]\n  XCL continuous\n[error_model]\n  DV ~ additive(ADD)\n";
+    let m = parse_model_string(src).expect("the model parses");
+    let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
+    for (first, rate, ss) in
+        [(1, 0.0, false), (4, 0.0, false), (1, 50.0, false), (4, 50.0, false), (1, 50.0, true)]
+    {
+        let row = |t: f64, evid: u8, rate: f64| Row {
+            t,
+            evid,
+            amt: 100.0,
+            cmt: 1,
+            rate,
+            ii: 0.0,
+            ss: false,
+            p,
+        };
+        let mut rows = vec![row(5.0, first, rate), row(9.0, 0, 0.0), row(12.0, 0, 0.0)];
+        (rows[0].ss, rows[0].ii) = (ss, if ss { 3.0 } else { 0.0 });
+        if first == 4 {
+            rows.insert(0, row(1.0, 1, 0.0));
+        }
+        // The clearance changes, so the subject is walked.
+        rows.last_mut().unwrap().p[CL] = 7.0;
+        let s = subject(&rows, &[CL], &m);
+        let g = crate::sens::provider::subject_eta_grad(&m, &s, &[1.0], &[0.0, 0.0]);
+        let at = |h: f64| {
+            let mut rows = rows.clone();
+            let dose = rows.iter_mut().rfind(|r| matches!(r.evid, 1 | 4)).unwrap();
+            dose.t += h;
+            Shape { nc: 1, oral: false }.walk(&rows)
+        };
+        let (up, down) = (at(1e-4), at(-1e-4));
+        for (i, g) in g.expect("a gradient").iter().enumerate() {
+            let want = (up[i] - down[i]) / 2e-4;
+            assert!(
+                (g.df_deta[1] - want).abs() < 1e-7,
+                "{first} {rate} {ss}: {} {want}",
+                g.df_deta[1]
+            );
+            assert!(want.abs() > 1e-3);
+        }
+    }
+}
+
 /// Two compartments whose modes nearly coincide: the discriminant as `s² − 4d` left the gradient
 /// 1e-3 to 1.8 off here. And three compartments with roots as close.
 #[test]

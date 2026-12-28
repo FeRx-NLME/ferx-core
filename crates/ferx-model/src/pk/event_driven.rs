@@ -332,7 +332,6 @@ impl EventSchedule {
                             pk_model.topology(),
                             reset_floor,
                             (w[0], w[1]),
-                            false,
                             &dose_index,
                         )
                         .map(|r| r.unwrap_or(0.0))
