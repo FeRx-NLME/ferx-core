@@ -141,3 +141,82 @@ fn overlapping_ss_infusion_matches_nonmem() {
         assert!(w_ode < 1e-11, "{ode} vs NONMEM: {w_ode:.3e}");
     }
 }
+
+/// The one-subject example of #3761: an estimated duration with an eta, whose inner search tries
+/// durations up to 2.7e20 h.
+const ESTIMATED_DURATION: &str = "
+[parameters]
+  theta TVCL(3.0, 0.01, 100)
+  theta TVV(30, 0.1, 1000)
+  theta TVP(3.0, 0.05, 1000)
+  omega E1 ~ 0.1
+  omega E2 ~ 0.1
+  omega E3 ~ 0.2
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL*exp(E1)
+  V = TVV*exp(E2)
+  D1 = TVP*exp(E3)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+const ESTIMATED_DURATION_DATA: &str = "ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,MDV
+1,0,.,1,100,1,-2,12,1,1
+1,0.5,0.8945,0,0,1,0,0,0,0
+1,1,1.5268,0,0,1,0,0,0,0
+1,2,2.5718,0,0,1,0,0,0,0
+1,4,2.1861,0,0,1,0,0,0,0
+1,6,1.5050,0,0,1,0,0,0,0
+1,9,0.4756,0,0,1,0,0,0,0
+1,11.9,0.2973,0,0,1,0,0,0,0
+";
+
+/// A fit with an estimated steady-state infusion duration ends (#3761): the pulses still running
+/// were summed one by one, 2e19 of them at a duration the inner search tries. The fits run on
+/// their own thread, so that sum fails here at the limit instead of holding the suite; they take
+/// under 0.1 s. FOCEI at the initial estimates, the objective of the version before the event walk
+/// read that sum (`125919947`), and one outer iteration of FOCEI and Laplace.
+#[test]
+fn a_fit_with_an_estimated_ss_infusion_duration_ends() {
+    use ferx_core::{fit, EstimationMethod, FitOptions};
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let dir = tempfile::tempdir().expect("tmp");
+        let csv = dir.path().join("d.csv");
+        std::fs::write(&csv, ESTIMATED_DURATION_DATA).expect("write");
+        let model =
+            ferx_core::parser::model_parser::parse_full_model(ESTIMATED_DURATION).expect("parse");
+        let data = ferx_core::read_nonmem_csv(&csv, None, None).expect("data");
+        for (method, outer_maxiter) in [
+            (EstimationMethod::FoceI, 0),
+            (EstimationMethod::FoceI, 1),
+            (EstimationMethod::Laplace, 1),
+        ] {
+            let options = FitOptions {
+                method,
+                outer_maxiter,
+                run_covariance_step: false,
+                threads: Some(1),
+                verbose: false,
+                ..FitOptions::default()
+            };
+            let ofv = fit(&model.model, &data, &model.model.default_params, &options)
+                .map(|f| f.ofv)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(ofv);
+        }
+    });
+    let next = || {
+        rx.recv_timeout(std::time::Duration::from_secs(60))
+            .expect("the fit is still running after 60 s")
+            .expect("fit")
+    };
+    let (start, focei, laplace) = (next(), next(), next());
+    eprintln!("FOCEI {start} -> {focei}, Laplace {laplace}");
+    assert!((start - -6.8588).abs() < 1e-3, "FOCEI at the initial estimates: {start}");
+    assert!(focei.is_finite() && focei < start, "FOCEI after one iteration: {focei}");
+    assert!(laplace.is_finite() && laplace < start, "Laplace after one iteration: {laplace}");
+}
