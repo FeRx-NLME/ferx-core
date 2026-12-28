@@ -421,7 +421,7 @@ A simulation with no fit behind it runs at `1e-6`.
 
 `ode_abstol` bounds the error of a state, not of its derivatives. Take an absorption depot that has emptied to below `ode_abstol`. It no longer limits the step of the explicit solver, which grows to its stability limit and keeps the depot hovering at the size of `ode_abstol` instead of letting it vanish. Each step there multiplies the depot by a factor that depends on `KA`, so after `N` steps its `k`-th derivative in `log KA` is of size `ode_abstol × A^k`, with `A` between 4 and 6 times `N`: some hundreds for an oral dose followed over a few days. The exact derivative is zero.
 
-FOCE and FOCEI score first derivatives of the predictions. `laplace` scores second ones, its gradient takes third and its standard errors fourth, so it needs a tighter `ode_abstol` for the same accuracy. On a 24-subject PK/PD model with an indirect response, fitted from 40 starts moved by 1 % ([#99999](https://github.com/FeRx-NLME/ferx-core/issues/99999)):
+FOCE and FOCEI score first derivatives of the predictions. `laplace` scores second ones, its gradient takes third and its standard errors fourth, so it needs a tighter `ode_abstol` for the same accuracy. On a 24-subject PK/PD model with an indirect response, fitted from 40 starts moved by 1 % ([#3757](https://github.com/FeRx-NLME/ferx-core/pull/3757)):
 
 | `ode_abstol` | converged | OFV above the optimum, worst start | covariance step regularized |
 |---|---|---|---|

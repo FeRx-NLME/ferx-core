@@ -6038,7 +6038,7 @@ pub(crate) fn quadrature_polish_end(
 
 /// The warning for [`PolishEnd::Stalled`]. `integrates`: the model solves an ODE numerically, so
 /// the first suspect is the integration error of the sensitivities, which the solver's
-/// tolerances do not bound (#99999); a mode that switches is the one left for a closed form.
+/// tolerances do not bound (#3757); a mode that switches is the one left for a closed form.
 pub(crate) fn polish_stalled_warning(predicted: f64, integrates: bool) -> String {
     let cause = if integrates {
         "The computed objective is not smooth enough there for the line search: either the ODE \

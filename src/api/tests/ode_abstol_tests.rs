@@ -211,7 +211,7 @@ fn a_closed_form_is_left_alone() {
 
 /// The exact conditional Hessian (`laplace`) takes second derivatives of the trajectory, so its
 /// base is 100 times tighter, on data at any scale and wherever the stage sits in a chain; every
-/// other method keeps 1e-6, and a value the user wrote is not touched (#99999).
+/// other method keeps 1e-6, and a value the user wrote is not touched (#3757).
 #[test]
 fn the_exact_hessian_objective_starts_from_the_plateau() {
     use EstimationMethod::{Foce, FoceI, Laplace, Saem};
@@ -240,7 +240,7 @@ fn the_exact_hessian_objective_starts_from_the_plateau() {
 }
 
 /// The tolerance is what the exact Hessian's derivatives need: under `laplace` the standard
-/// errors of an oral model written as `[odes]` are those of its closed form (#99999). Eight
+/// errors of an oral model written as `[odes]` are those of its closed form (#3757). Eight
 /// subjects followed for 120 h, `k_a·t` up to 360, at the closed form's own optimum. The depot is
 /// far below any tolerance after 24 h, and what is left of it carries derivatives no tolerance
 /// bounds. Realised worst standard error (Linux x86_64): 14 % off at `ode_abstol = 1e-6`, 0.16 %

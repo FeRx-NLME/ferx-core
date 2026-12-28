@@ -71,7 +71,7 @@ fn data_scale(model: &CompiledModel, population: &Population) -> Option<f64> {
 ///
 /// FOCE/FOCEI score first derivatives (`k = 1`), the exact conditional Hessian second ones, so
 /// its error is one factor `A` larger at the same `abstol`: 1e-6 left a 24-subject PK/PD fit's
-/// objective rough at 0.02 OFV and its R-matrix (`k = 4`) with an eigenvalue of −311 (#99999).
+/// objective rough at 0.02 OFV and its R-matrix (`k = 4`) with an eigenvalue of −311 (#3757).
 /// The error is linear in `abstol`, the steps it costs only logarithmic: the few taken while the
 /// state crosses the extra decades.
 fn base_abstol(options: &FitOptions) -> f64 {
