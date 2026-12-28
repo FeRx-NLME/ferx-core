@@ -118,7 +118,7 @@ fn assert_matches(label: &str, table: &str, got: &[f64], bound: f64) {
 
 // Measured on macOS arm64, value and dual alike (err = |ferx − NONMEM| / (1 + |NONMEM|)):
 // `[odes]` 1.5e-11, closed form 8.6e-12. The closed form is at 2.7e-16 but for the four
-// observations listed before a co-timed `SS=1` row, which run 1e-10 h early (#2510).
+// observations listed before a co-timed `SS=1` row, which run 1e-10 h early (#2568).
 // Before #3762, 79 of the 298 rows were off on both engines, by up to 29.
 const ODE_BOUND: f64 = 1e-10;
 const ANALYTIC_BOUND: f64 = 1e-10;
