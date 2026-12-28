@@ -1575,7 +1575,7 @@ pub fn evid_reset_live(record: f64, reset_floor: f64) -> bool {
 /// the PK, was most of a fit. Every query here returns a **superset** of the doses the old
 /// scan acted on, in ascending dose order, and the callers run the unchanged per-dose code
 /// over that subset. A skipped dose is one the old loop provably did nothing for (no rate,
-/// no break, no boundary within the match tolerance), so the walks take the same branches
+/// no break, no boundary at a time the walk looks at), so the walks take the same branches
 /// and do the same arithmetic in the same order: values are bit-identical.
 ///
 /// Built from one `(doses, dose_lagtimes)` pair and valid only for it. Times, `ss`/`ii`

@@ -476,7 +476,8 @@ fn propagate_bounds_g<T: PkNum>(
     );
     // A record sits at an edge of the interval, where the parameters switch at a fixed instant:
     // the breaks that cross there cross on the value path's side of it. An
-    // arrival is in force when the record's parameters are (it sorts before the record), a
+    // arrival is in force when the record's parameters are (it sorts before a sample or an
+    // `EVID=2` row; a bolus arriving on a dose row lands after it, in the walk's `Dose` arm), a
     // window end after them (it sorts after). So the interval that ends on the record carries
     // the arrivals up to it and stops at the record's own, jet-free, position; the interval that
     // starts on it crosses the ends there, from that position.
@@ -757,8 +758,21 @@ fn residual_ends_g<T: PkNum>(
     }
     let lag_d = dose_lag_dual.get(k).copied().unwrap_or(T::from_f64(lag));
     let t_inf = dose_inf_dual.get(k).copied().flatten().map_or(T::from_f64(d.duration), |(_, w)| w);
-    let e0 = T::from_f64(d.time) + crate::dosing::ss_residual_infusions_g(d, lag_d, t_inf).0;
+    let e0 = first_residual_end_g(d, lag_d, t_inf).0;
     ends.into_iter().map(|(j, e)| (e, e0 - T::from_f64(j as f64 * d.ii))).collect()
+}
+
+/// Where the newest of those pulses stops, moving with the lag, and how many there are.
+/// `ss_residual_infusions_g` carries the lag through a seeded record's phase only; unseeded (a
+/// lag of 0) the pulses are counted from the arrival, which moves with the lag itself.
+fn first_residual_end_g<T: PkNum>(d: &DoseEvent, lag: T, t_inf: T) -> (T, usize) {
+    let (first, n) = crate::dosing::ss_residual_infusions_g(d, lag, t_inf);
+    let end = T::from_f64(d.time) + first;
+    if crate::dosing::ss_seeded_at_record_g(d, lag) {
+        (end, n)
+    } else {
+        (end + (lag - lag.value_only()), n)
+    }
 }
 
 /// The infusion rates (`F·rate`, already summed per compartment) active all through `[from, to]`,
@@ -1170,9 +1184,9 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 let dur = dose_inf_dual.get(k).copied().flatten();
                 let dur = dur.map_or(T::from_f64(d.duration), |(_, w)| w);
                 let lag = dose_lag_dual.get(k).copied().unwrap_or(T::from_f64(lag));
-                let (first, n) = crate::dosing::ss_residual_infusions_g(d, lag, dur);
+                let (first, n) = first_residual_end_g(d, lag, dur);
                 for j in ends.count_ending_after(last_event).saturating_sub(1)..n {
-                    let e = T::from_f64(d.time) + first - T::from_f64(j as f64 * d.ii);
+                    let e = first - T::from_f64(j as f64 * d.ii);
                     breaks.push((e, ends.end(j)));
                 }
             }
@@ -1192,11 +1206,19 @@ pub(crate) fn event_walk_g<T: PkNum>(
     // The breaks that coincide at the instant the last interval ended at, when any do: the
     // walk's position there is the last of them, and a bolus landing in the group arrives
     // at its own break.
-    let mut edge: Option<EdgeGroup<T>> = None;
-    // Whether the walk stands at a record's own instant (`propagate_bounds_g`'s `rec_left`): not
-    // at a lagged arrival that shares its time with no record, nor at the first event or a reset,
-    // where a dose whose lag is 0 there but moves opens the next interval at its own arrival.
-    let mut on_record = false;
+    let still = |t: f64| {
+        let pos = T::from_f64(t);
+        (!dose_lag_dual.is_empty()).then_some(EdgeGroup { pos, last: BrkKind::Marker })
+    };
+    let mut edge: Option<EdgeGroup<T>> = still(cur_t);
+    // Whether the walk stands at an instant that does not move (`propagate_bounds_g`'s
+    // `rec_left`): a record, the first event or a reset, not a lagged arrival that shares its
+    // time with no record.
+    let mut on_record = true;
+    // Whether the state was set at `cur_t`, by the start, a reset or a steady state, rather than
+    // carried there by an interval, which holds what the infusions arriving at its end run from
+    // their own arrival (a lag of 0 that moves).
+    let mut fresh = true;
     // Whether a dose has arrived since the last reset — `observe_central_g`'s `dosed`.
     let mut dosed = false;
 
@@ -1297,8 +1319,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
         if ev.kind == EventKind::Reset {
             state = None;
             // A dose at this time finds no interval in between that would set it anew (#3760).
-            edge = None;
-            on_record = false;
+            edge = still(ev.time);
+            (on_record, fresh) = (true, true);
             cur_t = ev.time;
             reset_floor = ev.time;
             dosed = false;
@@ -1339,7 +1361,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 known.map(Vec::as_slice),
             );
             cur_t = ev.time;
-            on_record = rec_right;
+            (on_record, fresh) = (rec_right, false);
         }
 
         match ev.kind {
@@ -1354,7 +1376,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let (pk, phase) = (&pk_at_dose[ev.orig_idx], seed_phase_g(d.ii, lag_dual));
                     state = states.steady(pk, d.cmt_idx(), &pulse_g(d, inf, pk), d.ii, phase);
-                    on_record = true;
+                    (on_record, fresh) = (true, true);
                 }
             }
             EventKind::Dose => {
@@ -1405,6 +1427,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
                         e.pos - own
                     });
                 let none = [None; 4];
+                // The pulses of an infusion that run once it has arrived.
+                let mut running = 1;
                 let mut landed = false;
                 // The exact complement of the `DoseRecord` seed above, read from the same
                 // predicate: the walk must not both seed and re-equilibrate (which would
@@ -1415,13 +1439,13 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let (pulse, now) = (pulse_g(d, inf, &dose_pk), T::from_f64(0.0));
                     state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, now);
-                    // The state is the arrival's, which is the record's own time unless a lag of
-                    // 0 moves.
-                    on_record = dose_lag_dual.is_empty();
+                    // The state is the arrival's; `gap` takes it to the record.
+                    fresh = true;
+                    running += crate::dosing::ss_residual_infusions_g(d, lag, d.duration).1;
                     // Where there is none, this dose lands on the empty system: what a lagged
                     // one, seeded at its record, finds at its arrival.
                     landed = bolus && state.is_some();
-                } else if let Some(gap) = gap.filter(|_| bolus) {
+                } else if let Some(gap) = gap.filter(|_| bolus || fresh) {
                     state = states.flow(state, T::from_f64(0.0) - gap, &pk_now, &none);
                 }
                 if bolus {
@@ -1432,6 +1456,15 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     if let Some(gap) = gap {
                         state = states.flow(state, gap, &pk_now, &none);
                     }
+                } else if let Some(gap) = gap.filter(|_| fresh) {
+                    let opens = BrkKind::Onset(ev.orig_idx);
+                    let mut on = none;
+                    if let Some((ch, r)) =
+                        break_rate_jump(opens, eff_doses, dose_inf_dual, topology)
+                    {
+                        add_rate(&mut on, ch, r * T::from_f64(running as f64));
+                    }
+                    state = states.flow(state, gap, &pk_now, &on);
                 }
             }
             EventKind::Obs => {

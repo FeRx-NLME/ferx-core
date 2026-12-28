@@ -901,55 +901,77 @@ fn a_moving_break_on_a_record_has_a_one_sided_derivative() {
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 
-/// A lag that is 0 here and moves: the arrival is at the dose's own record, which is the first
-/// event or a reset, so no interval ends on it.
+/// A lag that is 0 here and moves: the arrival is at the dose's own record, where the state is
+/// set by the start, a reset or a steady state and not by an interval that ends there. Alone,
+/// after an earlier dose, and with a second dose at the same time; read at the dose and later.
 #[test]
-fn a_lag_of_zero_that_moves_has_its_derivative_after_a_reset() {
+fn a_lag_of_zero_that_moves_has_its_derivative() {
     let src = "[parameters]\n  theta ONE(1.0, 0.1, 50)\n  omega E1 ~ 0.1\n  omega E2 ~ 0.1\n  \
                sigma ADD ~ 0.01\n[individual_parameters]\n  CL = ONE*XCL*exp(E1)\n  V = 50\n  \
-               LAGTIME = E2\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V, lagtime=LAGTIME)\n\
-               [covariates]\n  XCL continuous\n[error_model]\n  DV ~ additive(ADD)\n";
+               LAGTIME = XLAG + E2\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V, lagtime=LAGTIME)\n\
+               [covariates]\n  XCL continuous\n  XLAG continuous\n[error_model]\n  DV ~ additive(ADD)\n";
     let m = parse_model_string(src).expect("the model parses");
     let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
-    for (first, rate, ss) in
-        [(1, 0.0, false), (4, 0.0, false), (1, 50.0, false), (4, 50.0, false), (1, 50.0, true)]
-    {
-        let row = |t: f64, evid: u8, rate: f64| Row {
-            t,
-            evid,
-            amt: 100.0,
-            cmt: 1,
-            rate,
-            ii: 0.0,
-            ss: false,
-            p,
-        };
-        let mut rows = vec![row(5.0, first, rate), row(9.0, 0, 0.0), row(12.0, 0, 0.0)];
-        (rows[0].ss, rows[0].ii) = (ss, if ss { 3.0 } else { 0.0 });
-        if first == 4 {
-            rows.insert(0, row(1.0, 1, 0.0));
-        }
-        // The clearance changes, so the subject is walked.
-        rows.last_mut().unwrap().p[CL] = 7.0;
-        let s = subject(&rows, &[CL], &m);
-        let g = crate::sens::provider::subject_eta_grad(&m, &s, &[1.0], &[0.0, 0.0]);
-        let at = |h: f64| {
-            let mut rows = rows.clone();
-            let dose = rows.iter_mut().rfind(|r| matches!(r.evid, 1 | 4)).unwrap();
-            dose.t += h;
-            Shape { nc: 1, oral: false }.walk(&rows)
-        };
-        let (up, down) = (at(1e-4), at(-1e-4));
-        for (i, g) in g.expect("a gradient").iter().enumerate() {
-            let want = (up[i] - down[i]) / 2e-4;
-            assert!(
-                (g.df_deta[1] - want).abs() < 1e-7,
-                "{first} {rate} {ss}: {} {want}",
-                g.df_deta[1]
-            );
-            assert!(want.abs() > 1e-3);
+    let row = |t: f64, evid: u8, rate: f64, ii: f64| Row {
+        t,
+        evid,
+        amt: 100.0,
+        cmt: 1,
+        rate,
+        ii,
+        ss: ii > 0.0,
+        p,
+    };
+    // Bolus and a 2 h infusion: single, at steady state, and with its pulses overlapping.
+    let doses = [(0.0, 0.0), (50.0, 0.0), (0.0, 3.0), (50.0, 3.0), (50.0, 1.5)];
+    // The first dose's own lag: past 0, a steady state is set at its record and the second dose
+    // arrives there at once.
+    let cases = doses.iter().flat_map(|&(rate, ii)| [(rate, ii, 0.0), (rate, ii, 0.5)]);
+    let (mut bad, mut worst, mut moved) = (Vec::new(), 0.0_f64, 0);
+    for (rate, ii, lag) in cases {
+        for before in ["nothing", "a dose", "a reset"] {
+            for second in [None, Some(0.0), Some(50.0)] {
+                let mut rows = vec![row(5.0, if before == "a reset" { 4 } else { 1 }, rate, ii)];
+                rows[0].p[LAG] = lag;
+                rows.extend(second.map(|rate| row(5.0, 1, rate, 0.0)));
+                rows.extend([5.0, 9.0, 12.0].map(|t| row(t, 0, 0.0, 0.0)));
+                if before != "nothing" {
+                    rows.insert(0, row(1.0, 1, 0.0, 0.0));
+                }
+                // The clearance changes, so the subject is walked.
+                rows.last_mut().unwrap().p[CL] = 7.0;
+                let s = subject(&rows, &[CL, LAG], &m);
+                let g = crate::sens::provider::subject_eta_grad(&m, &s, &[1.0], &[0.0, 0.0])
+                    .expect("a gradient");
+                // The doses earlier by `h`: at a sample at their time, the side where they have
+                // arrived, which is the value's.
+                let at = |h: f64| {
+                    let mut rows = rows.clone();
+                    rows.iter_mut().filter(|r| matches!(r.evid, 1 | 4)).for_each(|r| r.t -= h);
+                    Shape { nc: 1, oral: false }.walk(&rows)
+                };
+                let (here, one, two) = (at(0.0), at(1e-4), at(2e-4));
+                assert_eq!(g.len(), 3);
+                for (i, g) in g.iter().enumerate() {
+                    let want = (3.0 * here[i] - 4.0 * one[i] + two[i]) / 2e-4;
+                    let gap = (g.df_deta[1] - want).abs().max((g.f - here[i]).abs());
+                    assert!(gap.is_finite());
+                    moved += usize::from(want.abs() > 1e-3);
+                    worst = worst.max(gap);
+                    if gap > 1e-7 {
+                        bad.push(format!(
+                            "rate {rate} ii {ii} lag {lag} after {before}, with {second:?}, sample {i}: {} {want}",
+                            g.df_deta[1]
+                        ));
+                    }
+                }
+            }
         }
     }
+    eprintln!("worst {worst:e}, moved {moved}");
+    // 266 of the 270 samples have a derivative to lose.
+    assert!(moved > 250, "{moved}");
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// Two compartments whose modes nearly coincide: the discriminant as `s² − 4d` left the gradient
