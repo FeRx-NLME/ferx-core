@@ -916,6 +916,15 @@ solution. Write the elimination so that it falls smoothly to 0: `exp(0.7 * log(c
 `central^0.7`, or `central / (central + small)` in place of the switch, which changes the model
 slightly near 0.
 
+**A dose into such a compartment**, where the solve did pass the emptying, is integrated correctly
+([#99999](https://github.com/FeRx-NLME/ferx-core/issues/99999)). The amount left is far below
+`ode_abstol`, and the slope of `central^0.7` there is a rate of 1e9 and more that holds at that one
+amount only. A stiff method takes its error estimate through that slope, so the estimate no longer
+shows an inflow it misses. ferx compares the slope with the one over the compartment's
+tolerance and shortens the step where the difference decides. From an amount below about 1e-100, with
+a power of 0.5 or less, the slope can be beyond what a stiff method handles; the solve is then
+reported as not finished.
+
 When a state has become non-finite because the right-hand side diverged, no solver setting helps.
 That is counted apart, as a diverged segment (#1539).
 

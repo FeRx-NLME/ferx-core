@@ -1256,3 +1256,68 @@ fn a_steps_rounding_reaches_it_through_every_stage() {
         assert!(tightest > 0.05, "{method:?}: {tightest}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// A slope that holds at one point only
+// ---------------------------------------------------------------------------------------
+
+/// Zero-order input into a pool emptied by a power, from amounts far below `abstol`. The reference
+/// is Runge-Kutta from an empty pool in `s`, `t = T s⁸`, at 4,000 and 8,000 steps (alike to 1e-9).
+/// Every method that finishes gives it within a few tolerances.
+///
+/// Mutations: the squares of the estimate and of the factor taken apart (out of range from 1e-200);
+/// `err_norm_over_tolerance` returning `norm` (the old rule, 10,000 tolerances off for
+/// `rodas4` and `rosenbrock23`); the secant led towards zero (`NaN`, so no secant).
+#[test]
+fn an_inflow_into_an_emptied_pool_is_not_lost() {
+    let (rate, k) = (20.0, 2.0);
+    let mut worst = 0.0f64;
+    let mut solved = 0;
+    for p in [0.3, 0.5, 0.7, 0.9] {
+        let rhs = move |u: &[f64], _: &[f64], _: f64, du: &mut [f64]| {
+            du[0] = rate - k * u[0].powf(p);
+        };
+        let jac = move |u: &[f64], _: &[f64], _: f64, j: &mut [f64], ft: &mut [f64]| {
+            j[0] = if u[0] == 0.0 { 0.0 } else { -k * p * u[0].powf(p - 1.0) };
+            ft[0] = 0.0;
+            true
+        };
+        let reference = |end: f64, steps: usize| {
+            let g = |s: f64, c: f64| (rate - k * c.max(0.0).powf(p)) * end * 8.0 * s.powi(7);
+            let h = 1.0 / steps as f64;
+            (0..steps).fold(0.0, |c, i| {
+                let s = i as f64 * h;
+                let a = g(s, c);
+                let b = g(s + h / 2.0, c + h / 2.0 * a);
+                let d = g(s + h / 2.0, c + h / 2.0 * b);
+                c + h / 6.0 * (a + 2.0 * b + 2.0 * d + g(s + h, c + h * d))
+            })
+        };
+        let times = [0.5, 2.0];
+        let want = times.map(|t| reference(t, 4000));
+        for (t, w) in times.iter().zip(want) {
+            assert_relative_eq!(w, reference(*t, 8000), max_relative = 1e-8);
+        }
+        for start in [0.0, 1e-6, 1e-12, 1e-20, 1e-30, 1e-60, 1e-100, 1e-200, 1e-300] {
+            for method in [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P] {
+                let _g = RhsGuard::register(&rhs, Some(&jac), None);
+                let opts = OdeSolverOptions { method, ..Default::default() };
+                let got = solve_ode(&rhs, &[start], (0.0, 2.0), &[], &times, &opts);
+                for (g, w) in got.iter().zip(want) {
+                    // Not solved is said, and is not wrong.
+                    if g.u[0].is_finite() {
+                        let off = (g.u[0] - w).abs() / (1e-6 + 1e-4 * w);
+                        assert!(off.is_finite());
+                        worst = worst.max(off);
+                        assert!(off < 5.0, "{method:?} c^{p} from {start:e}: {} for {w}", g.u[0]);
+                        solved += 1;
+                    } else {
+                        let known = method == OdeMethod::Rodas5P && start < 1e-100 && p < 0.6;
+                        assert!(known, "not solved: {method:?} c^{p} from {start:e}");
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("MEASURE worst {worst:.2} tolerances, {solved} of 216");
+}
