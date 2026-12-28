@@ -740,3 +740,79 @@ fn initial_amounts_decay_without_exchange() {
         }
     }
 }
+
+/// Two dose events at one time with no sample between them and a reset (#3760): the walk took their
+/// position across the reset, and moved a bolus there by the time since them. A bolus at the reset
+/// into the depot and the central compartment of every disposition, and into one compartment with
+/// a depot every other way to dose there. 228 designs; the worst is 3e-14 for the values, 3e-10 for
+/// the gradient and 3e-13 for the readouts.
+///
+/// Mutation: `edge` kept in the walk's reset branch, 73 of them red. After the steady state, whose
+/// own windows tie, the value is wrong too; elsewhere only the plan and the gradient are, under a
+/// lag or a modeled end.
+#[test]
+fn a_tie_before_a_reset_leaves_the_next_period_alone() {
+    let mut worst = [0.0f64; 4];
+    let mut bad = Vec::new();
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        for more in [&[][..], &[F, LAG], &[D]] {
+            let used = used(shape, more);
+            let m = model(shape, &used);
+            let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 2.5];
+            if used.contains(&LAG) {
+                (p[F], p[LAG]) = (0.8, 0.5);
+            }
+            let row = |t: f64, evid: u8, cmt: usize, rate: f64, ii: f64| {
+                let (amt, ss) = (100.0, ii > 0.0);
+                Row { t, evid, amt, cmt, rate, ii, ss, p }
+            };
+            let (rate, end) = if used.contains(&D) { (-2.0, 8.5) } else { (20.0, 11.0) };
+            // Into the central compartment: the time and rate of each, `II` of the first.
+            let ties = [
+                ("a bolus and an infusion", [(6.0, 0.0), (6.0, 20.0)], 0.0),
+                ("an infusion that ends as the next starts", [(6.0, 20.0), (11.0, 20.0)], 0.0),
+                ("an infusion that ends at a bolus", [(6.0, rate), (end, 0.0)], 0.0),
+                ("a steady state of overlapping infusions", [(6.0, 10.0), (11.0, 10.0)], 5.0),
+            ];
+            let mut check = |tie: &str, before: &[Row], period: &str, after: &[Row]| {
+                let mut rows = vec![row(0.0, 1, 1, 0.0, 0.0), row(1.0, 0, 1, 0.0, 0.0)];
+                rows.extend(before.iter().chain(after));
+                rows.extend([41.0, 44.0, 52.0].map(|t| row(t, 0, 1, 0.0, 0.0)));
+                let e = gaps(shape, &used, &m, &rows);
+                if !(e[0] < 1e-11 && e[1] < 1e-11 && e[2] < 1e-7 && e[3] < 1e-11) {
+                    let of = format!("{} cpt oral {} {more:?}", shape.nc, shape.oral);
+                    bad.push(format!("{of}: {tie}, then {period}: {e:?}"));
+                }
+                worst.iter_mut().zip(e).for_each(|(w, e)| *w = if e > *w { e } else { *w });
+                // nan-ok: listed above
+            };
+            for (tie, [a, b], ii) in ties {
+                let before = [row(a.0, 1, central, a.1, ii), row(b.0, 1, central, b.1, 0.0)];
+                for cmt in 1..=central {
+                    check(tie, &before, "a bolus", &[row(40.0, 4, cmt, 0.0, 0.0)]);
+                    if shape.nc > 1 || !shape.oral {
+                        continue;
+                    }
+                    for (period, after) in [
+                        ("a steady bolus", vec![row(40.0, 4, cmt, 0.0, 12.0)]),
+                        ("an infusion", vec![row(40.0, 4, cmt, 20.0, 0.0)]),
+                        ("a steady infusion", vec![row(40.0, 4, cmt, 20.0, 4.0)]),
+                        (
+                            "EVID 3 and a bolus",
+                            vec![row(40.0, 3, 1, 0.0, 0.0), row(40.0, 1, cmt, 0.0, 0.0)],
+                        ),
+                        (
+                            "two boluses",
+                            vec![row(40.0, 4, cmt, 0.0, 0.0), row(40.0, 1, central, 0.0, 0.0)],
+                        ),
+                    ] {
+                        check(tie, &before, period, &after);
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("worst value, plan, gradient, readout {worst:?}");
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+}
