@@ -909,8 +909,8 @@ What a failed solve does:
   that has no state to read.
 
 A fit reports both counts in one line, `W_ODE_SOLVE_UNFINISHED`: the solves that did not finish
-during the whole fit, and those at the final estimates. Raise `ode_max_steps`, or name a stiff
-`ode_method`. When only the first count is not zero the estimates are sound, but the fit was
+during the whole fit, and those at the final estimates. Raise `ode_max_steps`, loosen `ode_reltol`,
+or name a stiff `ode_method`. When only the first count is not zero the estimates are sound, but the fit was
 kept away from the parameter values that failed, and a better fit may lie there.
 
 **A state that empties completely** can stop any method. With an elimination by `sqrt(central)`, by

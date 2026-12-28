@@ -70,6 +70,13 @@ fn unfinished(r: &FitResult) -> (u64, u64) {
     })
 }
 
+/// Whether `W_ODE_SOLVE_UNFINISHED` names FOCEI as the way round the solve at `η = 0`. `None`
+/// where the fit has no such line.
+fn advises_focei(r: &FitResult) -> Option<bool> {
+    let w = r.warnings.iter().find(|w| w.starts_with("W_ODE_SOLVE_UNFINISHED"))?;
+    Some(w.contains("method = focei"))
+}
+
 const V: &str = "TVV * exp(ETA_V)";
 const PROP: &str = "DV ~ proportional(S)";
 
@@ -498,7 +505,8 @@ fn foce_rejects_a_subject_whose_solve_at_eta_zero_does_not_finish() {
 
 /// One such subject leaves the fit without an objective. The fit says so, names the subject and
 /// the term, and gives that subject no CWRES; the others keep theirs. With the budget its solve
-/// needs, the same fit has an objective. Mutation: the term's note.
+/// needs, the same fit has an objective. The solver's own line names FOCEI. Mutations: the term's
+/// note, the FOCEI advice switched off in `fit`.
 #[test]
 fn a_fit_names_the_subject_foce_cannot_score() {
     let pop = population_with_a_bad_subject();
@@ -519,6 +527,7 @@ fn a_fit_names_the_subject_foce_cannot_score() {
             assert_eq!(ofv_is_valid(r.ofv), finishes, "{kappa}: {}", r.ofv);
             let told = r.warnings.iter().find(|w| w.starts_with("W_NONFINITE_OBJECTIVE"));
             assert_eq!(told.is_none(), finishes, "{kappa}: {:?}", r.warnings);
+            assert_eq!(advises_focei(&r), (!finishes).then_some(true), "{:?}", r.warnings);
             if let Some(w) = told {
                 let term = "failed term: residual variance at the population prediction (η = 0)";
                 assert!(w.contains("1 of 4 subjects") && w.contains(term), "{w}");
@@ -587,7 +596,9 @@ fn a_missing_prediction_on_an_event_row_does_not_count() {
 /// `η = 0` alone fails, but without interaction its CWRES take `R` at that prediction. They are
 /// missing for that subject, not standardised by a variance of 1e-12. Under M3 a censored row has
 /// no CWRES and takes no part in the others', so those stay where only its prediction is missing.
-/// Mutations: the check in `compute_subject_results`, its censored rows left in.
+/// The solver's own line does not name FOCEI, which would change the method, not repair it.
+/// Mutations: the check in `compute_subject_results`, its censored rows left in, the FOCEI advice
+/// given to every method.
 #[test]
 fn a_scored_subject_without_a_population_prediction_has_no_cwres() {
     let pop = population_with_a_bad_subject();
@@ -606,6 +617,7 @@ fn a_scored_subject_without_a_population_prediction_has_no_cwres() {
         };
         let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
         assert!(ofv_is_valid(r.ofv), "{}", r.ofv);
+        assert_eq!(advises_focei(&r), (!finishes).then_some(false), "{:?}", r.warnings);
         for (i, s) in r.subjects.iter().enumerate() {
             assert!(s.ipred.iter().chain(&s.iwres).all(|v| v.is_finite()), "{i}");
             let has = finishes || i != BAD;
@@ -675,4 +687,25 @@ fn foce_beside_an_event_or_a_density_rejects_the_subject_too() {
             assert_eq!(at(SHORT, false), lik::SUBJECT_SENTINEL_NLL, "{what}");
         }
     }
+}
+
+/// FOCE with an additive error holds no variance at `η = 0`, so its unfinished solves (here those
+/// of PRED) are no reason to name FOCEI. Mutation: the advice given to every FOCE fit.
+#[test]
+fn focei_is_not_advised_where_foce_needs_no_solve_at_eta_zero() {
+    let model = stiff_at_zero(false, "DV ~ additive(S)", SHORT);
+    let opts = FitOptions {
+        method: EstimationMethod::Foce,
+        outer_maxiter: 0,
+        run_covariance_step: false,
+        ode_ofv_check: false,
+        ode_method: crate::ode::OdeMethod::Rk45,
+        ode_max_steps: SHORT,
+        threads: Some(2),
+        ..Default::default()
+    };
+    let pop = population_with_a_bad_subject();
+    let r = fit(&model, &pop, &model.default_params, &opts).expect("evaluates");
+    assert!(ofv_is_valid(r.ofv), "{}", r.ofv);
+    assert_eq!(advises_focei(&r), Some(false), "{:?}", r.warnings);
 }

@@ -3722,6 +3722,14 @@ fn fit_inner(
             unfinished_during_fit,
             &ode_solver_stats,
             spec.effective_solver_opts().max_steps,
+            chain.iter().any(|&m| {
+                use crate::estimation::inner_optimizer::EbeVariance;
+                use EstimationMethod::{Foce, FoceGn, FoceGnHybrid};
+                let interaction = crate::types::interaction_for(m, options.interaction);
+                matches!(m, Foce | FoceGn | FoceGnHybrid)
+                    && EbeVariance::for_stage(m, interaction, options.n_agq, model)
+                        == EbeVariance::Population
+            }),
         ) {
             warnings.push(msg);
             native_warnings.push(entry);

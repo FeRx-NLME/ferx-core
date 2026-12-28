@@ -4144,8 +4144,11 @@ const ODE_SOLVER_INFO_TOKEN: &str = "W_ODE_SOLVER_ESCALATION_NOTE";
 /// a fit passes through it and ends where every solve finishes, having been turned away from
 /// points that may be good ones. Divergences are not counted, on either side: no step budget
 /// repairs them, and `W_ODE_SOLVER_DIAGNOSTICS` reports the ones at the estimates.
+///
+/// `foce_at_zero`: a FOCE stage held its residual variance at the prediction for `η = 0`, a solve
+/// FOCEI does not make (#3767).
 pub(crate) fn unfinished_solves_warning(
-    during: usize, at_estimates: &crate::ode::OdeSolverStats, max_steps: usize,
+    during: usize, at_estimates: &crate::ode::OdeSolverStats, max_steps: usize, foce_at_zero: bool,
 ) -> Option<(String, WarningEntry)> {
     let at = at_estimates.stopped_short_segments();
     if during == 0 && at == 0 {
@@ -4158,12 +4161,18 @@ pub(crate) fn unfinished_solves_warning(
         "At the final estimates some predictions (PRED or IPRED) of the subjects they belong to \
          may be NaN; without its individual predictions a subject has no usable objective"
     };
+    let focei = if foce_at_zero {
+        " FOCE without interaction also needs the solve at eta = 0; where only that one stops, \
+         method = focei avoids it."
+    } else {
+        ""
+    };
     let msg = format!(
         "W_ODE_SOLVE_UNFINISHED: {during} ODE solve(s) during the fit and {at} at the final \
          estimates stopped before their last requested time, most often because they used up \
          ode_max_steps ({max_steps}). The times a solve did not reach are NaN, so the point it \
-         was made at is rejected, not scored. {consequence}. Raise ode_max_steps, or name a \
-         stiff ode_method (rodas5p, rodas4, rosenbrock23). If a state reaches 0 and its \
+         was made at is rejected, not scored. {consequence}. Raise ode_max_steps, loosen \
+         ode_reltol, or name a stiff ode_method (rodas5p, rodas4, rosenbrock23).{focei} If a state reaches 0 and its \
          elimination is not smooth there (a power below 1, or a switch such as if (x > 0)), no \
          setting helps reliably: write the elimination so that it falls smoothly to 0."
     );
