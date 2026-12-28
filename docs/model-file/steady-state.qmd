@@ -151,7 +151,7 @@ uses. `equilibrate_ss_state` (#914) therefore tries that first:
    alone, over one `II`) and `b` (disposition **plus** the cycle's own
    dose — an added bolus, or an active-infusion window followed by a quiet
    window). This is `crate::dosing::periodic_ss_fixed_point_g`, shared with
-   the analytical walk (#908) and the built-in-absorption branch (#835), and
+   the built-in-absorption branch (#835), and
    costs a handful of one-cycle integrations plus one `n×n` solve — no
    truncation, so a slow disposition is exact rather than tens of percent low.
 3. **Nonlinear fallback.** If the RHS is genuinely nonlinear the affine
@@ -237,7 +237,7 @@ already-committed NONMEM PRED-only anchor for SS + `ALAG1` — see
 [Estimated lagtime](lagtime.qmd) — plus the local FD-vs-production and
 Hessian-vs-FD-of-gradient test suite.
 
-### Analytical event-driven path: the exact linear fixed point
+### Analytical event-driven path: the exact steady state
 
 A subject with a time-varying covariate, an `EVID=3/4` reset, IOV, or a dose into a
 non-default compartment cannot be served by dose superposition, so it is routed to
@@ -245,24 +245,16 @@ the event-driven walk instead. That walk still faces an `SS=1` dose, but it does
 have the superposition path's closed form to hand — it carries a compartment state
 forward through events.
 
-It solves the steady state exactly all the same. One dosing cycle of a linear
-disposition is an affine map on the state vector,
+It solves the steady state exactly all the same. In its modes a linear disposition is a set of
+independent exponential decays, and the doses of an infinite past sum to a geometric series in
+each: a bolus into a mode with rate `λ` leaves
 
 ```
-u ↦ M·u + b
+a · exp(−λ·t) / (1 − exp(−λ·II))
 ```
 
-where `M` is the one-cycle propagator (the monodromy) and `b` the cycle's own dose
-response. The periodic steady state is its fixed point:
-
-```
-u_ss = (I − M)⁻¹·b
-```
-
-Both `M` (column by column, from the homogeneous response of each unit basis state)
-and `b` (the forced response from a zero state) come from one cycle of the *same*
-propagators the walk already uses, so no new closed form is introduced. The analytical
-models' disposition is always linear, so this always applies.
+at `t` after the newest dose; infusions and oral doses have the corresponding sums. The
+analytical models' disposition is always linear, so this always applies.
 
 The result agrees with the dose-superposition closed forms to f64 precision —
 `≤ 1e-12` relative on every supported model, bit-identical on several — rather than
@@ -283,10 +275,11 @@ have results from an earlier version involving `SS=1` on any of those paths, the
 worth regenerating.
 :::
 
-The pulse train survives here only for a **singular** `I − M` — a zero disposition
-rate constant, i.e. a compartment that never empties (`CL = 0`). No periodic steady
-state exists then, and the capped loop now raises a non-convergence warning rather
-than returning a silently truncated state.
+No pulse train is left on this path. Where the dose reaches a compartment that never empties (`CL = 0`,
+`KA = 0` for a dose into the depot, `Q = 0` for a dose into that peripheral compartment) no
+periodic steady state exists: the unbounded accumulation is left out, the dose itself counts
+once, and a warning says that the trough is unreliable. A peripheral compartment without
+exchange does not matter to a dose elsewhere: the steady state is the smaller model's.
 
 ### When does the ODE path still expand the pulse train?
 

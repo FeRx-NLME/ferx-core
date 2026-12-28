@@ -11,11 +11,8 @@ use ferx_model::parser::model_parser::rhs_regcode::ir::Func;
 use ferx_model::parser::model_parser::rhs_regcode::ir::Inst;
 use ferx_model::parser::model_parser::rhs_regcode::ir::Layout;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::record_fixed;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::record_repeat;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::Found;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::SolveFn;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::matrix::record_mat;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::matrix::MatOp;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::ode_loop::LoopSpec;
 use ferx_model::parser::model_parser::rhs_regcode::Flat;
 use ferx_model::parser::model_parser::rhs_regcode::Unary;
@@ -1291,7 +1288,7 @@ fn ss_bolus_data(ii: f64) -> String {
 /// The audit's O2 (`fail_here` Point failures in `record_fixed` / the ODE segment's record-time
 /// run) named a short `II` against a slow elimination and a step-limited stiff ODE as the shapes
 /// that might reach them. Measured: neither does. A cycle count past `SS_EQUILIBRATION_CYCLES`
-/// serves as `Found::Iterated`, and a step-limited segment's freeze-padded tail is served through
+/// serves as `Found::Iterated`, and a step-limited segment's `NaN` tail is served through
 /// `LaneHook::tail`, so both fits report no `W_PLAN_FD_FALLBACK`. Pins that route: a regression
 /// that makes either decline at its record-time run puts the token back. (No mutation check
 /// was run: both cases are measured green on the unmodified tree, the sites are not reached.)

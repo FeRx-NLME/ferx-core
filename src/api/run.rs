@@ -8,6 +8,7 @@ use crate::io::datareader::{
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -39,7 +40,7 @@ pub(crate) fn log_transform_observations(pop: &mut Population) -> usize {
             if *v <= 0.0 {
                 n_nonpos += 1;
             }
-            *v = v.max(crate::pk::LTBS_FLOOR).ln();
+            *v = v.max(crate::pk::LTBS_FLOOR).pln();
         }
     }
     n_nonpos
@@ -822,9 +823,11 @@ pub fn run_model_simulate_with_overrides(
             if j < subject.observations.len() {
                 // Under LTBS the simulated DV is on the log scale and may be
                 // negative, so the positivity floor only applies to natural-scale
-                // simulation.
+                // simulation. A `NaN` (an ODE solve that did not get there, #3738) stays one:
+                // `max` would make it 0.001, a number the fit then takes for data.
                 let v = s.outcome.continuous_value();
-                subject.observations[j] = if parsed.model.log_transform { v } else { v.max(0.001) };
+                let keep = parsed.model.log_transform || v.is_nan();
+                subject.observations[j] = if keep { v } else { v.max(0.001) };
             }
         }
 

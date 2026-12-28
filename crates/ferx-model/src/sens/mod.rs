@@ -9,10 +9,12 @@
 //! where a closed second-order jet is the whole job (the residual-error derivatives in
 //! `stats::residual_error`).
 
+pub(crate) mod dose_history;
 pub mod dual2;
 pub mod focei_kernel;
 pub mod jet;
 pub mod linsolve;
+pub(crate) mod modal_state;
 pub mod num;
 pub mod ode_provider;
 pub mod one_cpt;

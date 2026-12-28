@@ -632,6 +632,12 @@ fn dose_only_snapshots_match_the_full_event_builder() {
 
 // ── analytical [initial_conditions] (issue #521) ──
 
+/// One initial amount's concentration at `t`.
+fn from_init(model: PkModel, cmt: usize, a0: f64, t: f64, p: &PkParams) -> f64 {
+    let pk = ferx_model::sens::propagate::PkDual::of(p);
+    init_concentrations_g(model, &[cmt], &[vec![a0]], &[(0, t, pk)])[0]
+}
+
 #[test]
 fn analytical_init_central_one_cpt_iv_is_bolus_decay() {
     // An initial amount A₀ in the central compartment of a 1-cpt model
@@ -639,7 +645,7 @@ fn analytical_init_central_one_cpt_iv_is_bolus_decay() {
     let (cl, v, a0) = (2.0_f64, 10.0_f64, 500.0_f64);
     let p = make_pk_params(cl, v);
     for &t in &[0.0_f64, 1.0, 5.0, 24.0] {
-        let got = analytical_init_concentration(PkModel::OneCptIv, 1, a0, t, &p);
+        let got = from_init(PkModel::OneCptIv, 1, a0, t, &p);
         let expected = (a0 / v) * (-(cl / v) * t).exp();
         assert_relative_eq!(got, expected, max_relative = 1e-12);
     }
@@ -657,8 +663,8 @@ fn analytical_init_central_oral_uses_cmt2_and_ignores_ka() {
     let mut p_other_ka = p;
     p_other_ka.values[crate::types::PK_IDX_KA] = 0.3;
     let t = 4.0;
-    let got = analytical_init_concentration(PkModel::OneCptOral, 2, a0, t, &p);
-    let got_other = analytical_init_concentration(PkModel::OneCptOral, 2, a0, t, &p_other_ka);
+    let got = from_init(PkModel::OneCptOral, 2, a0, t, &p);
+    let got_other = from_init(PkModel::OneCptOral, 2, a0, t, &p_other_ka);
     let expected = (a0 / v) * (-(cl / v) * t).exp();
     assert_relative_eq!(got, expected, max_relative = 1e-12);
     assert_relative_eq!(got, got_other, max_relative = 1e-12);
@@ -672,11 +678,11 @@ fn analytical_init_depot_oral_absorbs_through_ka() {
     let mut p = make_pk_params(cl, v);
     p.values[crate::types::PK_IDX_KA] = ka;
     let t = 2.0;
-    let got = analytical_init_concentration(PkModel::OneCptOral, 1, a0, t, &p);
+    let got = from_init(PkModel::OneCptOral, 1, a0, t, &p);
     let expected = crate::sens::one_cpt::one_cpt_oral_g::<f64>(a0, t, cl, v, ka, 1.0);
     assert_relative_eq!(got, expected, max_relative = 1e-12);
     // At t=0 nothing has absorbed yet → zero central concentration.
-    let at0 = analytical_init_concentration(PkModel::OneCptOral, 1, a0, 0.0, &p);
+    let at0 = from_init(PkModel::OneCptOral, 1, a0, 0.0, &p);
     assert_relative_eq!(at0, 0.0, epsilon = 1e-12);
 }
 

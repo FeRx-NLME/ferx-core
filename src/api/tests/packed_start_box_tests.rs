@@ -2056,9 +2056,10 @@ fn a_fit_estimate_on_a_log_packed_bound_is_not_a_start_outside_it_2896() {
     let fitted = crate::api::fit(&model, &pop, &model.default_params, &eval_only()).unwrap();
     let mut p = model.default_params.clone();
     p.theta = fitted.theta.clone();
-    // Premise: the fit reports each bound's round trip, whatever this platform's libm makes
-    // of it (one ULP outside 10 and 500 on macOS arm64).
-    let rt = |b: f64| b.ln().exp();
+    // Premise: the fit reports each bound's round trip `exp(ln(b))`: 10.000000000000002 and
+    // 499.99999999999983 on every platform.
+    let ln = ferx_model::math::ln;
+    let rt = |b: f64| ferx_model::math::exp(ln(b));
     assert_eq!(p.theta, [rt(10.0), rt(500.0)]);
     for opts in [eval_only(), FitOptions::default()] {
         let d = check_packed_start_in_box(&p, &opts);
@@ -2082,22 +2083,24 @@ fn a_fit_estimate_on_a_log_packed_bound_is_not_a_start_outside_it_2896() {
     let hits = crate::estimation::parameterization::theta_outside_declared_range(&r.default_params);
     assert_eq!(hits.count(), 1, "identity θ one ULP past 10");
     // Where the round trip moves `ln b` (#3053 review), only the packed walk sees the start,
-    // and no cap is involved: no diagnostic.
-    let b = 1.9956874516962497_f64;
+    // and no cap is involved: no diagnostic. Which bounds do that is up to the last bits of `ln`
+    // and `exp` (1.990401, once written here, stopped when `exp` became more accurate; about one
+    // in 25,000 between 1.9 and 2 still does), so the fixture looks for them.
+    let bound = |moved: fn(f64, f64) -> bool| {
+        (0..2_000_000)
+            .map(|i| 1.9 + 5e-8 * f64::from(i))
+            .find(|&b| moved(rt(b), b) && ln(rt(b)) != ln(b))
+            .expect("fixture: some round trip moves `ln b`")
+    };
+    let b = bound(|there_and_back, b| there_and_back > b);
     let mut s = model_with_parameters(&format!("  theta TVCL(1.0, 0.001, {b:?})\n{rest}"));
     s.default_params.theta[0] = rt(b);
-    if rt(b).ln() != b.ln() {
-        let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
-        assert!(d.is_empty(), "{d:#?}");
-    }
-    // The mirror on a lower bound (#3053 review r2). No such bound is shared by the two libms
-    // measured, so one each: macOS arm64, then glibc 2.41 (x86_64 and aarch64 agree).
-    for b in [1.997291064244341_f64, 1.9965916000000001] {
-        let mut s = model_with_parameters(&format!("  theta TVCL(5.0, {b:?}, 10.0)\n{rest}"));
-        s.default_params.theta[0] = rt(b);
-        if rt(b) < b && rt(b).ln() != b.ln() {
-            let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
-            assert!(d.is_empty(), "lower {b:?}: {d:#?}");
-        }
-    }
+    let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
+    assert!(d.is_empty(), "{d:#?}");
+    // The mirror on a lower bound (#3053 review r2).
+    let b = bound(|there_and_back, b| there_and_back < b);
+    let mut s = model_with_parameters(&format!("  theta TVCL(5.0, {b:?}, 10.0)\n{rest}"));
+    s.default_params.theta[0] = rt(b);
+    let d = check_packed_start_in_box(&s.default_params, &FitOptions::default());
+    assert!(d.is_empty(), "lower {b:?}: {d:#?}");
 }

@@ -181,6 +181,8 @@ fn at_ext_optimum(
         verbose: false,
         outer_maxiter: 0,
         run_covariance_step: true,
+        // The two routes are compared at one point: past the search's own stopping distance.
+        inner_tol: 1e-9,
         ..p.parsed.fit_options.clone()
     };
     let opts = step(opts);
@@ -375,6 +377,8 @@ fn f2b_evaluated(
         verbose: false,
         outer_maxiter: 0,
         run_covariance_step: true,
+        // The two routes are compared at one point: past the search's own stopping distance.
+        inner_tol: 1e-9,
         ..p.parsed.fit_options.clone()
     });
     let f = ferx_core::fit(&p.parsed.model, &p.population, &params, &opts)

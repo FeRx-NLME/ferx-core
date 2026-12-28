@@ -261,6 +261,8 @@ fn each_level_term_of_r_tilde_enters_the_iov_foce_marginal() {
 #[test]
 fn rho_zero_composes_with_the_nested_fit_and_rho_moves_it() {
     let (base, pop, opts) = load(&exact3_src("", ""));
+    // The two searches stop at different points within the tolerance; the bounds are far below it.
+    let opts = FitOptions { inner_tol: 1e-10, ..opts };
     let (zero, _, _) = load(&with_corr("ar1", 0.0, "ARM"));
     let (half, _, _) = load(&with_corr("ar1", 0.5, "ARM"));
     assert!(zero.residual_serial.is_some(), "a free ρ at 0 keeps the line");

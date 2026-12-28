@@ -1,6 +1,7 @@
 use super::nca::SubjectNca;
 /// Population pooling: aggregate per-subject NCA estimates to geometric means.
 use crate::cold_sort::ColdSort;
+use ferx_model::math::PortableMath;
 
 /// Population-level NCA summary (geometric means across subjects).
 #[derive(Debug, Clone)]
@@ -68,7 +69,7 @@ pub fn pool_nca(subjects: &[SubjectNca]) -> PopNca {
             .iter()
             .filter_map(|s| s.cl_f)
             .filter(|&v| v > 0.0 && v.is_finite())
-            .map(|cl_i| (cl_i / cl_pop).ln())
+            .map(|cl_i| (cl_i / cl_pop).pln())
             .collect();
         if log_devs.len() < 3 {
             None
@@ -103,13 +104,13 @@ fn geomean(iter: impl Iterator<Item = f64>) -> Option<f64> {
     let mut sum_ln = 0.0;
     let mut n = 0usize;
     for v in iter {
-        sum_ln += v.ln();
+        sum_ln += v.pln();
         n += 1;
     }
     if n == 0 {
         None
     } else {
-        let gm = (sum_ln / n as f64).exp();
+        let gm = (sum_ln / n as f64).pexp();
         if gm.is_finite() && gm > 0.0 {
             Some(gm)
         } else {

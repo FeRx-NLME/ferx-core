@@ -1,7 +1,16 @@
 pub(crate) use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
+use crate::estimation::covariate_mu_ref::GroupStepInput;
+use crate::estimation::fixed_eta_gradient::{
+    obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
+    obs_nll_subject_score_iov,
+};
+use crate::estimation::mstep_newton::{
+    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally,
+};
 /// SAEM (Stochastic Approximation EM) for NLME population parameter estimation.
 ///
 /// Reference: Delyon, Lavielle, Moulines (1999) Annals of Statistics 94–128.
@@ -12,14 +21,7 @@ use ferx_model::internal::*;
 ///   Phase 2 (convergence, k > K1):  γₖ = (k−K1)^-α  — almost-sure convergence to MLE
 ///                                   (α = `saem_step_exponent`, default 0.6; α = 1
 ///                                   is the classical 1/(k−K1), #3433)
-use crate::estimation::covariate_mu_ref::GroupStepInput;
-use crate::estimation::fixed_eta_gradient::{
-    obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
-    obs_nll_subject_score_iov,
-};
-use crate::estimation::mstep_newton::{
-    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally,
-};
+use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
@@ -29,11 +31,11 @@ use crate::stats::likelihood::{
     individual_nll_prepared, is_usable_subject_nll, IndividualNllPrep, IndividualNllScratch,
 };
 use crate::types::*;
+use ferx_model::dist::StandardNormal;
 use nalgebra::{DMatrix, DVector};
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rand_distr::StandardNormal;
 use std::collections::VecDeque;
 
 /// NLopt algorithm used for the SAEM M-step (non-mu-ref thetas + sigma).
@@ -289,8 +291,8 @@ thread_local! {
 /// ≈2.1× up or ≈0.43× down however far off the chain is. A model needing a 10×
 /// smaller step never gets one (issue #1444).
 fn rm_scale_update(scale: f64, rate: f64, target: f64, k: usize, lo: f64, hi: f64) -> f64 {
-    let step = RM_SCALE_GAIN * (k as f64).powf(-RM_SCALE_EXPONENT) * (rate - target);
-    (scale.ln() + step).exp().clamp(lo, hi)
+    let step = RM_SCALE_GAIN * (k as f64).ppowf(-RM_SCALE_EXPONENT) * (rate - target);
+    (scale.pln() + step).pexp().clamp(lo, hi)
 }
 
 /// Whether `rate` sits inside the [`FitOptions::saem_scale_deadband`] band, in
@@ -900,9 +902,9 @@ fn damp_mstep_sigma_variance(cur: &mut [f64], new: &[f64], gamma: &[f64]) {
         if !n.is_finite() {
             continue;
         }
-        let blended = (1.0 - gamma) * (2.0 * *c).exp() + gamma * (2.0 * n).exp();
+        let blended = (1.0 - gamma) * (2.0 * *c).pexp() + gamma * (2.0 * n).pexp();
         if blended > 0.0 && blended.is_finite() {
-            *c = 0.5 * blended.ln();
+            *c = 0.5 * blended.pln();
         }
     }
 }
@@ -1074,7 +1076,8 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
     None
 }
 
-/// One mu-referenced θ's closed-form SAEM shift: moves the packed θ by `γ·mean(η)` on its
+/// One mu-referenced θ's closed-form SAEM shift: moves the packed θ by `step` (`γ` times
+/// [`joint_mu_shift`](crate::estimation::mu_shift::joint_mu_shift)'s) on its
 /// mu scale, clamped to its packed `bounds`, then re-centres every η — the current draw and
 /// the extra draws — by the change it **realised**. Not by `γ·mean(η)`: when the clamp bites
 /// the realised change is smaller, and re-centring by the unclamped quantity would break
@@ -1083,27 +1086,33 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
 /// and its packing is then not its mu scale (#2540); otherwise the packed value is the mu.
 #[allow(clippy::too_many_arguments)]
 fn closed_form_mu_shift(
-    packed: &mut f64, bounds: (f64, f64), packs_log: bool, additive: bool, gamma: f64,
+    packed: &mut f64, bounds: (f64, f64), packs_log: bool, additive: bool, step: f64,
     etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], eta_idx: usize,
 ) {
     let (lo, hi) = bounds;
-    let mean_eta: f64 = etas.iter().map(|e| e[eta_idx]).sum::<f64>() / etas.len() as f64;
     let before_packed = *packed;
     let delta = if additive {
-        let unpack = |v: f64| if packs_log { v.exp() } else { v };
-        let pack = |t: f64| if packs_log { t.max(1e-10).ln() } else { t };
+        let unpack = |v: f64| if packs_log { v.pexp() } else { v };
+        let pack = |t: f64| if packs_log { t.max(1e-10).pln() } else { t };
         let before = unpack(before_packed);
-        let after = (before + gamma * mean_eta).clamp(unpack(lo), unpack(hi));
+        let after = (before + step).clamp(unpack(lo), unpack(hi));
         *packed = pack(after).clamp(lo, hi);
         unpack(*packed) - before
     } else {
-        *packed = (before_packed + gamma * mean_eta).clamp(lo, hi);
+        *packed = (before_packed + step).clamp(lo, hi);
         *packed - before_packed
     };
     for e in etas.iter_mut() {
         e[eta_idx] -= delta;
     }
     recentre_eta_draws(extra_eta_draws, eta_idx, delta);
+}
+
+/// How far a mu-referenced θ may move either way within its packed `bounds`, on the scale
+/// [`closed_form_mu_shift`] steps on.
+fn mu_shift_room(packed: f64, (lo, hi): (f64, f64), packs_log: bool, additive: bool) -> (f64, f64) {
+    let mu = |v: f64| if additive && packs_log { v.pexp() } else { v };
+    (mu(lo) - mu(packed), mu(hi) - mu(packed))
 }
 
 /// Apply the same re-centring a closed-form mu-reference shift makes to
@@ -1496,11 +1505,11 @@ impl MstepScoreSa {
 
         let unpack = |packed: &[f64]| -> Vec<f64> {
             (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+                .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
                 .collect()
         };
         let theta_nat = unpack(log_theta);
-        let sigma_nat: Vec<f64> = log_sigma.iter().map(|&v| v.exp()).collect();
+        let sigma_nat: Vec<f64> = log_sigma.iter().map(|&v| v.pexp()).collect();
 
         // Per-subject score and information at the current point and draw.
         // Collected in subject order and folded serially: a parallel `reduce`
@@ -1589,7 +1598,7 @@ impl MstepScoreSa {
 
         let nll_at = |lt: &[f64], ls: &[f64]| -> f64 {
             let th = unpack(lt);
-            let sg: Vec<f64> = ls.iter().map(|&v| v.exp()).collect();
+            let sg: Vec<f64> = ls.iter().map(|&v| v.pexp()).collect();
             obs_nll_sum(model, population, &th, &sg, etas, schedules)
         };
         let mut scale = 1.0f64;
@@ -1757,7 +1766,7 @@ fn px_rescale_eta(
     etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], s2: &mut DMatrix<f64>,
     eta_idx: usize, log_a: f64,
 ) {
-    let a = log_a.exp();
+    let a = log_a.pexp();
     for e in etas.iter_mut() {
         e[eta_idx] *= a;
     }
@@ -1834,7 +1843,7 @@ fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
     } else if alpha == 1.0 {
         1.0 / (k - k1) as f64
     } else {
-        ((k - k1) as f64).powf(-alpha)
+        ((k - k1) as f64).ppowf(-alpha)
     }
 }
 
@@ -1931,13 +1940,19 @@ fn scalar_residual_sse(
     model: &CompiledModel, population: &Population, theta: &[f64], etas: &[Vec<f64>],
     residual_model: ScalarResidualModel,
 ) -> Option<(f64, usize)> {
+    use crate::stats::likelihood::plan_value_preds;
     let per_subject: Vec<Option<(f64, usize)>> = crate::par::map_init(
         population.subjects.len().min(etas.len()),
         EventPkParams::default,
         |scratch, idx| {
             let (subject, eta) = (&population.subjects[idx], &etas[idx]);
-            let predictions =
-                crate::pk::compute_predictions_with_tv_into(model, subject, theta, eta, scratch);
+            // From the compiled plan where that serves.
+            let mut predictions = Vec::new();
+            if !plan_value_preds(model, subject, None, theta, eta, &mut predictions) {
+                predictions = crate::pk::compute_predictions_with_tv_into(
+                    model, subject, theta, eta, scratch,
+                );
+            }
             if predictions.len() != subject.observations.len() {
                 return None;
             }
@@ -2274,7 +2289,7 @@ pub(crate) fn mh_steps_with_proposal(
         // Symmetric proposal q(η_prop|η) = q(η|η_prop) cancels in the ratio,
         // so the prior+likelihood difference encoded in `individual_nll` is
         // the full acceptance criterion.
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_u < nll - nll_prop {
             eta.copy_from_slice(eta_prop);
             nll = nll_prop;
@@ -2371,7 +2386,7 @@ pub(crate) fn mh_steps_componentwise(
             };
 
             // Symmetric scalar proposal cancels, same as the block kernel.
-            let log_u: f64 = rng.random::<f64>().ln();
+            let log_u: f64 = rng.random::<f64>().pln();
             if log_u < nll - nll_prop {
                 nll = nll_prop;
                 per_eta_accepted[j] += 1;
@@ -2449,7 +2464,7 @@ pub(crate) fn mh_kappa_steps(
             schedule,
         );
 
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_u < nll - nll_prop {
             // Accept
             nll = nll_prop;
@@ -2738,7 +2753,7 @@ fn theta_sigma_mstep_light(
     // Closure (not local fn) so it captures `theta_packs_log_mask`.
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
 
@@ -2889,7 +2904,7 @@ fn theta_sigma_mstep_light(
         #[cfg(test)]
         MSTEP_EVALS.with(|c| c.set(c.get() + 1));
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         // The mean over this iteration's draw and the stored previous ones. The
         // maximiser of an average, rather than the average of maximisers the
         // caller's Robbins-Monro blend would form (#1458).
@@ -2983,7 +2998,7 @@ fn theta_sigma_mstep_light(
         #[cfg(test)]
         MSTEP_EVALS.with(|c| c.set(c.get() + 1));
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let ev = begin(&th);
         let mut acc = one_draw_fused(&th, &sg, etas, 0, ev)?;
         let k_draws = 1 + extra_eta_draws.len();
@@ -3404,7 +3419,7 @@ fn recenter_ruv_eta(
     for k_s in 0..log_sigma.len() {
         if absorb_sigma.get(k_s).copied().unwrap_or(false) {
             log_sigma[k_s] += mean;
-            sigma_vals[k_s] = log_sigma[k_s].exp();
+            sigma_vals[k_s] = log_sigma[k_s].pexp();
         }
     }
     mean
@@ -3429,7 +3444,7 @@ fn compute_ruv_omega_cap(
     if !(v0 > 0.0) {
         return None;
     }
-    Some(v0.ln() + SAEM_RUV_OMEGA_LN_GROWTH)
+    Some(v0.pln() + SAEM_RUV_OMEGA_LN_GROWTH)
 }
 
 /// Cap the `iiv_on_ruv` Ω diagonal at `exp(log_cap)` in place, rescaling the RUV
@@ -3446,7 +3461,7 @@ fn apply_ruv_omega_cap(
     omega_mat: &mut DMatrix<f64>, k: usize, log_cap: f64, omega_fixed: &[bool],
 ) -> bool {
     let v_old = omega_mat[(k, k)];
-    let v_cap = log_cap.exp();
+    let v_cap = log_cap.pexp();
     if !(v_old > v_cap) {
         return false;
     }
@@ -3483,7 +3498,7 @@ fn reanchor_ruv_sigma_caps(caps: &mut [Option<f64>], log_sigma: &[f64], log_sigm
 fn reanchor_ruv_omega_cap(cap: Option<f64>, omega_ruv_var: f64) -> Option<f64> {
     cap.map(|c| {
         if omega_ruv_var > 0.0 {
-            c.max(omega_ruv_var.ln() + SAEM_RUV_OMEGA_LN_GROWTH)
+            c.max(omega_ruv_var.pln() + SAEM_RUV_OMEGA_LN_GROWTH)
         } else {
             c
         }
@@ -4148,6 +4163,48 @@ pub(crate) fn mixture_mu_ref_means(
         }
     }
     (0..n_theta).map(|t| (denom[t] > 0.0).then(|| numer[t] / denom[t])).collect()
+}
+
+/// Every class-aware mu-referenced θ's step ([`joint_mu_shift`]) from subject `i`'s η (or its
+/// posterior mean) under class `c`, `eta_at(i, c)`, with class `c`'s weight `resp[i][c]` and Ω
+/// `omegas[c]`. `None` for a θ that is FIX, no pair's, or serves no class of any weight.
+pub(crate) fn mixture_mu_shifts<'a>(
+    pairs: &[MixtureMuRefPair], theta_fixed: &[bool], resp: &[Vec<f64>],
+    eta_at: impl Fn(usize, usize) -> &'a [f64], omegas: &[&DMatrix<f64>], room: &[(f64, f64)],
+) -> Vec<Option<f64>> {
+    let mut means = vec![None; room.len()];
+    for pair in pairs {
+        let own = mixture_mu_ref_means(room.len(), &pair.theta_idx, resp, |i, c| {
+            eta_at(i, c)[pair.eta_idx]
+        });
+        for (t, m) in own.into_iter().enumerate() {
+            if m.is_some() && !theta_fixed.get(t).copied().unwrap_or(false) {
+                means[t] = m;
+            }
+        }
+    }
+    let classes: Vec<ShiftClass> = (omegas.iter().enumerate())
+        .map(|(c, omega)| {
+            let r = |i: usize| resp[i].get(c).copied().unwrap_or(0.0);
+            let weight: f64 = (0..resp.len()).map(r).sum();
+            let mut mean = vec![0.0; omega.nrows()];
+            let mut theta = vec![None; omega.nrows()];
+            for i in (0..resp.len()).filter(|&i| r(i) > 0.0) {
+                for (m, e) in mean.iter_mut().zip(eta_at(i, c)) {
+                    *m += r(i) * e / weight;
+                }
+            }
+            for pair in pairs {
+                theta[pair.eta_idx] = pair
+                    .theta_idx
+                    .get(c)
+                    .copied()
+                    .filter(|&t| means.get(t).is_some_and(|m| m.is_some()));
+            }
+            ShiftClass { weight, mean, omega, theta }
+        })
+        .collect();
+    joint_mu_shift(&classes, means, room)
 }
 
 /// Whether the f-SAEM independent-MH kernel ([`crate::estimation::saem_imh`])
@@ -4906,14 +4963,14 @@ pub fn run_saem(
     } = crate::estimation::parameterization::EmPacking::new(&init_params, &theta_cur, &sigma_cur);
     let unpack_theta = |i: usize, packed: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            packed.exp()
+            packed.pexp()
         } else {
             packed
         }
     };
     let pack_theta = |i: usize, t: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            t.max(1e-10).ln()
+            t.max(1e-10).pln()
         } else {
             t
         }
@@ -5556,6 +5613,9 @@ pub fn run_saem(
     // reporting, because the estimate then did not come from the group the
     // user configured (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
 
     // Per-subject `EventSchedule` cache, built once for the whole fit.
     //
@@ -6369,7 +6429,7 @@ pub fn run_saem(
             // population data passes per expanded η per iteration.
             for (n, &j) in px_etas.iter().enumerate() {
                 let data_nll = |log_a: f64| -> f64 {
-                    let a = log_a.exp();
+                    let a = log_a.pexp();
                     let scaled: Vec<Vec<f64>> = state
                         .etas
                         .iter()
@@ -6610,7 +6670,7 @@ pub fn run_saem(
             {
                 let theta_now: Vec<f64> =
                     (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-                let sigma_now: Vec<f64> = log_sigma.iter().map(|v| v.exp()).collect();
+                let sigma_now: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
                 sigma_log_se(
                     model,
                     population,
@@ -6658,16 +6718,38 @@ pub fn run_saem(
                     temp_theta_upper[t] = log_theta[t];
                 }
                 let mut n_pinned: u64 = 0;
-                for &(theta_idx, eta_idx) in &mu_ref_pairs {
-                    if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
-                        continue;
+                let moving = |t: usize| !init_params.theta_fixed.get(t).copied().unwrap_or(false);
+                let steps = {
+                    let n = state.etas.len() as f64;
+                    let mut mean: Vec<f64> = (0..n_eta)
+                        .map(|j| state.etas.iter().map(|e| e[j]).sum::<f64>() / n)
+                        .collect();
+                    for &e in &cov_group_etas {
+                        mean[e] = group_eta_rest[e];
                     }
+                    let mut means = vec![None; n_theta];
+                    let mut theta = vec![None; n_eta];
+                    for &(t, e) in mu_ref_pairs.iter().filter(|p| moving(p.0)) {
+                        (means[t], theta[e]) = (Some(mean[e]), Some(t));
+                    }
+                    let room: Vec<(f64, f64)> = (0..n_theta)
+                        .map(|t| {
+                            let bounds = (log_theta_lower[t], log_theta_upper[t]);
+                            let additive = additive_shift[t];
+                            mu_shift_room(log_theta[t], bounds, theta_packs_log_mask[t], additive)
+                        })
+                        .collect();
+                    let class = ShiftClass { weight: 1.0, mean, omega: &state.omega_mat, theta };
+                    joint_mu_shift(&[class], means, &room)
+                };
+                for &(theta_idx, eta_idx) in &mu_ref_pairs {
+                    let Some(step) = steps[theta_idx] else { continue };
                     closed_form_mu_shift(
                         &mut log_theta[theta_idx],
                         (log_theta_lower[theta_idx], log_theta_upper[theta_idx]),
                         theta_packs_log_mask[theta_idx],
                         additive_shift[theta_idx],
-                        gamma,
+                        gamma * step,
                         &mut state.etas,
                         &mut extra_eta_draws,
                         eta_idx,
@@ -6688,17 +6770,17 @@ pub fn run_saem(
                 if !cov_mu_groups.is_empty() {
                     let unpack_all = |lt: &[f64]| -> Vec<f64> {
                         (0..n_theta)
-                            .map(|i| if theta_packs_log_mask[i] { lt[i].exp() } else { lt[i] })
+                            .map(|i| if theta_packs_log_mask[i] { lt[i].pexp() } else { lt[i] })
                             .collect()
                     };
                     let pack_one = |i: usize, v: f64| -> f64 {
                         if theta_packs_log_mask[i] {
-                            v.max(1e-10).ln()
+                            v.max(1e-10).pln()
                         } else {
                             v
                         }
                     };
-                    let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.exp()).collect();
+                    let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.pexp()).collect();
                     for (gi, group) in cov_mu_groups.iter().enumerate() {
                         let theta_now = unpack_all(&log_theta);
                         let solved = {
@@ -6738,6 +6820,13 @@ pub fn run_saem(
                                 group.solve_exact(population, &input)
                             }
                         };
+                        group.mean_left(
+                            &theta_now,
+                            solved.as_ref().unwrap_or(&theta_now),
+                            population,
+                            &state.etas,
+                            &mut group_eta_rest,
+                        );
                         // Pinning happens below, inside this `Some` arm, so a
                         // skipped group leaves its thetas free for
                         // `theta_sigma_mstep_light` — no freeze, but the run is
@@ -6870,24 +6959,34 @@ pub fn run_saem(
                     temp_theta_upper[t] = log_theta[t];
                 }
                 let mut n_pinned: u64 = 0;
+                let room: Vec<(f64, f64)> = (0..n_theta)
+                    .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+                    .collect();
+                let omegas: Vec<&DMatrix<f64>> =
+                    (0..mix.n_classes).map(|c| &mix.class_omega(c).matrix).collect();
+                let steps = mixture_mu_shifts(
+                    &mix_mu_ref_pairs,
+                    &init_params.theta_fixed,
+                    &resp,
+                    |i, _c| state.etas[i].as_slice(),
+                    &omegas,
+                    &room,
+                );
                 for pair in &mix_mu_ref_pairs {
                     let eta_idx = pair.eta_idx;
-                    let means = mixture_mu_ref_means(n_theta, &pair.theta_idx, &resp, |i, _c| {
-                        state.etas[i][eta_idx]
-                    });
                     // Realised per-theta shift, so the eta re-centering below uses
                     // the *clamped* delta (see the single-population branch).
                     let mut delta = vec![0.0f64; n_theta];
-                    for (theta_idx, mean_eta) in means.iter().enumerate() {
-                        // `None` means no subject was drawn into any class this
+                    for (theta_idx, step) in steps.iter().enumerate() {
+                        // `None`: FIX, or no subject was drawn into any class this
                         // theta serves (label switching, or a class that won nobody
                         // this iteration): hold theta_k, let the next E-step move it.
-                        let Some(mean_eta) = mean_eta else { continue };
-                        if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
+                        let Some(step) = step.filter(|_| pair.theta_idx.contains(&theta_idx))
+                        else {
                             continue;
-                        }
+                        };
                         let before = log_theta[theta_idx];
-                        log_theta[theta_idx] = (before + gamma * mean_eta)
+                        log_theta[theta_idx] = (before + gamma * step)
                             .clamp(log_theta_lower[theta_idx], log_theta_upper[theta_idx]);
                         delta[theta_idx] = log_theta[theta_idx] - before;
                         // Pin so NLopt leaves the closed-form value unchanged.
@@ -7019,7 +7118,7 @@ pub fn run_saem(
                             let sigma = (sse / n_obs as f64).sqrt();
                             if sigma.is_finite() {
                                 log_sigma[0] =
-                                    sigma.ln().clamp(log_sigma_lower[0], log_sigma_upper[0]);
+                                    sigma.pln().clamp(log_sigma_lower[0], log_sigma_upper[0]);
                             }
                         }
                     }
@@ -7039,7 +7138,7 @@ pub fn run_saem(
             }
 
             state.theta = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-            state.sigma_vals = log_sigma.iter().map(|&v| v.exp()).collect();
+            state.sigma_vals = log_sigma.iter().map(|&v| v.pexp()).collect();
 
             // ---- Step 4b: M-step for the mixing coefficients (#985) ----
             // The mixing thetas do not enter the residual/η likelihood, so the
@@ -7058,7 +7157,7 @@ pub fn run_saem(
                 );
                 for &j in &mix.mixing_theta_idx {
                     log_theta[j] = if theta_packs_log_mask[j] {
-                        state.theta[j].max(1e-12).ln()
+                        state.theta[j].max(1e-12).pln()
                     } else {
                         state.theta[j]
                     };
@@ -7457,7 +7556,7 @@ pub fn run_saem(
     // known value) or drop the IIV on the residual error.
     for (i, cap) in ruv_sigma_caps.iter().enumerate() {
         if let Some(cap) = cap {
-            if final_params.sigma.values[i].max(1e-300).ln() >= cap - 1e-6 {
+            if final_params.sigma.values[i].max(1e-300).pln() >= cap - 1e-6 {
                 warnings.push(format!(
                     "SAEM residual sigma '{}' hit its iiv_on_ruv growth cap (≈{:.4}); the \
                      sigma × omega_RUV ridge is weakly identified and the estimates are not \
@@ -7470,7 +7569,7 @@ pub fn run_saem(
                         .get(i)
                         .cloned()
                         .unwrap_or_else(|| format!("sigma[{i}]")),
-                    cap.exp()
+                    cap.pexp()
                 ));
             }
         }
@@ -7480,13 +7579,13 @@ pub fn run_saem(
     // cap — the ω_RUV half of the same ridge instability. Same guidance: fix σ (or
     // the RUV Ω) and re-fit.
     if let (Some(k), Some(log_cap)) = (model.residual_error_eta, ruv_omega_cap) {
-        if final_params.omega.matrix[(k, k)].max(1e-300).ln() >= log_cap - 1e-6 {
+        if final_params.omega.matrix[(k, k)].max(1e-300).pln() >= log_cap - 1e-6 {
             warnings.push(format!(
                 "SAEM iiv_on_ruv omega '{}' hit its growth cap (≈{:.4}); the sigma × omega_RUV \
                  ridge is weakly identified and the estimates are not trustworthy. FIX sigma at \
                  a known value (e.g. from an IMP/IMPMAP run) and re-fit — omega_RUV then recovers.",
                 final_params.omega.eta_names.get(k).cloned().unwrap_or_else(|| format!("eta[{k}]")),
-                log_cap.exp()
+                log_cap.pexp()
             ));
         }
     }
@@ -7579,6 +7678,7 @@ pub fn run_saem(
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
     let out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
@@ -8020,7 +8120,7 @@ mod tests {
         }
         for m in 1..=300usize {
             assert_eq!(sa_step(k1 + m, k1, 1.0).to_bits(), (1.0 / m as f64).to_bits());
-            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).powf(-0.6));
+            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).ppowf(-0.6));
         }
         assert_eq!(sa_step(k1 + 1, k1, 0.6), 1.0);
         // 100^-0.6 ≈ 0.063 against 1/100.

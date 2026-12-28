@@ -912,7 +912,7 @@ pub(crate) fn ols_aic(x: &DMatrix<f64>, y: &DVector<f64>) -> Option<(f64, f64)> 
     let rss = residuals.norm_squared();
     let n_f = n as f64;
     let p_f = p as f64;
-    let aic = n_f * (rss / n_f).ln() + 2.0 * p_f;
+    let aic = n_f * libm::log(rss / n_f) + 2.0 * p_f;
     let mean_y = y.mean();
     let sst = y.iter().map(|&yi| (yi - mean_y).powi(2)).sum::<f64>();
     let r2 = if sst < 1e-20 { 0.0 } else { 1.0 - rss / sst };

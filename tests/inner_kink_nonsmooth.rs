@@ -281,11 +281,36 @@ fn not_stationary(fit: &ferx_core::FitResult) -> Option<String> {
     fit.warnings.iter().find(|w| w.contains("W_EBE_NOT_STATIONARY")).cloned()
 }
 
+/// The model with `ETA_TH`'s variance moved by `i` parts in 1e9: the same problem, on another
+/// path of roundings. Under `gradient = fd` whether a search ends in a stall, and on which side of
+/// the kink its difference straddles (so whether ‖g‖ ≥ 1), is up to them: of 40 starts moved by
+/// 1e-12, `main` with `libm::exp` named both 14 and 17 in 34 (dense BFGS), one of them in 6. So
+/// the tests below ask for the warning from some of a few such starts, and never for a wrong name.
+fn nudged(i: usize) -> impl Fn(String) -> String {
+    move |m| {
+        assert!(m.contains("omega ETA_TH ~ 0.09\n"), "anchor moved");
+        let v = 0.09 * (1.0 + 1e-9 * i as f64);
+        m.replace("omega ETA_TH ~ 0.09\n", &format!("omega ETA_TH ~ {v}\n"))
+    }
+}
+
+/// The ids `W_EBE_NOT_STATIONARY` names, checked against the count it gives. Empty without one.
+fn named(fit: &ferx_core::FitResult) -> Vec<String> {
+    let Some(w) = not_stationary(fit) else { return vec![] };
+    let list = w.split('(').nth(1).and_then(|r| r.split(") were accepted").next());
+    let ids: Vec<String> = list.expect("a list of ids").split(", ").map(str::to_owned).collect();
+    let plural = if ids.len() == 1 { "" } else { "s" };
+    assert!(w.contains(&format!("of {} subject{plural} (", ids.len())), "{w}");
+    ids
+}
+
 /// #3205: under `gradient = fd` the stall escape does not run, and subject 17 is certified 4.6e-3
 /// from its minimum at ‖g‖ ≥ 1 (14, 5.0e-5): both are named in `W_EBE_NOT_STATIONARY`. The
 /// analytic gradient clears the same stalls and warns of nothing. Each driver has its own copy of
 /// the stall exit (`dense_bfgs_run`, `lbfgs_run`), so both run; this fixture takes the IOV solve
-/// (`find_ebe_iov_seeded`). Measured: both drivers name exactly `(14, 17)` under FD.
+/// (`find_ebe_iov_seeded`). No start of 160 named another subject, and one start in 40 missed 14 and
+/// five missed 17 (`main`; 8 and 5 with the exponential from a table), so that six in a row miss
+/// one of them has a chance below 1e-4 ([`nudged`]).
 /// Per PR only the dense driver runs (the pair took 103 s of the coverage run, CI median of
 /// 7); L-BFGS's copy is named per PR on the non-IOV solve
 /// (`a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning`), and both run under
@@ -295,80 +320,113 @@ fn a_stall_the_escape_did_not_clear_is_named_in_a_warning() {
     let drivers: &[&str] =
         if cfg!(feature = "slow-tests") { &["bfgs", "lbfgs"] } else { &["bfgs"] };
     for &driver in drivers {
-        let named = |extra: &str| {
-            not_stationary(&fit_with(driver, &format!("  inner_kick = true\n{extra}")))
+        let named = |i, extra: &str| {
+            let extra = format!("  inner_kick = true\n{extra}");
+            named(&fit_src(nudged(i), |csv| csv, driver, &extra))
         };
-        let w = named("  gradient = fd\n").unwrap_or_else(|| panic!("{driver}: the FD fit warns"));
-        assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{driver}: {w}");
-        assert_eq!(named(""), None, "{driver}");
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..6 {
+            seen.extend(named(i, "  gradient = fd\n"));
+            assert!(seen.iter().all(|id| id == "14" || id == "17"), "{driver}: {seen:?}");
+            if seen.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 2, "{driver}: the FD fits name {seen:?} of 14 and 17");
+        assert!(named(0, "").is_empty(), "{driver}");
     }
 }
 
 /// #3205 on the non-IOV solve (`find_ebe_solve`): subject 40 of `stall_iiv.csv` (see
 /// `the_non_iov_solve_runs_the_stall_escape_by_default_for_a_kinked_model`) under L-BFGS. With
 /// `gradient = fd` the escape does not run and it ends 3.3e-2 from its minimum, named alone;
-/// under the default the escape takes it to 1.1e-6 and nothing is named (measured, macOS).
+/// under the default the escape takes it to 1.1e-6 and nothing is named (measured, macOS). It is
+/// named from 182 of 200 starts moved by 1e-12 (`main`; 180 with the exponential from a table), so
+/// six in a row without have a chance of 1e-6 ([`nudged`]); under the default from none of 400.
 #[test]
 fn a_non_iov_stall_the_escape_did_not_clear_is_named_in_a_warning() {
-    let named = |extra: &str| not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", extra));
-    let w = named("  gradient = fd\n").expect("the FD fit warns");
-    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
-    assert_eq!(named(""), None);
+    let named = |i, extra: &str| {
+        named(&fit_src(|m| without_iov(nudged(i)(m)), stall_iiv_occ1, "lbfgs", extra))
+    };
+    let first = (0..6).map(|i| named(i, "  gradient = fd\n")).find(|ids| !ids.is_empty());
+    assert_eq!(first.expect("an FD fit warns"), ["40"]);
+    assert!(named(0, "").is_empty());
 }
 
 /// #3205 from a fit that estimates, at the NLopt leg's final re-solve: one MMA iteration under
-/// `gradient = fd` (L-BFGS inner), where 14's and 17's reported solves stalled unchecked.
-/// Measured: OFV −4816.343308100126 and `(14, 17)` on both Linux aarch64 and macOS, about 10 s.
-/// Of the 18 IOV cells probed (`bfgs`/`lbfgs` inner × SLSQP/L-BFGS/MMA × `maxiter` 1–3), this
-/// is the one where both platforms name the same subjects; SLSQP at `maxiter = 1` names `(17)`
-/// on macOS and no one on Linux.
+/// `gradient = fd` (dense BFGS inner), where 14's and 17's reported solves stalled unchecked.
+/// Which of the two is named is up to the roundings here: of 40 starts moved by 1e-12 `main` named
+/// both in 12, one in 19 and none in 9 (13, 14 and 12 with the exponential from a table, and once
+/// subject 2). So one of up to eight starts has to name one of them: that none does has a chance of
+/// 1e-4 ([`nudged`]).
 /// Slow tier: 247 s of the coverage run (CI, median of 7). The final re-solve's warning is
 /// named per PR by `a_trust_region_fit_names_the_stall_at_its_final_re_solve`.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn an_estimating_fit_names_the_stall_at_its_final_re_solve() {
     let extra = "  inner_kick = true\n  gradient = fd\n  maxiter = 1\n  optimizer = mma\n";
-    let fit = fit_with("lbfgs", extra);
-    let w = not_stationary(&fit).expect("the FD fit warns");
-    assert!(w.contains("of 2 subjects (14, 17) were accepted"), "{w}");
+    let hit = (0..8)
+        .map(|i| named(&fit_src(nudged(i), |csv| csv, "bfgs", extra)))
+        .any(|ids| ids.iter().any(|id| id == "14" || id == "17"));
+    assert!(hit, "none of eight estimating FD fits names 14 or 17");
 }
 
 /// #3205 at the trust region's final re-solve: subject 40 of `stall_iiv.csv` (non-IOV, L-BFGS
-/// inner) under `gradient = fd`, one iteration. Measured (macOS): 0.1 s, names `(40)`, and the
-/// same at 2, 3 and 5 iterations.
+/// inner) under `gradient = fd`, three iterations. Whether the re-solve stalls is up to the
+/// roundings: it is named from 167 of 300 starts moved by 1e-12 (`main`; 188 with the exponential
+/// from a table), so that sixteen in a row are silent has a chance of 2e-6 ([`nudged`]).
 #[test]
 fn a_trust_region_fit_names_the_stall_at_its_final_re_solve() {
-    let fd = "  gradient = fd\n  maxiter = 1\n  optimizer = trust_region\n";
-    let w = not_stationary(&fit_src(without_iov, stall_iiv_occ1, "lbfgs", fd)).expect("warns");
-    assert!(w.contains("of 1 subject (40) were accepted"), "{w}");
+    let fd = "  gradient = fd\n  maxiter = 3\n  optimizer = trust_region\n";
+    let first = (0..16)
+        .map(|i| named(&fit_src(|m| without_iov(nudged(i)(m)), stall_iiv_occ1, "lbfgs", fd)))
+        .find(|ids| !ids.is_empty());
+    assert_eq!(first.expect("a trust-region fit warns"), ["40"]);
 }
 
 /// #3219: the default full fit of the clipped fixture converges at the optimum, with no
 /// `W_EBE_START_DEPENDENT`, under both inner drivers. Before #3219 the default did not kick:
 /// on Linux bfgs ended unconverged at the optimum's OFV with `W_EBE_START_DEPENDENT` (298
 /// iterations) and lbfgs unconverged 2.66 above it (213 iterations), the search's unkicked
-/// EBEs not settling. Measured (Linux aarch64, `tools/linux-test.sh`): bfgs 115 iterations,
-/// OFV −4844.314733058585; lbfgs 92, −4844.314733075267; worst gap to −4844.314733 7.5e-8,
-/// bound 1e-6. (macOS: 342 and 327 iterations.)
-/// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it on both
-/// platforms; on macOS the unkicked bfgs fit already converges (74 iterations).
+/// EBEs not settling.
+///
+/// Not every start gets there, and which one does is up to the last bits: of 140 starts moved by
+/// 1e-12 `main` ended converged at the optimum without the warning from 118 under bfgs and 87
+/// under lbfgs with `libm::exp`, from 111 and 90 with the exponential from a table. The others
+/// stop a little above it, or at it with a cold re-solve that loses subject 17's mode and scores
+/// 8.2 to 8.6 worse. That is the inner search on the kink, whatever the exponential: at the
+/// optimum moved by 1e-6 it happens in 17 to 21 % of 600 cold solves, under both drivers.
+/// So two fits that converge at the optimum without the warning are asked for, from at most twelve
+/// starts around `ETA_BASE ~ 0.06` that differ by 1e-9 ([`nudged`]): at a share of 0.6 fewer than
+/// two have a chance of 3e-4.
+/// Mutation: the `auto` arm of `kicks_allowed` false. lbfgs is the arm that catches it: unkicked
+/// (`inner_kick = false`), none of 40 starts ends there (its fits stop between −4844.27 and
+/// −4830.67). The unkicked bfgs fit gets there from 30 of 40.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_default_full_fit_of_a_clipped_model_converges() {
     let full = |m: String| {
         assert!(m.contains("  maxiter    = 0\n"), "anchor moved");
+        assert!(m.contains("omega ETA_BASE ~ 0.04"), "anchor moved");
         m.replace("  maxiter    = 0\n", "")
+            .replace("omega ETA_BASE ~ 0.04", "omega ETA_BASE ~ 0.06")
     };
     for driver in ["bfgs", "lbfgs"] {
-        let fit = fit_src(full, |csv| csv, driver, "");
-        println!(
-            "{driver}: OFV {:.6}, converged {}, {} iterations, warnings {:?}",
-            fit.ofv, fit.converged, fit.n_iterations, fit.warnings
-        );
-        assert!(fit.ofv.is_finite(), "{driver}: OFV {}", fit.ofv);
-        assert!(fit.converged, "{driver}: unconverged, {:?}", fit.warnings);
-        let start_dependent = fit.warnings.iter().find(|w| w.contains("W_EBE_START_DEPENDENT"));
-        assert_eq!(start_dependent, None, "{driver}");
-        assert!((fit.ofv - -4844.314733).abs() < 1e-6, "{driver}: OFV {:.6}", fit.ofv);
+        let mut reached = 0;
+        for i in 0..12 {
+            let fit = fit_src(|m| nudged(i)(full(m)), |csv| csv, driver, "");
+            println!(
+                "{driver}, start {i}: OFV {:.6}, converged {}, {} iterations, warnings {:?}",
+                fit.ofv, fit.converged, fit.n_iterations, fit.warnings
+            );
+            assert!(fit.ofv.is_finite(), "{driver}: OFV {}", fit.ofv);
+            let start_dependent = fit.warnings.iter().any(|w| w.contains("W_EBE_START_DEPENDENT"));
+            let at_optimum = (fit.ofv - -4844.314733).abs() < 1e-6;
+            reached += usize::from(fit.converged && !start_dependent && at_optimum);
+            if reached == 2 {
+                break;
+            }
+        }
+        assert_eq!(reached, 2, "{driver}: fits converged at the optimum, of twelve");
     }
 }

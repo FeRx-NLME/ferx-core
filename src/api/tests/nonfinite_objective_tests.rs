@@ -959,7 +959,8 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         ("src/estimation/profile.rs", (1, 1)),
         ("src/estimation/saem.rs", (1, 1)),
         ("src/estimation/trust_region.rs", (1, 1)),
-        ("src/estimation/vi/run.rs", (1, 1)),
+        // The `ofv` it publishes, and the bound it minimised where that is `NaN` by design.
+        ("src/estimation/vi/run.rs", (1, 2)),
         // Two synthetic evaluation-only `OuterResult`s (the AGQ readout and
         // standalone `imp_eval_only`) plus the one `FitResult` fit() publishes.
         ("src/api/fit.rs", (3, 3)),
@@ -1745,6 +1746,8 @@ fn warfarin_with_constant_dv(dv: f64) -> Population {
 /// term only when it is not finite → the ODE at 1e6 and both at 200 fire.
 #[test]
 fn a_runaway_ebe_names_the_record_with_the_unusable_term_on_both_engines() {
+    // The runaway EBE is a plain search's: the structured one ends inside the bound.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     let expected_predictions = |dv: f64, ode: bool| match (dv == 200.0, ode) {
         (true, _) => "every IPRED and PRED finite",
         (false, false) => "the first at TIME 0, failed term",

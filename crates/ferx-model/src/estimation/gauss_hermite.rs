@@ -1,6 +1,7 @@
 //! Gauss-Hermite rules for adaptive quadrature and the AGQ analytic-score scope. Below the
 //! estimators so the parser and the adjoint can name them (#3041).
 use crate::cold_sort::ColdSort;
+use crate::math::PortableMath;
 use crate::types::CompiledModel;
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -18,7 +19,7 @@ pub fn cached_gauss_hermite(n: usize) -> (&'static [f64], &'static [f64], &'stat
     assert!((1..=MAX_AGQ_NODES).contains(&n));
     let (nodes, weights, log_weights) = GAUSS_HERMITE_RULES[n - 1].get_or_init(|| {
         let (nodes, weights) = gauss_hermite(n);
-        let log_weights = weights.iter().map(|w| w.ln()).collect();
+        let log_weights = weights.iter().map(|w| w.pln()).collect();
         (nodes, weights, log_weights)
     });
     (nodes, weights, log_weights)

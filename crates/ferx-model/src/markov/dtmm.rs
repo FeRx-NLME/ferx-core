@@ -38,6 +38,7 @@
 //!
 //! The whole module is gated behind `markov`.
 
+use crate::math::PortableMath;
 use crate::parser::model_parser::with_model_time;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
 use crate::types::{CompiledModel, EndpointLikelihood, ObsRecord, Subject};
@@ -148,7 +149,7 @@ pub fn dtmm_endpoint_nll(
             return SUBJECT_SENTINEL_NLL;
         }
         match step_probability(transitions, &probs, prev.state, rec.state) {
-            Some(p) => nll -= p.ln(),
+            Some(p) => nll -= p.pln(),
             None => return SUBJECT_SENTINEL_NLL,
         }
     }

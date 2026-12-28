@@ -169,7 +169,7 @@ field_row!(
     quiet(EstimationMethod::FoceI),
     inner_optimizer = InnerOptimizer::NelderMead
 );
-field_row!(inner_maxiter, WARFARIN, quiet(EstimationMethod::FoceI), inner_maxiter = 3);
+field_row!(inner_maxiter, WARFARIN, quiet(EstimationMethod::FoceI), inner_maxiter = 1);
 field_row!(ebe_warm_start, WARFARIN, failing_inner(), ebe_warm_start = true);
 // The non-IOV EBE solve ignores the μ shift; the IOV solve optimises in ψ = η + μ.
 field_row!(mu_referencing, WARFARIN_IOV, quiet(EstimationMethod::FoceI), mu_referencing = false);

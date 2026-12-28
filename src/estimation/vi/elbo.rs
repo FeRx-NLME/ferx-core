@@ -33,12 +33,13 @@
 //! exact rather than noisy.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::stats::stacked_layout::{kappa_offset, stacked_width};
+use ferx_model::dist::{Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rand_distr::{Distribution, StandardNormal};
 
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_grad, obs_nll_subject_grad_iov, obs_nll_subject_into_iov,
@@ -515,7 +516,7 @@ fn mc_kl_draw(
     let (log_q, d_log_q) = family.log_density(phi, eta);
     // −log p(η | Ω) = ½(ηᵀΩ⁻¹η + log|Ω| + d·log 2π), plus a density group's `½c` (#1716).
     let mut neg_log_p =
-        0.5 * (eta_v.dot(&oinv_eta) + omega.log_det + (d as f64) * std::f64::consts::TAU.ln());
+        0.5 * (eta_v.dot(&oinv_eta) + omega.log_det + (d as f64) * std::f64::consts::TAU.pln());
     let mut d_eta: Vec<f64> = (0..d).map(|k| d_log_q[k] + oinv_eta[k]).collect();
     if !densities.is_empty() {
         let (c, g, _) =

@@ -19,8 +19,8 @@
 //! Every compartment of the six walk-supported models is infusable; `CMT=0` (no default
 //! compartment for a zero-order input) and indices past the state vector are rejected.
 
-use crate::pk::readouts::{Readout, ReadoutCursor};
-use crate::pk::topology::Channel;
+use crate::pk::readouts::Readout;
+use crate::sens::propagate::{active_rates_g, PkDual};
 use crate::types::{DoseAttrMap, DoseEvent, PkModel, PkParams, Subject};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -161,7 +161,7 @@ pub struct EventSchedule {
     pub dose_lagtimes: Vec<f64>,
     /// Per interval `i`, the active infusion rate per channel of each sub-interval
     /// of `bounds_per_interval[i]` (parallel to its `windows(2)`), as
-    /// [`active_rates_at`] computes it at that sub-interval's midpoint under the
+    /// [`active_rates_g`] computes it at that sub-interval's midpoint under the
     /// reset floor the walk has at that point (#1477). Built from the `doses` this
     /// schedule was built from — see `rates_dose_key`.
     pub(crate) rates_per_interval: Vec<Vec<[f64; 4]>>,
@@ -325,14 +325,17 @@ impl EventSchedule {
                 bounds
                     .windows(2)
                     .map(|w| {
-                        active_rates_at(
-                            0.5 * (w[0] + w[1]),
+                        active_rates_g::<f64>(
                             doses,
                             &stored_lagtimes,
-                            &dose_index,
+                            &[],
+                            pk_model.topology(),
                             reset_floor,
-                            pk_model,
+                            0.5 * (w[0] + w[1]),
+                            false,
+                            &dose_index,
                         )
+                        .map(|r| r.unwrap_or(0.0))
                     })
                     .collect(),
             );
@@ -406,233 +409,6 @@ pub fn compute_propagation_bounds(
 /// back to the existing superposition path for unsupported models.
 pub fn supports_event_driven(pk_model: PkModel) -> bool {
     pk_model.topology().event_walk_supported
-}
-
-/// State-vector dimension and central-compartment slot index for a given
-/// pk_model. Central is where the observation read-out reads from.
-fn state_layout(pk_model: PkModel) -> (usize, usize) {
-    pk_model.topology().state_layout()
-}
-
-/// Pre-equilibrate the event-driven analytical state to its SS value for an SS=1 dose. The
-/// returned state is the "just-before-next-pulse" SS state; the caller applies the SS dose's
-/// own pulse through the normal flow.
-///
-/// **Exact, not truncated (#908).** One dosing cycle is an affine map `u ↦ M·u + b` (the
-/// disposition is constant-coefficient linear, the dose enters additively), so the periodic
-/// steady state is `u_ss = (I − M)⁻¹·b`. `M`'s columns and `b` come from the *same*
-/// propagator the walk uses, injected into [`crate::dosing::periodic_ss_fixed_point_g`] as
-/// one-cycle closures. It agrees with the dose-superposition SS closed forms to f64
-/// precision (≤ 1e-12 relative on every walk-supported model) and costs `n + 4` propagator
-/// calls plus one `n×n` solve (`n ≤ 4`) instead of up to
-/// [`SS_EQUILIBRATION_CYCLES`](crate::dosing::SS_EQUILIBRATION_CYCLES).
-///
-/// The replaced truncated pulse train left a residual `≈ exp(−50·λ_slow·II)`: **30 %** on a
-/// long-half-life one-compartment model (`CL = 0.1`, `V = 50`, `II = 12`), over 50 % on deep
-/// peripheral amounts of slow 2-/3-cpt models, silently (a subject is routed here by a
-/// time-varying covariate, an `EVID=3/4` reset, IOV, or a non-default compartment dose). The
-/// pulse train survives only as the fallback for a **singular** `I − M` (a disposition
-/// eigenvalue of zero, e.g. `CL = 0`; no periodic steady state exists), where the capped loop
-/// raises the #867 non-convergence warning.
-///
-/// `dose.ii > 0` is required (callers guard it). Overlapping infusions (`T_inf > II`) replay
-/// their `m` always-running pulses as one more cycle window (`DoseEvent::ss_cycle_doses`).
-fn equilibrate_ss_state_event_driven(
-    pk_model: PkModel, pk: &PkParams, dose: &DoseEvent,
-) -> Vec<f64> {
-    // Clear the warning observation up front (#1289, PR #1392 review): the exact affine fixed
-    // point below and the two bail-outs return without reaching
-    // `note_ss_nonconvergence_if_capped`, so without this `last_ss_equilibration_warned()` would
-    // report an earlier capped run's warning as this call's answer. Deterministic on a reused
-    // harness thread, not a race.
-    crate::dosing::record_ss_nonconvergence_warning(None);
-    let (n_states, _) = state_layout(pk_model);
-    let mut state = vec![0.0_f64; n_states];
-
-    if dose.ii <= 0.0 {
-        return state;
-    }
-    // `CMT=0` is NONMEM's "default dose compartment", and every other dose site
-    // on this walk resolves it that way via `saturating_sub(1)` → state 0 (the
-    // depot for an oral model, central for an IV one), matching the
-    // superposition path, which ignores `cmt` entirely. This branch used to bail
-    // to an all-zero state on `cmt == 0` instead, silently dropping the
-    // steady-state accumulation of an `SS=1` dose — the walk returned the
-    // single-dose curve while superposition returned the correct
-    // `(D/V)·e^{-kt}/(1−e^{-k·II})` (#375). Fall through so the default
-    // compartment equilibrates like any other.
-    let cmt_idx = dose.cmt_idx();
-    if cmt_idx >= n_states {
-        return state;
-    }
-    let is_inf = dose.rate > 0.0 && dose.duration > 0.0 && dose.duration.is_finite();
-    // Synthetic single-dose at t=0 inside each cycle; propagate over
-    // [0, T_inf, II] for infusions (so the bounds split at the infusion
-    // end) or [0, II] for boluses. Clone `dose` (not `DoseEvent::new`) so the
-    // bioavailability-reshaped `(rate, duration)` it already carries survive -
-    // `::new` would recompute `duration = amt/rate` and drop `F` (#419).
-    let synthetic_dose = if is_inf { dose.ss_cycle_doses() } else { Vec::new() };
-    let synthetic_lagtimes = vec![0.0; synthetic_dose.len()];
-    let synthetic_index = crate::dosing::DoseIndex::new(&synthetic_dose, &synthetic_lagtimes);
-    let empty_index = crate::dosing::DoseIndex::default();
-    let bounds: Vec<f64> =
-        if is_inf { vec![0.0, synthetic_dose[0].duration, dose.ii] } else { vec![0.0, dose.ii] };
-
-    // Constant params across all SS-equilibration cycles → one eigendata solve. The `RefCell`
-    // lets the two `Fn` closures below share that one cache; a fresh cache per closure call
-    // would redo the eigenvalue solve `n + 4` times.
-    let eigen = std::cell::RefCell::new(crate::sens::propagate::EigenCacheG::default());
-
-    // One cycle from `u0`, forward from the pulse at phase 0. `forced` includes this cycle's own
-    // dose (the bolus jump, or the synthetic infusion window); unforced is the bare homogeneous
-    // disposition over the *same* bounds, which is what makes its columns the true monodromy `M`.
-    let advance = |u0: &[f64], forced: bool| -> Option<Vec<f64>> {
-        let mut s = u0.to_vec();
-        if forced && !is_inf {
-            // Bolus pulse: instantaneous amount jump (`dose` carries its `F`).
-            s[cmt_idx] += dose.amt;
-        }
-        let (doses, lagtimes, index): (&[DoseEvent], &[f64], _) = if forced {
-            (&synthetic_dose, &synthetic_lagtimes, &synthetic_index)
-        } else {
-            (&[], &[], &empty_index)
-        };
-        propagate_with_bounds(
-            &mut s,
-            &bounds,
-            pk,
-            pk_model,
-            doses,
-            lagtimes,
-            f64::NEG_INFINITY,
-            &mut eigen.borrow_mut(),
-            None,
-            index,
-        );
-        Some(s)
-    };
-
-    // Exact periodic steady state. `reltol = abstol = 0`: the closed-form propagators carry no
-    // solver noise, so the helper's linearity self-check runs at its `1e-9·scale` rounding floor.
-    if let Some(u_ss) = crate::dosing::periodic_ss_fixed_point_g::<f64, _, _>(
-        n_states,
-        dose.ii,
-        0.0,
-        0.0,
-        |u0| advance(u0, false),
-        |u0| advance(u0, true),
-    ) {
-        crate::dosing::record_ss_equilibration_cycles(1);
-        return u_ss;
-    }
-
-    // Fallback — only a singular `I − M` reaches here (a zero disposition eigenvalue, so no
-    // periodic steady state exists). Iterate the truncated pulse train as before and, unlike
-    // before, say so when it hits the cap (#867 warning, previously wired only on the ODE path).
-    // Shared early stop (#519, #532 review #6/#11): same mixed atol/rtol criterion and scaffold
-    // (`SsStopTracker`) as the ODE f64 path.
-    let mut tracker = crate::dosing::SsStopTracker::default();
-    let mut cycles_run = 0usize;
-    let mut early_stopped = false;
-    for cycle in 0..crate::dosing::SS_EQUILIBRATION_CYCLES {
-        if !is_inf {
-            state[cmt_idx] += dose.amt;
-        }
-        propagate_with_bounds(
-            &mut state,
-            &bounds,
-            pk,
-            pk_model,
-            &synthetic_dose,
-            &synthetic_lagtimes,
-            f64::NEG_INFINITY,
-            &mut eigen.borrow_mut(),
-            None,
-            &synthetic_index,
-        );
-        cycles_run = cycle + 1;
-        if tracker.should_stop(cycle, &state) {
-            early_stopped = true;
-            break;
-        }
-    }
-    crate::dosing::record_ss_equilibration_cycles(cycles_run);
-    let (incr_prev, incr_last, incr_mag) = tracker.recent_increments();
-    crate::dosing::note_ss_nonconvergence_if_capped(early_stopped, incr_prev, incr_last, incr_mag);
-
-    state
-}
-
-/// Event-driven steady-state state at `phase` ∈ [0, II) within the dosing
-/// cycle, forward from the pulse at phase 0. [`equilibrate_ss_state_event_driven`]
-/// returns the pre-pulse trough (phase 0⁻ ≡ II); this advances from that
-/// trough through the dose pulse and `phase` units of the cycle.
-///
-/// Used to recover the *previous interval's* steady-state tail for an SS
-/// dose with a lagtime: observations between the dose record time and the
-/// lagged arrival sit at phase `II − lagtime` … `II` (issue #15). For SS
-/// infusions a `phase` inside the newest pulse leaves it (and any overlapping
-/// earlier pulse) mid-flight; the caller's residual windows carry them on.
-fn ss_state_at_phase_event_driven(
-    pk_model: PkModel, pk: &PkParams, dose: &DoseEvent, phase: f64,
-) -> Vec<f64> {
-    let mut state = equilibrate_ss_state_event_driven(pk_model, pk, dose);
-    let (n_states, _) = state_layout(pk_model);
-    let cmt_idx = dose.cmt_idx();
-    if cmt_idx >= n_states {
-        return state;
-    }
-
-    let is_inf = dose.rate > 0.0 && dose.duration > 0.0 && dose.duration.is_finite();
-    if phase <= 0.0 {
-        // Phase 0 is the instant *after* the pulse — the clamp
-        // `crate::dosing::ss_seed_phase` hands back for `lag ≥ II`. A bolus is
-        // already in the compartment; an infusion has delivered nothing yet and
-        // is carried by the caller's residual window. Mirrors the ODE twin
-        // (`ode::predictions::ss_state_at_phase`).
-        if !is_inf {
-            state[cmt_idx] += dose.amt;
-        }
-        return state;
-    }
-
-    let mut eigen = crate::sens::propagate::EigenCacheG::default();
-    if is_inf {
-        // The cycle's windows, `F`-reshaped (see `equilibrate_ss_state_event_driven`; #419).
-        let synthetic_dose = dose.ss_cycle_doses();
-        let synthetic_lagtimes = vec![0.0; synthetic_dose.len()];
-        let t_inf = synthetic_dose[0].duration;
-        let bounds: Vec<f64> =
-            if phase > t_inf { vec![0.0, t_inf, phase] } else { vec![0.0, phase] };
-        let synthetic_index = crate::dosing::DoseIndex::new(&synthetic_dose, &synthetic_lagtimes);
-        propagate_with_bounds(
-            &mut state,
-            &bounds,
-            pk,
-            pk_model,
-            &synthetic_dose,
-            &synthetic_lagtimes,
-            f64::NEG_INFINITY,
-            &mut eigen,
-            None,
-            &synthetic_index,
-        );
-    } else {
-        state[cmt_idx] += dose.amt;
-        propagate_with_bounds(
-            &mut state,
-            &[0.0, phase],
-            pk,
-            pk_model,
-            &[],
-            &[],
-            f64::NEG_INFINITY,
-            &mut eigen,
-            None,
-            &crate::dosing::DoseIndex::default(),
-        );
-    }
-    state
 }
 
 // `is_oral` was a helper for the previous infusion dispatcher; the
@@ -910,669 +686,28 @@ fn event_driven_predictions_with_schedule_impl<P: PkAt + ?Sized>(
     assert_eq!(pk_at_obs.count(), subject.obs_times.len());
     assert_eq!(pk_at_pk_only.count(), subject.pk_only_times.len());
     debug_assert_eq!(eff_doses.len(), subject.doses.len());
-
-    let n_obs = subject.obs_times.len();
-    let mut preds = vec![0.0_f64; n_obs];
-
-    if n_obs == 0 || schedule.events.is_empty() {
-        return preds;
-    }
     // A non-finite event time makes the subject non-finite (#1189) — see
     // `EventSchedule::non_finite_event_time`.
     if schedule.non_finite_event_time {
-        return vec![f64::NAN; n_obs];
+        return vec![f64::NAN; subject.obs_times.len()];
     }
-
-    let (n_states, central_slot) = state_layout(pk_model);
-
-    // State vector starts at zero (no residual drug before the first event).
-    let mut state = vec![0.0_f64; n_states];
-    let mut cur_t = schedule.events[0].time;
-    // Whether a dose has arrived since the last reset — `observe_central_g`'s `dosed`.
-    let mut dosed = false;
-    // Most-recent system-reset time. Infusions recorded before this are no
-    // longer active, even a lagged one whose window opens after it (#1587): a
-    // reset turns off ongoing and pending infusions, the same way it zeros the
-    // compartments. `NEG_INFINITY` until the first reset means every infusion
-    // is eligible.
-    let mut reset_floor = f64::NEG_INFINITY;
-
-    // Per-walk eigendata memo: for a subject without time-varying covariates the
-    // disposition params are constant across every interval, so the 2-/3-cpt
-    // eigenvalue solve runs once and is reused (the Schnider speedup). A TV-cov
-    // change is a cache miss that recomputes transparently.
-    let mut eigen = crate::sens::propagate::EigenCacheG::default();
-    // The schedule's precomputed per-sub-interval rates apply only when these are
-    // the doses it was built from (`F` may have reshaped a rate, #419; a modeled
-    // dose resolves per η); checked once here, not assumed (#1477).
-    let rates_valid = schedule.rates_valid_for(eff_doses);
-    // The dose list indexed once per walk (the schedule's own when it applies), so the
-    // arrival gate and any per-call rate scan are not `O(n_doses)` each (#2754).
-    let dose_index = schedule.dose_index_for(eff_doses, rates_valid);
-
-    // Parameters for the interval ENDING at each event (#1073). A record supplies
-    // its own; a non-record — the lagged dose arrival — supplies none and takes
-    // the next record's, because it only subdivides the interval that record
-    // terminates. Resolved by the shared [`crate::dosing::governing_record_indices`]
-    // rule, the same one the other three engines call, so the resolution cannot
-    // drift between them.
-    let governing_record = crate::dosing::governing_record_indices(schedule.events.len(), |i| {
-        is_record(schedule.events[i].kind)
-    });
-    // A readout in a stretch a reset ends keeps its own session's record (#3423); the walk
-    // keeps `governing_record`, so its arithmetic is the same with or without readouts.
-    let readout_record = if readouts.is_empty() {
-        Vec::new()
-    } else {
-        super::readouts::session_governing(
-            &governing_record,
-            |i| is_record(schedule.events[i].kind),
-            |i| schedule.events[i].kind == EventKind::Reset,
-        )
-    };
-    // Borrowed, never copied: `PkParams` is `[f64; MAX_PK_PARAMS]` — 1 KB — and this
-    // walk resolves one per event. Returning it by value put a 1 KB `memcpy` on every
-    // event, and with `pk_for` and the `Dose` arm's snapshot doing the same the copies
-    // were 19 % of a single-threaded SAEM fit on the pembrolizumab bench (#1477).
-    let record_pk_at = |q: usize| -> &PkParams {
-        let ev = schedule.events[q];
-        match ev.kind {
-            EventKind::DoseRecord => pk_at_dose.at(ev.orig_idx),
-            EventKind::PkOnly => pk_at_pk_only.at(ev.orig_idx),
-            _ => pk_at_obs.at(ev.orig_idx),
-        }
-    };
-
-    // Dense readouts (#3423). Those due before the first event read the empty initial state.
-    let mut cursor = ReadoutCursor::new(readouts);
-    let mut eigen_readout = crate::sens::propagate::EigenCacheG::default();
-    // The snapshot an `After` readout at `cur_t` reads with: the last event's there (an
-    // observation, sorting last, reads its own).
-    let mut last_pk: Option<&PkParams> = governing_record[0].map(&record_pk_at);
-    if let Some(pk) = last_pk {
-        for k in cursor.take_through(cur_t, false) {
-            readout_out[k] = crate::sens::propagate::observe_central_g(
-                &state,
-                central_slot,
-                pk.cl(),
-                pk.v(),
-                dosed,
-            );
-        }
-    }
-
-    for (i, ev) in schedule.events.iter().enumerate() {
-        if !readouts.is_empty() && ev.time > cur_t {
-            // Entering `(cur_t, ev.time]`: the `After` reads at `cur_t` off the walk state,
-            // then a branch through this interval under the record governing it.
-            if let (Some(pk), Some(q)) = (last_pk, readout_record[i]) {
-                for k in cursor.take_through(cur_t, true) {
-                    readout_out[k] = crate::sens::propagate::observe_central_g(
-                        &state,
-                        central_slot,
-                        pk.cl(),
-                        pk.v(),
-                        dosed,
-                    );
-                }
-                let due = cursor.take_through(ev.time, false);
-                read_branch(
-                    &state,
-                    cur_t,
-                    &readouts[due.clone()],
-                    &mut readout_out[due],
-                    record_pk_at(q),
-                    pk_model,
-                    central_slot,
-                    dosed,
-                    eff_doses,
-                    &schedule.dose_lagtimes,
-                    reset_floor,
-                    &mut eigen_readout,
-                    &dose_index,
-                );
-            }
-        }
-        // EVID=3 / EVID=4 reset: zero every compartment. Any drug carried
-        // by the interval ending here would just be discarded, so skip the
-        // propagation entirely and only advance the clock. A reset carries
-        // no PK params, so this also avoids the `pk_for` lookup below.
-        if ev.kind == EventKind::Reset {
-            state.iter_mut().for_each(|s| *s = 0.0);
-            cur_t = ev.time;
-            reset_floor = ev.time;
-            dosed = false;
-            continue;
-        }
-
-        // PK params for the propagation [events[i-1], events[i]] are the params
-        // evaluated at the RECORD that terminates that interval — matches
-        // NONMEM's `$PK runs at every record then ADVAN propagates to that
-        // record` semantic (end-of-interval / current-record convention). For a
-        // record that is the event itself; for the lagged dose arrival it is the
-        // next record ahead (#1073). For the first event the propagation has
-        // dt = 0 and `pk_now` is unused. `None` only for a subject with no record
-        // anywhere in the walk — which has no observation, so the early return
-        // above has already fired.
-        let pk_now = governing_record[i]
-            .map_or_else(|| pk_for(*ev, pk_at_dose, pk_at_obs, pk_at_pk_only), &record_pk_at);
-
-        if ev.time > cur_t {
-            // The interval (events[i-1], events[i]) — its bounds were
-            // pre-computed at schedule.bounds_per_interval[i-1], and so were its
-            // active rates when `eff_doses` are the doses the schedule was built
-            // from (#1477).
-            let bounds = &schedule.bounds_per_interval[i - 1];
-            let rates = if rates_valid {
-                schedule.rates_per_interval.get(i - 1).map(Vec::as_slice)
-            } else {
-                None
-            };
-            propagate_with_bounds(
-                &mut state,
-                bounds,
-                pk_now,
-                pk_model,
-                eff_doses,
-                &schedule.dose_lagtimes,
-                reset_floor,
-                &mut eigen,
-                rates,
-                &dose_index,
-            );
-            cur_t = ev.time;
-        }
-
-        match ev.kind {
-            EventKind::DoseRecord => {
-                // The dose row: a record, so `$PK` ran here and the interval
-                // ending at it took this snapshot above. No state change — that
-                // is the lagged arrival's job (#1073).
-                //
-                // Except for a *steady-state* dose carrying a lagtime (#1121):
-                // NONMEM loads the periodic compartments HERE, at the record, and
-                // then ADVANs to the lagged arrival under the record governing that
-                // interval. Phase `II − lag` is where the previous cycle's pulse has
-                // decayed to by the record time. The predicate is the ODE walk's own
-                // (`dosing::ss_seeded_at_record`), shared so the two
-                // production engines cannot seed on different sets of doses — they
-                // were measured 7.665 OFV apart on `nonmem_anchor/dose_form_lag_ss`
-                // before this, having both equilibrated at the arrival instead.
-                let d = &eff_doses[ev.orig_idx];
-                let lag = schedule.dose_lagtimes.get(ev.orig_idx).copied().unwrap_or(0.0);
-                if crate::dosing::ss_seeded_at_record(d, lag) {
-                    state = ss_state_at_phase_event_driven(
-                        pk_model,
-                        pk_at_dose.at(ev.orig_idx),
-                        d,
-                        crate::dosing::ss_seed_phase(d, lag),
-                    );
-                }
-            }
-            EventKind::Dose => {
-                let d = &eff_doses[ev.orig_idx];
-                // A dose whose record precedes the `SS=1` record reached here, in (time,
-                // row order), was wiped by that reset (#1588): no arrival at all. The seed
-                // at a lagged `SS=1` record sorts before every co-timed arrival
-                // (`DoseRecord < Dose`), so list order alone cannot express this. Nor
-                // does a dose recorded before the EVID=3/4 reset in force arrive (#1587);
-                // `Reset < Dose` has already raised `reset_floor` for a co-timed reset.
-                if !crate::ode::predictions::ResetGate::at_segment_indexed(
-                    &dose_index,
-                    eff_doses,
-                    reset_floor,
-                    ev.time,
-                )
-                .live(eff_doses, ev.orig_idx)
-                {
-                    continue;
-                }
-                dosed = true;
-                // Dose *attributes* belong to the dose row, so they read that
-                // row's own snapshot and never `pk_now`, which after #1073 is the
-                // next record's. Before the split the two were the same object.
-                let dose_pk = pk_at_dose.at(ev.orig_idx);
-                // Steady-state (SS=1): reset state and load with the SS
-                // amount from the infinite-past pulse train before the SS
-                // dose's own pulse is applied through the normal flow.
-                // See `equilibrate_ss_state_event_driven` for the per-cycle
-                // scheme. Mirrors `ode/predictions.rs::ode_predictions_*`.
-                //
-                // Skipped when the trough was already loaded at this dose's record
-                // and flowed here (#1121); re-equilibrating would discard that
-                // propagation and put the trough at the arrival instead.
-                let lag = schedule.dose_lagtimes.get(ev.orig_idx).copied().unwrap_or(0.0);
-                if crate::dosing::ss_equilibrates_at_arrival(d, lag) {
-                    state = equilibrate_ss_state_event_driven(pk_model, dose_pk, d);
-                }
-                if d.rate <= 0.0 {
-                    // Bolus: instantaneous amount jump in dose's compartment.
-                    // Apply bioavailability F1 — mirrors the analytical
-                    // *_oral_f path (`d = f_bio * dose.amt * ka / v1`). Without
-                    // this, models that compute F as a function of DOSE (e.g.
-                    // dose-dependent F = (DOSE/100)^γ) would silently drop the
-                    // F multiplier whenever the subject had any time-varying
-                    // covariate, since `compute_predictions_with_tv_into_*`
-                    // routes to the event-driven path on `has_tv`. SCEN3 in the
-                    // astra-testdata-simulator benchmark hits this: DAY/STIME
-                    // make every subject look "TV", and predictions for
-                    // high-dose subjects came out F× too small.
-                    let cmt_idx = d.cmt_idx();
-                    if cmt_idx < n_states {
-                        state[cmt_idx] += d.amt;
-                    } else {
-                        // Unreachable from a validated call: `check_dose_compartments`
-                        // (#375) rejects `cmt > n_states` up front — as an `Err`
-                        // naming the subject/time from `fit()`, `predict()` and
-                        // `simulate()` (#898). Kept as a defensive guard so an
-                        // internal caller that skips validation still fails loudly
-                        // instead of dropping the dose.
-                        panic!(
-                            "event-driven PK: dose into compartment {} but model has \
-                             {} states (cmt is 1-based) — should have been rejected by \
-                             `check_dose_compartments`",
-                            d.cmt_raw(),
-                            n_states
-                        );
-                    }
-                }
-                // Infusion: handled inside `propagate` via the active-input
-                // lookup. `F` is already baked into `eff_doses` (rate-defined ->
-                // scaled duration, duration-defined -> scaled rate; #419), so the
-                // window and injected rate both carry it. Total bioavailable input
-                // is `F·AMT` either way, so a dur->0 infusion still limits to the
-                // bolus path's `F·AMT` jump.
-            }
-            EventKind::Obs => {
-                // Read from the central-compartment slot — depot for slot 0
-                // on oral models, central for slot 1. A `NaN` is kept (#2039); a
-                // degenerate `CL` or `V` reads 0, as superposition does (#2104).
-                preds[ev.orig_idx] = crate::sens::propagate::observe_central_g(
-                    &state,
-                    central_slot,
-                    pk_now.cl(),
-                    pk_now.v(),
-                    dosed,
-                );
-            }
-            EventKind::PkOnly => {
-                // EVID=2: $PK ran at this row but state is unchanged;
-                // pk_now is consumed by the next interval's propagation.
-            }
-            EventKind::Reset => unreachable!("Reset handled before pk_for above"),
-        }
-        last_pk = Some(pk_now);
-    }
-
-    // Readouts at or past the last event: the `After` reads there, then a branch under the
-    // last record (`governing_record_indices`' forward fill).
-    if let Some(pk) = last_pk {
-        for k in cursor.take_through(cur_t, true) {
-            readout_out[k] = crate::sens::propagate::observe_central_g(
-                &state,
-                central_slot,
-                pk.cl(),
-                pk.v(),
-                dosed,
-            );
-        }
-        let due = cursor.rest();
-        read_branch(
-            &state,
-            cur_t,
-            &readouts[due.clone()],
-            &mut readout_out[due],
-            pk,
-            pk_model,
-            central_slot,
-            dosed,
-            eff_doses,
-            &schedule.dose_lagtimes,
-            reset_floor,
-            &mut eigen_readout,
-            &dose_index,
-        );
-    }
-
-    // (Issue #15's post-hoc pre-arrival overlay lived here until #1121. The walk
-    // used to load the steady state only at the *lagged arrival*, leaving every
-    // observation between the dose record and that arrival reading the empty
-    // initial state — so those predictions were recomputed afterwards from the SS
-    // phase and written over `preds`. Two things were wrong with that. It patched
-    // the *predictions* and never the running *state*, so the walk carried on from
-    // an unseeded trajectory; and it evaluated the whole pre-arrival decay under
-    // the dose row's snapshot, where NONMEM advances under the record terminating
-    // each sub-interval. Both are fixed at the source now: the trough is loaded at
-    // the `DoseRecord` event and the ordinary walk carries it, so pre-arrival
-    // observations are read off a real state by the normal `EventKind::Obs` arm and
-    // need no overlay. The dual walk seeds the same state (`sens::propagate`'s
-    // `ss_state_at_phase_g`).)
-
+    // `eff_doses` carry their `F`.
+    let at = |p: &P| -> Vec<PkDual<f64>> { (0..p.count()).map(|i| PkDual::of(p.at(i))).collect() };
+    let (preds, read) = crate::sens::propagate::event_walk_g(
+        pk_model,
+        subject,
+        schedule,
+        eff_doses,
+        &[],
+        &[],
+        &at(pk_at_dose),
+        &at(pk_at_obs),
+        &at(pk_at_pk_only),
+        readouts,
+    );
+    readout_out.copy_from_slice(&read);
     preds
 }
-
-/// Read `readouts` (sorted, all in `(from, next event]`) off a copy of `state` at `from`,
-/// stepping the copy through them in order under `pk`, the record governing the interval
-/// (#3423). Sub-interval bounds come from `compute_propagation_bounds`, so an infusion edge
-/// inside the interval splits the step as it splits the walk's.
-#[allow(clippy::too_many_arguments)]
-fn read_branch(
-    state: &[f64], from: f64, readouts: &[Readout], out: &mut [f64], pk: &PkParams,
-    pk_model: PkModel, central_slot: usize, dosed: bool, eff_doses: &[DoseEvent],
-    dose_lagtimes: &[f64], reset_floor: f64, eigen: &mut crate::sens::propagate::EigenCacheG,
-    dose_index: &crate::dosing::DoseIndex,
-) {
-    if readouts.is_empty() {
-        return;
-    }
-    let mut copy = state.to_vec();
-    let mut at = from;
-    for (r, slot) in readouts.iter().zip(out.iter_mut()) {
-        if r.time > at {
-            propagate_with_bounds(
-                &mut copy,
-                &compute_propagation_bounds(at, r.time, dose_index),
-                pk,
-                pk_model,
-                eff_doses,
-                dose_lagtimes,
-                reset_floor,
-                eigen,
-                None,
-                dose_index,
-            );
-            at = r.time;
-        }
-        *slot =
-            crate::sens::propagate::observe_central_g(&copy, central_slot, pk.cl(), pk.v(), dosed);
-    }
-}
-
-/// Borrows the event's snapshot (1 KB — see the note at `record_pk_at`).
-#[inline]
-fn pk_for<'a, P: PkAt + ?Sized>(
-    ev: Event, pk_at_dose: &'a P, pk_at_obs: &'a P, pk_at_pk_only: &'a P,
-) -> &'a PkParams {
-    match ev.kind {
-        EventKind::DoseRecord | EventKind::Dose => pk_at_dose.at(ev.orig_idx),
-        EventKind::Obs => pk_at_obs.at(ev.orig_idx),
-        EventKind::PkOnly => pk_at_pk_only.at(ev.orig_idx),
-        // Resets are handled by the caller before `pk_for`; they carry no
-        // per-event PK snapshot.
-        EventKind::Reset => unreachable!("Reset carries no PK params"),
-    }
-}
-
-/// The zero-order input rate per channel (`[central, periph1, periph2, depot]`) active at
-/// time `mid`, summed over `doses` in dose order.
-///
-/// **The one spelling of "which infusions are running"** for the f64 walk: the per-call scan
-/// in [`propagate_with_bounds`] and the per-schedule precompute in
-/// [`EventSchedule::for_subject`] both call it, so cached rates cannot drift from scanned
-/// ones (#1477). `O(n_doses)`, hence cached (on the pembrolizumab bench, 58 doses and 74
-/// events, it was most of `propagate_with_bounds`'s 13 % self time in a SAEM fit).
-///
-/// `doses` are the bioavailability-adjusted (`eff_doses`) copies, so `d.rate`/`d.duration`
-/// already carry `F` (#419); a dur->0 infusion still limits to the `F·AMT` bolus.
-/// `dose_lagtimes[k]` shifts dose `k`'s window. An infusion recorded before a reset reached
-/// at `mid` is off (the last EVID=3/4 reset `reset_floor` #1587, or an `SS=1` record #1586,
-/// through one `ResetGate` built per call), even a lagged one whose window opens after it.
-/// The depot channel (cmt 1, #400) is a zero-order release into the depot followed by
-/// first-order `ka` absorption, distinct from the central channel (cmt 2, depot bypass).
-///
-/// `index` is a [`crate::dosing::DoseIndex`] over these `doses` and lagtimes (#2754): the
-/// `SS=1` cutoff is a binary search and only doses with `duration > 0` are visited, in dose
-/// order, so the sums are the scan's, bit for bit.
-fn active_rates_at(
-    mid: f64, doses: &[DoseEvent], dose_lagtimes: &[f64], index: &crate::dosing::DoseIndex,
-    reset_floor: f64, pk_model: PkModel,
-) -> [f64; 4] {
-    let mut rate_central = 0.0;
-    let mut rate_periph1 = 0.0;
-    let mut rate_periph2 = 0.0;
-    let mut rate_depot = 0.0;
-    let gate =
-        crate::ode::predictions::ResetGate::at_segment_indexed(index, doses, reset_floor, mid);
-    for &k in index.infusing() {
-        let d = &doses[k];
-        let lag = dose_lagtimes.get(k).copied().unwrap_or(0.0);
-        let t_start = d.time + lag;
-        let t_end = t_start + d.duration;
-        // A seeded SS dose whose *previous* cycle is still infusing at the
-        // dose record keeps delivering across the pre-arrival window (#1121),
-        // on `[d.time, residual_end]` — a window that belongs to no
-        // `DoseEvent`, so it is tested here rather than by the arrival window
-        // below. Its own reset floor is the *record*, not the arrival: an
-        // EVID=3/4 inside the pre-arrival window zeros the seeded state, and
-        // a rate that survived it would refill what the reset just emptied.
-        let residual = if d.time <= mid {
-            crate::dosing::ss_residual_ends(d, lag, 1.0).count_ending_at_or_after(mid)
-        } else {
-            0
-        };
-        // Infusions recorded before the last reset — EVID=3/4 (#1587) or `SS=1` (#1586) —
-        // are turned off, keyed on the record, so a lagged window opening after the reset
-        // is off too. This also covers the seeded residual above, whose own floor is the
-        // record: a later `SS=1` record stops it.
-        if !gate.live(doses, k) {
-            continue;
-        }
-        let own = d.rate > 0.0 && d.duration > 0.0 && t_start <= mid && t_end >= mid;
-        let pulses = residual + usize::from(own);
-        if pulses > 0 {
-            let r = pulses as f64 * d.rate;
-            match pk_model.topology().dose_channel(d.cmt_raw()) {
-                Some(Channel::Central) => rate_central += r,
-                Some(Channel::Periph1) => rate_periph1 += r,
-                Some(Channel::Periph2) => rate_periph2 += r,
-                Some(Channel::Depot) => rate_depot += r,
-                // Unreachable from a validated call: `check_dose_compartments`
-                // (#375) rejects an infusion outside `infusable_compartments()`
-                // up front, with the subject/time context this deep-in-the-walk
-                // panic could never carry. Kept as a defensive guard, and
-                // mirrored by `sens::propagate::active_rates_g` so the value
-                // and gradient walks agree on what is unroutable.
-                None => panic!(
-                    "event-driven PK: infusion into compartment {} not supported \
-                     for model {:?}. Supported: central for all models; depot (cmt 1) \
-                     and peripheral(s) for oral models; periph1/2 for 2- and 3-cpt IV \
-                     models — should have been rejected by `check_dose_compartments`.",
-                    d.cmt_raw(),
-                    pk_model
-                ),
-            }
-        }
-    }
-    [rate_central, rate_periph1, rate_periph2, rate_depot]
-}
-
-/// Propagate the compartment-amount state across pre-built sub-event
-/// bounds (the sorted+deduped sub-interval boundaries inside the
-/// containing event interval — see [`compute_propagation_bounds`] /
-/// [`EventSchedule`]). The input rate matrix is constant within each
-/// `bounds.windows(2)` sub-interval.
-///
-/// `dose_lagtimes[k]` shifts dose `k`'s active-infusion window by that
-/// amount; must be parallel to `doses`.
-///
-/// `reset_floor` is the time of the most recent system reset (EVID=3/4), or
-/// `f64::NEG_INFINITY` when none has happened. Infusions whose (lagged) start
-/// is strictly before `reset_floor` are treated as turned off — a reset stops
-/// ongoing infusions, just as it zeros the compartments.
-#[allow(clippy::too_many_arguments)]
-fn propagate_with_bounds(
-    state: &mut [f64],
-    bounds: &[f64],
-    pk: &PkParams,
-    pk_model: PkModel,
-    doses: &[DoseEvent],
-    dose_lagtimes: &[f64],
-    reset_floor: f64,
-    eigen: &mut crate::sens::propagate::EigenCacheG,
-    // The active rates of every sub-interval of `bounds`, parallel to
-    // `bounds.windows(2)`, when the schedule precomputed them for exactly these
-    // `doses` (`EventSchedule::rates_valid_for`, #1477); `None` asks `index`.
-    precomputed: Option<&[[f64; 4]]>,
-    index: &crate::dosing::DoseIndex,
-) {
-    for (wi, w) in bounds.windows(2).enumerate() {
-        let s0 = w[0];
-        let s1 = w[1];
-        let dt = s1 - s0;
-        if dt <= 0.0 {
-            continue;
-        }
-        let [rate_central, rate_periph1, rate_periph2, rate_depot] = match precomputed {
-            Some(r) => r[wi],
-            None => {
-                active_rates_at(0.5 * (s0 + s1), doses, dose_lagtimes, index, reset_floor, pk_model)
-            }
-        };
-
-        // 2-/3-cpt dispatch goes through the per-walk eigendata memo (`eigen`) and
-        // the single-source `*_core_g` propagators: the `sqrt`/`acos` eigenvalue
-        // solve runs once per distinct param set and is reused across the walk's
-        // intervals (the Schnider speedup), with the formula living once in `sens`.
-        use crate::sens::propagate::{
-            propagate_three_cpt_core_g, propagate_three_cpt_oral_core_g, propagate_two_cpt_core_g,
-            propagate_two_cpt_oral_core_g, skip_step_on_cl_v,
-        };
-        // A degenerate `CL` or `V` empties the system, as superposition drops such a
-        // dose, and a `NaN` one leaves an empty, unforced system empty (#2104). The 1-cpt
-        // arms apply `skip_step_on_cl_v` inside their
-        // `*_g` propagator; the 2-/3-cpt arms bypass the inline `*_g` wrappers for the
-        // eigendata memo, so each applies it itself before the memo lookup.
-        match pk_model {
-            // Transit's and IG's convolution memory is not a finite state vector, so they
-            // never use this walk: a static subject takes the closed-form superposition, an
-            // IOV / time-varying-covariate subject the absorption walk
-            // (`pk::absorption_walk`, #1560), and a `TIME` / SS / infusion / IG flip-flop
-            // subject the ODE twin (#719).
-            PkModel::OneCptTransit
-            | PkModel::TwoCptTransit
-            | PkModel::OneCptIg
-            | PkModel::TwoCptIg => unreachable!(
-                "{pk_model:?} is served by its closed form, the absorption walk or its ODE \
-                 twin — never by this event-driven walk"
-            ),
-            PkModel::OneCptIv => {
-                propagate_one_cpt(state, dt, pk, rate_central);
-            }
-            PkModel::OneCptOral => {
-                propagate_one_cpt_oral(state, dt, pk, rate_central, rate_depot);
-            }
-            PkModel::TwoCptIv => {
-                if skip_step_on_cl_v(state, pk.cl(), pk.v(), &[rate_central, rate_periph1]) {
-                    continue;
-                }
-                if let Some(e) = eigen.two_cpt(pk.cl(), pk.v(), pk.q(), pk.v2()) {
-                    propagate_two_cpt_core_g::<f64>(state, dt, &e, rate_central, rate_periph1);
-                }
-            }
-            PkModel::TwoCptOral => {
-                if skip_step_on_cl_v(
-                    state,
-                    pk.cl(),
-                    pk.v(),
-                    &[rate_central, rate_periph1, rate_depot],
-                ) {
-                    continue;
-                }
-                if let Some(e) = eigen.two_cpt(pk.cl(), pk.v(), pk.q(), pk.v2()) {
-                    propagate_two_cpt_oral_core_g::<f64>(
-                        state,
-                        dt,
-                        &e,
-                        pk.ka(),
-                        rate_central,
-                        rate_periph1,
-                        rate_depot,
-                    );
-                }
-            }
-            PkModel::ThreeCptIv => {
-                if skip_step_on_cl_v(
-                    state,
-                    pk.cl(),
-                    pk.v(),
-                    &[rate_central, rate_periph1, rate_periph2],
-                ) {
-                    continue;
-                }
-                if let Some(e) = eigen.three_cpt(pk.cl(), pk.v(), pk.q(), pk.v2(), pk.q3(), pk.v3())
-                {
-                    propagate_three_cpt_core_g::<f64>(
-                        state,
-                        dt,
-                        &e,
-                        rate_central,
-                        rate_periph1,
-                        rate_periph2,
-                    );
-                }
-            }
-            PkModel::ThreeCptOral => {
-                if skip_step_on_cl_v(
-                    state,
-                    pk.cl(),
-                    pk.v(),
-                    &[rate_central, rate_periph1, rate_periph2, rate_depot],
-                ) {
-                    continue;
-                }
-                if let Some(e) = eigen.three_cpt(pk.cl(), pk.v(), pk.q(), pk.v2(), pk.q3(), pk.v3())
-                {
-                    propagate_three_cpt_oral_core_g::<f64>(
-                        state,
-                        dt,
-                        &e,
-                        pk.ka(),
-                        rate_central,
-                        rate_periph1,
-                        rate_periph2,
-                        rate_depot,
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// 1-cpt linear propagator with constant input `rate` into central:
-///   A(t+dt) = exp(-ke·dt)·A(t) + (rate/ke)·(1 - exp(-ke·dt))
-///
-/// Delegates to the single generic source `sens::propagate::propagate_one_cpt_g`
-/// at `T = f64` — the gradient-less instantiation of the same analytical solution
-/// the `Dual2` sensitivity walk uses. There is no separate f64 formula to drift.
-pub fn propagate_one_cpt(state: &mut [f64], dt: f64, pk: &PkParams, rate: f64) {
-    crate::sens::propagate::propagate_one_cpt_g::<f64>(state, dt, pk.cl(), pk.v(), rate);
-}
-
-// ─── Oral models ─────────────────────────────────────────────────────
-
-/// 1-cpt oral propagator. State = `[A_depot, A_central]`. The dose-event
-/// handler adds a bolus to state`0` (depot); during propagation the depot
-/// drains into the central compartment via the absorption rate `ka`.
-/// `rate_central` is a constant zero-order input into the central compartment
-/// over this sub-interval — a depot-bypassing infusion (RATE>0 into cmt 2) —
-/// added by linear superposition. `rate_depot` is a constant zero-order input
-/// into the **depot** (RATE>0 into cmt 1, #400): zero-order release into the
-/// depot, then first-order `ka` absorption into central.
-pub fn propagate_one_cpt_oral(
-    state: &mut [f64], dt: f64, pk: &PkParams, rate_central: f64, rate_depot: f64,
-) {
-    crate::sens::propagate::propagate_one_cpt_oral_g::<f64>(
-        state,
-        dt,
-        pk.cl(),
-        pk.v(),
-        pk.ka(),
-        rate_central,
-        rate_depot,
-    );
-}
-
-// ─── 3-compartment models ────────────────────────────────────────────
 
 #[cfg(test)]
 pub mod tests {
@@ -2702,8 +1837,7 @@ pub mod tests {
     /// infusion history's `NaN` `CL` row at `t = 1`; its `v.is_nan()` half the infusion history's
     /// `V = NaN` row at `t = 0`; the `NaN` early return in `single_dose_concentration` the 2-cpt
     /// infusion `CL = NaN` row at `t = 1`; the `+inf` half of `cl_or_v_degenerate` or the early
-    /// return in `single_dose_concentration` the `CL = +inf` rows; the empty-and-unforced clause
-    /// of `skip_step_on_cl_v` the infusion history's `NaN` rows at `t = 0.5`. The propagation
+    /// return in `single_dose_concentration` the `CL = +inf` rows. The propagation
     /// step's emptying is not observable here (constant parameters), so the time-varying test
     /// below pins it.
     #[test]
@@ -2826,13 +1960,10 @@ pub mod tests {
     /// the first. Superposition cannot express this, so the reference is superposition of the
     /// *later dose alone* (the walk used to carry the first dose through the bad interval, so
     /// post-second-dose rows read high). The rows after the bad record carry a valid `CL`, so
-    /// only the propagation step's emptying can supply the 0. Each model runs on the production
-    /// walk and the generic walk at `T = f64` (different code: the memoised arms of
-    /// `propagate_with_bounds` vs the inline `propagate_*_g` wrappers).
+    /// only the propagation step's emptying can supply the 0. Each model runs through
+    /// both entry points of the walk.
     ///
-    /// Mutations (run): restoring the bare skip in `propagate_one_cpt_g` kills the 1-cpt IV rows
-    /// on both walks; dropping the gate in one `propagate_with_bounds` 2-/3-cpt arm kills that
-    /// model's production rows; in one inline `propagate_*_g` wrapper, its generic-walk rows.
+    /// Mutation: dropping the degenerate check in `ModalStates::flow` kills every row.
     #[test]
     fn a_degenerate_clearance_on_one_record_empties_the_system_until_the_next_dose() {
         use crate::sens::propagate::{event_driven_sens_g, PkDual};
@@ -3787,32 +2918,6 @@ pub mod tests {
     }
 
     #[test]
-    fn ss_state_at_phase_event_driven_infusion_matches_analytical() {
-        use crate::pk::one_cpt_infusion_ss;
-        // Directly exercise the SS-phase reconstruction's infusion branch (the
-        // #419 synthetic-dose clone), which the SS+lagtime walk uses to fill
-        // pre-arrival samples. For a 1-cpt IV infusion at steady state, the
-        // central amount at a given phase divided by V must equal the analytical
-        // SS closed form at that phase. Covers both the mid-infusion
-        // (phase ≤ t_inf) and post-infusion (phase > t_inf) sub-cases.
-        let cl = 5.0;
-        let v = 80.0;
-        let amt = 1000.0;
-        let rate = 250.0; // t_inf = amt/rate = 4 h
-        let ii = 24.0;
-        let dose = DoseEvent::new(0.0, amt, 1, rate, true, ii);
-        let pk = pk_one(cl, v);
-
-        for &phase in &[2.0_f64, 8.0] {
-            let st = ss_state_at_phase_event_driven(PkModel::OneCptIv, &pk, &dose, phase);
-            let conc = st[0] / v;
-            let expected = one_cpt_infusion_ss(&dose, phase, cl, v);
-            assert!(conc > 0.0, "central amount must be positive at phase {phase}");
-            assert_relative_eq!(conc, expected, epsilon = 1e-12, max_relative = 1e-12);
-        }
-    }
-
-    #[test]
     fn event_driven_ss_oral_matches_analytical_ss() {
         use crate::pk::one_cpt_oral_ss;
         let cl = 2.0;
@@ -3974,108 +3079,42 @@ pub mod tests {
         ];
 
         for c in &cases {
-            let (_, central) = state_layout(c.model);
-            let trough = equilibrate_ss_state_event_driven(c.model, &c.pk, &c.dose);
-            assert_eq!(
-                crate::dosing::last_ss_equilibration_cycles(),
-                1,
-                "{}: a linear disposition must equilibrate through the exact (I − M)⁻¹·b \
-                 solve, not the pulse-train fallback",
-                c.label
-            );
-            let got = trough[central] / c.pk.v();
+            let subj = make_subject(vec![c.dose.clone()], vec![c.dose.ii]);
+            let got = event_driven_predictions(c.model, &subj, &[c.pk], &[c.pk], &[])[0];
             assert!(got > 0.0, "{}: trough concentration must be positive", c.label);
             approx::assert_relative_eq!(got, c.expected_conc, max_relative = 1e-12);
         }
     }
 
-    /// **#908 fallback.** A singular `I − M` — some disposition eigenvalue is zero, so a
-    /// compartment never empties — admits no periodic steady state. The exact solve must
-    /// decline, the capped pulse train must run, and (unlike before #908, when the analytical
-    /// walk truncated silently) the #867 non-convergence warning must fire.
-    ///
-    /// Routes to the singularity: `Q = 0` makes `two_cpt_eigen_g` decline, `Q3 = 0`
-    /// `three_cpt_eigen_g`, and either leaves the state untouched, so `M = I`. `CL = 0` used to
-    /// be a third route, through the 1-cpt propagator's own skip; since #2104 a degenerate `CL`
-    /// empties the system instead (`M = 0`, which has a steady state: the dose itself).
-    ///
-    /// Reachable from a Tier-1 unit test only because `PkParams` is built directly here —
-    /// model validation would reject either parameter set.
+    /// A peripheral compartment without exchange (`Q = 0`, `Q3 = 0`) takes no part: a steady
+    /// state into the central compartment is the smaller disposition's, 2.120 for one
+    /// compartment at 3 h, and a single dose decays as there.
     #[test]
-    fn ss_equilibration_falls_back_when_no_steady_state_exists() {
-        let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-        let n = crate::dosing::SS_EQUILIBRATION_CYCLES;
-        for (label, model, pk) in [
+    fn a_steady_state_without_exchange_is_the_smaller_dispositions() {
+        let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
+        let once = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+        for (model, pk, small, one) in [
             (
-                "3cpt q3=0 (eigen solve declines)",
                 PkModel::ThreeCptIv,
                 pk_three(5.0, 50.0, 3.0, 80.0, 0.0, 60.0),
+                PkModel::TwoCptIv,
+                pk_two(5.0, 50.0, 3.0, 80.0),
             ),
-            ("2cpt q=0 (eigen solve declines)", PkModel::TwoCptIv, pk_two(5.0, 50.0, 0.0, 80.0)),
+            (PkModel::TwoCptIv, pk_two(5.0, 50.0, 0.0, 80.0), PkModel::OneCptIv, pk_one(5.0, 50.0)),
         ] {
-            let state = equilibrate_ss_state_event_driven(model, &pk, &dose);
-            assert_eq!(
-                crate::dosing::last_ss_equilibration_cycles(),
-                n,
-                "{label}: the exact solve must decline and the capped train must run"
-            );
-            // Nothing is ever eliminated, so the train is a plain sum of `n` doses.
-            approx::assert_relative_eq!(state[0], n as f64 * 100.0, max_relative = 1e-12);
+            let at = |m, d: &DoseEvent, pk| {
+                let subj = make_subject(vec![d.clone()], vec![3.0]);
+                event_driven_predictions(m, &subj, &[pk], &[pk], &[])[0]
+            };
+            for d in [&ss, &once] {
+                assert_relative_eq!(at(model, d, pk), at(small, d, one), max_relative = 1e-14);
+            }
+            if small == PkModel::OneCptIv {
+                let want = 2.0 * (-0.3f64).exp() / (1.0 - (-1.2f64).exp());
+                assert_relative_eq!(at(model, &ss, pk), want, max_relative = 1e-14);
+                assert!((want - 2.120).abs() < 1e-3);
+            }
         }
-
-        // Per-thread, so it is this walk's own answer and its own text (#1289, #2071). Never
-        // read the process-global sink here: a concurrent test's write satisfies a "present"
-        // check just as well as this one's, and a concurrent `api` drain empties it under us.
-        // That the noted text reaches `FitResult.warnings` is pinned end to end by
-        // `tests/ss_absorption_nonmem_anchor.rs`.
-        assert!(
-            crate::dosing::last_ss_equilibration_warned(),
-            "the analytical walk must record a non-convergence warning for its own equilibration"
-        );
-        let warning = crate::dosing::last_ss_equilibration_warning();
-        assert!(
-            warning.as_deref().is_some_and(|w| w.contains("Steady-state (SS=1) equilibration")),
-            "a model with no periodic steady state must surface a non-convergence warning \
-             from the analytical walk; got: {warning:?}"
-        );
-    }
-
-    /// #1289 / PR #1392 review, analytical half. See
-    /// `ode::predictions::tests::an_exact_ss_equilibration_clears_a_previous_runs_warning_flag`
-    /// for the ODE half and the full rationale: `last_ss_equilibration_warned()` must report
-    /// *this* equilibration, and the exact affine fixed point here returns without ever reaching
-    /// `note_ss_nonconvergence_if_capped`, so a warning-producing run earlier on the same thread
-    /// would otherwise still be reported as this one's.
-    ///
-    /// Lives here rather than beside its ODE twin because
-    /// [`equilibrate_ss_state_event_driven`] is private to this module — a test-only shim to
-    /// reach it from another file would be a wider change than the test is worth.
-    #[test]
-    fn an_exact_event_driven_ss_clears_a_previous_runs_warning_flag() {
-        // `Q = 0` ⇒ the 2-cpt eigen solve declines ⇒ `M = I`: nothing is ever eliminated, so no
-        // periodic steady state exists, the exact solve declines and the capped train warns.
-        // (The same fixture `ss_equilibration_falls_back_when_no_steady_state_exists` uses.)
-        let no_ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
-        let _ = equilibrate_ss_state_event_driven(
-            PkModel::TwoCptIv,
-            &pk_two(5.0, 50.0, 0.0, 80.0),
-            &no_ss,
-        );
-        assert!(
-            crate::dosing::last_ss_equilibration_warned(),
-            "the fixture must actually warn first, or this test cannot observe a stale flag"
-        );
-
-        // An ordinary linear disposition now takes the exact fixed point and must report its own
-        // answer, not the run above's.
-        let state =
-            equilibrate_ss_state_event_driven(PkModel::OneCptIv, &pk_one(5.0, 50.0), &no_ss);
-        assert!(state[0] > 0.0, "the linear equilibration must have run");
-        assert!(
-            !crate::dosing::last_ss_equilibration_warned(),
-            "the reset at the top of `equilibrate_ss_state_event_driven` is missing: an exact \
-             analytical equilibration reports the PREVIOUS capped run's warning as its own"
-        );
     }
 
     #[test]

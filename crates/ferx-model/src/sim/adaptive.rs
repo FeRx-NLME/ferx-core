@@ -636,12 +636,12 @@ pub fn subject_assay_base_seed(root: u64, subject_id: &str, replicate: usize) ->
 /// One standard-normal assay draw for `analyte` at `decision_index`, from a fresh RNG
 /// seeded by the full key.
 pub fn assay_standard_normal(base_seed: u64, decision_index: usize, analyte: &str) -> f64 {
+    use crate::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
     let key =
         combine_seed(combine_seed(base_seed, decision_index as u64), stable_hash_str(analyte));
     let mut rng = rand::rngs::StdRng::seed_from_u64(key);
-    Normal::new(0.0, 1.0).unwrap().sample(&mut rng)
+    StandardNormal.sample(&mut rng)
 }
 
 /// Per-(subject, replicate) base seed for the IOV-κ substream (#701), keyed by subject
@@ -689,11 +689,11 @@ pub fn subject_eta_standard_normals(
 pub fn subject_eta_normals_with_rng(
     root: u64, subject_id: &str, replicate: usize, n_eta: usize,
 ) -> (Vec<f64>, rand::rngs::StdRng) {
+    use crate::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
     let s = combine_seed(root ^ ETA_PURPOSE_SALT, stable_hash_str(subject_id));
     let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, replicate as u64));
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let draws = (0..n_eta).map(|_| normal.sample(&mut rng)).collect();
     (draws, rng)
 }
@@ -702,11 +702,11 @@ pub fn subject_eta_normals_with_rng(
 /// the full key (as [`assay_standard_normal`]); the caller applies the IOV Cholesky
 /// factor.
 pub fn kappa_standard_normal(base_seed: u64, occasion: usize, component: usize) -> f64 {
+    use crate::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
     let key = combine_seed(combine_seed(base_seed, occasion as u64), component as u64);
     let mut rng = rand::rngs::StdRng::seed_from_u64(key);
-    Normal::new(0.0, 1.0).unwrap().sample(&mut rng)
+    StandardNormal.sample(&mut rng)
 }
 
 /// Assay-noise capability for `ode_predictions_adaptive` (#391 S1.5): the residual

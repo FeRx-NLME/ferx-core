@@ -377,12 +377,8 @@ pub mod sens {
         #[allow(unused_imports)]
         pub(crate) use ferx_model::sens::propagate::*;
         pub use ferx_model::sens::propagate::{
-            event_driven_sens_g, event_driven_sens_with_doses_g, propagate_one_cpt_g,
-            propagate_one_cpt_oral_g, propagate_three_cpt_core_g, propagate_three_cpt_g,
-            propagate_three_cpt_oral_core_g, propagate_three_cpt_oral_g, propagate_two_cpt_core_g,
-            propagate_two_cpt_g, propagate_two_cpt_oral_core_g, propagate_two_cpt_oral_g,
-            three_cpt_eigen_g, two_cpt_eigen_g, EigenCacheG, OneCptPk, PkDual, ThreeCptEigen,
-            ThreeCptModeG, TwoCptEigen,
+            event_driven_sens_g, event_driven_sens_with_doses_g, propagate_two_cpt_core_g,
+            OneCptPk, PkDual, TwoCptEigen,
         };
     }
     pub mod provider {

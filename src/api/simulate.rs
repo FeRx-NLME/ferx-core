@@ -10,6 +10,7 @@ use crate::stats::residual_error::{
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::{RngExt, SeedableRng};
 
@@ -1178,7 +1179,7 @@ fn emit_subject_rows<R: rand::Rng>(
     eta_slice: &[f64],
     draw: usize,
     sim: usize,
-    normal: rand_distr::Normal<f64>,
+    normal: ferx_model::dist::StandardNormal,
     horizon: Option<f64>,
     rng: &mut R,
     results: &mut Vec<SimulationResult>,
@@ -1410,7 +1411,7 @@ pub(crate) fn correlated_residual_draw<R: rand::Rng>(
     model: &CompiledModel, subject: &Subject, sigma_values: &[f64],
     /* live correlations, resolved by the caller */
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>, normal: rand_distr::Normal<f64>, rng: &mut R,
+    ruv_mult: Option<&[Vec<f64>]>, normal: ferx_model::dist::StandardNormal, rng: &mut R,
 ) -> DVector<f64> {
     let err_keys = model.error_spec.obs_keys(subject);
     // A `correlation` line's blocks are the subject's `obs_rgroup`: assigned once per
@@ -1485,8 +1486,8 @@ pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters,
     /* live correlations, resolved by the caller */
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>, draw: usize, sim: usize, normal: rand_distr::Normal<f64>,
-    rng: &mut R, results: &mut Vec<SimulationResult>,
+    ruv_mult: Option<&[Vec<f64>]>, draw: usize, sim: usize,
+    normal: ferx_model::dist::StandardNormal, rng: &mut R, results: &mut Vec<SimulationResult>,
 ) {
     let eps = correlated_residual_draw(
         model,
@@ -1540,7 +1541,7 @@ pub(crate) fn pick_mixture_class(logp: &[f64], u: f64) -> usize {
     let mut cumulative = 0.0;
     let mut last_possible = 0;
     for (k, lp) in logp.iter().enumerate() {
-        let p = lp.exp();
+        let p = lp.pexp();
         if p > 0.0 {
             last_possible = k;
         }
@@ -1746,7 +1747,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     warnings: &mut Vec<String>, flip_flop: &mut SimulatedFlipFlopTally,
     degenerate: &mut DegenerateHazardTally, mut table: Option<&mut SimulatedParameters>,
 ) -> Result<Vec<SimulationResult>, EngineError> {
-    use rand_distr::Normal;
+    use ferx_model::dist::StandardNormal;
 
     // Single chokepoint for every `simulate*` variant (both `simulate_inner` and
     // the propensity path funnel through here). Guard the modeled-`RATE` dose
@@ -1817,7 +1818,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     // in the observations the draw is about to simulate anyway.
     first_error(&check_simulation_data(model, population))?;
 
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let n_eta = model.n_eta;
     // η is drawn from the declared Ω, a zero η exactly 0 (#1605), not from `chol`; on a
     // `[mixture]` model from the Ω of the class each subject draws (#2163).

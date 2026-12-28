@@ -22,6 +22,7 @@
 //! it contributes 0 and skips its evaluation.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::estimation::nn_theta_gradient::NnGradPlan;
 use crate::estimation::pred_memo::{memoized, MemoSlot};
@@ -197,7 +198,7 @@ fn obs_nll_subject_iov_from_preds(
         if m3 && cens != 0 {
             total_nll += -m3_logcdf(subject.observations[j], f, v.sqrt(), cens);
         } else {
-            total_nll += 0.5 * (v.ln() + (subject.observations[j] - f).powi(2) / v);
+            total_nll += 0.5 * (v.pln() + (subject.observations[j] - f).powi(2) / v);
         }
     }
 
@@ -519,7 +520,7 @@ pub(crate) fn obs_nll_subject_score_iov(
             ),
         };
         let resid = subject.observations[j] - f;
-        nll_base += 0.5 * (v.ln() + resid * resid / v);
+        nll_base += 0.5 * (v.pln() + resid * resid / v);
         all_preds_base[j] = f;
         residuals[j] = resid;
         variances[j] = v;
@@ -1089,7 +1090,7 @@ fn obs_nll_subject_grad_impl(
             ),
         };
         let resid = subject.observations[j] - f;
-        nll_base += 0.5 * (v.ln() + resid * resid / v);
+        nll_base += 0.5 * (v.pln() + resid * resid / v);
         residuals[j] = resid;
         variances[j] = v;
         // d(obs_nll_j)/d(f_j) = -resid/V + 0.5 * (dV/df) * (1/V - resid²/V²)

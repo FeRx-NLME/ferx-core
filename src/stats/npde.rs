@@ -73,9 +73,9 @@ use ferx_model::internal::*;
 use crate::propensity_match::MatchMethod;
 use crate::stats::special::normal_inv_cdf;
 use crate::types::{BloqMethod, CompiledModel, IovOccasionRule, ModelParameters, Population};
+use ferx_model::dist::{Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
-use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
 pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
@@ -269,7 +269,7 @@ pub fn compute_npde_npd_diag(
     let with_blocks = crate::stats::residual_error::with_residual_blocks(model, population);
     let population: &Population = &with_blocks;
     let base_seed = effective_seed(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let n_eta = model.n_eta;
 
     // A standalone caller (R, a script) is not on a Rayon worker, so this would run on

@@ -51,8 +51,8 @@ environment runs it. If both were left out, the size of the runner would decide
 the reduction order, and that would show up as drift.
 
 Fit numbers come from **Linux** only. See
-[Reference platform](sdlc.qmd#reference-platform-linux). Do not compare a macOS
-run of `golden.py` with the nightly table.
+[Reference platform](sdlc.qmd#reference-platform-linux). Run times always depend on the
+machine.
 
 ## Report-only, then fail-on-band
 

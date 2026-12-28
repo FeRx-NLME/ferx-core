@@ -35,6 +35,7 @@
 
 use super::*;
 use crate::estimation::parameterization::{packed_segments, rho_packed_start, theta_packs_log};
+use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
 use crate::sens::focei_kernel::{chol_logdet, focei_htilde, OmegaT};
 use crate::sens::num::vm::Layout;
@@ -1031,7 +1032,7 @@ impl<'a> CovPlan<'a> {
         let nz = nn_z.map_or(0, |z| z.iter().map(Vec::len).sum());
         let n_th = template.theta.len();
         let logp = |m: usize| theta_packs_log(template.theta_lower[m]);
-        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].exp() } else { x[m] }).collect();
+        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].pexp() } else { x[m] }).collect();
         let d1: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 1.0 }).collect();
         let d2: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 0.0 }).collect();
         let second = matches!(objective, Objective::Agq { exact: true, .. });
@@ -1044,7 +1045,7 @@ impl<'a> CovPlan<'a> {
             6u8,
             (ka, n_agq),
             sc.width,
-            &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
+            &so.placed.iter().map(|p| &p.1).collect::<Vec<_>>(),
         ));
         CovPlan {
             ctx,
@@ -1918,7 +1919,7 @@ impl<'a> CovPlan<'a> {
         let swept = if tangent {
             kept.plan.reverse_tangent_from(kept.fwd.one()?, 1, &mut ub, &mut pb, &du_bar)
         } else {
-            kept.plan.reverse_from(kept.fwd.one()?, kept.layout, ns, &mut ub, &mut pb, &du_bar)
+            self.reverse_split(kept, ns, w, n_out, &mut ub, &mut pb, &du_bar)
         };
         if !swept {
             return None;
@@ -2000,6 +2001,83 @@ impl<'a> CovPlan<'a> {
         }
         Some(eta_back)
     }
+}
+
+impl CovPlan<'_> {
+    /// A value-layout reverse of a kept second-order forward (`kt = 0`), `ns` seeds of `w` lanes
+    /// each: the seeds that put nothing on the `Q` lanes (the inner gradient's `g_k`, which reads
+    /// `f` and `G` only) run at the first-order layout, the kept forward's leading lanes, and only
+    /// the rest at the full one. The callers read the value lanes, which both layouts carry.
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_split(
+        &self, kept: &Kept, ns: usize, w: usize, n_out: usize, ub: &mut [f64], pb: &mut [f64],
+        du_bar: &[f64],
+    ) -> bool {
+        let Some(fwd) = kept.fwd.one() else { return false };
+        let lay = kept.layout;
+        let l = lay.lanes();
+        let lo = Layout { m: 0, ..lay };
+        let l1 = lo.lanes();
+        let qfree = |sd: usize| {
+            (0..n_out).all(|j| {
+                du_bar[sd * w + j * l + l1..sd * w + (j + 1) * l].iter().all(|&v| v == 0.0)
+            })
+        };
+        let split = lay.tan == 0 && lay.m > 0 && !lay.th && !cov_split_off();
+        let (first, full): (Vec<usize>, Vec<usize>) = (0..ns).partition(|&sd| split && qfree(sd));
+        if first.is_empty() {
+            return kept.plan.reverse_from(fwd, lay, ns, ub, pb, du_bar);
+        }
+        let (n_eta, n_par) = (kept.plan.n_eta(), kept.plan.n_theta());
+        let mut run = |sel: &[usize], at: Layout| -> bool {
+            if sel.is_empty() {
+                return true;
+            }
+            let la = at.lanes();
+            let wa = n_out * la;
+            let mut du = vec![0.0; sel.len() * wa];
+            for (i, &sd) in sel.iter().enumerate() {
+                for j in 0..n_out {
+                    du[i * wa + j * la..i * wa + (j + 1) * la]
+                        .copy_from_slice(&du_bar[sd * w + j * l..sd * w + j * l + la]);
+                }
+            }
+            let (mut u, mut p) =
+                (vec![0.0; sel.len() * n_eta * la], vec![0.0; sel.len() * n_par * la]);
+            if !kept.plan.reverse_from(fwd, at, sel.len(), &mut u, &mut p, &du) {
+                return false;
+            }
+            for (i, &sd) in sel.iter().enumerate() {
+                for k in 0..n_eta {
+                    ub[(sd * n_eta + k) * l..(sd * n_eta + k) * l + la]
+                        .copy_from_slice(&u[(i * n_eta + k) * la..(i * n_eta + k + 1) * la]);
+                }
+                for k in 0..n_par {
+                    pb[(sd * n_par + k) * l..(sd * n_par + k) * l + la]
+                        .copy_from_slice(&p[(i * n_par + k) * la..(i * n_par + k + 1) * la]);
+                }
+            }
+            true
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        COV_SPLIT_SEEDS.with(|c| c.set(c.get() + first.len()));
+        run(&first, lo) && run(&full, lay)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: every seed of a value-layout reverse at the kept forward's full layout.
+    pub static COV_SPLIT_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Seeds this thread reversed at the first-order prefix of a second-order forward.
+    pub static COV_SPLIT_SEEDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cov_split_off() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return COV_SPLIT_OFF.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "test-support")))]
+    false
 }
 
 /// Seed `sd`'s value-lane adjoint at lane offset `at` (a location's `lk` lanes start there):

@@ -82,6 +82,7 @@
 //! and without a group.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::parser::model_parser::{eval_typical_value, CovariateSnapshot};
 use crate::types::{CompiledModel, CovariateMuRef, MuTransform, Population, Subject};
@@ -133,7 +134,7 @@ impl GroupMember<'_> {
         match self.transform {
             MuTransform::Log => {
                 if a.is_finite() && a > 0.0 {
-                    a.ln()
+                    a.pln()
                 } else {
                     f64::NAN
                 }
@@ -850,6 +851,25 @@ impl CovariateMuGroup<'_> {
             .collect()
     }
 
+    /// Into `rest`, per member's η, its mean over the subjects at `theta_new`, `etas` being
+    /// those at `theta_old` and every `φ_i` held. A plain mu-referenced θ steps against this mean
+    /// ([`ShiftClass::mean`](super::mu_shift::ShiftClass::mean)): the group's own step is what
+    /// moves its η, so the mean before it is not what the plain θ will be beside. For a group
+    /// that skipped its step, `theta_new = theta_old`.
+    pub fn mean_left(
+        &self, theta_old: &[f64], theta_new: &[f64], population: &Population, etas: &[Vec<f64>],
+        rest: &mut [f64],
+    ) {
+        let deltas = self.recentre_deltas(theta_old, theta_new, population);
+        for (member, delta) in self.members.iter().zip(&deltas) {
+            let left = etas
+                .iter()
+                .zip(delta)
+                .map(|(eta, &d)| eta[member.eta_idx] - if d.is_finite() { d } else { 0.0 });
+            rest[member.eta_idx] = left.sum::<f64>() / etas.len() as f64;
+        }
+    }
+
     /// Apply [`Self::recentre_deltas`] to `eta`, one of subject `i`'s eta
     /// vectors (SAEM: the chain state and every extra draw; IMP: the proposal
     /// mean), and say whether any coordinate moved. The one place this
@@ -965,8 +985,8 @@ impl CovariateMuGroup<'_> {
         }
         let w = prior_weight(input.omega);
         let packs = |t: usize| input.theta_packs_log.get(t).copied().unwrap_or(true);
-        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).ln() } else { v };
-        let unpack = |t: usize, v: f64| if packs(t) { v.exp() } else { v };
+        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).pln() } else { v };
+        let unpack = |t: usize, v: f64| if packs(t) { v.pexp() } else { v };
         let d = free.len();
         let x0: Vec<f64> = free.iter().map(|&t| pack(t, input.theta[t])).collect();
         let lower: Vec<f64> = free
@@ -978,7 +998,7 @@ impl CovariateMuGroup<'_> {
             .map(|&t| {
                 let hi = input.theta_upper.get(t).copied().unwrap_or(1e9);
                 if packs(t) {
-                    hi.min(1e9).ln()
+                    hi.min(1e9).pln()
                 } else {
                     hi
                 }

@@ -27,6 +27,7 @@
 //! used by [`crate::estimation::parameterization`], so `Ω` and `S` live in the
 //! same transform.
 
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 
 use crate::types::OmegaMatrix;
@@ -127,7 +128,7 @@ impl MeanField {
 
     /// `σ_k = exp(s_k)` for each coordinate.
     fn sds(&self, phi: &[f64]) -> Vec<f64> {
-        (0..self.n_eta).map(|k| phi[self.n_eta + k].exp()).collect()
+        (0..self.n_eta).map(|k| phi[self.n_eta + k].pexp()).collect()
     }
 }
 
@@ -149,14 +150,14 @@ impl VariationalFamily for MeanField {
         let mut phi = vec![0.0; 2 * d];
         for k in 0..d {
             let var = omega.matrix[(k, k)].max(MIN_INIT_VAR);
-            phi[d + k] = 0.5 * var.ln();
+            phi[d + k] = 0.5 * var.pln();
         }
         phi
     }
 
     fn sample(&self, phi: &[f64], eps: &[f64]) -> Vec<f64> {
         let d = self.n_eta;
-        (0..d).map(|k| phi[k] + phi[d + k].exp() * eps[k]).collect()
+        (0..d).map(|k| phi[k] + phi[d + k].pexp() * eps[k]).collect()
     }
 
     fn chain_to_phi(&self, phi: &[f64], eps: &[f64], g_eta: &[f64], out: &mut [f64]) {
@@ -165,7 +166,7 @@ impl VariationalFamily for MeanField {
             // ∂η_k/∂μ_k = 1
             out[k] += g_eta[k];
             // ∂η_k/∂s_k = exp(s_k)·ε_k
-            out[d + k] += g_eta[k] * phi[d + k].exp() * eps[k];
+            out[d + k] += g_eta[k] * phi[d + k].pexp() * eps[k];
         }
     }
 
@@ -202,10 +203,10 @@ impl VariationalFamily for MeanField {
 
     fn log_density(&self, phi: &[f64], eta: &[f64]) -> (f64, Vec<f64>) {
         let d = self.n_eta;
-        let mut lq = -0.5 * (d as f64) * std::f64::consts::TAU.ln();
+        let mut lq = -0.5 * (d as f64) * std::f64::consts::TAU.pln();
         let mut g = vec![0.0; d];
         for k in 0..d {
-            let s = phi[d + k].exp();
+            let s = phi[d + k].pexp();
             let z = (eta[k] - phi[k]) / s;
             lq += -0.5 * z * z - phi[d + k];
             g[k] = -z / s;
@@ -218,7 +219,7 @@ impl VariationalFamily for MeanField {
         let mean = DVector::from_iterator(d, phi[..d].iter().copied());
         let mut cov = DMatrix::zeros(d, d);
         for k in 0..d {
-            let s = phi[d + k].exp();
+            let s = phi[d + k].pexp();
             cov[(k, k)] = s * s;
         }
         (mean, cov)
@@ -266,7 +267,7 @@ impl FullRank {
         for i in 0..d {
             for j in 0..=i {
                 let raw = phi[d + tril_index(i, j)];
-                l[(i, j)] = if i == j { raw.exp() } else { raw };
+                l[(i, j)] = if i == j { raw.pexp() } else { raw };
             }
         }
         l
@@ -294,7 +295,7 @@ impl VariationalFamily for FullRank {
             for j in 0..=i {
                 let v = omega.chol[(i, j)];
                 phi[d + tril_index(i, j)] =
-                    if i == j { v.max(MIN_INIT_VAR.sqrt()).ln() } else { v };
+                    if i == j { v.max(MIN_INIT_VAR.sqrt()).pln() } else { v };
             }
         }
         phi
@@ -323,7 +324,7 @@ impl VariationalFamily for FullRank {
                 // ∂η_i/∂L_ij = ε_j; the diagonal carries an extra factor L_ii
                 // from d(exp(raw))/d(raw).
                 let raw = phi[d + tril_index(i, j)];
-                let dl_draw = if i == j { raw.exp() } else { 1.0 };
+                let dl_draw = if i == j { raw.pexp() } else { 1.0 };
                 out[d + tril_index(i, j)] += g_eta[i] * eps[j] * dl_draw;
             }
         }
@@ -387,7 +388,7 @@ impl VariationalFamily for FullRank {
 
         let quad: f64 = z.iter().map(|zi| zi * zi).sum();
         let log_det_s: f64 = 2.0 * (0..d).map(|i| phi[d + tril_index(i, i)]).sum::<f64>();
-        let lq = -0.5 * (quad + log_det_s + (d as f64) * std::f64::consts::TAU.ln());
+        let lq = -0.5 * (quad + log_det_s + (d as f64) * std::f64::consts::TAU.pln());
         let g = sinv_diff.iter().map(|v| -v).collect();
         (lq, g)
     }

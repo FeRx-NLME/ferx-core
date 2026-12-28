@@ -6,11 +6,12 @@ use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
 use crate::pk;
+use ferx_model::dist::{Distribution, StandardNormal};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
-use rand_distr::{Distribution, Normal};
 use std::time::Instant;
 
 /// Where a run's optimizer trace is written when `FitOptions::optimizer_trace`
@@ -690,12 +691,12 @@ pub(crate) fn perturb_init(
         base_seed,
         &[start_idx as u64],
     ));
-    let normal = Normal::new(0.0_f64, 1.0_f64).expect("normal dist");
+    let normal = StandardNormal;
     let mut p = params.clone();
     for (i, t) in p.theta.iter_mut().enumerate() {
         let lower = p.theta_lower.get(i).copied().unwrap_or(0.0);
         if theta_packs_log(lower) {
-            *t *= (sigma * normal.sample(&mut rng)).exp();
+            *t *= (sigma * normal.sample(&mut rng)).pexp();
         } else {
             *t += sigma * normal.sample(&mut rng);
         }
@@ -1767,8 +1768,11 @@ fn fit_inner(
     };
     let population: &Population = &lowered;
     // The plans' keys read this fit's fingerprints instead of hashing per lookup.
-    let _prints =
-        crate::parser::model_parser::rhs_regcode::kernel_jit::register(model, &population.subjects);
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register_held(
+        model,
+        &population.subjects,
+        &init_params.theta_fixed,
+    );
     // The fit's last phase boundary (#3077): whatever the last plan consumer is — the settle
     // check applies to integrated models only — the plans and every worker's caches go here,
     // before the registration above ends the scope.
@@ -3092,6 +3096,8 @@ fn fit_inner(
         .filter(|_| mixest_classes.is_none())
         .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
     let t_subject_results = std::time::Instant::now();
+    // Read before the pass, which counts its own.
+    let unfinished_during_fit = crate::ode::solver::unfinished_solves_of_run();
     // The SS non-convergence notes this fit reports are this pass's, at its estimates (#1522).
     let ((mut subjects, ode_solver_stats), ss_notes) = crate::dosing::ss_notes_at_estimates(|| {
         compute_subject_results(
@@ -3245,7 +3251,7 @@ fn fit_inner(
     // endpoint-only fit's BIC is finite.
     let bic = ic_ofv
         .filter(|_| n_obs > 0)
-        .map(|o| o + n_params as f64 * (n_obs as f64).ln())
+        .map(|o| o + n_params as f64 * (n_obs as f64).pln())
         .filter(|v| v.is_finite());
     // Delattre class tally behind the BIC variants (#1177): the same packed
     // held mask `n_params` was counted from, split by segment.
@@ -3710,6 +3716,16 @@ fn fit_inner(
     ) {
         warnings.push(msg);
         native_warnings.push(entry);
+    }
+    if let Some(spec) = model.integrator_spec() {
+        if let Some((msg, entry)) = super::postfit::unfinished_solves_warning(
+            unfinished_during_fit,
+            &ode_solver_stats,
+            spec.effective_solver_opts().max_steps,
+        ) {
+            warnings.push(msg);
+            native_warnings.push(entry);
+        }
     }
     // The final `H` of an integrated model on the FD route, where the tighter solve the
     // Jacobian runs at could not finish (#2701). That solve is no part of the prediction

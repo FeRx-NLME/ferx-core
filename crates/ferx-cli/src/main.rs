@@ -319,7 +319,17 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// No transparent huge pages, 2 MB each for a thread that touches a few KB.
+fn no_huge_pages() {
+    // SAFETY: a flag of this process, taking no pointers; where it is refused nothing changes.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
+}
+
 fn main() {
+    no_huge_pages();
     let raw_args: Vec<String> = env::args().collect();
     let args = normalize_args(&raw_args);
 
@@ -921,15 +931,24 @@ fn parse_inits_from_nca_flag(args: &[String]) -> Result<Option<NcaInit>, String>
 mod tests {
     use super::{
         bundle_label, check_summary_line, classify_first_arg, edit_distance, is_help_flag,
-        normalize_args, parse_check_args, parse_inits_from_nca_flag, parse_output_flag,
-        parse_output_format, parse_threads_flag, print_check_human, run_check, run_summary,
-        subcommand, unknown_tool_hint, CheckArgsError, EstimatesFormat, FirstArg,
+        no_huge_pages, normalize_args, parse_check_args, parse_inits_from_nca_flag,
+        parse_output_flag, parse_output_format, parse_threads_flag, print_check_human, run_check,
+        run_summary, subcommand, unknown_tool_hint, CheckArgsError, EstimatesFormat, FirstArg,
         SEARCH_SUBCOMMANDS, SUBCOMMANDS,
     };
     use ferx_core::NcaInit;
 
     fn args(extra: &[&str]) -> Vec<String> {
         std::iter::once("ferx").chain(extra.iter().copied()).map(String::from).collect()
+    }
+
+    /// Mutation: the call dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn huge_pages_are_off() {
+        no_huge_pages();
+        // SAFETY: reads a flag of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
     }
 
     #[test]

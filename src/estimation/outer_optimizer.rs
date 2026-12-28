@@ -1046,6 +1046,7 @@ fn evaluate_at_initial_params(
     let newton_decrement;
     let (covariance_matrix, covariance_wall_time_secs, sir_fallback_proposal, covariance_method) = {
         let out = crate::estimation::covariance::run_covariance_step(
+            ofv,
             &x,
             init_params,
             model,
@@ -1251,7 +1252,7 @@ fn subject_nlls(
             interaction,
         )
     };
-    if crate::pool::parallelize_cheap_subject_pass(population.subjects.len()) {
+    if crate::pool::parallelize_cheap_subject_pass(model, population.subjects.len()) {
         let subjects = &population.subjects;
         crate::par::map(subjects.len(), |i| eval((i, &subjects[i])))
     } else {
@@ -1711,6 +1712,15 @@ impl NloptState {
         }
     }
 }
+
+/// Trials whose gradient was not formed because the population has no objective there, on every
+/// thread. Read as a delta by a fit-level test's premise.
+#[cfg(test)]
+pub(crate) static UNDEFINED_TRIALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Declined subjects given the slope alone ([`slope_along`]), on every thread: as above.
+#[cfg(test)]
+pub(crate) static SLOPE_SALVAGES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the EBE convergence guard rejects this outer trial:
 ///
@@ -2412,7 +2422,7 @@ fn compute_rescale2_scale(bounds: &PackedBounds) -> Vec<f64> {
 /// to curvature, so it drove L-BFGS into a bound (warfarin FOCEI −286→−243; tvcov to a +166
 /// local min) and froze SLSQP's first step (two_cpt_oral_cov −1026, no move). `Abs` recovers
 /// warfarin −286, tvcov −188.6 and two_cpt_oral_cov −1165, and keeps SLSQP's warfarin_iov
-/// cold-start win (OFV 307.8).
+/// cold-start win.
 ///
 /// Derivative-free `Bobyqa` stays unscaled: per-coordinate scaling distorts its trust-region
 /// quadratic model and regresses multi-cpt / PD fits (emax_pkpd −36.8→−13.5, three_cpt_iv
@@ -2589,8 +2599,8 @@ pub(crate) fn nonfinite_objective_message(ofv: f64, reason: &str) -> String {
          derived from the objective (OFV, AIC, BIC, standard errors, any likelihood-ratio \
          comparison) is meaningless. Look for the subject or record that poisons the \
          objective — a non-finite dose time, lagtime, bioavailability or infusion duration, \
-         a covariate model that overflows at an observed covariate value, or a residual \
-         variance driven to zero — and fix the data or the model rather than the optimizer \
+         a covariate model that overflows at an observed covariate value, a residual \
+         variance driven to zero, or an [odes] system that ran out of ode_max_steps — and fix the data or the model rather than the optimizer \
          settings."
     )
 }
@@ -4523,7 +4533,7 @@ fn per_subject_outer_gradients(
 }
 
 /// Did one subject's integrations solve the trajectory the decrement assumes (#2143 review)?
-/// Not when a segment stopped short and kept its padded tail (a stop the driver discarded
+/// Not when a segment stopped short (a stop the driver discarded
 /// and re-solved does not count, as in the post-fit `kept_unfinished_segments`), diverged, or
 /// — on a model routed to the exact path — was declined by the matrix exponential and
 /// integrated instead, at the fit's tolerance and outside the tight re-solve.
@@ -4541,9 +4551,8 @@ struct MixtureStart<'a> {
 }
 
 /// [`per_subject_outer_gradients`], and with `require_complete` also `None` when any
-/// subject's integration stopped short of its horizon (#2143): the driver pads an exhausted
-/// segment with its last state (#603), giving a finite gradient of a trajectory never
-/// integrated. Counted per worker ([`crate::ode::solver::SolverStatsScope`] is per thread).
+/// subject's integration stopped short of its horizon (#2143), whatever its gradient reads.
+/// Counted per worker ([`crate::ode::solver::SolverStatsScope`] is per thread).
 #[allow(clippy::too_many_arguments)]
 fn per_subject_outer_gradients_checked(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters, x: &[f64],
@@ -5485,6 +5494,7 @@ pub(crate) fn optimize_nlopt(
             newton_decrement,
             non_stationary_optimum,
         } = crate::estimation::covariance::run_covariance_step(
+            result.ofv,
             &x_hat,
             init_params,
             model,
@@ -6026,14 +6036,34 @@ pub(crate) fn quadrature_polish_end(
     }
 }
 
-/// The warning for [`PolishEnd::Stalled`].
-pub(crate) fn polish_stalled_warning(predicted: f64) -> String {
+/// The warning for [`PolishEnd::Stalled`]. On a model that integrates an ODE the first suspect is the
+/// integration error of the sensitivities, which the solver's tolerances do not bound (#3757); it
+/// names the tolerances to refit with. A mode that switches is the one left for a closed form, an
+/// exact matrix exponential, and a solve already at the tightest tolerances. Read on the fit's
+/// thread, where its solver settings are armed.
+pub(crate) fn polish_stalled_warning(predicted: f64, model: &CompiledModel) -> String {
+    use crate::estimation::ode_tolerance_check::{ABSTOL_FLOOR, RELTOL_FLOOR};
+    let tighter = model.integrator_spec().map(|spec| spec.effective_solver_opts()).and_then(|o| {
+        let to = ((o.reltol / 100.0).max(RELTOL_FLOOR), (o.abstol / 100.0).max(ABSTOL_FLOOR));
+        let moves = to.0 < o.reltol || to.1 < o.abstol;
+        (o.method != crate::ode::OdeMethod::Linear && moves).then_some(to)
+    });
+    let cause = match tighter {
+        Some((reltol, abstol)) => format!(
+            "The computed objective is not smooth enough there for the line search: either the ODE \
+             solver's error, which tighter tolerances reduce, or a subject whose conditional mode \
+             switches between local minima. Refit with `ode_reltol = {reltol:.0e}` and `ode_abstol = \
+             {abstol:.0e}`; if the warning stays, compare fits from other initial estimates."
+        ),
+        None => "The objective is not smooth at that point, typically because some subjects' \
+                 conditional modes switch between local minima; re-run from other initial estimates \
+                 and compare the objective."
+            .to_string(),
+    };
     format!(
         "Outer optimization stopped where a Newton step is still predicted to lower the \
          objective by {predicted:.3e}, and a polish leg from there failed its line search \
-         without gaining, so it is not reported as converged. The objective is not smooth at that point, typically \
-         because some subjects' conditional modes switch between local minima; re-run from \
-         other initial estimates and compare the objective."
+         without gaining, so it is not reported as converged. {cause}"
     )
 }
 
@@ -6521,7 +6551,13 @@ pub(crate) fn drive_leg_passes<V>(
         }
         let verified_best = state.kept_best.get();
         let verified_latched = state.stagnation_latched.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let legs_before = UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len());
         let round = pass(start, &verdict);
+        #[cfg(test)]
+        if UNPROFILED_VERIFY_LEGS.with(|v| v.borrow().len()) > legs_before {
+            LEG_ROUNDS_RUN.with(|r| r.borrow_mut().push(start));
+        }
         if state.kept_best.get() == verified_best {
             state.stagnation_latched.store(verified_latched, Ordering::Relaxed);
             state.basin_probe_fired.set(probe_fired);
@@ -6619,6 +6655,9 @@ thread_local! {
     /// `Some(false)` leaves the first leg's start unmarked, as if it had scored the stop.
     pub(crate) static UNPROFILED_VERIFY_LOSE_THE_STOP: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+    /// The passes that ran a leg of their own, in order ([`drive_leg_passes`]).
+    pub(crate) static LEG_ROUNDS_RUN: std::cell::RefCell<Vec<LegStart>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The #2462 legs `optimize_nlopt_attempt` ran on this thread, for the tests.
     pub(crate) static UNPROFILED_VERIFY_LEGS: std::cell::RefCell<Vec<UnprofiledLeg>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -7481,7 +7520,16 @@ fn optimize_nlopt_attempt_probed(
                 // #1520: per the optimizer's own acceptance test (`SalvageGuardPolicy`),
                 // the incumbent the salvage guard may measure this gradient point against.
                 let guard_reference = state.salvage_guard.reference(xs);
-                let mut grad_raw = if let Some(mev) = &mixeval {
+                let rejected_step: Option<Vec<f64>> = state
+                    .salvage_guard
+                    .rejected_step(xs, raw_ofv)
+                    .map(|d| d.iter().zip(&scale).map(|(d, s)| d * s).collect());
+                let mut grad_raw = if state.salvage_guard.undefined_step(raw_ofv) {
+                    #[cfg(test)]
+                    UNDEFINED_TRIALS.fetch_add(1, Ordering::Relaxed);
+                    state.n_grad_evals += 1;
+                    vec![0.0; n]
+                } else if let Some(mev) = &mixeval {
                     crate::estimation::mixture::mixture_outer_gradient(
                         model,
                         population,
@@ -7520,6 +7568,7 @@ fn optimize_nlopt_attempt_probed(
                                 ofv: raw_ofv,
                                 contribs: &contribs,
                                 incumbent: guard_reference,
+                                rejected_step: rejected_step.as_deref(),
                             },
                             declines,
                             // The predictor reads the mode response only where this evaluation
@@ -8410,6 +8459,7 @@ fn optimize_nlopt_attempt_probed(
             // re-solve of them and a subject the cold solve left unconverged is not what
             // the guard judges (#2645).
             state.restart_from_modes(held);
+            state.salvage_guard.begin_run();
             // A mixture's classes start at the incumbent's own modes too, which
             // [`keep_verify_leg`] put back if the last leg was dropped (#2837 r1 #5); cold when
             // the held state is another point's.
@@ -8674,6 +8724,7 @@ fn optimize_nlopt_attempt_probed(
                 // what ended it, and must not latch this one on its first eval.
                 state.last_improvement_eval = state.n_evals;
                 state.best_at_last_improvement = state.best_ofv;
+                state.salvage_guard.begin_run();
                 let mut leg =
                     nlopt::Nlopt::new(algo, n, &objective, nlopt::Target::Minimize, state);
                 leg.set_lower_bounds(&lower_s).unwrap();
@@ -8787,7 +8838,7 @@ fn optimize_nlopt_attempt_probed(
         PolishEnd::Stalled { predicted } => {
             converged = false;
             stationarity_check_pending = false;
-            warnings.push(polish_stalled_warning(predicted));
+            warnings.push(polish_stalled_warning(predicted, model));
         }
         PolishEnd::GradientUnformed { coordinates } => {
             converged = false;
@@ -9392,6 +9443,7 @@ fn optimize_nlopt_attempt_probed(
             crate::estimation::covariance::CovStepOutcome::skipped()
         } else {
             crate::estimation::covariance::run_covariance_step(
+                final_ofv,
                 &x0,
                 init_params,
                 model,
@@ -9792,6 +9844,7 @@ fn optimize_bfgs(
                 ofv: ofv + nn_reg.penalty_value(&params.theta) + priors.penalty(x),
                 contribs: &contribs,
                 incumbent,
+                rejected_step: None,
             };
             // d(OFV)/d(x) = 2 · Σᵢ d(NLL_i)/d(x), and with `eta_dx` the mode response from the
             // same sweeps.
@@ -10208,6 +10261,7 @@ fn optimize_bfgs(
     let final_ofv = ofv_at_fixed(&x_final, &final_ehs, &final_hms, &final_kappas);
 
     let out = crate::estimation::covariance::run_covariance_step(
+        final_ofv,
         &x_final,
         init_params,
         model,
@@ -10943,7 +10997,7 @@ pub(crate) fn is_structural_decline(
 fn declined_salvage(
     structural: bool, subj_idx: usize, x: &[f64], init_params: &ModelParameters,
     model: &CompiledModel, subject: &Subject, warm: &DVector<f64>, bounds: &PackedBounds,
-    options: &FitOptions, declines: &OuterFdDeclineLog,
+    options: &FitOptions, declines: &OuterFdDeclineLog, rejected_step: Option<&[f64]>,
 ) -> (Vec<f64>, Option<Vec<f64>>) {
     if !structural {
         if let Some((g, mode)) =
@@ -10954,7 +11008,49 @@ fn declined_salvage(
         }
         declines.record_reconverged(subj_idx);
     }
+    if let Some(d) = rejected_step {
+        #[cfg(test)]
+        SLOPE_SALVAGES.fetch_add(1, Ordering::Relaxed);
+        let probe = subject_mode_probe(init_params, model, subject, warm.as_slice(), options);
+        let tol = stencil_inner_tol(options.inner_tol);
+        let floor = fd_step_floors(init_params, model);
+        return (slope_along(x, d, &floor, bounds, |xv| probe(xv, tol).0), None);
+    }
     (subject_reconverged_fd_gradient(x, init_params, model, subject, warm, bounds, options), None)
+}
+
+/// The gradient along `d` alone: `(φ′/d·d)·d` for `φ(t) = eval(x + t·d)` by one central
+/// difference, whose inner product with `d` is the full gradient's. Two evaluations for any
+/// number of parameters.
+///
+/// No coordinate moves further than its own difference in [`central_diff_packed_gated`]. A side
+/// that leaves the bounds or has no value is missing: the difference is then one-sided, and zero
+/// where neither side has one.
+fn slope_along(
+    x: &[f64], d: &[f64], floor: &[f64], bounds: &PackedBounds, eval: impl Fn(&[f64]) -> f64,
+) -> Vec<f64> {
+    let dd: f64 = d.iter().map(|v| v * v).sum();
+    let t = (0..x.len())
+        .filter(|&k| d[k] != 0.0)
+        .map(|k| fd_step(1e-4, x[k], floor[k]) / d[k].abs())
+        .fold(f64::INFINITY, f64::min);
+    if !(dd > 0.0 && dd.is_finite() && t.is_finite()) {
+        return vec![0.0; x.len()];
+    }
+    let at = |t: f64| {
+        let xv: Vec<f64> = x.iter().zip(d).map(|(x, d)| x + t * d).collect();
+        let inside =
+            xv.iter().zip(&bounds.lower).zip(&bounds.upper).all(|((x, l), u)| l <= x && x <= u);
+        let v = if inside { eval(&xv) } else { f64::NAN };
+        crate::stats::likelihood::is_usable_subject_nll(v).then_some(v)
+    };
+    let slope = match (at(t), at(-t)) {
+        (Some(p), Some(m)) => (p - m) / (2.0 * t),
+        (Some(p), None) => at(0.0).map_or(0.0, |c| (p - c) / t),
+        (None, Some(m)) => at(0.0).map_or(0.0, |c| (c - m) / t),
+        (None, None) => 0.0,
+    };
+    d.iter().map(|d| slope / dd * d).collect()
 }
 
 /// The exact analytic outer gradient of one subject at its EBE re-solved at `x` (warm from
@@ -11004,6 +11100,7 @@ fn non_iov_declined_salvage(
     structural: bool, x: &[f64], init_params: &ModelParameters, model: &CompiledModel,
     population: &Population, subj_idx: usize, eta_hat: &DVector<f64>, h_matrix: &DMatrix<f64>,
     bounds: &PackedBounds, options: &FitOptions, declines: &OuterFdDeclineLog,
+    rejected_step: Option<&[f64]>,
 ) -> (Vec<f64>, Option<Vec<f64>>) {
     let subject = &population.subjects[subj_idx];
     let params = unpack_params(x, init_params);
@@ -11034,6 +11131,7 @@ fn non_iov_declined_salvage(
             bounds,
             options,
             declines,
+            rejected_step,
         ),
     }
 }
@@ -11339,12 +11437,15 @@ pub(crate) struct OuterTrial<'a> {
     pub contribs: &'a [f64],
     /// The incumbent's `(ofv, contribs)`, or `None` before one exists.
     pub incumbent: Option<(f64, &'a [f64])>,
+    /// The step here in packed space, where the point is certain to be rejected and only the
+    /// slope along it is read ([`SalvageGuardState::rejected_step`]).
+    pub rejected_step: Option<&'a [f64]>,
 }
 
 impl OuterTrial<'static> {
     /// No incumbent: the guard cannot fire and every declined subject takes the salvage.
     pub(crate) fn unknown() -> Self {
-        Self { ofv: f64::NAN, contribs: &[], incumbent: None }
+        Self { ofv: f64::NAN, contribs: &[], incumbent: None, rejected_step: None }
     }
 }
 
@@ -11422,11 +11523,46 @@ pub(crate) struct SalvageGuardState {
     last_gradient: Option<(f64, Vec<f64>)>,
     /// `xs` of the previous evaluation of any kind, for the freshness test.
     prev_xs: Option<Vec<f64>>,
+    /// The first objective of the current optimizer run, and the lowest with its `xs`
+    /// ([`Self::rejected_step`]). `None` until the run has evaluated its start.
+    run: Option<(f64, f64, Vec<f64>)>,
 }
 
 impl SalvageGuardState {
     pub(crate) fn new(policy: SalvageGuardPolicy) -> Self {
-        Self { policy, best: None, last_gradient: None, prev_xs: None }
+        Self { policy, best: None, last_gradient: None, prev_xs: None, run: None }
+    }
+
+    /// The optimizer starts again: a leg, or a retry.
+    pub(crate) fn begin_run(&mut self) {
+        self.run = None;
+    }
+
+    /// Whether L-BFGS has stepped to a point where a subject, and so the population, has no
+    /// objective (`SUBJECT_SENTINEL_NLL`): it reads no gradient there. `plis` bisects at
+    /// `f >= 1e20` (`maxf`), and where that value bounds a later interpolation it outweighs any
+    /// slope. The other algorithms have the guard of their own acceptance tests
+    /// ([`Self::reference`]).
+    pub(crate) fn undefined_step(&self, ofv: f64) -> bool {
+        self.policy == SalvageGuardPolicy::Off && self.run.is_some() && ofv >= SUBJECT_SENTINEL_NLL
+    }
+
+    /// The step to `xs` when L-BFGS is certain to reject it, up to its length; `None` for the
+    /// other algorithms, and wherever the step may be accepted.
+    ///
+    /// `plis` accepts a trial on sufficient decrease from its iterate alone, so its iterates
+    /// descend from the run's start (a rise of `2e-13·|f|` passes as rounding) and a trial above
+    /// the start is rejected, wherever the iterate is. All the line search takes from such a
+    /// trial's gradient is its slope along the step (`p` in `ps1l01`): the update pairs are made
+    /// of accepted points. The step is measured from the lowest point of the run: the iterate
+    /// itself, or an earlier trial on the same line. A trial that was lower than the point
+    /// accepted after it makes the direction inexact, and with it one safeguarded interpolation
+    /// (0.01 to 0.9 of the bracket) between a rejected trial and the next.
+    pub(crate) fn rejected_step(&self, xs: &[f64], ofv: f64) -> Option<Vec<f64>> {
+        let (start, _, best) = self.run.as_ref()?;
+        let rejected = ofv > start + 1e-9 * (1.0 + start.abs());
+        (self.policy == SalvageGuardPolicy::Off && rejected && best.len() == xs.len())
+            .then(|| xs.iter().zip(best).map(|(x, b)| x - b).collect())
     }
 
     /// The incumbent to measure the gradient evaluation at `xs` against, or `None` when
@@ -11461,6 +11597,11 @@ impl SalvageGuardState {
         &mut self, xs: &[f64], ofv: f64, contribs: Vec<f64>, gradient_requested: bool,
         improved: bool,
     ) {
+        match &mut self.run {
+            None => self.run = Some((ofv, ofv, xs.to_vec())),
+            Some((_, best, at)) if ofv < *best => (*best, *at) = (ofv, xs.to_vec()),
+            Some(_) => {}
+        }
         if gradient_requested {
             self.last_gradient = Some((ofv, contribs.clone()));
         }
@@ -12137,6 +12278,7 @@ pub(crate) fn population_gradient_sens_mixed_dx(
                                 bounds,
                                 options,
                                 declines,
+                                trial.rejected_step,
                             )
                         },
                     );
@@ -12283,6 +12425,7 @@ pub(crate) fn population_gradient_sens_iov_polished(
                                 bounds,
                                 options,
                                 declines,
+                                trial.rejected_step,
                             )
                         },
                     );

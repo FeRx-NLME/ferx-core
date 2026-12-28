@@ -171,12 +171,13 @@ pub fn percentile_ci(values: &[f64]) -> (f64, f64) {
 
 /// Hyndman–Fan type 7 quantile of an ascending, non-empty sample: with
 /// `h = (n − 1)·p`, `(1 − g)·x[⌊h⌋] + g·x[⌊h⌋ + 1]` (0-based, `g = h − ⌊h⌋`),
-/// R's own arithmetic, which skips the blend when `g = 0`.
+/// R's own arithmetic, which skips the blend when `g = 0`. Between equal values it is skipped too: its
+/// rounding could put the interval's lower end above its upper one.
 fn quantile_type7(sorted: &[f64], p: f64) -> f64 {
     let h = (sorted.len() - 1) as f64 * p;
     let lo = h.floor() as usize;
     let g = h - lo as f64;
-    if g == 0.0 {
+    if g == 0.0 || sorted[lo] == sorted[lo + 1] {
         return sorted[lo];
     }
     (1.0 - g) * sorted[lo] + g * sorted[lo + 1]

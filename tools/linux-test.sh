@@ -4,7 +4,7 @@
 # measured locally is a number `main`'s CI would also produce. `--help` prints usage;
 # this header is the why (#1688).
 #
-# Linux is the reference platform for fit numbers. macOS and Linux disagree on fits
+# Linux is the reference platform for fit numbers. macOS and Linux used to disagree on fits
 # because of the OS math library, not the CPU: at cff801db `per_route_lag` reaches
 # OFV -688.936445811360 on Linux arm64 AND on Linux amd64 — the same in every printed
 # digit, down to the covariance eigenvalues — while native macOS arm64 stops at

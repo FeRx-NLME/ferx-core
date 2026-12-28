@@ -801,9 +801,9 @@ fn cross_block_warning_text_and_gates() {
 /// here from its definition.
 #[test]
 fn cross_block_dw_is_calibrated_on_white_noise() {
+    use ferx_model::dist::Distribution;
     use rand::SeedableRng;
-    use rand_distr::Distribution;
-    let normal = rand_distr::Normal::new(0.0_f64, 1.0).expect("normal");
+    let normal = ferx_model::dist::StandardNormal;
     let rate = |pairs: usize, seed: u64| {
         let mut rng = rand::rngs::SmallRng::seed_from_u64(seed);
         let reps = 20_000;

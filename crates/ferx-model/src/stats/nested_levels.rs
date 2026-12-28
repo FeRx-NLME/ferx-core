@@ -20,6 +20,7 @@
 //! study 1 and `ARM = 1` in study 2 are two groups; no label needs to be unique on its
 //! own.
 
+use crate::math::PortableMath;
 use std::collections::HashMap;
 
 use nalgebra::DMatrix;
@@ -175,7 +176,7 @@ impl KappaDraw {
 
     /// One draw of the per-group κ vectors from `factor` ([`Self::factor`]).
     pub fn draw<R: rand::Rng>(
-        &self, factor: &KappaFactor<'_>, normal: rand_distr::Normal<f64>, rng: &mut R,
+        &self, factor: &KappaFactor<'_>, normal: crate::dist::StandardNormal, rng: &mut R,
     ) -> Vec<Vec<f64>> {
         let omega_iov_chol: &DMatrix<f64> = &factor.0;
         match self {
@@ -191,7 +192,7 @@ impl KappaDraw {
     /// only: `resolve_for_simulate` refuses supplied κ on a nested model.
     pub fn draw_given<R: rand::Rng>(
         &self, given: &[Option<Vec<f64>>], factor: &KappaFactor<'_>,
-        normal: rand_distr::Normal<f64>, rng: &mut R,
+        normal: crate::dist::StandardNormal, rng: &mut R,
     ) -> Vec<Vec<f64>> {
         let Self::OneLevel { n_groups, n_kappa } = self else {
             unreachable!("supplied κ are refused on a model with nested levels")
@@ -207,7 +208,7 @@ impl KappaDraw {
     /// draw is made in its compact level block before cells share it through expansion.
     pub fn draw_effects<R: rand::Rng>(
         &self, model: &CompiledModel, params: &ModelParameters, factor: &KappaFactor<'_>,
-        normal: rand_distr::Normal<f64>, rng: &mut R, given: Option<&[Option<Vec<f64>>]>,
+        normal: crate::dist::StandardNormal, rng: &mut R, given: Option<&[Option<Vec<f64>>]>,
     ) -> Vec<Vec<f64>> {
         use crate::stats::eta_density::redraw_latents;
 
@@ -256,7 +257,7 @@ impl KappaDraw {
 
 /// One κ vector drawn from the factor `omega_iov_chol`: `n_kappa` standard normals.
 fn draw_one<R: rand::Rng>(
-    omega_iov_chol: &DMatrix<f64>, n_kappa: usize, normal: rand_distr::Normal<f64>, rng: &mut R,
+    omega_iov_chol: &DMatrix<f64>, n_kappa: usize, normal: crate::dist::StandardNormal, rng: &mut R,
 ) -> Vec<f64> {
     let z: Vec<f64> = (0..n_kappa).map(|_| rng.sample(normal)).collect();
     (omega_iov_chol * nalgebra::DVector::from_column_slice(&z)).iter().copied().collect()
@@ -590,7 +591,7 @@ impl NestedLayout {
                 if d <= 0.0 {
                     return SUBJECT_SENTINEL_NLL;
                 }
-                log_det += 2.0 * d.ln();
+                log_det += 2.0 * d.pln();
             }
             for g in 0..self.level_count[l] {
                 let off = self.level_offset[l] + g * w;
@@ -678,13 +679,13 @@ impl NestedLayout {
     /// between two levels. With every κ at one level this is one `chol·z` per group,
     /// the one-level draw `simulate()` makes per occasion.
     pub fn draw<R: rand::Rng>(
-        &self, omega_iov_chol: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut R,
+        &self, omega_iov_chol: &DMatrix<f64>, normal: crate::dist::StandardNormal, rng: &mut R,
     ) -> Vec<Vec<f64>> {
         self.expand(&self.draw_compact(omega_iov_chol, normal, rng))
     }
 
     fn draw_compact<R: rand::Rng>(
-        &self, omega_iov_chol: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut R,
+        &self, omega_iov_chol: &DMatrix<f64>, normal: crate::dist::StandardNormal, rng: &mut R,
     ) -> Vec<f64> {
         let mut b = vec![0.0; self.n_compact];
         for l in 0..self.level_width.len() {

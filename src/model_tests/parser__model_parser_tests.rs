@@ -2771,7 +2771,7 @@ fn analytical_lag_mapping_read_in_scaling_is_rejected() {
 #[test]
 fn analytical_dose_attr_read_in_initial_conditions_is_accepted() {
     // Scope floor, and the one surface the #1004 rule must NOT claim. An analytical
-    // init amount is not a dose: `pk::analytical_init_concentration_g` propagates it
+    // init amount is not a dose: `pk::init_concentrations_g` propagates it
     // with `F = 1` and no lag ("an initial condition is not an absorbed dose, so
     // bioavailability does not apply"), so `init(depot) = F * 500` — the
     // bioavailable residue of a pre-study 500 mg dose — applies `F` exactly once,
@@ -35969,7 +35969,7 @@ fn slot_resolved_ctmm_generator_is_the_map_walk() {
     cov.insert("EFF".into(), 123.0);
     let at = |state: &[f64]| tree.generator(&[0.3, -1.2], &[0.0], &cov, state);
     assert_ne!(at(&[0.0, 0.0]), at(&[3.25, 0.125]));
-    assert_eq!(at(&[0.0, 0.0])[(1, 0)], (-1.2f64).exp());
+    assert_eq!(at(&[0.0, 0.0])[(1, 0)], ferx_model::math::exp(-1.2));
 }
 
 // ── #2544: a one-line additive typical value is a mu-reference ───────────────

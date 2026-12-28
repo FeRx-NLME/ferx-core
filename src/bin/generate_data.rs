@@ -184,6 +184,7 @@ fn bare_model(default_params: ModelParameters) -> CompiledModel {
         parse_warnings: Vec::new(),
         has_conditional_eta_params: false,
         prediction_has_kink: false,
+        eta_params: Vec::new(),
         eta_param_info: Vec::new(),
         kappa_param_types: Vec::new(),
         kappa_distributions: Vec::new(),
@@ -356,8 +357,8 @@ fn generate_two_cpt_iv() {
 
 fn generate_two_cpt_oral_cov() {
     eprintln!("Generating two_cpt_oral_cov dataset...");
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
 
     let theta_names: Vec<String> =
         vec!["TVCL", "TVV1", "TVQ", "TVV2", "TVKA", "THETA_WT", "THETA_CRCL"]
@@ -430,7 +431,7 @@ fn generate_two_cpt_oral_cov() {
 
     // Generate random covariates (matching Julia seed 456)
     let mut rng = rand::rngs::StdRng::seed_from_u64(456);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     // Generate covariates first, then build subjects manually.
     let obs_times = vec![0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 24.0, 36.0, 48.0];
     let n_subjects = 30;

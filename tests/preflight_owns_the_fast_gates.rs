@@ -789,6 +789,27 @@ fn load_bearing_flags_and_feature_coverage_survive_in_the_command_list() {
         }
     }
 
+    // The ban on the system math library (#1688, `clippy.toml`): every line that lints library
+    // code alone denies both lists, and between them they cover all four libraries.
+    let lib_lines: Vec<String> = listed_commands("clippy")
+        .into_iter()
+        .filter(|c| c.split_whitespace().any(|a| a == "--lib"))
+        .collect();
+    for cmd in &lib_lines {
+        for lint in ["-Dclippy::disallowed_methods", "-Dclippy::disallowed_types"] {
+            assert!(
+                cmd.contains(lint),
+                "a `--lib` clippy command lacks `{lint}` (#1688):\n  {cmd}"
+            );
+        }
+    }
+    for package in ["ferx-model", "ferx-core", "ferx-tools", "ferx-search"] {
+        assert!(
+            lib_lines.iter().any(|c| selected_packages(c).contains(&package)),
+            "no `--lib` clippy command bans system math in `{package}` (#1688)"
+        );
+    }
+
     // `docs-lint` is linted ONLY by the `cargo clippy -p docs-lint` line in `group_docs` —
     // the `clippy` group is scoped to `ferx-core` and its two members. The blanket above
     // gates every clippy line that IS listed; this one gates that `docs` still lists one.
@@ -1175,7 +1196,7 @@ fn preflight_is_executable_and_lists_every_group() {
         ("check", 6),
         // ferx-core ci,markov,nn · ferx-core ci --lib (#2075) · ci,markov,nn --lib (#3041) · members · ferx-cli without
         // search (#3187)
-        ("clippy", 5),
+        ("clippy", 6),
         ("rustdoc", 2),    // ferx-core rustdoc · members
         ("docs", 2),       // cargo test -p docs-lint · cargo clippy -p docs-lint
         ("patterns", 2),   // cargo test -p patterns-lint · cargo clippy -p patterns-lint (#2634)
@@ -1186,11 +1207,8 @@ fn preflight_is_executable_and_lists_every_group() {
         // dropping it would leave those guards exactly as dead as they are in
         // every release-profile job.
         ("debug-assertions", 2),
-        // #1293: one line, `--lib` on the `ci,markov,nn` union. Deliberately not a
-        // matrix like its guards-on twin above — this lane exists to exercise
-        // release semantics, and the union of the production cfgs is enough for
-        // that, where the twin needs both sets because it is chasing guards that
-        // live inside feature-gated modules.
+        // #1293: one line, `--lib` on the default features. Deliberately not a matrix
+        // like its guards-on twin above: the endpoints job runs `ci,markov,nn`.
         ("release-semantics", 1),
         // #3187: tools/no-search-tree.sh · cargo test -p ferx-cli without search.
         ("no-search", 2),

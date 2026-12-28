@@ -30,6 +30,7 @@
 //! *reasons*, so a search report can say why a candidate was excluded.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use nalgebra::DMatrix;
 use serde::{Deserialize, Serialize};
@@ -89,14 +90,14 @@ pub fn bic(result: &FitResult, kind: BicType) -> f64 {
     }
     let ln_subj = || {
         if result.n_subjects > 0 {
-            Some((result.n_subjects as f64).ln())
+            Some((result.n_subjects as f64).pln())
         } else {
             None
         }
     };
     let ln_obs = || {
         if inp.n_obs > 0 {
-            Some((inp.n_obs as f64).ln())
+            Some((inp.n_obs as f64).pln())
         } else {
             None
         }

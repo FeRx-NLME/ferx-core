@@ -74,6 +74,7 @@
 //! instead, and a sparse (Smolyak) rule is the real answer for `d = 5..8` (issue #251).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
@@ -403,7 +404,7 @@ fn fd_posterior_hessian(
         |b: &[f64]| -> f64 { stack.nll_at(model, subject, params, b, scratch, schedule) };
 
     let steps: Vec<f64> =
-        (0..d).map(|i| (f64::EPSILON.powf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
+        (0..d).map(|i| (f64::EPSILON.ppowf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
 
     let f0 = nll_at(b_hat);
     let mut h = DMatrix::<f64>::zeros(d, d);
@@ -513,6 +514,7 @@ pub(crate) fn agq_subject_nll(
         schedule,
         None,
         None,
+        None,
     )
 }
 
@@ -541,7 +543,7 @@ fn agq_subject_evaluate(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, stack: &Stack,
     b_hat: &[f64], nodes: &[f64], log_weights: &[f64], anchor: HessianAnchor,
     schedule: Option<&pk::event_driven::EventSchedule>, terminal_hessian: Option<&DMatrix<f64>>,
-    terminal_mode_nll: Option<f64>,
+    terminal_mode_nll: Option<f64>, planned_nll: Option<f64>,
 ) -> f64 {
     let d = stack.d();
     let mut scratch = pk::EventPkParams::with_capacity_for(subject);
@@ -553,6 +555,12 @@ fn agq_subject_evaluate(
     // product is the single empty node — but there is no Σ to factor, so short-circuit.)
     if d == 0 {
         return stack.nll_at(model, subject, params, b_hat, &mut scratch, schedule);
+    }
+
+    // The score pass's plan scored this very grid (anchor, nodes, weights): its objective is
+    // the value, with no second prediction of every node. One node keeps its own fast path.
+    if let Some(nll) = planned_nll.filter(|_| nodes.len() > 1) {
+        return nll;
     }
 
     let h = matches!(anchor, HessianAnchor::Exact)
@@ -600,7 +608,7 @@ fn agq_subject_evaluate(
         &mut scratch,
         schedule,
     );
-    let nll = 0.5 * d as f64 * PI.ln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
+    let nll = 0.5 * d as f64 * PI.pln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
     if nll.is_finite() {
         nll
     } else {
@@ -717,7 +725,7 @@ pub(crate) fn agq_subject_term_with_work(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
     let stack = Stack::new(model, params, kappas.len());
@@ -734,6 +742,7 @@ pub(crate) fn agq_subject_term_with_work(
         schedule,
         terminal.and_then(|t| t.0.as_ref()),
         terminal.map(|t| t.1),
+        None,
     )
 }
 
@@ -797,7 +806,7 @@ fn agq_population_nll_impl(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
@@ -818,6 +827,7 @@ fn agq_population_nll_impl(
             schedule,
             terminal_work.and_then(|all| all[i].0.as_ref()),
             terminal_work.map(|all| all[i].1),
+            None,
         )
     });
     per_subject.iter().sum()
@@ -907,7 +917,7 @@ fn agq_population_evaluate_impl(
     declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     let (nodes, weights) = gauss_hermite(n_nodes);
-    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
+    let log_weights: Vec<f64> = weights.iter().map(|w| w.pln()).collect();
     let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
         .with_declines(declines);
 
@@ -952,6 +962,8 @@ fn agq_population_evaluate_impl(
                 schedule,
                 mode.hessian.as_ref(),
                 terminal_work.map(|all| all[i].1),
+                // The score pass scored the grid at this mode already.
+                score.is_some().then_some(mode.objective).flatten(),
             );
             (nll, score, mode)
         });
@@ -1087,7 +1099,7 @@ impl<'a> SubjectScoreContext<'a> {
             options,
             bounds,
             nodes: nodes.to_vec(),
-            log_weights: weights.iter().map(|w| w.ln()).collect(),
+            log_weights: weights.iter().map(|w| w.pln()).collect(),
             fixed: crate::estimation::parameterization::packed_fixed_mask(template),
             force_fd: force_fd || !analytic_gradient_available(model),
             fd_inner_tol: crate::estimation::inner_optimizer::stencil_inner_tol(options.inner_tol),
@@ -1796,7 +1808,7 @@ mod tests {
         let (expected_nodes, expected_weights) = gauss_hermite(3);
         assert_eq!(nodes_a, expected_nodes);
         assert_eq!(weights_a, expected_weights);
-        assert_eq!(logs_a, weights_a.iter().map(|w| w.ln()).collect::<Vec<_>>());
+        assert_eq!(logs_a, weights_a.iter().map(|w| w.pln()).collect::<Vec<_>>());
     }
 
     /// Weights sum to `√π = ∫ e^{−x²} dx`, and the rule is exact for polynomials up to
@@ -2083,8 +2095,8 @@ mod tests {
     /// bit-identical to the uncached `agq_population_nll` / `agq_population_evaluate` they
     /// wrap — with the schedule cache alone, and with the terminal Hessians the inner solve
     /// actually retains (`analytic_terminal_work`, the production producer; not
-    /// `anchor_hessian` fed back into itself, which would only assert `f(x) == f(x)`). Mixes a subject with an `EVID 3/4` reset (`cacheable_schedule` returns `Some`)
-    /// and one with neither a reset nor a time-varying covariate (`None`) in the same
+    /// `anchor_hessian` fed back into itself, which would only assert `f(x) == f(x)`). Mixes a subject with an `EVID 3/4` reset and a steady-state dose (`cacheable_schedule`
+    /// returns `Some`) and one the static closed form serves (`None`) in the same
     /// population, since that mix is what would expose the cache's per-subject index ever
     /// drifting out of alignment with `population.subjects`.
     #[test]
@@ -2102,7 +2114,8 @@ mod tests {
         assert!(!no_reset.has_resets());
 
         let mut reset_subject = score_subject(&model, &params.theta, &[0.5, 1.0, 2.0, 4.0, 8.0]);
-        reset_subject.doses.push(DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0));
+        // A steady-state dose at the reset: that pair takes the event walk, so a schedule.
+        reset_subject.doses.push(DoseEvent::new(12.0, 100.0, 1, 0.0, true, 12.0));
         reset_subject.reset_times = vec![12.0];
         let preds = crate::pk::compute_predictions_with_tv(
             &model,

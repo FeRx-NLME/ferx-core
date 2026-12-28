@@ -28,7 +28,12 @@ fn draws(model: &CompiledModel, omega: &DMatrix<f64>, theta: &[f64], n: usize) -
     (0..n)
         .map(|_| {
             let z: Vec<f64> = (0..omega.nrows())
-                .map(|_| rand_distr::Distribution::sample(&rand_distr::StandardNormal, &mut rng))
+                .map(|_| {
+                    ferx_model::dist::Distribution::sample(
+                        &ferx_model::dist::StandardNormal,
+                        &mut rng,
+                    )
+                })
                 .collect();
             let mut e: Vec<f64> = (&chol * DVector::from_vec(z)).iter().copied().collect();
             redraw_latents(&model.eta_densities, omega, theta, &mut e, &mut rng);
