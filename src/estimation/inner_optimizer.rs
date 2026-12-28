@@ -1225,7 +1225,7 @@ fn cold_eta_seed(
 /// gradient norms up to 2.4e7, which left `InnerLoopStats::n_unconverged`,
 /// `max_unconverged_frac` and AGQ's per-subject acceptance structurally blind to them.
 ///
-/// [`Self::certify`] accepts the returned point by the first of three tests that holds:
+/// [`Self::certify`] accepts the returned point by the first of four tests that holds:
 ///
 /// 1. **Gradient norm** — `grad_norm_metric(∇l(η̂), stop_precond) < tol`, with the same gradient
 ///    closure and metric the BFGS stop used (so FREM's preconditioned stop, #406, stays
@@ -1262,10 +1262,16 @@ fn cold_eta_seed(
 ///    at most `INNER_FTOL_REL·(1 + |f|)` while the gradient norm at least halves, #2270), so the
 ///    flag always belongs to the returned point (the #1337 rule).
 ///
+/// 4. **Minimum on a kink** — on an exact objective that can have one (`may_kink`): the slope
+///    jumps at the point, the gradients on its sides cancel and nothing lower is found beside it
+///    ([`kink::kink_minimum`], #3774). Tests 1 to 3 often cannot pass there (test 2 can, from
+///    the flatter side, at a loose `tol`), and the guard then rejected starting estimates at
+///    which every subject was at its mode.
+///
 /// A point that passes none of them is reported **unconverged**. It is not necessarily the
 /// point handed in: test 2 may have moved it by the Newton steps it accepted before failing
-/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); only a failed
-/// polish leaves it as test 2 left it (#2589).
+/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); a failed polish
+/// or test 4 leaves it as test 2 left it (#2589).
 pub(crate) struct FallbackCertifier<'a> {
     /// The inner search's own gradient closure — the one BFGS used, so the two agree.
     pub(crate) grad: &'a dyn Fn(&[f64]) -> Vec<f64>,
@@ -1275,6 +1281,8 @@ pub(crate) struct FallbackCertifier<'a> {
     pub(crate) stop_precond: Option<&'a [f64]>,
     /// Per-iterate objective-stall predicate (see `inner_stall_enabled_at`).
     pub(crate) stall_at: &'a dyn Fn(&[f64]) -> bool,
+    /// Whether the objective can have a kink ([`kink::may_kink`]): test 4 runs.
+    pub(crate) may_kink: bool,
     pub(crate) n: usize,
     pub(crate) max_iter: usize,
     pub(crate) tol: f64,
@@ -1296,6 +1304,19 @@ impl FallbackCertifier<'_> {
     /// certified.
     pub(crate) fn certify(&self, obj: &dyn Fn(&[f64]) -> f64, x: &mut Vec<f64>) -> bool {
         self.certify_within(obj, x, &|_| true)
+    }
+
+    /// Certifies the point a multi-start or kick put in place of `from`, the point this solve had
+    /// certified or refused: a descent's own exit cannot pass on a kink (#3774). Returns whether
+    /// it ran, since it may have moved `x`. Only where test 4 runs; elsewhere the exit stands.
+    fn certify_adopted(
+        &self, obj: &dyn Fn(&[f64]) -> f64, from: &[f64], x: &mut Vec<f64>, exit: &mut InnerExit,
+    ) -> bool {
+        let run = self.may_kink && !exit.converged() && x != from && !(self.stall_at)(x);
+        if run {
+            *exit = InnerExit::certified(self.certify(obj, x));
+        }
+        run
     }
 
     /// A Nelder–Mead recovery from `seed`, certified: NM runs on its own stopping rule, then
@@ -1418,7 +1439,11 @@ impl FallbackCertifier<'_> {
             )
         };
         if !ok || !polished.iter().all(|v| v.is_finite()) || !admissible(&polished) {
-            return false;
+            if !self.may_kink || (self.stall_at)(x) {
+                return false;
+            }
+            let at_kink = kink::kink_minimum(obj, self.grad, x).filter(|p| admissible(p));
+            return at_kink.map(|p| *x = p).is_some();
         }
         // No objective comparison against the handed-in point: both drivers take only steps
         // that pass the Armijo test along a descent direction (`backtracking_line_search`), or
@@ -3466,6 +3491,7 @@ fn find_ebe_solve(
         precond: precond.as_deref(),
         stop_precond,
         stall_at: &stall_at,
+        may_kink: kink::may_kink(model, subject, policy.kick),
         n: n_eta,
         max_iter,
         tol,
@@ -3636,6 +3662,7 @@ fn find_ebe_solve(
 
     let mut ebe_exit = if bfgs_converged { result } else { InnerExit::certified(nm_converged) };
     let mut nll = obj(&eta);
+    let primary_end = eta.clone();
 
     // ── Guarded multi-start inner EBE (`[fit_options] inner_restarts`) ──────
     // A multimodal individual objective traps a single warm-started BFGS in
@@ -3922,6 +3949,10 @@ fn find_ebe_solve(
             ebe_exit = ok;
             used_fallback = false;
         }
+    }
+
+    if cert.certify_adopted(&obj, &primary_end, &mut eta, &mut ebe_exit) {
+        nll = obj(&eta);
     }
 
     // ── Runaway-EBE guard (#958) ───────────────────────────────────────────
@@ -4824,6 +4855,7 @@ fn find_ebe_iov_seeded(
         precond: None,
         stop_precond: None,
         stall_at: &stall_at,
+        may_kink: kink::may_kink(model, subject, kick),
         n: n_flat,
         max_iter,
         tol,
@@ -4888,10 +4920,10 @@ fn find_ebe_iov_seeded(
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
     let mut iov_scan_moved = false;
+    let primary_end = x.clone();
     if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
-        let descent = x.clone();
         let mut axis_moved = false;
         let mut nll = obj(&x);
         let mut known = Vec::new();
@@ -4973,7 +5005,16 @@ fn find_ebe_iov_seeded(
         // Only a move of the κ block is a κ mode the outer cache must hold (#3386): a scan
         // that found a deeper η mode alone leaves κ to a descent from 0, as before #3176.
         iov_scan_moved = axis_moved
-            && kappa_block_moved(&descent, &x, &mu, n_eta, n_kappa, k_occasions, nested, params);
+            && kappa_block_moved(
+                &primary_end,
+                &x,
+                &mu,
+                n_eta,
+                n_kappa,
+                k_occasions,
+                nested,
+                params,
+            );
     }
 
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
@@ -5029,6 +5070,8 @@ fn find_ebe_iov_seeded(
             used_fallback = false;
         }
     }
+
+    cert.certify_adopted(&obj, &primary_end, &mut x, &mut ebe_exit);
 
     let runaway_limit = RUNAWAY_EBE_MAHA_PER_ETA * n_flat as f64;
     if !skip_ode_iov_nm_fallback(model)
@@ -6951,7 +6994,11 @@ fn inner_minimize_with_prime(
         // reported converged, 108 of 177 at a gradient norm above 1e-3 (up to 12.4 on
         // `schnider`). Certify the end point as the fallback does, whatever NM's own flag.
         nelder_mead_minimize(obj, x, n, max_iter, tol);
-        let cert = FallbackCertifier { grad, precond, stop_precond, stall_at, n, max_iter, tol };
+        // Not test 4: a point it would accept fails here, and the solve that keeps the point
+        // certifies it (`argmin_inner_fallback`, `FallbackCertifier::certify_adopted`).
+        let may_kink = false;
+        let cert =
+            FallbackCertifier { grad, precond, stop_precond, stall_at, may_kink, n, max_iter, tol };
         let mut end = x.to_vec();
         let exit = match cert.certify_moved(obj, &mut end) {
             None => InnerExit::Failed,
