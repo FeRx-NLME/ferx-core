@@ -1706,9 +1706,9 @@ impl DoseIndex {
     }
 
     /// Every dose with an arrival or window end within a margin of `[lo, hi]`, ascending
-    /// and deduplicated: a superset of the doses that have a moving boundary within the
-    /// walks' `1e-9` match tolerance of any time in `[lo, hi]`. The margin is far wider
-    /// than that tolerance, so rounding in the subtraction can never drop a match.
+    /// and deduplicated: a superset of the doses that have a moving boundary in
+    /// `[lo, hi]`, which the walks then match to their breaks by equality (#3764). The margin
+    /// is far wider than a rounding step, so none can be dropped.
     pub fn near_moving_points(&self, lo: f64, hi: f64) -> Vec<usize> {
         let margin = 1e-6 * (1.0 + lo.abs().max(hi.abs()));
         let (lo, hi) = (lo - margin, hi + margin);
@@ -1906,7 +1906,7 @@ mod dose_index_tests {
         }
     }
 
-    /// Every dose the walks' `1e-9` boundary match can pick within `[lo, hi]` is a
+    /// Every dose with a boundary in `[lo, hi]`, or up to `1e-9` outside it, is a
     /// candidate, and the candidates come ascending and once each — the order the scan's
     /// first match depends on.
     #[test]
