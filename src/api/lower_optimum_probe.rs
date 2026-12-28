@@ -59,7 +59,8 @@ fn probe_start(init: &ModelParameters, result: &FitResult) -> ModelParameters {
 }
 
 /// The probe's options: the fit's estimation settings without anything that only reports
-/// (covariance step, SIR, NPDE, final gradient, trace) or writes a checkpoint.
+/// (covariance step, SIR, NPDE, final gradient, trace), writes a checkpoint, or replaces
+/// the probe's start (`global_search`, `inits_from_nca`).
 fn probe_options(options: &FitOptions) -> FitOptions {
     FitOptions {
         run_covariance_step: false,
@@ -70,6 +71,7 @@ fn probe_options(options: &FitOptions) -> FitOptions {
         verbose: false,
         checkpoint: false,
         global_search: false,
+        inits_from_nca: None,
         n_starts: 1,
         ..options.clone()
     }

@@ -380,6 +380,11 @@ fn write_line(out: &mut File, record: &CandidateRecord) -> Result<(), String> {
 /// same candidate fitted to different data is a different fit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchManifest {
+    /// The ferx version that made the fits. Another version can compute other numbers for
+    /// the same candidate (#3768), and no other field here shows it. `None`: written before
+    /// the field existed.
+    #[serde(default)]
+    pub ferx_version: Option<String>,
     /// [`Criterion::manifest_key`](super::Criterion::manifest_key) — the
     /// label (stable across a refactor of the enum, and readable when a user
     /// opens the file to see why their resume was refused), with the whole
@@ -412,6 +417,7 @@ pub struct SearchManifest {
 impl SearchManifest {
     pub fn new(options: &RunOptions, data: &Population) -> Self {
         Self {
+            ferx_version: Some(ferx_core::build_info::BUILD_INFO.ferx_version.to_string()),
             criterion: options.criterion.manifest_key(),
             n_starts: options.n_starts.max(1),
             strictness: options.strictness.clone(),
@@ -444,6 +450,13 @@ impl SearchManifest {
                 dir.display()
             ))
         };
+        if disk.ferx_version != self.ferx_version {
+            return refuse(
+                "the ferx version",
+                describe_version(&disk.ferx_version),
+                describe_version(&self.ferx_version),
+            );
+        }
         if disk.criterion != self.criterion {
             return refuse("the ranking criterion", disk.criterion.clone(), self.criterion.clone());
         }
@@ -491,8 +504,8 @@ impl SearchManifest {
         Ok(())
     }
 
-    /// Whether another run's cached **fits** are this run's fits: the same
-    /// dataset, the same start count and the same fit settings (#1185). The
+    /// Whether another run's cached **fits** are this run's fits: the same ferx
+    /// version, dataset, start count and fit settings (#1185, #3768). The
     /// criterion and the strictness gate are deliberately *not* compared —
     /// both are functions of a finished `FitResult`, so a fit another tool
     /// made under a different ranking is re-scored under this one rather
@@ -508,6 +521,13 @@ impl SearchManifest {
                 dir.display()
             ))
         };
+        if disk.ferx_version != self.ferx_version {
+            return refuse(
+                "the ferx version",
+                describe_version(&disk.ferx_version),
+                describe_version(&self.ferx_version),
+            );
+        }
         if disk.n_starts != self.n_starts {
             return refuse(
                 "the number of starts per candidate",
@@ -544,6 +564,10 @@ impl SearchManifest {
     pub fn same_scores(&self, disk: &SearchManifest) -> bool {
         disk.criterion == self.criterion && disk.strictness == self.strictness
     }
+}
+
+fn describe_version(version: &Option<String>) -> String {
+    version.clone().unwrap_or_else(|| "not recorded, so an earlier one".to_string())
 }
 
 /// SHA-256 over the fit settings that can change a candidate's *result*.

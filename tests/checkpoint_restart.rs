@@ -191,6 +191,34 @@ fn a_checkpoint_with_a_moved_fixed_value_is_refused() {
     checkpoint::remove(&path);
 }
 
+/// There is one checkpoint file, so only start 0 of a multi-start fit resumes it: the other
+/// starts begin where they do without a checkpoint. All of them used to load it, which put
+/// every start on one point (review of #3775).
+#[test]
+fn only_start_0_of_a_multi_start_fit_resumes_the_checkpoint() {
+    let _guard = fit_guard();
+    let (model, pop) = load_model_and_pop();
+    let path = tmp_path("multi_start");
+    let mut opts = base_opts(&path);
+    opts.outer_maxiter = 0; // each start's row holds the point it began at
+    opts.n_starts = 3;
+    let starts = || {
+        let r = fit(&model, &pop, &model.default_params, &opts).expect("fit runs");
+        r.starts.iter().map(|s| s.theta.clone()).collect::<Vec<_>>()
+    };
+
+    checkpoint::remove(&path);
+    let fresh = starts();
+    checkpoint::save_atomic(&path, &checkpoint_with_tvcl(&model, 0.25)).unwrap();
+    let resumed = starts();
+
+    assert!((fresh[0][0] - 0.13).abs() < 1e-6, "{fresh:?}");
+    assert!((resumed[0][0] - 0.25).abs() < 1e-6, "{resumed:?}");
+    assert_eq!(resumed[1..], fresh[1..]);
+    assert_ne!(fresh[1], fresh[2]);
+    assert!(checkpoint::load(&path).is_none(), "a finished fit leaves no checkpoint");
+}
+
 #[test]
 fn disabled_ignores_existing_checkpoint() {
     let _guard = fit_guard();
