@@ -313,6 +313,36 @@ fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
     v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
 }
 
+/// Order each `ADDL` dose against a written record at its time as NONMEM does: given before
+/// the records there when its computed `TIME` is at or below theirs, after them otherwise.
+/// `dose_raw` and the second time of a `records` pair are on the written clock, since the
+/// offset of a restarted clock can absorb the rounding; the rest are engine times.
+///
+/// A dose that rounds to just below a record moves onto it. ferx runs the records listed
+/// before a co-timed dose or reset slightly early, so left below the tie the dose would land
+/// behind them. The rounding of `TIME`, of `k * II` and of their sum is at most two units in
+/// the last place. A dose just below a reset stays there: at the reset's time it would
+/// survive it.
+fn order_implied_doses(
+    doses: &mut [DoseEvent], dose_raw: &[f64], implied: &[bool], resets: &[f64],
+    records: impl Iterator<Item = (f64, f64)>,
+) {
+    if !implied.contains(&true) {
+        return;
+    }
+    let explicit = (0..doses.len()).filter(|&i| !implied[i]).map(|i| (doses[i].time, dose_raw[i]));
+    let mut written: Vec<(f64, f64)> =
+        explicit.chain(records).filter(|(t, _)| !resets.contains(t)).collect();
+    written.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for i in (0..doses.len()).filter(|&i| implied[i]) {
+        let d = &mut doses[i];
+        let next = written.get(written.partition_point(|&(t, _)| t < d.time));
+        if let Some(&(t, raw)) = next.filter(|(t, _)| d.time >= t.next_down().next_down()) {
+            d.time = if dose_raw[i] <= raw { t } else { t.next_up() };
+        }
+    }
+}
+
 /// Which doses an `SS=1` record cancels here (#3762): the `ADDL` doses due after it,
 /// of every dose row before it, both in `(TIME, file order)`. As in NONMEM, the record
 /// decides, never a lagged arrival, and the compartment does not matter
@@ -2135,10 +2165,9 @@ impl CmtDefaults {
         self.examples.push(text.to_string());
     }
 
-    /// One dose row that produced `n_events` dose events (`1 + ADDL`).
-    fn record_dose(&mut self, cause: &CmtDefaultCause, n_events: usize) {
+    /// One dose row. Its dose events are counted once the cancelled ones are dropped.
+    fn record_dose(&mut self, cause: &CmtDefaultCause) {
         self.n_dose += 1;
-        self.n_dose_events += n_events;
         self.note_cause(cause);
     }
 
@@ -2616,6 +2645,8 @@ fn parse_subject(
     // parallel to `doses` (pre-sort) and `obs_times`. Used after the loop to
     // honor NONMEM record order at equal TIME (see the obs/dose tie-break pass).
     let mut dose_rec: Vec<usize> = Vec::new();
+    // Each dose's `TIME` as written, or as computed for an `ADDL` dose, parallel to `dose_rec`.
+    let mut dose_raw: Vec<f64> = Vec::new();
     // Whether each dose was implied by its row's `ADDL`, parallel to `dose_rec` (#1909).
     let mut dose_implied: Vec<bool> = Vec::new();
     let mut obs_rec: Vec<usize> = Vec::new();
@@ -2644,6 +2675,7 @@ fn parse_subject(
     // Dose / observation rows this subject contributed whose compartment the
     // reader chose (#1009).
     let mut cmt_defaults = CmtDefaults::default();
+    let mut defaulted_dose_rows: Vec<usize> = Vec::new();
     let mut excl_n_obs: usize = 0;
     let mut excl_obs_cmts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut excl_n_dose: usize = 0;
@@ -3075,6 +3107,7 @@ fn parse_subject(
             let keep: Vec<bool> = doses.iter().map(|d: &DoseEvent| d.time < time).collect();
             retain_by(&mut doses, &keep);
             retain_by(&mut dose_rec, &keep);
+            retain_by(&mut dose_raw, &keep);
             retain_by(&mut dose_implied, &keep);
             if occ_col.is_some() {
                 retain_by(&mut dose_occasions, &keep);
@@ -3171,10 +3204,6 @@ fn parse_subject(
             }
             let amt = row_amt;
             let (cmt, cmt_default_cause) = resolve_row_cmt(row, cmt_col);
-            // How many doses this row ends up producing is only known after ADDL
-            // expansion below, so remember where this row's doses start and record
-            // the finding once the row is fully expanded.
-            let doses_before_this_row = doses.len();
             let rate = rate_col.and_then(|c| row.get(c)).map(|s| parse_f64(s)).unwrap_or(0.0);
             // Classify RATE (#324); `raw_time` names the value the user wrote.
             let rate_mode = validate_dose_rate(rate, id, raw_time)?;
@@ -3195,6 +3224,7 @@ fn parse_subject(
                 reset_period_times.push((time, raw_time));
             }
             dose_rec.push(row_seq);
+            dose_raw.push(raw_time);
             dose_implied.push(false);
             if occ_col.is_some() {
                 dose_occasions.push(occ);
@@ -3231,16 +3261,20 @@ fn parse_subject(
                     }
                 } else {
                     for k in 1..=(addl as u32) {
-                        let addl_time = time + (k as f64) * ii;
+                        // Rounded once, as NONMEM does, so a record written at this
+                        // dose's `TIME` sees it when NONMEM's does (`nonmem_anchor/addl_round`).
+                        let raw_addl_time = (k as f64).mul_add(ii, raw_time);
+                        let addl_time = raw_addl_time + time_offset;
                         // Same construction as the primary dose (`dose_for_rate_mode`),
                         // never steady-state itself.
                         doses.push(dose_for_rate_mode(
                             addl_time, amt, cmt, rate, false, ii, rate_mode,
                         ));
                         if time_offset != 0.0 {
-                            reset_period_times.push((addl_time, raw_time + (k as f64) * ii));
+                            reset_period_times.push((addl_time, raw_addl_time));
                         }
                         dose_rec.push(row_seq);
+                        dose_raw.push(raw_addl_time);
                         dose_implied.push(true);
                         if occ_col.is_some() {
                             dose_occasions.push(occ);
@@ -3266,10 +3300,10 @@ fn parse_subject(
                 }
             }
 
-            // Record the defaulted CMT now that the dose train exists (#1009):
-            // `1 + ADDL` doses for this row.
+            // The row's doses are counted after the cancelled ones are dropped (#1009).
             if let Some(cause) = &cmt_default_cause {
-                cmt_defaults.record_dose(cause, doses.len() - doses_before_this_row);
+                cmt_defaults.record_dose(cause);
+                defaulted_dose_rows.push(row_seq);
             }
         } else if evid == 0 && mdv == 0 {
             // Observation record
@@ -3582,9 +3616,15 @@ fn parse_subject(
     );
 
     // Sort doses by time, keeping dose_occasions and dose_covariates in sync.
+    let obs_at = obs_times.iter().zip(&obs_raw_times);
+    let pk_only_at = pk_only_times.iter().zip(&pk_only_raw_times);
+    let records = obs_at.chain(pk_only_at).map(|(&t, &raw)| (t, raw));
+    order_implied_doses(&mut doses, &dose_raw, &dose_implied, &reset_times, records);
     let cancelled = cancelled_by_steady_state(&doses, &dose_rec, &dose_implied);
     let mut perm: Vec<usize> = (0..doses.len()).filter(|&i| !cancelled[i]).collect();
     perm.cold_sort_by(&|&a, &b| doses[a].time.partial_cmp(&doses[b].time).unwrap());
+    cmt_defaults.n_dose_events +=
+        perm.iter().filter(|&&i| defaulted_dose_rows.binary_search(&dose_rec[i]).is_ok()).count();
     let mut sorted_doses: Vec<DoseEvent> = perm.iter().map(|&i| doses[i].clone()).collect();
     let sorted_dose_rec: Vec<usize> = perm.iter().map(|&i| dose_rec[i]).collect();
     let mut sorted_dose_occ: Vec<u32> = if occ_col.is_some() {

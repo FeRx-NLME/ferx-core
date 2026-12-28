@@ -11,12 +11,18 @@
 //! `CL = 5, V = 50, KA = 0.8`: `nonmem_anchor/addl_ss1.ctl` (`ADVAN2`) and
 //! `addl_ss1_des.ctl` (`ADVAN13 TOL=12`), equal to 8e-11, on `addl_ss1.csv`. The arms are
 //! listed in `addl_ss1_gen.py`, which writes it. Evaluation only, so not gated.
+//!
+//! `addl_round.ctl` is the companion for `t0 + k*II` rounding off the written `TIME`, on
+//! `addl_round.csv` (`addl_round_gen.py`): NONMEM gives the dose when `fma(k, II, t0)` is at
+//! or below that `TIME`. Its build is arm64, where the compiler fuses the two operations.
 
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::sens::provider::subject_eta_grad;
 use ferx_core::{predict, read_nonmem_csv, CompiledModel, Population};
 
 const DATA: &str = "nonmem_anchor/addl_ss1.csv";
+const DATA_ROUND: &str = "nonmem_anchor/addl_round.csv";
+const TABLE_ROUND: &str = "nonmem_anchor/results/addl_round.tab";
 const TABLE: &str = "nonmem_anchor/results/addl_ss1.tab";
 const TABLE_DES: &str = "nonmem_anchor/results/addl_ss1_des.tab";
 
@@ -32,21 +38,20 @@ const PARAMS: &str = r#"
   V  = TVV
   KA = TVKA
 "#;
+const LAG: &str = "  ALAG1 = LAGC\n  ALAG2 = LAGC\n";
 const ERROR: &str = "[error_model]\n  DV ~ additive(ADD_ERR)\n";
 
-fn analytic() -> CompiledModel {
+fn analytic(lag: &str) -> CompiledModel {
     let src = format!(
-        "{PARAMS}  ALAG1 = LAGC\n  ALAG2 = LAGC\n[structural_model]\n  \
+        "{PARAMS}{lag}[structural_model]\n  \
          pk one_cpt_oral(cl=CL, v=V, ka=KA)\n{ERROR}"
     );
     parse_full_model(&src).expect("analytic model parses").model
 }
 
-fn ode() -> CompiledModel {
+fn ode(lag: &str) -> CompiledModel {
     let src = format!(
-        r#"{PARAMS}  ALAG1 = LAGC
-  ALAG2 = LAGC
-[structural_model]
+        r#"{PARAMS}{lag}[structural_model]
   ode(obs_cmt=central, states=[depot, central])
 [odes]
   d/dt(depot)   = -KA*depot
@@ -62,8 +67,8 @@ fn ode() -> CompiledModel {
     parse_full_model(&src).expect("ODE model parses").model
 }
 
-fn pop() -> Population {
-    read_nonmem_csv(std::path::Path::new(DATA), None, None).expect("dataset loads")
+fn pop(data: &str) -> Population {
+    read_nonmem_csv(std::path::Path::new(data), None, None).expect("dataset loads")
 }
 
 /// `(ID, TIME, PRED)` for every observation of a committed NONMEM table.
@@ -77,8 +82,8 @@ fn nonmem_obs(path: &str) -> Vec<(String, f64, f64)> {
         .collect()
 }
 
-fn via_predict(model: &CompiledModel) -> Vec<f64> {
-    predict(model, &pop(), &model.default_params)
+fn via_predict(model: &CompiledModel, data: &str) -> Vec<f64> {
+    predict(model, &pop(data), &model.default_params)
         .expect("predict")
         .into_iter()
         .map(|p| p.pred)
@@ -86,9 +91,9 @@ fn via_predict(model: &CompiledModel) -> Vec<f64> {
 }
 
 /// The sensitivity walk's value. A subject routed to FD would not exercise it.
-fn via_dual(model: &CompiledModel) -> Vec<f64> {
+fn via_dual(model: &CompiledModel, data: &str) -> Vec<f64> {
     let eta = vec![0.0; model.n_eta];
-    pop()
+    pop(data)
         .subjects
         .iter()
         .flat_map(|s| {
@@ -125,14 +130,25 @@ const ANALYTIC_BOUND: f64 = 1e-10;
 
 #[test]
 fn closed_form_matches_nonmem() {
-    let m = analytic();
-    assert_matches("closed form, predict", TABLE, &via_predict(&m), ANALYTIC_BOUND);
-    assert_matches("closed form, dual", TABLE, &via_dual(&m), ANALYTIC_BOUND);
+    let m = analytic(LAG);
+    assert_matches("closed form, predict", TABLE, &via_predict(&m, DATA), ANALYTIC_BOUND);
+    assert_matches("closed form, dual", TABLE, &via_dual(&m, DATA), ANALYTIC_BOUND);
 }
 
 #[test]
 fn ode_matches_nonmem() {
-    let m = ode();
-    assert_matches("[odes], predict", TABLE_DES, &via_predict(&m), ODE_BOUND);
-    assert_matches("[odes], dual", TABLE_DES, &via_dual(&m), ODE_BOUND);
+    let m = ode(LAG);
+    assert_matches("[odes], predict", TABLE_DES, &via_predict(&m, DATA), ODE_BOUND);
+    assert_matches("[odes], dual", TABLE_DES, &via_dual(&m, DATA), ODE_BOUND);
+}
+
+#[test]
+fn a_record_at_a_rounded_addl_time_matches_nonmem() {
+    for (label, m) in [("closed form", analytic("")), ("[odes]", ode(""))] {
+        for (path, got) in
+            [("predict", via_predict(&m, DATA_ROUND)), ("dual", via_dual(&m, DATA_ROUND))]
+        {
+            assert_matches(&format!("rounding, {label}, {path}"), TABLE_ROUND, &got, ODE_BOUND);
+        }
+    }
 }
