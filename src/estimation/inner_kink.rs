@@ -36,6 +36,12 @@ pub(super) const MAX_STALL_ESCAPES: usize = 25;
 const MAX_DOUBLINGS: usize = 17;
 /// A hull element this small contains zero for this purpose: the point is stationary.
 const HULL_STATIONARY: f64 = 1e-6;
+/// How far the gradients around a point must cancel for it to be a kink's minimum
+/// ([`kink_minimum`]).
+const KINK_CANCELS: f64 = 0.1;
+/// A step along the kink that gains less than this, relative to `1 + |f|`, ends the walk: closer
+/// than that the walk only creeps toward the kink, 1e-8 a step.
+const KINK_FTOL: f64 = 1e-7;
 /// The kick of a restart, in prior standard deviations. 0.25 is the smallest radius that found
 /// every second mode on the benchmark's clipped model; 0.5 and 1.0 found the same ones.
 const KICK_FRAC: f64 = 0.25;
@@ -160,7 +166,6 @@ pub(super) fn stall_escape(
     obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], f0: f64,
     g_prev: &[f64],
 ) -> Stall {
-    let l2 = |v: &[f64]| v.iter().map(|c| c * c).sum::<f64>().sqrt();
     if !(l2(g_prev) >= STALL_GNORM) {
         return Stall::Unchecked;
     }
@@ -168,23 +173,68 @@ pub(super) fn stall_escape(
     if !(l2(&g0) >= STALL_GNORM) {
         return Stall::Clean;
     }
-    let n = x.len();
+    let Some(Around { hull, .. }) = gradients_around(grad, x, g0, SAMPLE_RADIUS) else {
+        return Stall::Unchecked;
+    };
+    if l2(&hull) < HULL_STATIONARY {
+        return Stall::Clean;
+    }
+    match descend_hull(obj, x, f0, &hull) {
+        // No lower point along the descent direction: at the objective's resolution, a minimum,
+        // unless a non-finite value stopped the walk.
+        Err(blocked) => {
+            if blocked {
+                Stall::Unchecked
+            } else {
+                Stall::Clean
+            }
+        }
+        Ok((p, f)) => {
+            let g = grad(&p);
+            Stall::Escape(StallEscape { x: p, f, g })
+        }
+    }
+}
+
+/// The gradients at a point and `±radius` along each axis.
+struct Around {
+    /// The minimum-norm element of their convex hull.
+    hull: Vec<f64>,
+    /// The largest norm among them.
+    largest: f64,
+    /// The largest distance of one from the point's own.
+    jump: f64,
+}
+
+/// `g0 = ∇f(x)` and the gradients around it; `None` where one is not finite.
+fn gradients_around(
+    grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64], g0: Vec<f64>, radius: f64,
+) -> Option<Around> {
     let mut gs = vec![g0];
-    for k in 0..n {
+    for k in 0..x.len() {
         for sgn in [1.0, -1.0] {
             let mut p = x.to_vec();
-            p[k] += sgn * SAMPLE_RADIUS;
+            p[k] += sgn * radius;
             gs.push(grad(&p));
         }
     }
     if gs.iter().flatten().any(|v| !v.is_finite()) {
-        return Stall::Unchecked;
+        return None;
     }
-    let hull = min_norm_hull(&gs);
-    let norm = l2(&hull);
-    if norm < HULL_STATIONARY {
-        return Stall::Clean;
-    }
+    let off = |g: &Vec<f64>| l2(&g.iter().zip(&gs[0]).map(|(a, b)| a - b).collect::<Vec<_>>());
+    Some(Around {
+        hull: min_norm_hull(&gs),
+        largest: gs.iter().map(|g| l2(g)).fold(0.0, f64::max), // nan-ok: checked above
+        jump: gs.iter().map(off).fold(0.0, f64::max),          // nan-ok: checked above
+    })
+}
+
+/// The lowest point on a doubling walk from `x` against `hull`, and its objective; `Err` where
+/// none is lower than `f0`, with whether a non-finite value stopped the walk.
+fn descend_hull(
+    obj: &dyn Fn(&[f64]) -> f64, x: &[f64], f0: f64, hull: &[f64],
+) -> Result<(Vec<f64>, f64), bool> {
+    let (n, norm) = (x.len(), l2(hull));
     let lower = |f: f64| f < f0 - 1e-9 * (1.0 + f0.abs());
     let at = |t: f64| -> Vec<f64> { (0..n).map(|k| x[k] - t * hull[k]).collect() };
     let (mut best_t, mut best_f, mut blocked) = (0.0, f0, false);
@@ -203,13 +253,51 @@ pub(super) fn stall_escape(
         t *= 2.0;
     }
     if best_t == 0.0 {
-        // No lower point along the descent direction: at the objective's resolution, a minimum,
-        // unless a non-finite value stopped the walk.
-        return if blocked { Stall::Unchecked } else { Stall::Clean };
+        return Err(blocked);
     }
-    let p = at(best_t);
-    let g = grad(&p);
-    Stall::Escape(StallEscape { x: p, f: best_f, g })
+    Ok((at(best_t), best_f))
+}
+
+/// The minimum **on a kink** of `obj` that a search ended at or just short of, which no gradient
+/// or Newton test can certify (#3774): where a sample time meets the end of an estimated
+/// infusion, say, and the slope in the duration jumps from one sign to the other. Walks down from
+/// `x` against the hull's descent direction, first to the kink and then along it.
+///
+/// `Some` only where nothing lower than [`KINK_FTOL`] is left, the gradients around the point
+/// cancel to [`KINK_CANCELS`] of the largest, and they still differ as much at a tenth of the
+/// distance. Around a smooth mode or saddle they cancel too, but there the difference shrinks
+/// with the distance; those are for the other tests to judge.
+pub(super) fn kink_minimum(
+    obj: &dyn Fn(&[f64]) -> f64, grad: &dyn Fn(&[f64]) -> Vec<f64>, x: &[f64],
+) -> Option<Vec<f64>> {
+    let (mut x, mut f) = (x.to_vec(), obj(x));
+    let mut settled = false;
+    for _ in 0..MAX_STALL_ESCAPES {
+        let g0 = grad(&x);
+        let Around { hull, largest, jump } = gradients_around(grad, &x, g0.clone(), SAMPLE_RADIUS)?;
+        let norm = l2(&hull);
+        let on_kink = norm <= KINK_CANCELS * largest;
+        let next = match on_kink && (settled || norm < HULL_STATIONARY) {
+            true => Err(false),
+            false => descend_hull(obj, &x, f, &hull),
+        };
+        match next {
+            Ok((p, fp)) => {
+                settled = f - fp <= KINK_FTOL * (1.0 + fp.abs());
+                (x, f) = (p, fp);
+            }
+            Err(blocked) => {
+                let nearer = gradients_around(grad, &x, g0, 0.1 * SAMPLE_RADIUS)?;
+                let kink = on_kink && nearer.jump > 0.5 * jump;
+                return (kink && !blocked && f.is_finite()).then_some(x);
+            }
+        }
+    }
+    None
+}
+
+fn l2(v: &[f64]) -> f64 {
+    v.iter().map(|c| c * c).sum::<f64>().sqrt()
 }
 
 /// Restarts from a kick of each informative coordinate of the incumbent `x` (objective `nll`)

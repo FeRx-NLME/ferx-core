@@ -6303,6 +6303,7 @@ fn certified_stuck_partial_takes_only_the_stuck_exit() {
         precond: None,
         stop_precond: None,
         stall_at: &never_stall,
+        may_kink: true,
         n: 1,
         max_iter: 200,
         tol,

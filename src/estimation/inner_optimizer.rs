@@ -1225,7 +1225,7 @@ fn cold_eta_seed(
 /// gradient norms up to 2.4e7, which left `InnerLoopStats::n_unconverged`,
 /// `max_unconverged_frac` and AGQ's per-subject acceptance structurally blind to them.
 ///
-/// [`Self::certify`] accepts the returned point by the first of three tests that holds:
+/// [`Self::certify`] accepts the returned point by the first of four tests that holds:
 ///
 /// 1. **Gradient norm** — `grad_norm_metric(∇l(η̂), stop_precond) < tol`, with the same gradient
 ///    closure and metric the BFGS stop used (so FREM's preconditioned stop, #406, stays
@@ -1262,10 +1262,15 @@ fn cold_eta_seed(
 ///    at most `INNER_FTOL_REL·(1 + |f|)` while the gradient norm at least halves, #2270), so the
 ///    flag always belongs to the returned point (the #1337 rule).
 ///
+/// 4. **Minimum on a kink** — on an exact objective that can have one (`may_kink`): the slope
+///    jumps at the point, the gradients on its sides cancel and nothing lower is found ([`kink::kink_minimum`], #3774). Tests 1
+///    to 3 cannot pass there, and the guard then rejected starting estimates at which every
+///    subject was at its mode.
+///
 /// A point that passes none of them is reported **unconverged**. It is not necessarily the
 /// point handed in: test 2 may have moved it by the Newton steps it accepted before failing
-/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); only a failed
-/// polish leaves it as test 2 left it (#2589).
+/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); a failed polish
+/// or test 4 leaves it as test 2 left it (#2589).
 pub(crate) struct FallbackCertifier<'a> {
     /// The inner search's own gradient closure — the one BFGS used, so the two agree.
     pub(crate) grad: &'a dyn Fn(&[f64]) -> Vec<f64>,
@@ -1275,6 +1280,9 @@ pub(crate) struct FallbackCertifier<'a> {
     pub(crate) stop_precond: Option<&'a [f64]>,
     /// Per-iterate objective-stall predicate (see `inner_stall_enabled_at`).
     pub(crate) stall_at: &'a dyn Fn(&[f64]) -> bool,
+    /// Whether the objective can have a kink where a random effect moves a dose time across an
+    /// observation (`random_effect_moves_a_dose_time`), or on a flagged model: test 4 runs.
+    pub(crate) may_kink: bool,
     pub(crate) n: usize,
     pub(crate) max_iter: usize,
     pub(crate) tol: f64,
@@ -1418,7 +1426,11 @@ impl FallbackCertifier<'_> {
             )
         };
         if !ok || !polished.iter().all(|v| v.is_finite()) || !admissible(&polished) {
-            return false;
+            if !self.may_kink || (self.stall_at)(x) {
+                return false;
+            }
+            let at_kink = kink::kink_minimum(obj, self.grad, x).filter(|p| admissible(p));
+            return at_kink.map(|p| *x = p).is_some();
         }
         // No objective comparison against the handed-in point: both drivers take only steps
         // that pass the Armijo test along a descent direction (`backtracking_line_search`), or
@@ -3463,6 +3475,8 @@ fn find_ebe_solve(
         precond: precond.as_deref(),
         stop_precond,
         stall_at: &stall_at,
+        may_kink: model.random_effect_moves_a_dose_time(subject)
+            || kink::kink_suspected(model, kink::everywhere(policy.kick)),
         n: n_eta,
         max_iter,
         tol,
@@ -4816,6 +4830,8 @@ fn find_ebe_iov_seeded(
         precond: None,
         stop_precond: None,
         stall_at: &stall_at,
+        may_kink: model.random_effect_moves_a_dose_time(subject)
+            || kink::kink_suspected(model, kink::everywhere(kick)),
         n: n_flat,
         max_iter,
         tol,
@@ -6943,7 +6959,10 @@ fn inner_minimize_with_prime(
         // reported converged, 108 of 177 at a gradient norm above 1e-3 (up to 12.4 on
         // `schnider`). Certify the end point as the fallback does, whatever NM's own flag.
         nelder_mead_minimize(obj, x, n, max_iter, tol);
-        let cert = FallbackCertifier { grad, precond, stop_precond, stall_at, n, max_iter, tol };
+        // Not test 4: a point it would accept fails here, and the caller's certificate has it.
+        let may_kink = false;
+        let cert =
+            FallbackCertifier { grad, precond, stop_precond, stall_at, may_kink, n, max_iter, tol };
         let mut end = x.to_vec();
         let exit = match cert.certify_moved(obj, &mut end) {
             None => InnerExit::Failed,

@@ -2,8 +2,8 @@
 //! form, where the end-to-end fixture (`tests/inner_kink_nonsmooth.rs`) has none.
 
 use super::kink::{
-    everywhere, kick_restarts, kicks_allowed, kink_escape_allowed, min_norm_hull, stall_escape,
-    Stall, STALL_GNORM,
+    everywhere, kick_restarts, kicks_allowed, kink_escape_allowed, kink_minimum, min_norm_hull,
+    stall_escape, Stall, STALL_GNORM,
 };
 use crate::types::InnerKick;
 
@@ -270,4 +270,125 @@ fn an_unflagged_model_runs_no_kick_by_default() {
         v
     };
     assert_eq!(kicked(InnerKick::Always), all, "`true` kicks every subject, on both sites");
+}
+
+/// [`kink_minimum`] from a search's end just off the kink (4e-3, where a Nelder–Mead stopped in
+/// #3774, further than the gradients are sampled) and off the valley's minimum: it reaches the
+/// minimum `(0, 3)`. A search that stopped short on a smooth objective is refused, on a slope
+/// with no minimum and in a curved valley; so are a smooth mode and a saddle, where the
+/// gradients cancel without a jump, a kink whose slope keeps its sign, and an objective that is
+/// not finite.
+/// Mutations: refusing a point whose gradients do not cancel yet -> the first assertion; no
+/// test of the cancelling -> `no change of sign`; no test of the jump -> `a smooth mode`.
+#[test]
+fn a_minimum_on_a_kink_is_found_and_a_smooth_search_that_stopped_short_is_not() {
+    for from in [[4e-3, 3.05], [-4e-3, 2.9], [1e-9, 3.0]] {
+        let at = kink_minimum(&valley, &valley_grad, &from).expect("a minimum on the kink");
+        let gap = [at[0].abs(), (at[1] - 3.0).abs()];
+        eprintln!("from {from:?}: {gap:?}");
+        // The objective is flat to 1e-7 there: 1e-8 across the valley, 4e-4 along it.
+        assert!(gap[0] < 1e-7 && gap[1] < 1e-3, "from {from:?}: {at:?}");
+    }
+    let slope = |p: &[f64]| p[0] + 0.5 * p[1] * p[1];
+    assert!(kink_minimum(&slope, &|p| vec![1.0, p[1]], &[0.0, 0.5]).is_none(), "a slope");
+    let bend = |p: &[f64]| 100.0 * (p[1] - p[0] * p[0]).powi(2) + (1.0 - p[0]).powi(2);
+    let bend_grad = |p: &[f64]| {
+        let d = p[1] - p[0] * p[0];
+        vec![-400.0 * p[0] * d - 2.0 * (1.0 - p[0]), 200.0 * d]
+    };
+    assert!(kink_minimum(&bend, &bend_grad, &[-1.0, 1.0]).is_none(), "a curved valley");
+    let bowl = |p: &[f64]| 50.0 * p[0] * p[0] + p[1] * p[1];
+    let bowl_grad = |p: &[f64]| vec![100.0 * p[0], 2.0 * p[1]];
+    assert!(kink_minimum(&bowl, &bowl_grad, &[1e-6, 0.0]).is_none(), "a smooth mode");
+    let saddle = |p: &[f64]| p[0] * p[0] - p[1] * p[1];
+    let saddle_grad = |p: &[f64]| vec![2.0 * p[0], -2.0 * p[1]];
+    assert!(kink_minimum(&saddle, &saddle_grad, &[1e-8, 1e-8]).is_none(), "a saddle");
+    // The slope jumps from 1 to 3 on an objective too large to show the descent.
+    let steeper = |p: &[f64]| 1e12 + if p[0] > 0.0 { 3.0 * p[0] } else { p[0] };
+    let steeper_grad = |p: &[f64]| vec![if p[0] > 0.0 { 3.0 } else { 1.0 }, 0.0];
+    assert!(kink_minimum(&steeper, &steeper_grad, &[0.0, 0.5]).is_none(), "no change of sign");
+    let nan = |_: &[f64]| f64::NAN;
+    assert!(kink_minimum(&nan, &valley_grad, &[1e-9, 3.0]).is_none(), "no objective");
+}
+
+/// Twelve simulated subjects of a steady-state infusion with an estimated duration, sampled at
+/// [`SS_TIMES`]; the ones at a corner are in [`SS_MODES`].
+#[rustfmt::skip]
+const SS_DV: [[f64; 7]; 12] = [
+    [3.0376, 2.4533, 3.2099, 2.7395, 3.6922, 2.5087, 2.9337],
+    [3.2051, 2.7657, 2.7055, 2.1727, 2.8788, 2.6397, 2.5232],
+    [2.5024, 4.1684, 2.6375, 3.6185, 3.091, 3.2864, 2.6868],
+    [2.5231, 2.5524, 2.9047, 2.6673, 2.5412, 2.8566, 2.2224],
+    [2.6747, 2.0459, 1.9411, 2.204, 2.6517, 2.4425, 2.7185],
+    [2.5214, 2.4823, 2.7361, 2.2411, 2.8296, 2.3764, 2.0897],
+    [1.9002, 1.9833, 2.0353, 2.029, 2.0345, 2.0772, 1.288],
+    [5.6597, 4.4726, 3.6601, 4.3432, 5.2802, 3.1879, 4.6217],
+    [1.5647, 1.7469, 1.4512, 1.6807, 1.7861, 2.2343, 1.4863],
+    [3.5311, 2.9519, 2.7887, 3.7491, 3.4914, 3.3081, 2.9499],
+    [2.8086, 2.419, 3.3494, 3.0343, 4.2397, 3.5957, 2.9716],
+    [3.541, 3.7727, 2.8183, 3.7373, 3.3628, 2.9344, 3.0606],
+];
+const SS_TIMES: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 6.0, 9.0, 11.9];
+/// The subjects (from 0) whose best duration ends a pulse exactly at a sample, by a minimisation
+/// outside ferx (the closed form profiled over `CL` and `V` on a grid of durations), as far as
+/// one cold descent finds that mode: subjects 1 and 10 have theirs at 18 and 16 h and end in
+/// another local minimum on that reference's list.
+const SS_MODES: [(usize, f64); 6] =
+    [(1, 12.5), (2, 13.0), (3, 14.0), (4, 11.9), (7, 12.5), (11, 13.0)];
+const SS_MODEL: &str = "
+[parameters]
+  theta TVCL(3.0, 0.01, 100)
+  theta TVV(30, 0.1, 1000)
+  theta TVD(12.0, 0.05, 1000)
+  omega E1 ~ 0.1
+  omega E2 ~ 0.1
+  omega E3 ~ 0.2
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL*exp(E1)
+  V = TVV*exp(E2)
+  D1 = TVD*exp(E3)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// #3774: where a sample time meets the end of an estimated infusion the individual objective has
+/// a corner, and six of these twelve subjects end on one. All are converged.
+/// Mutation: no fourth test in `FallbackCertifier::certify` -> subject 5 unconverged.
+#[test]
+fn a_mode_at_which_an_infusion_ends_at_a_sample_is_converged() {
+    let model = crate::parser::model_parser::parse_model_string(SS_MODEL).expect("parse");
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,MDV\n");
+    for (i, dv) in SS_DV.iter().enumerate() {
+        csv += &format!("{},0,.,1,100,1,-2,12,1,1\n", i + 1);
+        for (t, y) in SS_TIMES.iter().zip(dv) {
+            csv += &format!("{},{t},{y},0,0,1,0,0,0,0\n", i + 1);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("d.csv");
+    std::fs::write(&path, csv).expect("write");
+    let pop = crate::io::datareader::read_nonmem_csv(&path, None, None).expect("data");
+    let modes: Vec<(bool, f64)> = (pop.subjects.iter())
+        .map(|s| {
+            let e = crate::estimation::inner_optimizer::find_ebe(
+                &model,
+                s,
+                &model.default_params,
+                200,
+                1e-5,
+                None,
+                None,
+                0,
+            );
+            (e.converged, 12.0 * e.eta[2].exp())
+        })
+        .collect();
+    let unconverged = modes.iter().filter(|m| !m.0).count();
+    assert_eq!(unconverged, 0, "{modes:?}");
+    for (i, want) in SS_MODES {
+        assert!((modes[i].1 - want).abs() < 1e-5, "subject {}: {:?}, not {want}", i + 1, modes[i]);
+    }
 }

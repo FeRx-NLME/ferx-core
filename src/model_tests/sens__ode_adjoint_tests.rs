@@ -8874,6 +8874,7 @@ fn a_certified_point_can_fail_the_indefinite_stationarity_gate() {
         precond: None,
         stop_precond: None,
         stall_at: &never,
+        may_kink: false,
         n: 2,
         max_iter: 50,
         tol: 1e-5,
