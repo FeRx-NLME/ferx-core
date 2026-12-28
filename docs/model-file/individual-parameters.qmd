@@ -196,6 +196,10 @@ taken as `0`, so `CL = TVCL * exp((ETA_CL + 5) mod 10 - 5)` — equal to
 `TVCL * exp(ETA_CL)` for `ETA_CL` in `[-5, 5)` — fitted with 100 % shrinkage on
 `ETA_CL` and its ω left at the initial estimate, while reporting convergence.
 
+A minus sign applies to the whole power after it: `-X^2` is `-(X^2)`, as in NONMEM
+and R. Write `(-X)^2` to square the negative value. A power is not chained:
+`X^2^3` is refused, so write the parentheses.
+
 `a mod b` is the remainder after division and is never negative:
 `(0 - 0.5) mod 24` is `23.5`, and `0.5 mod (0 - 24)` is `0.5`. Fortran's `MOD`,
 which NONMEM's abbreviated code uses, takes the sign of `a` instead, so

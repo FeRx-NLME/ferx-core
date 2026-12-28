@@ -37365,7 +37365,12 @@ pub fn tokenize(s: &str) -> Result<Vec<Token>, String> {
                     let num_str: String = chars[start..i].iter().collect();
                     let num: f64 =
                         num_str.parse().map_err(|_| format!("Bad number: {}", num_str))?;
-                    tokens.push(Token::Number(num));
+                    // Under a power the sign is not the literal's: `-2^2` is `-(2^2)`.
+                    if chars[i..].iter().find(|c| !matches!(c, ' ' | '\t')) == Some(&'^') {
+                        tokens.extend([Token::Minus, Token::Number(-num)]);
+                    } else {
+                        tokens.push(Token::Number(num));
+                    }
                 } else {
                     tokens.push(Token::Minus);
                     i += 1;
@@ -37484,22 +37489,22 @@ pub fn parse_add_sub(
 pub fn parse_mul_div(
     tokens: &[Token], pos: usize, ctx: ParseCtx<'_>,
 ) -> Result<(Expression, usize), String> {
-    let (mut left, mut pos) = parse_power(tokens, pos, ctx)?;
+    let (mut left, mut pos) = parse_unary(tokens, pos, ctx)?;
 
     while pos < tokens.len() {
         match &tokens[pos] {
             Token::Star => {
-                let (right, p) = parse_power(tokens, pos + 1, ctx)?;
+                let (right, p) = parse_unary(tokens, pos + 1, ctx)?;
                 left = Expression::BinOp(Box::new(left), BinOp::Mul, Box::new(right));
                 pos = p;
             }
             Token::Slash => {
-                let (right, p) = parse_power(tokens, pos + 1, ctx)?;
+                let (right, p) = parse_unary(tokens, pos + 1, ctx)?;
                 left = Expression::BinOp(Box::new(left), BinOp::Div, Box::new(right));
                 pos = p;
             }
             Token::Ident(kw) if kw.eq_ignore_ascii_case("mod") => {
-                let (right, p) = parse_power(tokens, pos + 1, ctx)?;
+                let (right, p) = parse_unary(tokens, pos + 1, ctx)?;
                 left = Expression::BinOp(Box::new(left), BinOp::Mod, Box::new(right));
                 pos = p;
             }
@@ -37508,6 +37513,18 @@ pub fn parse_mul_div(
     }
 
     Ok((left, pos))
+}
+
+/// A sign takes the whole power after it: `-a^2` is `-(a^2)`, as in NM-TRAN, R and written
+/// mathematics.
+pub fn parse_unary(
+    tokens: &[Token], pos: usize, ctx: ParseCtx<'_>,
+) -> Result<(Expression, usize), String> {
+    if tokens.get(pos) != Some(&Token::Minus) {
+        return parse_power(tokens, pos, ctx);
+    }
+    let (expr, p) = parse_unary(tokens, pos + 1, ctx)?;
+    Ok((Expression::BinOp(Box::new(Expression::Literal(0.0)), BinOp::Sub, Box::new(expr)), p))
 }
 
 pub fn parse_power(
@@ -37533,7 +37550,7 @@ pub fn parse_atom(
 
     match &tokens[pos] {
         Token::Minus => {
-            // Unary minus: -expr → 0 - expr
+            // A signed exponent (`a^-b`); `parse_unary` takes every other sign.
             let (expr, p) = parse_atom(tokens, pos + 1, ctx)?;
             Ok((
                 Expression::BinOp(Box::new(Expression::Literal(0.0)), BinOp::Sub, Box::new(expr)),
