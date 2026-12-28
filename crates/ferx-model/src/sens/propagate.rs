@@ -380,8 +380,9 @@ fn collect_breaks<T: PkNum>(
                 dose_lagtimes,
                 dose_lag_dual,
                 dose_inf_dual,
-                lo.unwrap_or(f64::NEG_INFINITY),
-                hi.unwrap_or(f64::INFINITY),
+                // An end at an edge up to rounding belongs to the intervals on both sides.
+                lo.map_or(f64::NEG_INFINITY, |t| t - 2e-9),
+                hi.map_or(f64::INFINITY, |t| t + 2e-9),
             )
             .into_iter()
             .map(|(v, e)| (v, e, BrkKind::Residual(k))),
@@ -509,6 +510,12 @@ fn propagate_bounds_g<T: PkNum>(
     let mut left_pending = rec_left;
     for (wi, w) in bounds.windows(2).enumerate() {
         if w[1] - w[0] <= 0.0 {
+            continue;
+        }
+        // Breaks that tie up to rounding are one group at two bounds: it was crossed, whole, at
+        // the first one it matched, here or at the end of the interval before.
+        let at_both = |m: &(f64, T, BrkKind)| w.iter().all(|x| (m.0 - x).abs() < 1e-9);
+        if w[1] - w[0] < 1e-9 && moving_bounds.iter().any(at_both) {
             continue;
         }
         let mid = 0.5 * (w[0] + w[1]);
@@ -935,12 +942,18 @@ fn obs_group_reading<T: PkNum>(
     topology: &PkTopology,
 ) -> Option<At<T>> {
     let mut ends = Vec::new();
-    for &(_, dual, kind) in group {
-        if matches!(kind, BrkKind::End(_) | BrkKind::Residual(_)) {
-            if let Some((ch, minus_r)) = break_rate_jump(kind, doses, dose_inf_dual, topology) {
-                add_rate(&mut rates, ch, minus_r);
-                ends.push((dual, ch, T::from_f64(0.0) - minus_r));
-            }
+    for &(v, dual, kind) in group {
+        let Some((ch, jump)) = break_rate_jump(kind, doses, dose_inf_dual, topology) else {
+            continue;
+        };
+        let opens = matches!(kind, BrkKind::Onset(_));
+        // `rates` are those at `t`: a break that ties with it up to rounding from above is not
+        // in them yet, and an end from below is already.
+        if if opens { v > t } else { v >= t } {
+            add_rate(&mut rates, ch, jump);
+        }
+        if !opens {
+            ends.push((dual, ch, T::from_f64(0.0) - jump));
         }
     }
     let at_t = T::from_f64(t);

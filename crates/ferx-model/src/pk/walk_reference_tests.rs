@@ -648,6 +648,144 @@ fn rates_of_zero_superposed_and_walked() {
     eprintln!("worst {worst:e}");
 }
 
+/// An infusion that ends as the next dose arrives, the two times equal or an ULP apart by how they
+/// round: the walk crossed both breaks once at each of two bounds. Every start in tenths of an
+/// hour is the same subject later, so its gradient is that of the first, a sample on the tie
+/// included (which the differences leave out). 168 designs; the worst is 7e-14 for the values, 2e-9
+/// for the gradient and 3e-14 for what a shift moves.
+///
+/// Mutations, each red here: a group crossed at both of its bounds; the reading of a sample with
+/// every end's rate taken off, or without the rate of an infusion an ULP after it.
+#[test]
+fn a_tie_up_to_rounding_is_a_tie() {
+    let mut worst = [0.0f64; 5];
+    let mut signs = [0usize; 3];
+    let mut early = 0;
+    let mut bad = Vec::new();
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        for (more, cmt, rate) in [(&[F, LAG][..], 1, 100.0), (&[D], central, -2.0)] {
+            let used = used(shape, more);
+            let m = model(shape, &used);
+            let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
+            p[LAG] = if used.contains(&LAG) { 0.3 } else { 0.0 };
+            for next in [100.0, 0.0] {
+                let mut first: Option<Vec<Vec<f64>>> = None;
+                for start in [101, 103, 104, 152, 159, 310, 319] {
+                    let at = |tenths: i32| f64::from(start + tenths) / 10.0;
+                    let row = |t: f64, evid: u8, rate: f64| Row {
+                        t,
+                        evid,
+                        amt: 90.0,
+                        cmt,
+                        rate,
+                        ii: 0.0,
+                        ss: false,
+                        p,
+                    };
+                    // On the arrival, or for an infusion as its time in tenths reads.
+                    let on_tie = at(9) + p[LAG];
+                    let read = at(9 + (10.0 * p[LAG]) as i32);
+                    let sample = if next > 0.0 { read } else { on_tie };
+                    early += usize::from(sample < on_tie);
+                    // The reset keeps a modeled end a break of the walk (`may_walk_ends`).
+                    let rows = [
+                        row(at(-60), 1, 0.0),
+                        row(at(-40), 4, 0.0),
+                        row(at(-10), 0, 0.0),
+                        row(at(0), 1, rate),
+                        row(at(9), 1, next),
+                        row(sample, 0, 0.0),
+                        row(at(24), 0, 0.0),
+                        row(at(60), 0, 0.0),
+                    ];
+                    let gap = (at(0) + p[LAG] + 0.9) - (at(9) + p[LAG]);
+                    assert!(gap.abs() < 1e-13);
+                    signs[if gap < 0.0 { 0 } else { 1 + usize::from(gap > 0.0) }] += 1;
+                    let e = gaps(shape, &used, &m, &rows);
+                    let s = subject(&rows, &used, &m);
+                    let eta = vec![0.0; used.len()];
+                    let theta = &m.default_params.theta;
+                    let grads = crate::sens::provider::subject_eta_grad(&m, &s, theta, &eta);
+                    let grads: Vec<Vec<f64>> =
+                        grads.expect("a gradient").into_iter().map(|g| g.df_deta).collect();
+                    let first = first.get_or_insert_with(|| grads.clone());
+                    let moved = grads.iter().flatten().zip(first.iter().flatten());
+                    let moved = moved.fold(0.0, |w: f64, (a, b)| {
+                        let e = (a - b).abs();
+                        if e > w || e.is_nan() {
+                            e
+                        } else {
+                            w
+                        }
+                    });
+                    let e = [e[0], e[1], e[2], e[3], moved];
+                    let fine = e[0] < 1e-11 && e[1] < 1e-11 && e[2] < 1e-7 && e[3] < 1e-11;
+                    if !(fine && moved < 1e-11) {
+                        let of = format!("{} cpt oral {} {more:?}", shape.nc, shape.oral);
+                        bad.push(format!("{of}, next at {next}, from {}: {gap:e} {e:?}", at(0)));
+                    }
+                    worst.iter_mut().zip(e).for_each(|(w, e)| *w = if e > *w { e } else { *w });
+                    // nan-ok: listed above
+                }
+            }
+        }
+    }
+    eprintln!("worst value, plan, gradient, readout, shift {worst:?}; before, at, after {signs:?}");
+    assert!(signs.iter().all(|&n| n > 0) && early > 0, "one rounding only: {signs:?} {early}");
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// More breaks an ULP or the reader's `RESET_TIE_GAP` apart. A sample on the end of a steady
+/// state's earlier pulse, which rounds to above it, onto it and below it: the end was looked up
+/// inside the interval only, and so moved with the parameters on one side of the sample alone. And
+/// two resets at one time, each with a modeled infusion, whose ends tie with a fixed one's.
+///
+/// Mutations, each red here: either margin of that lookup dropped.
+#[test]
+fn a_pulse_end_and_two_resets_that_tie_up_to_rounding() {
+    let mut worst = [0.0f64; 4];
+    for shape in SHAPES {
+        let central = 1 + usize::from(shape.oral);
+        let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 2.5];
+        let row = |t: f64, evid: u8, cmt: usize, rate: f64| {
+            let (amt, ii, ss) = (100.0, 0.0, false);
+            Row { t, evid, amt, cmt, rate, ii, ss, p }
+        };
+        let mut check = |more: &[usize], rows: &[Row]| {
+            let used = used(shape, more);
+            let e = gaps(shape, &used, &model(shape, &used), rows);
+            let fine = e[0] < 1e-11 && e[1] < 1e-11 && e[2] < 1e-7 && e[3] < 5e-10;
+            assert!(fine, "{} cpt oral {} {more:?} {rows:?}: {e:?}", shape.nc, shape.oral);
+            worst.iter_mut().zip(e).for_each(|(w, e)| *w = w.max(e)); // nan-ok: a NaN fails above
+        };
+        // 1.8 h every 1.2 h, 0.3 h late: the earlier pulse ends 0.9 h after the record.
+        for start in [30, 40, 152] {
+            let at = |tenths: i32| f64::from(start + tenths) / 10.0;
+            let mut rows = [
+                Row { amt: 90.0, ii: 1.2, ss: true, ..row(at(0), 1, 1, 50.0) },
+                row(at(9), 0, 1, 0.0),
+                row(at(28), 0, 1, 0.0),
+                row(at(50), 0, 1, 0.0),
+            ];
+            rows.iter_mut().for_each(|r| r.p[LAG] = 0.3);
+            check(&[F, LAG], &rows);
+        }
+        check(
+            &[D],
+            &[
+                row(0.0, 1, central, 0.0),
+                row(5.0, 4, central, -2.0),
+                row(5.0, 4, central, -2.0),
+                row(5.0, 1, central, 40.0),
+                row(6.0, 0, 1, 0.0),
+                row(8.25, 0, 1, 0.0),
+            ],
+        );
+    }
+    eprintln!("worst value, plan, gradient, readout {worst:?}");
+}
+
 /// Two compartments whose modes nearly coincide: the discriminant as `s² − 4d` left the gradient
 /// 1e-3 to 1.8 off here. And three compartments with roots as close.
 #[test]
