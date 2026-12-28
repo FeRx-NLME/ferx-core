@@ -860,9 +860,7 @@ fn a_moving_break_on_a_record_has_a_one_sided_derivative() {
                 let twice = vec![row(end, 1, rate), row(end + 12, 0, 0.0)];
                 cases.push(("no reset, dose", twice.clone()));
                 cases.push(("no reset, record, dose", [vec![row(end, 2, 0.0)], twice].concat()));
-                // A pulse as long as its interval, with `F` alone: the next commit.
-                let trains = if more == [F] { &[1.2][..] } else { &[1.2, 0.9 + p[LAG], 0.9] };
-                for &ii in trains {
+                for ii in [1.2, 0.9 + p[LAG], 0.9, (0.9 + p[LAG]) / 2.0] {
                     let train = Row { ii, ss: true, ..row(20, 1, rate) };
                     cases.push(("train first", vec![train]));
                     cases.push(("trough, train", vec![row(end, 0, 0.0), row(20, 0, 0.0), train]));
@@ -1141,5 +1139,23 @@ fn a_walked_infusion_runs_through_two_ends_at_one_instant() {
         ];
         let e = gaps(shape, &used, &m, &rows);
         assert!(e[0] < 1e-10 && e[1] < 1e-10 && e[2] < 1e-7, "{} cpt: {e:?}", shape.nc);
+    }
+}
+
+/// A steady-state pulse whose end comes out one rounding step before the dose's record (0.3 + 0.9
+/// against twice 0.6, at 4 h) while the installed state counts it as running: neither the state
+/// nor a break of the walk has the end's derivative, unless the record crosses it.
+#[test]
+fn a_pulse_end_rounded_to_before_its_record_is_crossed() {
+    for shape in SHAPES {
+        let used = used(shape, &[F, LAG]);
+        let m = model(shape, &used);
+        let p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.3, 0.0];
+        for t in [1.0, 2.0, 4.0, 8.0] {
+            let dose = Row { t, evid: 1, amt: 90.0, cmt: 1, rate: 100.0, ii: 0.6, ss: true, p };
+            let see = |after| Row { t: t + after, evid: 0, ..dose };
+            let gap = one_sided_gap(shape, &used, &m, &[dose, see(0.1), see(2.2)]);
+            assert!(gap < 1e-7, "{} cpt oral {} at {t}: {gap:e}", shape.nc, shape.oral);
+        }
     }
 }

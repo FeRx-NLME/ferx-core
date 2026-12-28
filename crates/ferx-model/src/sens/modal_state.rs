@@ -507,8 +507,14 @@ impl<T: PkNum> ModalStates<T> {
             Pulse::Bolus(amt) => amt * train(lam),
             Pulse::Infusion(r, dur) if fed => {
                 // The constant input, less a step of the flux at every start and plus one at
-                // every end.
-                let end = t - dur + T::from_f64(running_pulses(dur, ii, t) * ii);
+                // every end. A pulse as long as its interval has ended where the next one starts,
+                // as in `mode_infusion_ss`: one more counted as running gives the same value and
+                // the slope from before that end.
+                let running = match dur.br_cmp_c(BranchCmp::Gt, ii) {
+                    true => running_pulses(dur, ii, t),
+                    false => f64::from(t.br_cmp(BranchCmp::Le, dur)),
+                };
+                let end = t - dur + T::from_f64(running * ii);
                 mode_infusion_ss(lam, r, dur, ii, t)
                     + r * (bateman_ss(lam, ka, end, ii) - bateman_ss(lam, ka, t, ii))
             }

@@ -390,6 +390,8 @@ fn collect_breaks<T: PkNum>(
                 hi.unwrap_or(f64::INFINITY),
             )
             .into_iter()
+            // One that ends on the record itself is crossed there (`cross_pulse_end_at_record`).
+            .filter(|&(v, _)| v > d.time)
             .map(|(v, e)| (v, e, BrkKind::Residual(k))),
         );
     }
@@ -917,6 +919,51 @@ fn pulse_g<T: PkNum>(d: &DoseEvent, inf: Option<(T, T)>, pk: &PkDual<T>) -> Puls
     }
 }
 
+/// The steady state `state` of the infusion `pulse` of `d`, just installed at its record, past the
+/// end of an earlier pulse that falls on that record exactly (`D = 24` h every 12 h).
+///
+/// The installed state has that pulse running up to the record, so nothing in it moves with the
+/// pulse's end; the walk has no break for an end that is not after the record. Between them the
+/// end's own derivative was lost: right values, and a `∂f/∂D` of any size and sign. The end lies
+/// `δ` from the record, 0 with a live jet (or a rounding step, to either side: a pulse whose end
+/// comes out just before the record while the state counts it as running is crossed here too): the pulse infuses for `δ` more, and
+/// the state then goes back to the record's own instant without it.
+fn cross_pulse_end_at_record<T: PkNum>(
+    states: &mut ModalStates<T>, state: Option<At<T>>, d: &DoseEvent, (lag_v, lag): (f64, T),
+    pulse: &Pulse<T>, pk: &PkDual<T>, topology: &PkTopology,
+) -> Option<At<T>> {
+    let (&Pulse::Infusion(rate, dur), Some(ch)) = (pulse, topology.dose_channel(d.cmt_raw()))
+    else {
+        return state;
+    };
+    if state.is_none() {
+        return state;
+    }
+    // Pulse `j` counts back from the first one before the dose's own. The walk carries `0..n` on
+    // past the record. Which is running at it is `mode_infusion_ss`'s count, less the dose's own
+    // pulse where that one arrives here. Plain values: at a tie the recorded comparisons behind
+    // both counts, and the order of the walk's breaks, hold only at that tie.
+    let (first_v, n) = crate::dosing::ss_residual_infusions_g(d, lag_v, d.duration);
+    let seeded = crate::dosing::ss_seeded_at_record(d, lag_v);
+    let phase = if seeded { crate::dosing::ss_seed_phase(d, lag_v) } else { 0.0 };
+    let running = if d.duration > d.ii {
+        ((d.duration - phase) / d.ii).floor() + 1.0
+    } else {
+        f64::from(phase <= d.duration)
+    };
+    let earlier = running - f64::from(!seeded);
+    let on_record = |j: usize| (j as f64) < earlier && d.time + first_v - j as f64 * d.ii <= d.time;
+    let Some(j) = [n.saturating_sub(1), n].into_iter().find(|&j| on_record(j)) else {
+        return state;
+    };
+    let (first, _) = crate::dosing::ss_residual_infusions_g(d, lag, dur);
+    let delta = first - T::from_f64(j as f64 * d.ii);
+    let mut rates = [None; 4];
+    add_rate(&mut rates, ch, rate);
+    let state = states.flow(state, delta, pk, &rates);
+    states.flow(state, T::from_f64(0.0) - delta, pk, &[None; 4])
+}
+
 /// How long the newest pulse has been in at a lagged steady-state record: `II − lag`, carrying
 /// the lag's derivatives, and past `lag ≥ II` the instant after the pulse, which moves with
 /// nothing (`dosing::ss_seed_phase`). One gate, here: it is also what drops the derivative
@@ -1353,7 +1400,17 @@ pub(crate) fn event_walk_g<T: PkNum>(
                         dose_lag_dual.get(ev.orig_idx).copied().unwrap_or_else(|| T::from_f64(lag));
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let (pk, phase) = (&pk_at_dose[ev.orig_idx], seed_phase_g(d.ii, lag_dual));
-                    state = states.steady(pk, d.cmt_idx(), &pulse_g(d, inf, pk), d.ii, phase);
+                    let pulse = pulse_g(d, inf, pk);
+                    state = states.steady(pk, d.cmt_idx(), &pulse, d.ii, phase);
+                    state = cross_pulse_end_at_record(
+                        &mut states,
+                        state,
+                        d,
+                        (lag, lag_dual),
+                        &pulse,
+                        pk,
+                        topology,
+                    );
                     on_record = true;
                 }
             }
@@ -1415,6 +1472,16 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let (pulse, now) = (pulse_g(d, inf, &dose_pk), T::from_f64(0.0));
                     state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, now);
+                    let lag = (lag, T::from_f64(lag));
+                    state = cross_pulse_end_at_record(
+                        &mut states,
+                        state,
+                        d,
+                        lag,
+                        &pulse,
+                        &dose_pk,
+                        topology,
+                    );
                     // The state is the arrival's, which is the record's own time unless a lag of
                     // 0 moves.
                     on_record = dose_lag_dual.is_empty();

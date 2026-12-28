@@ -7137,6 +7137,33 @@ fn near_tie_cells() -> Vec<NearTie> {
         rate("a pulse ends after the dose, then just after it", 24.4, 24.0 + 1e-10, true),
         // The pulse still running at the last sample (11.9 h) stops at 11.95 h, then at 11 h.
         rate("a pulse ends past the last sample, then before it", 23.95, 23.0, false),
+        // An earlier pulse ends on the dose's own record: exactly, and as far above it as rounds
+        // onto the record at 1000 h. At 12 h the pulses do not overlap.
+        rate("a pulse ends after the dose, then on it", 24.4, 24.0, false),
+        rate("a pulse ends on the dose, then before it", 24.0, 23.6, false),
+        rate("a pulse as long as the interval", 12.4, 12.0, false),
+        NearTie {
+            doses: vec![DoseEvent::modeled(1000.0, 100.0, 1, true, 12.0, RateMode::ModeledRate)],
+            obs: obs().iter().map(|t| 1000.0 + t).collect(),
+            ..rate("a pulse ends a rounding step after a late dose", 24.4, 24.0 + 4e-14, false)
+        },
+        // Lagged, the earlier pulse of 11.5 h ends on the record at a lag of 0.5 h.
+        NearTie {
+            doses: vec![DoseEvent::new(0.0, 115.0, 1, 10.0, true, 12.0)],
+            obs: vec![0.2, 1.0, 4.0, 8.0, 11.0],
+            recorded: 0.7,
+            met: 0.5,
+            same_order: false,
+            ..lag("a lagged pulse ends on the record", vec![], 1, 4.0)
+        },
+        NearTie {
+            doses: vec![DoseEvent::new(1000.0, 115.0, 1, 10.0, true, 12.0)],
+            obs: vec![1000.2, 1001.0, 1004.0, 1008.0, 1011.0],
+            recorded: 0.7,
+            met: 0.5 + 4e-14,
+            same_order: false,
+            ..lag("a lagged pulse ends a rounding step after a late record", vec![], 1, 4.0)
+        },
         // The pulse's end and a fixed bolus: with no lag the bolus is a break of its own.
         NearTie {
             doses: ss().into_iter().chain([bolus(9.0)]).collect(),
@@ -7229,6 +7256,10 @@ fn near_tie_cells() -> Vec<NearTie> {
 /// cell); the reach of `ResetGate::at_segment_indexed` back to `EVENT_MATCH_TOL` (the
 /// steady-state record cell); the first pulse end past the last event left out of the guards
 /// (the last-sample cell).
+///
+/// The cells whose pulse ends on the dose's own record are also the test of that pulse's end:
+/// without `cross_pulse_end_at_record` the closed form's `∂f/∂η` is off by 1.5, with the ODE's
+/// `ss_state_at_phase_g` counting it as running the lagged twin's by 0.15.
 #[test]
 fn a_plan_recorded_at_a_near_tie_is_right_where_it_serves() {
     for ode in [false, true] {

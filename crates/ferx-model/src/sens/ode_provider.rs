@@ -2479,7 +2479,9 @@ fn ss_state_at_phase_g<T: crate::sens::num::vm::VmNum>(
             rhs_active_s(us, ps, t, tf(0.0), du);
         };
         flow(&mut u, &rhs_active, active_v, &pj_bare);
-        if phase_v.br_cmp(Le, t_inf_v) {
+        // A window that ends exactly at `phase` has ended: the walk carries no rate on for it
+        // (`dosing::ss_residual_infusions_g` is strict), so its end is crossed here.
+        if phase_v.br_cmp(Lt, t_inf_v) {
             // Still inside the active window at `phase`: extend along the SAME (active)
             // flow by the remaining dual part of `phase` itself.
             let dt = phase - phase_v;
