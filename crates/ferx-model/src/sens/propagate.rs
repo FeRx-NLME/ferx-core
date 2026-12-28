@@ -1402,6 +1402,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
         }
         if ev.kind == EventKind::Reset {
             state = None;
+            // A dose at this time finds no interval in between that would set it anew (#3760).
+            edge = None;
             cur_t = ev.time;
             reset_floor = ev.time;
             dosed = false;
