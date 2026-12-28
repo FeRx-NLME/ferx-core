@@ -328,7 +328,7 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
     }
     fn pow(self, e: Self) -> Self {
         // A constant exponent is the power rule (`0ⁿ` a constant at a zero base, as the
-        // other duals have it); otherwise `exp(e · ln a)`.
+        // other duals have it); otherwise `exp(e · ln a)`'s.
         if e.zero_jet() {
             let (a, n) = (self.c[0], e.c[0]);
             if a == 0.0 {
@@ -343,7 +343,8 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
             }
             return self.compose(&d[..=ORD]);
         }
-        (e * self.ln()).exp()
+        // Its derivatives, on the value `f64` takes.
+        (e * self.ln()).compose(&[self.c[0].ppowf(e.c[0]); MAX_ORD + 1][..=ORD])
     }
     fn abs(self) -> Self {
         if self.c[0] >= 0.0 {

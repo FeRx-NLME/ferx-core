@@ -430,8 +430,8 @@ fn a_clamp_on_a_state_is_served() {
 /// `live_code` indexed past the code. Served and equal to reconverged FD, for a condition on the
 /// clock in either spelling and on a state (a moving switch). The integrator does not stop at a
 /// time the right-hand side tests, so across it the objective is rough at the scale of the
-/// tolerance: the FD of a clock cell takes a tighter solve and a wider step (at 1e-10 and 1e-3
-/// the gap is 2e-3, the same as for `kel = (if (T > 24.0) 1.3 else 1.0)*CL/V`).
+/// tolerance: a clock's cell is held against the differences of the same subject with an empty
+/// dose at that time, where the solver stops.
 /// Mutation: drop the `vars.clear()` for recording types in `OdeRhsProgram::eval_rhs_g` -> the
 /// fit warns `W_PLAN_FD_FALLBACK`.
 #[test]
@@ -482,23 +482,25 @@ fn a_variable_assigned_only_inside_an_if_is_served() {
         if !oracle.contains(&(cond, method)) {
             continue;
         }
-        let ((rtol, atol), h, bound) = if cond.starts_with("central") {
-            // Measured 3.2e-7.
-            ((1e-10, 1e-12), 1e-3, 2e-6)
-        } else {
-            // Measured 2.1e-5.
-            ((1e-12, 1e-14), 1e-2, 1e-4)
-        };
-        let model = with_tol(model, rtol, atol);
-        let s = subject(&model, doses, &times, &[0.1, -0.05]);
+        let model = with_tol(model, 1e-10, 1e-12);
+        let s = subject(&model, doses.clone(), &times, &[0.1, -0.05]);
         let params = moved_params(&model);
         let x = pack_params(&params);
         let eta = ebe_for(&model, &s, &params, 1e-12, true);
         let adj = subject_adjoint_packed_gradient(&model, &s, &params, &x, eta.as_slice(), true)
             .expect("in adjoint scope");
-        let worst = fd_gap(&model, &s, &params, &adj, true, h);
+        let mut smooth = s.clone();
+        if !cond.starts_with("central") {
+            // An empty dose stops the solver at the jump.
+            let mut stops = doses;
+            stops.insert(2, DoseEvent::new(24.0, 0.0, 1, 0.0, false, 0.0));
+            smooth = subject(&model, stops, &times, &[0.1, -0.05]);
+            smooth.observations = s.observations.clone();
+        }
+        // Measured 3.2e-7 on the state's condition, 1.5e-7 on the clock's.
+        let worst = fd_gap(&model, &smooth, &params, &adj, true, 1e-3);
         eprintln!("{cond} {method}: worst relative difference {worst:.2e}");
-        assert!(worst < bound, "{cond} {method}: worst relative difference {worst:.2e}");
+        assert!(worst < 2e-6, "{cond} {method}: worst relative difference {worst:.2e}");
     }
 }
 

@@ -1138,8 +1138,8 @@ impl<'a> Lower<'a> {
     /// the forward dual's `pow`: a constant exponent (no tangent) is `powf` lifted with
     /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)` (the constant `powf(a,
     /// n)` at `a = 0`, except `n = 1`, which stays the lifted `a`: `x¹` is `x`, #3158);
-    /// otherwise `exp(e · ln a)`, except at `a = 0`, where it is that same constant-exponent
-    /// arm (#3194).
+    /// otherwise the derivatives of `exp(e · ln a)` on `powf`'s value, except at `a = 0`, where it is
+    /// that same constant-exponent arm (#3194).
     ///
     /// Every arm is computed and the selects keep one, so an arm a select discards runs on
     /// a safe operand (`1`) instead: the kept arm's values are unchanged, and the discarded
@@ -1199,7 +1199,11 @@ impl<'a> Lower<'a> {
         let a_g = self.select(keep, &ones, a);
         let l = self.ln(&a_g);
         let el = self.mul(e, &l);
-        let general = self.exp(&el);
+        // Its value is the power `f64` takes, bit for bit, and only the derivatives are the
+        // product's: a search compares values of either kind. The pair pass reads no value, and
+        // needs the product's adjoint on the way to it.
+        let general =
+            if self.rels.is_some() { self.exp(&el) } else { self.unary(&el, pv, pv, Some(pv)) };
         self.select(keep, &const_exp, &general)
     }
 
