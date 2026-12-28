@@ -38,6 +38,9 @@ pub mod linear;
 pub mod modes;
 #[path = "kernel_jit_loop.rs"]
 pub mod ode_loop;
+#[path = "kernel_jit_own.rs"]
+pub mod own;
+use own::GapCall;
 #[cfg(test)]
 #[path = "kernel_jit_plan_tests.rs"]
 mod plan_tests;
@@ -4412,6 +4415,10 @@ pub enum Sweep {
     /// two seeds: the kernels run both reverses on one forward (`ir::join_reverses`,
     /// [`Plan::reverse_gradient_from`]).
     Gradient,
+    /// The plain reverse of the values off a first-order forward with, from its adjoints and the
+    /// forward's tangents, `Σ ȳ·∂²y` along every pair of them (`ir::pairs_reverse`,
+    /// [`Plan::curvature_of`]).
+    Pairs,
     /// The forward at a base layout and, per seed, its tangent along that seed's input
     /// tangents (#2980): the kernel runs its primal once per call and its tangent once per
     /// seed (`ir::tangent_rows`), each seed's tangents in its own buffer laid out like the
@@ -4425,6 +4432,8 @@ pub enum Sweep {
     /// [`Sweep::Forward`] keeping what its reverse reads of it, in the reverse kernels' calling
     /// convention with the tape as the adjoint buffer (`ir::taped`).
     Taped,
+    /// [`Sweep::Taped`] for [`Sweep::Pairs`] alone.
+    TapedPairs,
     /// The reverse from the tape of a forward at the given layout, whose leading lanes the
     /// kernel's own are; the tape is passed as the value buffer.
     FromTape(Back, Layout),
@@ -4441,6 +4450,7 @@ pub enum Back {
     TangentReverse,
     Curvature,
     Gradient,
+    Pairs,
 }
 
 impl Sweep {
@@ -4456,6 +4466,7 @@ impl Sweep {
             Sweep::TangentReverse => Back::TangentReverse,
             Sweep::Curvature => Back::Curvature,
             Sweep::Gradient => Back::Gradient,
+            Sweep::Pairs => Back::Pairs,
             _ => return None,
         };
         Some(Sweep::FromTape(back, hi))
@@ -4466,12 +4477,13 @@ impl Sweep {
     /// work, does it keep a tape besides.
     fn of_chunk(self, layout: Layout) -> Sweep {
         match self {
-            Sweep::Taped if layout.lanes() > 1 => Sweep::Forward,
+            Sweep::Taped | Sweep::TapedPairs if layout.lanes() > 1 => Sweep::Forward,
             Sweep::FromTape(back, hi) if hi.lanes() > 1 => match back {
                 Back::Reverse => Sweep::Reverse,
                 Back::TangentReverse => Sweep::TangentReverse,
                 Back::Curvature => Sweep::Curvature,
                 Back::Gradient => Sweep::Gradient,
+                Back::Pairs => Sweep::Pairs,
             },
             s => s,
         }
@@ -4503,10 +4515,15 @@ pub struct ChunkProgram {
     n_regs: usize,
     spec: Vec<(DirMask, u16)>,
     n_in: usize,
+    /// The first of its inputs, all but the call's own: a loop body's variables, whose numbers
+    /// each of its runs has anew. Every input of a chunk.
+    n_vars: usize,
     /// Per layout, sweep and — at the contracted layout — direction order ([`Plan::th_rank`]).
     compiled: Mutex<HashMap<(Layout, Sweep, Option<Rank>), Option<Arc<Tiered>>>>,
     /// This program cut to a subset of its outputs ([`Self::restrict`]), per subset.
     restricted: Mutex<HashMap<Vec<usize>, Option<Arc<Restricted>>>>,
+    /// Its parts, each over its own inputs' directions ([`own`]).
+    parts: OnceLock<Option<Vec<own::Part>>>,
 }
 
 /// A chunk program cut to the outputs one seed set reads: only the instructions in those
@@ -4628,8 +4645,10 @@ impl ChunkProgram {
                 n_regs: self.n_regs,
                 spec: self.spec.clone(),
                 n_in: self.n_in,
+                n_vars: self.n_vars,
                 compiled: Mutex::new(HashMap::new()),
                 restricted: Mutex::new(HashMap::new()),
+                parts: OnceLock::new(),
             }),
             used,
         })
@@ -4692,6 +4711,7 @@ impl ChunkProgram {
                 let first = forward(layout);
                 return self.curved(layout, s, code, &first).map(|(g, _, e)| (g, e));
             }
+            Back::Pairs => self.paired(layout, code)?,
         };
         Some((g, None))
     }
@@ -4706,7 +4726,10 @@ impl ChunkProgram {
         let rows = matches!(sweep, Sweep::TapedRows | Sweep::FromTapeRows);
         let hi = if let Sweep::FromTape(_, hi) = sweep { hi } else { layout };
         let f = self.forward_ir(hi, code, rank);
-        let mut keys = vec![(hi, if rows { Sweep::TapedRows } else { Sweep::Taped })];
+        // A forward kept for pairs alone.
+        let pairs = matches!(sweep, Sweep::TapedPairs | Sweep::FromTape(Back::Pairs, _));
+        let taped = if pairs { Sweep::TapedPairs } else { Sweep::Taped };
+        let mut keys = vec![(hi, if rows { Sweep::TapedRows } else { taped })];
         // What the forward keeps its values for, and `sweep`'s own reverse; a rows kernel's table
         // split.
         let (mut readers, mut entries) = (Vec::new(), vec![None]);
@@ -4721,14 +4744,15 @@ impl ChunkProgram {
             let n = hi.n as usize;
             let first = Layout { m: 0, ..hi };
             let mut backs = match (hi.tan, hi.th || hi.wide) {
+                _ if pairs => vec![(Back::Pairs, hi)],
                 (0, false) if n > 0 && first.lanes() == 1 + n => vec![(Back::Gradient, first)],
                 (0, _) => vec![],
                 _ => vec![(Back::TangentReverse, hi)],
             };
-            if hi != first || backs.is_empty() || hi.tan > 0 {
+            if !pairs && (hi != first || backs.is_empty() || hi.tan > 0) {
                 backs.insert(0, (Back::Reverse, hi));
             }
-            if n > 0 && !hi.wide {
+            if n > 0 && !hi.wide && !pairs {
                 backs.push((Back::Reverse, Layout::F64));
             }
             let keep = backs.len();
@@ -4792,6 +4816,31 @@ impl ChunkProgram {
         Some((f, prefix, Some(entries)))
     }
 
+    /// The results of the chunk, its guard's included.
+    fn n_out(&self) -> usize {
+        self.code.iter().filter(|f| matches!(f, Flat::Deriv { .. })).count()
+    }
+
+    /// The [`Sweep::Pairs`] reverse of `code`: `None` off a first-order layout.
+    fn paired(&self, layout: Layout, code: &[Flat]) -> Option<Func> {
+        let n = layout.n as usize;
+        if n == 0 || layout.lanes() != 1 + n {
+            return None;
+        }
+        let spec = self.spec_at(layout, None);
+        let known = chunk_known(layout, &spec);
+        let f = ir::pairs_reverse(
+            code,
+            self.n_regs,
+            layout,
+            &known,
+            |i| i >= self.n_vars,
+            |i| (0..n).all(|k| !self.spec[i].0.has(k)),
+            self.n_out(),
+        );
+        Some(fold_with(&f, &known))
+    }
+
     /// The kernel over `layout` for `sweep` (built on first use); at the contracted layout in
     /// η's own order.
     fn get(&self, layout: Layout, sweep: Sweep) -> Option<Arc<Tiered>> {
@@ -4833,7 +4882,11 @@ impl ChunkProgram {
         };
         if matches!(
             sweep,
-            Sweep::Taped | Sweep::FromTape(..) | Sweep::TapedRows | Sweep::FromTapeRows
+            Sweep::Taped
+                | Sweep::TapedPairs
+                | Sweep::FromTape(..)
+                | Sweep::TapedRows
+                | Sweep::FromTapeRows
         ) {
             for ((lay, s), k) in
                 self.taped(layout, sweep, code, rank.as_ref()).into_iter().flatten()
@@ -4889,6 +4942,11 @@ impl ChunkProgram {
                 .curved(layout, sweep, code, &f)
                 .map(|(f, p, e)| (settled(f, p), e))
                 .map(|((f, p), e)| Tiered::build(f, layout, self.n_in, true, p, e, [0; 2]));
+            c.insert(key.clone(), k.clone());
+            return k;
+        }
+        if sweep == Sweep::Pairs {
+            let k = self.paired(layout, code).map(|f| Tiered::new(f, layout, self.n_in, true, 0));
             c.insert(key.clone(), k.clone());
             return k;
         }
@@ -5157,6 +5215,8 @@ pub struct Plan {
     resolved: [OnceLock<Resolved>; RESOLVED_SLOTS],
     /// The contracted layout's direction order ([`Plan::th_rank`]), formed on first use.
     th_rank: OnceLock<Rank>,
+    /// Its calls in pieces ([`Plan::pieces`]), formed on first use; `None`: one has none.
+    pieces: OnceLock<Option<own::Pieces>>,
     /// The solver override an ODE plan was recorded under (`None` for a plan with no ODE
     /// segment): another phase of the fit (tighter tolerances, another method) must not run it.
     ode_override: Option<Option<crate::ode::solver::OdeSolverOverride>>,
@@ -5195,7 +5255,8 @@ pub fn chunk_cache() -> &'static Mutex<ChunkCache> {
 /// ([`chunk_cache`]); returns the program and where in the recording's literal pool each of
 /// this chunk's literals is.
 pub fn build_chunk(
-    body: &[Flat], ins: &[u32], outs: &[u32], spec: Vec<(DirMask, u16)>, cache: &mut ChunkCache,
+    body: &[Flat], ins: &[u32], n_vars: usize, outs: &[u32], spec: Vec<(DirMask, u16)>,
+    cache: &mut ChunkCache,
 ) -> (Arc<ChunkProgram>, Vec<u32>) {
     let mut local: HashMap<u32, u32, FxBuild> = HashMap::default();
     for (i, &r) in ins.iter().enumerate() {
@@ -5227,13 +5288,14 @@ pub fn build_chunk(
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = Fx::default();
-        spec.hash(&mut h);
+        (&spec, n_vars).hash(&mut h);
         code.hash(&mut h);
         h.finish()
     };
     let hit = cache.get(&key).and_then(|v| {
         v.iter().filter_map(std::sync::Weak::upgrade).find(|p| {
             p.spec == spec
+                && p.n_vars == n_vars
                 && p.code.len() == code.len()
                 && p.code.iter().zip(&code).all(|(a, b)| a.same(b))
         })
@@ -5253,8 +5315,10 @@ pub fn build_chunk(
                 n_regs: next as usize,
                 spec,
                 n_in: ins.len(),
+                n_vars,
                 compiled: Mutex::new(HashMap::new()),
                 restricted: Mutex::new(HashMap::new()),
+                parts: OnceLock::new(),
             });
             let bucket = cache.entry(key).or_default();
             bucket.retain(|w| w.strong_count() > 0);
@@ -5725,6 +5789,7 @@ impl Recording {
             guard: p.guard,
             resolved: Default::default(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             ode_override: self.ode.then(crate::ode::solver::current_ode_override),
             declined: self.declined,
             serial: next_serial(),
@@ -5978,7 +6043,7 @@ impl Recording {
             let spec: Vec<(DirMask, u16)> =
                 ins.iter().map(|&r| (masks[r as usize].clone(), eta_of[r as usize])).collect();
             let body: Vec<Flat> = body.into_iter().copied().collect();
-            let (prog, lits) = build_chunk(&body, &ins, &outs, spec, &mut cache);
+            let (prog, lits) = build_chunk(&body, &ins, ins.len(), &outs, spec, &mut cache);
             src.push(lits.into_boxed_slice());
             let mut idx: Vec<u32> = ins.iter().map(|&r| slot[r as usize]).collect();
             if idx.contains(&NONE) {
@@ -6021,6 +6086,7 @@ impl Recording {
             guard,
             resolved: Default::default(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             ode_override: None,
             declined: 0,
             serial: next_serial(),
@@ -6369,12 +6435,18 @@ pub struct RowsFwd {
     logs: Vec<Vec<CallLog>>,
     /// Its linear calls' exponentials, each base lane's tangents along every seed beside it.
     lin: linear::Store,
+    /// Of a forward composed of its calls' pieces: their runs, in place of `logs` and `lin`.
+    own: Option<own::Runs>,
 }
 
 impl RowsFwd {
     /// The directions it carries.
     pub fn seeds(&self) -> usize {
         self.seeds
+    }
+    /// Whether it is composed of its calls' runs along their own inputs (`own`).
+    pub fn composed(&self) -> bool {
+        self.own.is_some()
     }
 }
 
@@ -6391,6 +6463,8 @@ pub struct Fwd {
     lin: linear::Store,
     /// Every chunk call's tape, in order ([`Sweep::Taped`]).
     tape: Vec<f64>,
+    /// What its tapes are kept for; `None` where it has none (an exact plan's).
+    kept: Option<Sweep>,
 }
 
 impl Fwd {
@@ -6769,7 +6843,7 @@ impl Plan {
         }
         #[cfg(any(test, feature = "test-support"))]
         ADOPTS.with(|c| c.set(c.get() + 1));
-        Some(Fwd { plan: me, layout, buf, logs, lin, tape: Vec::new() })
+        Some(Fwd { plan: me, layout, buf, logs, lin, tape: Vec::new(), kept: None })
     }
 
     /// The forward over any `layout`: η's and θ's lanes from `u` and `params` (laid out at
@@ -6779,7 +6853,19 @@ impl Plan {
     pub fn forward_layout(
         &self, layout: Layout, u: &[f64], params: &[f64], du: &mut [f64],
     ) -> Option<Fwd> {
-        let f = self.forward_kept(layout, u, params)?;
+        self.forward_layout_for(Sweep::Taped, layout, u, params, du)
+    }
+
+    /// The first-order forward [`Self::curvature_of`] reads; `du` as [`Self::forward_layout`]'s.
+    pub fn forward_pairs(&self, u: &[f64], params: &[f64], du: &mut [f64]) -> Option<Fwd> {
+        let layout = Layout { n: self.n_eta as u16, ..Layout::F64 };
+        self.forward_layout_for(Sweep::TapedPairs, layout, u, params, du)
+    }
+
+    fn forward_layout_for(
+        &self, sweep: Sweep, layout: Layout, u: &[f64], params: &[f64], du: &mut [f64],
+    ) -> Option<Fwd> {
+        let f = self.forward_for(sweep, layout, u, params)?;
         let l = layout.lanes();
         for i in 0..self.outs.len() {
             du[i * l..(i + 1) * l].copy_from_slice(self.kept_out(&f, i));
@@ -6799,10 +6885,19 @@ impl Plan {
     pub fn forward_rows(
         &self, layout: Layout, u: &[f64], params: &[f64], tu: &[f64], seeds: usize,
     ) -> Option<RowsFwd> {
+        self.forward_rows_from(layout, u, params, tu, seeds, &mut Default::default())
+    }
+
+    /// [`Self::forward_rows`] with the method selection an earlier call of the subject left.
+    fn forward_rows_from(
+        &self, layout: Layout, u: &[f64], params: &[f64], tu: &[f64], seeds: usize,
+        auto: &mut crate::ode::solver::OdeAutoSwitchState,
+    ) -> Option<RowsFwd> {
         if layout.tan != 0 {
             return None;
         }
-        let fns = self.fns(layout, Sweep::TangentRows)?;
+        let pieces = self.pieces(layout);
+        let fns = if pieces.is_none() { Some(self.fns(layout, Sweep::TangentRows)?) } else { None };
         let l = layout.lanes();
         let stride = self.n_slots * l;
         let n_in = (self.n_eta + self.n_theta) * l;
@@ -6815,10 +6910,20 @@ impl Plan {
         }
         let mut logs: Vec<Vec<CallLog>> = (0..seeds).map(|_| Vec::new()).collect();
         let mut lin = linear::Store::default();
-        self.forward_rows_into(&fns, &mut buf, &mut tb, layout, seeds, &mut logs, &mut lin)?;
+        let mut own = None;
+        if let Some(p) = pieces {
+            own = Some(self.forward_composed(p, layout, seeds, &mut buf, &mut tb, auto)?);
+            #[cfg(any(test, feature = "test-support"))]
+            own::COMPOSED.with(|c| c.set(c.get() + 1));
+        }
+        if let Some(fns) = &fns {
+            let (b, t) = (&mut buf, &mut tb);
+            self.forward_rows_into(fns, b, t, layout, seeds, &mut logs, &mut lin, auto)?;
+        }
         #[cfg(any(test, feature = "test-support"))]
         note_rows(0);
-        Some(RowsFwd { plan: self as *const Plan as usize, layout, seeds, buf, tb, logs, lin })
+        let plan = self as *const Plan as usize;
+        Some(RowsFwd { plan, layout, seeds, buf, tb, logs, lin, own })
     }
 
     /// The rows forward at the contracted layout `to` (`th`, `n` directions, `2 + n` lanes)
@@ -6838,7 +6943,8 @@ impl Plan {
         let n = to.n as usize;
         let packed =
             Layout { n: to.n, m: (n * (n + 1) / 2) as u16, th: false, wide: false, tan: 0 };
-        if from.plan != self as *const Plan as usize
+        if from.own.is_some()
+            || from.plan != self as *const Plan as usize
             || from.layout != packed
             || to != (Layout { m: 1, th: true, wide: false, tan: 0, ..to })
             || v.len() != n * n
@@ -6874,6 +6980,7 @@ impl Plan {
         #[cfg(any(test, feature = "test-support"))]
         ROWS_PROJECTED.with(|k| k.set(k.get() + 1));
         Some(RowsFwd {
+            own: None,
             plan: from.plan,
             layout: to,
             seeds: from.seeds,
@@ -6912,8 +7019,9 @@ impl Plan {
     /// [`Self::reverse_rows`] reverses.
     pub fn rows_serve(&self, layout: Layout) -> bool {
         layout.tan == 0
-            && self.fns(layout, Sweep::TangentRows).is_some()
-            && self.fns(layout, Sweep::TangentReverseRows).is_some()
+            && (self.pieces(layout).is_some()
+                || self.fns(layout, Sweep::TangentRows).is_some()
+                    && self.fns(layout, Sweep::TangentReverseRows).is_some())
     }
 
     /// Output `o`'s lanes in a kept rows forward: its values, and seed `sd`'s tangents.
@@ -6945,9 +7053,11 @@ impl Plan {
             return false;
         }
         let layout = r.layout;
-        let Some(fns) = self.fns(layout, Sweep::TangentReverseRows) else {
+        let own = r.own.as_ref().and_then(|runs| Some((self.pieces(layout)?, runs)));
+        let fns = if own.is_none() { self.fns(layout, Sweep::TangentReverseRows) } else { None };
+        if own.is_none() && fns.is_none() {
             return false;
-        };
+        }
         let (l, seeds) = (layout.lanes(), r.seeds);
         let need = self.n_slots * l;
         // Shared `[values | adjoints]`, per seed `[values' tangents | adjoints' tangents]`.
@@ -6977,7 +7087,12 @@ impl Plan {
         let mut lin = linear::Back::default();
         // The doubled slot tables, built into one buffer call after call.
         let mut idx2: Vec<u32> = Vec::new();
-        for (c, k) in self.calls.iter().zip(fns.iter()).rev() {
+        if let Some((p, runs)) = own {
+            if !self.reverse_composed(p, runs, layout, seeds, &mut sh, &mut ts) {
+                return false;
+            }
+        }
+        for (c, k) in fns.iter().flat_map(|f| self.calls.iter().zip(f.iter()).rev()) {
             match (c, k) {
                 (Call::Chunk { idx, lits, prog, .. }, Kern::Chunk(k)) => {
                     // A chunk without a rows reverse (`ir::tangent_reverse_rows` declined it):
@@ -7070,7 +7185,15 @@ impl Plan {
                         return false;
                     };
                     let mut in_adj = vec![0.0; blocks * wi];
-                    if !ode_loop::run_loop_rev(spec, rk, log, blocks, &out_adj, &mut in_adj) {
+                    if !ode_loop::run_loop_rev(
+                        spec,
+                        rk,
+                        log,
+                        blocks,
+                        &out_adj,
+                        &mut in_adj,
+                        &mut [],
+                    ) {
                         return false;
                     }
                     for (j, &a) in args.iter().enumerate() {
@@ -7201,9 +7324,11 @@ impl Plan {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_rows_into(
         &self, fns: &[Kern], buf: &mut [f64], tb: &mut [f64], layout: Layout, seeds: usize,
         logs: &mut [Vec<CallLog>], lin: &mut linear::Store,
+        auto: &mut crate::ode::solver::OdeAutoSwitchState,
     ) -> Option<()> {
         if let Some(ov) = self.ode_override {
             if crate::ode::solver::current_ode_override() != ov {
@@ -7213,7 +7338,6 @@ impl Plan {
         let l = layout.lanes();
         self.lay_consts(buf, l);
         let stride = self.n_slots * l;
-        let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
         for (c, k) in self.calls.iter().zip(fns) {
             match (c, k) {
                 (Call::Chunk { idx, lits, guard, prog }, Kern::Chunk(k)) => {
@@ -7311,7 +7435,7 @@ impl Plan {
                     note_rows(2);
                     let mut log = ode_loop::Log::take();
                     if !ode_loop::run_loop_rows(
-                        spec, lk, l, &inputs, &tin, seeds, &mut out, &mut tout, &mut auto, &mut log,
+                        spec, lk, l, &inputs, &tin, seeds, &mut out, &mut tout, auto, &mut log,
                     ) {
                         return None;
                     }
@@ -7448,7 +7572,12 @@ impl Plan {
     /// one-hot), kept for reverse passes: `None` when a loop call fails. The guard is not
     /// judged here ([`Self::kept_guard`]).
     pub fn forward_kept(&self, layout: Layout, u: &[f64], params: &[f64]) -> Option<Fwd> {
-        let fwd = self.fns(layout, Sweep::Taped)?;
+        self.forward_for(Sweep::Taped, layout, u, params)
+    }
+
+    /// [`Self::forward_kept`], its tapes for `sweep` ([`Sweep::Taped`] or [`Sweep::TapedPairs`]).
+    fn forward_for(&self, sweep: Sweep, layout: Layout, u: &[f64], params: &[f64]) -> Option<Fwd> {
+        let fwd = self.fns(layout, sweep)?;
         let mut tape = take(tape_len(&fwd));
         let l = layout.lanes();
         let ins = (self.n_eta + self.n_theta) * l;
@@ -7460,7 +7589,8 @@ impl Plan {
         // still reads `0` ([`Self::kept_guard`]).
         match self.forward_logged(&fwd, &mut buf, layout, Some(&mut logs), &mut tape, &mut lin) {
             Some(_) => {
-                Some(Fwd { plan: self as *const Plan as usize, layout, buf, logs, lin, tape })
+                let plan = self as *const Plan as usize;
+                Some(Fwd { plan, layout, buf, logs, lin, tape, kept: Some(sweep) })
             }
             None => {
                 give(buf);
@@ -7617,6 +7747,7 @@ impl Plan {
             declined: 0,
             serial: next_serial(),
             th_rank: OnceLock::new(),
+            pieces: OnceLock::new(),
             subs: Mutex::new(Vec::new()),
             sub_of: Some(self.serial),
         })
@@ -7650,6 +7781,19 @@ impl Plan {
     ) -> bool {
         let first = Layout { m: 0, th: false, tan: 0, ..f.layout };
         self.sweep_back(f, first, Sweep::Curvature, 1, u_bar, p_bar, du_bar)
+    }
+
+    /// `Σ_j w_j·∂²y_j/∂η_k∂η_l` of the outputs `y`, `w` one number each, from a first-order
+    /// forward for them ([`Self::forward_pairs`]): the values' reverse and the pairs
+    /// ([`Sweep::Pairs`]). Symmetric, dense, row by row.
+    pub fn curvature_of(&self, f: &Fwd, w: &[f64]) -> Option<Vec<f64>> {
+        let (n, l) = (self.n_eta, f.layout.lanes());
+        let mut out = vec![0.0; n * n];
+        let mut seed = Buf::new(w.len() * l);
+        seed.iter_mut().step_by(l).zip(w).for_each(|(s, w)| *s = *w);
+        (f.plan == self as *const Plan as usize
+            && self.sweep_back_from(f, f.layout, Sweep::Pairs, 1, &mut out, &mut [], &seed))
+        .then_some(out)
     }
 
     /// [`Self::reverse_from`] of one seed at the first-order layout and
@@ -7698,7 +7842,9 @@ impl Plan {
         &self, f: &Fwd, layout: Layout, sweep: Sweep, seeds: usize, u_bar: &mut [f64],
         p_bar: &mut [f64], du_bar: &[f64],
     ) -> bool {
-        if !prefix_layout(layout, f.layout) {
+        // A tape is read by the sweeps it was kept for.
+        let made = if sweep == Sweep::Pairs { Sweep::TapedPairs } else { Sweep::Taped };
+        if !prefix_layout(layout, f.layout) || f.kept.is_some_and(|k| k != made) {
             return false;
         }
         // The reverse reads what the forward kept; a cut's chunks, which are not the forward's,
@@ -7720,9 +7866,12 @@ impl Plan {
         // (`fixed`) run their reverses inside this one.
         let mut a = ADJ.with(|c| std::mem::take(&mut *c.borrow_mut()));
         let ok = (|| {
+            // A pair sweep's triangle, in whole slots past the plan's.
+            let tri = if sweep == Sweep::Pairs { tri_slots(l) } else { 0 };
             a.clear();
-            a.resize(seeds * need, 0.0);
-            let adj = &mut a[..seeds * need];
+            a.resize(seeds * need + tri * l, 0.0);
+            let adj = &mut a[..seeds * need + tri * l];
+            let mut pairs = PairRows::default();
             let n_out = self.outs.len() * l;
             // By index: a plan without slots (no row, no effect) has blocks of length 0.
             for sd in 0..seeds {
@@ -7762,11 +7911,19 @@ impl Plan {
                             )
                         };
                     }
-                    (Call::Chunk { idx, lits, .. }, Kern::Chunk(k)) => {
+                    (Call::Chunk { prog, idx, lits, .. }, Kern::Chunk(k)) => {
+                        let mut idx = &idx[..];
+                        if sweep == Sweep::Pairs {
+                            pairs.take(l, buf, adj, &idx[prog.n_in..]);
+                            table.clear();
+                            table.extend_from_slice(&idx[..prog.n_in + prog.n_out()]);
+                            table.extend((0..tri).map(|t| (self.n_slots + t) as u32));
+                            idx = &table;
+                        }
                         debug_assert!(
                             buf.len() >= need
                                 && adj.len() >= seeds * need
-                                && idx.iter().all(|&s| (s as usize) < self.n_slots),
+                                && idx.iter().all(|&s| (s as usize) < self.n_slots + tri),
                             "a reverse chunk call needs `need` = {need} lanes in `buf` ({}) and \
                              {seeds} such blocks in `adj` ({})",
                             buf.len(),
@@ -7800,7 +7957,10 @@ impl Plan {
                         let sweeps = if sweep == Sweep::Gradient {
                             &gradient[..]
                         } else {
-                            same.resize(seeds, sweep);
+                            // A call's pairs are its inputs' tangents times its curvature's.
+                            let own = sweep == Sweep::Pairs;
+                            same.resize(seeds, if own { Sweep::Curvature } else { sweep });
+                            pairs.live |= own;
                             &same[..]
                         };
                         let from = call_run(outs, l).start;
@@ -7816,6 +7976,11 @@ impl Plan {
                         li -= 1;
                         let mut bars = Buf::new(0);
                         let ran = call_run(outs, l);
+                        if sweep == Sweep::Pairs && matches!(k, Kern::Loop(_)) {
+                            pairs.take(l, buf, adj, outs);
+                        }
+                        pairs.live |= sweep == Sweep::Pairs;
+                        let (adj, h) = adj.split_at_mut(seeds * need);
                         let out_adj = if seeds == 1 {
                             &adj[ran.clone()]
                         } else {
@@ -7839,12 +8004,15 @@ impl Plan {
                         };
                         let ok = match (spec, k, &f.logs[li]) {
                             (CallKind::Ode(spec), Kern::Loop(rk), CallLog::Ode(lg)) => {
-                                ode_loop::run_loop_rev(spec, rk, lg, seeds, out_adj, &mut in_adj)
+                                ode_loop::run_loop_rev(spec, rk, lg, seeds, out_adj, &mut in_adj, h)
                             }
                             _ if sweep == Sweep::Gradient => {
                                 let (o1, o2) = out_adj.split_at(out_adj.len() / 2);
                                 let (i1, i2) = in_adj.split_at_mut(args.len() * l);
                                 sub(Sweep::Reverse, 1, o1, i1) && sub(Sweep::Curvature, 1, o2, i2)
+                            }
+                            _ if sweep == Sweep::Pairs => {
+                                sub(Sweep::Curvature, 1, out_adj, &mut in_adj)
                             }
                             _ => sub(sweep, seeds, out_adj, &mut in_adj),
                         };
@@ -7862,6 +8030,12 @@ impl Plan {
                 }
             }
             let (ne, nt) = (self.n_eta * l, self.n_theta * l);
+            if sweep == Sweep::Pairs {
+                pairs.live = true;
+                pairs.take(l, buf, adj, &(0..self.n_eta as u32).collect::<Vec<_>>());
+                pairs.dense(l - 1, &adj[need..], u_bar);
+                return true;
+            }
             for sd in 0..seeds {
                 let blk = &adj[sd * need..];
                 for (x, y) in u_bar[sd * ne..(sd + 1) * ne].iter_mut().zip(&blk[..ne]) {
@@ -7875,6 +8049,58 @@ impl Plan {
         })();
         ADJ.with(|c| *c.borrow_mut() = a);
         ok
+    }
+}
+
+/// The slots of `l` lanes that hold a triangle over `l − 1` directions.
+fn tri_slots(l: usize) -> usize {
+    (l * (l - 1) / 2).div_ceil(l)
+}
+
+/// What a pair sweep ([`Sweep::Pairs`]) has per slot instead of in its triangle: the tangents of
+/// adjoints that calls other than chunks leave on their inputs' lanes. With `z` a slot, `ż_a` its
+/// tangents and `c_b` its adjoint's lanes, `Σ_z ż_a·c_b` is their part of the curvature, up to
+/// its transpose.
+#[derive(Default)]
+struct PairRows {
+    m: Vec<f64>,
+    /// Whether some slot may have such lanes.
+    live: bool,
+}
+
+impl PairRows {
+    /// Move the lanes of `slots` into the sum: before the call that made these slots is reversed,
+    /// which reads their values' adjoints alone.
+    fn take(&mut self, l: usize, buf: &[f64], adj: &mut [f64], slots: &[u32]) {
+        if !self.live {
+            return;
+        }
+        let n = l - 1;
+        self.m.resize(n * n, 0.0);
+        for &s in slots {
+            let c = &mut adj[s as usize * l + 1..][..n];
+            let z = &buf[s as usize * l + 1..][..n];
+            if c.iter().any(|&c| c != 0.0) {
+                for (m, &z) in self.m.chunks_exact_mut(n).zip(z).filter(|(_, &z)| z != 0.0) {
+                    m.iter_mut().zip(c.iter()).for_each(|(m, &c)| *m += z * c);
+                }
+                c.fill(0.0);
+            }
+        }
+    }
+
+    /// Add the symmetric whole, with the triangle `tri`, to `out`.
+    fn dense(&self, n: usize, tri: &[f64], out: &mut [f64]) {
+        for a in 0..n {
+            for b in 0..=a {
+                let m = self.m.get(a * n + b).map_or(0.0, |m| 0.5 * (m + self.m[b * n + a]));
+                let h = tri[a * (a + 1) / 2 + b] + m;
+                out[a * n + b] += h;
+                if a != b {
+                    out[b * n + a] += h;
+                }
+            }
+        }
     }
 }
 

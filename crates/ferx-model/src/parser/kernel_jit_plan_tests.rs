@@ -988,8 +988,10 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         n_regs: 8,
         spec,
         n_in: 4,
+        n_vars: 4,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     (cp, layout)
 }
@@ -1137,8 +1139,10 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         n_regs: 10,
         spec: vec![(DirMask::ALL, u16::MAX); 3],
         n_in: 3,
+        n_vars: 3,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     (cp, layout)
 }
@@ -1278,8 +1282,10 @@ fn neighbouring_slots_are_packed_with_the_scalar_bits() {
         n_regs: 25,
         spec: vec![(DirMask::ALL, u16::MAX); 5],
         n_in: 5,
+        n_vars: 5,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     let (idx, lits): (Vec<u32>, _) = ((0..9).collect(), [0.0f64]);
     for n in [0, 1, 3] {
@@ -3295,7 +3301,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     ];
     for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
         cases.push((format!("{m:?}"), Box::new(case_ode_interp(m))));
+        cases.push((format!("{m:?} switched"), Box::new(case_ode_switched(m, true))));
     }
+    cases.push(("functions".into(), Box::new(case_functions)));
     let l1 = Layout { n: 2, ..Layout::F64 };
     let mut worst = 0.0f64;
     for (name, f) in &cases {
@@ -3307,7 +3315,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
         let no = plan.n_out();
         // Two weights an output and, per direction, those weights' tangents.
         let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
-        for eta in [[0.15, -0.1], [0.9, 0.6]] {
+        // A switch crossed as at the recording's point.
+        let far = if name.contains("switched") { [0.05, -0.15] } else { [0.9, 0.6] };
+        for eta in [[0.15, -0.1], far] {
             // `η`'s lanes at `lay`: its own direction's tangent one, at either kind of layout.
             let seeded = |lay: Layout| {
                 let l = lay.lanes();
@@ -3340,7 +3350,9 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
             let tan = Layout { tan: 2, ..Layout::F64 };
             for lay in [Layout::F64, l1, l2(), tan, Layout { tan: 2, ..l1 }] {
                 let l = lay.lanes();
-                let fwd = plan.forward_kept(lay, &seeded(lay), &[]).expect("runs");
+                let fwd = plan
+                    .forward_kept(lay, &seeded(lay), &[])
+                    .unwrap_or_else(|| panic!("{name} at {eta:?}: no forward at {lay:?}"));
                 // The value layout's reverse, two seeds at once.
                 let du: Vec<f64> = (0..2 * no).map(w).collect();
                 let mut g = [0.0; 4];
@@ -3408,6 +3420,18 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
                         });
                         check(&format!("{lay:?} joined gradient {k}"), both[k * 3], want);
                     }
+                    if lay == l1 {
+                        let c: Vec<f64> = (0..no).map(w).collect();
+                        assert!(plan.curvature_of(&fwd, &c).is_none(), "another sweep's tape");
+                        let mut du = vec![0.0; (no + 1) * l];
+                        let own = plan.forward_pairs(&seeded(l1), &[], &mut du).expect("runs");
+                        let pairs = plan.curvature_of(&own, &c);
+                        let pairs = pairs.expect("pairs run");
+                        for (i, &h) in pairs.iter().enumerate() {
+                            let (a, b) = (i / 2, i % 2);
+                            check(&format!("pairs {a}{b}"), h, sum(&|o| w(o) * hes(o, a, b)));
+                        }
+                    }
                 }
             }
             if !plan.rows_serve(Layout::F64) {
@@ -3430,6 +3454,246 @@ fn every_reverse_a_tape_serves_is_the_forward_derivative() {
         }
     }
     eprintln!("worst reverse vs forward: {worst:.2e}");
+}
+
+/// The functions of one and two numbers a chunk records, each of arguments both η move, one
+/// inside another and squared; and an `if` of two arms.
+fn case_functions(e: &[Tr]) -> Vec<Tr> {
+    use crate::sens::num::BranchCmp;
+    let k = Tr::from_f64;
+    let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+    let x = k(2.0) + e[1] - k(0.4) * e[0] * e[1];
+    let s = k(0.3) * (e[0] - e[1]) + k(0.1) * e[0] * e[0];
+    let arm = Tr::select_if(BranchCmp::Gt, x, k(0.0), k(1.0) / x, a.ln());
+    vec![
+        a.gamma_pq(x, false) * a,
+        a.gamma_pq(x, true),
+        a.pow(x),
+        x.pow(k(1.7)) / (a + x),
+        (a * x).ln() * x.sqrt(),
+        s.cos() * a.sin(),
+        s.acos() - s.abs() * s,
+        s.inv_logit().logit() * s.inv_logit(),
+        a.ln_gamma() * x.ln_gamma(),
+        s.exprel(4) * x,
+        arm * arm,
+        (s * s).exp() / (x * x),
+    ]
+}
+
+/// Right-hand sides with powers, functions and a Hill term, by how many of them a step meets.
+fn rhs_with_functions(kind: &str, u: &[Tr], p: &[Tr], du: &mut [Tr]) {
+    let k = Tr::from_f64;
+    let c = u[1] / p[1];
+    let kind_of = |c: Tr| match kind {
+        "linear" => c,
+        "one power" => c * c.pow(k(0.3)),
+        "two powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4))),
+        "three powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4)) + c.pow(k(2.2))),
+        "power with an effect" => c.pow(p[0] * k(0.2)),
+        "exp" => c * (k(1.0) + (-c).exp()),
+        "log" => c * (k(1.0) + c).ln(),
+        "Hill" => {
+            let (e, x) = (p[1].pow(p[2]), u[1].pow(p[2]));
+            c * (k(1.0) + x / (e + x))
+        }
+        other => unreachable!("{other}"),
+    };
+    du[0] = -p[2] * u[0];
+    du[1] = p[2] * u[0] - p[0] * kind_of(c);
+}
+
+const RHS_KINDS: [&str; 8] = [
+    "linear",
+    "one power",
+    "two powers",
+    "three powers",
+    "power with an effect",
+    "exp",
+    "log",
+    "Hill",
+];
+
+/// A step's pair pass is a small multiple of the step's first-order forward, as it is written and
+/// not only as it is folded: a pass that differentiates, per function, everything between the
+/// function's argument and the end of the program doubles with each function and runs out of memory
+/// at a few powers and five stages. Measured: at most 3.6 times, whatever the functions.
+#[test]
+fn a_pair_pass_stays_a_small_multiple_of_the_step() {
+    use crate::ode::solver::OdeMethod;
+    let mut worst = 0.0f64;
+    for m in [OdeMethod::Rosenbrock23, OdeMethod::Rk45, OdeMethod::Rodas5P, OdeMethod::Vern7] {
+        for kind in RHS_KINDS {
+            let _rec = begin();
+            let k = Tr::from_f64;
+            let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.1)).collect();
+            let p = [k(1.1) * e[0].exp(), k(2.0) * e[1].exp(), k(0.9)];
+            let u0 = [k(3.0), k(0.7)];
+            let rhs =
+                |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| rhs_with_functions(kind, u, p, du);
+            let opts = crate::ode::solver::OdeSolverOptions {
+                method: m,
+                auto_switch: false,
+                ..Default::default()
+            };
+            let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+            let (y, _) = Tr::ode_segment(&rhs, &u0, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                .expect("records");
+            let regs = y.iter().flat_map(|s| s.u.iter().map(|v| v.reg())).collect();
+            let rec = end(Some(regs)).expect("records");
+            let mut steps = 0;
+            for c in &rec.loops {
+                let CallKind::Ode(spec) = c else { continue };
+                for (_, cp) in spec.step_programs() {
+                    let n = 2;
+                    let layout = Layout { n, ..Layout::F64 };
+                    let code = resolve_gates(&cp.code, cp.n_regs, 2).unwrap_or(cp.code.clone());
+                    let first = ir::forward(&code, cp.n_regs, layout).insts.len();
+                    let own = |i: usize| i >= cp.n_vars;
+                    let known = chunk_known(layout, &cp.spec);
+                    let pairs = ir::pairs_reverse(
+                        &code,
+                        cp.n_regs,
+                        layout,
+                        &known,
+                        own,
+                        |_| false,
+                        cp.n_out(),
+                    );
+                    let ratio = pairs.insts.len() as f64 / first as f64;
+                    assert!(ratio.is_finite());
+                    println!("{m:?} {kind}: {first} -> {} ({ratio:.1})", pairs.insts.len());
+                    assert!(ratio < 7.0, "{m:?}, {kind}: {first} -> {}", pairs.insts.len());
+                    worst = worst.max(ratio);
+                    steps += 1;
+                }
+            }
+            assert!(steps > 0, "{m:?} {kind}: no step recorded");
+        }
+    }
+    println!("worst {worst:.2}");
+}
+
+/// The value lane of a power whose exponent an effect moves is the same number at every layout: the
+/// value one, which is `f64`'s, and those with derivatives.
+#[test]
+fn a_power_has_one_value_at_every_layout() {
+    for (a, b) in [(0.13, -0.4), (0.7, 0.2), (-0.9, 0.55), (1.4, -1.1)] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, [a, b][i])).collect();
+        let k = Tr::from_f64;
+        let y = (k(1.0) + e[0].exp()).pow(k(0.5) * e[1].exp());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let want = crate::math::powf(1.0 + crate::math::exp(a), 0.5 * crate::math::exp(b));
+        for lay in [Layout::F64, Layout { n: 2, ..Layout::F64 }, l2()] {
+            let l = lay.lanes();
+            let mut u = vec![0.0; 2 * l];
+            for i in 0..2 {
+                u[i * l] = [a, b][i];
+                if l > 1 {
+                    u[i * l + 1 + i] = 1.0;
+                }
+            }
+            let got = plan.kept_out(&plan.forward_kept(lay, &u, &[]).expect("runs"), 0)[0];
+            assert_eq!(got.to_bits(), want.to_bits(), "{lay:?} at ({a}, {b}): {got} vs {want}");
+        }
+    }
+}
+
+/// The inner Hessian by pairs where a power's base is exactly zero and depends on an effect, the
+/// point every search starts from (`TKA·(1 + ECL³)` at `η = 0`): the constant arm is the one that is
+/// kept there, and nothing of the other arm may reach the pairs. Against differences of the values
+/// for exponents whose second derivative at zero is zero, and against the packed second-order
+/// forward, which takes the same arm, for all.
+#[test]
+fn pairs_at_a_base_of_zero_are_the_kept_arms() {
+    for (n, differences) in [(2.0, false), (3.0, true), (4.0, true), (2.5, true), (1.0, true)] {
+        let f = |e: &[Tr]| -> Tr {
+            let k = Tr::from_f64;
+            let base = e[0] - k(0.5) * e[1];
+            let ka = k(1.2) * (k(1.0) + k(2.0) * base.pow(k(n)));
+            ka * (k(0.3) * e[1] + e[0]).exp() + ka * ka * e[0]
+        };
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.0)).collect();
+        let y = f(&e);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let l = l2().lanes();
+        let mut u = vec![0.0; 2 * l];
+        (0..2).for_each(|k| u[k * l + 1 + k] = 1.0);
+        let packed = plan.forward_kept(l2(), &u, &[]).expect("runs");
+        let mut du = vec![0.0; 2 * 3];
+        let one_hot = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let own = plan.forward_pairs(&one_hot, &[], &mut du).expect("runs");
+        let h = plan.curvature_of(&own, &[1.0]).expect("pairs run");
+        let value = |a: f64, b: f64| {
+            let base = a - 0.5 * b;
+            let ka = 1.2 * (1.0 + 2.0 * base.powf(n));
+            ka * (0.3 * b + a).exp() + ka * ka * a
+        };
+        for (a, b) in [(0usize, 0usize), (0, 1), (1, 1)] {
+            let want = plan.kept_out(&packed, 0)[3 + b * (b + 1) / 2 + a];
+            let got = h[a * 2 + b];
+            assert!((got - want).abs() < 1e-13, "exponent {n}, ({a}, {b}): {got} vs {want}");
+            // (A base below zero has no real power of 2.5: the difference is one-sided there.)
+            if differences && n.fract() == 0.0 {
+                let d = 1e-4;
+                let at = |x: f64, y: f64| {
+                    let mut v = [0.0; 2];
+                    v[a] += x;
+                    v[b] += y;
+                    value(v[0], v[1])
+                };
+                let fd = (at(d, d) - at(d, -d) - at(-d, d) + at(-d, -d)) / (4.0 * d * d);
+                assert!((got - fd).abs() < 1e-5, "exponent {n}, ({a}, {b}): {got} vs {fd}");
+            }
+        }
+    }
+}
+
+/// What the parts of a chunk hold grows with the chunk alone, and no part with the occasions: 6 and
+/// 24 occasions of parameters with functions in them that all share computed values, and a sum
+/// that reads every effect, which stays a part of its own.
+#[test]
+fn the_parts_of_a_chunk_hold_it_once() {
+    let mut last = None;
+    for occasions in [6usize, 24] {
+        let _rec = begin();
+        let k = Tr::from_f64;
+        let n = 2 + 2 * occasions;
+        let e: Vec<Tr> = (0..n).map(|i| Tr::eta(i, 0.01 * i as f64)).collect();
+        let mut out = Vec::new();
+        for o in 0..occasions {
+            let cl = k(5.0) * (e[0] + e[2 + 2 * o]).exp() * e[0].exp().pow(k(0.75));
+            let v = k(50.0) * (e[1] + e[3 + 2 * o]).exp() / (k(1.0) + (-e[1]).exp());
+            out.extend([(cl / v).ln(), v.sqrt() * (k(1.0) + v).ln()]);
+        }
+        let all = e.iter().fold(k(0.0), |a, &x| a + x * x);
+        out.push(all);
+        let rec = end(Some(out.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), n, 0).expect("plans");
+        let (mut held, mut whole, mut wide) = (0, 0, 0);
+        for c in &plan.calls {
+            let Call::Chunk { prog, .. } = c else { continue };
+            let parts = own::parts_of(prog).expect("no effect stands in the way");
+            whole += prog.code.len();
+            for (code, dirs) in parts {
+                held += code;
+                wide += usize::from(dirs > 4);
+            }
+        }
+        println!(
+            "{occasions} occasions: the parts hold {held} of {whole} instructions, {wide} wide"
+        );
+        assert_eq!(wide, 1, "only the sum over every effect has more than an occasion's inputs");
+        // What parts share is computed in each: the inputs' loads, `exp(η)` and a power of it.
+        assert!(held < 3 * whole, "{held} instructions in the parts of {whole}");
+        if let Some((o, h)) = last {
+            let grew = held as f64 / h as f64;
+            assert!(grew < 1.2 * (occasions as f64 / o as f64), "{h} -> {held}");
+        }
+        last = Some((occasions, held));
+    }
 }
 
 /// Two segments, the second from where the first ends, each with parameters of its own effects
@@ -3509,7 +3773,7 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
         });
         assert_eq!(own.collect::<Vec<_>>(), [Some(4), Some(5)], "{m:?}");
         let (l, no) = (1 + Q, plan.n_out());
-        let at = |lay: Layout, eta: &[f64], theta: &[f64]| {
+        let at_for = |sweep: Sweep, lay: Layout, eta: &[f64], theta: &[f64]| {
             let l = lay.lanes();
             let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
             for k in 0..Q {
@@ -3519,8 +3783,9 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
                 }
             }
             (0..2).for_each(|j| p[j * l] = theta[j]);
-            plan.forward_kept(lay, &u, &p).expect("runs")
+            plan.forward_for(sweep, lay, &u, &p).expect("runs")
         };
+        let at = |lay: Layout, eta: &[f64], theta: &[f64]| at_for(Sweep::Taped, lay, eta, theta);
         let (one, wide) = (at(l1, &eta, &theta), at(two, &eta, &theta));
         if leg == 1 {
             let held = one.logs.iter().map(|lg| match lg {
@@ -3568,6 +3833,14 @@ fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
         let (mut u2, mut p2) = (vec![0.0; 2 * Q * l], vec![0.0; 4 * l]);
         assert!(plan.reverse_gradient_from(&one, &mut u2, &mut p2, &[&du[..], &dw].concat()));
         let alone: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let dy: Vec<f64> = (0..no).map(w).collect();
+        let own = at_for(Sweep::TapedPairs, l1, &eta, &theta);
+        for (i, h) in plan.curvature_of(&own, &dy).expect("pairs run").iter().enumerate() {
+            let (a, b) = ((i / Q).max(i % Q), (i / Q).min(i % Q));
+            let at = 1 + Q + a * (a + 1) / 2 + b;
+            let want = (0..no).map(|o| dy[o] * plan.kept_out(&wide, o)[at]).sum::<f64>();
+            check(&format!("pairs {a} {b}"), *h, want);
+        }
         let joined: Vec<&[f64]> = u2[Q * l..].chunks(l).chain(p2[2 * l..].chunks(l)).collect();
         for x in 0..Q + 2 {
             for (k, row) in rows.iter().enumerate() {

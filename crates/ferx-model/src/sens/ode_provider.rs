@@ -154,15 +154,14 @@ fn plain_rate_channel(ode: &OdeSpec, d: &crate::types::DoseEvent) -> bool {
 /// η-directions, so it has no `MAX_ODE_SENS_DIM` table to overflow and shares this gate
 /// instead of a copy of it.
 pub fn static_walk_subject_supported(model: &CompiledModel, subject: &Subject) -> bool {
-    // A compartment on/off row is a state event, which only the event-driven walk has (#2732).
-    // Time-varying covariates, a `TIME`-built-in parameter and per-occasion (IOV) parameter
-    // sets need per-event parameter snapshots, which the static walk holds constant. Steady
-    // state is the event-driven walk's (the dual SS equilibration).
-    !subject.has_periodic_ss_dose()
-        && !subject.has_cmt_toggles()
+    // The value path's own condition for one solve over all records: where it stops at every
+    // record instead (a reset, model time in the equations), one solve here is another number, by
+    // the solver's tolerance (5e-6), and a line search that compares the two cannot descend.
+    // Per-occasion (IOV) parameter sets need snapshots, which the static walk holds constant.
+    // Steady state is the event-driven walk's (the dual SS equilibration).
+    crate::pk::ode_single_pass(model, subject)
+        && !subject.has_periodic_ss_dose()
         && model.n_kappa == 0
-        && !subject.has_tv_covariates()
-        && !crate::parser::model_parser::compiled_model_uses_time_builtin(model)
         && plain_walk_subject_supported(model, subject)
 }
 
@@ -174,29 +173,8 @@ pub fn plain_walk_subject_supported(model: &CompiledModel, subject: &Subject) ->
     // covariate, so the static walk cannot serve it: decline here (it routes to the event-driven walk
     // via `event_walk_subject_supported`, or to FD if that also declines) (#486).
     //
-    // The model-time clause here stays **narrow** deliberately and does *not* mirror
-    // `event_walk_scope`'s wide one (widening looks obviously right and is wrong). The static
-    // superposition walk serves a `TAD`-reading RHS whenever every observation follows a dose:
-    // `integrate_g`'s anchor is a per-segment fold over unlagged `d.time`, the same quantity
-    // production folds. Widening turned the pre-#2093
-    // `ode_tad_rhs_without_lagtime_static_walk_stays_analytic` red (an analytic route lost to FD for
-    // nothing). That test asserted two booleans, pinning the *wiring*; it did not call
-    // `check_vs_production`, so it did not measure exactness on the static walk, and no committed test
-    // does (see `event_walk_scope` below).
-    //
-    // The pre-arrival window was the case that genuinely broke the static walk (no dose at or before
-    // the segment start left the fold at `-inf`, so the RHS saw `TAD = NaN`; since #2786 the walk
-    // takes production's first-arrival anchor there). That is a *subject*-level property, already
-    // closed upstream: `event_walk_subject_supported` admits every model-time model, so the dispatcher
-    // sends them to the event-driven walk and never consults this gate for them.
-    //
-    // Not every `ode_tvcov_supported` decline cause is independently declined by
-    // `ode_analytical_supported` (subject-level ones are not: the absent modeled-dose slot and
-    // `has_ss && reads_model_time`), but the conclusion holds through *this* function's later
-    // clauses, `has_periodic_ss_dose()` and `!all_doses_fixed()`. They sit BELOW the model-time clause,
-    // so the guarantee is positional: making any of them analytic on the static walk (live pressure:
-    // "#486: SS now composes") reopens the pre-arrival `NaN`; if you relax one, add the pre-arrival
-    // clause here. The padded 30 θ + 2 η fixture confirmed only the axis-cap cause.
+    // Model time in the equations is not asked here: [`static_walk_subject_supported`] has, by the
+    // value path's condition.
     if !ode_walk_model_scope(model) {
         return false;
     }
@@ -415,14 +393,6 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
     // and the same fixture is fully finite and FD-parity clean. Pinned before #2093 by the retired
     // `a_pre_arrival_observation_does_not_nan_the_analytic_sensitivities`.
     //
-    // Not a justification: `subject.has_resets()` is absent from the trigger list while present in the
-    // value path's condition. A reset + `TAD` subject on the static walk passed the (pre-#2093)
-    // `check_full_provider_vs_fd` harness, not because the static walk re-anchors `TAD` across a reset
-    // (**neither walk does**: both fold over dose times only, this file's `filter(|dt| dt <= t_start)`
-    // fold and `predictions.rs`'s `tad_anchor` over `d.time + lag`, neither consulting `reset_floor`)
-    // but because both ignore the reset, so a parity check between them cannot see it. Widening
-    // subsumes the reset case, but it was never the defect.
-    //
     // The cost is that a `TAD`-reading model with no other trigger moves from the static jet to the
     // event-driven one (the more general walk, already used by the value path). For a subject whose
     // observations all follow the first dose that is engine consistency, not a correctness fix (the
@@ -450,7 +420,8 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
     if !model_ok
         || !(subject.has_tv_covariates()
             || has_reset_snapshots
-            || subject.has_cmt_toggles()
+            // A reset as well as a compartment switch, as the value path has it.
+            || subject.has_state_events()
             || model.has_lagtime()
             || has_route_lag
             || has_ss

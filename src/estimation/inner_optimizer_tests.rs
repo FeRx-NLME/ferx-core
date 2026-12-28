@@ -7215,6 +7215,167 @@ fn an_ode_objective_memoises_the_plan_value_of_explicit_runs_only() {
     assert!(ode == 0 && all > 0, "the closed-form route stopped memoising the fused value");
 }
 
+/// The value a gradient pass leaves for the line search is the native objective's bits: with powers,
+/// functions and a Hill term in the right-hand side, and for every kind of record. Two that were
+/// not made the search compare two functions, fail, and fall back to the simplex: an exponent that
+/// an effect moves was `exp(e·ln x)` in the pass and `powf` in the native walk (last digits), and
+/// after a reset the pass took other steps (5e-6 of the value).
+#[test]
+fn an_explicit_run_memoises_the_native_value_for_every_function_and_record() {
+    use std::io::Write;
+    // Per subject: time, observation, EVID, amount, rate, covariate.
+    let subjects: [(&str, &[[f64; 6]]); 11] = [
+        (
+            "doses",
+            &[
+                [0., 0., 1., 100., 0., 70.],
+                [1., 1.2, 0., 0., 0., 70.],
+                [12., 0., 1., 80., 0., 70.],
+                [14., 1.6, 0., 0., 0., 70.],
+                [30., 0.4, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "infusion",
+            &[
+                [0., 0., 1., 110., 40., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "overlapping infusions",
+            &[
+                [0., 0., 1., 110., 10., 70.],
+                [5., 0., 1., 90., 20., 70.],
+                [6., 1.6, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 3., 0., 0., 70.],
+                [3.5, 0., 1., 70., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset and dose",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 4., 90., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset in an infusion",
+            &[
+                [0., 0., 1., 110., 20., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 3., 0., 0., 70.],
+                [3.5, 0., 1., 70., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "covariate moves",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [4.1, 1.4, 0., 0., 0., 81.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "covariate moves over doses",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [6., 0., 1., 80., 0., 85.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "covariate moves over an infusion",
+            &[
+                [0., 0., 1., 110., 20., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [4.1, 1.4, 0., 0., 0., 81.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "other record",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 2., 0., 0., 90.],
+                [4.1, 1.4, 0., 0., 0., 90.],
+                [16., 0.6, 0., 0., 0., 90.],
+            ],
+        ),
+        (
+            "observation with a dose",
+            &[
+                [0., 0., 1., 100., 0., 70.],
+                [12., 0.8, 0., 0., 0., 70.],
+                [12., 0., 1., 80., 0., 70.],
+                [14., 1.6, 0., 0., 0., 70.],
+                [14., 1.5, 0., 0., 0., 70.],
+            ],
+        ),
+    ];
+    let mut data = tempfile::NamedTempFile::new().expect("temp");
+    writeln!(data, "ID,TIME,DV,EVID,AMT,CMT,RATE,WT").expect("written");
+    for (id, (_, rows)) in subjects.iter().enumerate() {
+        for [t, dv, evid, amt, rate, wt] in *rows {
+            let cmt = if *evid == 0.0 { 2 } else { 1 };
+            writeln!(data, "{},{t},{dv},{evid},{amt},{cmt},{rate},{wt}", id + 1).expect("written");
+        }
+    }
+    let pop = crate::read_nonmem_csv(data.path(), None, None).expect("data");
+    assert_eq!(pop.subjects.len(), subjects.len());
+    for out in [
+        "CL/V*c*(1+c/V)^(CL/10)",
+        "CL/V*c^1.3/(1+c^0.4)",
+        "CL/V*c*(1+(c/V)^KA/(2^KA+(c/V)^KA))",
+        "CL/V*c*(1+exp(-c/V))",
+        "CL/V*c*log(2+c/V)",
+        "CL/V*c*sqrt(1+c/V)",
+        "CL/V*c*(1+0.2*exp(-TIME/10))",
+        "CL/V*c*(1+0.2*exp(-TAD/10))",
+    ] {
+        for method in ["rk45", "vern7", "auto"] {
+            let text = format!(
+                "[parameters]\n  theta TCL(5,0.1,250)\n  theta TV(50,1,2500)\n  theta TKA(1.2,0.02,60)\n  \
+                 omega ECL ~ 0.09\n  omega EV ~ 0.09\n  sigma S ~ 0.15 (sd)\n\
+                 [individual_parameters]\n  CL = TCL*(WT/70)^0.75*exp(ECL)\n  V = TV*exp(EV)\n  KA = TKA\n\
+                 [structural_model]\n  ode(obs_cmt=c, states=[d,c])\n\
+                 [odes]\n  d/dt(d) = -KA*d\n  d/dt(c) = KA*d - {out}\n\
+                 [scaling]\n  obs_scale = V\n[covariates]\n  WT continuous\n\
+                 [error_model]\n  DV ~ proportional(S)\n\
+                 [fit_options]\n  method = laplace\n  ode_method = {method}\n"
+            );
+            let model = crate::parser::model_parser::parse_model_string(&text).expect("model");
+            for (one, (label, _)) in pop.subjects.iter().zip(&subjects) {
+                let n = [1.0, 0.5, 2.0].map(|scale| {
+                    let mut p = model.default_params.clone();
+                    p.theta[0] *= scale;
+                    memoised_ode_values(&model, std::slice::from_ref(one), &p)[0]
+                });
+                assert!(n.iter().sum::<usize>() > 0, "{label}, {out}, {method}: none memoised");
+            }
+        }
+    }
+}
+
 /// A lagged closed-form model's plan value is the native walk's bits (`plan_value_bit_equal`),
 /// so its solves memoise the fused value as the lag-free control of the same shape does; those of
 /// a lagged `[odes]` model are checked against the native walk's.
