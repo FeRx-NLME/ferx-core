@@ -758,9 +758,9 @@ impl Plan {
             work.extend(pieces.iter().map(|p| (p.work(), p.dirs.len())));
             calls.push(pieces);
         }
-        let lanes = |d: usize| 1 + d + d * (d + 1) / 2;
-        let fits = work.iter().all(|&(_, d)| lanes(d) <= super::super::ir::MAX_LANES);
-        fits.then_some(Pieces { calls, work })
+        // What [`Layout`] can say: its packed lanes are counted in 16 bits.
+        let fits = |d: usize| d * (d + 1) / 2 <= usize::from(u16::MAX);
+        work.iter().all(|&(_, d)| fits(d)).then_some(Pieces { calls, work })
     }
 
     /// [`Plan::forward_rows`]' slots composed of the pieces' runs.

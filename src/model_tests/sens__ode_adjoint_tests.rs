@@ -6993,6 +6993,37 @@ fn row_sweeps_composed_of_calls_are_those_along_the_effects() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A part of a chunk is composed however many inputs it has: 24 effects on one parameter, whose
+/// 325 packed lanes were once too many, so that the whole plan went along all 26. The second dose
+/// is on residual drug.
+#[test]
+fn a_part_with_many_inputs_is_composed() {
+    let omegas: String = (0..26).map(|k| format!("  omega E{k} ~ 0.01\n")).collect();
+    let all: Vec<_> = (0..24).map(|k| format!("E{k}")).collect();
+    let src = format!(
+        "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+         theta TVKA(1.0, 0.01, 10.0)\n{omegas}  sigma S ~ 0.1 (sd)\n[individual_parameters]\n  \
+         CL = TVCL * exp({})\n  V = TVV * exp(E24)\n  KA = TVKA * exp(E25)\n\
+         [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+         [error_model]\n  DV ~ proportional(S)\n",
+        all.join(" + ")
+    );
+    let m = parse_model_string(&src).unwrap();
+    let doses = [(0.0, 100.0), (7.0, 60.0)];
+    let doses = doses.map(|(t, a)| DoseEvent::new(t, a, 1, 0.0, false, 0.0)).to_vec();
+    let eta: Vec<f64> = (0..26).map(|k| 0.02 * (k as f64).sin()).collect();
+    let s = subject(&m, doses, &TIMES, &eta);
+    let params = moved_params(&m);
+    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    let eta = ebe_for(&m, &s, &params, 1e-10, true);
+    let (h, runs) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, false);
+    let (want, none) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, true);
+    let gap = rel_gap(h.as_slice(), want.as_slice());
+    println!("24 effects on a parameter: {runs} composed, gap {gap:.2e}");
+    assert!(runs > 0 && none == 0, "{runs} composed, {none} by the oracle");
+    assert!(gap < 1e-10, "{gap:.2e}");
+}
+
 /// An IOV line whose κ does not add on the link scale (`CL = TVCL·exp(η) + κ`) is not a mu
 /// line: its θ keeps its axis, and the Hessian is the unfolded one.
 #[test]
