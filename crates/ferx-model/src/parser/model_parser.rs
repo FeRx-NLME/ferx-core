@@ -2,6 +2,7 @@ use crate::cold_sort::ColdSort;
 use crate::columns::{
     ambiguous_column_message, case_twin, column_match, column_read_resolves, ColumnMatch,
 };
+use crate::math::PortableMath;
 use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
@@ -6395,6 +6396,12 @@ pub fn parse_full_model_with(
         })
         .collect();
 
+    let eta_params: Vec<usize> = {
+        let mut assigns = Vec::new();
+        assignments(&indiv_stmts, &mut assigns);
+        let eta = eta_tainted_names(&assigns, None);
+        (0..indiv_var_names.len()).filter(|&i| eta.contains(&indiv_var_names[i].as_str())).collect()
+    };
     let pk_idx_f64: Vec<f64> = pk_indices.iter().map(|&i| i as f64).collect();
     // sel_flat is n_tv × n_eta (BSV etas only). Kappa columns are intentionally
     // absent — the AD path reads BSV gradients only; when n_kappa > 0 the inner
@@ -6719,6 +6726,7 @@ pub fn parse_full_model_with(
             .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
+        eta_params,
         eta_param_info,
         kappa_param_types,
         kappa_distributions,
@@ -7395,7 +7403,7 @@ pub fn parse_full_model_with(
         )?;
         // Deliberately NOT a `check_dose_attr_double_use` site, unlike `[scaling]`
         // and `[adaptive_dosing] observe` (#1004). An analytical init amount is not
-        // a dose: `pk::analytical_init_concentration_g` propagates it with `F = 1`
+        // a dose: `pk::init_concentrations_g` propagates it with `F = 1`
         // and no lag ("an initial condition is not an absorbed dose, so
         // bioavailability does not apply"), so `init(depot) = F * 500` — the
         // bioavailable residue of a pre-study dose — applies `F` exactly once, to a
@@ -15284,7 +15292,7 @@ pub fn analytical_init_cmt(pk_model: PkModel, name: &str) -> Result<usize, Strin
     // transit models (`one_cpt_transit`, `two_cpt_transit`) are `is_oral()`
     // (absorption layout, central = cmt 2) but their "depot" is a lumped
     // Gamma-convolution memory with no closed form for a seeded amount, so a transit
-    // depot init is rejected here — otherwise `analytical_init_concentration_g`'s
+    // depot init is rejected here — otherwise `init_concentrations_g`'s
     // depot arm would silently drop it (#386).
     let depot_seedable =
         matches!(pk_model, PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral);
@@ -15949,6 +15957,16 @@ pub fn build_y_output_fn(
     // post-integration).
     let n_cov = cov_names.len();
     let cov_names_for_fn = cov_names.clone();
+    // The individual parameters the readout names (variable, pk slot): it runs per observation,
+    // and the others would be copied for nothing.
+    let read_slots: Vec<(usize, usize)> = indiv_to_pk
+        .iter()
+        .enumerate()
+        .map(|(i, &pk_slot)| (n_states + i, pk_slot))
+        .filter(|&(var, _)| {
+            bc.ops.iter().any(|op| matches!(op, Op::PushVar(v) if *v as usize == var))
+        })
+        .collect();
 
     let out_fn: crate::ode::OdeOutputFn = Box::new(
         move |state: &[f64],
@@ -15971,9 +15989,9 @@ pub fn build_y_output_fn(
 
                 // Indiv params from pk_params_flat via the pre-computed slot
                 // plan; OOB slots leave the var at 0.0.
-                for (i, &pk_slot) in indiv_to_pk.iter().enumerate() {
+                for &(var, pk_slot) in &read_slots {
                     if let (Some(dst), Some(&val)) =
-                        (scratch.y_vars.get_mut(n_states + i), pk_params_flat.get(pk_slot))
+                        (scratch.y_vars.get_mut(var), pk_params_flat.get(pk_slot))
                     {
                         *dst = val;
                     }
@@ -17333,7 +17351,7 @@ pub fn ode_free_slot_count(names: &[String]) -> usize {
 /// `pk(..., f=F)` against those names too, so such a parameter escapes this check (that model has
 /// a wider defect, #1026: reading the name off the prediction path yields `NaN`).
 /// `[initial_conditions]` is deliberately **not** a call site: an analytical init amount is
-/// propagated by `pk::analytical_init_concentration_g` with `F = 1` and no lag, so a dose
+/// propagated by `pk::init_concentrations_g` with `F = 1` and no lag, so a dose
 /// attribute there applies once, not twice.
 pub fn check_dose_attr_double_use(
     indiv_param_names: &[String], indiv_param_slots: &[usize],
@@ -18396,6 +18414,20 @@ pub fn build_ode_spec(
     )
 }
 
+/// The state the compiled `init(...)` directives `progs` set at `params`, every other state 0.
+fn init_states<T: crate::sens::num::vm::VmNum>(
+    progs: &[(usize, OdeOutputProgram)], params: &[T], n_states: usize,
+) -> Vec<T> {
+    let zeros = vec![T::from_f64(0.0); n_states];
+    let empty = HashMap::new();
+    let (mut vars, mut stack) = (Vec::new(), Vec::new());
+    let mut out = zeros.clone();
+    for (idx, prog) in progs {
+        out[*idx] = prog.eval_output_g(&zeros, params, &[], &[], &empty, &mut vars, &mut stack);
+    }
+    out
+}
+
 /// [`build_ode_spec`]; with `switches`, the switch program of a model whose moving switches
 /// they are (`ode_switch::instrument`), `state_names` already extended by their hidden states.
 pub fn build_ode_spec_with(
@@ -19172,7 +19204,7 @@ pub fn build_ode_spec_with(
     // empty snapshot). The mixture index (`MIXNUM`) reads the class being evaluated from
     // its thread-local (`Op::PushMixNum`), as the closure does. `None` when an init reads a
     // name the layout does not bind.
-    let init_program: Option<Vec<(usize, OdeOutputProgram)>> = (!init_specs.is_empty())
+    let init_program = (!init_specs.is_empty())
         .then(|| {
             let mut var_idx: HashMap<String, usize> = HashMap::new();
             for (i, n) in state_names.iter().enumerate() {
@@ -19227,7 +19259,8 @@ pub fn build_ode_spec_with(
                 })
                 .collect::<Option<Vec<_>>>()
         })
-        .flatten();
+        .flatten()
+        .map(std::sync::Arc::new);
     // A bare `TIME` reads the model-time thread-local (`Op::PushTime`, #610), which is an
     // `f64`; the time slot holds the same clock. Reading the slot instead lets a dual
     // evaluation carry a time offset (`OdeRhsProgram::eval_rhs_g`'s `dt`) through every
@@ -19296,6 +19329,7 @@ pub fn build_ode_spec_with(
         pk_reads_solver_time,
         affine_in_states,
         switch: switch.clone(),
+        condition_params: condition_reads.iter().flat_map(|c| c.params.iter().cloned()).collect(),
         #[cfg(feature = "survival")]
         init_indiv_reads,
         init_program,
@@ -19519,7 +19553,12 @@ pub fn build_ode_spec_with(
         let indiv_slots: Vec<usize> = indiv_param_slots.to_vec();
         let states = state_names.to_vec();
         let specs = init_specs;
+        let program = rhs_program.init_program.clone();
         Some(Box::new(move |params: &[f64]| -> Vec<f64> {
+            // Runs at every prediction: the compiled form, without a map of names.
+            if let Some(progs) = &program {
+                return init_states(progs, params, n);
+            }
             let mut vars: HashMap<String, f64> = HashMap::new();
             for name in &states {
                 vars.insert(name.clone(), 0.0);
@@ -21151,7 +21190,7 @@ pub fn eval_mixing_log_probs(
         }
         // ln p_k = logit_k − logsumexp(logits)
         let max = logits.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let lse = max + logits.iter().map(|l| (l - max).exp()).sum::<f64>().ln();
+        let lse = max + logits.iter().map(|l| (l - max).pexp()).sum::<f64>().pln();
         logits.iter().map(|l| l - lse).collect()
     } else {
         let mut p = vec![0.0f64; k];
@@ -21163,7 +21202,7 @@ pub fn eval_mixing_log_probs(
         }
         p[k - 1] = (1.0 - sum).clamp(1e-12, 1.0);
         let tot: f64 = p.iter().sum();
-        p.iter().map(|v| (v / tot).ln()).collect()
+        p.iter().map(|v| (v / tot).pln()).collect()
     }
 }
 
@@ -30713,8 +30752,8 @@ pub fn eval_expr<E: EvalEnv>(
         Expression::UnaryFn(name, arg) => {
             let v = eval_expr(arg, theta, eta, env, nn_outputs);
             match name.as_str() {
-                "exp" => v.exp(),
-                "log" | "ln" => v.max(1e-30).ln(),
+                "exp" => v.pexp(),
+                "log" | "ln" => v.max(1e-30).pln(),
                 "sqrt" => v.max(0.0).sqrt(),
                 "abs" => v.abs(),
                 "floor" => v.floor(),
@@ -30725,12 +30764,12 @@ pub fn eval_expr<E: EvalEnv>(
                 "inv_logit" | "expit" => crate::nn::Activation::Sigmoid.apply(v),
                 "logit" => {
                     let clamped = v.clamp(1e-15, 1.0 - 1e-15);
-                    (clamped / (1.0 - clamped)).ln()
+                    (clamped / (1.0 - clamped)).pln()
                 }
                 "tanh" => crate::nn::Activation::Tanh.apply(v),
                 "softplus" => crate::nn::Activation::Softplus.apply(v),
-                "sin" => v.sin(),
-                "cos" => v.cos(),
+                "sin" => v.psin(),
+                "cos" => v.pcos(),
                 "pnorm" => crate::stats::special::pnorm(v),
                 // Unreachable: `parse_atom` admits only `SUPPORTED_UNARY_FNS`.
                 _ => unreachable!("{UNARY_FN_ARM_MISSING} (eval_expr, `{name}`)"),
@@ -30739,7 +30778,7 @@ pub fn eval_expr<E: EvalEnv>(
         Expression::Power(base, exp) => {
             let b = eval_expr(base, theta, eta, env, nn_outputs);
             let e = eval_expr(exp, theta, eta, env, nn_outputs);
-            b.powf(e)
+            b.ppowf(e)
         }
         Expression::Conditional(cond, t, e) => {
             if eval_cond(cond, theta, eta, env, nn_outputs) {
@@ -30883,7 +30922,7 @@ pub enum Op {
     /// the code a `[covariate_nn]` runs, on every evaluator.
     Tanh,
     Softplus,
-    /// `sin(x)` / `cos(x)` in radians (#2720): `f64::sin`/`f64::cos` on every
+    /// `sin(x)` / `cos(x)` in radians (#2720): `ferx_model::math`'s on every
     /// evaluator, the dual jets lifted from the same values.
     Sin,
     Cos,
@@ -32239,11 +32278,11 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::RSub => binary!(|a, b| b - a),
             Op::Mul => binary!(|a, b| a * b),
             Op::Div => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a / b }),
-            Op::Pow => binary!(|b, e| b.powf(e)),
+            Op::Pow => binary!(|b, e| b.ppowf(e)),
             Op::Mod => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a.rem_euclid(b) }),
             Op::Shape(kind) => binary!(|eta, s| crate::parser::eta_shape::shape_g(kind, eta, s)),
-            Op::Exp => unary!(|v| v.exp()),
-            Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).ln()),
+            Op::Exp => unary!(|v| v.pexp()),
+            Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).pln()),
             Op::Sqrt => unary!(|v| (if v >= 0.0 { v } else { 0.0 }).sqrt()),
             Op::Abs => unary!(|v| v.abs()),
             Op::Floor => unary!(|v| v.floor()),
@@ -32252,12 +32291,12 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::InvLogit => unary!(|v| crate::nn::Activation::Sigmoid.apply(v)),
             Op::Logit => unary!(|v| {
                 let clamped = v.clamp(1e-15, 1.0 - 1e-15);
-                (clamped / (1.0 - clamped)).ln()
+                (clamped / (1.0 - clamped)).pln()
             }),
             Op::Tanh => unary!(|v| crate::nn::Activation::Tanh.apply(v)),
             Op::Softplus => unary!(|v| crate::nn::Activation::Softplus.apply(v)),
-            Op::Sin => unary!(|v| v.sin()),
-            Op::Cos => unary!(|v| v.cos()),
+            Op::Sin => unary!(|v| v.psin()),
+            Op::Cos => unary!(|v| v.pcos()),
             Op::Pnorm => unary!(crate::stats::special::pnorm),
             Op::CmpLt => binary!(|l, r| bool01(l < r)),
             Op::CmpLe => binary!(|l, r| bool01(l <= r)),
@@ -32333,7 +32372,7 @@ pub fn apply_unary<T: crate::sens::num::vm::VmNum>(op: Op, v: T) -> T {
     }
 }
 
-/// `sin(x)` on any number type (#2720): the value is `f64::sin` bit for bit, and the
+/// `sin(x)` on any number type (#2720): the value is `PortableMath::psin` bit for bit, and the
 /// jet carries `sin⁽ⁿ⁾` through n = 4 (the covariance step's nested dual reads all four).
 #[inline]
 pub fn sin_g<T: crate::sens::num::PkNum>(x: T) -> T {
@@ -32614,15 +32653,15 @@ pub fn eval_bytecode_range_g<T: crate::sens::num::vm::VmNum>(
                     let inside = T::select_if(BranchCmp::Gt, v, k(lo), k(1.0), k(0.0));
                     let inside = T::select_if(BranchCmp::Lt, v, k(hi), inside, k(0.0));
                     let safe = T::select_if(BranchCmp::Ne, inside, k(0.0), v, k(0.5));
-                    let r = T::select_if(BranchCmp::Ge, v, k(hi), k((hi / lo).ln()), safe.logit());
-                    push!(T::select_if(BranchCmp::Le, v, k(lo), k((lo / hi).ln()), r));
+                    let r = T::select_if(BranchCmp::Ge, v, k(hi), k((hi / lo).pln()), safe.logit());
+                    push!(T::select_if(BranchCmp::Le, v, k(lo), k((lo / hi).pln()), r));
                 } else {
                     // Match the scalar path's clamp to (0,1); the clamped region is
                     // flat (zero jet for duals).
                     let r = if v.br_cmp_c(BranchCmp::Le, 1e-15) {
-                        k((1e-15_f64 / (1.0 - 1e-15)).ln())
+                        k((1e-15_f64 / (1.0 - 1e-15)).pln())
                     } else if v.br_cmp_c(BranchCmp::Ge, 1.0 - 1e-15) {
-                        k(((1.0 - 1e-15_f64) / 1e-15).ln())
+                        k(((1.0 - 1e-15_f64) / 1e-15).pln())
                     } else {
                         v.logit()
                     };
@@ -34023,6 +34062,9 @@ pub struct OdeRhsProgram {
     /// The switch program of a model with moving switches (#2649), `None` without one: an
     /// evaluation whose `u` is longer than [`Self::state_count`] runs it instead.
     switch: Option<std::sync::Arc<SwitchRhs>>,
+    /// The individual parameters that reach an `[odes]` condition, directly or through a state
+    /// (`ode_switch::conditions_reading_params`).
+    condition_params: Vec<String>,
     /// The parameter-only subexpressions lifted out of the RK stages, and the
     /// statements evaluation runs instead of [`Self::stmts`]; `None` when the RHS
     /// has none worth lifting. See [`RhsHoist`].
@@ -34063,7 +34105,7 @@ pub struct OdeRhsProgram {
     /// Each `init(state) = …` as `(state, program)`, evaluable over any dual type — the
     /// exact initial state a dual walk seeds (`None`: no init, or one the compiled form
     /// cannot express). Recorded here for the same reason as `init_indiv_reads`.
-    init_program: Option<Vec<(usize, OdeOutputProgram)>>,
+    init_program: Option<std::sync::Arc<Vec<(usize, OdeOutputProgram)>>>,
     /// Which per-call binding work this program needs (#1523).
     pub(crate) binding: RhsBindingPlan,
     /// Address of the `f64` closure built alongside this program (`OdeSpec::rhs`), `0` when
@@ -34267,6 +34309,11 @@ impl OdeRhsProgram {
         self.reg.as_ref().and_then(|r| r.native_f64()).is_some()
     }
 
+    /// The individual parameters that reach an `[odes]` condition, directly or through a state.
+    pub(crate) fn condition_params(&self) -> &[String] {
+        &self.condition_params
+    }
+
     /// How many moving switches the integration of this program watches (#2649).
     #[cfg(any(test, feature = "test-support"))]
     pub fn switch_count(&self) -> usize {
@@ -34347,15 +34394,7 @@ impl OdeRhsProgram {
     pub(crate) fn init_state_g<T: crate::sens::num::vm::VmNum>(
         &self, params: &[T], n_states: usize,
     ) -> Option<Vec<T>> {
-        let progs = self.init_program.as_ref()?;
-        let zeros = vec![T::from_f64(0.0); n_states];
-        let empty = HashMap::new();
-        let (mut vars, mut stack) = (Vec::new(), Vec::new());
-        let mut out = zeros.clone();
-        for (idx, prog) in progs {
-            out[*idx] = prog.eval_output_g(&zeros, params, &[], &[], &empty, &mut vars, &mut stack);
-        }
-        Some(out)
+        Some(init_states(self.init_program.as_ref()?, params, n_states))
     }
 
     /// Whether every `init(...)` directive compiled ([`Self::init_state_g`] serves it).
@@ -34661,6 +34700,11 @@ impl OdeRhsProgram {
             }
             reg.run(u, params, &seeds, du, stack);
             return;
+        }
+        // As the compiled path's `stack`: a recording type's values are nodes of one recording,
+        // and both the lifted tail and an `if`'s untaken side read what `vars` holds.
+        if T::RECORDS_BRANCHES {
+            vars.clear();
         }
         // Second-order duals evaluate the original statements. Their cache key would
         // be a bit-for-bit comparison of every key slot's Hessian block on every call —

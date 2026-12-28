@@ -268,9 +268,9 @@ pub(crate) fn draw_matched_etas<R: rand::Rng>(
     rng: &mut R, eta_factor: &DMatrix<f64>, fitted: &[DVector<f64>], omega_inv: &DMatrix<f64>,
     method: MatchMethod, mut redraw: impl FnMut(&mut [f64], &mut R),
 ) -> Vec<DVector<f64>> {
-    use rand_distr::Distribution;
+    use ferx_model::dist::Distribution;
     // `Normal(0, 1)`, not `StandardNormal`: the draw `simulate_with_options` always made.
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = ferx_model::dist::StandardNormal;
     let pool: Vec<DVector<f64>> = (0..fitted.len())
         .map(|_| {
             let z: Vec<f64> = (0..eta_factor.ncols()).map(|_| normal.sample(rng)).collect();

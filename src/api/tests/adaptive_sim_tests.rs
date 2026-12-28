@@ -4475,14 +4475,14 @@ fn from_spec_runs_the_shipped_tdm_example() {
 // ── diagnostics on the adaptive path (#1280 / #1304) ─────────────────────────
 
 /// `[fit_options] ode_max_steps` starved to a handful of steps, so the driver's segments give
-/// up and freeze-pad their tails. Same structural model as `ODE_NO_IIV`.
+/// up. Same structural model as `ODE_NO_IIV`.
 const ODE_STARVED_BUDGET: &str = crate::test_models::ODE_4;
 
 /// `simulate_adaptive` opens a `SolverStatsScope`, so its runs carry the ODE-solver
 /// diagnostics (#1304 item 2) and the model/data bundle (#1280).
 ///
 /// This is the entry point where a silent solver diagnostic matters most: the controller reads
-/// the simulated state to pick the next dose, so a freeze-padded segment does not merely
+/// the simulated state to pick the next dose, so an inaccurate segment does not merely
 /// mis-plot — it feeds the wrong signal into the next decision and the realized ledger
 /// inherits it. Before this, `ode_predictions_adaptive_impl` and `adaptive_frozen_replay_tv`
 /// recorded into an inactive sink on every path a user could take.
@@ -4494,15 +4494,17 @@ const ODE_STARVED_BUDGET: &str = crate::test_models::ODE_4;
 /// The straddle is the second arm: the identical call on the same model with an ordinary
 /// budget must come back silent, so the assertion is about the starved solve and not about a
 /// message the function always emits.
+///
+/// A decision after the budget ran out has no state to read: the run is refused there, and the
+/// error names the budget.
 #[test]
 fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
-    let decisions = vec![0.0, 24.0];
     let obs = vec![6.0, 30.0, 54.0];
     let pop = population(vec![subj("1", obs.clone(), vec![])]);
-    let opts = AdaptiveSimulateOptions {
+    let mut opts = AdaptiveSimulateOptions {
         seed: Some(1),
-        decision_times: decisions.clone(),
-        // The frozen-replay verifier compares two freeze-padded trajectories on the starved
+        decision_times: vec![0.0],
+        // The frozen-replay verifier compares two unfinished trajectories on the starved
         // model; it is not what is under test here and its outcome is not the assertion.
         verify: false,
         ..Default::default()
@@ -4534,6 +4536,11 @@ fn simulate_adaptive_carries_the_solver_diagnostics_of_its_own_run() {
         "and a clean one must carry no solver diagnostic: {:?}",
         clean.warnings
     );
+    opts.decision_times = vec![0.0, 24.0];
+    let err = simulate_adaptive(&starved, &pop, &starved.default_params, 1, fixed_bolus, &opts)
+        .expect_err("no state to decide on at t=24");
+    let err = err.to_string();
+    assert!(err.contains("t=24") && err.contains("ode_max_steps"), "{err}");
     // The steady-state non-convergence note is excluded: it comes from a process-global sink
     // this driver drains (#1652), and lib-binary writers take no guard (#1289), so a concurrent
     // test capping an equilibration can land it here. Its absence is pinned under a binary-local
@@ -5325,7 +5332,7 @@ fn adaptive_tad_read_only_in_a_condition_is_refused_only_when_the_arm_matters() 
     //   cell  condition   start       verdict   why
     //   A     TAD > 5     empty       runs      both arms give a zero derivative
     //   B     TAD > 5     init 50     runs      the unanchored arm (else) is the arm every
-    //                                           TAD ≤ 0 takes, so the run equals predict()
+    //                                           TAD ≤ 0 takes, so the run tracks predict()
     //   C     TAD < 5     empty       runs      both arms give a zero derivative
     //   D     TAD < 5     init 50     refused   every TAD ≤ 0 takes the ×2 arm, the unanchored
     //                                           clock the else arm
@@ -5376,35 +5383,30 @@ fn adaptive_tad_read_only_in_a_condition_is_refused_only_when_the_arm_matters() 
          static={static_pred:?})"
     );
 
-    // B. Measured bit-identical: the two engines take the same arm on the same segments.
+    // B. The two engines take the same arm on the same segments: measured worst rel 3.8e-15
+    // over 60 initial amounts.
     let (adaptive, static_pred) = tad_oracle_cell(&cell_b, &decisions, vec![0, 1], &obs, vec![]);
     assert!(
         adaptive[0] > 40.0,
         "B: the pre-dose read must carry the init baseline (got {})",
         adaptive[0]
     );
-    for (i, (&a, &s)) in adaptive.iter().zip(static_pred.iter()).enumerate() {
-        assert!(a.is_finite(), "B: adaptive[{i}] = {a} is not finite");
-        assert_eq!(
-            a.to_bits(),
-            s.to_bits(),
-            "B: `TAD > 5` takes its unanchored (else) arm on every TAD a schedule can give the \
-             window, so the run must equal predict() exactly: adaptive={adaptive:?}, \
-             static={static_pred:?}"
-        );
-    }
+    let vs_static = worst_rel(&adaptive, &static_pred, "B: adaptive vs predict()");
+    assert!(
+        vs_static <= 1e-13,
+        "B: `TAD > 5` takes its unanchored (else) arm on every TAD a schedule can give the \
+         window, so the run must track predict(): worst rel {vs_static:e} \
+         (adaptive={adaptive:?}, static={static_pred:?})"
+    );
 
-    // C. Measured bit-identical, as B.
+    // C. As B.
     let (adaptive, static_pred) = tad_oracle_cell(&cell_c, &decisions, vec![0, 1], &obs, vec![]);
-    for (i, (&a, &s)) in adaptive.iter().zip(static_pred.iter()).enumerate() {
-        assert!(a.is_finite(), "C: adaptive[{i}] = {a} is not finite");
-        assert_eq!(
-            a.to_bits(),
-            s.to_bits(),
-            "C: on an empty compartment the arms cannot differ, so `TAD < 5` must run and equal \
-             predict() exactly: adaptive={adaptive:?}, static={static_pred:?}"
-        );
-    }
+    let vs_static = worst_rel(&adaptive, &static_pred, "C: adaptive vs predict()");
+    assert!(
+        vs_static <= 1e-13,
+        "C: on an empty compartment the arms cannot differ, so `TAD < 5` must run and track \
+         predict(): worst rel {vs_static:e} (adaptive={adaptive:?}, static={static_pred:?})"
+    );
 
     // D. With the check disabled the run is 0.108 off `predict()` at its worst read (measured).
     let err = tad_refusal(&cell_d, &decisions, vec![0, 1], &obs, vec![]).unwrap_or_else(|| {
@@ -5977,18 +5979,40 @@ fn adaptive_tad_consumed_by_a_comparison_is_refused() {
 
     // The advice is true for this class too: a controller dose at the subject's first record
     // (t=0) leaves no unanchored window, and the run is valid and equal to `predict()`.
+    //
+    // The RHS switches arm at `TAD` = 5, so t = 5 and 17 are observed: a step of both engines ends
+    // there. Without them one step straddles the switch, and its error depends on where in the
+    // step the switch falls, which the last bit of the step-size controller's exponential decides
+    // (`error_step_scale`; at a tolerance of 1e-12 the error estimate itself carries rounding).
+    // Over 202 exponentials of equal accuracy the two engines then differed by up to 2.1e-10
+    // (median 6.8e-11), each up to 1.7e-10 from the closed form. With a step ending on the switch
+    // they differ by at most 1.9e-14 over the same 202, so the routes agree; the bound is 50 times
+    // that. Each is 8.5e-12 from the closed form in all of them, bound 1e-10.
+    let doses = [0.0, 12.0, 36.0];
+    let obs = vec![0.0, 5.0, 6.0, 17.0, 20.0, 40.0];
     let (fixed, fixed_static) =
-        tad_oracle_cell(ODE_TAD_IN_A_COMPARISON, &[0.0, 12.0, 36.0], vec![0, 1, 2], &obs, vec![]);
-    // Measured worst rel 5.1e-12, at t=20: the RHS switches arm at `TAD` = 5 (t = 5 and 17),
-    // which neither engine breaks on, so the gap is their two step sequences' error across it
-    // at `ode_reltol = 1e-12` — as in the untaken-branch cell at default tolerances. The bound
-    // carries 20× headroom, against the factor-3.3 gap the unanchored run had at t=6.
+        tad_oracle_cell(ODE_TAD_IN_A_COMPARISON, &doses, vec![0, 1, 2], &obs, vec![]);
     let vs_static = worst_rel(&fixed, &fixed_static, "advice applied: adaptive vs predict()");
     assert!(
-        vs_static <= 1e-10,
+        vs_static <= 1e-12,
         "with the advice applied the run must match predict(): worst rel {vs_static:e} \
          (adaptive={fixed:?}, static={fixed_static:?})"
     );
+    // `50` at the origin, `100` per dose, decay at 3k for 5 h after a dose and at k from there on.
+    let decay = |dt: f64| (-0.3 * dt.min(5.0) - 0.1 * (dt - 5.0).max(0.0)).exp();
+    let closed: Vec<f64> = obs
+        .iter()
+        .map(|&t| {
+            let given: Vec<f64> = doses.iter().copied().filter(|&d| d <= t).collect();
+            let mut c = 50.0;
+            for (i, &d) in given.iter().enumerate() {
+                c = (c + 100.0) * decay(given.get(i + 1).copied().unwrap_or(t) - d);
+            }
+            c
+        })
+        .collect();
+    let vs_closed = worst_rel(&fixed, &closed, "advice applied: adaptive vs closed form");
+    assert!(vs_closed <= 1e-10, "adaptive vs closed form: worst rel {vs_closed:e} ({fixed:?})");
 }
 
 /// Finite where `predict()` evaluates the clock (pre-dose `TAD` ≤ 0), overflowing where the
@@ -9414,8 +9438,8 @@ fn eta_key_signals(r: &AdaptiveSimulationResult, id: &str, sim: usize, rep: usiz
 #[test]
 fn drawn_eta_rederives_from_its_id_key() {
     use crate::sim::adaptive::{combine_seed, replicate_key, stable_hash_str, ETA_PURPOSE_SALT};
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::SeedableRng;
-    use rand_distr::{Distribution, Normal};
 
     let model = parse_model_string(&ode_eta_key("0.09, 0.02, 0.04")).expect("parse");
     let params =
@@ -9432,7 +9456,7 @@ fn drawn_eta_rederives_from_its_id_key() {
         let key = replicate_key(sim, 1, 1) as u64;
         let s = combine_seed(ETA_KEY_SEED ^ ETA_PURPOSE_SALT, stable_hash_str(id));
         let mut rng = rand::rngs::StdRng::seed_from_u64(combine_seed(s, key));
-        let normal = Normal::new(0.0, 1.0).unwrap();
+        let normal = StandardNormal;
         let z: Vec<f64> = (0..model.n_eta).map(|_| normal.sample(&mut rng)).collect();
         (&factor * nalgebra::DVector::from_vec(z)).iter().copied().collect()
     };

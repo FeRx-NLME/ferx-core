@@ -5,6 +5,7 @@ pub(crate) use ferx_model::estimation::gauss_hermite;
 // keeps its private intra-doc links from being rendered as broken by `cargo doc`.
 pub mod bayes;
 pub(crate) mod bayes_mu_design;
+pub(crate) mod clean_scan;
 pub(crate) mod cov_diagnostics;
 pub(crate) mod covariance;
 pub(crate) mod covariate_mu_ref;
@@ -17,7 +18,9 @@ pub mod gauss_newton;
 pub(crate) mod hmc;
 pub mod impmap;
 pub mod importance_sampling;
+pub(crate) mod inner_metric;
 pub mod inner_optimizer;
+pub(crate) mod mu_shift;
 pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;
 pub(crate) mod mstep_newton;

@@ -13474,10 +13474,8 @@ fn unanchored_dose_clock_error_is_silent_when_the_derivative_does_not_depend_on_
 fn unanchored_dose_clock_error_is_silent_when_the_state_arrived_non_finite() {
     // #1534 review round 2, finding A (2), and #1570's review, row 2. A state that arrived with
     // a non-finite component was broken before this segment — by `init(...)`, a `NaN` bolus at
-    // the break, or an earlier segment's divergence, whose other components the solver then
-    // padded with their last values (#1539). Its finite components are that pad, not an
-    // integrated state, so it is not probed: no verdict rests on it, and none depends on what
-    // the pad holds.
+    // the break, or an earlier segment's divergence. It is not probed: no verdict rests
+    // on it, and none depends on what its finite components hold.
     //
     // Two components, because one would not do: here `central` is finite and reads `TAD` in a
     // comparison whose arms differ at 50, so probing this `u_start` WOULD find a dependence. The
@@ -14385,13 +14383,16 @@ fn an_ss_record_resets_the_absorption_forcing_in_both_walkers() {
 /// train (say `t > record` on its `j = 0` term, or a cutoff that cancelled the record itself)
 /// would move the trough while every tolerance-based SS test stayed green. The bits below
 /// were recorded on `a1084260`, before the argument existed, for both kernels at the model's
-/// default tolerances.
+/// default tolerances. They moved by 1 ulp (first-order) and 3 ulp (transit) with the
+/// exponential from a table (`ferx_model::math::exp`; `libm::exp` gives the old bits back). The
+/// first-order trough is 1.8e-12 of the closed form's away from it before and after, which is the
+/// integration's error.
 #[test]
 fn the_ss_equilibration_trough_is_bit_identical_under_the_reset_gate() {
     let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
     let kernels: [(InputRateKind, &[usize], [f64; 2], [u64; 1]); 2] = [
         (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397139]),
-        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333974]),
+        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333975]),
     ];
     for (kind, slots, args, bits) in kernels {
         let mut ode = first_order_one_cpt_spec();
@@ -16882,4 +16883,91 @@ fn the_window_end_side_of_a_stage_is_a_guard_of_the_plan() {
     // Recorded there, the plan reads the tail side.
     let fresh = record(3.5);
     assert_relative_eq!(run(&fresh, 3.5).expect("serves"), tail, max_relative = 1e-12);
+}
+
+/// `predict()` of a parsed two-state model at one record, dosed by the CSV line `dose`
+/// (`ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II`).
+fn predict_two_states(
+    typical: &[(&str, f64)], odes: &str, y: &str, method: &str, dose: &str, at: f64,
+) -> f64 {
+    let thetas: String =
+        typical.iter().map(|(n, v)| format!("  theta TV{n}({v:e}, 0.0, 1e80)\n")).collect();
+    let params: String = typical.iter().map(|(n, _)| format!("  {n} = TV{n}\n")).collect();
+    let src = format!(
+        "[parameters]\n{thetas}  omega ETA_A ~ 0.09\n  sigma ADD ~ 0.04\n\
+         [individual_parameters]\n{params}  SHIFT = ETA_A\n\
+         [structural_model]\n  ode(states=[a, b])\n[odes]\n{odes}\n\
+         [scaling]\n  y = {y} + SHIFT\n[error_model]\n  DV ~ additive(ADD)\n\
+         [fit_options]\n  ode_method = {method}\n"
+    );
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("the model parses");
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n{dose}\n1,{at},1,0,0,1,0,0,0\n");
+    std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
+    let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, None).unwrap();
+    crate::predict(&model, &pop, &model.default_params).unwrap()[0].pred
+}
+
+/// Through a parsed model: a state growing as its square from 3.8 has no value at 5 h (it leaves
+/// every bound at 0.83 h; `auto` had answered `-0.76`), and an absorption at the rate 1e54 has the
+/// bolus's (the rate stands in the equation: a theta stops at 1e9). An output inside the transfer
+/// has the amount moved by then. The wrong answers are those of two solver rules that were tried
+/// and dropped; the guard and the pivot tolerance themselves are pinned, with their mutations, by
+/// `a_solution_that_leaves_every_bound_is_never_continued_past_it` and
+/// `a_transfer_too_fast_for_the_step_loses_nothing_unsaid` in `ode/stiffness_tests.rs`. Mutations
+/// here: no weighing; the floor left at `min_dt`; the fast frame of the driver taken while steps are
+/// shorter than that (the output inside the transfer).
+#[test]
+fn a_solve_that_cannot_be_trusted_gives_no_number() {
+    let dose = |amt: f64| format!("1,0,0,1,{amt},1,1,0,0");
+    let grow = |method| {
+        let odes = "  d/dt(a) = K * a * a\n  d/dt(b) = -b";
+        predict_two_states(&[("K", 0.316)], odes, "a", method, &dose(3.8), 5.0)
+    };
+    let (auto, explicit) = (grow("auto"), grow("rk45"));
+    assert!(!auto.is_finite() || auto.abs() > 1e6, "{auto}");
+    assert!(auto == explicit || (auto.is_nan() && explicit.is_nan()), "{auto} vs {explicit}");
+
+    // `b' = -KE b²` from 100 once the depot is empty (a linear system is not stepped).
+    let want = 100.0 / (1.0 + 100.0 * 0.01 * 2.0);
+    for ka in ["1e7", "1e13", "1e54", "1e80"] {
+        let odes = format!("  d/dt(a) = -K * {ka} * a\n  d/dt(b) = K * {ka} * a - KE * b * b");
+        let typical = [("K", 1.0), ("KE", 0.01)];
+        let got = predict_two_states(&typical, &odes, "b", "auto", &dose(100.0), 2.0);
+        assert!((got / want - 1.0).abs() < 1e-3, "{ka}: {got}");
+    }
+    let odes = "  d/dt(a) = -K * 1e13 * a\n  d/dt(b) = K * 1e13 * a - KE * b * b";
+    let typical = [("K", 1.0), ("KE", 0.01)];
+    let got = predict_two_states(&typical, odes, "b", "rodas4", &dose(100.0), 3e-13);
+    let want = 100.0 * (1.0 - (-3.0f64).exp());
+    eprintln!("inside the transfer: {got} for {want}");
+    assert!((got / want - 1.0).abs() < 1e-3, "inside the transfer: {got} for {want}");
+}
+
+/// Through a parsed model: a state that only accumulates has no steady state, whatever rounding
+/// is left on `1 − M_ii`. The exact solve had once taken 1e-16 there for a rate and predicted
+/// an exposure of 1e18. It declines, the dosing history is run as far as the cap (50 cycles),
+/// and the concentration beside it, which has a steady state, keeps it. Over 60 elimination
+/// rates, whose roundings differ. Mutation: a pivot tolerance that does not see the one.
+#[test]
+fn an_accumulating_state_has_no_steady_state() {
+    let (ii, kin) = (24.0, 0.01);
+    let mut worst = 0.0f64;
+    for i in 0..60 {
+        let k = 0.5 + 0.01 * i as f64;
+        let typical = [("K", k), ("KIN", kin)];
+        let odes = "  d/dt(a) = KIN - K * a\n  d/dt(b) = a";
+        let at = |y| predict_two_states(&typical, odes, y, "auto", "1,0,0,1,100,1,1,1,24", 1.0);
+        // The most 51 cycles can hold: all of every dose, and the input since the first.
+        let most = 51.0 * (100.0 + kin * ii) / k;
+        let b = at("b");
+        assert!(b > 0.0 && b < most, "k {k}: exposure {b:e}, at most {most}");
+        let e = (-k * ii).exp();
+        let want = kin / k + 100.0 / (1.0 - e) * (-k).exp();
+        let gap = (at("a") / want - 1.0).abs();
+        assert!(gap.is_finite());
+        worst = worst.max(gap);
+    }
+    eprintln!("the concentration at steady state: worst {worst:.1e}");
+    assert!(worst < 1e-3, "{worst:.1e}");
 }

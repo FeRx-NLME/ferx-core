@@ -34,6 +34,20 @@ $$
 
 The inner loop uses BFGS, falling back to Nelder-Mead simplex if BFGS fails.
 
+#### The search's curvature {#inner-loop-metric}
+
+BFGS learns the curvature of the individual objective from its steps, one direction per step. Most of that curvature needs no learning. Writing $g_j = \nabla_\eta f_j$ and $R_j$ for the residual variance,
+
+$$
+\nabla^2_\eta \ell = \underbrace{\sum_j \left( \frac{g_j g_j^\top}{R_j} + \frac{\nabla R_j \nabla R_j^\top}{2 R_j^2} \right) + \Omega^{-1}}_{M(\eta)} + S(\eta),
+$$
+
+where $M$, the expectation of the Hessian over the observations, is made of the gradients the search has just computed. So it is formed exactly at every step, and BFGS learns only the remainder $S$ (a structured quasi-Newton method; Dennis, Gay & Welsch 1981). With correlated residuals (`block_sigma`, or a `correlation` line) the two terms are $G^\top R^{-1} G$ and $\tfrac12\operatorname{tr}(R^{-1}\partial_k R\,R^{-1}\partial_l R)$; $f_j$ moves only row and column $j$ of $R$, so the second needs one $n^3$ product per step and not one per random effect. $S$ is scaled down when the total overstates the curvature a step measured. A full step that measures negative curvature doubles the next one.
+
+This changes the path to the mode and not the mode: on the bundled warfarin, IOV, BLOQ, residual-error-IIV and two-compartment examples both searches end at the same objective to $10^{-13}$, in 19-39% fewer steps. From a poor start with one local descent (`inner_restarts = 0`) the two can end in different modes of a subject that has several, in either direction; with the default multi-start they agreed for every subject of 192 out of 193 examples and halved or doubled starts, and on the last one subject of 36 ended in a higher mode at the start values, with the fit's final OFV unchanged.
+
+Two kinds of search keep the plain metric. Without the exact gradients of the individual predictions there is nothing to form $M$ from (finite differences, or censored rows beside correlated ones). And where the prediction has a kink the objective has no Hessian: an `if`, `min` or `max` that reads a random effect, or a random effect that moves a dose time (a lag, a modeled duration or rate, a zero-order window) or reaches the condition of an `if`, `min` or `max` in `[odes]`, whose kink lies where that time or switch crosses an observation. BFGS copes there because its accumulated metric learns the kink as a steep curvature, which rebuilding it at every step would undo.
+
 #### When an inner solve counts as converged {#inner-loop-convergence}
 
 A subject's EBE is reported converged only when it is **stationary**: that flag is what `n_ebe_unconverged`, the [`max_unconverged_frac`](../model-file/fit-options.qmd) trial guard and AGQ's per-subject acceptance read. BFGS certifies its own result on the gradient norm, $\lVert\nabla_\eta\rVert < \texttt{inner\_tol}$, or — on an objective with a solver noise floor (an ODE, or a transit/IG subject rerouted to its ODE twin) — on the objective-stall stop.
@@ -233,11 +247,32 @@ The gates are only a *rejected-trial guarantee* when the reference is the point 
 |---|---|---|
 | NLopt SLSQP | requested only at the first trial of a line search (`mode = −2`) and discarded when that trial fails the L1-merit test; later trials request no gradient; the accepted iterate is re-evaluated with its gradient (`mode = −1`) at the same point | **on** — fires only at a *fresh* point (one whose `x` differs from the previous evaluation's, i.e. a first trial) and measures against the last point at which a gradient was requested, which is then the current iterate; a first trial worse than the iterate fails the merit test and is rejected. The `line > 10` acceptance is a re-evaluation at a non-fresh point, where the guard is off by construction |
 | NLopt MMA | requested at every inner candidate, copied into the model only when `fcur < minf` | **on** — measures against the best evaluation, which with bounds only is exactly MMA's acceptance reference |
-| NLopt L-BFGS (Luksan) | requested at every trial and *read*: `pnint1` interpolates the next step length from the rejected trial's directional derivative; acceptance is relative to the current iterate, which ferx cannot observe, and a trial that passes sufficient decrease but fails the curvature condition is rejected yet can be the best evaluation seen | **off** — no reference ferx can form is a rejected-trial guarantee, so the salvage is always bought |
+| NLopt L-BFGS (Luksan) | requested at every trial and *read*: `pnint1` interpolates the next step length from the rejected trial's directional derivative; acceptance is relative to the current iterate, which ferx cannot observe, and a trial that passes sufficient decrease but fails the curvature condition is rejected yet can be the best evaluation seen | **off** — no reference ferx can form is a rejected-trial guarantee for a trial near the iterate. One above the start of the run is certain to be rejected, and there the salvage is bought [for its slope only](#slope-salvage) |
 | built-in BFGS / L-BFGS | never requested: the backtracking line search evaluates the objective alone; the gradient runs only at the accepted point, measured against the previous accepted iterate | unreachable at a rejected trial by construction |
 | Gauss-Newton, trust region, BOBYQA | never reach the per-subject assembly, or never form a gradient | not applicable |
 
-Measured on the bundled examples: under SLSQP, every fit on which the guard fires (10 examples, 1 to 13 skipped salvages each) keeps every estimate, standard error, OFV, iteration count and sdtab byte-identical to the unguarded run, at up to 4× less wall time where the salvage dominated (`mm_multistart`, 18.2 s → 4.5 s). Under NLopt L-BFGS, the default for analytic models, nothing changes. The bundled reproducer `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv` is unchanged to the byte under either optimizer: after #1519 its 15 remaining declines all sit at one trial whose excess over the incumbent is 33 units on 1,200 observations — nothing there is blown up.
+Measured on the bundled examples: under SLSQP, every fit on which the guard fires (10 examples, 1 to 13 skipped salvages each) keeps every estimate, standard error, OFV, iteration count and sdtab byte-identical to the unguarded run, at up to 4× less wall time where the salvage dominated (`mm_multistart`, 18.2 s → 4.5 s). Under NLopt L-BFGS, the default for analytic models, the guard changes nothing. The bundled reproducer `examples/one_cpt_transit.ferx` + `data/datsim_oral.csv` is unchanged to the byte under either optimizer: after #1519 its 15 remaining declines all sit at one trial whose excess over the incumbent is 33 units on 1,200 observations — nothing there is blown up.
+
+#### Under L-BFGS a hopeless trial costs two solves {#slope-salvage}
+
+NLopt's L-BFGS accepts a trial only when it is lower than the current iterate, so its iterates
+descend from the point the run started at. A trial **above that start** is therefore rejected,
+wherever the iterate is by then. The line search reads one number from its gradient, the slope along
+the step, and the update of the Hessian approximation reads nothing. For a subject that would need
+reconverged finite differences there, ferx takes that slope with **two** re-solves along the step
+instead of `2·n_free`. The two give the same slope up to the error of the differences, so such a
+fit can take another path after the trial, and end elsewhere on an objective with several optima.
+
+The slope applies to FOCE and FOCEI, with and without IOV. Laplace and quadrature form their scores
+together with the objective, before it is known that the trial is rejected, and a mixture has its own
+salvage: they still pay in full.
+
+#### Under L-BFGS a trial without an objective costs no gradient {#undefined-trial}
+
+At a trial where a subject has **no objective at all** (an ODE solve
+[did not finish](../model-file/ode-models.qmd#unfinished-solves), or the prediction is not finite)
+the optimizer bisects and reads no gradient, so none is formed. An inner search that starts at such
+a point ends there, instead of taking finite differences between failed solves.
 
 ### Analytic scope: models and readouts {#analytic-scope-models-and-readouts}
 
@@ -1146,10 +1181,9 @@ counted in the reported wall time. It can exceed the fit's own: on the synthetic
 `tests/lower_optimum_probe.rs` the fit takes 0.8 s and the refit 5.4 s (macOS arm64, one
 thread), and on the melphalan model below 1.1 s and 0.4 s.
 
-The probe is a single restart, not a search, and on a flat objective its outcome can depend
-on the platform: on that fixture the refit lands 3.15 below the fit on macOS arm64 (a
-warning) and 0.08 below it on Linux arm64 (a note). A clean note is not proof that no lower
-optimum exists.
+The probe is a single restart, not a search: on that fixture, with
+`inner_optimizer = lbfgs`, the refit lands 0.19 below the fit (a note), while the lower optimum sits 3.2 below it. A clean note is not proof that no
+lower optimum exists.
 
 On a melphalan two-compartment ODE model (68 subjects, 221 observations, block Ω on CL, V
 and V2; macOS arm64):

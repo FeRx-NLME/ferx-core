@@ -93,12 +93,11 @@ fn t0_seeded_stream_without_supplied_etas_is_frozen() {
     let iov = seeded_hash(&iov_model, &iov_pop);
     let tv = seeded_hash(&tv_model, &tv_pop);
     eprintln!("T0 iov = ({}, {:#018x}), tv = ({}, {:#018x})", iov.0, iov.1, tv.0, tv.1);
-    // Linux measured at 9ce26639e on aarch64 and x86_64 (glibc 2.41): the same bits.
-    let (want_iov, want_tv) = if cfg!(target_os = "macos") {
-        ((440, 0x3947_84ed_6ce6_19d4u64), (144, 0x8ba2_7d23_3993_edfcu64))
-    } else {
-        ((440, 0xad00_6390_06f7_f296u64), (144, 0x18b9_0714_ff60_6b3eu64))
-    };
+    // Measured on Linux x86_64 (`ferx_model::math` and `ferx_model::dist` give the same bits
+    // everywhere). The bits moved twice, by the exponential from a table and by the closed forms as
+    // steps of their modes; either alone moves them. No draw did: all 584 rows are within 1e-15
+    // of the old ones, relative, where a draw out of order moves a row by its own size.
+    let (want_iov, want_tv) = ((440, 0x52a0_e162_0de5_e22bu64), (144, 0x801d_83f1_c90e_4461u64));
     assert_eq!(iov, want_iov, "warfarin_iov seeded stream moved");
     assert_eq!(tv, want_tv, "tvcov_oral_wt seeded stream moved");
 }
@@ -356,7 +355,7 @@ fn t6_derived_occasions_match_their_kappa() {
 fn residual_stream_gap(out: &SimulationOutput, seed: u64) -> f64 {
     use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = ferx_model::dist::StandardNormal;
     let z: Vec<f64> = out.results.iter().map(|_| rng.sample(normal)).collect();
     let ratio: Vec<f64> =
         out.results.iter().map(|r| (r.outcome.continuous_value() - r.ipred) / r.ipred).collect();

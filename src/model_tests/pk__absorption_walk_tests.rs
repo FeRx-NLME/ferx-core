@@ -702,9 +702,9 @@ fn a_walk_recording_at_a_point_routed_to_the_twin_fails_as_that_point() {
     assert_eq!(d, WalkDomain::Twin, "a disconnected peripheral");
     assert!(why.contains("Q = 0"), "{why}");
     assert_eq!(scope, FailScope::Point);
-    // `k10 = k21 = 1` with `k12 = 1e-17`: `s² − 4d` rounds to 0, so `α = β`, on both
-    // occasions (occasion 2's `k10` a recorded value).
-    let (d, why, scope) = record(&two, &subject, [1.0, 1.0], 1e-16, 1e-16);
+    // `k10 = k21 = 1` with `k12 = 1e-41`: the roots differ by 6e-21, so `α = β` as numbers, on
+    // both occasions (occasion 2's `k10` a recorded value).
+    let (d, why, scope) = record(&two, &subject, [1.0, 1.0], 1e-40, 1e-40);
     assert_eq!(d, WalkDomain::Twin, "confluent macro rates");
     assert!(why.contains("confluent"), "{why}");
     assert_eq!(scope, FailScope::Point);

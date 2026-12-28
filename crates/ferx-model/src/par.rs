@@ -18,6 +18,32 @@
 
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch of ferx-core's inner search: it learns its whole metric from the steps. Here
+    /// because a leaf runs on whichever worker steals it, so it must read the value of the test that
+    /// spawned it, on or off, and only [`run_ranges`] sees every leaf.
+    pub static PLAIN_METRIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets [`PLAIN_METRIC`] on this thread until dropped, then what it was before.
+#[cfg(any(test, feature = "test-support"))]
+pub struct PlainMetric(bool);
+
+#[cfg(any(test, feature = "test-support"))]
+impl PlainMetric {
+    pub fn set(on: bool) -> Self {
+        Self(PLAIN_METRIC.replace(on))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for PlainMetric {
+    fn drop(&mut self) {
+        PLAIN_METRIC.set(self.0);
+    }
+}
+
 /// Leaves per worker. A started leaf cannot be handed off, so at the end of a pass the other
 /// workers wait on at most one leaf: about `1 / (workers × LEAVES_PER_THREAD)` of the items.
 const LEAVES_PER_THREAD: usize = 16;
@@ -33,11 +59,15 @@ fn run_ranges(n: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     // A leaf may run on a worker another fit shares: it reads the plans of the fit that spawned
     // it (#2786).
     let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+    #[cfg(any(test, feature = "test-support"))]
+    let plain = PLAIN_METRIC.get();
     let grain = grain(n, rayon::current_num_threads());
     // `with_max_len(1)`: every leaf is its own job, so an idle worker can always steal one.
     (0..n.div_ceil(grain)).into_par_iter().with_max_len(1).for_each(|leaf| {
         let lo = leaf * grain;
         let hi = (lo + grain).min(n);
+        #[cfg(any(test, feature = "test-support"))]
+        let _plain = PlainMetric::set(plain);
         crate::parser::model_parser::rhs_regcode::kernel_jit::in_fit(fit, || f(lo, hi))
     });
 }

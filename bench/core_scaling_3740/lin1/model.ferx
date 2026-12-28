@@ -1,0 +1,26 @@
+[parameters]
+  theta TVCL(6, 0.04, 400)
+  theta TVV(28, 0.4, 4000)
+  theta TVKA(1.5, 0.01, 100)
+  omega ETA_CL ~ 0.18
+  omega ETA_V ~ 0.12
+  omega ETA_KA ~ 0.32
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  method = focei
+  maxiter = 2000
+  covariance = true
+  gradient = auto
+  checkpoint = false

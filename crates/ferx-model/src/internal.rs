@@ -930,6 +930,7 @@ impl sealed::Sealed for ErrorSpec {}
 pub trait OdeSolverStatsInternal: sealed::Sealed + Sized {
     fn kept_clamped_steps(&self) -> usize;
     fn kept_unfinished_segments(&self) -> usize;
+    fn stopped_short_segments(&self) -> usize;
     fn merge(&mut self, other: &OdeSolverStats);
 }
 impl OdeSolverStatsInternal for OdeSolverStats {
@@ -938,6 +939,9 @@ impl OdeSolverStatsInternal for OdeSolverStats {
     }
     fn kept_unfinished_segments(&self) -> usize {
         OdeSolverStats::kept_unfinished_segments(self)
+    }
+    fn stopped_short_segments(&self) -> usize {
+        OdeSolverStats::stopped_short_segments(self)
     }
     fn merge(&mut self, other: &OdeSolverStats) {
         OdeSolverStats::merge(self, other)

@@ -17,7 +17,7 @@
 //! eigenvalue of a fast liver compartment costs nothing) and an error at roundoff rather than
 //! at `ode_reltol`.
 //!
-//! **Padé, never eigendecomposition.** [`Expm::exp`] is Higham's (2005) scaling-and-squaring
+//! **Padé, never eigendecomposition.** `kernel_jit::linear` is Higham's (2005) scaling-and-squaring
 //! with the degree-13 diagonal Padé approximant. A transit chain at one rate `KTR` is a
 //! *defective* matrix — one Jordan block, whose `t·e^{−kt}` / `t²·e^{−kt}` terms are what makes
 //! the absorption Erlang-shaped — and an eigendecomposition is singular or catastrophically
@@ -30,12 +30,12 @@
 //! only, so the dual run differentiates the very computation the `f64` run reports.
 
 use super::solver::SolPointG;
-use crate::sens::linsolve::{lu_factor_in_place_g, lu_solve_in_place_g};
+use crate::math::PortableMath;
 use crate::sens::num::NonRecRead;
 use crate::sens::num::PkNum;
 
 /// Degree-13 Padé numerator coefficients `b_0..b_13` (Higham 2005, Table 10.4 / eq. 10.33).
-const PADE13: [f64; 14] = [
+pub const PADE13: [f64; 14] = [
     64_764_752_532_480_000.0,
     32_382_376_266_240_000.0,
     7_771_770_303_897_600.0,
@@ -61,442 +61,27 @@ const THETA13: f64 = 5.371_920_351_148_152;
 /// rather than looping on an `inf` norm — the same hang the markov `expm` guards against.
 const MAX_SQUARINGS: u32 = 64;
 
-/// Row-major `n×n` product `x·y`, into `out`.
+/// The halvings that bring a norm under `θ₁₃`; `None` when it is not finite or needs more than
+/// `MAX_SQUARINGS`.
+pub fn squarings(norm: f64) -> Option<usize> {
+    // `⌈log₂ x⌉` off the exponent of `x > 1`, one more unless `x` is that power of two.
+    let bits = (norm / THETA13).max(1.0).to_bits();
+    let s = (bits >> 52) as usize - 1023 + usize::from(bits << 12 != 0);
+    (norm.is_finite() && s <= MAX_SQUARINGS as usize).then_some(s)
+}
+
+/// Matrix exponential `exp(A)` of the row-major `n×n` matrix `a`: [`RecHooks::linear_flow`]
+/// from every unit vector over one unit of time.
 ///
-/// A factor that is a **structural** zero — value 0 and no derivative at all, no jet and no
-/// tape node (`structural_zero`) — is skipped: its products add exactly 0 to every
-/// component, so the result is bit-identical (up to the sign of a zero). A PK generator is
-/// mostly such zeros (a transit chain is bidiagonal, its powers stay near-triangular), and in
-/// a dual type every skipped product is a full jet multiply. A zero that is only *numerically*
-/// zero — `θ − θ₀` at `θ = θ₀`, a taped or jet-carrying value — is not constant and is kept.
-fn matmul_into<T: PkNum>(x: &[T], y: &[T], n: usize, out: &mut [T], row_finite: &mut [bool]) {
-    use crate::sens::linsolve::all_finite;
-    // A recording takes the product as one call (#2980): compact code at run time, not the
-    // product written out lane by lane in the plan's kernel. (A failed call fails the recording.)
-    if let Some(c) = T::mat_mul(&x[..n * n], &y[..n * n], n) {
-        match c {
-            Some(c) => out[..n * n].copy_from_slice(&c),
-            // The recorder failed the recording; nothing reads this product, but leave no stale
-            // one behind.
-            None => out[..n * n].fill(T::from_f64(f64::NAN)),
-        }
-        return;
-    }
-    // A skipped `x[i][k]` multiplies row `k` of `y`, which must be finite for the skipped
-    // products to be exactly `±0` (`all_finite`).
-    for (k, f) in row_finite.iter_mut().enumerate().take(n) {
-        *f = crate::sens::linsolve::skips_zeros::<T>()
-            && y[k * n..(k + 1) * n].iter().all(|&v| all_finite(v));
-    }
-    // The common compartment counts as literals into the one inlined loop, so it unrolls at
-    // each size; the same products in the same order, skips included (#1564).
-    match n {
-        2 => accumulate(x, y, 2, out, row_finite),
-        3 => accumulate(x, y, 3, out, row_finite),
-        4 => accumulate(x, y, 4, out, row_finite),
-        _ => accumulate(x, y, n, out, row_finite),
-    }
-}
-
-/// [`matmul_into`]'s accumulation: `out = x·y`, skipping a structural-zero `x[i][k]` whose
-/// row `k` of `y` is finite. Inlined into each call so a literal `n` unrolls the loops.
-#[inline(always)]
-fn accumulate<T: PkNum>(x: &[T], y: &[T], n: usize, out: &mut [T], row_finite: &[bool]) {
-    use crate::sens::linsolve::structural_zero;
-    let (x, y, out) = (&x[..n * n], &y[..n * n], &mut out[..n * n]);
-    out.fill(T::from_f64(0.0));
-    for i in 0..n {
-        for k in 0..n {
-            let xik = x[i * n + k];
-            if row_finite[k] && structural_zero(xik) {
-                continue;
-            }
-            for j in 0..n {
-                out[i * n + j] = out[i * n + j] + xik * y[k * n + j];
-            }
-        }
-    }
-}
-
-/// [`matmul_into`] into a new matrix.
-#[cfg(test)]
-fn matmul<T: PkNum>(x: &[T], y: &[T], n: usize) -> Vec<T> {
-    let mut out = vec![T::from_f64(0.0); n * n];
-    matmul_into(x, y, n, &mut out, &mut vec![false; n]);
-    out
-}
-
-/// `Σ_k c_k·M_k`, each `M_k` an `n×n` row-major matrix, plus `c_I·I` when `c_i` is nonzero,
-/// into `out`.
-fn lincomb_into<T: PkNum>(terms: &[(f64, &[T])], c_i: f64, n: usize, out: &mut [T]) {
-    out[..n * n].fill(T::from_f64(0.0));
-    for &(c, m) in terms {
-        let c = T::from_f64(c);
-        for (o, &v) in out.iter_mut().zip(&m[..n * n]) {
-            *o = *o + c * v;
-        }
-    }
-    if c_i != 0.0 {
-        for i in 0..n {
-            out[i * n + i] = out[i * n + i] + T::from_f64(c_i);
-        }
-    }
-}
-
-/// One Padé approximant `R` of a scaled matrix (`key`, empty when the type carries a tape and
-/// the entry is never matched) and the squarings computed from it: `powers[k] = R^(2^k)`.
-/// `powers` is empty when the approximant's denominator was singular.
-struct PadeEntry<T> {
-    key: Vec<T>,
-    reusable: bool,
-    powers: Vec<Vec<T>>,
-}
-
-/// Where [`Expm::exp`] left an exponential: valid until the next [`Expm::reset`].
-#[derive(Clone, Copy)]
-pub struct ExpmSlot {
-    entry: usize,
-    power: usize,
-}
-
-/// Matrix exponentials of `n×n` matrices sharing one workspace, so a segment's products
-/// allocate once rather than once each.
-///
-/// Two exponentials whose *scaled* matrices `A·2^{−s}` are the same bits share their Padé
-/// approximant, and the one with more squarings continues the other's: `exp(A·4)` is
-/// `exp(A·2)` squared once whenever `A·2` is below `θ₁₃` and `A·4` is not. PK sampling
-/// designs (0.5, 1, 2, 4, 8, 12, 24 h) are full of such gaps. The result is bit-identical to
-/// computing each from scratch — the same operations on the same bits — and only types that
-/// carry no tape are reused ([`PkNum::same_bits_untaped`]); a taped one keeps just the final
-/// power of each result.
-pub struct Expm<T> {
-    n: usize,
-    a1: Vec<T>,
-    a2: Vec<T>,
-    a4: Vec<T>,
-    a6: Vec<T>,
-    t1: Vec<T>,
-    t2: Vec<T>,
-    u: Vec<T>,
-    v: Vec<T>,
-    col: Vec<T>,
-    piv: Vec<T>,
-    row_finite: Vec<bool>,
-    cache: Vec<PadeEntry<T>>,
-    /// `n×n` buffers [`Self::reset`] released, handed out again for approximants, their
-    /// squarings and keys (#2549): a fit's segments otherwise allocate and free several per
-    /// new exponential.
-    spare: Vec<Vec<T>>,
-    /// Emptied `powers` lists, likewise.
-    spare_powers: Vec<Vec<Vec<T>>>,
-}
-
-impl<T: PkNum> Expm<T> {
-    pub fn new(n: usize) -> Self {
-        let z = || vec![T::from_f64(0.0); n * n];
-        Expm {
-            n,
-            a1: z(),
-            a2: z(),
-            a4: z(),
-            a6: z(),
-            t1: z(),
-            t2: z(),
-            u: z(),
-            v: z(),
-            col: vec![T::from_f64(0.0); n],
-            piv: vec![T::from_f64(0.0); crate::sens::linsolve::lu_piv_len::<T>(n)],
-            row_finite: vec![false; n],
-            cache: Vec::new(),
-            spare: Vec::new(),
-            spare_powers: Vec::new(),
-        }
-    }
-
-    /// An `n×n` buffer: a released one, or a new one. Its contents are unspecified; every
-    /// caller writes all of it.
-    fn buffer(spare: &mut Vec<Vec<T>>, n: usize) -> Vec<T> {
-        let mut v = spare.pop().unwrap_or_default();
-        v.clear();
-        v.resize(n * n, T::from_f64(0.0));
-        v
-    }
-
-    /// Forget every cached approximant (and invalidate every [`ExpmSlot`]).
-    pub fn reset(&mut self) {
-        for mut e in self.cache.drain(..) {
-            self.spare.append(&mut e.powers);
-            self.spare_powers.push(e.powers);
-            if e.key.capacity() > 0 {
-                self.spare.push(e.key);
-            }
-        }
-    }
-
-    /// Matrix exponential `exp(A)` of the row-major `n×n` matrix `a`, by scaling and squaring
-    /// with the degree-13 diagonal Padé approximant (Higham 2005); read it with [`Self::get`].
-    ///
-    /// Returns `None` when the value part is non-finite, the norm needs more than
-    /// `MAX_SQUARINGS` halvings, or the Padé denominator `V − U` is singular (it is not, for
-    /// any finite input in range — the guard is for a diverged parameter set).
-    ///
-    /// The scaling exponent `s` is chosen from `‖A.val()‖₁`, so at `T = Dual2` the jets ride a
-    /// computation fixed by the value part and the result is the exact derivative of the
-    /// approximant the `f64` run returns. That approximant's Fréchet derivative is itself an
-    /// accurate approximation of `exp`'s (Al-Mohy & Higham 2009), which the FD parity tests
-    /// pin.
-    pub fn exp(&mut self, a: &[T]) -> Option<ExpmSlot> {
-        let n = self.n;
-        debug_assert_eq!(a.len(), n * n, "expm: matrix must be n×n row-major");
-        if n == 0 {
-            return None;
-        }
-        // The squaring count, on the values ([`pade_squarings`]; a recording type re-checks it
-        // on every evaluation): `−1` for a non-finite value or a norm past `MAX_SQUARINGS`.
-        let mut args = a[..n * n].to_vec();
-        args.push(T::from_f64(n as f64));
-        let host = T::host(crate::sens::num::HostFn::PadeSquarings, &args);
-        let need = host[0];
-        let out1 = host.get(1).copied().unwrap_or_else(|| T::from_f64(1.0));
-        // A recording type (#2786) takes the count as data: the scale `2⁻ˢ` the analysis returns
-        // with it, the squarings a run-time repeat call (`RecHooks::repeat`) — the value path's
-        // arithmetic at every count, checked only that the count exists.
-        let (s, counted, scale) = if T::RECORDS_BRANCHES {
-            if !need.br_cmp_c(crate::sens::num::BranchCmp::Ge, 0.0) {
-                return None;
-            }
-            (0, Some(need), out1)
-        } else {
-            let s = need.br_value();
-            if s < 0.0 {
-                return None;
-            }
-            (s as usize, None, T::from_f64(0.5_f64.powi(s as i32)))
-        };
-        for (o, &x) in self.a1.iter_mut().zip(a) {
-            *o = x * scale;
-        }
-        let reusable = counted.is_none() && self.a1[0].same_bits_untaped(&self.a1[0]).is_some();
-        let found = reusable
-            .then(|| {
-                self.cache.iter().position(|e| {
-                    e.reusable
-                        && e.key
-                            .iter()
-                            .zip(&self.a1)
-                            .all(|(x, y)| x.same_bits_untaped(y) == Some(true))
-                })
-            })
-            .flatten();
-        let idx = match found {
-            Some(i) => i,
-            None => {
-                let mut powers = self.spare_powers.pop().unwrap_or_default();
-                if let Some(r) = self.pade() {
-                    powers.push(r);
-                }
-                let key = if reusable {
-                    let mut k = Self::buffer(&mut self.spare, 0);
-                    k.extend_from_slice(&self.a1);
-                    k
-                } else {
-                    Vec::new()
-                };
-                self.cache.push(PadeEntry { key, reusable, powers });
-                self.cache.len() - 1
-            }
-        };
-        let Expm { cache, row_finite, spare, .. } = self;
-        let entry = &mut cache[idx];
-        if entry.powers.is_empty() {
-            return None;
-        }
-        if entry.reusable {
-            while entry.powers.len() <= s {
-                let last = entry.powers.last().expect("non-empty");
-                let mut sq = Self::buffer(spare, n);
-                matmul_into(last, last, n, &mut sq, row_finite);
-                entry.powers.push(sq);
-            }
-        } else {
-            // Never matched again: square in place and keep only the result.
-            let mut sq = Self::buffer(spare, n);
-            if let Some(need) = counted {
-                let n2 = n;
-                let square = |x: &[T]| -> Vec<T> {
-                    let mut y = vec![T::from_f64(0.0); n2 * n2];
-                    let mut rf = vec![true; n2];
-                    matmul_into(x, x, n2, &mut y, &mut rf);
-                    y
-                };
-                match T::repeat(&entry.powers[0], need, &square) {
-                    Some(Some(y)) => entry.powers[0].copy_from_slice(&y),
-                    _ => return None,
-                }
-            }
-            for _ in 0..s {
-                matmul_into(&entry.powers[0], &entry.powers[0], n, &mut sq, row_finite);
-                std::mem::swap(&mut entry.powers[0], &mut sq);
-            }
-            spare.push(sq);
-        }
-        let power = if entry.reusable { s } else { 0 };
-        let r = &entry.powers[power];
-        if r.iter().any(|x| !crate::sens::linsolve::all_finite(*x)) {
-            return None;
-        }
-        Some(ExpmSlot { entry: idx, power })
-    }
-
-    /// The exponential [`Self::exp`] returned `slot` for.
-    pub fn get(&self, slot: ExpmSlot) -> &[T] {
-        &self.cache[slot.entry].powers[slot.power]
-    }
-
-    /// The degree-13 Padé approximant `R` of `self.a1`, or `None` when `V − U` is singular.
-    fn pade(&mut self) -> Option<Vec<T>> {
-        let n = self.n;
-        let b = &PADE13;
-        let rf = &mut self.row_finite;
-        matmul_into(&self.a1, &self.a1, n, &mut self.a2, rf);
-        matmul_into(&self.a2, &self.a2, n, &mut self.a4, rf);
-        matmul_into(&self.a4, &self.a2, n, &mut self.a6, rf);
-
-        // U = A·[A6·(b13·A6 + b11·A4 + b9·A2) + b7·A6 + b5·A4 + b3·A2 + b1·I]
-        lincomb_into(
-            &[(b[13], &self.a6), (b[11], &self.a4), (b[9], &self.a2)],
-            0.0,
-            n,
-            &mut self.t1,
-        );
-        matmul_into(&self.a6, &self.t1, n, &mut self.t2, rf);
-        lincomb_into(
-            &[(1.0, &self.t2), (b[7], &self.a6), (b[5], &self.a4), (b[3], &self.a2)],
-            b[1],
-            n,
-            &mut self.t1,
-        );
-        matmul_into(&self.a1, &self.t1, n, &mut self.u, rf);
-        // V = A6·(b12·A6 + b10·A4 + b8·A2) + b6·A6 + b4·A4 + b2·A2 + b0·I
-        lincomb_into(
-            &[(b[12], &self.a6), (b[10], &self.a4), (b[8], &self.a2)],
-            0.0,
-            n,
-            &mut self.t1,
-        );
-        matmul_into(&self.a6, &self.t1, n, &mut self.t2, rf);
-        lincomb_into(
-            &[(1.0, &self.t2), (b[6], &self.a6), (b[4], &self.a4), (b[2], &self.a2)],
-            b[0],
-            n,
-            &mut self.v,
-        );
-
-        // Solve (V − U)·R = (V + U), one column at a time against one factorization.
-        let (q, p) = (&mut self.t1, &mut self.t2);
-        for i in 0..n * n {
-            let (vi, ui) = (self.v[i], self.u[i]);
-            q[i] = vi - ui;
-            p[i] = vi + ui;
-        }
-        // A recording takes the solve as one call (#2980), as it does the products.
-        if let Some(r) = T::mat_solve(&q[..n * n], &p[..n * n], n) {
-            return r;
-        }
-        if !lu_factor_in_place_g(q, &mut self.piv, n) {
-            return None;
-        }
-        let mut r = Self::buffer(&mut self.spare, n);
-        let col = &mut self.col;
-        for j in 0..n {
-            for i in 0..n {
-                col[i] = p[i * n + j];
-            }
-            lu_solve_in_place_g(q, &self.piv, n, col);
-            for i in 0..n {
-                r[i * n + j] = col[i];
-            }
-        }
-        Some(r)
-    }
-}
-
-/// The [`HostFn::ForcingScale`](crate::sens::num::HostFn) analysis: `args = [A (n·n), b (n),
-/// n]` → `[c]`, `c = max(1, max|b| / max(1, max|A|))`, the augmented generator's forcing
-/// column scale on the values.
-pub fn forcing_scale(args: &[f64], out: &mut Vec<f64>) {
-    let n = args[args.len() - 1] as usize;
-    let a_max = args[..n * n].iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let b_max = args[n * n..n * n + n].iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    out.clear();
-    out.push((b_max / a_max.max(1.0)).max(1.0));
-}
-
-/// The [`HostFn::PadeSquarings`](crate::sens::num::HostFn) analysis: `args = [A (n·n), n]`
-/// → `[s]`, the halvings that bring `‖A‖₁` under `θ₁₃`, or `−1` when a value is not finite or
-/// more than `MAX_SQUARINGS` are needed.
-pub fn pade_squarings(args: &[f64], out: &mut Vec<f64>) {
-    let n = args[args.len() - 1] as usize;
-    let a = &args[..n * n];
-    out.clear();
-    if a.iter().any(|x| !x.is_finite()) {
-        out.push(-1.0);
-        return;
-    }
-    // ‖A‖₁ — max absolute column sum of the value part.
-    let norm1 =
-        (0..n).map(|j| (0..n).map(|i| a[i * n + j].abs()).sum::<f64>()).fold(0.0_f64, f64::max);
-    let s = if norm1 > THETA13 {
-        let s = (norm1 / THETA13).log2().ceil();
-        if !(s <= MAX_SQUARINGS as f64) {
-            out.push(-1.0);
-            return;
-        }
-        s
-    } else {
-        0.0
-    };
-    out.push(s);
-    out.push(0.5_f64.powi(s as i32));
-}
-
-/// Most Padé approximants a thread's [`Expm`] keeps between segments. Each holds `s + 1`
-/// matrices, so this bounds a thread's memory; past it the next segment forgets them all (and
-/// recomputes, bit-identically).
-const POOL_MAX_ENTRIES: usize = 64;
-/// Most [`Expm`] sizes a thread's workspace keeps per number type.
-const POOL_MAX_WORKSPACES: usize = 16;
-
-/// Whether `T` carries no tape, so its Padé approximants are shared between segments
-/// ([`PkNum::same_bits_untaped`]): a reused result would drop the records a taped type's
-/// recomputation writes.
-fn pade_shared<T: PkNum>() -> bool {
-    T::from_f64(0.0).same_bits_untaped(&T::from_f64(0.0)).is_some()
-}
-
-/// The Padé approximants this thread's workspace for `T` holds, over every size.
-#[cfg(test)]
-fn pooled_pade_entries<T: PkNum>() -> usize {
-    LIN_WS.with(|p| {
-        p.borrow()
-            .iter()
-            .filter_map(|b| b.downcast_ref::<LinWs<T>>())
-            .flat_map(|w| w.expms.iter())
-            .map(|e| e.cache.len())
-            .sum()
-    })
-}
-
-/// [`Expm::exp`] of one matrix.
-#[cfg(any(test, feature = "test-support"))]
+/// [`RecHooks::linear_flow`]: crate::sens::num::RecHooks::linear_flow
 pub fn expm_g<T: PkNum>(a: &[T], n: usize) -> Option<Vec<T>> {
     debug_assert_eq!(a.len(), n * n, "expm_g: matrix must be n×n row-major");
-    if n == 0 {
-        return Some(Vec::new());
-    }
-    let mut e = Expm::new(n);
-    let slot = e.exp(a)?;
-    Some(e.get(slot).to_vec())
+    let k = |x: bool| T::from_f64(f64::from(u8::from(x)));
+    let units: Vec<T> = (0..n * n).map(|x| k(x / n == x % n)).collect();
+    let from: Vec<_> = (0..n).map(|i| Some(i as u16)).collect();
+    // State `i` from start `j` is entry `(i, j)`.
+    let cols = T::linear_flow(a, &vec![k(false); n], &units, &from, &vec![k(true); n])?;
+    Some((0..n * n).map(|x| cols[x % n * n + x / n]).collect())
 }
 
 /// Relative tolerance of the per-segment self-checks in [`linear_segment_g`].
@@ -591,30 +176,41 @@ fn spectral_enabled() -> bool {
     }
 }
 
-pub(super) fn spectral<T: PkNum>(a: &[T], n: usize) -> Option<Spectral<T>> {
-    if n == 0 || n > 6 {
-        return None;
-    }
-    // The coupling graph: entry `r·n + c` is an edge unless it is a structural zero — value 0
-    // and no derivative ([`crate::sens::linsolve::structural_zero`], the convention the Padé
-    // kernels skip on). A rate whose value sits at 0 while it carries a jet is an edge: its
-    // derivative couples the compartments even where its value does not.
-    let present = a.iter().enumerate().fold(0u64, |m, (i, x)| {
+/// The coupling graph as `spectral` reads it: entry `r·n + c` is an edge unless it is a
+/// structural zero — value 0 and no derivative
+/// ([`crate::sens::linsolve::structural_zero`], the convention the Padé kernels skip on). A
+/// rate whose value sits at 0 while it carries a jet is an edge: its derivative couples the
+/// compartments even where its value does not.
+fn coupling<T: PkNum>(a: &[T]) -> u64 {
+    a.iter().enumerate().fold(0u64, |m, (i, x)| {
         if crate::sens::linsolve::structural_zero(*x) {
             m
         } else {
             m | (1 << i)
         }
-    });
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        let ty = std::any::type_name::<T>();
-        let recorded = ty.ends_with("kernel_jit::Tr");
-        if recorded || ty == "f64" {
-            let down = downstream(present, n);
-            SPECTRAL_GRAPHS.with(|g| g.borrow_mut().push((recorded, down)));
-        }
+    })
+}
+
+/// Test seam ([`SPECTRAL_GRAPHS`]): the graph of every matrix put to the spectral form, a
+/// kept analysis's included.
+#[cfg(any(test, feature = "test-support"))]
+fn note_graph<T: PkNum>(a: &[T], n: usize) {
+    if n == 0 || n > 6 {
+        return;
     }
+    let ty = std::any::type_name::<T>();
+    let recorded = ty.ends_with("kernel_jit::Tr");
+    if recorded || ty == "f64" {
+        let down = downstream(coupling(a), n);
+        SPECTRAL_GRAPHS.with(|g| g.borrow_mut().push((recorded, down)));
+    }
+}
+
+pub(super) fn spectral<T: PkNum>(a: &[T], n: usize) -> Option<Spectral<T>> {
+    if n == 0 || n > 6 {
+        return None;
+    }
+    let present = coupling(a);
     // The analysis runs on `A`'s values ([`spectral_analysis`]), as a host call: a recording
     // type (#2786) runs it again on every evaluation and re-checks its decisions there.
     let mut args: Vec<T> = a[..n * n].to_vec();
@@ -1095,8 +691,14 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
     // it is the whole function but its removable point `z = 0`, where the series' one term is
     // the limit `1`.
     if m == 0 && z != 0.0 {
-        return z.exp_m1() / z;
+        return z.pexp_m1() / z;
     }
+    exprel_with(z, if z.abs() <= 2.0 { 0.0 } else { z.pexp() }, m)
+}
+
+/// [`exprel_k`] given `e = eᶻ`, which is read past `|z| = 2` (and at order 0 not at all: it is
+/// [`exprel_k`]'s there but at `z = 0`).
+pub fn exprel_with(z: f64, e: f64, m: usize) -> f64 {
     if z.abs() <= 2.0 {
         // `exprel_derivs`'s series for one order: the same terms, in the same order, with the
         // same stop (its `top = 4` bound), so the bits equal its entry `m`. Over a fixed range
@@ -1112,7 +714,7 @@ pub fn exprel_k(z: f64, m: usize) -> f64 {
         }
         return o;
     }
-    exprel_closed(z, z.exp(), m)
+    exprel_closed(z, e, m)
 }
 
 /// `g(z) = (e^z − 1)/z` and its derivatives up to `orders` (≤ 4), the rest left 0, so
@@ -1140,12 +742,12 @@ pub fn exprel_derivs(z: f64, orders: usize) -> [f64; 5] {
             }
         }
         if z != 0.0 {
-            out[0] = z.exp_m1() / z;
+            out[0] = z.pexp_m1() / z;
         }
         return out;
     }
-    out[0] = z.exp_m1() / z;
-    let e = if top > 0 { z.exp() } else { 0.0 };
+    out[0] = z.pexp_m1() / z;
+    let e = if top > 0 { z.pexp() } else { 0.0 };
     for (m, o) in out.iter_mut().enumerate().take(top + 1).skip(1) {
         *o = exprel_closed(z, e, m);
     }
@@ -1193,7 +795,7 @@ fn affine_generator<T: PkNum>(
         if !magnitude.is_finite() {
             return false;
         }
-        let scale = 2f64.powi(magnitude.log2().ceil() as i32 + 20);
+        let scale = 2f64.powi(magnitude.plog2().ceil() as i32 + 20);
         if !scale.is_finite() {
             return false;
         }
@@ -1222,6 +824,19 @@ fn reproduces_affine<T: PkNum>(
 ) -> bool {
     let n = x.len();
     rhs(x, params, T::from_f64(t), direct);
+    match n {
+        2 => rows_reproduce(a, b, x, direct, 2),
+        3 => rows_reproduce(a, b, x, direct, 3),
+        4 => rows_reproduce(a, b, x, direct, 4),
+        _ => rows_reproduce(a, b, x, direct, n),
+    }
+}
+
+/// [`reproduces_affine`]'s row sums against the right-hand side's `direct`. Inlined into each
+/// call so a literal `n` unrolls the loops.
+#[inline(always)]
+fn rows_reproduce<T: PkNum>(a: &[T], b: &[T], x: &[T], direct: &[T], n: usize) -> bool {
+    let (a, b, x, direct) = (&a[..n * n], &b[..n], &x[..n], &direct[..n]);
     (0..n).all(|i| {
         // A recording type (#2786) checks the values through its branch API, as the same
         // sums: its `A` is exact, so there is no jet cancellation to catch.
@@ -1308,7 +923,13 @@ impl<T: PkNum> AffinePieces<T> {
         {
             return None;
         }
-        let sp = if spectral_enabled() { spectral(&a, n) } else { None };
+        let sp = if spectral_enabled() {
+            #[cfg(any(test, feature = "test-support"))]
+            note_graph(&a, n);
+            spectral(&a, n)
+        } else {
+            None
+        };
         // A length with derivatives needs every order the type carries, whatever `A`'s.
         let jet_orders = if T::JET_ORDER == 0 { 4 } else { T::JET_ORDER };
         Some(AffinePieces { a, b, sp, jet_orders })
@@ -1351,30 +972,37 @@ impl<T: PkNum> AffinePieces<T> {
             }
             out
         } else {
-            // One exponential of the augmented generator `M·h`, `M = [[A, b], [0, 0]]`: its
-            // top `n` rows applied to `[u0; 1]`.
-            let m = n + 1;
-            let mut gen = vec![zero; m * m];
-            for i in 0..n {
-                for j in 0..n {
-                    gen[i * m + j] = self.a[i * n + j] * h;
-                }
-                gen[i * m + n] = b[i] * h;
-            }
-            let mut expm = Expm::new(m);
-            let slot = expm.exp(&gen)?;
-            let e = expm.get(slot);
-            (0..n)
-                .map(|i| {
-                    let mut acc = e[i * m + n];
-                    for j in 0..n {
-                        acc = acc + e[i * m + j] * u0[j];
-                    }
-                    acc
-                })
-                .collect()
+            T::linear_flow(&self.a, &b, u0, &[Some(0)], &[h])?
         };
         out.iter().all(|x| x.br_abs_lt(f64::INFINITY)).then_some(out)
+    }
+}
+
+/// One step of the spectral propagation, `next = Σ_k (e^{λ_k Δ} P_k x + φ(λ_k, Δ) P_k b)`,
+/// over `(λ, P, P·b, x)`. Inlined into each call so a literal `n` unrolls the loops.
+#[inline(always)]
+fn spectral_step<T: PkNum>(
+    (lambda, proj, pb, x): (&[T], &[T], &[T], &[T]), dt: T, jet_orders: usize, n: usize,
+    next: &mut [T],
+) {
+    let zero = T::from_f64(0.0);
+    let (next, x) = (&mut next[..n], &x[..n]);
+    let (lambda, proj, pb) = (&lambda[..n], &proj[..n * n * n], &pb[..n * n]);
+    next.fill(zero);
+    for k in 0..n {
+        let lam = lambda[k];
+        let z = lam * dt;
+        let e = z.exp();
+        // φ(λ, Δ) = (e^{λΔ} − 1)/λ = Δ·g(λΔ), lifted exactly ([`exprel_derivs`]).
+        let phi = dt * z.exprel(jet_orders);
+        let pk = &proj[k * n * n..(k + 1) * n * n];
+        for r in 0..n {
+            let mut px = zero;
+            for col in 0..n {
+                px = px + pk[r * n + col] * x[col];
+            }
+            next[r] = next[r] + e * px + phi * pb[k * n + r];
+        }
     }
 }
 
@@ -1419,16 +1047,17 @@ fn segment_span<T: PkNum>(
         a,
         col,
         direct,
-        gen,
-        scaled,
         next,
         x,
         times,
-        props,
-        n_props,
         states,
-        expms,
         live,
+        req,
+        order,
+        pos,
+        sp_key,
+        sp: sp_kept,
+        pb,
     } = ws;
 
     // ── Extract A (row-major n×n) and b at the midpoint: b = f(0), column j = (f(s·e_j) − b)/s.
@@ -1472,26 +1101,23 @@ fn segment_span<T: PkNum>(
     // maps each request (`saveat`, then `interp_at`) to its time. The last `saveat` time is
     // the span's end, which moves with it.
     let n_save = saveat.len();
-    let req: Vec<T> = saveat
-        .iter()
-        .chain(interp_at)
-        .enumerate()
-        .map(|(i, &t)| {
-            let tt = if span.is_some() && i + 1 == n_save && t.to_bits() == t1.to_bits() {
-                t1_t
-            } else {
-                T::from_f64(t)
-            };
-            if tt.br_cmp(Lt, t0_t) {
-                t0_t
-            } else if tt.br_cmp(Gt, t1_t) {
-                t1_t
-            } else {
-                tt
-            }
-        })
-        .collect();
-    let mut order: Vec<usize> = (0..req.len()).collect();
+    req.clear();
+    req.extend(saveat.iter().chain(interp_at).enumerate().map(|(i, &t)| {
+        let tt = if span.is_some() && i + 1 == n_save && t.to_bits() == t1.to_bits() {
+            t1_t
+        } else {
+            T::from_f64(t)
+        };
+        if tt.br_cmp(Lt, t0_t) {
+            t0_t
+        } else if tt.br_cmp(Gt, t1_t) {
+            t1_t
+        } else {
+            tt
+        }
+    }));
+    order.clear();
+    order.extend(0..req.len());
     if T::RECORDS_BRANCHES {
         order.sort_by(|&i, &j| {
             if req[i].br_cmp(Lt, req[j]) {
@@ -1506,7 +1132,8 @@ fn segment_span<T: PkNum>(
         order.sort_by(|&i, &j| req[i].plain().total_cmp(&req[j].plain()));
     }
     times.clear();
-    let mut pos = vec![0usize; req.len()];
+    pos.clear();
+    pos.resize(req.len(), 0);
     for (k, &i) in order.iter().enumerate() {
         if k == 0 || !req[i].br_cmp(Eq, *times.last().expect("one pushed")) {
             times.push(req[i]);
@@ -1524,7 +1151,19 @@ fn segment_span<T: PkNum>(
     // mid-segment sends that run (with the records it has made) to Padé, possibly on one
     // number type and not another — the two exact propagations agree to round-off.
     if spectral_enabled() {
-        if let Some(sp) = spectral(a, n) {
+        #[cfg(any(test, feature = "test-support"))]
+        note_graph(a, n);
+        // The form is a function of `A` alone, and a subject's segments mostly share `A`: the
+        // last one is kept, keyed by every bit of its matrix. A taped type answers `None`
+        // and analyses again, so its records are written.
+        let kept = sp_key.len() == a.len()
+            && a.iter().zip(sp_key.iter()).all(|(x, k)| x.same_bits_untaped(k) == Some(true));
+        if !kept {
+            *sp_kept = spectral(a, n);
+            sp_key.clear();
+            sp_key.extend_from_slice(a);
+        }
+        if let Some(sp) = sp_kept.as_ref() {
             // The derivative orders `φ` needs: none on a constant generator; else the type's
             // (every type in the crate carries at most 4; one that reports none gets all).
             let jet_orders = if a.iter().all(|v| v.is_constant()) {
@@ -1535,7 +1174,8 @@ fn segment_span<T: PkNum>(
                 T::JET_ORDER
             };
             // `P_i b`, once per segment.
-            let mut pb = vec![zero; n * n];
+            pb.clear();
+            pb.resize(n * n, zero);
             for k in 0..n {
                 let pk = &sp.proj[k * n * n..(k + 1) * n * n];
                 for r in 0..n {
@@ -1557,23 +1197,14 @@ fn segment_span<T: PkNum>(
                 T::chunk_mark();
                 let dt_t = t - t_prev;
                 if dt_t.br_cmp_c(Gt, 0.0) {
-                    for v in next.iter_mut().take(n) {
-                        *v = zero;
-                    }
-                    for k in 0..n {
-                        let lam = sp.lambda[k];
-                        let z = lam * dt_t;
-                        let e = z.exp();
-                        // φ(λ, Δ) = (e^{λΔ} − 1)/λ = Δ·g(λΔ), lifted exactly ([`exprel_derivs`]).
-                        let phi = dt_t * z.exprel(jet_orders);
-                        let pk = &sp.proj[k * n * n..(k + 1) * n * n];
-                        for r in 0..n {
-                            let mut px = zero;
-                            for col in 0..n {
-                                px = px + pk[r * n + col] * x[col];
-                            }
-                            next[r] = next[r] + e * px + phi * pb[k * n + r];
-                        }
+                    // The common compartment counts as literals, so the step unrolls at each
+                    // size ([`matmul_into`]'s device); the same operations in the same order.
+                    let step = (&sp.lambda[..], &sp.proj[..], &pb[..], &x[..]);
+                    match n {
+                        2 => spectral_step(step, dt_t, jet_orders, 2, next),
+                        3 => spectral_step(step, dt_t, jet_orders, 3, next),
+                        4 => spectral_step(step, dt_t, jet_orders, 4, next),
+                        _ => spectral_step(step, dt_t, jet_orders, n, next),
                     }
                     std::mem::swap(x, next);
                     t_prev = t;
@@ -1590,35 +1221,10 @@ fn segment_span<T: PkNum>(
             if ok {
                 #[cfg(any(test, feature = "test-support"))]
                 SPECTRAL_HITS.with(|c| c.set(c.get() + 1));
-                return Some(points(saveat, interp_at, &pos, states, n));
+                return Some(points(saveat, interp_at, pos, states, n));
             }
         }
     }
-
-    // ── Augmented generator M = [[A, b/c], [0, 0]], (n+1)×(n+1); the propagated forcing
-    // column is multiplied back by `c` below. Without `c` a forcing far above the rates sets
-    // ‖M‖, and with it the squaring count: `du/dt = 1e20 − u` over unit time needs ~64
-    // squarings and was declined. Scaling the column to the rates' magnitude leaves the
-    // squaring count to `A`, where it belongs; `c` is a plain constant, so the jets are exact.
-    // Magnitudes only scale: `c` is a plain constant, any value of it exact.
-    let (c, inv_c) = if T::RECORDS_BRANCHES {
-        // A recording type (#2786) reads `c` off the values at run time ([`forcing_scale`]):
-        // data, so the jets stay exact, and a plan's result is the same whatever point it
-        // was recorded at — a scale fixed at recording would round differently elsewhere.
-        let mut args: Vec<T> = a[..n * n].to_vec();
-        args.extend_from_slice(&b[..n]);
-        args.push(T::from_f64(n as f64));
-        let c = T::host(crate::sens::num::HostFn::ForcingScale, &args)[0];
-        (c, T::from_f64(1.0) / c)
-    } else {
-        let a_max = a.iter().fold(0.0_f64, |acc, x| acc.max(x.plain().abs()));
-        // Jets included: a forcing whose value is 0 but whose derivative is 1e292 leaves the
-        // generator's value at zero (no squarings) while the Padé numerator multiplies that
-        // jet by ~3e16 and overflows it.
-        let b_max = b.iter().fold(0.0_f64, |acc, x| acc.max(x.magnitude_hint()));
-        let c = (b_max / a_max.max(1.0)).max(1.0);
-        (T::from_f64(c), T::from_f64(1.0 / c))
-    };
 
     // ── Dormant states: a state whose forcing, row and column of `A` are all structural zeros
     // (`structural_zero`: value 0, no jet, no tape node) neither moves nor moves anything over
@@ -1640,103 +1246,52 @@ fn segment_span<T: PkNum>(
     let nl = live.len();
     #[cfg(any(test, feature = "test-support"))]
     DORMANT_STATES.with(|c| c.set(c.get() + (n - nl)));
-    let m = nl + 1;
-    for (li, &i) in live.iter().enumerate() {
-        for (lj, &j) in live.iter().enumerate() {
-            gen[li * m + lj] = a[i * n + j];
-        }
-        gen[li * m + nl] = b[i] * inv_c;
-    }
-    // The last row, the constant input's, stays the zeros `ws.size` filled it with.
-
-    // Propagators keyed by the exact gap, so an evenly spaced grid pays one exponential (and
-    // `Expm` shares the Padé step between gaps whose scaled generators coincide, here and in
-    // every other segment of the thread with the same generator and size: a steady-state
-    // run-in's cycles, subjects with equal parameters).
-    let expm = match expms.iter().position(|e| e.n == m) {
-        Some(i) => &mut expms[i],
-        None => {
-            if expms.len() == POOL_MAX_WORKSPACES {
-                expms.clear();
-            }
-            expms.push(Expm::new(m));
-            expms.last_mut().expect("just pushed")
-        }
-    };
-    // A type that carries a tape never matches an entry, so it starts afresh; an untaped one
-    // keeps its approximants up to a bound on the thread's memory (forgetting them all
-    // recomputes, bit-identically).
-    if !pade_shared::<T>() || expm.cache.len() > POOL_MAX_ENTRIES {
-        expm.reset();
-    }
-    *n_props = 0;
-    states.clear();
-    x.clear();
-    x.extend_from_slice(u0);
+    // The live system over the gaps between distinct times, as one call: it shares one Padé
+    // approximant between gaps whose lengths differ by powers of two.
+    let part = |xs: &[T]| -> Vec<T> { live.iter().map(|&i| xs[i]).collect() };
+    let al: Vec<T> = live
+        .iter()
+        .flat_map(|&i| live.iter().map(move |&j| (i, j)))
+        .map(|(i, j)| a[i * n + j])
+        .collect();
+    let mut gaps = Vec::new();
     let mut t_prev = t0_t;
-    for (step, &t) in times.iter().enumerate() {
-        T::chunk_mark();
-        let dt_t = t - t_prev;
-        if dt_t.br_cmp_c(Gt, 0.0) {
-            // A gap that moves with the inputs is its own exponential.
-            let key = if dt_t.is_constant() {
-                dt_t.nonrec_val().map_or(u64::MAX - step as u64, f64::to_bits)
-            } else {
-                u64::MAX - step as u64
-            };
-            let idx = match props[..*n_props].iter().position(|(k, _)| *k == key) {
-                Some(i) => i,
-                None => {
-                    // Each exponential its own chunk (#2786): its code depends only on the
-                    // squaring count, so a recording type shares it across steps and segments.
-                    T::chunk_mark();
-                    for (o, &g) in scaled[..m * m].iter_mut().zip(gen[..m * m].iter()) {
-                        *o = g * dt_t;
-                    }
-                    let e = expm.exp(&scaled[..m * m])?;
-                    if *n_props == props.len() {
-                        props.push((0, Vec::new()));
-                    }
-                    let slot = &mut props[*n_props];
-                    slot.0 = key;
-                    slot.1.clear();
-                    slot.1.extend_from_slice(expm.get(e));
-                    *n_props += 1;
-                    *n_props - 1
-                }
-            };
-            // The step itself: the same code whether or not it paid for a new exponential.
-            T::chunk_mark();
-            let e = &props[idx].1;
-            // `x` is finite here: `u0` passed the magnitude check, and every propagated state
-            // passed `reproduces`, which declines a non-finite one
-            // (`a_segment_whose_state_overflows_declines`). So a skipped term is exactly `±0`.
-            // A dormant state is its entry value; `next` holds the previous step's states.
-            next.copy_from_slice(x);
-            for (li, &i) in live.iter().enumerate() {
-                let mut acc = e[li * m + nl] * c;
-                for (lj, &j) in live.iter().enumerate() {
-                    if crate::sens::linsolve::structural_zero(e[li * m + lj]) {
-                        continue;
-                    }
-                    acc = acc + e[li * m + lj] * x[j];
-                }
-                next[i] = acc;
-            }
-            std::mem::swap(x, next);
+    let mut at = Vec::with_capacity(times.len());
+    for &t in times.iter() {
+        let dt = t - t_prev;
+        if dt.br_cmp_c(Gt, 0.0) {
+            gaps.push(dt);
             t_prev = t;
-            // The affine claim along the trajectory, at the extraction time (an endpoint could
-            // read the next segment's forcing). The probes and `u0` alone leave a nonlinear
-            // RHS undetected whenever it agrees with its secant there — `du/dt = u²` from
-            // `u0 = 1` is reproduced exactly at both — but not at the states it then reaches.
-            if !T::RECORDS_BRANCHES && !reproduces(x, t_mid, direct) {
-                return None;
+        }
+        at.push(gaps.len());
+    }
+    let from: Vec<_> = (0..gaps.len()).map(|k| (k == 0).then_some(0)).collect();
+    // With every state dormant nothing moves, and there is no system to propagate.
+    let flowed = match nl {
+        0 => Vec::new(),
+        _ => T::linear_flow(&al, &part(b), &part(u0), &from, &gaps)?,
+    };
+    states.clear();
+    for (k, &g) in at.iter().enumerate() {
+        x.clear();
+        x.extend_from_slice(u0);
+        if g > 0 {
+            for (&i, &v) in live.iter().zip(&flowed[(g - 1) * nl..]) {
+                x[i] = v;
             }
+        }
+        // The affine claim along the trajectory, at the extraction time (an endpoint could read
+        // the next segment's forcing). The probes and `u0` alone leave a nonlinear RHS
+        // undetected whenever it agrees with its secant there — `du/dt = u²` from `u0 = 1` is
+        // reproduced exactly at both — but not at the states it then reaches.
+        let new = g > 0 && (k == 0 || at[k - 1] < g);
+        if new && !T::RECORDS_BRANCHES && !reproduces(x, t_mid, direct) {
+            return None;
         }
         states.extend_from_slice(x);
     }
 
-    Some(points(saveat, interp_at, &pos, states, n))
+    Some(points(saveat, interp_at, pos, states, n))
 }
 
 /// The save points of a propagation: request `i` (`saveat`, then `interp_at`) reads the state
@@ -1763,20 +1318,22 @@ struct LinWs<T> {
     a: Vec<T>,
     col: Vec<T>,
     direct: Vec<T>,
-    gen: Vec<T>,
-    scaled: Vec<T>,
     next: Vec<T>,
     x: Vec<T>,
     times: Vec<T>,
-    /// Propagators by the bits of their gap; the first `n_props` are this segment's.
-    props: Vec<(u64, Vec<T>)>,
-    n_props: usize,
     /// The state at each of `times`, `n` values each.
     states: Vec<T>,
-    /// One exponential workspace per size, its Padé approximants kept between segments.
-    expms: Vec<Expm<T>>,
-    /// The segment's live states (not dormant), ascending: the exponential's rows.
+    /// The segment's live states (not dormant), ascending.
     live: Vec<usize>,
+    /// The requested times, their ascending order, and each request's place in `times`.
+    req: Vec<T>,
+    order: Vec<usize>,
+    pos: Vec<usize>,
+    /// The last matrix analysed and its spectral form (`None`: that matrix takes Padé).
+    sp_key: Vec<T>,
+    sp: Option<Spectral<T>>,
+    /// `P_i b` of the segment.
+    pb: Vec<T>,
 }
 
 impl<T: PkNum> LinWs<T> {
@@ -1787,30 +1344,28 @@ impl<T: PkNum> LinWs<T> {
             a: Vec::new(),
             col: Vec::new(),
             direct: Vec::new(),
-            gen: Vec::new(),
-            scaled: Vec::new(),
             next: Vec::new(),
             x: Vec::new(),
             times: Vec::new(),
-            props: Vec::new(),
-            n_props: 0,
             states: Vec::new(),
-            expms: Vec::new(),
             live: Vec::new(),
+            req: Vec::new(),
+            order: Vec::new(),
+            pos: Vec::new(),
+            sp_key: Vec::new(),
+            sp: None,
+            pb: Vec::new(),
         }
     }
     /// Every per-segment buffer at its size for `n` states, filled with `zero` (the values a
     /// fresh `vec![zero; …]` held).
     fn size(&mut self, n: usize, zero: T) {
-        let m = n + 1;
         for (v, len) in [
             (&mut self.probe, n),
             (&mut self.b, n),
             (&mut self.a, n * n),
             (&mut self.col, n),
             (&mut self.direct, n),
-            (&mut self.gen, m * m),
-            (&mut self.scaled, m * m),
             (&mut self.next, n),
         ] {
             v.clear();

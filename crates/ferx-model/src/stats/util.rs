@@ -14,6 +14,7 @@
 //!                               has a dedicated +inf-splitting branch, and returns
 //!                               the normalised weights alongside the lse.
 
+use crate::math::PortableMath;
 /// Numerically stable `log Σ exp(xᵢ)` (simple contract, moved verbatim from
 /// `agq::logsumexp`). All elements enter the fold, so a `NaN` propagates and a
 /// `-inf` is ignored via `f64::max`; returns `max` when `max` is not finite.
@@ -22,7 +23,7 @@ pub fn log_sum_exp(xs: &[f64]) -> f64 {
     if !max.is_finite() {
         return max;
     }
-    max + xs.iter().map(|x| (x - max).exp()).sum::<f64>().ln()
+    max + xs.iter().map(|x| (x - max).pexp()).sum::<f64>().pln()
 }
 
 /// Stable `log(eᵃ + eᵇ)` for a two-component mixture denominator (moved verbatim
@@ -32,7 +33,7 @@ pub fn log_sum_exp2(a: f64, b: f64) -> f64 {
     if m == f64::NEG_INFINITY {
         return f64::NEG_INFINITY;
     }
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    m + ((a - m).pexp() + (b - m).pexp()).pln()
 }
 
 /// Numerically stable `log Σ exp(xᵢ)` plus the normalised weights `wᵢ` (moved
@@ -62,11 +63,11 @@ pub fn log_sum_exp_normalised(xs: &[f64]) -> (f64, Vec<f64>) {
     let mut sum = 0.0;
     let mut shifted: Vec<f64> = Vec::with_capacity(xs.len());
     for &x in xs {
-        let s = if x.is_finite() { (x - m).exp() } else { 0.0 };
+        let s = if x.is_finite() { (x - m).pexp() } else { 0.0 };
         shifted.push(s);
         sum += s;
     }
-    let lse = m + sum.ln();
+    let lse = m + sum.pln();
     let weights: Vec<f64> =
         if sum > 0.0 { shifted.iter().map(|&s| s / sum).collect() } else { vec![0.0; xs.len()] };
     (lse, weights)

@@ -45,6 +45,7 @@
 //! fit's template, where the levels are estimated parameters (#2103 review #9).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -1935,7 +1936,7 @@ fn fd_fallback_subjects(population: &Population, first: usize, n: usize) -> (Str
 /// The packed value of θ `k` at `value`, as `pack_params` would write it.
 fn packed_theta(template: &ModelParameters, k: usize, value: f64) -> f64 {
     if theta_packs_log(template.theta_lower[k]) {
-        value.max(1e-10).ln()
+        value.max(1e-10).pln()
     } else {
         value
     }

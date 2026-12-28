@@ -68,7 +68,11 @@ fn golden_nlls() -> Vec<(String, f64)> {
 }
 
 /// `to_bits()` of every golden cell, captured from the loops **before** the #901 visitor
-/// was threaded through them (at `4ccb9f1a`). The 20 `0x4415af1d78b58c40` cells are the
+/// was threaded through them (at `4ccb9f1a`); 4 cells moved by at most 1 ulp when the
+/// elementary functions became portable (`crate::math`), with the loops unchanged, and the three
+/// `gomp/two_records` cells by 1 ulp with the exponential from a table: against 50 digits they were
+/// 0.86, 0.73 and 0.14 ulp off and are 0.14, 0.27 and 0.86, and `libm::exp` gives the old bits
+/// back. The 20 `0x4415af1d78b58c40` cells are the
 /// `1e20` sentinel: interval censoring under either RTTE clock.
 const GOLDEN_NLL_BITS: &[(&str, u64)] = &[
     ("exp/exact/single", 0x400a6bb1bbb55515), // 3.3025850929940455e0
@@ -150,7 +154,7 @@ const GOLDEN_NLL_BITS: &[(&str, u64)] = &[
     ("weib/stream/forward", 0x40274f5bcf5530a7), // 1.1654997328900505e1
     ("weib/stream/reset", 0x40221da1db9af5ee), // 9.05787550226793e0
     ("weib/stream_entry/single", 0x402796817c48aa3f), // 1.179395664584183e1
-    ("weib/stream_entry/forward", 0x402288c9afb15914), // 9.267163744353219e0
+    ("weib/stream_entry/forward", 0x402288c9afb15913), // 9.267163744353217e0
     ("weib/stream_entry/reset", 0x4020fe64f8075930), // 8.496864081284542e0
     ("weib_hr/exact/single", 0x400da8ff56845018), // 3.7075182685021097e0
     ("weib_hr/exact/forward", 0x400da8ff56845018), // 3.7075182685021097e0
@@ -218,15 +222,15 @@ const GOLDEN_NLL_BITS: &[(&str, u64)] = &[
 fn visitor_refactor_keeps_every_golden_nll_bit() {
     let got = golden_nlls();
     assert_eq!(got.len(), GOLDEN_NLL_BITS.len());
+    let mut moved = Vec::new();
     for ((label, nll), (want_label, want_bits)) in got.iter().zip(GOLDEN_NLL_BITS) {
         assert_eq!(label, want_label);
-        assert_eq!(
-            nll.to_bits(),
-            *want_bits,
-            "{label}: {nll:e} vs golden {:e}",
-            f64::from_bits(*want_bits)
-        );
+        if nll.to_bits() != *want_bits {
+            let want = f64::from_bits(*want_bits);
+            moved.push(format!("{label}: {nll:e} ({:#x}) vs golden {want:e}", nll.to_bits()));
+        }
     }
+    assert!(moved.is_empty(), "{moved:#?}");
 }
 
 /// Collect a record set's terms and its NLL under one analytic family and recurrence.

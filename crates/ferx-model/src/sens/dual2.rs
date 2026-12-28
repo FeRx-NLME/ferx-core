@@ -7,6 +7,7 @@
 //! unary rule is one line and the Hessian is always `φ′x″ + φ″ x′⊗x′`.
 #![allow(clippy::needless_range_loop, clippy::suspicious_arithmetic_impl)]
 
+use crate::math::PortableMath;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +15,18 @@ pub struct Dual2<const N: usize> {
     pub value: f64,
     pub grad: [f64; N],
     pub hess: [[f64; N]; N],
+}
+
+/// `aᵐ` in a derivative of a power: `0` where it is infinite, at a zero base with `m < 0`. So the
+/// `k`-th derivative of `xⁿ` at zero is `n(n−1)…(n−k+1)·0ⁿ⁻ᵏ`: `1` for the slope of `x`, `2` for
+/// the curvature of `x²`, and `0` where the true one is infinite (a Hill exponent below 1 on a
+/// concentration that starts at zero, #3158) as well as where its coefficient is.
+pub(super) fn power_below(a: f64, m: f64) -> f64 {
+    if a == 0.0 && m < 0.0 {
+        0.0
+    } else {
+        a.ppowf(m)
+    }
 }
 
 impl<const N: usize> Dual2<N> {
@@ -42,7 +55,7 @@ impl<const N: usize> Dual2<N> {
     }
 
     pub fn exp(self) -> Self {
-        let v = self.value.exp();
+        let v = self.value.pexp();
         self.lift2(v, v, v)
     }
 
@@ -57,7 +70,7 @@ impl<const N: usize> Dual2<N> {
     }
 
     pub fn cos(self) -> Self {
-        let (s, c) = self.value.sin_cos();
+        let (s, c) = self.value.psin_cos();
         self.lift2(c, -s, -c)
     }
 
@@ -66,12 +79,12 @@ impl<const N: usize> Dual2<N> {
         let x = self.value;
         let om = (1.0 - x * x).max(1e-12);
         let s = om.sqrt();
-        self.lift2(x.clamp(-1.0, 1.0).acos(), -1.0 / s, -x / (om * s))
+        self.lift2(x.clamp(-1.0, 1.0).pacos(), -1.0 / s, -x / (om * s))
     }
 
     pub fn ln(self) -> Self {
         let inv = 1.0 / self.value;
-        self.lift2(self.value.ln(), inv, -inv * inv)
+        self.lift2(self.value.pln(), inv, -inv * inv)
     }
 
     pub fn ln_gamma(self) -> Self {
@@ -81,19 +94,19 @@ impl<const N: usize> Dual2<N> {
     }
 
     /// `self^e`: a constant exponent is the power rule (exact for any base sign with
-    /// integer `n`); otherwise `exp(e·ln(self))` (needs `self.value > 0`).
+    /// integer `n`); otherwise that value with the derivatives of
+    /// `exp(e·ln(self))` (needs `self.value > 0`).
     pub fn powd(self, e: Self) -> Self {
         let const_exp =
             e.grad.iter().all(|&g| g == 0.0) && e.hess.iter().flatten().all(|&h| h == 0.0);
         if !const_exp {
-            return (e * self.ln()).exp();
+            // Its derivatives, on the value `f64` takes.
+            let v = self.value.ppowf(e.value);
+            return (e * self.ln()).lift2(v, v, v);
         }
         let (n, a) = (e.value, self.value);
-        if a == 0.0 {
-            // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
-            return if n == 1.0 { self } else { Self::constant(a.powf(n)) };
-        }
-        self.lift2(a.powf(n), n * a.powf(n - 1.0), n * (n - 1.0) * a.powf(n - 2.0))
+        let p = |m: f64| power_below(a, m);
+        self.lift2(a.ppowf(n), n * p(n - 1.0), n * (n - 1.0) * p(n - 2.0))
     }
 
     pub fn abs(self) -> Self {

@@ -216,9 +216,7 @@ fn a_recorded_matrix_exponential_squares_as_often_as_the_values_ask() {
     let f = |e: &[Tr]| -> Vec<Tr> {
         let k = |c: f64| Tr::from_f64(c);
         let a = [k(-4.0) * e[0] * e[0] - k(6.0), k(0.0), k(0.0), k(-3.0) * e[0] * e[1] - k(5.0)];
-        let mut x = crate::ode::linear::Expm::<Tr>::new(2);
-        let slot = x.exp(&a).expect("exponentiates");
-        let p = x.get(slot);
+        let p = crate::ode::linear::expm_g(&a, 2).expect("exponentiates");
         vec![p[0], p[3]]
     };
     for eta in [[0.3, 0.2], [1.5, 1.8]] {
@@ -280,9 +278,7 @@ fn rev_grads(f: impl Fn(&[Tr]) -> Vec<Tr>, record_at: [f64; 2], eta: [f64; 2]) -
 fn case_expm(e: &[Tr]) -> Vec<Tr> {
     let k = |c: f64| Tr::from_f64(c);
     let a = [k(-4.0) * e[0] * e[0] - k(6.0), k(0.5) * e[1], k(0.0), k(-3.0) * e[0] * e[1] - k(5.0)];
-    let mut x = crate::ode::linear::Expm::<Tr>::new(2);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
+    crate::ode::linear::expm_g(&a, 2).expect("exponentiates")
 }
 
 /// The fixed point of a contraction whose constant term depends on η: the fixed-point call.
@@ -309,6 +305,49 @@ fn case_solve(e: &[Tr]) -> Vec<Tr> {
     let a = [k(1e-3) + e[0], k(2.0), k(0.5), k(1.0) + e[1]];
     let b = [k(1.0) + e[0] * e[1], e[1]];
     crate::sens::linsolve::solve_linear_system_g(&a, &b, 2).expect("nonsingular")
+}
+
+/// The flagged factorization of a matrix with two blocks, `[c0]` and the 2×2 `[c1, 1; 1, 2]`
+/// coupled below it, where one is singular at the evaluation point and not at the recording's
+/// (and the other way round): the verdict is the matrix's own, the regular solve is exact, and
+/// a singular one leaves finite values — a Rosenbrock attempt rejected on the flag reads them.
+#[test]
+fn a_singular_block_is_flagged_and_leaves_finite_values() {
+    use crate::sens::linsolve::{lu_factor_flag_g, lu_piv_len, lu_solve_in_place_g};
+    let _resets = resets_shared();
+    let f = |e: &[Tr]| -> Vec<Tr> {
+        let k = |c: f64| Tr::from_f64(c);
+        let mut m = [e[0], k(0.0), k(0.0), k(3.0), e[1], k(1.0), k(4.0), k(1.0), k(2.0)];
+        let mut piv = vec![k(0.0); lu_piv_len::<Tr>(3)];
+        let ok = lu_factor_flag_g(&mut m, &mut piv, 3, &[]);
+        let mut x = [k(1.0), k(2.0), k(3.0)];
+        lu_solve_in_place_g(&m, &piv, 3, &mut x);
+        vec![ok, x[0], x[1], x[2]]
+    };
+    let regular = [0.5, 3.0];
+    for (at, eta, ok) in [
+        (regular, [0.25, 2.0], 1.0),
+        (regular, [0.0, 3.0], 0.0),
+        (regular, [0.5, 0.5], 0.0),
+        ([0.0, 3.0], regular, 1.0),
+        ([0.5, 0.5], regular, 1.0),
+    ] {
+        let got = run2(f, at, eta);
+        assert_eq!(got[0][0], ok, "recorded at {at:?}, run at {eta:?}");
+        assert!(got.iter().flatten().all(|x| x.is_finite()), "at {eta:?}: {got:?}");
+        if ok == 1.0 {
+            let a = nalgebra::Matrix3::new(eta[0], 0.0, 0.0, 3.0, eta[1], 1.0, 4.0, 1.0, 2.0);
+            let inv = a.try_inverse().expect("regular");
+            let x = inv * nalgebra::Vector3::new(1.0, 2.0, 3.0);
+            for i in 0..3 {
+                close(got[1 + i][0], x[i], &format!("x[{i}] at {eta:?}"));
+                // ∂x/∂a_kk = −A⁻¹e_k·x_k.
+                for k in 0..2 {
+                    close(got[1 + i][1 + k], -inv[(i, k)] * x[k], &format!("∂{k} x[{i}]"));
+                }
+            }
+        }
+    }
 }
 
 type Case = (&'static str, fn(&[Tr]) -> Vec<Tr>);
@@ -478,8 +517,8 @@ fn the_solver_options_key_a_plan() {
     assert_eq!(rodas, key(&model), "the same options, the same key");
 }
 
-/// More than 63 η: the direction masks spill past one word, and the first-order η-gradient of
-/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 63 included).
+/// More than 62 η: the direction masks spill past one word, and the first-order η-gradient of
+/// `Σ c_k·η_k²` and `Π (1 + 0.01·η_k)` is still exact at every η (the ones past 62 included).
 #[test]
 fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
     let _resets = resets_shared();
@@ -496,7 +535,7 @@ fn a_recording_over_70_eta_plans_and_has_its_first_order_gradient() {
         prod = prod * (Tr::k(1.0) + Tr::k(0.01) * et[k]);
     }
     let rec = end(Some(vec![sum.reg(), prod.reg()])).expect("records");
-    let plan = rec.plan(l1, N, 0).expect("plans past 63 η");
+    let plan = rec.plan(l1, N, 0).expect("plans past 62 η");
     let l = l1.lanes();
     let mut u = vec![0.0; N * l];
     for k in 0..N {
@@ -715,6 +754,27 @@ fn add_returns_the_stored_variants_not_a_second_lookup() {
 /// An ODE segment sampled strictly inside accepted steps (`interp_at`), as a hazard read-out
 /// does: every state component at the hard point, then at each soft time.
 fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode_switched(method, false)
+}
+
+/// [`case_ode_interp`], its first state slowing once it falls to a level that moves with the
+/// second η when `switched` (#2649): the integration stops at the crossing and jumps.
+fn case_ode_switched(
+    method: crate::ode::solver::OdeMethod, switched: bool,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode(method, switched, 10_000)
+}
+
+/// [`case_ode_interp`], given up after `max_steps` attempted steps.
+fn case_ode_steps(
+    method: crate::ode::solver::OdeMethod, max_steps: usize,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
+    case_ode(method, false, max_steps)
+}
+
+fn case_ode(
+    method: crate::ode::solver::OdeMethod, switched: bool, max_steps: usize,
+) -> impl Fn(&[Tr]) -> Vec<Tr> {
     move |e: &[Tr]| {
         let k = |c: f64| Tr::from_f64(c);
         let p = [k(0.8) * e[0].exp(), k(0.5) * e[1].exp()];
@@ -722,12 +782,24 @@ fn case_ode_interp(method: crate::ode::solver::OdeMethod) -> impl Fn(&[Tr]) -> V
         let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
             du[0] = -p[0] * u[0] - p[1] * u[0] * u[1];
             du[1] = p[0] * u[0] - k(0.3) * u[1];
+            if switched {
+                crate::ode::solver::note_switches(1);
+                // As `ode_switch::instrument` writes it: the guard out, its forcing in.
+                let mut g = u[0] - p[1];
+                if u.len() > 2 {
+                    du[2] = g;
+                    g = g + u[2];
+                }
+                let gt = crate::sens::num::BranchCmp::Gt;
+                du[0] = Tr::select_if(gt, g, k(0.0), du[0], du[0] * k(0.3));
+            }
         };
         let opts = crate::ode::solver::OdeSolverOptions {
             reltol: 1e-3,
             abstol: 1e-5,
             method,
             auto_switch: false,
+            max_steps,
             ..Default::default()
         };
         let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
@@ -748,8 +820,10 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
     use crate::ode::solver::OdeMethod;
     let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
     let l = l1.lanes();
-    for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
-        let f = case_ode_interp(method);
+    let (rk, vern) = (OdeMethod::Rk45, OdeMethod::Vern7);
+    let plain = [rk, vern, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P].map(|m| (m, false));
+    for (method, switched) in plain.into_iter().chain([(rk, true), (vern, true)]) {
+        let f = case_ode_switched(method, switched);
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
@@ -765,13 +839,21 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
         plan.forward_layout(l1, &u, &[], &mut du).expect("runs");
         assert_eq!(du[y.len() * l], 1.0, "{method:?}: the plan's checks hold");
         let fwd = plan.forward_kept(l1, &u, &[]).expect("runs");
-        let inside = fwd
-            .logs
-            .iter()
-            .flat_map(|lg| match lg {
+        let entries = || {
+            fwd.logs.iter().flat_map(|lg| match lg {
                 CallLog::Ode(lg) => lg.entries.as_slice(),
                 _ => &[],
             })
+        };
+        // The explicit steppers' accept only moves numbers: the next step reads them where they are.
+        let accepts = entries().filter(|e| matches!(e, ode_loop::Entry::Body { kind: 2, .. }));
+        let moves = matches!(method, OdeMethod::Rk45 | OdeMethod::Vern7);
+        assert_eq!(accepts.count() == 0, moves, "{method:?}");
+        // A switch reads the state in its own slots, where an accepted step did not leave it.
+        // Mutation: the reverse dropping what `Entry::Settled` moves back.
+        let settled = entries().any(|e| matches!(e, ode_loop::Entry::Settled { .. }));
+        assert_eq!(settled, switched, "{method:?}");
+        let inside = entries()
             .filter(|e| matches!(e, ode_loop::Entry::Interp { theta, .. } if *theta > 0.0 && *theta < 1.0))
             .count();
         assert!(inside >= 6, "{method:?}: {inside} read-outs inside a step");
@@ -798,6 +880,79 @@ fn an_interpolated_sample_reverses_like_the_forward_tangent() {
             }
         }
         assert!(worst.is_finite(), "{method:?}: the gaps are finite");
+    }
+}
+
+/// A result listed twice takes both of its adjoints, at one lane as at several. Mutation: the
+/// seeding writing instead of adding.
+#[test]
+fn a_result_listed_twice_takes_both_adjoints() {
+    let _resets = resets_shared();
+    for n in [0u16, 1] {
+        let layout = Layout { n, m: 0, th: false, wide: false, tan: 0 };
+        let l = layout.lanes();
+        let _rec = begin();
+        let e = Tr::eta(0, 0.3);
+        let y = e.exp() * Tr::from_f64(2.0);
+        let rec = end(Some(vec![y.reg(), y.reg()])).expect("records");
+        let plan = rec.plan(layout, 1, 0).expect("plans");
+        let mut u = vec![0.0; l];
+        u[0] = 0.3;
+        let fwd = plan.forward_kept(layout, &u, &[]).expect("runs");
+        let mut du_bar = vec![0.0; 2 * l];
+        (du_bar[0], du_bar[l]) = (1.0, 10.0);
+        let mut ub = vec![0.0; l];
+        assert!(plan.reverse_from(&fwd, layout, 1, &mut ub, &mut [], &du_bar), "{n}");
+        let want = 11.0 * 2.0 * 0.3f64.exp();
+        assert!((ub[0] - want).abs() < 1e-13 * want, "{n}: {} vs {want}", ub[0]);
+    }
+}
+
+/// The contracted lane of a function of two arguments (the incomplete gamma), both moving with
+/// both η, is half the sum of its second derivatives along the seeded directions. Mutation: a
+/// square's cross product without its half.
+#[test]
+fn the_contracted_lane_of_an_incomplete_gamma_sums_its_second_derivatives() {
+    let _resets = resets_shared();
+    let l2 = Layout { n: 2, m: 3, th: false, wide: false, tan: 0 };
+    let th = Layout { n: 2, m: 1, th: true, wide: false, tan: 0 };
+    for upper in [false, true] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.2, -0.1][k])).collect();
+        let k = |c: f64| Tr::from_f64(c);
+        let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+        let x = k(2.0) * (e[1] - k(0.4) * e[0]).exp();
+        let y = a.gamma_pq(x, upper);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2, 2, 0).expect("plans");
+        let run = |l: Layout, dirs: [[f64; 2]; 2]| {
+            let w = l.lanes();
+            let mut u = vec![0.0; 2 * w];
+            for k in 0..2 {
+                u[k * w] = [0.2, -0.1][k];
+                (0..2).for_each(|r| u[k * w + 1 + r] = dirs[r][k]);
+            }
+            let mut du = vec![0.0; 2 * w];
+            plan.forward_layout(l, &u, &[], &mut du).expect("runs");
+            assert_eq!(du[w], 1.0);
+            du
+        };
+        let full = run(l2, [[1.0, 0.0], [0.0, 1.0]]);
+        let rank = plan.th_rank();
+        // Triangular in the plan's order, as the contracted layout's fold asks.
+        let v = [0usize, 1].map(|r| {
+            [0usize, 1].map(|k| match rank[k] as usize {
+                q if q < r => 0.0,
+                q if q == r => 0.7 + 0.4 * r as f64,
+                _ => 0.9,
+            })
+        });
+        let got = run(th, v);
+        let h = [full[3], full[4], full[5]];
+        let want: f64 = (v.iter())
+            .map(|d| 0.5 * (d[0] * d[0] * h[0] + d[1] * d[1] * h[2]) + d[0] * d[1] * h[1])
+            .sum();
+        assert!(h.iter().all(|h| h.abs() > 1e-3), "{h:?}");
+        assert!((got[3] - want).abs() < 1e-14, "upper {upper}: {} vs {want}", got[3]);
     }
 }
 
@@ -828,7 +983,16 @@ fn zero_tangent_chunk(live: bool) -> (ChunkProgram, Layout) {
         (if live { DirMask::ALL } else { DirMask::NONE }, u16::MAX),
     ];
     let layout = Layout { n: 3, m: 0, th: false, wide: false, tan: 0 };
-    let cp = ChunkProgram { code, n_regs: 8, spec, n_in: 4, compiled: Mutex::new(HashMap::new()) };
+    let cp = ChunkProgram {
+        code,
+        n_regs: 8,
+        spec,
+        n_in: 4,
+        n_vars: 4,
+        compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
+    };
     (cp, layout)
 }
 
@@ -975,7 +1139,10 @@ fn simd_chunk() -> (ChunkProgram, Layout) {
         n_regs: 10,
         spec: vec![(DirMask::ALL, u16::MAX); 3],
         n_in: 3,
+        n_vars: 3,
         compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     };
     (cp, layout)
 }
@@ -1049,6 +1216,124 @@ fn the_vector_tiers_agree_bit_for_bit_with_the_scalar_ones() {
     assert!(a0[..3 * l].iter().any(|&x| x != 0.0), "a live adjoint");
     for k in 0..a0.len() {
         assert_eq!(a0[k].to_bits(), a1[k].to_bits(), "adjoint element {k}");
+    }
+}
+
+/// What reads a pack's first member pulls the second up to it, and with that everything the
+/// second reads. What that waits for in memory comes along, in its order: the store to a loaded
+/// place, the accesses through another argument that may be the same place, and a host call
+/// with its arguments. Mutation: any of these orders dropped.
+#[test]
+fn a_pack_keeps_the_order_of_the_host_queue_and_of_aliased_places() {
+    let load = |arg, off| Inst::Load { arg, off };
+    let store = |off, v| Inst::Store { arg: 4, off, v };
+    // Eight operations at `at..at + 8` that read `x` and `y`.
+    let chain = |x: ir::V, y: ir::V, at: ir::V| {
+        let squares = (at + 1..at + 7).map(|v| Inst::Mul(v, v));
+        [Inst::Mul(x, x), Inst::Mul(at, y)].into_iter().chain(squares)
+    };
+    let lu = Inst::Host(crate::sens::num::HostFn::LuFactor);
+    for between in [
+        vec![store(2, 1), load(4, 2)],
+        vec![load(7, 1), store(2, 1), load(7, 2), store(3, 1), load(7, 0)],
+        vec![Inst::HostArg(2), Inst::HostArg(1), lu, Inst::HostOut(0)],
+    ] {
+        let mut insts = vec![load(0, 0), load(0, 1), load(0, 2)];
+        insts.extend(chain(0, 1, 3));
+        // The first chain's end is read before `between`, the second chain reads its last.
+        let (first, from) = (10, 12);
+        insts.push(Inst::Add(first, 1));
+        insts.extend(&between);
+        let last = insts.len() as ir::V;
+        insts.extend(chain(last - 1, last - 1, last));
+        insts.extend([store(0, first), store(1, last + 7), store(5, 11)]);
+        let mut f = Func::new(8);
+        f.insts = insts;
+        let p = simd::packs(&f, 1, true, 0).expect("the chains pack");
+        assert!(p.members.contains(&[first, last + 7]), "{:?}", p.members);
+        let at = |v| p.order.iter().position(|&n| n == simd::Node::Scalar(v)).expect("a scalar");
+        assert!((from..last).map(at).is_sorted(), "{between:?}: {:?}", p.order);
+    }
+}
+
+/// Neighbouring slots that run the same operations are packed too, at the value layout, along one
+/// direction (no two tangent lanes to pair) and along three (the value and the odd lane), with
+/// the scalar code's bits, forward and multi-seed reverse. Of the two pairs of results
+/// `(p, q)`, `(r, s)`, `q` reads `r` and `s` reads `p`: each pairs up alone, both together are a
+/// cycle. Kills: a gather with its lanes swapped, the second pair taken too, a call's distinct
+/// adjoint slots ordered as one.
+#[test]
+fn neighbouring_slots_are_packed_with_the_scalar_bits() {
+    let _resets = resets_shared();
+    // `d = ((x·x·by)²)²` over registers `at..at + 5`.
+    let chain = |x: u32, by: u32, at: u32| {
+        [(x, x), (at, by), (at + 1, at + 1), (at + 2, at + 2), (at + 3, x)]
+            .into_iter()
+            .zip(at..)
+            .map(|((a, b), d)| Flat::Mul { d, a, b })
+            .collect::<Vec<_>>()
+    };
+    let mut code: Vec<Flat> = (0..5).map(|i| Flat::LoadState { d: i, i }).collect();
+    let (p, q, r, s) = (5, 10, 15, 20);
+    code.extend([chain(0, 4, p), chain(2, 4, r), chain(1, r + 4, q), chain(3, p + 4, s)].concat());
+    code.extend((0..4).zip([p, q, r, s]).map(|(state, at)| Flat::Deriv { state, a: at + 4 }));
+    let cp = ChunkProgram {
+        code,
+        n_regs: 25,
+        spec: vec![(DirMask::ALL, u16::MAX); 5],
+        n_in: 5,
+        n_vars: 5,
+        compiled: Mutex::new(HashMap::new()),
+        restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
+    };
+    let (idx, lits): (Vec<u32>, _) = ((0..9).collect(), [0.0f64]);
+    for n in [0, 1, 3] {
+        let layout = Layout { n, ..Layout::F64 };
+        let l = layout.lanes();
+        let slots = || -> Vec<f64> {
+            (0..9 * l).map(|c| if c < 5 * l { 0.8 + 0.013 * c as f64 } else { 0.0 }).collect()
+        };
+        let (seeds, stride) = (3, 9 * l);
+        let adjoints = || -> Vec<f64> {
+            (0..seeds * stride)
+                .map(|c| if c % stride < 5 * l { 0.0 } else { 0.3 + 0.17 * c as f64 })
+                .collect()
+        };
+        for sweep in [Sweep::Forward, Sweep::Reverse] {
+            let t = cp.get(layout, sweep).expect("a kernel");
+            let rev = sweep == Sweep::Reverse;
+            let f = t.ir().unwrap();
+            let packed = simd::packs(&f, l, rev, t.prefix).expect("packs");
+            // The pairs of squares of two neighbouring inputs.
+            let square = |v: ir::V| match f.insts[v as usize] {
+                Inst::Mul(a, b) if a == b => match f.insts[a as usize] {
+                    Inst::Load { off, .. } => Some(off),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let pairs = packed.members.iter().filter(|m| square(m[0]).is_some());
+            if !rev {
+                assert_eq!(pairs.count(), 1, "{n}: one pair of the two");
+            }
+            let (mut b0, mut b1, mut a0, mut a1) = (slots(), slots(), adjoints(), adjoints());
+            let (i, c) = (idx.as_ptr(), lits.as_ptr());
+            unsafe { t.interpret(b0.as_mut_ptr(), a0.as_mut_ptr(), i, c, seeds, stride) };
+            t.promote(false, "speed");
+            if rev {
+                unsafe { t.call_seeds(b1.as_mut_ptr(), a1.as_mut_ptr(), stride, seeds, i, c) };
+            } else {
+                unsafe { t.call(b1.as_mut_ptr(), std::ptr::null_mut(), i, c) };
+            }
+            let (want, got) = if rev { (a0, a1) } else { (b0, b1) };
+            assert!(want.iter().all(|x| x.is_finite()));
+            assert!(rev || want[5 * l..].iter().all(|&x| x != 0.0));
+            assert!(!rev || want[..5 * l].iter().all(|&x| x != 0.0), "a live adjoint");
+            for (k, (a, b)) in want.iter().zip(&got).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "{n} {sweep:?}: element {k}");
+            }
+        }
     }
 }
 
@@ -1348,9 +1633,7 @@ fn k_expm<T: PkNum>(e: &[T], aug: bool, scale: f64) -> Vec<T> {
             -(k(0.4) * e[1].exp()) * k(scale),
         ]
     };
-    let mut x = crate::ode::linear::Expm::<T>::new(2);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
+    crate::ode::linear::expm_g(&a, 2).expect("exponentiates")
 }
 
 fn k_solve<T: PkNum>(e: &[T]) -> Vec<T> {
@@ -1453,11 +1736,11 @@ fn every_dose_field_a_recording_reads_keys_the_plan() {
 fn a_kept_forward_is_adopted_only_by_the_plan_that_made_it() {
     let _resets = resets_shared();
     let (a, b) = (square_plan(), square_plan());
-    assert!(a.chunky && b.chunky && a.layout == b.layout);
+    assert!(a.exact && b.exact && a.layout == b.layout);
     assert_ne!(a.serial, b.serial, "serials are unique");
     let owner = 0x5eed_0007usize;
     let keep = |p: &Plan| {
-        kept_lock().insert(
+        kept_lock(owner).insert(
             owner,
             Kept {
                 plan: p.serial,
@@ -1577,7 +1860,7 @@ fn a_finished_fits_templates_and_kept_forwards_leave_with_its_scope() {
         |s: &[crate::types::Subject]| registered(s.as_ptr() as usize).expect("registered").1;
     let scope_b = scope_of(&b);
     let keep = |owner: usize, scope: u64| {
-        kept_lock().insert(
+        kept_lock(owner).insert(
             owner,
             Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: m.plan_id.get() },
         );
@@ -1632,17 +1915,15 @@ fn drop_model_clears_only_its_own_kept_forwards() {
     let (oa, ob) = (0x7a_1001usize, 0x7a_1002usize);
     let scope = 0x7a_5c0e_u64;
     let put = |o: usize, model: u64| {
-        kept_lock().insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
+        kept_lock(o).insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
     };
     put(oa, ma);
     put(ob, mb);
     drop_model(ma);
-    let t = kept_lock();
-    assert!(!t.contains_key(&oa), "the dropped model's forward is gone");
-    assert!(t.contains_key(&ob), "another model's forward stays");
-    drop(t);
+    assert!(!kept_lock(oa).contains_key(&oa), "the dropped model's forward is gone");
+    assert!(kept_lock(ob).contains_key(&ob), "another model's forward stays");
     drop_model(mb);
-    assert!(!kept_lock().contains_key(&ob));
+    assert!(!kept_lock(ob).contains_key(&ob));
 }
 
 /// `reset_model` is `reset` for one model: it forgets that model's unregistered (scope `0`)
@@ -1670,11 +1951,11 @@ fn reset_model_forgets_only_its_own_unregistered_state() {
     // (forward address, scope, model): A's unregistered, A's under a fit, B's unregistered.
     let entries = [(0x7a_2001usize, 0, ma), (0x7a_2002, fit_scope, ma), (0x7a_2003, 0, mb)];
     for &(o, scope, model) in &entries {
-        kept_lock().insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
+        kept_lock(o).insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model });
         bad_models().write().unwrap().insert((scope, model), "test".into());
     }
     reset_model(&a);
-    let kept: Vec<bool> = entries.iter().map(|e| kept_lock().contains_key(&e.0)).collect();
+    let kept: Vec<bool> = entries.iter().map(|e| kept_lock(e.0).contains_key(&e.0)).collect();
     let bad: Vec<bool> =
         entries.iter().map(|e| bad_models().read().unwrap().contains_key(&(e.1, e.2))).collect();
     assert_eq!(kept, [false, true, true], "kept forwards: A's unregistered one only");
@@ -1682,25 +1963,25 @@ fn reset_model_forgets_only_its_own_unregistered_state() {
     drop(a);
     drop(b);
     drop_scope(fit_scope);
-    assert!(entries.iter().all(|e| !kept_lock().contains_key(&e.0)), "cleaned up");
+    assert!(entries.iter().all(|e| !kept_lock(e.0).contains_key(&e.0)), "cleaned up");
 }
 
 /// The kept table's lock is taken from `Drop` (`drop_scope`, `Prints::drop`): one poisoned by a
 /// panic elsewhere must not turn a drop into a second panic (#2786 round 2, finding 9).
-/// Mutation: `.lock().unwrap()` in `kept_lock` -> the drop panics.
+/// Mutation: `.lock().unwrap()` in `KeptShard::lock` -> the drop panics.
 #[test]
 fn a_poisoned_kept_table_does_not_panic_a_scope_drop() {
     let _resets = resets_shared();
     let h = std::thread::spawn(|| {
-        let _g = kept_table().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _g = kept_table()[0].lock();
         panic!("poison the kept table");
     });
     assert!(h.join().is_err());
-    assert!(kept_table().is_poisoned());
+    assert!(kept_table()[0].0.is_poisoned());
     drop_scope(0x7a_ffff);
     drop_model(0x7a_fffe);
     assert_eq!(kept_in(0x7a_ffff), 0);
-    kept_table().clear_poison();
+    kept_table()[0].0.clear_poison();
 }
 
 /// Each scope settles its own way: a point's failure is counted (the call took finite
@@ -1953,6 +2234,167 @@ fn restoring_a_recording_undoes_everything_recorded_since() {
     assert_eq!(second.reg(), first.reg(), "the same registers");
     assert_eq!(rec(|r| shape(r)), after, "the same shape");
     end(Some(vec![second.reg()])).expect("records");
+}
+
+/// A cut loop body gives its registers back: the next instruction takes the body's first one, and
+/// an expression the body had made is made again outside it. How many there were is a decision
+/// of the template trace, so a subject whose body took another number does not replay it, though
+/// every instruction outside the body is the same. Mutations: `Rec::free_regs` not dropping the
+/// body's hash-consing entries -> the outer `x·x` is the body's dead register; not recording its
+/// decision -> the longer body replays.
+#[test]
+fn a_cut_bodys_registers_are_free_again_and_part_of_the_structure() {
+    let _resets = resets_shared();
+    let subject = crate::types::Subject::default();
+    let m = crate::types::test_helpers::analytical_model(crate::types::GradientMethod::default());
+    let family =
+        SubjectKey::new(&m, &subject, 1, 2).with_variant(Desc::of_value(&0x7e_4413u64)).family();
+    let with_body = |vars: usize| {
+        move || {
+            let x = Tr::eta(0, 0.7) * Tr::eta(1, 1.1);
+            let (code, reg) = rec(|r| (r.code.len(), r.n_regs));
+            for _ in 0..vars {
+                node(None, |d| Flat::LoadK { d, c: 1.0 });
+            }
+            let inside = x * x;
+            assert_eq!(inside.reg(), reg + vars as u32);
+            rec(|r| {
+                r.cut(code);
+                r.free_regs(reg);
+            });
+            let outside = x * x;
+            assert_eq!(outside.reg(), reg, "the body's first register");
+            assert_eq!(rec(|r| r.code.len()), code + 1, "made again");
+            Some(vec![outside.reg()])
+        }
+    };
+    let replays = || REPLAYS.with(std::cell::Cell::get);
+    recorded(&family, with_body(1)).expect("records").plan(l2(), 2, 0).expect("plans");
+    let before = replays();
+    recorded(&family, with_body(1)).expect("records").plan(l2(), 2, 0).expect("plans");
+    assert_eq!(replays(), before + 1, "the same body replays");
+    recorded(&family, with_body(2)).expect("records afresh").plan(l2(), 2, 0).expect("plans");
+    assert_eq!(replays(), before + 1, "another body is another structure");
+}
+
+/// A template trace gives back what was pushed, wherever its registers lie, and cutting it back
+/// to a place leaves what a trace of the decisions before it is. Mutations: `Trace::push` taking
+/// an immediate for zero, or a difference past its bits for one that fits; `Trace::truncate`
+/// keeping `reg` -> the decision pushed after it reads back another register.
+#[test]
+fn a_trace_reads_back_its_decisions() {
+    let far = u32::MAX;
+    let steps: Vec<Step> = vec![
+        ((1, 0, 0, 0), 0, true),
+        ((T_CMP + 5, 3, 0, 0), 4, true),
+        ((T_BODY, 4, 90_000, 0), 4, false),
+        ((255, 4 + (1 << 17) - 1, 4, 0), 200, true),
+        ((255, 200 + (1 << 17), 200, 0), 200, true),
+        ((7, 200, 0, 0), 1 << 20, false),
+        ((7, 1 << 20, 0, 0), 1 << 20, false),
+        ((7, 1 << 20, (1 << 20) - (1 << 17), 0), 1 << 20, false),
+        ((7, 0, far - 1, 0), 1, true),
+        ((7, 0, 1, 2.5f64.to_bits()), 2, true),
+        ((7, 0, 1, 0), 3, false),
+    ];
+    let of = |s: &[Step]| {
+        let mut t = Trace::default();
+        s.iter().for_each(|&s| t.push(s));
+        t
+    };
+    let read = |t: &Trace| {
+        let (mut at, mut out) = (TraceAt::default(), Vec::new());
+        while let Some((s, next)) = t.get(at) {
+            out.push(s);
+            at = next;
+        }
+        assert_eq!(at, t.end());
+        out
+    };
+    let mut t = of(&steps);
+    assert_eq!(read(&t), steps);
+    // One past the bits, two with a far register, one whose operand reads as a word's mark of
+    // none, and the immediate; not the one among them that has no second operand.
+    assert_eq!(t.wide.len(), 5);
+    let short = of(&steps[..5]);
+    assert!(t.agrees(&short, short.end()) && !short.agrees(&t, t.end()));
+    assert!(!of(&steps[1..]).agrees(&t, short.end()));
+    let mut other = steps.clone();
+    other[9].0 .3 = 3.5f64.to_bits();
+    assert!(!of(&other).agrees(&t, t.end()), "another immediate");
+    t.truncate(short.end());
+    t.push(steps[10]);
+    assert_eq!(read(&t), [&steps[..5], &steps[10..]].concat());
+}
+
+/// A packed function is the function: every kind of operand list, offsets that go back and wrap
+/// (a rows kernel's lie below its buffers), equal instructions apart in their operands only. And
+/// it is small: a sum of products packs to under a quarter. Mutations: `Packed::new` not zeroing
+/// a kind's offset (the kinds grow past the bound), or taking an offset's difference from zero
+/// where `unpack` takes it from the last.
+#[test]
+fn a_packed_function_unpacks_to_itself() {
+    use ir::{Inst, Shim1};
+    let mut f = ir::Func::new(4);
+    f.insts = vec![
+        Inst::Load { arg: 0, off: 7 },
+        Inst::Load { arg: 12, off: 0u32.wrapping_sub(40) },
+        Inst::Load { arg: 0, off: 3 },
+        Inst::Const(2.5f64.to_bits()),
+        Inst::Sub(0, 2),
+        Inst::Sub(2, 0),
+        Inst::Cmp(ir::Cc::Lt, 4, 3),
+        Inst::Select(6, 0, 5),
+        Inst::Call1(Shim1::ExpRel(2), 7),
+        Inst::Gamma { kind: crate::stats::special::Bivariate::GammaQ, i: 1, j: 2, a: 0, x: 8 },
+        Inst::HostArg(9),
+        Inst::HostOut(3),
+        Inst::Store { arg: 3, off: u32::MAX, v: 11 },
+        Inst::Store { arg: 3, off: 0, v: 0 },
+    ];
+    let p = ir::Packed::new(&f).unpack();
+    assert_eq!((p.n_args, &p.insts), (4, &f.insts));
+    let mut g = ir::Func::new(4);
+    for i in 0..1000u32 {
+        g.insts.push(Inst::Load { arg: 0, off: 4 * i });
+        g.insts.push(Inst::Mul(3 * i, (3 * i).saturating_sub(1)));
+        g.insts.push(Inst::Add(3 * i + 1, 3 * i));
+    }
+    let p = ir::Packed::new(&g);
+    assert_eq!(p.unpack().insts, g.insts);
+    let whole = g.insts.len() * std::mem::size_of::<Inst>();
+    assert!(p.bytes() * 4 < whole, "{} B of {whole}", p.bytes());
+}
+
+/// A right-hand side that reads a value kept from another recording reads a register the
+/// recording never made: the body's capture of it fails the recording, where `live_code` once
+/// indexed past its registers. Mutation: `ode_loop::fail_stale` doing nothing -> a panic.
+#[test]
+fn a_value_from_another_recording_fails_the_recording() {
+    let _resets = resets_shared();
+    let stale = {
+        let _rec = begin();
+        let mut x = Tr::eta(0, 0.5);
+        for _ in 0..500 {
+            x = x + Tr::eta(0, 0.5);
+        }
+        end(Some(vec![x.reg()])).expect("records");
+        x
+    };
+    let _rec = begin();
+    let p = [Tr::eta(0, 0.1)];
+    let u0 = [Tr::from_f64(1.0) + p[0]];
+    let rhs = |u: &[Tr], _: &[Tr], _t: Tr, du: &mut [Tr]| du[0] = -stale * u[0] * u[0];
+    let opts = crate::ode::solver::OdeSolverOptions {
+        method: crate::ode::solver::OdeMethod::Rk45,
+        auto_switch: false,
+        ..Default::default()
+    };
+    let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+    let out = Tr::ode_segment(&rhs, &u0, (0.0, 1.0), &p, &[1.0], &[], &opts, &mut auto)
+        .map(|(hard, _)| hard.iter().flat_map(|s| s.u.iter().map(|v| v.reg())).collect());
+    let failed = end(out);
+    assert_eq!(failed.err().expect("the recording fails").1, FailScope::Subject);
 }
 
 /// A right-hand side that is not affine in the state is a decline of the exact linear path, not a
@@ -2318,6 +2760,7 @@ fn derivs_hessians_match_closed_forms_on_several_live_inputs() {
 fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
     let _resets = resets_shared();
     let key = |s: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 1,
@@ -2359,6 +2802,7 @@ fn the_hot_table_serves_several_subjects_and_drops_stale_entries() {
 fn the_variants_of_one_subject_hold_different_hot_slots() {
     let _resets = resets_shared();
     let key = |s: usize, kind: u8, n_in: usize| HotKey {
+        fit: 0,
         model: 0x1000,
         subject: 0x40_0000 + s * 0x40,
         n: 3,
@@ -2389,7 +2833,8 @@ fn the_variants_of_one_subject_hold_different_hot_slots() {
 #[test]
 fn the_hot_table_does_not_pin_released_variants() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let a: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();
@@ -2400,13 +2845,116 @@ fn the_hot_table_does_not_pin_released_variants() {
     assert!(t.get(&key, stamp, None).is_none(), "an entry whose variants were dropped misses");
 }
 
+/// Subjects of one design share its variants, and each thread's hot table counts references on
+/// a copy of its own: two threads do not get the same allocation, one thread gets the same one
+/// for every later subject, and the copies serve the same plans and go when the original does,
+/// with no further lookup. The first subject alone needs no copy. Mutations: keep `ks` itself
+/// in `put` -> the "own copy" rows fail; keep the copies strongly in the table -> the last
+/// row; copy for a lone subject too -> the "lone subject" row.
+#[test]
+fn each_thread_counts_references_on_its_own_copy_of_a_shared_design() {
+    let _resets = resets_shared();
+    let key = |s: usize| HotKey {
+        fit: 0,
+        model: 0x1000,
+        subject: 0x40_0000 + s * 0x40,
+        n: 1,
+        n_in: 2,
+        kind: 0,
+        class: 0,
+    };
+    let stamp = HotStamp { prints: 1, gen: 7 };
+    let plan = square_plan();
+    let a: Kernels = Arc::new(Variants::default().with(plan.clone()));
+    let mut t = HotTable::default();
+    let mut served = |s: usize| {
+        t.put(key(s), stamp, None, &a);
+        t.get(&key(s), stamp, None).expect("served")
+    };
+    assert!(Arc::ptr_eq(&served(0), &a), "a lone subject uses the original");
+    assert!(Arc::ptr_eq(&served(0), &a), "also when it is kept again");
+    let (one, two) = (served(1), served(2));
+    assert!(!Arc::ptr_eq(&one, &a), "a second subject: this thread's own copy");
+    assert!(Arc::ptr_eq(&one, &two), "one copy per thread, not per subject");
+    assert!(Arc::ptr_eq(&one[0], &plan), "the copy serves the same plan");
+    let other = std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut t = HotTable::default();
+            t.put(key(3), stamp, None, &a);
+            t.get(&key(3), stamp, None).expect("served")
+        });
+        h.join().unwrap()
+    });
+    assert!(!Arc::ptr_eq(&other, &one), "another thread: its own copy");
+    assert!(!Arc::ptr_eq(&other, &a));
+    drop((one, two, other));
+    assert_eq!(Arc::strong_count(&a), 1, "the table holds no strong reference");
+    drop(a);
+    assert!(t.get(&key(1), stamp, None).is_none(), "the copies go with the original");
+    assert_eq!(Arc::strong_count(&plan), 1, "and so do their plans");
+}
+
+/// A full list keeps a variant that served last in some thread's copy, which is where a
+/// shared design's hits are recorded, and still makes room when every variant did. Mutations:
+/// `served_last` reads its own `mru` alone -> the touched variant goes; no fallback -> a panic.
+#[test]
+fn a_full_variant_list_keeps_the_one_a_threads_copy_served_last() {
+    let _resets = resets_shared();
+    let first = square_plan();
+    let second = square_plan();
+    let mut v = Variants::default().with(first.clone()).with(second.clone());
+    for _ in 2..MAX_VARIANTS {
+        v = v.with(square_plan());
+    }
+    let v = Arc::new(v);
+    v.for_thread(0x10);
+    v.for_thread(0x20).hit(0);
+    assert_eq!(v.mru.load(Relaxed), MAX_VARIANTS - 1, "fixture: only the copy saw the hit");
+    let v = v.with(square_plan());
+    assert_eq!(v.len(), MAX_VARIANTS);
+    assert!(v.iter().any(|p| Arc::ptr_eq(p, &first)), "the touched one stays");
+    assert!(!v.iter().any(|p| Arc::ptr_eq(p, &second)), "the oldest other one goes");
+    let copy = |mru| {
+        let mru = AtomicUsize::new(mru);
+        Some(Arc::new(Variants { plans: v.plans.clone(), mru, ..Default::default() }))
+    };
+    *v.copies.lock().unwrap() = (0..MAX_VARIANTS).map(copy).collect();
+    let v = v.with(square_plan());
+    assert_eq!(v.len(), MAX_VARIANTS);
+    assert!(!v.iter().any(|p| Arc::ptr_eq(p, &first)), "each served a thread last: the oldest");
+}
+
+/// The kept forwards of a population spread over the table's parts, so threads on different
+/// subjects seldom wait for each other. Mutation: `kept_lock` always takes part 0 -> one part.
+#[test]
+fn kept_forwards_of_neighbouring_subjects_use_different_locks() {
+    let _resets = resets_shared();
+    let size = std::mem::size_of::<crate::types::Subject>();
+    let scope = 0x7a_5a4d_u64;
+    let owners: Vec<usize> = (0..256).map(|i| 0x7b_0000_0000 + i * size).collect();
+    for &o in &owners {
+        kept_lock(o)
+            .insert(o, Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: 0x7a_0003 });
+    }
+    let parts: Vec<usize> = kept_table()
+        .iter()
+        .map(|s| s.lock().values().filter(|k| k.scope == scope).count())
+        .collect();
+    assert_eq!((parts.iter().sum::<usize>(), kept_in(scope)), (256, 256));
+    let used = parts.iter().filter(|&&n| n > 0).count();
+    assert!(used >= KEPT_SHARDS / 2, "{used} parts used");
+    drop_scope(scope);
+    assert_eq!(kept_in(scope), 0, "every part is cleared");
+}
+
 /// A thread that only looks plans up (no put follows) lets go of a dropped scope's plans: a
 /// `get` under a newer stamp releases every entry filled under the old one, for either half of
 /// the stamp. Mutation: drop `release_stale` from `get` → the `weak_count` rows fail.
 #[test]
 fn the_hot_table_releases_a_dropped_scopes_plans_on_the_next_get() {
     let _resets = resets_shared();
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     for (what, newer) in [
         ("generation", HotStamp { prints: 1, gen: 8 }),
         ("registry", HotStamp { prints: 2, gen: 7 }),
@@ -2437,7 +2985,8 @@ fn the_hot_table_compares_the_layout_structure() {
     let (l_a, l_a2, l_b) = (lay(vec![1, 1, 2]), lay(vec![1, 1, 2]), lay(vec![1, 2, 2]));
     let desc = |l: &StackedLayout| Desc::of(|c| l.canon(c));
     assert_ne!(desc(&l_a).bytes(), desc(&l_b).bytes(), "fixture: layouts differ");
-    let key = HotKey { model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
+    let key =
+        HotKey { fit: 0, model: 0x1000, subject: 0x40_0000, n: 1, n_in: 2, kind: 0, class: 0 };
     let stamp = HotStamp { prints: 1, gen: 7 };
     let ks: Kernels = Arc::new(Variants::default());
     let mut t = HotTable::default();
@@ -2450,56 +2999,26 @@ fn the_hot_table_compares_the_layout_structure() {
     assert!(t.get(&key, stamp, Some(&l_a)).is_none(), "none vs layout");
 }
 
-/// A matrix call or a repeat call whose record-time run overflows is at a point the value path
-/// cannot score (its own `exp` returns `None` on the non-finite power), so the recording fails
-/// as repelled, not counted as a plan failure: a diverged trial point (an extreme η) made the
-/// squaring of a Padé approximant overflow and the subject reported `W_PLAN_FD_FALLBACK` for a
-/// point nothing needed a derivative at (#3004). The controls on the other side of each gate
-/// stay the point's: a count out of range (the repeat) and a finite product that is simply
-/// recorded. Mutation: stop `MatSpec::run` noting a non-finite result to an open recording
-/// -> the product row and the repeat row both read `Point`.
+/// A linear call whose record-time run overflows is at a point the value path cannot score, so
+/// the recording fails as repelled, not counted as a plan failure (#3004): a diverged trial point
+/// (an extreme η) otherwise reported `W_PLAN_FD_FALLBACK` for a point nothing needed a derivative
+/// at. The controls: a finite call records, and one with no exponential at finite values (a
+/// negative length) stays the point's.
+/// Mutation: stop `LinSpec::run` noting a non-finite result -> the overflow row reads `Point`.
 #[test]
-fn an_overflowing_matrix_or_repeat_call_is_repelled_and_its_controls_keep_their_scope() {
+fn an_overflowing_linear_call_is_repelled_and_its_controls_keep_their_scope() {
     let _resets = resets_shared();
     use crate::sens::num::RecHooks;
-    let square = |v: &[Tr]| <Tr as RecHooks>::mat_mul(v, v, 1).flatten().expect("records");
-    let repeat = |x: f64, count: f64| {
+    let run = |x: f64, h: f64| {
         let _rec = begin();
-        let (x0, n) = (Tr::eta(0, x), Tr::eta(1, count));
-        let out = <Tr as RecHooks>::repeat(&[x0], n, &square);
-        assert_eq!(matches!(out, Some(Some(_))), x.abs() < 1e50 && count <= 64.0);
-        end(Some(vec![]))
+        let (x0, h) = (Tr::eta(0, x), Tr::eta(1, h));
+        let out =
+            <Tr as RecHooks>::linear_flow(&[Tr::k(2.0)], &[Tr::k(0.0)], &[x0], &[Some(0)], &[h]);
+        (out.is_some(), end(Some(vec![])).err().map(|e| e.1))
     };
-    // The product: finite records, an overflow is repelled.
-    let _rec = begin();
-    let x = Tr::eta(0, 2.0);
-    assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_some());
-    assert!(end(Some(vec![])).is_ok(), "a finite product records");
-    let _rec = begin();
-    let x = Tr::eta(0, 1e200);
-    assert!(<Tr as RecHooks>::mat_mul(&[x], &[x], 1).flatten().is_none());
-    assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Repelled);
-    // The repeat: finite records, an overflowing iterate is repelled, a count out of range is
-    // the point's.
-    assert!(repeat(2.0, 3.0).is_ok(), "a finite repeat records");
-    assert_eq!(repeat(1e100, 3.0).err().expect("fails").1, FailScope::Repelled);
-    assert_eq!(repeat(2.0, 100.0).err().expect("fails").1, FailScope::Point);
-    // A body whose inner solve is singular at a later iterate (`x -> (x-1)²/(x-1)`, singular at
-    // `x = 1`): a real failure of the point, not an overflow, so it stays the point's. Mutation:
-    // note a non-finite result unconditionally in `RepeatSpec::run` (the old reading of every
-    // body `None`) -> this row reads `Repelled`.
-    let solve_body = |v: &[Tr]| {
-        let q = v[0] - Tr::k(1.0);
-        <Tr as RecHooks>::mat_solve(&[q], &[q * q], 1).flatten().expect("records")
-    };
-    let _rec = begin();
-    let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 3.0), &solve_body);
-    assert!(matches!(out, Some(None)), "the third iterate is singular");
-    assert_eq!(end(Some(vec![])).err().expect("fails").1, FailScope::Point);
-    let _rec = begin();
-    let out = <Tr as RecHooks>::repeat(&[Tr::eta(0, 3.0)], Tr::eta(1, 2.0), &solve_body);
-    assert!(matches!(out, Some(Some(_))), "two iterates are regular");
-    assert!(end(Some(vec![])).is_ok());
+    assert_eq!(run(2.0, 3.0), (true, None));
+    assert_eq!(run(1e300, 300.0), (false, Some(FailScope::Repelled)));
+    assert_eq!(run(2.0, -1.0), (false, Some(FailScope::Point)));
 }
 
 /// A plan's kernels keep only what runs and lowers them (#3010): each compiled kernel's
@@ -2678,7 +3197,7 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
             })
             .expect("records");
             rec.plan(l2(), 2, 0).expect("plans");
-            kept_lock().insert(
+            kept_lock(s.as_ptr() as usize).insert(
                 s.as_ptr() as usize,
                 Kept { plan: 0, layout: l2(), buf: vec![0.0; 4], scope, model: m.plan_id.get() },
             );
@@ -2722,9 +3241,8 @@ fn a_phase_boundary_releases_only_the_running_fits_plans_and_keeps_its_bad_marks
 /// A phase boundary frees every pool worker's thread-local buffers, not only the calling
 /// thread's (#3077): each keeps the largest a pass ever needed. Mutations: release only the
 /// calling thread (drop the `rayon::broadcast`) -> the other worker still holds its buffers;
-/// leave one pool out of `ode_loop::release_thread_buffers` (`IDX`) -> its table stays; leave
-/// `matrix::release_thread_tables` out -> each worker keeps its matrix calls' lane tables
-/// (#3003).
+/// leave one pool out of `ode_loop::release_thread_buffers` (`LOGS`) -> its log stays; leave
+/// `linear::release_thread` out -> each worker keeps its linear calls' exponentials.
 #[test]
 fn a_phase_boundary_frees_every_workers_pooled_buffers() {
     let _resets = resets_shared();
@@ -2735,7 +3253,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
-            + super::matrix::cached_tables()
+            + super::linear::kept()
     };
     let counts = pool.install(|| {
         let guard = register(&m, &subs);
@@ -2747,8 +3265,7 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::ode_loop::pool_an_offset_table();
-            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
+            super::linear::flow_f64(&[-1.0], &[0.0], &[1.0], &[Some(0)], &[1.0]).expect("runs");
         });
         let before = rayon::broadcast(|_| pooled());
         release_fit_plans();
@@ -2756,115 +3273,806 @@ fn a_phase_boundary_frees_every_workers_pooled_buffers() {
         drop(guard);
         (before, after)
     });
-    assert!(counts.0.iter().all(|&n| n >= 5), "fixture: each worker holds some: {:?}", counts.0);
+    assert!(counts.0.iter().all(|&n| n >= 4), "fixture: each worker holds some: {:?}", counts.0);
     assert_eq!(counts.1, vec![0, 0], "each worker's are freed");
     drop(m);
 }
 
-/// `f`'s plan's reverses at `eta`, as their adjoints' bits: per output, the first-order reverse
-/// from a first-order forward and from a second-order one (a prefix layout: the reverse reads
-/// the leading lanes of a wider log), then the rows forward-over-reverse along both η
-/// (`run_loop_rows`/`run_loop_rev_rows`) where the plan serves it. Also the loop logs' bytes,
-/// kept and as the full log would have held them.
-fn reverse_bits(plan: &Plan, n_out: usize, eta: [f64; 2]) -> (Vec<u64>, usize, usize, bool) {
-    let mut bits = Vec::new();
-    let mut bytes = (0, 0);
-    for lay in [Layout { n: 2, m: 0, th: false, wide: false, tan: 0 }, l2()] {
-        let l = lay.lanes();
-        let mut u = vec![0.0; 2 * l];
-        for k in 0..2 {
-            u[k * l] = eta[k];
-            u[k * l + 1 + k] = 1.0;
-        }
-        let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
-        for lg in &fwd.logs {
-            if let CallLog::Ode(lg) = lg {
-                bytes.0 += lg.bytes();
-                bytes.1 += lg.full_bytes();
-            }
-        }
-        let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
-        let lr = l1.lanes();
-        for j in 0..n_out {
-            let mut du_bar = vec![0.0; n_out * lr];
-            du_bar[j * lr] = 1.0;
-            du_bar[j * lr + 1] = 0.5;
-            let mut ub = vec![0.0; 2 * lr];
-            assert!(plan.reverse_from(&fwd, l1, 1, &mut ub, &mut [], &du_bar), "reverses");
-            assert!(ub.iter().all(|x| x.is_finite()), "finite adjoints");
-            bits.extend(ub.iter().map(|x| x.to_bits()));
-        }
-    }
-    let rows = plan.rows_serve(Layout::F64);
-    if rows {
-        let tu = [1.0, 0.0, 0.0, 1.0];
-        let rf = plan.forward_rows(Layout::F64, &eta, &[], &tu, 2).expect("rows run");
-        let du: Vec<f64> = (0..n_out).map(|j| 1.0 - 0.1 * j as f64).collect();
-        let dut: Vec<f64> = (0..2 * n_out).map(|j| 0.3 + 0.05 * j as f64).collect();
-        let (mut ub, mut ut) = (vec![0.0; 2], vec![0.0; 4]);
-        assert!(plan.reverse_rows(&rf, &du, Some(&dut), &mut ub, &mut [], &mut ut, &mut []));
-        assert!(ub.iter().chain(&ut).all(|x| x.is_finite()), "finite rows adjoints");
-        bits.extend(ub.iter().chain(&ut).map(|x| x.to_bits()));
-    }
-    (bits, bytes.0, bytes.1, rows)
-}
-
-/// #3078: a loop call's log keeps a checkpoint — the lanes a step's bodies read that no body of
-/// the step wrote — instead of every body's inputs, and the reverse regenerates the inputs by
-/// running the step forward again. The reverse must be the full log's **bit for bit**: on every
-/// stepper family (explicit RK45 and Vern7, the Rosenbrock pair carrying a Jacobian), from a
-/// first-order forward, from a second-order one whose leading lanes the reverse reads, and
-/// through the rows forward-over-reverse; and each replayed body input a body reads equals the
-/// forward's, bit for bit (asserted inside every replay of a test build, so the whole suite
-/// checks it). The memory it buys, measured on this two-state fixture, is printed and bounded.
+/// Every reverse a forward's tape serves (`ir::taped`), against the forward tangents: the
+/// Jacobian and Hessian of the outputs off a second-order forward, which no reverse has a part
+/// in. From each forward — at the value, the first-order, the packed second-order and two
+/// tangent layouts — its own reverse, the value layout's, the curvature sweep, the joined
+/// gradient and forward over reverse, and the rows forward's; on every stepper family with
+/// in-step read-outs, at a loose tolerance whose trial steps are rejected and at two points, and
+/// on straight-line, linear-solve and fixed-point plans.
 ///
-/// Mutations: the rewind of a rejected step keeping `known` (a slot it wrote is then never
-/// saved), and the clock not restored before a replayed body — each fails the replay's bitwise
-/// check here. (A jump's state copy left out of the replay fails the switch fixture of
-/// `checkpointed_loop_logs_give_the_full_logs_derivatives_bit_for_bit`; this fixture has no
-/// switch.)
+/// Mutations: `LoopRun::rewind` keeping a rejected step's entry; the carried region not cleared
+/// before a body's reverse; a read-out's adjoint put in the other region; a rows body's tape
+/// copied from the wrong seed; a narrower reader left out of `ChunkProgram::taped`'s list.
 #[test]
-fn a_checkpointed_ode_log_reverses_bit_for_bit_like_the_full_log() {
+fn every_reverse_a_tape_serves_is_the_forward_derivative() {
     let _resets = resets_shared();
     use crate::ode::solver::OdeMethod;
-    use ode_loop::{REPLAYED, REPLAY_FROM_FULL};
-    for method in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
-        let f = case_ode_interp(method);
+    type Case = Box<dyn Fn(&[Tr]) -> Vec<Tr>>;
+    let mut cases: Vec<(String, Case)> = vec![
+        ("expm".into(), Box::new(case_expm)),
+        ("solve".into(), Box::new(case_solve)),
+        ("fixed".into(), Box::new(case_fixed)),
+    ];
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P] {
+        cases.push((format!("{m:?}"), Box::new(case_ode_interp(m))));
+        cases.push((format!("{m:?} switched"), Box::new(case_ode_switched(m, true))));
+    }
+    cases.push(("functions".into(), Box::new(case_functions)));
+    let l1 = Layout { n: 2, ..Layout::F64 };
+    let mut worst = 0.0f64;
+    for (name, f) in &cases {
         let _rec = begin();
         let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
         let y = f(&et);
         let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
         let plan = rec.plan(l2(), 2, 0).expect("plans");
-        for eta in [[0.15, -0.1], [0.9, 0.6]] {
-            REPLAYED.with(|c| c.set(0));
-            let (got, kept, full, rows) = reverse_bits(&plan, y.len(), eta);
-            let replayed = REPLAYED.with(std::cell::Cell::get);
-            REPLAY_FROM_FULL.with(|c| c.set(true));
-            let (want, ..) = reverse_bits(&plan, y.len(), eta);
-            REPLAY_FROM_FULL.with(|c| c.set(false));
-            eprintln!(
-                "{method:?} at {eta:?}: log {kept} B vs {full} B full ({:.1}×), {replayed} \
-                 bodies replayed, rows {rows}",
-                full as f64 / kept as f64
-            );
-            assert!(replayed > 0, "{method:?}: the reverse replayed no body");
-            assert!(rows, "{method:?}: the rows path must be exercised");
-            assert_eq!(got.len(), want.len());
-            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
-                assert_eq!(
-                    a,
-                    b,
-                    "{method:?} at {eta:?}: adjoint {i}: {} vs {} from the full log",
-                    f64::from_bits(*a),
-                    f64::from_bits(*b)
-                );
+        let no = plan.n_out();
+        // Two weights an output and, per direction, those weights' tangents.
+        let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
+        // A switch crossed as at the recording's point.
+        let far = if name.contains("switched") { [0.05, -0.15] } else { [0.9, 0.6] };
+        for eta in [[0.15, -0.1], far] {
+            // `η`'s lanes at `lay`: its own direction's tangent one, at either kind of layout.
+            let seeded = |lay: Layout| {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = eta[k];
+                    if lay.n > 0 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                    if lay.tan > 0 {
+                        u[k * l + lay.base_lanes() + k] = 1.0;
+                    }
+                }
+                u
+            };
+            let two = plan.forward_kept(l2(), &seeded(l2()), &[]).expect("runs");
+            let jac = |o: usize, k: usize| plan.kept_out(&two, o)[1 + k];
+            let hes = |o: usize, a: usize, b: usize| {
+                plan.kept_out(&two, o)[3 + a.max(b) * (a.max(b) + 1) / 2 + a.min(b)]
+            };
+            let sum = |t: &dyn Fn(usize) -> f64| (0..no).map(t).sum::<f64>();
+            let mut check = |what: &str, got: f64, want: f64| {
+                assert!(got.is_finite() && want.is_finite(), "{name} {what}: {got} vs {want}");
+                let gap = (got - want).abs() / (1.0 + want.abs());
+                assert!(gap.is_finite());
+                worst = worst.max(gap);
+                assert!(gap < 1e-11, "{name} at {eta:?}, {what}: {got} vs {want}, {gap:.1e}");
+            };
+            // One seed's own layout: `w` on the outputs' values and tangents.
+            let tan = Layout { tan: 2, ..Layout::F64 };
+            for lay in [Layout::F64, l1, l2(), tan, Layout { tan: 2, ..l1 }] {
+                let l = lay.lanes();
+                let fwd = plan
+                    .forward_kept(lay, &seeded(lay), &[])
+                    .unwrap_or_else(|| panic!("{name} at {eta:?}: no forward at {lay:?}"));
+                // The value layout's reverse, two seeds at once.
+                let du: Vec<f64> = (0..2 * no).map(w).collect();
+                let mut g = [0.0; 4];
+                assert!(plan.reverse_from(&fwd, Layout::F64, 2, &mut g, &mut [], &du));
+                for (i, &g) in g.iter().enumerate() {
+                    let want = sum(&|o| w(i / 2 * no + o) * jac(o, i % 2));
+                    check(&format!("{lay:?} value reverse {i}"), g, want);
+                }
+                // Its own reverse: the first-order lanes' weights reach `η` through the Hessian.
+                let mut du = vec![0.0; no * l];
+                let first = if lay.tan > 0 { lay.base_lanes() } else { 1 };
+                for o in 0..no {
+                    du[o * l] = w(o);
+                    for j in (0..2).filter(|_| l > 1) {
+                        du[o * l + first + j] = w((1 + j) * no + o);
+                    }
+                }
+                let mut g = vec![0.0; 2 * l];
+                assert!(plan.reverse_from(&fwd, lay, 1, &mut g, &mut [], &du));
+                for k in 0..2 {
+                    let want = sum(&|o| {
+                        let up: f64 = (0..2)
+                            .filter(|_| l > 1)
+                            .map(|j| w((1 + j) * no + o) * hes(o, j, k))
+                            .sum();
+                        w(o) * jac(o, k) + up
+                    });
+                    check(&format!("{lay:?} own reverse {k}"), g[k * l], want);
+                }
+                // `∇(Σ w·f)` and its derivative along each direction, `w` moving too.
+                let along = |k: usize, j: usize, at: usize| {
+                    sum(&|o| w(at + o) * hes(o, k, j) + w(at + (1 + j) * no + o) * jac(o, k))
+                };
+                if lay.tan > 0 {
+                    let mut g = vec![0.0; 2 * l];
+                    assert!(plan.reverse_tangent_from(&fwd, 1, &mut g, &mut [], &du));
+                    for (k, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        let what = format!("{lay:?} forward over reverse {k}{j}");
+                        check(&what, g[k * l + first + j], along(k, j, 0));
+                    }
+                }
+                if lay.n > 0 && lay.tan == 0 {
+                    let seed = |at: usize| -> Vec<f64> {
+                        (0..no).flat_map(|o| (0..3).map(move |x| w(at + x * no + o))).collect()
+                    };
+                    let mut c = [0.0; 6];
+                    assert!(plan.reverse_curvature_from(&fwd, &mut c, &mut [], &seed(0)));
+                    let mut both = [0.0; 12];
+                    let du = [seed(3 * no), seed(0)].concat();
+                    assert!(plan.reverse_gradient_from(&fwd, &mut both, &mut [], &du));
+                    for k in 0..2 {
+                        let want = sum(&|o| w(o) * jac(o, k));
+                        check(&format!("{lay:?} curvature value {k}"), c[k * 3], want);
+                        check(&format!("{lay:?} joined value {k}"), both[6 + k * 3], want);
+                        for j in 0..2 {
+                            let (x, want) = (k * 3 + 1 + j, along(k, j, 0));
+                            check(&format!("{lay:?} curvature {k}{j}"), c[x], want);
+                            check(&format!("{lay:?} joined {k}{j}"), both[6 + x], want);
+                        }
+                        let at = 3 * no;
+                        let want = sum(&|o| {
+                            let up: f64 =
+                                (0..2).map(|j| w(at + (1 + j) * no + o) * hes(o, j, k)).sum();
+                            w(at + o) * jac(o, k) + up
+                        });
+                        check(&format!("{lay:?} joined gradient {k}"), both[k * 3], want);
+                    }
+                    if lay == l1 {
+                        let c: Vec<f64> = (0..no).map(w).collect();
+                        assert!(plan.curvature_of(&fwd, &c).is_none(), "another sweep's tape");
+                        let mut du = vec![0.0; (no + 1) * l];
+                        let own = plan.forward_pairs(&seeded(l1), &[], &mut du).expect("runs");
+                        let pairs = plan.curvature_of(&own, &c);
+                        let pairs = pairs.expect("pairs run");
+                        for (i, &h) in pairs.iter().enumerate() {
+                            let (a, b) = (i / 2, i % 2);
+                            check(&format!("pairs {a}{b}"), h, sum(&|o| w(o) * hes(o, a, b)));
+                        }
+                    }
+                }
             }
-            assert!(
-                kept < full,
-                "{method:?}: the checkpoint ({kept} B) is no smaller than {full} B"
-            );
+            if !plan.rows_serve(Layout::F64) {
+                assert!(!name.contains(|c: char| c.is_ascii_digit()), "{name}: an ODE's rows");
+                continue;
+            }
+            let tu = [1.0, 0.0, 0.0, 1.0];
+            let rf = plan.forward_rows(Layout::F64, &eta, &[], &tu, 2).expect("rows run");
+            let du: Vec<f64> = (0..3 * no).map(w).collect();
+            let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
+            let (v, dv) = du.split_at(no);
+            assert!(plan.reverse_rows(&rf, v, Some(dv), &mut g, &mut [], &mut t, &mut []));
+            for k in 0..2 {
+                check(&format!("rows value {k}"), g[k], sum(&|o| w(o) * jac(o, k)));
+                for j in 0..2 {
+                    let want = sum(&|o| w(o) * hes(o, k, j) + w((1 + j) * no + o) * jac(o, k));
+                    check(&format!("rows {k}{j}"), t[j * 2 + k], want);
+                }
+            }
         }
     }
+    eprintln!("worst reverse vs forward: {worst:.2e}");
+}
+
+/// The functions of one and two numbers a chunk records, each of arguments both η move, one
+/// inside another and squared; and an `if` of two arms.
+fn case_functions(e: &[Tr]) -> Vec<Tr> {
+    use crate::sens::num::BranchCmp;
+    let k = Tr::from_f64;
+    let a = k(1.3) * (e[0] + k(0.5) * e[1]).exp();
+    let x = k(2.0) + e[1] - k(0.4) * e[0] * e[1];
+    let s = k(0.3) * (e[0] - e[1]) + k(0.1) * e[0] * e[0];
+    let arm = Tr::select_if(BranchCmp::Gt, x, k(0.0), k(1.0) / x, a.ln());
+    vec![
+        a.gamma_pq(x, false) * a,
+        a.gamma_pq(x, true),
+        a.pow(x),
+        x.pow(k(1.7)) / (a + x),
+        (a * x).ln() * x.sqrt(),
+        s.cos() * a.sin(),
+        s.acos() - s.abs() * s,
+        s.inv_logit().logit() * s.inv_logit(),
+        a.ln_gamma() * x.ln_gamma(),
+        s.exprel(4) * x,
+        arm * arm,
+        (s * s).exp() / (x * x),
+    ]
+}
+
+/// Right-hand sides with powers, functions and a Hill term, by how many of them a step meets.
+fn rhs_with_functions(kind: &str, u: &[Tr], p: &[Tr], du: &mut [Tr]) {
+    let k = Tr::from_f64;
+    let c = u[1] / p[1];
+    let kind_of = |c: Tr| match kind {
+        "linear" => c,
+        "one power" => c * c.pow(k(0.3)),
+        "two powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4))),
+        "three powers" => c.pow(k(1.3)) / (k(1.0) + c.pow(k(0.4)) + c.pow(k(2.2))),
+        "power with an effect" => c.pow(p[0] * k(0.2)),
+        "exp" => c * (k(1.0) + (-c).exp()),
+        "log" => c * (k(1.0) + c).ln(),
+        "Hill" => {
+            let (e, x) = (p[1].pow(p[2]), u[1].pow(p[2]));
+            c * (k(1.0) + x / (e + x))
+        }
+        other => unreachable!("{other}"),
+    };
+    du[0] = -p[2] * u[0];
+    du[1] = p[2] * u[0] - p[0] * kind_of(c);
+}
+
+const RHS_KINDS: [&str; 8] = [
+    "linear",
+    "one power",
+    "two powers",
+    "three powers",
+    "power with an effect",
+    "exp",
+    "log",
+    "Hill",
+];
+
+/// A step's pair pass is a small multiple of the step's first-order forward, as it is written and
+/// not only as it is folded: a pass that differentiates, per function, everything between the
+/// function's argument and the end of the program doubles with each function and runs out of memory
+/// at a few powers and five stages. Measured: at most 3.6 times, whatever the functions.
+#[test]
+fn a_pair_pass_stays_a_small_multiple_of_the_step() {
+    use crate::ode::solver::OdeMethod;
+    let mut worst = 0.0f64;
+    for m in [OdeMethod::Rosenbrock23, OdeMethod::Rk45, OdeMethod::Rodas5P, OdeMethod::Vern7] {
+        for kind in RHS_KINDS {
+            let _rec = begin();
+            let k = Tr::from_f64;
+            let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.1)).collect();
+            let p = [k(1.1) * e[0].exp(), k(2.0) * e[1].exp(), k(0.9)];
+            let u0 = [k(3.0), k(0.7)];
+            let rhs =
+                |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| rhs_with_functions(kind, u, p, du);
+            let opts = crate::ode::solver::OdeSolverOptions {
+                method: m,
+                auto_switch: false,
+                ..Default::default()
+            };
+            let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+            let (y, _) = Tr::ode_segment(&rhs, &u0, (0.0, 2.0), &p, &[2.0], &[], &opts, &mut auto)
+                .expect("records");
+            let regs = y.iter().flat_map(|s| s.u.iter().map(|v| v.reg())).collect();
+            let rec = end(Some(regs)).expect("records");
+            let mut steps = 0;
+            for c in &rec.loops {
+                let CallKind::Ode(spec) = c else { continue };
+                for (_, cp) in spec.step_programs() {
+                    let n = 2;
+                    let layout = Layout { n, ..Layout::F64 };
+                    let code = resolve_gates(&cp.code, cp.n_regs, 2).unwrap_or(cp.code.clone());
+                    let first = ir::forward(&code, cp.n_regs, layout).insts.len();
+                    let own = |i: usize| i >= cp.n_vars;
+                    let known = chunk_known(layout, &cp.spec);
+                    let pairs = ir::pairs_reverse(
+                        &code,
+                        cp.n_regs,
+                        layout,
+                        &known,
+                        own,
+                        |_| false,
+                        cp.n_out(),
+                    );
+                    let ratio = pairs.insts.len() as f64 / first as f64;
+                    assert!(ratio.is_finite());
+                    println!("{m:?} {kind}: {first} -> {} ({ratio:.1})", pairs.insts.len());
+                    assert!(ratio < 7.0, "{m:?}, {kind}: {first} -> {}", pairs.insts.len());
+                    worst = worst.max(ratio);
+                    steps += 1;
+                }
+            }
+            assert!(steps > 0, "{m:?} {kind}: no step recorded");
+        }
+    }
+    println!("worst {worst:.2}");
+}
+
+/// The value lane of a power whose exponent an effect moves is the same number at every layout: the
+/// value one, which is `f64`'s, and those with derivatives.
+#[test]
+fn a_power_has_one_value_at_every_layout() {
+    for (a, b) in [(0.13, -0.4), (0.7, 0.2), (-0.9, 0.55), (1.4, -1.1)] {
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, [a, b][i])).collect();
+        let k = Tr::from_f64;
+        let y = (k(1.0) + e[0].exp()).pow(k(0.5) * e[1].exp());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let want = crate::math::powf(1.0 + crate::math::exp(a), 0.5 * crate::math::exp(b));
+        for lay in [Layout::F64, Layout { n: 2, ..Layout::F64 }, l2()] {
+            let l = lay.lanes();
+            let mut u = vec![0.0; 2 * l];
+            for i in 0..2 {
+                u[i * l] = [a, b][i];
+                if l > 1 {
+                    u[i * l + 1 + i] = 1.0;
+                }
+            }
+            let got = plan.kept_out(&plan.forward_kept(lay, &u, &[]).expect("runs"), 0)[0];
+            assert_eq!(got.to_bits(), want.to_bits(), "{lay:?} at ({a}, {b}): {got} vs {want}");
+        }
+    }
+}
+
+/// The inner Hessian by pairs where a power's base is exactly zero and depends on an effect, the
+/// point every search starts from (`TKA·(1 + ECL²)` at `η = 0`): against differences of the values,
+/// and against the packed second-order forward.
+#[test]
+fn pairs_at_a_base_of_zero_are_the_differences() {
+    for n in [1.0, 2.0, 2.5, 3.0, 4.0] {
+        let f = |e: &[Tr]| -> Tr {
+            let k = Tr::from_f64;
+            let base = e[0] - k(0.5) * e[1];
+            let ka = k(1.2) * (k(1.0) + k(2.0) * base.pow(k(n)));
+            ka * (k(0.3) * e[1] + e[0]).exp() + ka * ka * e[0]
+        };
+        let _rec = begin();
+        let e: Vec<Tr> = (0..2).map(|i| Tr::eta(i, 0.0)).collect();
+        let y = f(&e);
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(l2(), 2, 0).expect("plans");
+        let l = l2().lanes();
+        let mut u = vec![0.0; 2 * l];
+        (0..2).for_each(|k| u[k * l + 1 + k] = 1.0);
+        let packed = plan.forward_kept(l2(), &u, &[]).expect("runs");
+        let mut du = vec![0.0; 2 * 3];
+        let one_hot = [0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let own = plan.forward_pairs(&one_hot, &[], &mut du).expect("runs");
+        let h = plan.curvature_of(&own, &[1.0]).expect("pairs run");
+        let value = |a: f64, b: f64| {
+            let base = a - 0.5 * b;
+            let ka = 1.2 * (1.0 + 2.0 * base.powf(n));
+            ka * (0.3 * b + a).exp() + ka * ka * a
+        };
+        for (a, b) in [(0usize, 0usize), (0, 1), (1, 1)] {
+            let want = plan.kept_out(&packed, 0)[3 + b * (b + 1) / 2 + a];
+            let got = h[a * 2 + b];
+            assert!((got - want).abs() < 1e-13, "exponent {n}, ({a}, {b}): {got} vs {want}");
+            // (A base below zero has no real power of 2.5: the difference is one-sided there.)
+            if n.fract() == 0.0 {
+                let d = 1e-4;
+                let at = |x: f64, y: f64| {
+                    let mut v = [0.0; 2];
+                    v[a] += x;
+                    v[b] += y;
+                    value(v[0], v[1])
+                };
+                let fd = (at(d, d) - at(d, -d) - at(-d, d) + at(-d, -d)) / (4.0 * d * d);
+                assert!((got - fd).abs() < 1e-5, "exponent {n}, ({a}, {b}): {got} vs {fd}");
+            }
+        }
+    }
+}
+
+/// What the parts of a chunk hold grows with the chunk alone, and no part with the occasions: 6 and
+/// 24 occasions of parameters with functions in them that all share computed values, and a sum
+/// that reads every effect, which stays a part of its own.
+#[test]
+fn the_parts_of_a_chunk_hold_it_once() {
+    let mut last = None;
+    for occasions in [6usize, 24] {
+        let _rec = begin();
+        let k = Tr::from_f64;
+        let n = 2 + 2 * occasions;
+        let e: Vec<Tr> = (0..n).map(|i| Tr::eta(i, 0.01 * i as f64)).collect();
+        let mut out = Vec::new();
+        for o in 0..occasions {
+            let cl = k(5.0) * (e[0] + e[2 + 2 * o]).exp() * e[0].exp().pow(k(0.75));
+            let v = k(50.0) * (e[1] + e[3 + 2 * o]).exp() / (k(1.0) + (-e[1]).exp());
+            out.extend([(cl / v).ln(), v.sqrt() * (k(1.0) + v).ln()]);
+        }
+        let all = e.iter().fold(k(0.0), |a, &x| a + x * x);
+        out.push(all);
+        let rec = end(Some(out.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), n, 0).expect("plans");
+        let (mut held, mut whole, mut wide) = (0, 0, 0);
+        for c in &plan.calls {
+            let Call::Chunk { prog, .. } = c else { continue };
+            let parts = own::parts_of(prog).expect("no effect stands in the way");
+            whole += prog.code.len();
+            for (code, dirs) in parts {
+                held += code;
+                wide += usize::from(dirs > 4);
+            }
+        }
+        println!(
+            "{occasions} occasions: the parts hold {held} of {whole} instructions, {wide} wide"
+        );
+        assert_eq!(wide, 1, "only the sum over every effect has more than an occasion's inputs");
+        // What parts share is computed in each: the inputs' loads, `exp(η)` and a power of it.
+        assert!(held < 3 * whole, "{held} instructions in the parts of {whole}");
+        if let Some((o, h)) = last {
+            let grew = held as f64 / h as f64;
+            assert!(grew < 1.2 * (occasions as f64 / o as f64), "{h} -> {held}");
+        }
+        last = Some((occasions, held));
+    }
+}
+
+/// Two segments, the second from where the first ends, each with parameters of its own effects
+/// (as occasions have), one of them on `θ` alone: 8 η, at most 5 inputs a segment.
+fn case_two_occasions(
+    method: crate::ode::solver::OdeMethod, reltol: f64, e: &[Tr], th: &[Tr], saveat: [&[f64]; 2],
+) -> Vec<Tr> {
+    let k = Tr::from_f64;
+    let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
+        du[0] = -p[0] * u[0] - p[1] * u[0] * u[1];
+        du[1] = p[0] * u[0] - p[2] * p[2] * u[1];
+    };
+    let opts = crate::ode::solver::OdeSolverOptions {
+        reltol,
+        abstol: 1e-2 * reltol,
+        method,
+        auto_switch: false,
+        ..Default::default()
+    };
+    let mut auto = crate::ode::solver::OdeAutoSwitchState::default();
+    let mut u = [k(1.0) + k(0.1) * th[1], k(0.4)];
+    let mut out = Vec::new();
+    for o in 0..2 {
+        let x = &e[2 + 3 * o..];
+        let p = [
+            th[0] * (e[0] + x[0]).exp(),
+            k(0.5) * (e[1] * x[1] + x[2]).exp(),
+            k(0.6) + k(0.2) * th[1],
+        ];
+        let (hard, soft) =
+            Tr::ode_segment(&rhs, &u, (0.0, 3.0), &p, saveat[0], saveat[1], &opts, &mut auto)
+                .expect("records as a loop call");
+        out.extend(hard.iter().chain(&soft).flat_map(|s| s.u.clone()));
+        let end = &hard[hard.len() - 1].u;
+        // A dose into the first state, its size on the second occasion's effect.
+        u = [end[0] + (k(0.3) * x[2]).exp(), end[1]];
+    }
+    out
+}
+
+/// A segment with fewer inputs than there are η runs along its own inputs' directions
+/// (`ode_loop::Basis`), and every first-order pass is the one along the η: the forward, the
+/// reverse, the curvature rows and both in one, η's and θ's adjoints, against the bodies over
+/// the η's directions (which a second-order forward still runs), and the first derivatives
+/// against central differences of the values. On every stepper family, with read-outs inside
+/// steps, and the first occasion's end the second's start, so every map is live on both sides.
+/// Coarse steps, some rejected, for the bodies; fine ones for the differences, whose steps move.
+///
+/// Mutations, each red here: the forward's `expand` or the reverse's `gather` skipped; the
+/// curvature's `expand` skipped; `Jᵀȳ_η` dropped; a θ-only input given no direction; the joined
+/// sweep's blocks taken the other way round.
+#[test]
+fn a_segment_along_its_own_directions_is_the_one_along_the_etas() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    const Q: usize = 8;
+    const H: f64 = 1e-3;
+    const TOL: f64 = 1e-13;
+    let (eta, theta) = ([0.15, -0.1, 0.2, 0.7, -0.3, -0.25, 0.4, 0.1], [0.8, 0.5]);
+    let l1 = Layout { n: Q as u16, ..Layout::F64 };
+    let two = Layout { m: (Q * (Q + 1) / 2) as u16, ..l1 };
+    let (mut gap, mut fd_gap) = (0.0f64, 0.0f64);
+    let methods = [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P];
+    // Then with every body in a tape leg of its own, which the reverse makes again.
+    let cases = |&m| [(m, 1e-3, ode_loop::LEG), (m, 1e-8, ode_loop::LEG), (m, 1e-3, 1)];
+    for (m, reltol, leg) in methods.iter().flat_map(cases) {
+        ode_loop::LEG_AT.with(|c| c.set(leg));
+        let _rec = begin();
+        let et: Vec<Tr> = (0..Q).map(|k| Tr::eta(k, eta[k])).collect();
+        let th: Vec<Tr> = (0..2).map(|j| Tr::theta(j, theta[j])).collect();
+        let y = case_two_occasions(m, reltol, &et, &th, [&[3.0], &[0.7, 1.3, 2.9]]);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l1, Q, 2).expect("plans");
+        let own = plan.calls.iter().filter_map(|c| match c {
+            Call::Loop { spec: CallKind::Ode(s), .. } => Some(s.own_directions()),
+            _ => None,
+        });
+        assert_eq!(own.collect::<Vec<_>>(), [Some(4), Some(5)], "{m:?}");
+        let (l, no) = (1 + Q, plan.n_out());
+        let at_for = |sweep: Sweep, lay: Layout, eta: &[f64], theta: &[f64]| {
+            let l = lay.lanes();
+            let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+            for k in 0..Q {
+                u[k * l] = eta[k];
+                if l > 1 {
+                    u[k * l + 1 + k] = 1.0;
+                }
+            }
+            (0..2).for_each(|j| p[j * l] = theta[j]);
+            plan.forward_for(sweep, lay, &u, &p).expect("runs")
+        };
+        let at = |lay: Layout, eta: &[f64], theta: &[f64]| at_for(Sweep::Taped, lay, eta, theta);
+        let (one, wide) = (at(l1, &eta, &theta), at(two, &eta, &theta));
+        if leg == 1 {
+            let held = one.logs.iter().map(|lg| match lg {
+                CallLog::Ode(lg) => lg.tape_bytes(),
+                _ => 0,
+            });
+            assert_eq!(held.sum::<usize>(), 0, "{m:?}: the run is one leg");
+        }
+        let mut check = |what: &str, got: f64, want: f64| {
+            assert!(got.is_finite() && want.is_finite(), "{m:?} {what}: {got} vs {want}");
+            let g = (got - want).abs() / (1.0 + want.abs());
+            gap = gap.max(g); // nan-ok: both asserted finite just above
+            assert!(g < TOL, "{m:?} {what}: {got} vs {want}, {g:.1e}");
+        };
+        for o in 0..no {
+            for (c, (a, b)) in
+                plan.kept_out(&one, o).iter().zip(plan.kept_out(&wide, o)).enumerate()
+            {
+                check(&format!("output {o} lane {c}"), *a, *b);
+            }
+        }
+        // The reverse, seeded on every lane, off either forward.
+        let w = |i: usize| (1.0 + 0.7 * i as f64).sin();
+        let back = |f: &Fwd, du: &[f64]| {
+            let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+            assert!(plan.reverse_from(f, l1, 1, &mut u, &mut p, du));
+            u.chunks(l).chain(p.chunks(l)).map(|x| x[0]).collect::<Vec<f64>>()
+        };
+        let du: Vec<f64> = (0..no * l).map(w).collect();
+        let grad = back(&wide, &du);
+        back(&one, &du).iter().zip(&grad).for_each(|(a, b)| check("reverse", *a, *b));
+        // The curvature rows, row `k` a reverse of its own off the second-order forward.
+        let dw: Vec<f64> = (0..no * l).map(|i| w(3 * i + 1)).collect();
+        let rows: Vec<Vec<f64>> = (0..Q)
+            .map(|k| {
+                let mut du = vec![0.0; no * l];
+                for o in 0..no {
+                    (du[o * l], du[o * l + 1 + k]) = (dw[o * l + 1 + k], dw[o * l]);
+                }
+                back(&wide, &du)
+            })
+            .collect();
+        let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+        assert!(plan.reverse_curvature_from(&one, &mut u, &mut p, &dw));
+        let (mut u2, mut p2) = (vec![0.0; 2 * Q * l], vec![0.0; 4 * l]);
+        assert!(plan.reverse_gradient_from(&one, &mut u2, &mut p2, &[&du[..], &dw].concat()));
+        let alone: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let dy: Vec<f64> = (0..no).map(w).collect();
+        let own = at_for(Sweep::TapedPairs, l1, &eta, &theta);
+        for (i, h) in plan.curvature_of(&own, &dy).expect("pairs run").iter().enumerate() {
+            let (a, b) = ((i / Q).max(i % Q), (i / Q).min(i % Q));
+            let at = 1 + Q + a * (a + 1) / 2 + b;
+            let want = (0..no).map(|o| dy[o] * plan.kept_out(&wide, o)[at]).sum::<f64>();
+            check(&format!("pairs {a} {b}"), *h, want);
+        }
+        let joined: Vec<&[f64]> = u2[Q * l..].chunks(l).chain(p2[2 * l..].chunks(l)).collect();
+        for x in 0..Q + 2 {
+            for (k, row) in rows.iter().enumerate() {
+                check(&format!("curvature {x},{k}"), alone[x][1 + k], row[x]);
+                check(&format!("joined curvature {x},{k}"), joined[x][1 + k], row[x]);
+            }
+        }
+        for (x, g) in u2[..Q * l].chunks(l).chain(p2[..2 * l].chunks(l)).enumerate() {
+            check(&format!("joined gradient {x}"), g[0], grad[x]);
+        }
+        // Against differences of the values, the steps free to move with them: the forward's
+        // `∂f/∂η`, and the reverse's `∇(Σ w·f)` in η and θ; and the curvature rows, seeded so,
+        // against differences of that gradient.
+        if reltol > 1e-6 {
+            continue;
+        }
+        let mut du = vec![0.0; no * l];
+        (0..no).for_each(|o| du[o * l] = w(o));
+        let grad = |e: &[f64], t: &[f64]| back(&at(l1, e, t), &du);
+        let (mut u, mut p) = (vec![0.0; Q * l], vec![0.0; 2 * l]);
+        assert!(plan.reverse_curvature_from(&one, &mut u, &mut p, &du));
+        let hess: Vec<&[f64]> = u.chunks(l).chain(p.chunks(l)).collect();
+        let g0 = grad(&eta, &theta);
+        let mut diff = |what: &str, got: f64, up: f64, down: f64| {
+            let want = (up - down) / (2.0 * H);
+            assert!(got.is_finite() && want.is_finite(), "{m:?} {what}: {got} vs {want}");
+            fd_gap = fd_gap.max((got - want).abs()); // nan-ok: both finite just above
+        };
+        for x in 0..Q + 2 {
+            let pt = |s: f64| {
+                let (mut e, mut t) = (eta, theta);
+                if x < Q {
+                    e[x] += s * H
+                } else {
+                    t[x - Q] += s * H
+                }
+                let f = at(Layout::F64, &e, &t);
+                let v: Vec<f64> = (0..no).map(|o| plan.kept_out(&f, o)[0]).collect();
+                (v, grad(&e, &t))
+            };
+            let ((up, gu), (dn, gd)) = (pt(1.0), pt(-1.0));
+            let sum = |v: &[f64]| v.iter().enumerate().map(|(o, v)| w(o) * v).sum::<f64>();
+            diff(&format!("gradient {x}"), g0[x], sum(&up), sum(&dn));
+            if x < Q {
+                for o in 0..no {
+                    diff(&format!("output {o},{x}"), plan.kept_out(&one, o)[1 + x], up[o], dn[o]);
+                }
+                for y in 0..Q + 2 {
+                    diff(&format!("curvature {y},{x}"), hess[y][1 + x], gu[y], gd[y]);
+                }
+            }
+        }
+    }
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
+    eprintln!("worst against the η's bodies {gap:.1e}, against differences {fd_gap:.1e}");
+    // Measured 1.2e-14 (`TOL` above) and 1.1e-4, the differences' own error.
+    assert!(fd_gap < 5e-4, "{fd_gap:.1e}");
+}
+
+/// A run whose tape fills goes on in another leg, and the reverse makes an earlier leg's tape by
+/// running it again (#3078): the adjoints of a run of one leg **bit for bit**, on every stepper
+/// family with rejected steps and in-step read-outs, along one layout and along rows, while the
+/// log holds no tape.
+///
+/// A leg that begins with its stepper's start body keeps no carried region: nothing reads it
+/// (here a `NaN` where it would be), and at least the first leg is such a one.
+///
+/// Mutations: `Log::retake` not setting a body's clock, or starting from another leg's slots;
+/// `Lanes::attempt` keeping the region never (the bits differ) or always (no lean leg).
+#[test]
+fn a_run_of_many_legs_reverses_bit_for_bit_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    let methods = [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rosenbrock23, OdeMethod::Rodas5P];
+    for (m, switched) in methods.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+        let _rec = begin();
+        let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+        let y = case_ode_switched(m, switched)(&et);
+        let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+        let plan = rec.plan(l2(), 2, 0).expect("plans");
+        let no = plan.n_out();
+        let run = |leg: usize| {
+            ode_loop::LEG_AT.with(|c| c.set(leg));
+            let mut bits = Vec::new();
+            let (mut steps, mut tape, mut lean) = (0, 0, 0);
+            for lay in [Layout::F64, l2()] {
+                let l = lay.lanes();
+                let mut u = vec![0.0; 2 * l];
+                for k in 0..2 {
+                    u[k * l] = [0.9, 0.6][k];
+                    if l > 1 {
+                        u[k * l + 1 + k] = 1.0;
+                    }
+                }
+                let fwd = plan.forward_kept(lay, &u, &[]).expect("runs");
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        steps += lg.steps();
+                        tape += lg.tape_bytes();
+                        lean += lg.lean_legs(2 * l);
+                        assert_eq!(lg.jumps(), usize::from(switched), "{m:?}");
+                    }
+                }
+                let du: Vec<f64> = (0..no * l).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+                let mut g = vec![0.0; 2 * l];
+                assert!(plan.reverse_from(&fwd, lay, 1, &mut g, &mut [], &du));
+                bits.extend(g.iter().map(|x| x.to_bits()));
+            }
+            let tu = [1.0, 0.0, 0.0, 1.0];
+            let rf = plan.forward_rows(Layout::F64, &[0.9, 0.6], &[], &tu, 2).expect("rows run");
+            let du: Vec<f64> = (0..no).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let (mut g, mut t) = ([0.0; 2], [0.0; 4]);
+            assert!(plan.reverse_rows(&rf, &du, None, &mut g, &mut [], &mut t, &mut []));
+            bits.extend(g.iter().chain(&t).map(|x| x.to_bits()));
+            ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
+            (bits, steps, tape, lean)
+        };
+        let ((one, steps, whole, _), (many, _, kept, lean)) = (run(usize::MAX), run(1));
+        assert!(steps > 8, "{m:?}: {steps} steps");
+        assert!(one.iter().all(|&b| f64::from_bits(b).is_finite()), "{m:?}");
+        assert_eq!(one, many, "{m:?}");
+        assert!(whole > 0 && kept == 0, "{m:?}: {kept} B of {whole} B");
+        assert!(lean >= 2, "{m:?}: {lean} legs of two runs without a carried region");
+    }
+}
+
+/// A run given up on a rejected attempt can end in a leg that holds no body, and its reverse
+/// reads the leg before it. Such a run is unfinished, so its adjoints are `NaN` whatever its
+/// legs; those of a run that finishes are, in many legs, those in one, bit for bit.
+///
+/// Mutations: `run_loop_rev` stepping back one leg at a time; the tail's points reversed as
+/// saved ones.
+#[test]
+fn a_run_given_up_in_an_empty_leg_reverses_like_one_of_one() {
+    let _resets = resets_shared();
+    use crate::ode::solver::OdeMethod;
+    let (mut empty, mut finished) = (0, 0);
+    for m in [OdeMethod::Rk45, OdeMethod::Vern7, OdeMethod::Rodas5P] {
+        for max_steps in 1..24 {
+            let _rec = begin();
+            let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+            let y = case_ode_steps(m, max_steps)(&et);
+            let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+            let plan = rec.plan(l2(), 2, 0).expect("plans");
+            let du: Vec<f64> = (0..plan.n_out()).map(|i| (1.0 + 0.7 * i as f64).sin()).collect();
+            let mut run = |leg: usize| {
+                ode_loop::LEG_AT.with(|c| c.set(leg));
+                let fwd = plan.forward_kept(Layout::F64, &[1.6, 1.2], &[]).expect("runs");
+                let whole = (0..plan.n_out()).all(|i| plan.kept_out(&fwd, i)[0].is_finite());
+                for lg in &fwd.logs {
+                    if let CallLog::Ode(lg) = lg {
+                        empty += usize::from(lg.ends_in_an_empty_leg());
+                    }
+                }
+                // Nothing of this run's own tape is left in the thread's spare buffer.
+                ode_loop::release_thread_buffers();
+                let mut g = [0.0; 2];
+                assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &du));
+                ode_loop::LEG_AT.with(|c| c.set(1 << 20));
+                (whole, g)
+            };
+            let (one, many) = (run(usize::MAX), run(1));
+            let at = format!("{m:?}, {max_steps} steps");
+            if one.0 {
+                finished += 1;
+                assert!(one.1.iter().all(|g| g.is_finite()), "{at}: {one:?}");
+                assert_eq!(one.1.map(f64::to_bits), many.1.map(f64::to_bits), "{at}");
+            } else {
+                assert!(one.1.iter().chain(&many.1).all(|g| g.is_nan()), "{at}: {one:?} {many:?}");
+            }
+        }
+    }
+    assert!(empty > 0, "no run ended in an empty leg");
+    assert!(finished >= 3, "{finished} runs finished");
+}
+
+/// A small run handed a large run's buffer keeps its own tape and holds no more than that needs,
+/// so the thread's other runs keep theirs.
+///
+/// Mutation: `Log::settle` keeping the buffer it was handed.
+#[test]
+fn a_small_run_after_a_large_one_keeps_its_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    ode_loop::give_spare(vec![0.0; 1 << 20]);
+    let fwds: Vec<Fwd> =
+        (0..3).map(|_| plan.forward_kept(Layout::F64, &[0.9, 0.6], &[]).expect("runs")).collect();
+    let mut used = 0;
+    for f in &fwds {
+        for lg in &f.logs {
+            if let CallLog::Ode(lg) = lg {
+                assert!(lg.tape_bytes() > 0, "a small run lost its tape");
+                used += lg.tape_bytes() / 8;
+            }
+        }
+    }
+    assert!(used > 0 && ode_loop::held() <= 2 * used, "{} held for {used}", ode_loop::held());
+}
+
+/// The tapes a thread's logs keep have one budget between them (#3078): of forwards held at once
+/// those past it keep none, and a dropped one makes room again.
+///
+/// Mutations: `Log::settle` judging its own tape alone, or a dropped log not uncounted.
+#[test]
+fn a_threads_logs_share_one_budget_of_tape() {
+    let _resets = resets_shared();
+    let _rec = begin();
+    let et: Vec<Tr> = (0..2).map(|k| Tr::eta(k, [0.1, -0.2][k])).collect();
+    let y = case_ode_interp(crate::ode::solver::OdeMethod::Rk45)(&et);
+    let rec = end(Some(y.iter().map(|v| v.reg()).collect())).expect("records");
+    let plan = rec.plan(l2(), 2, 0).expect("plans");
+    ode_loop::release_thread_buffers();
+    let l = l2().lanes();
+    let mut u = vec![0.0; 2 * l];
+    (u[0], u[l], u[1], u[l + 2]) = (0.9, 0.6, 1.0, 1.0);
+    let fwd = || plan.forward_kept(l2(), &u, &[]).expect("runs");
+    let kept =
+        |f: &Fwd| f.logs.iter().any(|c| matches!(c, CallLog::Ode(lg) if lg.tape_bytes() > 0));
+    let first = fwd();
+    assert!(kept(&first));
+    // A budget the first run's tape fills.
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::held()));
+    let second = fwd();
+    assert!(kept(&first) && !kept(&second));
+    drop(first);
+    ode_loop::release_thread_buffers();
+    let third = fwd();
+    ode_loop::LEG_AT.with(|c| c.set(ode_loop::LEG));
+    assert!(kept(&third));
 }
 
 /// [`release_pool_thread_caches`] run on a pool leaves every one of its workers holding no plan
@@ -2884,7 +4092,7 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
         POOL.with(|p| p.borrow().len())
             + LAST.with(|l| usize::from(l.borrow().is_some()))
             + super::ode_loop::pooled_buffers()
-            + super::matrix::cached_tables()
+            + super::linear::kept()
     };
     let guard = register(&m, &subs);
     let fit = guard.fit;
@@ -2896,12 +4104,11 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
             give(vec![0.0; 1 << 12]);
             super::in_fit(fit, || assert!(matches!(lookup(&key), Lookup::Found(_))));
             super::ode_loop::Log::default().give();
-            super::ode_loop::pool_an_offset_table();
-            super::matrix::cache_tables(Layout { n: 3, m: 0, th: false, wide: false, tan: 0 });
+            super::linear::flow_f64(&[-1.0], &[0.0], &[1.0], &[Some(0)], &[1.0]).expect("runs");
         });
         rayon::broadcast(|_| pooled())
     });
-    assert!(filled.iter().all(|&n| n >= 4), "fixture: each worker holds some: {filled:?}");
+    assert!(filled.iter().all(|&n| n >= 3), "fixture: each worker holds some: {filled:?}");
     pool.install(release_pool_thread_caches);
     let after = pool.install(|| rayon::broadcast(|_| pooled()));
     assert_eq!(after, vec![0, 0], "every worker was left empty");
@@ -2909,15 +4116,15 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
 }
 
 /// The exact Jacobian of a power at a zero base (`kernel_jit::jacobian`, what a Rosenbrock
-/// step's start body records) is the forward duals' slope there, finite to second order: `0`
-/// below 1 — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
+/// step's start body records) is the forward duals' slope there, with its own derivative, which for
+/// `x²` is 2: `0` below 1 — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
 /// term on a concentration that starts at zero never took a stiff step (#3158) — and `1` for
 /// `x¹`, which is `x` (#3158 review). Recorded on either side of the zero base and run on
 /// either side. Dies when the `Flat::Pow` tangent drops its zero-base selection (the `inf`) or
 /// its `e = 1` arm (`x¹`'s `J` reads `0`).
 #[test]
 fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
-    for n in [0.56, 1.0] {
+    for n in [0.56, 1.0, 1.6, 2.0, 3.0] {
         let jac_of = |e: &[Tr]| -> Vec<Tr> {
             let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
                 du[0] = PkNum::pow(u[0], Tr::k(n)) * p[0]
@@ -2930,15 +4137,11 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
             let out = run2(jac_of, [record_at, 3.0], [at, 3.0]);
             let what = format!("n = {n}, recorded at {record_at}, run at {at}");
             assert!(out[0].iter().all(|x| x.is_finite()), "{what}: {:?}", out[0]);
-            let slope = if n == 1.0 {
-                1.0
-            } else if at == 0.0 {
-                0.0
-            } else {
-                n * f64::powf(at, n - 1.0)
-            };
+            let power = |m: f64| if at == 0.0 && m < 0.0 { 0.0 } else { f64::powf(at, m) };
+            let slope = n * power(n - 1.0);
             close(out[0][0], slope * 3.0, &format!("J, {what}"));
             close(out[0][2], slope, &format!("dJ/dp, {what}"));
+            close(out[0][1], 3.0 * n * (n - 1.0) * power(n - 2.0), &format!("dJ/du, {what}"));
         }
     }
 }
@@ -2949,7 +4152,7 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
 #[test]
 fn extended_masks_match_a_fresh_walk() {
     let _rec = begin();
-    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, false));
+    let fresh = || rec(|r| direction_masks(&r.code, r.n_regs as usize, &r.eta_regs, &r.loops, &[]));
     let check = |what: &str| assert_eq!(*rec(|r| r.masks()), fresh(), "{what}");
     let (e0, e1) = (Tr::eta(0, 1.5), Tr::eta(1, 2.5));
     let a = e0 * e0;
@@ -3040,52 +4243,51 @@ fn a_nested_recording_leaves_the_open_one_intact() {
     }
 }
 
-/// `exp(A·24)` of the #3003 repro's generator in η: a parent into two metabolites and its own
-/// urine sink, each metabolite into its sink at one shared rate (6 states, Padé throughout).
-fn k_parent_metabolites(e: &[Tr]) -> Vec<Tr> {
-    let k = |c: f64| Tr::from_f64(c);
-    let (ka, kb, kr, ku) = (k(0.3) * e[0].exp(), k(0.5) * e[1].exp(), k(0.2), k(0.4));
-    let n = 6;
-    let mut a = vec![k(0.0); n * n];
-    // States: parent, m1, m2, u1, u0, u2; `a[r·n + c]` the rate from `c` into `r`.
-    a[0] = -(ka + kb + kr);
-    a[n] = ka;
-    a[n + 1] = -ku;
-    a[2 * n] = kb;
-    a[2 * n + 2] = -ku;
-    a[3 * n + 1] = ku;
-    a[4 * n] = kr;
-    a[5 * n + 2] = ku;
-    let a: Vec<Tr> = a.into_iter().map(|x| x * k(24.0)).collect();
-    let mut x = crate::ode::linear::Expm::<Tr>::new(n);
-    let slot = x.exp(&a).expect("exponentiates");
-    x.get(slot).to_vec()
-}
-
-/// The compiled plan of a sparse Padé runs a fraction of the dense kernels' multiply-adds, and
-/// builds its lane tables once per layout (#3003, which those two regressions made 3–10×
-/// slower per iteration). Counted, not timed. Measured on this fixture: forward and reverse
-/// together run 6,692 multiply-adds where the dense kernels ran 28,062 (23.8%; the bound is
-/// 50%). Swapping the dense loops back in runs all 28,062, and rebuilding the tables per call
-/// builds 478 on the second run.
+/// Two segments of a recording that form their system anew, each in its own chunk, read one set
+/// of slots, so their call's reverse shares the exponential; systems equal in
+/// value whose derivatives differ stay two. Against the closed form `x·e^{a·t}`.
+/// Mutation: hash-consing restarted at a chunk mark -> two groups for one function.
 #[test]
-fn a_sparse_pade_plan_skips_the_dense_terms_and_reuses_its_tables() {
-    use super::matrix::{MAT_TERMS, TABLE_BUILDS};
-    let eta = [0.1, -0.2];
-    let run = || {
-        MAT_TERMS.with(|c| c.set((0, 0)));
-        let builds = TABLE_BUILDS.with(|c| c.get());
-        run2(k_parent_metabolites, eta, eta);
-        rev_grads(k_parent_metabolites, eta, eta);
-        (MAT_TERMS.with(|c| c.get()), TABLE_BUILDS.with(|c| c.get()) - builds)
+fn segments_that_form_one_system_share_its_exponential() {
+    use crate::sens::num::RecHooks;
+    let _resets = resets_shared();
+    let eta = [0.3, 0.25];
+    let run = |same: bool| {
+        let _rec = begin();
+        let e = [Tr::eta(0, eta[0]), Tr::eta(1, eta[1])];
+        let rate = |k: usize| {
+            Tr::chunk_mark();
+            // `e₁·e₀/e₁` is `e₀` as a number here and another function.
+            -if k == 0 || same { e[0].exp() } else { (e[0] * e[1] / Tr::k(eta[1])).exp() }
+        };
+        let step = |a: Tr, x: Tr| {
+            let (z, h) = (Tr::k(0.0), Tr::k(1.0));
+            <Tr as RecHooks>::linear_flow(&[a], &[z], &[x], &[Some(0)], &[h]).expect("records")[0]
+        };
+        let x = step(rate(0), Tr::k(2.0));
+        let y = step(rate(1), x + Tr::k(1.0));
+        let rec = end(Some(vec![y.reg()])).expect("records");
+        let l1 = Layout { n: 2, m: 0, th: false, wide: false, tan: 0 };
+        let plan = rec.plan(l1, 2, 0).expect("plans");
+        let fwd = plan.forward_kept(Layout::F64, &eta, &[]).expect("runs");
+        let mut g = [0.0; 2];
+        assert!(plan.reverse_from(&fwd, Layout::F64, 1, &mut g, &mut [], &[1.0]));
+        (fwd.lin.shared(), plan.kept_out(&fwd, 0)[0], g)
     };
-    let _ = run();
-    let ((terms, dense), builds) = run();
-    let ratio = terms as f64 / dense as f64;
-    eprintln!("sparse Padé: {terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
-    assert!(dense > 0, "the products ran as matrix calls");
-    assert!(ratio < 0.5, "{terms} of {dense} dense multiply-adds ({:.1}%)", 100.0 * ratio);
-    assert_eq!(builds, 0, "a second run reuses the thread's lane tables");
+    let a = -eta[0].exp();
+    let (e, x) = (a.exp(), 2.0 * a.exp());
+    // `y = (2e^a + 1)·e^{a′}`: through the first system `2e^a·e^{a′}·a`, the second `y·a′`.
+    let (y, first, second) = ((x + 1.0) * e, x * e * a, (x + 1.0) * e * a);
+    let (groups, v, g) = run(true);
+    assert_eq!(groups, (1, 1));
+    close(v, y, "value");
+    close(g[0], first + second, "one system, ∂0");
+    assert_eq!(g[1], 0.0);
+    let (groups, v, g) = run(false);
+    assert_eq!(groups.1, 2, "two functions");
+    close(v, y, "value");
+    close(g[0], first + second, "two systems, ∂0");
+    close(g[1], second * eta[0] / eta[1], "two systems, ∂1");
 }
 
 /// #3431 r1 finding 2: a transit series and an interpreter division recorded over the same two
@@ -3112,4 +4314,37 @@ fn a_transit_series_and_a_division_over_the_same_registers_are_two_nodes() {
     close(out[1][0], a / y, "division value");
     close(out[1][1], 1.0 / y, "division ∂/∂η₀");
     close(out[1][2], -a / (y * y), "division ∂/∂η₁");
+}
+
+/// The compiled `a mod b` is the native evaluator's, an infinite divisor included: the value is the
+/// `f64` one to the bit, and the derivatives are the dual's, on lanes and in the reverse. The jet's
+/// `b − stop(b)` was `NaN` there and took the value with it. Mutation: `x − stop(x)` left to the
+/// arithmetic in a finished kernel (`settled`) -> `1.3 mod ∞` is `NaN`.
+#[test]
+fn a_compiled_mod_is_the_native_one_at_an_infinite_divisor_too() {
+    use super::super::super::{
+        compile_bytecode, eval_bytecode, eval_bytecode_g, BinOp, Expression,
+    };
+    use crate::sens::dual2::Dual2;
+    let operand = |i| Box::new(Expression::VariableIdx(i));
+    let bc = compile_bytecode(&Expression::BinOp(operand(0), BinOp::Mod, operand(1)));
+    let lay = Layout { n: 1, m: 0, th: false, wide: false, tan: 0 };
+    for (a, b) in [(1.3, 2.5), (7.1, 2.5), (-3.4, 2.5), (1.3, f64::INFINITY), (0.0, f64::INFINITY)]
+    {
+        let (_rec, eta) = (begin(), [a]);
+        let vars = [Tr::eta(0, a), Tr::theta(0, b)];
+        let y = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        let plan = end(Some(vec![y.reg()])).expect("records").plan(lay, 1, 1).expect("plans");
+        let value = eval_bytecode(&bc, &[], &[], &[], &[a, b], &[], &mut Vec::new());
+        let vars = [Dual2::<1>::var(a, 0), Dual2::constant(b)];
+        let native = eval_bytecode_g(&bc, &[], &[], &[], &vars, &[], &mut Vec::new());
+        assert!(value.is_finite() && native.grad == [1.0], "{a} mod {b}: {native:?}");
+        let fwd = plan.forward_kept(lay, &[a, 1.0], &[b, 0.0]).expect("runs");
+        assert_eq!(plan.kept_out(&fwd, 0), [value, native.grad[0]], "{a} mod {b}");
+        let own = plan.forward_kept(Layout::F64, &eta, &[b]).expect("runs on values");
+        assert_eq!(plan.kept_out(&own, 0), [value], "{a} mod {b}: on values");
+        let mut back = [0.0];
+        assert!(plan.reverse_from(&own, Layout::F64, 1, &mut back, &mut [0.0], &[1.0]));
+        assert_eq!(back, native.grad, "{a} mod {b}: the reverse");
+    }
 }

@@ -73,7 +73,7 @@ fn density_kappas_are_redrawn_once_per_level_group() {
     let factor = KappaDraw::factor(&model, params.omega_iov.as_ref().unwrap());
     let mut gaussian_rng = rand::rngs::StdRng::seed_from_u64(2669);
     let mut density_rng = rand::rngs::StdRng::seed_from_u64(2669);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = crate::dist::StandardNormal;
     let gaussian = draw.draw(&factor, normal, &mut gaussian_rng);
     let density = draw.draw_effects(&model, params, &factor, normal, &mut density_rng, None);
     assert_ne!(density[0][1].to_bits(), gaussian[0][1].to_bits());
@@ -258,7 +258,7 @@ fn draw_once(seed: u64) -> Vec<Vec<f64>> {
     let (m, p) = prepared();
     let n = NestedLayout::of(&m, &p.subjects[0]).unwrap();
     let chol = omega_iov().cholesky().unwrap().l();
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = crate::dist::StandardNormal;
     n.draw(&chol, normal, &mut rand::rngs::StdRng::seed_from_u64(seed))
 }
 
@@ -304,7 +304,7 @@ fn each_level_s_draw_has_its_own_level_s_covariance() {
     let (m, p) = prepared();
     let n = NestedLayout::of(&m, &p.subjects[0]).unwrap();
     let chol = omega_iov().cholesky().unwrap().l();
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = crate::dist::StandardNormal;
     let mut rng = rand::rngs::StdRng::seed_from_u64(1082);
     let n_draw = 20_000;
     let (mut s00, mut s11, mut s22, mut s02) = (0.0, 0.0, 0.0, 0.0);

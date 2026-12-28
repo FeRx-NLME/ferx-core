@@ -667,8 +667,8 @@ fn until_threshold_escalates_a_stiff_system_and_finds_the_crossing() {
 ///
 /// `d/dt(x) = x²` from `x₀ = 1e6` blows up at `t* = 1e-6`; both methods fail, which is the
 /// point — what is under test is that the retry *happens*, not that it rescues this
-/// system. Counting right-hand-side calls is what makes that observable: a failure the
-/// guard did not retry would cost one solve, not two.
+/// system. A retry spends the explicit method's calls on top of the stiff attempt's, and what
+/// comes back is the explicit method's own failure.
 #[test]
 fn until_threshold_retries_a_failed_escalation_on_the_explicit_method() {
     use std::cell::Cell;
@@ -678,39 +678,18 @@ fn until_threshold_retries_a_failed_escalation_on_the_explicit_method() {
         du[0] = u[0] * u[0];
         du[1] = u[0];
     };
-    let entry = [1.0e6, 0.0];
-
-    let mut u = entry;
-    let named = solve_ode_until_threshold(
-        &rhs,
-        &mut u,
-        (0.0, 1.0),
-        &[],
-        &OdeSolverOptions { method: OdeMethod::Rodas4, ..Default::default() },
-        1,
-        f64::INFINITY,
-    );
-    assert!(matches!(named, ThresholdCrossing::Failed(_)), "{named:?}");
-    let named_calls = calls.get();
-
-    calls.set(0);
-    let mut u = entry;
-    let auto = solve_ode_until_threshold(
-        &rhs,
-        &mut u,
-        (0.0, 1.0),
-        &[],
-        &OdeSolverOptions::default(),
-        1,
-        f64::INFINITY,
-    );
-    assert!(matches!(auto, ThresholdCrossing::Failed(_)), "{auto:?}");
-    assert!(
-        calls.get() > named_calls,
-        "auto spent {} right-hand-side calls against rodas4's {named_calls} — the failed \
-         escalation was not retried on the explicit method",
-        calls.get()
-    );
+    let run = |method| {
+        calls.set(0);
+        let (mut u, opts) = ([1.0e6, 0.0], OdeSolverOptions { method, ..Default::default() });
+        let end = solve_ode_until_threshold(&rhs, &mut u, (0.0, 1.0), &[], &opts, 1, f64::INFINITY);
+        assert!(matches!(end, ThresholdCrossing::Failed(_)), "{method:?}: {end:?}");
+        (format!("{end:?}"), calls.get())
+    };
+    let ((auto, spent), (explicit, alone)) = (run(OdeMethod::Auto), run(OdeMethod::Rk45));
+    let (stiff, _) = run(OdeMethod::Rodas4);
+    assert_ne!(stiff, explicit, "premise: the two fail differently");
+    assert_eq!(auto, explicit, "the failed escalation was not retried on the explicit method");
+    assert!(spent > alone, "{spent} calls against {alone}: no stiff attempt before it");
 }
 
 /// The quiet half of the event-time guard, and the reason it cannot key on
@@ -981,8 +960,8 @@ fn solve_ode_with_stats_counts_attempts() {
 }
 
 /// A segment can exhaust `max_steps` without ever touching `min_dt` — the fast-binding
-/// failure shape recorded in #1080. The freeze-padded tail must have its own signal rather
-/// than presenting the same stats as a completed solve.
+/// failure shape recorded in #1080. It must have its own signal rather than presenting the
+/// same stats as a completed solve.
 #[test]
 fn solve_ode_with_stats_counts_an_unfinished_segment_without_clamps() {
     let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| du[0] = -u[0];
@@ -1000,7 +979,8 @@ fn solve_ode_with_stats_counts_an_unfinished_segment_without_clamps() {
     assert_eq!(stats.min_step_clamped_steps, 0);
     assert_eq!(stats.unfinished_segments, 1);
     assert_eq!(stats.discarded_unfinished_segments, 0);
-    assert_eq!(result.len(), 1, "the saveat contract remains freeze-padded");
+    assert_eq!(result.len(), 1);
+    assert!(result[0].u[0].is_nan(), "t = 1 was not reached: {:?}", result[0].u);
 }
 
 #[test]
@@ -1079,10 +1059,9 @@ fn solve_ode_breaks_repeated_min_step_clamps_before_max_steps() {
 
 /// Regression for #603 review #4: a *finite-but-stiff* min-step clamp (large finite local
 /// error pinned at `min_dt`) must NOT trip the divergence break — only non-finite errors
-/// do. Otherwise the remaining save points get frozen-padded with finite-but-wrong values
-/// the likelihood would silently accept. High-frequency finite forcing keeps every step
-/// clamped with a finite error, so the solve runs its full `max_steps` budget (>> the
-/// clamp limit) and returns finite predictions rather than breaking at the limit.
+/// do. Otherwise the solve is failed although it can reach its end. High-frequency finite forcing keeps every step
+/// clamped with a finite error, so the solve takes some 1,000 of them (>> the clamp
+/// limit) and returns finite predictions rather than breaking at the limit.
 #[test]
 fn solve_ode_does_not_break_on_finite_stiff_min_step_clamps() {
     let rhs = |_u: &[f64], _p: &[f64], t: f64, du: &mut [f64]| {
@@ -1091,7 +1070,7 @@ fn solve_ode_does_not_break_on_finite_stiff_min_step_clamps() {
     let opts = OdeSolverOptions {
         initial_dt: 1e-3,
         min_dt: 1e-3,
-        max_steps: 200,
+        max_steps: 2_000,
         abstol: 1e-12,
         reltol: 1e-12,
         ..OdeSolverOptions::default()
@@ -1100,12 +1079,11 @@ fn solve_ode_does_not_break_on_finite_stiff_min_step_clamps() {
     let result =
         solve_ode_with_stats(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &opts, Some(&mut stats));
 
-    // Ran the full budget — no early break at MAX_CONSECUTIVE_MIN_STEP_CLAMPS …
-    assert_eq!(stats.attempted_steps, opts.max_steps);
-    assert!(stats.attempted_steps > MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
+    // Reached the end — no early break at MAX_CONSECUTIVE_MIN_STEP_CLAMPS …
+    assert_eq!(stats.unfinished_segments, 0);
     // … the segment really was in the stiff min-step-clamp regime …
     assert!(stats.min_step_clamped_steps > MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
-    // … and the predictions stayed finite (not NaN-padded).
+    // … and the predictions are finite.
     assert_eq!(result.len(), 1);
     assert!(result[0].u[0].is_finite());
 }
@@ -1113,9 +1091,9 @@ fn solve_ode_does_not_break_on_finite_stiff_min_step_clamps() {
 /// #708 / #1080 Part B: with a budget set, the same stability-limited segment stops at the
 /// budget instead of grinding out its whole `max_steps` allowance.
 ///
-/// Shares the forcing and options of
+/// Shares the forcing of
 /// [`solve_ode_does_not_break_on_finite_stiff_min_step_clamps`] — a segment that clamps on
-/// every step and runs the full 200 — so the only difference measured is the budget.
+/// every step — with a `max_steps` of 200 it runs in full, so the only difference measured is the budget.
 #[test]
 fn stiff_abort_after_stops_a_clamping_segment_at_the_budget() {
     let rhs = |_u: &[f64], _p: &[f64], t: f64, du: &mut [f64]| {
@@ -1138,10 +1116,9 @@ fn stiff_abort_after_stops_a_clamping_segment_at_the_budget() {
     assert_eq!(stats.min_step_clamped_steps, budget as usize);
     assert_eq!(stats.attempted_steps, budget as usize);
     assert_eq!(stats.stiff_aborted_segments, 1);
-    // The tail is freeze-padded, not dropped: the `saveat` contract holds, and the value
-    // is finite — the same shape the unrecoverable-clamp break already produced.
+    // The tail is `NaN`, not dropped: the `saveat` contract holds.
     assert_eq!(result.len(), 1);
-    assert!(result[0].u[0].is_finite());
+    assert!(result[0].u[0].is_nan());
 
     // …and the un-budgeted run is untouched: full `max_steps`, no abort recorded.
     let mut ground_out = OdeSolverStats::default();
@@ -1396,7 +1373,7 @@ fn solve_ode_g_does_not_break_on_finite_stiff_min_step_clamps() {
     let opts = OdeSolverOptions {
         initial_dt: 1e-3,
         min_dt: 1e-3,
-        max_steps: 200,
+        max_steps: 2_000,
         abstol: 1e-12,
         reltol: 1e-12,
         ..OdeSolverOptions::default()
@@ -1412,7 +1389,7 @@ fn solve_ode_g_does_not_break_on_finite_stiff_min_step_clamps() {
         Some(&mut stats),
     );
 
-    assert_eq!(stats.attempted_steps, opts.max_steps);
+    assert_eq!(stats.unfinished_segments, 0);
     assert!(stats.min_step_clamped_steps > MAX_CONSECUTIVE_MIN_STEP_CLAMPS);
     assert_eq!(result.len(), 1);
     assert!(result[0].u[0].value.is_finite());
@@ -1695,7 +1672,7 @@ fn a_diverged_state_nan_pads_every_component_of_the_tail() {
         assert!((p.u[1] - x).abs() <= 1e-3 * x, "t={t}: {:?}", p.u);
     }
     // Past the pole: nothing was integrated, so nothing is a number — `central` included,
-    // which is the component the freeze-pad used to serve as a finite 100·e^{−0.1·2}.
+    // which the solver used to serve as a finite 100·e^{−0.1·2}.
     for p in [&saved[1], &saved[2], &interp[1]] {
         assert!(
             p.u.iter().all(|v| v.is_nan()),
@@ -1709,10 +1686,10 @@ fn a_diverged_state_nan_pads_every_component_of_the_tail() {
 }
 
 /// T2: a segment that **enters** already non-finite — the post-dose segment after a
-/// divergence — comes back `NaN` in every component and is counted as a divergence, not as
-/// a budgeted abort, under the default options and under `ode_stiff_abort_after`. Since
+/// divergence — comes back `NaN` in every component and is counted as entered non-finite, not
+/// as a divergence of its own nor as a budgeted abort, under the default options and under `ode_stiff_abort_after`. Since
 /// #2788 it is not stepped at all (`a_non_finite_entry_state_is_not_integrated`); the two
-/// legs pin that the entry guard keeps the counts the stepper's breaks produced.
+/// legs pin that the entry guard keeps its one count whatever the budget.
 ///
 /// Engine: `integrate_resolved_g_inner`'s entry guard at `T = f64`, through
 /// `solve_ode_with_stats`. Mutation that reddens it: drop the guard's stats record.
@@ -1739,7 +1716,9 @@ fn the_nan_tail_covers_a_segment_that_enters_non_finite() {
                 p.u
             );
         }
-        assert_eq!(stats.diverged_segments, 1, "{label}: {stats:?}");
+        assert_eq!(stats.unfinished_segments, 1, "{label}: {stats:?}");
+        assert_eq!(stats.entered_non_finite_segments, 1, "{label}: {stats:?}");
+        assert_eq!(stats.diverged_segments, 0, "{label}: {stats:?}");
         assert_eq!(stats.stiff_aborted_segments, 0, "{label}: {stats:?}");
     }
 }
@@ -1785,22 +1764,21 @@ fn a_dual_nan_tail_is_nan_in_every_jet() {
     assert_eq!(stats.diverged_segments, 1);
 }
 
-/// T4: the straddle, all three legs in one test so a pad stuck on either branch fails it.
+/// T4: the three ways a segment ends, each with its counter.
 ///
 /// * **diverge** — `X' = 0.5·X²`: the tail is `NaN`.
 /// * **control** — `X' = 0·X`: finishes, never reaches the tail fill, and is bit-identical
 ///   to the value measured at `75f5aa83`, before #1539.
 /// * **finite stop** — the finite-stiff forcing of
 ///   [`stiff_abort_after_stops_a_clamping_segment_at_the_budget`], stopped by the budget on
-///   a finite state: still freeze-padded with the last state, bit-identical to `75f5aa83`
-///   (#603 / #959 are not reopened).
+///   a finite state: `NaN` too, and counted as aborted rather than diverged.
 ///
 /// Engine: `integrate_dense_g` at `T = f64`, through `solve_ode_with_stats`. Mutations that
-/// redden it: an unconditional `NaN` pad (the finite-stop leg); no pad at all (the diverge
-/// leg); a divergence test that reads any component rather than a non-finite one (the
-/// control and finite-stop legs).
+/// redden it: no pad at all (the diverge leg); the last state for a finite stop; a divergence
+/// test that reads any component rather than a non-finite one (the control and finite-stop
+/// legs).
 #[test]
-fn the_nan_pad_straddles_diverged_and_finite_stops() {
+fn diverged_and_finite_stops_are_nan_and_counted_apart() {
     let opts = OdeSolverOptions::default();
     let saveat = [1.0, 5.0, 10.0];
 
@@ -1863,10 +1841,9 @@ fn the_nan_pad_straddles_diverged_and_finite_stops() {
         &stiff_opts,
         Some(&mut finite),
     );
-    // Both output times sit past the abort at t = 0.005, so both carry the frozen last
-    // state, `453.1784280109106` — finite, and the same bits for each.
+    // Both output times sit past the abort at t = 0.005, where the state was 453.2.
     for p in &f {
-        assert_eq!(p.u[0].to_bits(), 4646680015408494802, "finite stop: {:?}", p.u);
+        assert!(p.u[0].is_nan(), "finite stop: {:?}", p.u);
     }
     assert_eq!(finite.stiff_aborted_segments, 1);
     assert_eq!(finite.diverged_segments, 0);
@@ -2090,7 +2067,7 @@ fn a_non_finite_entry_state_is_not_integrated() {
         du[0] = -p[0] * u[0] + p[1] * u[1];
         du[1] = p[0] * u[0] - p[1] * u[1];
     };
-    let params = [1e6, 2.0];
+    let params = [1e4, 2.0];
     let saveat = [0.5, 1.0];
     let interp = [0.25];
     for method in [OdeMethod::Auto, OdeMethod::Rk45, OdeMethod::Rodas4, OdeMethod::Linear] {
@@ -2112,12 +2089,12 @@ fn a_non_finite_entry_state_is_not_integrated() {
             );
             let label = format!("{method:?} from {u0:?}");
             assert_eq!(calls.get(), 0, "{label}: the RHS was evaluated");
-            let diverged = OdeSolverStats {
+            let entered = OdeSolverStats {
                 unfinished_segments: 1,
-                diverged_segments: 1,
+                entered_non_finite_segments: 1,
                 ..OdeSolverStats::default()
             };
-            assert_eq!(stats, diverged, "{label}");
+            assert_eq!(stats, entered, "{label}");
             let times: Vec<f64> = saved.iter().map(|p| p.t).collect();
             assert_eq!(times, saveat, "{label}");
             assert_eq!(interpolated.len(), 1, "{label}");

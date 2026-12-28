@@ -20,6 +20,7 @@
 //! The whole module is gated behind `markov` (which implies `survival`).
 
 use crate::markov::{ctmm_data_term, StateObs};
+use crate::math::PortableMath;
 use crate::sens::num::NonRecRead;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
 use crate::types::{CompiledModel, EndpointLikelihood, GeneratorFn, ObsRecord, Subject};
@@ -426,7 +427,7 @@ pub fn ctmm_endpoint_nll_inhomogeneous(
         if !prob.is_finite() || prob <= 0.0 {
             return SUBJECT_SENTINEL_NLL;
         }
-        nll -= prob.min(1.0).ln();
+        nll -= prob.min(1.0).pln();
     }
     nll
 }

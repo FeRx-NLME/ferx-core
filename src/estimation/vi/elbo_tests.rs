@@ -841,9 +841,9 @@ impl VariationalFamily for NoClosedFormKl {
 /// `kl_d_phi_matches_fd`.
 #[test]
 fn mc_kl_kernel_converges_to_the_closed_form() {
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
 
     let (_, _, params) = fixture();
     let d = params.omega.dim();

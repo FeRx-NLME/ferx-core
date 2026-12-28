@@ -235,9 +235,9 @@ pub fn ess_tail(chains: &[Vec<f64>]) -> f64 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::dist::{Distribution, StandardNormal};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
 
     fn iid_normal_chains(m: usize, n: usize, seed: u64) -> Vec<Vec<f64>> {
         let mut rng = StdRng::seed_from_u64(seed);

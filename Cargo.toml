@@ -67,6 +67,7 @@ exclude = [
   # `src/` are prose in doc comments). Consumers who want to run the test suite
   # clone the repo; the published crate exists to be built against.
   "tests/*",
+  "bench/*",
   "nonmem_anchor/*",
   "docs/*",
   "plans/*",
@@ -129,7 +130,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 rayon = "1.10"
 rand = "0.10"
-rand_distr = "0.6"
 # Trimmed feature set: the model-text patterns need Unicode `\w`/`\s`/`\b` and `(?i)` case
 # folding (the keyword gate in the parser is pinned to agree with them on NBSP, `K`
 # (Kelvin), `İ`, ...), but never `\p{..}` classes, scripts or the perf-only engines.
@@ -225,6 +225,20 @@ lto = "off"
 inherits = "ci-fast"
 debug-assertions = true
 overflow-checks = true
+
+# The numerics live in `ferx-model`, which stays at opt-level 3; `ferx-core` is mostly the
+# engine's control flow and 300k lines of tests. Measured on one GitHub runner, both ways:
+# the lib-test build 450 s -> 102 s, 2,681 of its tests 475 s -> 504 s (opt-level 1: 423 s
+# -> 244 s on another runner, tests unchanged).
+[profile.ci-cov.package.ferx-core]
+opt-level = 0
+
+# Our guards, not the libraries': Cranelift re-validates its own register allocator under
+# `debug-assertions`, on every kernel the tests compile. Measured on three adjoint tests:
+# 100 -> 65, 145 -> 80 and 50 -> 22 CPU-seconds.
+[profile.ci-cov.package."*"]
+debug-assertions = false
+overflow-checks = false
 
 # Used by the nightly cargo-mutants job only (`.github/workflows/mutants.yml`, #2633).
 # `ci-cov` — so a mutant a `debug_assert!` kills reads as caught, as it would be in

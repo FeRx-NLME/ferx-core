@@ -327,10 +327,13 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
         let d = B::from_f64(1.0) / self.v;
         self.chain(self.v.ln(), d)
     }
+    /// Flat at a non-positive argument, as on every other type (#2892), the divisor read as `1`
+    /// there. A selection, not a branch: on a recording base a branch would be a guard (#3002).
     fn sqrt(self) -> Self {
+        let zero = B::from_f64(0.0);
+        let pos = |p: B, q: B| B::select_if(crate::sens::num::BranchCmp::Gt, self.v, zero, p, q);
         let s = self.v.sqrt();
-        let d = B::from_f64(0.5) / s;
-        self.chain(s, d)
+        self.chain(s, pos(B::from_f64(0.5) / pos(s, B::from_f64(1.0)), zero))
     }
     fn pow(self, e: Self) -> Self {
         // A constant exponent (`(AGE − 40)^2`, `C^2` in `[odes]`) is the power rule in `B`,
@@ -339,13 +342,10 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
         // derivative) is kept, so this differentiates the function the gradient records.
         if e.is_constant() {
             let n = e.v;
-            // `x¹` is `x`, whose slope at zero is `1` (#3158).
-            if n.br_cmp_c(crate::sens::num::BranchCmp::Eq, 1.0)
-                && self.v.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0)
+            // At a zero base an exponent below 1 is flat, for its true slope is infinite (#3158).
+            if self.v.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0)
+                && n.br_cmp_c(crate::sens::num::BranchCmp::Lt, 1.0)
             {
-                return self;
-            }
-            if self.v.br_cmp_c(crate::sens::num::BranchCmp::Eq, 0.0) {
                 // `0ⁿ` as `f64::powf` has it, decided on the exponent through the branch API.
                 use crate::sens::num::BranchCmp::{Eq, Gt, Lt};
                 let v = if n.br_cmp_c(Eq, 0.0) {
@@ -362,7 +362,9 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
             let d1 = n * self.v.pow(n - B::from_f64(1.0));
             return self.chain(self.v.pow(n), d1);
         }
-        (e * self.ln()).exp()
+        // The derivatives of `exp(e·ln x)` on the value `B` itself takes.
+        let v = self.v.pow(e.v);
+        (e * self.ln()).chain(v, v)
     }
     fn abs(self) -> Self {
         if self.v.br_cmp_c(crate::sens::num::BranchCmp::Ge, 0.0) {
@@ -477,7 +479,39 @@ pub mod tests {
         assert_eq!(y.v, 4.0);
         assert_eq!(y.g, [-4.0, -2.0]);
         let live = DualT::<2, f64> { v: 2.0, g: [0.0, 1.0] };
-        assert!(x.pow(live).v.is_nan(), "a live exponent keeps exp(e·ln x)");
+        let y = x.pow(live);
+        assert_eq!(y.v, 4.0, "the value is `f64`'s");
+        assert!(y.g.iter().all(|g| g.is_nan()), "a live exponent has no slope there: {:?}", y.g);
+    }
+
+    /// A power with a live exponent is `f64`'s power to the last bit in every type, and has the
+    /// derivatives of `exp(e·ln x)`: `x^e·(e/x, ln x)` and their own.
+    #[test]
+    fn a_live_exponent_takes_the_value_of_f64() {
+        use crate::sens::dual2::Dual2;
+        let mut apart = 0;
+        for x in [0.03_f64, 0.7, 1.7, 42.0] {
+            for e in [-1.3_f64, 0.4, 1.0, 2.7] {
+                let v = PkNum::pow(x, e);
+                apart += usize::from(v != PkNum::exp(e * PkNum::ln(x)));
+                let y = DualT::<2, f64> { v: x, g: [1.0, 0.0] }.pow(DualT { v: e, g: [0.0, 1.0] });
+                let z = PkNum::pow(Dual2::<2>::var(x, 0), Dual2::<2>::var(e, 1));
+                assert_eq!((y.v.to_bits(), z.value.to_bits()), (v.to_bits(), v.to_bits()));
+                let l = x.ln();
+                let near = |got: f64, want: f64| {
+                    let gap = (got - want).abs() / (1.0 + want.abs());
+                    assert!(gap < 1e-13, "{x}^{e}: {got} vs {want}");
+                };
+                for g in [y.g, z.grad] {
+                    near(g[0], v * e / x);
+                    near(g[1], v * l);
+                }
+                near(z.hess[0][0], v * e * (e - 1.0) / (x * x));
+                near(z.hess[0][1], v * (1.0 + e * l) / x);
+                near(z.hess[1][1], v * l * l);
+            }
+        }
+        assert!(apart > 0, "`exp(e·ln x)` is another number somewhere, or this tests nothing");
     }
 
     /// `PkNum` has no value accessor, so `DualT` computes `sin`, `exprel` and `ln Γ` from its

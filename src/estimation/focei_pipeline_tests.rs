@@ -266,6 +266,7 @@ fn fused_gradient_preserves_analytic_and_subject_fallback_results() {
                                 &bounds,
                                 &opts,
                                 &OuterFdDeclineLog::new(pop.subjects.len()),
+                                None,
                             )
                             .0
                         }
@@ -328,8 +329,12 @@ fn fused_gradient_preserves_analytic_and_subject_fallback_results() {
                     let contribs = vec![0.0; n];
                     let mut best = vec![0.0; n];
                     best[0] = -1e6;
-                    let blown =
-                        OuterTrial { ofv: 1e6, contribs: &contribs, incumbent: Some((0.0, &best)) };
+                    let blown = OuterTrial {
+                        ofv: 1e6,
+                        contribs: &contribs,
+                        incumbent: Some((0.0, &best)),
+                        rejected_step: None,
+                    };
                     let declines = OuterFdDeclineLog::new(n);
                     let guarded = if iov {
                         population_gradient_sens_iov_mixed(

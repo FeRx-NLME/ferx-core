@@ -9,6 +9,7 @@ use super::*;
 use crate::cold_sort::ColdSort;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
@@ -1126,7 +1127,7 @@ fn residual_magnitude_at_class(
                 let time = subj.readout_time(j);
                 // `IPRED` is natural-scale, so under LTBS name `exp(f)`, the value the
                 // magnitude read (#3125 review 5).
-                let ipred = |f: f64| if model.log_transform { f.exp() } else { f };
+                let ipred = |f: f64| if model.log_transform { f.pexp() } else { f };
                 let at_pred = fmag
                     .map(|(f, _)| format!(", at the η = 0 prediction IPRED = {}", ipred(f)))
                     .unwrap_or_default();
@@ -6944,7 +6945,7 @@ pub(crate) fn check_variance_init_rails(
         // message that contradicts itself — measured on
         // `block_omega (ETA_CL, ETA_V) = [0.09, 0.089997, 0.09]`, where it read
         // "initial variance 9e-2 … every variance ≤ 6.14e-6 lands there".
-        let rail_variance = (2.0 * p).exp();
+        let rail_variance = (2.0 * p).pexp();
 
         // Every message describes the coordinate the optimizer clamps, never a
         // declaration the check cannot see. Three shapes, in decreasing
@@ -6965,7 +6966,7 @@ pub(crate) fn check_variance_init_rails(
                      every declared variance is ordinary. Reduce the declared covariances \
                      involving {name} (or raise its variance) so the block is better \
                      conditioned, or `FIX` the block if it is meant to be degenerate.",
-                    l = p.exp(),
+                    l = p.pexp(),
                 ),
                 format!(
                     "the block is near-singular in {name}: lower the covariances involving it, \
@@ -7736,15 +7737,15 @@ pub(crate) fn check_packed_start_in_box(
                     .get(hit.index)
                     .and_then(Option::as_ref)
                     .and_then(VarianceDecl::block_keyword);
-                let l_squared = (2.0 * hit.packed).exp();
-                let rail = (2.0 * hit.bound).exp();
+                let l_squared = (2.0 * hit.packed).pexp();
+                let rail = (2.0 * hit.bound).pexp();
                 (
                     match block_kw {
                         Some(kw) => format!(
                             "a `{kw}` Cholesky diagonal of L = {:.3e} (L² = {l_squared:.3e}, \
                              which is what is left of {name}'s variance once the \
                              off-diagonals are accounted for, not the variance declared for it)",
-                            hit.packed.exp(),
+                            hit.packed.pexp(),
                         ),
                         None => format!("a variance of {l_squared:.3e}"),
                     },
@@ -7756,7 +7757,7 @@ pub(crate) fn check_packed_start_in_box(
                         Some(_) => format!(
                             "reduce {name}'s declared variance, or the covariances involving \
                              it, until its Cholesky diagonal is below {:.3e}",
-                            hit.bound.exp()
+                            hit.bound.pexp()
                         ),
                         None => format!(
                             "start {name} below {rail:.3e}, or `FIX` it if it is meant to be \
@@ -7780,18 +7781,18 @@ pub(crate) fn check_packed_start_in_box(
             // (#1309 review). Same defect the `block_omega` L-vs-L² arm above
             // fixes, on the one arm that had kept a scale-free noun.
             PackedCoordKind::Sigma => (
-                format!("an SD of {:.3e}", hit.packed.exp()),
+                format!("an SD of {:.3e}", hit.packed.pexp()),
                 format!(
                     "the optimizer's {bound_word} SD rail of {:.3e}",
-                    hit.bound.exp(),
+                    hit.bound.pexp(),
                     bound_word = hit.side.bound_name(),
                 ),
                 format!(
                     "start {name} at an SD inside ({:.3e}, {:.3e}) — a plain \
                      `sigma {name} ~ v` declares the **variance** `v`, whose square root is \
                      what is railed here",
-                    SIGMA_PACK_LOWER.exp(),
-                    SIGMA_PACK_UPPER.exp()
+                    SIGMA_PACK_LOWER.pexp(),
+                    SIGMA_PACK_UPPER.pexp()
                 ),
             ),
         };

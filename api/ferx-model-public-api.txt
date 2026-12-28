@@ -791,6 +791,7 @@ pub ferx_model::ode::solver::OdeSolverStats::auto_switched_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::discarded_clamped_steps: usize
 pub ferx_model::ode::solver::OdeSolverStats::discarded_unfinished_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::diverged_segments: usize
+pub ferx_model::ode::solver::OdeSolverStats::entered_non_finite_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::linear_declined_segments: usize
 pub ferx_model::ode::solver::OdeSolverStats::min_step_clamped_steps: usize
 pub ferx_model::ode::solver::OdeSolverStats::rejected_steps: usize
@@ -863,6 +864,7 @@ pub ferx_model::ode::OdeSolverStats::auto_switched_segments: usize
 pub ferx_model::ode::OdeSolverStats::discarded_clamped_steps: usize
 pub ferx_model::ode::OdeSolverStats::discarded_unfinished_segments: usize
 pub ferx_model::ode::OdeSolverStats::diverged_segments: usize
+pub ferx_model::ode::OdeSolverStats::entered_non_finite_segments: usize
 pub ferx_model::ode::OdeSolverStats::linear_declined_segments: usize
 pub ferx_model::ode::OdeSolverStats::min_step_clamped_steps: usize
 pub ferx_model::ode::OdeSolverStats::rejected_steps: usize
@@ -1286,11 +1288,9 @@ pub ferx_model::sens::num::BranchCmp::Ne
 impl ferx_model::sens::num::BranchCmp
 pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
-pub ferx_model::sens::num::HostFn::ForcingScale
 pub ferx_model::sens::num::HostFn::FrechetShape
 pub ferx_model::sens::num::HostFn::LuFactor
 pub ferx_model::sens::num::HostFn::NakagamiShape
-pub ferx_model::sens::num::HostFn::PadeSquarings
 pub ferx_model::sens::num::HostFn::RemEuclid
 pub ferx_model::sens::num::HostFn::Spectral
 pub ferx_model::sens::num::HostFn::WeibullShape
@@ -1458,10 +1458,6 @@ pub fn ferx_model::sens::one_cpt::one_cpt_transit_amt_g<T: ferx_model::sens::num
 pub fn ferx_model::sens::one_cpt::one_cpt_transit_conc_g<T: ferx_model::sens::num::PkNum>(dose: &ferx_model::types::DoseEvent, t: T, cl: T, v: T, n: T, mtt: T, f_bio: T) -> T
 pub fn ferx_model::sens::one_cpt::one_cpt_transit_g<T: ferx_model::sens::num::PkNum>(amt: f64, t: T, cl: T, v: T, n: T, mtt: T, f_bio: T) -> T
 pub fn ferx_model::sens::one_cpt::one_cpt_zero_order_g<T: ferx_model::sens::num::PkNum>(amt: f64, t: T, cl: T, v: T, dur: T, f_bio: T) -> T
-pub struct ferx_model::sens::propagate::EigenCacheG
-impl ferx_model::sens::propagate::EigenCacheG
-pub fn ferx_model::sens::propagate::EigenCacheG::three_cpt(&mut self, cl: f64, v1: f64, q2: f64, v2: f64, q3: f64, v3: f64) -> core::option::Option<ferx_model::sens::propagate::ThreeCptEigen<f64>>
-pub fn ferx_model::sens::propagate::EigenCacheG::two_cpt(&mut self, cl: f64, v1: f64, q: f64, v2: f64) -> core::option::Option<ferx_model::sens::propagate::TwoCptEigen<f64>>
 pub struct ferx_model::sens::propagate::OneCptPk<T: ferx_model::sens::num::PkNum>
 pub ferx_model::sens::propagate::OneCptPk::cl: T
 pub ferx_model::sens::propagate::OneCptPk::f: T
@@ -1476,23 +1472,8 @@ pub ferx_model::sens::propagate::PkDual::q3: T
 pub ferx_model::sens::propagate::PkDual::v: T
 pub ferx_model::sens::propagate::PkDual::v2: T
 pub ferx_model::sens::propagate::PkDual::v3: T
-pub struct ferx_model::sens::propagate::ThreeCptEigen<T: ferx_model::sens::num::PkNum>
-pub ferx_model::sens::propagate::ThreeCptEigen::alpha: T
-pub ferx_model::sens::propagate::ThreeCptEigen::beta: T
-pub ferx_model::sens::propagate::ThreeCptEigen::cl: T
-pub ferx_model::sens::propagate::ThreeCptEigen::gamma: T
-pub ferx_model::sens::propagate::ThreeCptEigen::k10: T
-pub ferx_model::sens::propagate::ThreeCptEigen::k12: T
-pub ferx_model::sens::propagate::ThreeCptEigen::k13: T
-pub ferx_model::sens::propagate::ThreeCptEigen::k21: T
-pub ferx_model::sens::propagate::ThreeCptEigen::k31: T
-pub ferx_model::sens::propagate::ThreeCptEigen::modes: [ferx_model::sens::propagate::ThreeCptModeG<T>; 3]
-pub ferx_model::sens::propagate::ThreeCptEigen::q2: T
-pub ferx_model::sens::propagate::ThreeCptEigen::q3: T
-pub ferx_model::sens::propagate::ThreeCptEigen::v1: T
-pub ferx_model::sens::propagate::ThreeCptEigen::v2: T
-pub ferx_model::sens::propagate::ThreeCptEigen::v3: T
-pub struct ferx_model::sens::propagate::ThreeCptModeG<T: ferx_model::sens::num::PkNum>
+impl ferx_model::sens::propagate::PkDual<f64>
+pub fn ferx_model::sens::propagate::PkDual<f64>::of(p: &ferx_model::types::PkParams) -> Self
 pub struct ferx_model::sens::propagate::TwoCptEigen<T: ferx_model::sens::num::PkNum>
 pub ferx_model::sens::propagate::TwoCptEigen::alpha: T
 pub ferx_model::sens::propagate::TwoCptEigen::beta: T
@@ -1501,18 +1482,7 @@ pub ferx_model::sens::propagate::TwoCptEigen::k12: T
 pub ferx_model::sens::propagate::TwoCptEigen::k21: T
 pub fn ferx_model::sens::propagate::event_driven_sens_g<T: ferx_model::sens::num::PkNum>(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, schedule: &ferx_model::pk::event_driven::EventSchedule, pk_at_dose: &[ferx_model::sens::propagate::PkDual<T>], pk_at_obs: &[ferx_model::sens::propagate::PkDual<T>], pk_at_pk_only: &[ferx_model::sens::propagate::PkDual<T>]) -> alloc::vec::Vec<T>
 pub fn ferx_model::sens::propagate::event_driven_sens_with_doses_g<T: ferx_model::sens::num::PkNum>(pk_model: ferx_model::types::PkModel, subject: &ferx_model::types::Subject, schedule: &ferx_model::pk::event_driven::EventSchedule, eff_doses: &[ferx_model::types::DoseEvent], dose_lag_dual: &[T], dose_inf_dual: &[core::option::Option<(T, T)>], pk_at_dose: &[ferx_model::sens::propagate::PkDual<T>], pk_at_obs: &[ferx_model::sens::propagate::PkDual<T>], pk_at_pk_only: &[ferx_model::sens::propagate::PkDual<T>]) -> alloc::vec::Vec<T>
-pub fn ferx_model::sens::propagate::propagate_one_cpt_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v: T, rate: T)
-pub fn ferx_model::sens::propagate::propagate_one_cpt_oral_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v: T, ka: T, rate_central: T, rate_depot: T)
-pub fn ferx_model::sens::propagate::propagate_three_cpt_core_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, e: &ferx_model::sens::propagate::ThreeCptEigen<T>, rate_central: T, rate_periph1: T, rate_periph2: T)
-pub fn ferx_model::sens::propagate::propagate_three_cpt_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, rate_central: T, rate_periph1: T, rate_periph2: T)
-pub fn ferx_model::sens::propagate::propagate_three_cpt_oral_core_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, e: &ferx_model::sens::propagate::ThreeCptEigen<T>, ka: T, rate_central: T, rate_periph1: T, rate_periph2: T, rate_depot: T)
-pub fn ferx_model::sens::propagate::propagate_three_cpt_oral_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v1: T, q2: T, v2: T, q3: T, v3: T, ka: T, rate_central: T, rate_periph1: T, rate_periph2: T, rate_depot: T)
 pub fn ferx_model::sens::propagate::propagate_two_cpt_core_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, e: &ferx_model::sens::propagate::TwoCptEigen<T>, rate_central: T, rate_periph: T)
-pub fn ferx_model::sens::propagate::propagate_two_cpt_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v1: T, q: T, v2: T, rate_central: T, rate_periph: T)
-pub fn ferx_model::sens::propagate::propagate_two_cpt_oral_core_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, e: &ferx_model::sens::propagate::TwoCptEigen<T>, ka: T, rate_central: T, rate_periph1: T, rate_depot: T)
-pub fn ferx_model::sens::propagate::propagate_two_cpt_oral_g<T: ferx_model::sens::num::PkNum>(state: &mut [T], dt: T, cl: T, v1: T, q: T, v2: T, ka: T, rate_central: T, rate_periph1: T, rate_depot: T)
-pub fn ferx_model::sens::propagate::three_cpt_eigen_g<T: ferx_model::sens::num::PkNum>(cl: T, v1: T, q2: T, v2: T, q3: T, v3: T) -> core::option::Option<ferx_model::sens::propagate::ThreeCptEigen<T>>
-pub fn ferx_model::sens::propagate::two_cpt_eigen_g<T: ferx_model::sens::num::PkNum>(cl: T, v1: T, q: T, v2: T) -> core::option::Option<ferx_model::sens::propagate::TwoCptEigen<T>>
 pub struct ferx_model::sens::provider::ObsGrad
 pub ferx_model::sens::provider::ObsGrad::df_deta: alloc::vec::Vec<f64>
 pub ferx_model::sens::provider::ObsGrad::f: f64
@@ -2513,6 +2483,7 @@ pub ferx_model::types::CompiledModel::eta_densities: alloc::vec::Vec<ferx_model:
 pub ferx_model::types::CompiledModel::eta_map: alloc::vec::Vec<i32>
 pub ferx_model::types::CompiledModel::eta_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::eta_param_info: alloc::vec::Vec<ferx_model::types::EtaParamInfo>
+pub ferx_model::types::CompiledModel::eta_params: alloc::vec::Vec<usize>
 pub ferx_model::types::CompiledModel::frem_config: core::option::Option<ferx_model::types::FremConfig>
 pub ferx_model::types::CompiledModel::gradient_method: ferx_model::types::GradientMethod
 pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
@@ -2589,6 +2560,8 @@ pub fn ferx_model::types::CompiledModel::indiv_param_values(&self, theta: &[f64]
 pub fn ferx_model::types::CompiledModel::is_algebraic(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_ode_based(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_sde(&self) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_a_dose_time(&self, subject: &ferx_model::types::Subject) -> bool
+pub fn ferx_model::types::CompiledModel::random_effect_moves_an_ode_switch(&self) -> bool
 pub fn ferx_model::types::CompiledModel::residual_var_scale(&self, eta: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at_scaled(&self, cmt: usize, f_pred: f64, sigma: &[f64], mult: core::option::Option<&[f64]>) -> f64

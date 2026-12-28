@@ -54,9 +54,10 @@
 use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupMember};
 use crate::parser::model_parser::{BinOp, Expression};
 use crate::types::{CompiledModel, ModelParameters, MuTransform, OmegaMatrix, Population, Subject};
+use ferx_model::dist::StandardNormal;
+use ferx_model::math::PortableMath;
 use nalgebra::{Cholesky, DMatrix, DVector};
 use rand::{Rng, RngExt};
-use rand_distr::StandardNormal;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -81,7 +82,7 @@ impl MuRow<'_> {
             MuRow::Anchor { theta_idx } => {
                 let t = theta[*theta_idx];
                 if t > 0.0 {
-                    t.ln()
+                    t.pln()
                 } else {
                     f64::NAN
                 }
@@ -101,14 +102,14 @@ pub(crate) struct BetaCoord {
 impl BetaCoord {
     fn to_beta(self, theta: f64) -> f64 {
         if self.log {
-            theta.ln()
+            theta.pln()
         } else {
             theta
         }
     }
     fn to_theta(self, beta: f64) -> f64 {
         if self.log {
-            beta.exp()
+            beta.pexp()
         } else {
             beta
         }
@@ -439,7 +440,7 @@ impl<'m> MuDesign<'m> {
         if !log_alpha.is_finite() && log_alpha != f64::INFINITY {
             return (DrawOutcome::RejectedMetropolis, log_alpha);
         }
-        if log_alpha < 0.0 && rng.random::<f64>().ln() >= log_alpha {
+        if log_alpha < 0.0 && rng.random::<f64>().pln() >= log_alpha {
             return (DrawOutcome::RejectedMetropolis, log_alpha);
         }
         for (eta, e) in etas.iter_mut().zip(etas_new) {

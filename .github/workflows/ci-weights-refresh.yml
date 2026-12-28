@@ -14,7 +14,6 @@ name: CI weights refresh
 on:
   schedule:
     - cron: '41 5 * * 2'   # Tuesdays 05:41 UTC
-    - cron: '41 3 18 12 *'   # one-off: 2026-12-18 03:41 UTC, first live run; remove after it has been verified
   workflow_dispatch:
     inputs:
       dry_run:

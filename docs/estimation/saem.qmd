@@ -29,7 +29,7 @@ Default: 150 iterations.
 
 ### Phase 2: Convergence (iterations K1+1 to K1+K2)
 
-Step size $\gamma_k = (k - K_1)^{-\alpha}$, with $\alpha$ = `saem_step_exponent` (default 0.6; see [Step exponent](#step-exponent)). The algorithm performs a decreasing-weight average, which guarantees almost-sure convergence to the MLE under regularity conditions ($\sum \gamma_k = \infty$, $\sum \gamma_k^2 < \infty$, hence $\alpha \in (0.5, 1]$).
+Step size $\gamma_k = (k - K_1)^{-\alpha}$, with $\alpha$ = `saem_step_exponent` (default 0.6; see [Step exponent](#step-exponent)). The algorithm performs a decreasing-weight average, with $\sum \gamma_k = \infty$ and $\sum \gamma_k^2 < \infty$, hence $\alpha \in (0.5, 1]$. Those are the step-size conditions of the SAEM convergence theorems (Delyon, Lavielle and Moulines 1999; Kuhn and Lavielle 2004), which give convergence to a stationary point of the likelihood, not necessarily its global maximum, and also ask for an exact M-step on averaged sufficient statistics and for bounded iterates. Not every model's update meets those, so check a fit from more than one seed or start.
 
 Default: 250 iterations.
 
@@ -428,6 +428,14 @@ g(\theta_j) \leftarrow g(\theta_j) + \gamma_k \cdot \overline{\eta_j}
 $$
 
 where $\overline{\eta_j} = (1/N) \sum_i \eta_{i,j}$ is the empirical mean of the post-MH random effects for the eta paired with $\theta_j$, and $g$ is the mu-scale link. For a mu-referenced model where $P_i = g^{-1}(g(\theta) + \eta_i)$ with $\eta_i \sim N(0, \omega^2)$, this is exactly the M-step that maximises the complete-data log-likelihood, scaled by the SA step size $\gamma_k$ — and it is *link-independent*: the same shift is the maximiser for $g = \log$, $g = \mathrm{id}$ and $g = \mathrm{logit}$ alike. After the update the etas are re-centred by the same shift so they remain deviations from the new $g(\theta_j)$.
+
+Under a `block_omega` the mean of each eta is the joint maximiser only if every eta it correlates with has a typical value that can move too. Beside etas $N$ whose typical value is `FIX`, sits on a bound or has no shift, the maximiser for the moving ones $J$ is
+
+$$
+\overline{\eta_J} - \Omega_{JN}\,\Omega_{NN}^{-1}\,\overline{\eta_N},
+$$
+
+and that is the step ferx takes. `imp`, `impmap` and `[mixture]` models take the same one.
 
 What decides eligibility is therefore not the link but whether the **packed** theta — the quantity the optimiser actually steps — *is* $g(\theta)$. ferx packs a theta as $\log \theta$ when its lower bound is non-negative and as $\theta$ otherwise, so:
 
@@ -1714,8 +1722,9 @@ The threshold was measured on Linux, the reference platform for fit numbers:
 | `warfarin`, `two_cpt_oral_cov`, the block model | VI (1.3–3.2 OFV above FOCEI) | 1.43 / 3.24 / 3.44 | yes |
 | `tests/data/mbma_placebo` | SAEM, 5 runs with positive-definite R (1.3–3.6 OFV above FOCEI) | 1.46 – 5.35 | yes |
 
-macOS gives the same numbers on every model except `mbma_placebo`, where SAEM takes a
-different path and stops further from the optimum (decrements 4.0–14.9).
+These are Linux numbers from before [#1688](https://github.com/FeRx-NLME/ferx-core/issues/1688).
+macOS then gave the same ones on every model except `mbma_placebo`, where SAEM took a
+different path and stopped further from the optimum (decrements 4.0–14.9).
 
 On `mbma_placebo` this is what flags the `seed = 2` fit
 ([below](#saem-standard-errors)).

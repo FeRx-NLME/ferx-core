@@ -31,12 +31,13 @@
 //! (`Func::live`), and the reverse pass selects each of its local derivatives against that
 //! condition: a dead arm contributes an exact zero, whatever it computed.
 use super::{Arith, Flat, Unary};
+use crate::math::PortableMath;
 
 /// An instruction's index in its [`Func`].
 pub(super) type V = u32;
 
 /// A call the native code makes into Rust, so the value is the interpreter's own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Shim1 {
     Exp,
     Ln,
@@ -78,10 +79,10 @@ impl Shim1 {
     /// The function a native call (or the interpreter) makes for this shim.
     pub(super) fn f(self) -> NativeUnary {
         extern "C" fn exp(x: f64) -> f64 {
-            x.exp()
+            x.pexp()
         }
         extern "C" fn ln(x: f64) -> f64 {
-            x.ln()
+            x.pln()
         }
         extern "C" fn round(x: f64) -> f64 {
             x.round()
@@ -90,13 +91,13 @@ impl Shim1 {
             x.sqrt()
         }
         extern "C" fn cos(x: f64) -> f64 {
-            x.cos()
+            x.pcos()
         }
         extern "C" fn sin(x: f64) -> f64 {
-            x.sin()
+            x.psin()
         }
         extern "C" fn acos(x: f64) -> f64 {
-            x.acos()
+            x.pacos()
         }
         extern "C" fn ln_gamma(x: f64) -> f64 {
             crate::stats::special::ln_gamma(x)
@@ -121,7 +122,7 @@ impl Shim1 {
             }
         }
         extern "C" fn neg_sin(x: f64) -> f64 {
-            -x.sin()
+            -x.psin()
         }
         extern "C" fn nan(_: f64) -> f64 {
             f64::NAN
@@ -322,7 +323,7 @@ impl Cc {
 
 /// One scalar instruction. `f64`-valued unless it is a condition ([`Inst::Cmp`],
 /// [`Inst::And`], [`Inst::Or`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Inst {
     /// `arg[off]`.
     Load {
@@ -378,8 +379,9 @@ pub struct Func {
     pub(super) insts: Vec<Inst>,
     pub(super) n_args: u8,
     /// Per instruction: the condition under which its value is used — the arm of an `if` it
-    /// was emitted in (the conjunction, for nested ones), or `None` outside every arm. What
-    /// [`reverse`] masks a dead arm's derivatives with.
+    /// was emitted in (the conjunction, for nested ones), or `None` outside every arm, as past
+    /// its end: a function without `if`s has none. What [`reverse`] masks a dead arm's
+    /// derivatives with.
     pub(super) live: Vec<Option<V>>,
     /// The condition the next instruction is emitted under.
     cur: Option<V>,
@@ -390,21 +392,24 @@ impl Func {
         Func { insts: Vec::new(), n_args, live: Vec::new(), cur: None }
     }
     fn push(&mut self, i: Inst) -> V {
+        if self.cur.is_some() {
+            self.live.resize(self.insts.len(), None);
+            self.live.push(self.cur);
+        }
         self.insts.push(i);
-        self.live.push(self.cur);
         (self.insts.len() - 1) as V
     }
     fn k(&mut self, c: f64) -> V {
         self.push(Inst::Const(c.to_bits()))
     }
-    /// `∂(xʸ)/∂x = y·x^(y−1)`; at a zero base, `1` for `y = 1` (`x¹` is `x`) and `0` for every
-    /// other exponent: the forward duals' convention at `x = 0` (`DualT::pow`, `Dual2::powd`,
-    /// `Taylor::pow`, the lane `pow` above), which [`tangent`] and [`reverse`] must share. Taken
-    /// literally, `0.56·0^(−0.44)` is `inf`, and `inf` times a zero tangent is `NaN`: a
-    /// Rosenbrock `J` with a `NaN` entry leaves `W` singular at every step size, so a Hill term
-    /// below 1 on a concentration that starts at zero never took a stiff step (#3158). The power
-    /// runs on `1` at the zero base, so the discarded arm stays finite, and there `y·1^(y−1)`
-    /// is already the `1` that `y = 1` keeps.
+    /// `∂(xʸ)/∂x = y·x^(y−1)`; at a zero base, `0` for `y < 1`, where that is infinite: the forward
+    /// duals' convention at `x = 0` (`DualT::pow`, `Dual2::powd`, `Taylor::pow`, the lane `pow`
+    /// above), which [`tangent`] and [`reverse`] must share. Taken literally, `0.56·0^(−0.44)` is
+    /// `inf`, and `inf` times a zero tangent is `NaN`: a Rosenbrock `J` with a `NaN` entry leaves
+    /// `W` singular at every step size, so a Hill term below 1 on a concentration that starts at
+    /// zero never took a stiff step (#3158). The power runs on `1` there, so the discarded arm
+    /// stays finite. Every other exponent keeps the formula, whose own derivative is then right
+    /// too: `2` for the curvature of `x²`.
     ///
     /// The flat `0` assumes the base has no sensitivity where it is exactly 0, as a state before
     /// its first input does. A base that reaches exactly 0 while depending on a parameter gets a
@@ -413,12 +418,12 @@ impl Func {
     fn powf_base_slope(&mut self, x: V, y: V) -> V {
         let (z, one) = (self.k(0.0), self.k(1.0));
         let at0 = self.push(Inst::Cmp(Cc::Eq, x, z));
-        let xs = self.push(Inst::Select(at0, one, x));
+        let below = self.push(Inst::Cmp(Cc::Lt, y, one));
+        let flat = self.push(Inst::And(at0, below));
+        let xs = self.push(Inst::Select(flat, one, x));
         let ym1 = self.push(Inst::Sub(y, one));
         let p = self.push(Inst::Powf(xs, ym1));
         let d = self.push(Inst::Mul(y, p));
-        let not_linear = self.push(Inst::Cmp(Cc::Ne, y, one));
-        let flat = self.push(Inst::And(at0, not_linear));
         self.push(Inst::Select(flat, z, d))
     }
 
@@ -433,14 +438,116 @@ impl Func {
     }
 }
 
+/// `x` seven bits a byte, the lowest first: a small number is one.
+pub(super) fn put_varint(to: &mut Vec<u8>, mut x: u32) {
+    while x >= 0x80 {
+        to.push(x as u8 | 0x80);
+        x >>= 7;
+    }
+    to.push(x as u8);
+}
+
+/// The [`put_varint`] at `from[*at..]`, `at` moved past it.
+#[inline]
+pub(super) fn take_varint(from: &[u8], at: &mut usize) -> u32 {
+    let (mut x, mut s) = (0, 0);
+    loop {
+        let y = from[*at];
+        *at += 1;
+        x |= u32::from(y & 0x7f) << s;
+        if y < 0x80 {
+            return x;
+        }
+        s += 7;
+    }
+}
+
+/// `x − from` as a number that is small where the two are near, either way ([`undiff`] back).
+pub(super) fn diff(x: u32, from: u32) -> u32 {
+    let y = x.wrapping_sub(from) as i32;
+    (y << 1 ^ y >> 31) as u32
+}
+
+#[inline]
+pub(super) fn undiff(d: u32, from: u32) -> u32 {
+    from.wrapping_add(d >> 1 ^ (d & 1).wrapping_neg())
+}
+
+/// A kernel's function while nothing runs it: per instruction which of the function's distinct
+/// ones it is, operands and offset aside, then those as differences. A few bytes for sixteen.
+pub(super) struct Packed {
+    n_args: u8,
+    n: usize,
+    kinds: Vec<Inst>,
+    bytes: Vec<u8>,
+}
+
+impl Packed {
+    /// `f`, of a kernel ([`Func::into_kernel`]).
+    pub(super) fn new(f: &Func) -> Self {
+        let mut seen: std::collections::HashMap<Inst, u32, super::kernel_jit::FxBuild> =
+            Default::default();
+        let mut p =
+            Packed { n_args: f.n_args, n: f.insts.len(), kinds: Vec::new(), bytes: Vec::new() };
+        let mut last = 0;
+        for (i, &inst) in f.insts.iter().enumerate() {
+            let (ops, k) = operands(&inst);
+            let mut kind = remap(inst, |_| 0);
+            let off = match &mut kind {
+                Inst::Load { off, .. } | Inst::Store { off, .. } => Some(std::mem::take(off)),
+                _ => None,
+            };
+            let id = *seen.entry(kind).or_insert_with(|| {
+                p.kinds.push(kind);
+                p.kinds.len() as u32 - 1
+            });
+            put_varint(&mut p.bytes, id);
+            for &x in &ops[..k] {
+                put_varint(&mut p.bytes, i as u32 - x);
+            }
+            if let Some(off) = off {
+                put_varint(&mut p.bytes, diff(off, last));
+                last = off;
+            }
+        }
+        p.kinds.shrink_to_fit();
+        p.bytes.shrink_to_fit();
+        p
+    }
+    pub(super) fn unpack(&self) -> Func {
+        let mut f = Func::new(self.n_args);
+        f.insts.reserve_exact(self.n);
+        let (at, mut last) = (std::cell::Cell::new(0), 0);
+        let take = || {
+            let mut p = at.get();
+            let x = take_varint(&self.bytes, &mut p);
+            at.set(p);
+            x
+        };
+        for i in 0..self.n as u32 {
+            let kind = self.kinds[take() as usize];
+            let mut inst = remap(kind, |_| i - take());
+            if let Inst::Load { off, .. } | Inst::Store { off, .. } = &mut inst {
+                last = undiff(take(), last);
+                *off = last;
+            }
+            f.insts.push(inst);
+        }
+        f
+    }
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes.len() + self.kinds.len() * std::mem::size_of::<Inst>()
+    }
+}
+
 pub use crate::sens::num::vm::Layout;
 
-/// The payload entries of row `k`: `(l, t)` with `h_t = ∂²/∂η_k∂η_l`.
+/// The packed payload's entries of row `k`: `(l, t)` with `h_t = ∂²/∂η_k∂η_l`. The contracted
+/// payload (`Layout::th`) is one entry of all rows, which a product adds to ([`Lower::cross`]).
 pub(super) fn pairs(layout: &Layout, k: usize) -> Vec<(usize, usize)> {
-    if layout.m == 0 {
+    if layout.m == 0 || layout.th {
         Vec::new()
-    } else if layout.th {
-        vec![(k, k)]
     } else {
         (0..=k).map(|l| (l, k * (k + 1) / 2 + l)).collect()
     }
@@ -454,7 +561,7 @@ const MAX_N: usize = 48;
 
 /// Every layout a native function can be built for has a fixed slot, so a call finds its
 /// function with one index instead of a lookup: `f64`, then the first-order duals, the
-/// packed second-order ones and the directional ones, each by direction count and by
+/// packed second-order ones and the contracted ones, each by direction count and by
 /// whether its constant operands run as full products (`wide`); the tangent layouts of `f64`
 /// (`Layout::tan`, the exact Jacobian) by direction count.
 pub(super) const N_SLOTS: usize = 2 * (1 + 4 * MAX_N);
@@ -484,7 +591,7 @@ pub(super) const fn slot(l: Layout) -> Option<usize> {
             n
         } else if !l.th && m == n * (n + 1) / 2 {
             MAX_N + n
-        } else if l.th && m == n {
+        } else if l.th && m == 1 {
             2 * MAX_N + n
         } else {
             return None;
@@ -515,11 +622,22 @@ pub(super) struct Lower<'a> {
     pub(super) layout: Layout,
     regs: Vec<Lanes>,
     arms: Vec<Arm>,
+    /// What each result's tangents are of its operands', where a pair pass reads it
+    /// ([`pairs_reverse`]).
+    rels: Option<Vec<Relation>>,
 }
 
 impl<'a> Lower<'a> {
     pub fn new(f: &'a mut Func, layout: Layout, n_regs: usize) -> Self {
-        Lower { f, layout, regs: vec![Vec::new(); n_regs], arms: Vec::new() }
+        Lower { f, layout, regs: vec![Vec::new(); n_regs], arms: Vec::new(), rels: None }
+    }
+    fn note(&mut self, out: &[V], rel: impl FnOnce() -> Rel) {
+        if let Some(r) = self.rels.as_mut().filter(|_| out.len() > 1) {
+            r.push(Relation { out: out.to_vec(), rel: rel(), live: self.f.cur });
+        }
+    }
+    fn note_sum(&mut self, out: &[V], terms: &[(&[V], Slope)]) {
+        self.note(out, || Rel::Sum(terms.iter().map(|&(x, s)| (x.to_vec(), s)).collect()));
     }
     /// Close every `if` that ends at instruction `at`: each value its arms write becomes the
     /// select of the else arm's lanes on `is_else` over the then arm's. A caller that walks
@@ -609,7 +727,11 @@ impl<'a> Lower<'a> {
     }
     pub(super) fn load(&mut self, arg: u8, index: usize) -> Lanes {
         let lanes = self.lanes();
-        (0..lanes).map(|j| self.ins(Inst::Load { arg, off: (index * lanes + j) as u32 })).collect()
+        let l: Lanes = (0..lanes)
+            .map(|j| self.ins(Inst::Load { arg, off: (index * lanes + j) as u32 }))
+            .collect();
+        self.note(&l, || Rel::Input(index));
+        l
     }
     pub(super) fn store(&mut self, arg: u8, index: usize, l: &[V]) {
         let lanes = self.lanes();
@@ -624,19 +746,39 @@ impl<'a> Lower<'a> {
         self.regs[d as usize] = l;
     }
     fn select(&mut self, c: V, a: &[V], b: &[V]) -> Lanes {
-        a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Select(c, x, y))).collect()
+        let o: Lanes = a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Select(c, x, y))).collect();
+        self.note_sum(&o, &[(a, Slope::Where(c, true)), (b, Slope::Where(c, false))]);
+        o
     }
     /// Lane by lane — every type's `+`.
     fn add(&mut self, a: &[V], b: &[V]) -> Lanes {
-        a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Add(x, y))).collect()
+        let o: Lanes = a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Add(x, y))).collect();
+        self.note_sum(&o, &[(a, Slope::One(false)), (b, Slope::One(false))]);
+        o
     }
     /// Lane by lane — every type's `−`.
     fn sub(&mut self, a: &[V], b: &[V]) -> Lanes {
-        a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Sub(x, y))).collect()
+        let o: Lanes = a.iter().zip(b).map(|(&x, &y)| self.ins(Inst::Sub(x, y))).collect();
+        self.note_sum(&o, &[(a, Slope::One(false)), (b, Slope::One(true))]);
+        o
     }
 
     // ── The primitives, as `f64` and the forward dual's untaped bodies compute them (`+` and `−`
     // are lane by lane). ──
+
+    /// `Σ_k a.g_k·b.g_k`: what the contracted payload of a product takes from its factors'
+    /// tangents. Two sums side by side, which the lane packer runs as one.
+    fn cross(&mut self, a: &[V], b: &[V]) -> V {
+        let mut acc: Vec<V> = Vec::with_capacity(2);
+        for k in 0..self.n() {
+            let p = self.ins(Inst::Mul(a[1 + k], b[1 + k]));
+            match acc.get(k % 2) {
+                Some(&s) => acc[k % 2] = self.ins(Inst::Add(s, p)),
+                None => acc.push(p),
+            }
+        }
+        acc.into_iter().reduce(|x, y| self.ins(Inst::Add(x, y))).expect("a direction")
+    }
 
     /// `mul_body`: `g_k = a.g_k·b.v + a.v·b.g_k`,
     /// `h_t = a.h_t·b.v + a.v·b.h_t + a.g_k·b.g_l + a.g_l·b.g_k`, left to right.
@@ -659,6 +801,14 @@ impl<'a> Lower<'a> {
                 out[h] = self.ins(Inst::Add(s, r));
             }
         }
+        if self.layout.th {
+            let p = self.ins(Inst::Mul(a[1 + n], b[0]));
+            let q = self.ins(Inst::Mul(a[0], b[1 + n]));
+            let s = self.ins(Inst::Add(p, q));
+            let c = self.cross(a, b);
+            out[1 + n] = self.ins(Inst::Add(s, c));
+        }
+        self.note(&out, || Rel::Mul(a.to_vec(), b.to_vec()));
         out
     }
     /// `div_body`: `q = a/b`, `ib = 1/b`, `g_k = (a.g_k − q·b.g_k)·ib`,
@@ -690,6 +840,14 @@ impl<'a> Lower<'a> {
                 out[h] = self.ins(Inst::Mul(s, ib));
             }
         }
+        if self.layout.th {
+            let c = self.cross(&out, b);
+            let s = self.ins(Inst::Sub(a[1 + n], c));
+            let x = self.ins(Inst::Mul(q, b[1 + n]));
+            let s = self.ins(Inst::Sub(s, x));
+            out[1 + n] = self.ins(Inst::Mul(s, ib));
+        }
+        self.note(&out, || Rel::Div(a.to_vec(), b.to_vec(), ib));
         out
     }
     /// `x / y`, or the constant zero when `|y| < 1e-30` (`apply_binary_in`'s guard).
@@ -724,6 +882,7 @@ impl<'a> Lower<'a> {
                     let z = self.f.k(0.0);
                     *x = self.f.push(Inst::Sub(z, *x));
                 }
+                self.note_sum(&out, &[(a, Slope::One(true))]);
             }
             Arith::Mul if self.layout.wide => {
                 let c = self.constant(cv);
@@ -733,6 +892,7 @@ impl<'a> Lower<'a> {
                 for x in out.iter_mut() {
                     *x = self.f.push(Inst::Mul(*x, cv));
                 }
+                self.note_sum(&out, &[(a, Slope::Of(cv, false))]);
             }
             Arith::Div if self.layout.wide => {
                 let c = self.constant(cv);
@@ -746,6 +906,7 @@ impl<'a> Lower<'a> {
                     for x in out.iter_mut().skip(1) {
                         *x = self.f.push(Inst::Mul(*x, ib));
                     }
+                    self.note_sum(&out, &[(a, Slope::Of(ib, false))]);
                 }
             }
         }
@@ -767,6 +928,16 @@ impl<'a> Lower<'a> {
                 out[h] = self.ins(Inst::Add(x, y));
             }
         }
+        if self.layout.th {
+            let h2 = h2.expect("a payload has its second derivative");
+            let x = self.ins(Inst::Mul(h1, a[1 + n]));
+            let c = self.cross(a, a);
+            let half = self.k(0.5);
+            let c = self.ins(Inst::Mul(half, c));
+            let y = self.ins(Inst::Mul(h2, c));
+            out[1 + n] = self.ins(Inst::Add(x, y));
+        }
+        self.note(&out, || Rel::Of(a.to_vec(), h1, h2));
         out
     }
     fn exp(&mut self, a: &[V]) -> Lanes {
@@ -924,6 +1095,23 @@ impl<'a> Lower<'a> {
                 out[h] = self.ins(Inst::Add(acc, y));
             }
         }
+        if self.layout.th {
+            let [faa, fax, fxx] = second.expect("a payload has its second derivatives");
+            let p = self.ins(Inst::Mul(fa, a[1 + n]));
+            let q = self.ins(Inst::Mul(fx, x[1 + n]));
+            let mut acc = self.ins(Inst::Add(p, q));
+            let half = self.k(0.5);
+            for (f, u, w, square) in [(faa, a, a, true), (fax, a, x, false), (fxx, x, x, true)] {
+                let c = self.cross(u, w);
+                let c = if square { self.ins(Inst::Mul(half, c)) } else { c };
+                let y = self.ins(Inst::Mul(f, c));
+                acc = self.ins(Inst::Add(acc, y));
+            }
+            out[1 + n] = acc;
+        }
+        self.note(&out, || {
+            Rel::OfTwo(a.to_vec(), x.to_vec(), [0, 1, 2].map(|i| [0, 1, 2].map(|j| part(i, j))))
+        });
         out
     }
     fn gamma_pq(
@@ -943,13 +1131,26 @@ impl<'a> Lower<'a> {
         self.unary(a, v, h1, h2)
     }
     fn neg(&mut self, a: &[V]) -> Lanes {
-        a.iter().map(|&x| self.ins(Inst::Neg(x))).collect()
+        let o: Lanes = a.iter().map(|&x| self.ins(Inst::Neg(x))).collect();
+        self.note_sum(&o, &[(a, Slope::One(true))]);
+        o
+    }
+    /// `c·aⁿ⁻ᵏ`, and `0` where the power is infinite: at a zero base with `n < k`.
+    fn times_power(&mut self, c: V, (a, a_zero): (V, V), n: V, k: f64) -> V {
+        let (z, one, k) = (self.k(0.0), self.k(1.0), self.k(k));
+        let below = self.ins(Inst::Cmp(Cc::Lt, n, k));
+        let flat = self.ins(Inst::And(a_zero, below));
+        let safe = self.ins(Inst::Select(flat, one, a));
+        let m = self.ins(Inst::Sub(n, k));
+        let p = self.ins(Inst::Powf(safe, m));
+        let d = self.ins(Inst::Mul(c, p));
+        self.ins(Inst::Select(flat, z, d))
     }
     /// the forward dual's `pow`: a constant exponent (no tangent) is `powf` lifted with
-    /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)` (the constant `powf(a,
-    /// n)` at `a = 0`, except `n = 1`, which stays the lifted `a`: `x¹` is `x`, #3158);
-    /// otherwise `exp(e · ln a)`, except at `a = 0`, where it is that same constant-exponent
-    /// arm (#3194).
+    /// `h1 = n·powf(a, n − 1)` and `h2 = n·(n − 1)·powf(a, n − 2)`, a power that is infinite
+    /// (at `a = 0`) taken as `0` (`dual2::power_below`, #3158);
+    /// otherwise the derivatives of `exp(e · ln a)` on `powf`'s value, except at `a = 0`, where it is
+    /// that same constant-exponent arm (#3194).
     ///
     /// Every arm is computed and the selects keep one, so an arm a select discards runs on
     /// a safe operand (`1`) instead: the kept arm's values are unchanged, and the discarded
@@ -974,39 +1175,29 @@ impl<'a> Lower<'a> {
             });
         }
         let pv = self.ins(Inst::Powf(av, n));
-        // The lifted arm, kept for `a ≠ 0`.
-        let al = self.ins(Inst::Select(a_zero, one, av));
-        let nm1 = self.ins(Inst::Sub(n, one));
-        let pm1 = self.ins(Inst::Powf(al, nm1));
-        let h1 = self.ins(Inst::Mul(n, pm1));
+        let h1 = self.times_power(n, (av, a_zero), n, 1.0);
         let h2 = (self.layout.m > 0).then(|| {
-            let one = self.k(1.0);
             let nm1 = self.ins(Inst::Sub(n, one));
             let nn = self.ins(Inst::Mul(n, nm1));
-            let two = self.k(2.0);
-            let nm2 = self.ins(Inst::Sub(n, two));
-            let pm2 = self.ins(Inst::Powf(al, nm2));
-            self.ins(Inst::Mul(nn, pm2))
+            self.times_power(nn, (av, a_zero), n, 2.0)
         });
-        let mut a_l = a.to_vec();
-        a_l[0] = al;
-        let lifted = self.unary(&a_l, pv, h1, h2);
-        let flat = self.constant(pv);
-        let not_linear = self.ins(Inst::Cmp(Cc::Ne, n, one));
-        let flat_at = self.ins(Inst::And(a_zero, not_linear));
-        let const_exp = self.select(flat_at, &flat, &lifted);
+        let const_exp = self.unary(a, pv, h1, h2);
         let Some(cond) = all_zero else {
             return const_exp;
         };
         // The general arm, kept when the exponent carries a tangent and `a ≠ 0`. At `a = 0`
         // it would read `ln 0 = −∞` (a `0/0` tangent, #3194); there the constant-exponent
-        // arm's flat `0ᵉ` is kept, the same convention, and `ln` runs on the safe `1`.
+        // arm is kept, `0ᵉ` being flat in `e`, and `ln` runs on the safe `1`.
         let keep = self.ins(Inst::Or(cond, a_zero));
         let ones = self.constant(one);
         let a_g = self.select(keep, &ones, a);
         let l = self.ln(&a_g);
         let el = self.mul(e, &l);
-        let general = self.exp(&el);
+        // Its value is the power `f64` takes, bit for bit, and only the derivatives are the
+        // product's: a search compares values of either kind. The pair pass reads no value, and
+        // needs the product's adjoint on the way to it.
+        let general =
+            if self.rels.is_some() { self.exp(&el) } else { self.unary(&el, pv, pv, Some(pv)) };
         self.select(keep, &const_exp, &general)
     }
 
@@ -1286,51 +1477,50 @@ pub(super) fn forward(code: &[Flat], n_regs: usize, layout: Layout) -> Func {
 /// tangent). Only on a function with no `if` arms (every `live` is `None`, as [`tangent`] and
 /// [`reverse`] leave a folded chunk), so the first occurrence dominates the repeat; the
 /// returned `prefix` counts what stays of the first `prefix` instructions.
-pub(super) fn dedup_calls(f: &Func, prefix: usize) -> (Func, usize) {
+///
+/// Instructions nothing reads go too: a reverse writes the adjoint of every operand, a literal's
+/// and a stopped value's as well, and a forward would keep the values those read ([`taped`]).
+pub(super) fn dedup_calls(mut f: Func, prefix: usize) -> (Func, usize) {
     if f.live.iter().any(Option::is_some) {
-        return (f.clone(), prefix);
+        return (f, prefix);
     }
-    let mut out = Func::new(f.n_args);
+    f.live = Vec::new();
+    let mut used = vec![false; f.insts.len()];
+    for (i, inst) in f.insts.iter().enumerate().rev() {
+        // No kernel stores a literal's adjoint (argument 6).
+        used[i] |= matches!(inst, Inst::HostArg(_) | Inst::Host(_))
+            || matches!(inst, Inst::Store { arg, .. } if *arg != 6);
+        if used[i] {
+            let (ops, k) = operands(inst);
+            ops[..k].iter().for_each(|&x| used[x as usize] = true);
+        }
+    }
     let mut map: Vec<V> = Vec::with_capacity(f.insts.len());
-    let mut seen: std::collections::HashMap<V, Vec<(Shim1, V)>> = Default::default();
-    let mut kept_prefix = 0;
-    for (i, &inst) in f.insts.iter().enumerate() {
-        let m = |x: V| map[x as usize];
-        let inst = match inst {
-            Inst::Load { .. } | Inst::Const(_) | Inst::Host(_) | Inst::HostOut(_) => inst,
-            Inst::Add(x, y) => Inst::Add(m(x), m(y)),
-            Inst::Sub(x, y) => Inst::Sub(m(x), m(y)),
-            Inst::Mul(x, y) => Inst::Mul(m(x), m(y)),
-            Inst::Div(x, y) => Inst::Div(m(x), m(y)),
-            Inst::Neg(x) => Inst::Neg(m(x)),
-            Inst::Abs(x) => Inst::Abs(m(x)),
-            Inst::Floor(x) => Inst::Floor(m(x)),
-            Inst::Ceil(x) => Inst::Ceil(m(x)),
-            Inst::Call1(s, x) => Inst::Call1(s, m(x)),
-            Inst::Powf(x, y) => Inst::Powf(m(x), m(y)),
-            Inst::Gamma { kind, i, j, a, x } => Inst::Gamma { kind, i, j, a: m(a), x: m(x) },
-            Inst::Cmp(c, x, y) => Inst::Cmp(c, m(x), m(y)),
-            Inst::And(x, y) => Inst::And(m(x), m(y)),
-            Inst::Or(x, y) => Inst::Or(m(x), m(y)),
-            Inst::Select(c, x, y) => Inst::Select(m(c), m(x), m(y)),
-            Inst::StopGrad(x) => Inst::StopGrad(m(x)),
-            Inst::HostArg(x) => Inst::HostArg(m(x)),
-            Inst::Store { arg, off, v } => Inst::Store { arg, off, v: m(v) },
-        };
+    let mut seen: std::collections::HashMap<(Shim1, V), V, super::kernel_jit::FxBuild> =
+        Default::default();
+    let (mut n, mut kept_prefix) = (0, 0);
+    for i in 0..f.insts.len() {
+        if !used[i] {
+            map.push(V::MAX);
+            continue;
+        }
+        let inst = remap(f.insts[i], |x| map[x as usize]);
         if let Inst::Call1(s, x) = inst {
-            let at = seen.entry(x).or_default();
-            if let Some(&(_, v)) = at.iter().find(|(t, _)| *t == s) {
+            let v = *seen.entry((s, x)).or_insert(n as V);
+            if v != n as V {
                 map.push(v);
                 continue;
             }
-            at.push((s, out.insts.len() as V));
         }
-        map.push(out.push(inst));
+        map.push(n as V);
+        f.insts[n] = inst;
+        n += 1;
         if i < prefix {
             kept_prefix += 1;
         }
     }
-    (out, kept_prefix)
+    f.insts.truncate(n);
+    (f, kept_prefix)
 }
 
 /// `ln x` of a power's base for the exponent's derivative, and whether it applies (`x > 0`).
@@ -1359,6 +1549,14 @@ fn pow_ln_base(b: &mut Func, x: V) -> (V, V) {
 /// passes the adjoint to the operand it chose; an instruction emitted in an `if` arm
 /// contributes its local derivatives only where that arm is live ([`Func::live`]).
 pub(super) fn reverse(fwd: &Func) -> Func {
+    reverse_maps(fwd).0
+}
+
+/// An adjoint: its value, and whether it is that value's negative.
+type Signed = (V, bool);
+
+/// [`reverse`], with where each forward instruction and its adjoint are in it.
+fn reverse_maps(fwd: &Func) -> (Func, Vec<V>, Vec<Option<Signed>>) {
     let n = fwd.n_args;
     let mut b = Func::new(2 * n);
     // The forward instructions, unchanged (a store has no value and is dropped).
@@ -1393,11 +1591,25 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         };
         map[i] = b.push(m);
     }
-    // Adjoints, indexed by forward instruction.
-    let mut adj: Vec<Option<V>> = vec![None; fwd.insts.len()];
-    // The condition the instruction being differentiated is live under, in `b`.
-    let mut live: Option<V> = None;
-    fn acc(b: &mut Func, adj: &mut [Option<V>], live: Option<V>, x: V, d: V, negate: bool) {
+    // Adjoints, indexed by forward instruction: a value and whether the adjoint is its negative.
+    // The rules below are linear in the adjoint, so its sign passes through them, and rounding is
+    // the same for both signs: `x + (−y)` is `x − y`, `(−x)/y` is `−(x/y)`.
+    let mut adj: Vec<Option<(V, bool)>> = vec![None; fwd.insts.len()];
+    // The condition the instruction being differentiated is live under, in `b`, and the sign of
+    // its adjoint.
+    let mut live: (Option<V>, bool) = (None, false);
+    fn add(b: &mut Func, sum: Option<(V, bool)>, (d, neg): (V, bool)) -> (V, bool) {
+        match sum {
+            None => (d, neg),
+            Some((s, n)) if n == neg => (b.push(Inst::Add(s, d)), n),
+            Some((s, false)) => (b.push(Inst::Sub(s, d)), false),
+            Some((s, true)) => (b.push(Inst::Sub(d, s)), false),
+        }
+    }
+    fn acc(
+        b: &mut Func, adj: &mut [Option<(V, bool)>], (live, neg): (Option<V>, bool), x: V, d: V,
+        negate: bool,
+    ) {
         // A dead arm's derivative is an exact zero, whatever its values were.
         let d = match live {
             Some(c) => {
@@ -1407,12 +1619,7 @@ pub(super) fn reverse(fwd: &Func) -> Func {
             None => d,
         };
         let slot = &mut adj[x as usize];
-        *slot = Some(match (*slot, negate) {
-            (None, false) => d,
-            (None, true) => b.push(Inst::Neg(d)),
-            (Some(s), false) => b.push(Inst::Add(s, d)),
-            (Some(s), true) => b.push(Inst::Sub(s, d)),
-        });
+        *slot = Some(add(b, *slot, (d, negate != neg)));
     }
     let mut stores: Vec<_> = last_store.into_iter().collect();
     stores.sort_unstable_by_key(|&((a, o), _)| (a, o));
@@ -1420,14 +1627,14 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         let seed = b.push(Inst::Load { arg: n + arg, off });
         acc(&mut b, &mut adj, live, v, seed, false);
     }
-    let mut loads: Vec<((u8, u32), V)> = Vec::new();
+    let mut loads: Vec<((u8, u32), (V, bool))> = Vec::new();
     for i in (0..fwd.insts.len()).rev() {
-        let Some(g) = adj[i] else { continue };
+        let Some((g, neg)) = adj[i] else { continue };
         let fw = |x: V| map[x as usize];
-        live = fwd.live.get(i).copied().flatten().map(fw);
+        live = (fwd.live.get(i).copied().flatten().map(fw), neg);
         match fwd.insts[i] {
             // A load is never emitted in an arm (the prologue loads every input).
-            Inst::Load { arg, off } => loads.push(((arg, off), g)),
+            Inst::Load { arg, off } => loads.push(((arg, off), (g, neg))),
             Inst::Const(_) | Inst::Store { .. } | Inst::Cmp(..) | Inst::And(..) | Inst::Or(..) => {}
             // A host call's outputs are constants of the computation, as is a stopped value.
             Inst::HostArg(_) | Inst::Host(_) | Inst::HostOut(_) | Inst::StopGrad(_) => {}
@@ -1565,17 +1772,17 @@ pub(super) fn reverse(fwd: &Func) -> Func {
         }
     }
     // One read-modify-write per input location, however many loads read it.
-    let mut by_loc: std::collections::BTreeMap<(u8, u32), V> = Default::default();
+    let mut by_loc: std::collections::BTreeMap<(u8, u32), (V, bool)> = Default::default();
     for (loc, g) in loads {
-        let e = by_loc.entry(loc).or_insert(V::MAX);
-        *e = if *e == V::MAX { g } else { b.push(Inst::Add(*e, g)) };
+        let sum = add(&mut b, by_loc.get(&loc).copied(), g);
+        by_loc.insert(loc, sum);
     }
     for ((arg, off), g) in by_loc {
         let old = b.push(Inst::Load { arg: n + arg, off });
-        let s = b.push(Inst::Add(old, g));
+        let (s, _) = add(&mut b, Some((old, false)), g);
         b.push(Inst::Store { arg: n + arg, off, v: s });
     }
-    b
+    (b, map, adj)
 }
 
 /// Forward-mode tangents of a [`Func`] of `n` arguments in `k` directions: a function of
@@ -1589,38 +1796,44 @@ pub(super) fn reverse(fwd: &Func) -> Func {
 /// arm needs no mask here — its value is only read through the [`Inst::Select`] that chose
 /// it, and the select picks the taken arm's tangent.
 ///
+/// `zero`: the tangent loads known to be zeros (argument and offset, as above). They emit nothing
+/// either, by the rules a fold of the result applies (`0·x = 0`, `x + 0 = x`).
+///
 /// Also returns how many of its instructions come from `f`'s first `prefix`: the tangent of a
 /// prefix that reads none of `f`'s later arguments reads none of their tangents either, so a
 /// reverse's forward recomputation stays a prefix of its forward over reverse (#2980) — run
 /// once and shared by every seed (`prefix` 0: none).
-pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
-    type Tan = Option<Vec<V>>;
+pub(super) fn tangent(
+    f: &Func, k: usize, prefix: usize, zero: impl Fn(u8, u32) -> bool,
+) -> (Func, usize) {
+    // Per direction; `None` for a zero, and for the whole when every direction is.
+    type Tan = Option<Vec<Option<V>>>;
+    let some = |t: Vec<Option<V>>| t.iter().any(Option::is_some).then_some(t);
     // `Σ ± scale·tangent`, sparse: `None` when every term is.
     fn lin(b: &mut Func, k: usize, terms: &[(&Tan, Option<V>, bool)]) -> Tan {
         let live: Vec<_> = terms.iter().filter(|t| t.0.is_some()).collect();
         if live.is_empty() {
             return None;
         }
-        Some(
-            (0..k)
-                .map(|j| {
-                    let mut acc: Option<V> = None;
-                    for &&(tv, scale, neg) in &live {
-                        let mut d = tv.as_ref().expect("filtered")[j];
-                        if let Some(s) = scale {
-                            d = b.push(Inst::Mul(d, s));
-                        }
-                        acc = Some(match (acc, neg) {
-                            (None, false) => d,
-                            (None, true) => b.push(Inst::Neg(d)),
-                            (Some(a), false) => b.push(Inst::Add(a, d)),
-                            (Some(a), true) => b.push(Inst::Sub(a, d)),
-                        });
+        let t: Vec<_> = (0..k)
+            .map(|j| {
+                let mut acc: Option<V> = None;
+                for &&(tv, scale, neg) in &live {
+                    let Some(mut d) = tv.as_ref().expect("filtered")[j] else { continue };
+                    if let Some(s) = scale {
+                        d = b.push(Inst::Mul(d, s));
                     }
-                    acc.expect("non-empty")
-                })
-                .collect(),
-        )
+                    acc = Some(match (acc, neg) {
+                        (None, false) => d,
+                        (None, true) => b.push(Inst::Neg(d)),
+                        (Some(a), false) => b.push(Inst::Add(a, d)),
+                        (Some(a), true) => b.push(Inst::Sub(a, d)),
+                    });
+                }
+                acc
+            })
+            .collect();
+        t.iter().any(Option::is_some).then_some(t)
     }
     let n = f.n_args;
     let mut b = Func::new(2 * n);
@@ -1628,7 +1841,7 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
     let mut tan: Vec<Tan> = vec![None; f.insts.len()];
     let mut emitted = 0;
     for (i, inst) in f.insts.iter().enumerate() {
-        b.cur = f.live[i].map(|c| map[c as usize]);
+        b.cur = f.live.get(i).copied().flatten().map(|c| map[c as usize]);
         let fw = |x: V| map[x as usize];
         // The value: the instruction, remapped (a store is emitted after its tangents).
         let m = match *inst {
@@ -1666,15 +1879,16 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
             lin(b, k, &[(t(x), Some(p), neg)])
         };
         let new: Tan = match *inst {
-            Inst::Load { arg, off } => Some(
-                (0..k)
-                    .map(|j| b.push(Inst::Load { arg: n + arg, off: off * k as u32 + j as u32 }))
+            Inst::Load { arg, off } => some(
+                (0..k as u32)
+                    .map(|j| (n + arg, off * k as u32 + j))
+                    .map(|(arg, off)| (!zero(arg, off)).then(|| b.push(Inst::Load { arg, off })))
                     .collect(),
             ),
             Inst::Store { arg, off, v } => {
                 let z = b.k(0.0);
                 for j in 0..k {
-                    let d = t(v).as_ref().map_or(z, |tv| tv[j]);
+                    let d = t(v).as_ref().and_then(|tv| tv[j]).unwrap_or(z);
                     b.push(Inst::Store { arg: n + arg, off: off * k as u32 + j as u32, v: d });
                 }
                 b.push(Inst::Store { arg, off, v: fw(v) });
@@ -1757,12 +1971,13 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
             Inst::Powf(..) | Inst::Gamma { .. } => None,
             Inst::Select(c, x, y) if t(x).is_some() || t(y).is_some() => {
                 let z = b.k(0.0);
-                Some(
+                some(
                     (0..k)
                         .map(|j| {
-                            let a = t(x).as_ref().map_or(z, |v| v[j]);
-                            let e = t(y).as_ref().map_or(z, |v| v[j]);
-                            b.push(Inst::Select(fw(c), a, e))
+                            let of = |x: V| t(x).as_ref().and_then(|v| v[j]);
+                            let (a, e) = (of(x), of(y));
+                            a.or(e)?;
+                            Some(b.push(Inst::Select(fw(c), a.unwrap_or(z), e.unwrap_or(z))))
                         })
                         .collect(),
                 )
@@ -1778,6 +1993,416 @@ pub(super) fn tangent(f: &Func, k: usize, prefix: usize) -> (Func, usize) {
     (b, emitted)
 }
 
+/// What a number's tangents take of an operand's: `±1`, `±v` times, or where a condition is as given.
+#[derive(Clone, Copy)]
+enum Slope {
+    One(bool),
+    Of(V, bool),
+    Where(V, bool),
+}
+
+/// How [`Lower`] made a number of its operands, their lanes with it: what every order of its
+/// derivatives follows from.
+enum Rel {
+    /// Input `i` of the program.
+    Input(usize),
+    Sum(Vec<(Lanes, Slope)>),
+    Mul(Lanes, Lanes),
+    /// `a/b`, and `1/b`.
+    Div(Lanes, Lanes, V),
+    /// `φ(a)`: `φ′`, and `φ″` where the layout has it.
+    Of(Lanes, V, Option<V>),
+    /// `f(a, x)`: its partials, `[i][j]` the `i`-th in `a` and `j`-th in `x`.
+    OfTwo(Lanes, Lanes, [[Inst; 3]; 3]),
+}
+
+struct Relation {
+    out: Lanes,
+    rel: Rel,
+    /// As [`Func::live`].
+    live: Option<V>,
+}
+
+/// The slopes of an instruction, value `r`, in its operands.
+fn slopes(b: &mut Func, inst: Inst, r: V) -> Vec<(V, Slope)> {
+    use Slope::{Of, One, Where};
+    let call = |b: &mut Func, s: Shim1, x: V, neg: bool| {
+        let d = b.push(Inst::Call1(s, x));
+        vec![(x, Of(d, neg))]
+    };
+    match inst {
+        Inst::Add(x, y) => vec![(x, One(false)), (y, One(false))],
+        Inst::Sub(x, y) => vec![(x, One(false)), (y, One(true))],
+        Inst::Neg(x) => vec![(x, One(true))],
+        Inst::Mul(x, y) => vec![(x, Of(y, false)), (y, Of(x, false))],
+        Inst::Div(x, y) => {
+            let one = b.k(1.0);
+            let ib = b.push(Inst::Div(one, y));
+            let q = b.push(Inst::Mul(r, ib));
+            vec![(x, Of(ib, false)), (y, Of(q, true))]
+        }
+        Inst::Select(c, x, y) => vec![(x, Where(c, true)), (y, Where(c, false))],
+        Inst::Call1(Shim1::Exp, x) => vec![(x, Of(r, false))],
+        Inst::Call1(Shim1::Ln, x) => {
+            let one = b.k(1.0);
+            let d = b.push(Inst::Div(one, x));
+            vec![(x, Of(d, false))]
+        }
+        Inst::Call1(Shim1::Sqrt, x) => {
+            let half = b.k(0.5);
+            let d = b.push(Inst::Div(half, r));
+            vec![(x, Of(d, false))]
+        }
+        Inst::Call1(Shim1::Cos, x) => call(b, Shim1::Sin, x, true),
+        Inst::Call1(Shim1::Sin, x) => call(b, Shim1::Cos, x, false),
+        Inst::Call1(Shim1::NegSin, x) => call(b, Shim1::Cos, x, true),
+        Inst::Call1(Shim1::LnGamma, x) => call(b, Shim1::Digamma, x, false),
+        Inst::Call1(Shim1::Digamma, x) => call(b, Shim1::Trigamma, x, false),
+        Inst::Call1(Shim1::Trigamma, x) => call(b, Shim1::Tetragamma, x, false),
+        Inst::Call1(Shim1::Tetragamma, x) => call(b, Shim1::Pentagamma, x, false),
+        Inst::Call1(Shim1::ExpRel(k), x) => call(b, Shim1::ExpRel(k.saturating_add(1)), x, false),
+        Inst::Call1(Shim1::Jet(g, k), x) => call(b, Shim1::Jet(g, k.saturating_add(1)), x, false),
+        Inst::Call1(Shim1::Round, _) => vec![],
+        Inst::Call1(_, x) => call(b, Shim1::Nan, x, false),
+        // An exponent [`Lower::pow`] differentiates in is a product of logarithms by then.
+        Inst::Powf(x, y) => {
+            let d = b.powf_base_slope(x, y);
+            vec![(x, Of(d, false))]
+        }
+        _ => vec![],
+    }
+}
+
+/// The derivative of `root`, a function of `x` made after it, in `x`. Only of the numbers `root`
+/// is made of: between the two there may be a whole program that reads `x` too.
+fn derivative(b: &mut Func, root: V, x: V) -> Option<V> {
+    let mut of: std::collections::BTreeSet<V> = Default::default();
+    let mut next = vec![root];
+    while let Some(i) = next.pop() {
+        if i > x && of.insert(i) {
+            let (ops, k) = operands(&b.insts[i as usize]);
+            next.extend_from_slice(&ops[..k]);
+        }
+    }
+    let mut d: std::collections::BTreeMap<V, V> = Default::default();
+    d.insert(x, b.k(1.0));
+    for i in of {
+        let inst = b.insts[i as usize];
+        let (ops, k) = operands(&inst);
+        if !ops[..k].iter().any(|o| d.contains_key(o)) {
+            continue;
+        }
+        let mut sum = None;
+        for (o, s) in slopes(b, inst, i) {
+            if let Some(&t) = d.get(&o) {
+                let t = along(b, (t, false), s);
+                add_to(b, &mut sum, t);
+            }
+        }
+        if let Some((v, neg)) = sum {
+            d.insert(i, if neg { b.push(Inst::Neg(v)) } else { v });
+        }
+    }
+    d.get(&root).copied()
+}
+
+fn add_to(b: &mut Func, to: &mut Option<Signed>, (d, neg): Signed) {
+    *to = Some(match *to {
+        None => (d, neg),
+        Some((s, n)) if n == neg => (b.push(Inst::Add(s, d)), n),
+        Some((s, false)) => (b.push(Inst::Sub(s, d)), false),
+        Some((s, true)) => (b.push(Inst::Sub(d, s)), false),
+    });
+}
+
+fn along(b: &mut Func, (x, n): Signed, s: Slope) -> Signed {
+    match s {
+        Slope::One(m) => (x, n != m),
+        Slope::Of(y, m) => (b.push(Inst::Mul(x, y)), n != m),
+        Slope::Where(c, yes) => {
+            let z = b.k(0.0);
+            let (p, q) = if yes { (x, z) } else { (z, x) };
+            (b.push(Inst::Select(c, p, q)), n)
+        }
+    }
+}
+
+/// A number whose tangents a pair reads: by its place among the distinct sets of first-order lanes. Numbers
+/// that differ by a constant are one.
+type Node = usize;
+
+/// The pairs of a pair pass: `Σ c·(u_a·v_b + u_b·v_a)` over nodes `u`, `v`.
+#[derive(Default)]
+struct Pairs {
+    c: std::collections::BTreeMap<(Node, Node), Signed>,
+}
+
+impl Pairs {
+    fn add(&mut self, b: &mut Func, u: Node, v: Node, c: Signed) {
+        let key = (u.max(v), u.min(v));
+        let mut to = self.c.remove(&key);
+        add_to(b, &mut to, c);
+        self.c.insert(key, to.expect("added"));
+    }
+    /// The pairs of `u`, taken out: each its other node and number.
+    fn of(&mut self, u: Node) -> Vec<(Node, Signed)> {
+        let has = |k: &(Node, Node)| k.0 == u || k.1 == u;
+        let keys: Vec<_> = self.c.keys().copied().filter(has).collect();
+        keys.into_iter()
+            .map(|k| (if k.0 == u { k.1 } else { k.0 }, self.c.remove(&k).expect("a key")))
+            .collect()
+    }
+}
+
+/// The reverse of the program `code` over the values with the sums `Σ_j ȳ_j·∂²y_j/∂a∂b` over its
+/// results `y`, along every pair of the first-order `layout`'s directions.
+///
+/// The discrete solve is a program of sums, products and functions of one or two numbers. Its
+/// second derivative along `a` and `b`, contracted with the adjoints, is a sum over the products
+/// and functions alone: `z = u·v` adds `z̄·(u_a·v_b + u_b·v_a)`, `z = φ(u)` adds `z̄·φ″·u_a·u_b`, and
+/// `z = u/v` is `z·v = u`. The adjoints are the values', no tangent of an adjoint is formed, and of
+/// the tangents only those a pair names.
+///
+/// A pair is moved to where it is cheap: `z_a` is a combination of its operands' tangents, so a
+/// pair of `z` is one of each operand, and every pair that depends on one input which varies ends
+/// there. (`own`: an input that does not, the call's own.) A number two such inputs meet in stays.
+///
+/// The sums go into the lower triangle, row by row, in the results' adjoints from entry `out` on.
+/// `skip`: the inputs whose adjoints are not asked for. `known`: the loads that are constants.
+pub(super) fn pairs_reverse(
+    code: &[Flat], n_regs: usize, layout: Layout, known: &dyn Fn(u8, u32) -> Option<f64>,
+    own: impl Fn(usize) -> bool, skip: impl Fn(usize) -> bool, out: usize,
+) -> Func {
+    let n = layout.n as usize;
+    let mut p = Func::new(4);
+    let mut l = Lower::new(&mut p, layout, n_regs);
+    l.rels = Some(Vec::new());
+    for (at, i) in code.iter().enumerate() {
+        l.flat(at, i, [0, 1, 2, 3]);
+    }
+    l.reach(code.len());
+    let rels = l.rels.take().expect("set");
+    // The numbers with every tangent a pair can read, then the reverse of the values over them.
+    let w = layout.lanes() as u32;
+    let mut f1 = p.clone();
+    for i in &mut f1.insts {
+        if matches!(*i, Inst::Store { off, .. } if off % w != 0) {
+            *i = Inst::Const(0);
+        }
+    }
+    let (g, _, adj) = reverse_maps(&f1);
+    let mut b = Func::new(8);
+    b.insts.extend(p.insts.iter().map(|&i| match i {
+        Inst::Store { .. } => Inst::Const(0),
+        i => i,
+    }));
+    let mut gm: Vec<V> = Vec::with_capacity(g.insts.len());
+    for &i in &g.insts {
+        gm.push(b.push(match remap(i, |x| gm[x as usize]) {
+            Inst::Store { arg: 4, off, v } if skip((off / w) as usize) => {
+                Inst::Store { arg: 6, off, v }
+            }
+            i => i,
+        }));
+    }
+    // Which values are no constant zero.
+    let mut live = vec![true; p.insts.len()];
+    for (i, inst) in p.insts.iter().enumerate() {
+        let l = |x: V| live[x as usize];
+        live[i] = match *inst {
+            Inst::Const(c) => f64::from_bits(c) != 0.0,
+            Inst::Load { arg, off } => known(arg, off) != Some(0.0),
+            Inst::Mul(x, y) => l(x) && l(y),
+            Inst::Div(x, _) | Inst::Neg(x) => l(x),
+            Inst::Add(x, y) | Inst::Sub(x, y) | Inst::Select(_, x, y) => l(x) || l(y),
+            _ => true,
+        };
+    }
+    let mut ids: std::collections::HashMap<Lanes, usize, super::kernel_jit::FxBuild> =
+        Default::default();
+    let mut nodes: Vec<Lanes> = Vec::new();
+    let mut id = |x: &[V]| {
+        *ids.entry(x[1..=n].to_vec()).or_insert_with(|| {
+            nodes.push(x.to_vec());
+            nodes.len() - 1
+        })
+    };
+    // Each relation's result and operands as nodes, and the one varying node a number's tangents
+    // are a multiple of (besides the call's own).
+    let mut on: Vec<Option<usize>> = Vec::new();
+    let mut made: Vec<(usize, Vec<usize>)> = Vec::with_capacity(rels.len());
+    for r in &rels {
+        let ops: Vec<usize> = match &r.rel {
+            Rel::Input(_) => vec![],
+            Rel::Sum(t) => t.iter().map(|(x, _)| id(x)).collect(),
+            Rel::Mul(x, y) | Rel::Div(x, y, _) | Rel::OfTwo(x, y, _) => vec![id(x), id(y)],
+            Rel::Of(x, ..) => vec![id(x)],
+        };
+        let z = id(&r.out);
+        // A number no relation makes is what it is: a node, unless it has no tangents.
+        let top = ops.iter().chain([&z]).max().map_or(0, |m| m + 1);
+        for k in on.len()..top {
+            on.push(Some(k));
+        }
+        made.push((z, ops));
+    }
+    let tangents = |k: usize| nodes[k][1..].iter().any(|&v| live[v as usize]);
+    (0..nodes.len()).filter(|&k| !tangents(k)).for_each(|k| on[k] = None);
+    for (r, (z, ops)) in rels.iter().zip(&made) {
+        if !tangents(*z) {
+            continue;
+        }
+        let mut of = ops.iter().filter_map(|&o| on[o]);
+        let one = of.next();
+        on[*z] = match r.rel {
+            Rel::Input(i) => (!own(i)).then_some(*z),
+            _ if of.any(|o| Some(o) != one) => Some(*z),
+            _ => one,
+        };
+    }
+    // The pairs, from the last relation to the first.
+    let mut pairs = Pairs::default();
+    for (r, (z, ops)) in rels.iter().zip(&made).rev() {
+        if !tangents(*z) || matches!(r.rel, Rel::Input(_)) {
+            continue;
+        }
+        let bar = adj[r.out[0] as usize].map(|(a, neg)| (gm[a as usize], neg));
+        let mut seeds: Vec<(Node, Node, Signed)> = Vec::new();
+        let b = &mut b;
+        let of = |v: V| Slope::Of(v, false);
+        if let Some(w) = bar {
+            match &r.rel {
+                Rel::Input(_) | Rel::Sum(_) => {}
+                Rel::Mul(..) => seeds.push((ops[0], ops[1], w)),
+                Rel::Div(_, _, ib) => seeds.push((*z, ops[1], along(b, w, Slope::Of(*ib, true)))),
+                Rel::Of(x, h1, h2) => {
+                    if let Some(h2) = h2.or_else(|| derivative(b, *h1, x[0])) {
+                        let c = along(b, w, of(h2));
+                        let half = b.k(0.5);
+                        seeds.push((ops[0], ops[0], along(b, c, of(half))));
+                    }
+                }
+                Rel::OfTwo(_, _, part) => {
+                    for (p, q, (i, j)) in [(0, 0, (2, 0)), (0, 1, (1, 1)), (1, 1, (0, 2))] {
+                        let c = b.push(part[i][j]);
+                        let mut c = along(b, w, of(c));
+                        if p == q {
+                            let half = b.k(0.5);
+                            c = along(b, c, of(half));
+                        }
+                        seeds.push((ops[p], ops[q], c));
+                    }
+                }
+            }
+        }
+        // A dead arm's derivatives are zeros, whatever its values were.
+        let masked = |b: &mut Func, (v, neg): Signed| match r.live {
+            Some(live) => {
+                let zero = b.k(0.0);
+                (b.push(Inst::Select(live, v, zero)), neg)
+            }
+            None => (v, neg),
+        };
+        for (u, v, c) in seeds {
+            if tangents(u) && tangents(v) {
+                let c = masked(b, c);
+                pairs.add(b, u, v, c);
+            }
+        }
+        if on[*z] == Some(*z) {
+            continue;
+        }
+        // Its own pairs, on its operands.
+        let moved = pairs.of(*z);
+        if moved.is_empty() {
+            continue;
+        }
+        let mut to: Vec<(Node, Slope)> = match &r.rel {
+            Rel::Input(_) => vec![],
+            Rel::Sum(t) => ops.iter().zip(t).map(|(&o, &(_, s))| (o, s)).collect(),
+            Rel::Mul(x, y) => vec![(ops[0], of(y[0])), (ops[1], of(x[0]))],
+            Rel::Div(_, _, ib) => {
+                let q = b.push(Inst::Mul(r.out[0], *ib));
+                vec![(ops[0], of(*ib)), (ops[1], Slope::Of(q, true))]
+            }
+            Rel::Of(_, h1, _) => vec![(ops[0], of(*h1))],
+            Rel::OfTwo(_, _, part) => {
+                let (fx, fy) = (b.push(part[1][0]), b.push(part[0][1]));
+                vec![(ops[0], of(fx)), (ops[1], of(fy))]
+            }
+        };
+        to.retain(|&(o, _)| tangents(o));
+        for (j, c) in moved {
+            for (at, &(x, s)) in to.iter().enumerate() {
+                let cx = along(b, c, s);
+                if j != *z {
+                    let cx = masked(b, cx);
+                    pairs.add(b, x, j, cx);
+                    continue;
+                }
+                // A square is one of the sum: each term's, and twice each two terms'.
+                for (at2, &(y, t)) in to.iter().enumerate().skip(at) {
+                    let mut cxy = along(b, cx, t);
+                    if at2 > at {
+                        cxy.0 = b.push(Inst::Add(cxy.0, cxy.0));
+                    }
+                    let cxy = masked(b, cxy);
+                    pairs.add(b, x, y, cxy);
+                }
+            }
+        }
+    }
+    let lane = |k: Node, a: usize| {
+        let v = nodes[k][1 + a];
+        live[v as usize].then_some(v)
+    };
+    // The sums around the nodes most pairs share: `h_ab += u_a·g_b + u_b·g_a`, `g = Σ_v c·v`.
+    let mut tri: Vec<Option<Signed>> = vec![None; n * (n + 1) / 2];
+    while !pairs.c.is_empty() {
+        let mut deg: std::collections::BTreeMap<Node, usize> = Default::default();
+        for &(u, v) in pairs.c.keys() {
+            *deg.entry(u).or_default() += 1;
+            *deg.entry(v).or_default() += 1;
+        }
+        let (&u, _) = deg.iter().max_by_key(|&(&u, &d)| (d, u)).expect("a pair");
+        let around = pairs.of(u);
+        let square = around.iter().all(|&(v, _)| v == u);
+        let mut sums: Vec<Option<Signed>> = vec![None; n];
+        for (v, c) in around {
+            for (a, s) in sums.iter_mut().enumerate() {
+                if let Some(t) = lane(v, a) {
+                    let d = along(&mut b, c, Slope::Of(t, false));
+                    add_to(&mut b, s, d);
+                }
+            }
+        }
+        for a in 0..n {
+            for c in 0..=a {
+                let mut h = None;
+                for (x, y) in [(a, c), (c, a)].into_iter().take(if square { 1 } else { 2 }) {
+                    if let (Some(t), Some(s)) = (lane(u, x), sums[y]) {
+                        let d = along(&mut b, s, Slope::Of(t, false));
+                        add_to(&mut b, &mut h, d);
+                    }
+                }
+                if let Some(mut h) = h {
+                    if square {
+                        h.0 = b.push(Inst::Add(h.0, h.0));
+                    }
+                    add_to(&mut b, &mut tri[a * (a + 1) / 2 + c], h);
+                }
+            }
+        }
+    }
+    for (t, h) in tri.into_iter().enumerate().filter_map(|(t, h)| Some((t, h?))) {
+        let off = out as u32 * w + t as u32;
+        let mut s = Some((b.push(Inst::Load { arg: 7, off }), false));
+        add_to(&mut b, &mut s, h);
+        b.push(Inst::Store { arg: 7, off, v: s.expect("set").0 });
+    }
+    b
+}
+
 /// An instruction's value operands, as a list (tests).
 #[cfg(test)]
 pub(super) fn value_operands(inst: &Inst) -> Vec<V> {
@@ -1786,7 +2411,7 @@ pub(super) fn value_operands(inst: &Inst) -> Vec<V> {
 }
 
 /// An instruction's value operands.
-fn operands(inst: &Inst) -> ([V; 3], usize) {
+pub(super) fn operands(inst: &Inst) -> ([V; 3], usize) {
     match *inst {
         Inst::Load { .. } | Inst::Const(_) | Inst::Host(_) | Inst::HostOut(_) => ([0; 3], 0),
         Inst::Neg(x)
@@ -1835,14 +2460,14 @@ fn remap(inst: Inst, m: impl Fn(V) -> V) -> Inst {
     }
 }
 
-/// `g` with every instruction that reads no per-seed argument (`per_seed(arg)`) first, in
+/// `g` with every instruction that reads no per-seed argument (`per_seed` of a load or store) first, in
 /// order, then the rest: the prefix a multi-seed call runs once, and the suffix it runs per
 /// seed. Exact: a shared instruction never reads a per-seed one, so every value keeps its
 /// operands before it; a host call's arguments, call and outputs are tied by order rather than
 /// by operand, so a call any of whose arguments is per seed moves whole. The result carries no
 /// dead-arm conditions: they mask a reverse transform's derivatives, and these functions are
 /// only run, never transformed again.
-fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
+fn split_per_seed(g: Func, per_seed: impl Fn(Inst) -> bool) -> (Func, usize) {
     let mut dep = vec![false; g.insts.len()];
     let mut call_dep = false;
     let mut after_host = false;
@@ -1850,8 +2475,8 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
         let (ops, k) = operands(inst);
         let reads = ops[..k].iter().any(|&x| dep[x as usize]);
         dep[i] = match *inst {
-            Inst::Load { arg, .. } => per_seed(arg),
-            Inst::Store { arg, .. } => reads || per_seed(arg),
+            Inst::Load { .. } => per_seed(*inst),
+            Inst::Store { .. } => reads || per_seed(*inst),
             Inst::HostArg(_) => {
                 if after_host {
                     call_dep = false;
@@ -1878,17 +2503,327 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
         }
     }
     let mut out = Func::new(g.n_args);
+    out.insts.reserve_exact(g.insts.len());
     let mut map = vec![V::MAX; g.insts.len()];
     for pass in [false, true] {
         for (i, &inst) in g.insts.iter().enumerate() {
             if dep[i] == pass {
-                map[i] = out.push(remap(inst, |x| map[x as usize]));
+                map[i] = out.insts.len() as V;
+                out.insts.push(remap(inst, |x| map[x as usize]));
             }
         }
     }
-    out.live = vec![None; out.insts.len()];
     let prefix = dep.iter().filter(|d| !**d).count();
     (out, prefix)
+}
+
+/// Two reverses of one chunk as one function: `a` on the call's adjoint buffer, `b` on a second
+/// one, reached through the second half of a doubled slot table (`up`: the table's first half,
+/// in lanes; [`super::kernel_jit`]). An instruction of either that repeats an earlier one is that
+/// one, so the forward both recompute is there once. `pa` and `pb` count their leading forward
+/// instructions; the returned count is the joined forward's.
+pub(super) fn join_reverses(a: &Func, pa: usize, b: &Func, pb: usize, up: u32) -> (Func, usize) {
+    let mut out = Func::new(a.n_args);
+    let mut seen = std::collections::HashMap::<Inst, V, super::kernel_jit::FxBuild>::default();
+    let mut maps = [vec![V::MAX; a.insts.len()], vec![V::MAX; b.insts.len()]];
+    let mut prefix = 0;
+    for (f, range) in [(0, 0..pa), (1, 0..pb), (0, pa..a.insts.len()), (1, pb..b.insts.len())] {
+        if f == 0 && range.start == pa && pa > 0 {
+            prefix = out.insts.len();
+        }
+        for i in range {
+            let inst = remap([a, b][f].insts[i], |x| maps[f][x as usize]);
+            let inst = match inst {
+                Inst::Load { arg, off } if arg >= 4 && f == 1 => Inst::Load { arg, off: off + up },
+                Inst::Store { arg, off, v } if f == 1 => Inst::Store { arg, off: off + up, v },
+                // Commutative to the bit.
+                Inst::Add(x, y) => Inst::Add(x.min(y), x.max(y)),
+                Inst::Mul(x, y) => Inst::Mul(x.min(y), x.max(y)),
+                i => i,
+            };
+            // A store writes, an adjoint's load reads what one may have written, and a host
+            // call has a state; every other instruction is a function of its operands.
+            let pure = !matches!(
+                inst,
+                Inst::Store { .. }
+                    | Inst::Load { arg: 4.., .. }
+                    | Inst::HostArg(_)
+                    | Inst::Host(_)
+                    | Inst::HostOut(_)
+            );
+            let v = match seen.get(&inst).filter(|_| pure) {
+                Some(&v) => v,
+                None => {
+                    let v = out.push(inst);
+                    if pure {
+                        seen.insert(inst, v);
+                    }
+                    v
+                }
+            };
+            maps[f][i] = v;
+        }
+    }
+    (out, prefix)
+}
+
+/// Whether a multi-seed kernel's load or store is of a seed's own buffer.
+fn of_seed(i: Inst) -> bool {
+    matches!(i, Inst::Load { arg, .. } | Inst::Store { arg, .. }
+        if matches!(arg, 4 | 7) || arg & !1 == TAPE_SEED)
+}
+
+/// The arguments a taped forward ([`taped`]) keeps its values in. [`TAPE`] is a buffer of its own:
+/// the forward's `adj` and the reverse's `base`. A rows kernel has neither to spare, so it keeps
+/// what its seeds share just below `base` and each seed's own just below that seed's block
+/// (negative offsets, the kernel's lengths known when it is built). The odd code after each is
+/// the same place, holding at an even offset two values the reverse's vector operations read
+/// together.
+pub(super) const TAPE: u8 = 8;
+const TAPE_SHARED: u8 = 10;
+const TAPE_SEED: u8 = 12;
+
+/// Whether a tape argument's buffer is the adjoint one; `None` for any other argument.
+pub(super) fn tape_in_adj(arg: u8, store: bool) -> Option<bool> {
+    match arg & !1 {
+        TAPE => Some(store),
+        TAPE_SHARED => Some(false),
+        TAPE_SEED => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a tape argument holds pairs.
+pub(super) fn tape_pair(arg: u8) -> bool {
+    arg > TAPE && arg % 2 == 1
+}
+
+/// A reverse that reads a tape: its instructions that read no adjoint first (`prefix` of them),
+/// over slots of `lanes` lanes.
+pub(super) struct Reader {
+    g: Func,
+    prefix: usize,
+    lanes: u32,
+}
+
+impl Reader {
+    /// `rows`: a rows reverse ([`tangent_reverse_rows`]), whose adjoints are the offsets from
+    /// there on of the arguments its values are in.
+    pub(super) fn new(g: Func, lanes: usize, rows: Option<usize>) -> Self {
+        let g = super::kernel_jit::settled(g, 0).0;
+        let (g, prefix) = split_per_seed(g, |i| match i {
+            Inst::Load { arg, off } => match rows {
+                Some(from) => matches!(arg, 0 | 4) && off as usize >= from,
+                None => arg >= 4,
+            },
+            _ => true,
+        });
+        Reader { g, prefix, lanes: lanes as u32 }
+    }
+}
+
+/// A forward and its reverses that share one evaluation ([`taped`]), each with the count of its
+/// leading instructions a call's seeds share.
+pub(super) struct Taped {
+    pub fwd: (Func, usize),
+    /// Per reader; `None` where it reads what the forward does not keep.
+    pub rev: Vec<Option<(Func, usize)>>,
+    /// The doubles one call keeps: its own, and per seed of a rows call.
+    pub len: [usize; 2],
+}
+
+/// The reverses `readers` of `f` cut where their forward ends: `f` (over `lanes` lanes a
+/// slot) with every forward value the adjoints read stored to the tape, and the adjoints alone,
+/// those values loaded back: a step's reverse is `X̄ᵢ = f_x(Xᵢ)ᵀ k̄ᵢ` at the forward's own stage
+/// values, so nothing of the forward is evaluated a second time. A constant, a literal and a
+/// condition are made again instead of kept.
+///
+/// The tape holds what any of the first `keep` `readers` reads, so one forward serves them all:
+/// the narrower sweeps of a wide layout, whose lanes are the leading ones of its slots, as well.
+/// `rows`: `f` is a rows forward ([`tangent_rows`]) and its one reader a rows reverse.
+pub(super) fn taped(f: Func, lanes: usize, readers: Vec<Reader>, keep: usize, rows: bool) -> Taped {
+    let f = super::kernel_jit::settled(f, 0).0;
+    let lanes = lanes as u32;
+    // The keeping readers' forwards, then `f`, then a further reader's: a value more than one
+    // holds is there once. A host call is its arguments' values, and is made again where an
+    // output of it is first read after another call.
+    let mut fwd = Func::new(f.n_args);
+    let mut seen =
+        std::collections::HashMap::<(Inst, usize), V, super::kernel_jit::FxBuild>::default();
+    let mut calls: Vec<(Vec<V>, Inst)> = Vec::new();
+    let mut last = usize::MAX;
+    let mut stores = Vec::new();
+    let mut number = |insts: &[Inst], lo: u32, fwd: &mut Func| {
+        let mut map = vec![V::MAX; insts.len()];
+        let (mut args, mut call) = (Vec::new(), 0);
+        for (i, &inst) in insts.iter().enumerate() {
+            let inst = match remap(inst, |x| map[x as usize]) {
+                store @ Inst::Store { .. } => {
+                    stores.push(store);
+                    continue;
+                }
+                Inst::HostArg(x) => {
+                    args.push(x);
+                    continue;
+                }
+                host @ Inst::Host(_) => {
+                    let c = (std::mem::take(&mut args), host);
+                    call = calls.iter().position(|x| *x == c).unwrap_or(calls.len());
+                    if call == calls.len() {
+                        calls.push(c);
+                    }
+                    continue;
+                }
+                Inst::Load { arg, off } if lo != lanes => {
+                    Inst::Load { arg, off: off / lo * lanes + off % lo }
+                }
+                // A literal has no tangent.
+                Inst::Load { arg: 6, .. } => Inst::Const(0),
+                // Commutative to the bit.
+                Inst::Add(x, y) => Inst::Add(x.min(y), x.max(y)),
+                Inst::Mul(x, y) => Inst::Mul(x.min(y), x.max(y)),
+                i => i,
+            };
+            let of = if matches!(inst, Inst::HostOut(_)) { call } else { 0 };
+            map[i] = *seen.entry((inst, of)).or_insert_with(|| {
+                if matches!(inst, Inst::HostOut(_)) && last != call {
+                    let (args, host) = &calls[call];
+                    args.iter().for_each(|&x| {
+                        fwd.push(Inst::HostArg(x));
+                    });
+                    fwd.push(*host);
+                    last = call;
+                }
+                fwd.push(inst)
+            });
+        }
+        map
+    };
+    let mut maps: Vec<Vec<V>> = Vec::new();
+    for (j, r) in readers.iter().enumerate() {
+        if j == keep {
+            number(&f.insts, lanes, &mut fwd);
+        }
+        maps.push(number(&r.g.insts[..r.prefix], r.lanes, &mut fwd));
+    }
+    if readers.len() == keep {
+        number(&f.insts, lanes, &mut fwd);
+    }
+    drop((seen, f));
+    let n = fwd.insts.len();
+    // Which values are conditions, and which are a seed's own.
+    let (mut cond, mut own) = (vec![false; n], vec![false; n]);
+    let (mut arg_own, mut call_own) = (false, false);
+    for (i, inst) in fwd.insts.iter().enumerate() {
+        cond[i] = match *inst {
+            Inst::Cmp(..) | Inst::And(..) | Inst::Or(..) => true,
+            Inst::Select(_, a, _) | Inst::StopGrad(a) => cond[a as usize],
+            _ => false,
+        };
+        let (ops, k) = operands(inst);
+        own[i] = matches!(*inst, Inst::Load { arg: 4, .. })
+            || ops[..k].iter().any(|&o| own[o as usize])
+            || (call_own && matches!(*inst, Inst::HostOut(_)));
+        match *inst {
+            Inst::HostArg(_) => arg_own |= own[i],
+            Inst::Host(_) => call_own = std::mem::take(&mut arg_own),
+            _ => {}
+        }
+    }
+    let again =
+        |i: usize| cond[i] || matches!(fwd.insts[i], Inst::Const(_) | Inst::Load { arg: 2, .. });
+    // The forward values a reverse's adjoints read, through the ones made again.
+    let reads = |r: &Reader, map: &[V]| {
+        let mut need = vec![false; n];
+        for inst in &r.g.insts[r.prefix..] {
+            let (ops, k) = operands(inst);
+            for &o in ops[..k].iter().filter(|&&o| (o as usize) < r.prefix) {
+                need[map[o as usize] as usize] = true;
+            }
+        }
+        for i in (0..n).rev().filter(|&i| again(i)) {
+            if need[i] {
+                let (ops, k) = operands(&fwd.insts[i]);
+                ops[..k].iter().for_each(|&o| need[o as usize] = true);
+            }
+        }
+        need
+    };
+    let mut kept = vec![false; n];
+    for (r, map) in readers[..keep].iter().zip(&maps) {
+        reads(r, map).iter().zip(&mut kept).for_each(|(&x, k)| *k |= x);
+    }
+    let code = |i: usize| match (rows, own[i]) {
+        (false, _) => TAPE,
+        (true, false) => TAPE_SHARED,
+        (true, true) => TAPE_SEED,
+    };
+    let mut at: Vec<Option<(u8, u32)>> = vec![None; n];
+    let mut len = [0u32; 2];
+    let of = |i: usize| usize::from(rows && own[i]);
+    // The pairs the first reader's vector operations take.
+    let pairs = super::kernel_jit::simd::pairs(&readers[0].g, readers[0].lanes as usize, true, 0);
+    for &[a, b] in pairs.iter().flat_map(|(_, members)| members) {
+        if a.max(b) as usize >= readers[0].prefix {
+            continue;
+        }
+        let (a, b) = (maps[0][a as usize] as usize, maps[0][b as usize] as usize);
+        let free = |i: usize| kept[i] && !again(i) && at[i].is_none();
+        if a != b && of(a) == of(b) && free(a) && free(b) {
+            let l = &mut len[of(a)];
+            at[a] = Some((code(a) + 1, *l));
+            at[b] = Some((code(b) + 1, *l + 1));
+            *l += 2;
+        }
+    }
+    for i in (0..n).filter(|&i| kept[i] && !again(i)) {
+        at[i].get_or_insert_with(|| {
+            len[of(i)] += 1;
+            (code(i), len[of(i)] - 1)
+        });
+    }
+    if rows {
+        // Below their buffers, a pair still at an even offset.
+        len = len.map(|l| l.next_multiple_of(2));
+        for (i, a) in at.iter_mut().enumerate() {
+            if let Some((_, off)) = a {
+                *off = off.wrapping_sub(len[of(i)]);
+            }
+        }
+    }
+    let reverse = |r: &Reader, of: &[V]| {
+        let need = reads(r, of);
+        let mut rev = Func::new(r.g.n_args);
+        let mut back = vec![V::MAX; n];
+        for i in (0..n).filter(|&i| need[i]) {
+            back[i] = rev.push(match fwd.insts[i] {
+                Inst::Load { arg: 2, off } => Inst::Load { arg: 2, off: off / lanes * r.lanes },
+                inst if again(i) => remap(inst, |x| back[x as usize]),
+                _ => {
+                    let (arg, off) = at[i]?;
+                    Inst::Load { arg, off }
+                }
+            });
+        }
+        let shared = rev.insts.len();
+        let mut map: Vec<V> =
+            of.iter().map(|&v| back.get(v as usize).copied().unwrap_or(V::MAX)).collect();
+        for &inst in &r.g.insts[r.prefix..] {
+            map.push(rev.push(remap(inst, |x| map[x as usize])));
+        }
+        Some(if rows { split_per_seed(rev, of_seed) } else { (rev, shared) })
+    };
+    let rev = readers.into_iter().zip(&maps).map(|(r, of)| reverse(&r, of)).collect();
+    for (i, a) in at.iter().enumerate() {
+        if let Some((arg, off)) = *a {
+            stores.push(Inst::Store { arg, off, v: i as V });
+        }
+    }
+    for s in stores {
+        fwd.push(s);
+    }
+    let fwd = if rows { split_per_seed(fwd, of_seed) } else { (fwd, 0) };
+    Taped { fwd, rev, len: len.map(|l| l as usize) }
 }
 
 /// The forward `f` differentiated along one direction, laid out for a multi-seed call
@@ -1898,14 +2833,17 @@ fn split_per_seed(g: &Func, per_seed: impl Fn(u8) -> bool) -> (Func, usize) {
 /// primal, its stores included — run once per call; the rest once per seed, each seed's
 /// tangents in its own buffer.
 pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
-    let (g, _) = tangent(f, 1, 0);
+    let (g, _) = tangent(f, 1, 0, |_, _| false);
     let n = f.n_args;
     // The literals' tangents (argument `n + 2`) are zeros, so reading them reads no tangent.
-    Some(split_per_seed(&g, |a| a >= n && a != n + 2))
+    Some(split_per_seed(
+        g,
+        |i| matches!(i, Inst::Load { arg, .. } | Inst::Store { arg, .. } if arg >= n && arg != n + 2),
+    ))
 }
 
-/// The reverse of the forward `f` differentiated along one direction, for a multi-seed call
-/// whose adjoint seed every seed shares (#2980): `tangent(reverse(f), 1)`, its arguments
+/// The reverse `rev` of the forward `f` differentiated along one direction, for a multi-seed call
+/// whose adjoint seed every seed shares (#2980): `tangent(rev, 1)`, its arguments
 /// placed on a doubled slot table — the call's entries, then the same entries a plan's slot
 /// count on — so the shared buffer is `[values | adjoints]` and each seed's
 /// `[values' tangents | adjoints' tangents]`, through the arguments a kernel already binds
@@ -1915,7 +2853,7 @@ pub(super) fn tangent_rows(f: &Func) -> Option<(Func, usize)> {
 /// function, its prefix, and the entry count `k` the table's second half starts at: a caller
 /// builds the doubled table from the first `k` entries ([`super::kernel_jit`]).
 pub(super) fn tangent_reverse_rows(
-    f: &Func, n_in: usize, l: usize,
+    f: &Func, rev: Func, n_in: usize, l: usize,
 ) -> Option<(Func, usize, usize)> {
     let n = f.n_args;
     if n != 4 {
@@ -1930,15 +2868,16 @@ pub(super) fn tangent_reverse_rows(
         })
         .max()
         .unwrap_or(0);
-    let (g, _) = tangent(&reverse(f), 1, 0);
+    let (mut g, _) = tangent(&rev, 1, 0, |_, _| false);
+    g.n_args = n;
+    g.live = Vec::new();
     // Entry `e`'s copy in the table's second half.
     let k = (n_in + n_out) as u32;
     let up = |off: u32| off + k * l as u32;
-    let mut h = Func::new(n);
-    for &inst in &g.insts {
-        let inst = match inst {
+    for inst in &mut g.insts {
+        *inst = match *inst {
             // Values: the primal (inputs 0, outputs 3, literals 2) unchanged.
-            Inst::Load { arg: 0 | 2, .. } => inst,
+            Inst::Load { arg: 0 | 2, .. } => continue,
             // Adjoints: the shared buffer's second half.
             Inst::Load { arg: 4, off } => Inst::Load { arg: 0, off: up(off) },
             Inst::Load { arg: 7, off } => Inst::Load { arg: 0, off: up(off) + (n_in * l) as u32 },
@@ -1960,12 +2899,10 @@ pub(super) fn tangent_reverse_rows(
                 Inst::Const(0f64.to_bits())
             }
             Inst::Load { .. } | Inst::Store { .. } => return None,
-            i => i,
+            _ => continue,
         };
-        h.insts.push(inst);
-        h.live.push(None);
     }
-    let (g, prefix) = split_per_seed(&h, |a| a == 4 || a == 7);
+    let (g, prefix) = split_per_seed(g, of_seed);
     Some((g, prefix, n_in + n_out))
 }
 
@@ -1975,15 +2912,15 @@ pub(super) fn tangent_reverse_rows(
 /// `i·l(1+k) + l + lane·k + j` (`Layout::tan`). Argument 2 (the literals, indexed by slot
 /// alone) has no tangents: their loads are zeros.
 pub(super) fn tangent_packed(f: &Func, k: usize, l: usize, seed_tangents: bool) -> Func {
-    tangent_packed_prefix(f, k, l, seed_tangents, 0).0
+    tangent_packed_prefix(f, k, l, seed_tangents, 0, |_, _| false).0
 }
 
 /// [`tangent_packed`] with [`tangent`]'s count of the instructions `f`'s first `prefix` became
-/// (packing moves locations, never instructions).
+/// (packing moves locations, never instructions) and its `zero`, of packed locations.
 pub(super) fn tangent_packed_prefix(
     f: &Func, k: usize, l: usize, seed_tangents: bool, prefix: usize,
+    zero: impl Fn(u8, u32) -> bool,
 ) -> (Func, usize) {
-    let (t, emitted) = tangent(f, k, prefix);
     let n = f.n_args;
     let wl = (l * (1 + k)) as u32;
     let (l32, k32) = (l as u32, k as u32);
@@ -1997,27 +2934,22 @@ pub(super) fn tangent_packed_prefix(
             (arg - n, i * wl + l32 + lane * k32 + j)
         }
     };
-    let mut out = Func::new(n);
-    out.insts = t
-        .insts
-        .iter()
-        .map(|inst| match *inst {
-            Inst::Load { arg, off } if arg == n + 2 && !seed_tangents => {
-                let _ = off;
-                Inst::Const(0f64.to_bits())
+    let (mut out, emitted) = tangent(f, k, prefix, |arg, off| {
+        let (arg, off) = place(arg, off);
+        zero(arg, off)
+    });
+    out.n_args = n;
+    for inst in &mut out.insts {
+        match inst {
+            Inst::Load { arg, .. } if *arg == n + 2 && !seed_tangents => {
+                *inst = Inst::Const(0f64.to_bits());
             }
-            Inst::Load { arg, off } => {
-                let (arg, off) = place(arg, off);
-                Inst::Load { arg, off }
+            Inst::Load { arg, off } | Inst::Store { arg, off, .. } => {
+                (*arg, *off) = place(*arg, *off);
             }
-            Inst::Store { arg, off, v } => {
-                let (arg, off) = place(arg, off);
-                Inst::Store { arg, off, v }
-            }
-            i => i,
-        })
-        .collect();
-    out.live = t.live.clone();
+            _ => {}
+        }
+    }
     (out, emitted)
 }
 

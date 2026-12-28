@@ -62,6 +62,19 @@
 //! -24.8866 and the `maxiter = 3` gap 16.40, so the two tests assert bands (±0.5 and ±0.2) that hold on
 //! both. A macOS intersection is still to be measured.
 //!
+//! **#3701: the tests assert the trap, not its digits.** The path to the trapped point follows the
+//! rounding of the first gradient: with `TVVMAX`'s start moved by at most 2e-15 relative, 8 fits each
+//! before and after #3701 put the probe's cold objective at -25.0 to -25.3, one of each 8 outside
+//! that (-27.2 before, -19.1 after), and the evaluation-27 objective with it. Every one of the 16
+//! trapped, restarted and ended at -43.186. So the tests bound how far the trapped point is from
+//! what the cold solve or the restart reaches, which no rounding closes, and quote no digits of it.
+//!
+//! **#3702: the two Tier-2 tests start at `TVV = 10.8`.** The inner search on the exact expected
+//! Hessian goes from the fixture's own start straight to -43.186, untrapped. Starts moved in one
+//! typical value by 0.5 to 2 still trap it (5 of 24), and from 10.8 (0.72 of the fixture's) and
+//! 10.65 it traps at both budgets with one subject: cold -26.1 against best-seen -11.7 at 33
+//! evaluations, -26.3 against -11.6 at `maxiter = 3`. The numbers above are the old start's.
+//!
 //! **#2549: the two Tier-2 tests run with the warm-start predictor off.** #2549 starts every
 //! FOCE(I) inner solve at the mode predicted for the new point,
 //! `η̂ + (dη̂/dx)·Δx`, so a subject's start tracks the branch its mode is on instead of the
@@ -84,6 +97,11 @@
 //! same commit. Linux stays the reference for the bands; if a future re-pick is needed,
 //! intersect the trapping draws on both platforms rather than taking a Linux-only one.
 //!
+//! **#3735: one or two subjects.** With the start value of a search taken from its gradient pass and a
+//! more accurate `exp` the path at `maxiter = 3` ends with two subjects in their higher modes (cold
+//! -25.97 against best-seen -11.71, a gap of 14.3), where it was one (14.7). Which of them are there
+//! after three iterations is the path's; the test asks for the gap and for the warning.
+//!
 //! The unit tests in `outer_optimizer_tests.rs` own the gate itself
 //! (`cold_solve_beats_best_seen`, the restart resolver's tie rule, the message); this
 //! file pins what a fit publishes.
@@ -101,18 +119,20 @@ static PREDICTOR_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// [`fit_fixture`] with the EBE warm-start predictor switched off (`predicted = false`) or
 /// on, holding [`PREDICTOR_ENV`] for the fit.
 fn fit_fixture_with(data: &str, outer_maxiter: Option<usize>, predicted: bool) -> FitResult {
+    // Where the unpredicted fits trap (#3702, module docs).
+    let tvv = (!predicted).then_some(10.8);
     let _env = PREDICTOR_ENV.lock().unwrap_or_else(|e| e.into_inner());
     if predicted {
         std::env::remove_var("FERX_EBE_PREDICTOR");
     } else {
         std::env::set_var("FERX_EBE_PREDICTOR", "0");
     }
-    let result = fit_fixture(data, outer_maxiter);
+    let result = fit_fixture(data, outer_maxiter, tvv);
     std::env::remove_var("FERX_EBE_PREDICTOR");
     result
 }
 
-fn fit_fixture(data: &str, outer_maxiter: Option<usize>) -> FitResult {
+fn fit_fixture(data: &str, outer_maxiter: Option<usize>, tvv: Option<f64>) -> FitResult {
     let text = std::fs::read_to_string(MODEL).expect("fixture model must exist");
     let parsed = parse_full_model(&text).expect("fixture model must parse");
     let population = read_nonmem_csv(Path::new(data), None, None).expect("fixture data must load");
@@ -121,8 +141,12 @@ fn fit_fixture(data: &str, outer_maxiter: Option<usize>) -> FitResult {
     if let Some(m) = outer_maxiter {
         opts.outer_maxiter = m;
     }
-    fit(&parsed.model, &population, &parsed.model.default_params, &opts)
-        .expect("the fixture fit returns a result")
+    let mut start = parsed.model.default_params.clone();
+    if let Some(v) = tvv {
+        assert_eq!(start.theta_names[2], "TVV");
+        start.theta[2] = v;
+    }
+    fit(&parsed.model, &population, &start, &opts).expect("the fixture fit returns a result")
 }
 
 /// The OFV a `W_EBE_START_DEPENDENT` basin-shift message quotes as the cold re-solve:
@@ -137,9 +161,9 @@ fn quoted_pair(message: &str) -> (f64, f64) {
 }
 
 /// The restart path. The trapped leg is stopped by the mid-leg basin probe after 33
-/// evaluations, at a point whose cold re-solve scores -25.1802, below what the optimizer saw
+/// evaluations, at a point whose cold re-solve scores -26.11, below what the optimizer saw
 /// there; the run is restarted from it — its first inner solve is cold — and converges at
-/// -43.1858, 17.99 below the trapped leg's cold objective, with no gap left for the end-of-leg
+/// -43.1858, 17.1 below the trapped leg's cold objective, with no gap left for the end-of-leg
 /// check to find.
 #[test]
 fn a_trapped_fit_is_restarted_to_the_lower_objective() {
@@ -159,9 +183,8 @@ fn a_trapped_fit_is_restarted_to_the_lower_objective() {
             )
         });
     assert_eq!(notice.category, WarningCode::OptimizerHealth);
-    // The trapped basin, not a digit string: the cold objective moves in its sixth decimal
-    // with any rounding-level change to the gradient (-25.18 here, -24.89 on CI), while the basin it
-    // identifies sits 17.99 above the optimum (-43.1858) — over 30× the band.
+    // How far the trapped leg's cold objective is above the optimum, not its digits (#3701, module
+    // docs): 17.1 at -26.1.
     let cold = notice
         .message
         .split("cold OFV = ")
@@ -170,15 +193,16 @@ fn a_trapped_fit_is_restarted_to_the_lower_objective() {
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or_else(|| panic!("the notice quotes the cold objective: {}", notice.message));
     assert!(
-        (cold + 25.1).abs() < 0.5,
-        "the notice names the trapped leg's cold objective (≈ -25.1, ±0.5): {}",
+        cold - result.ofv > 10.0,
+        "the restart leaves the trapped point far behind (got {}): {}",
+        result.ofv,
         notice.message
     );
 
     assert!(
         result.ofv < -43.0,
         "expected the restart to reach the optimum (-43.1858); the trapped leg's cold \
-         objective is ≈ -25.180. Got {}",
+         objective is ≈ -26.1. Got {}",
         result.ofv
     );
     assert!(result.converged, "the restarted leg converged on its own terms");
@@ -215,8 +239,8 @@ fn a_basin_shift_with_no_budget_left_is_not_reported_converged() {
         warning.message
     );
     assert!(
-        warning.message.contains("1 subject's EBEs"),
-        "one subject is trapped on this fixture: {}",
+        ["1 subject's EBEs", "2 subjects' EBEs"].iter().any(|n| warning.message.contains(n)),
+        "one or two subjects are trapped on this fixture: {}",
         warning.message
     );
     let (cold, best) = quoted_pair(&warning.message);
@@ -226,11 +250,9 @@ fn a_basin_shift_with_no_budget_left_is_not_reported_converged() {
         result.ofv
     );
     assert!(
-        // Measured 16.3189 (best-seen -8.8642, cold -25.1831); a band, since the digits follow the
-        // CPU's libm: 16.37 with AVX2/FMA masked, 16.40 on CI's runners (best-seen -8.9538,
-        // cold -25.3486).
-        (best - cold - 16.35).abs() < 0.2,
-        "measured gap ≈ 16.35 (best-seen ≈ -8.9, cold ≈ -25.3): got {best} vs {cold}"
+        // Measured 14.7 (best-seen -11.63, cold -26.34): the path's digits (module docs). A fit that is not trapped has no gap.
+        best - cold > 10.0,
+        "the surviving gap is the trapped mode's: got {best} vs {cold}"
     );
     assert!(!result.converged, "a fit optimized under trapped EBEs must not report converged");
 }

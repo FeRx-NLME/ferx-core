@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use std::collections::HashMap;
 
@@ -972,34 +973,26 @@ impl DoseAttr {
     /// ODE-only) and on the compartment existing. `alag` and `lagtime` both map
     /// to [`DoseAttr::Lag`], matching the existing bare `alag`/`lagtime` aliases.
     pub fn from_indexed_name(name: &str) -> Option<(DoseAttr, usize)> {
-        // The prefixes are mutually exclusive — no name starts with two of them,
-        // and none is a prefix of another (`lagtime`/`alag`/`f`/`d`/`r` all differ
-        // in their first byte except the two lag aliases, which are disjoint) — so
-        // the iteration order does not affect the result.
-        for (prefix, attr) in [
-            ("lagtime", DoseAttr::Lag),
-            ("alag", DoseAttr::Lag),
-            ("f", DoseAttr::F),
-            ("d", DoseAttr::Duration),
-            ("r", DoseAttr::Rate),
-        ] {
-            let Some(head) = name.get(..prefix.len()) else {
-                continue;
-            };
-            if head.eq_ignore_ascii_case(prefix) {
-                let suffix = &name[prefix.len()..];
-                // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
-                // (non-numeric or empty suffixes) are not attributes.
-                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(cmt) = suffix.parse::<usize>() {
-                        if cmt >= 1 {
-                            return Some((attr, cmt));
-                        }
-                    }
-                }
-            }
+        // The prefixes differ in their first byte, so it picks the one to test (this runs over
+        // every parameter name at every prediction, through `has_lagtime`).
+        let (prefix, attr) = match name.as_bytes().first()?.to_ascii_lowercase() {
+            b'l' => ("lagtime", DoseAttr::Lag),
+            b'a' => ("alag", DoseAttr::Lag),
+            b'f' => ("f", DoseAttr::F),
+            b'd' => ("d", DoseAttr::Duration),
+            b'r' => ("r", DoseAttr::Rate),
+            _ => return None,
+        };
+        let suffix = name
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &name[prefix.len()..])?;
+        // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
+        // (non-numeric or empty suffixes) are not attributes.
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        None
+        suffix.parse().ok().filter(|&cmt| cmt >= 1).map(|cmt| (attr, cmt))
     }
 }
 
@@ -3038,7 +3031,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = chol[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -3122,7 +3115,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = l[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -4264,7 +4257,7 @@ impl RuvMagnitude {
     /// The per-sigma programs endpoint `key` reads: its own when the block has an
     /// entry for it, else the single-endpoint tables.
     fn fns_for_key(&self, key: usize) -> (&[Option<RuvMagFn>], &[Option<PredMagnitude>]) {
-        match self.per_endpoint.get(&key) {
+        match by_cmt(&self.per_endpoint, key) {
             Some(ep) => (&ep.per_sigma, &ep.per_sigma_pred),
             None => (&self.per_sigma, &self.per_sigma_pred),
         }
@@ -4647,6 +4640,12 @@ impl AnalyticReadout {
     }
 }
 
+/// The entry of `cmt` in a map keyed by compartment or endpoint. A model has a handful, read for
+/// every observation of every evaluation: passing over them costs less than hashing the key.
+pub(crate) fn by_cmt<V>(map: &HashMap<usize, V>, cmt: usize) -> Option<&V> {
+    map.iter().find(|&(&k, _)| k == cmt).map(|(_, v)| v)
+}
+
 /// How the structural model's raw output is mapped to the observed `DV`.
 ///
 /// Set by the `[scaling]` block in `.ferx` model files. The convention is
@@ -4725,7 +4724,7 @@ impl ScalingSpec {
             Self::None => return 1.0,
             Self::ScalarScale(k) => *k,
             Self::ExpressionScale { scale_fn, .. } => scale_fn(theta, eta, covariates, pk),
-            Self::PerCmt(map) => match map.get(&cmt) {
+            Self::PerCmt(map) => match by_cmt(map, cmt) {
                 // Nested PerCmt is rejected at parse time; a hand-constructed CompiledModel
                 // that bypasses validation lands here and gets NaN (loud failure → NaN OFV)
                 // rather than 1.0, which would silently mis-scale a release-build fit (PR #85).
@@ -5883,6 +5882,8 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
+    pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
     /// expressions at parse time. Length ≤ n_eta (only ETAs whose expression was
     /// classified are present). Forwarded into `FitResult`.
@@ -7011,6 +7012,48 @@ impl CompiledModel {
         self.routes_lag_slot() || self.has_indexed_dose_attr(DoseAttr::Lag, None)
     }
 
+    /// Whether a random effect moves a dose time of `subject`: an absorption lag (a route's
+    /// included), a zero-order window, or an infusion's end (a modeled duration or rate, or the
+    /// bioavailability of a given rate). The prediction has a kink where such a time crosses an
+    /// observation, so the subject's objective has one in `η`.
+    pub fn random_effect_moves_a_dose_time(&self, subject: &Subject) -> bool {
+        let reads = |slot: usize| {
+            self.eta_params.iter().any(|&i| self.pk_indices.get(i).copied().unwrap_or(i) == slot)
+        };
+        let infused =
+            subject.doses.iter().any(|d| d.rate > 0.0 || !matches!(d.rate_mode, RateMode::Fixed));
+        // By name: on an analytical model `D{n}` has no slot of its own.
+        let named = self.eta_params.iter().any(|&i| {
+            match DoseAttr::from_indexed_name(&self.indiv_param_names[i]) {
+                Some((DoseAttr::Lag, _)) => true,
+                Some(_) => infused,
+                None => false,
+            }
+        });
+        named
+            || (self.routes_lag_slot() && reads(PK_IDX_LAGTIME))
+            || (infused && self.routes_slot(PK_IDX_F) && reads(PK_IDX_F))
+            || self.ode_spec.as_ref().is_some_and(|o| {
+                o.input_rate.iter().any(|f| {
+                    let window = matches!(f.kind, crate::pk::absorption::InputRateKind::ZeroOrder);
+                    f.lag_slot.is_some_and(reads)
+                        || (window && f.arg_slots.iter().any(|&s| reads(s)))
+                })
+            })
+    }
+
+    /// Whether a random effect reaches an `[odes]` condition, directly or through a state: the
+    /// prediction has a kink where the switch crosses an observation, or, without a state or
+    /// clock in the condition, where the random effect flips it.
+    pub fn random_effect_moves_an_ode_switch(&self) -> bool {
+        let program = self.ode_spec.as_ref().and_then(|o| o.rhs_program.as_ref());
+        program.is_some_and(|p| {
+            p.condition_params()
+                .iter()
+                .any(|c| self.eta_params.iter().any(|&i| self.indiv_param_names[i] == *c))
+        })
+    }
+
     /// [`Self::has_lagtime`], or a per-route `lag=` that `SS=1` doses into a pure zero-order
     /// compartment carry as their own lag once lowered to infusions (#2786). Only the sites
     /// that read a *lowered* dose's lag ask this; everywhere else a route lag stays on the
@@ -7378,7 +7421,7 @@ impl CompiledModel {
     pub fn residual_var_scale(&self, eta: &[f64]) -> f64 {
         match self.residual_error_eta {
             Some(k) => match eta.get(k) {
-                Some(&e) => (2.0 * e).exp(),
+                Some(&e) => (2.0 * e).pexp(),
                 None => 1.0,
             },
             None => 1.0,
@@ -8460,7 +8503,7 @@ pub enum WarningCode {
     /// eval-1 optimizer `Failure` (#826).
     FlatParameter,
     /// An ODE-solver diagnostic from the post-fit pass (#1080 Part B): steps clamped at the
-    /// minimum step size (a stability-limited, freeze-padded segment), a stiff escalation the
+    /// minimum step size (a stability-limited segment), a segment that stopped short, a stiff escalation the
     /// `auto` guard discarded, or a segment cut short by `ode_stiff_abort_after`. Distinct
     /// from the optimizer codes — it says the *integration* under the final estimates was not
     /// clean, whatever the optimizer made of it.
@@ -8851,6 +8894,10 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // placed with the other token arm, ahead of the prose ones — the message names
         // methods and quotes counters, and "did not converge" style prose could plausibly be
         // added to it later without anyone remembering this chain exists.
+        (WarningSeverity::Warning, WarningCode::OdeSolver)
+    } else if lower.contains("w_ode_solve_unfinished") {
+        // Solves that stopped short, during the fit and at its estimates. Its own token, ahead
+        // of the prose arms: the message says "objective" and "final estimates".
         (WarningSeverity::Warning, WarningCode::OdeSolver)
     } else if lower.contains("w_fd_jacobian_not_tightened") {
         // #2701: a finite-difference `H` at the final estimates ran at the fit's tolerance
@@ -10644,8 +10691,10 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
-    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`. Where the user did not set the key, `fit()` starts from `1e-8` with
+    /// `laplace` in the method chain (#3757), and scales either down when the observations or
+    /// doses are smaller than 1 (#2960). A caller who assigns exactly `1e-6` has set it only if
+    /// `user_set_keys` names it. See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight
@@ -10669,9 +10718,9 @@ pub struct FitOptions {
     ///
     /// A clamp means the step failed its error test and was accepted anyway because `dt`
     /// could not shrink further, i.e. the segment is stability-limited rather than
-    /// accuracy-limited. Setting a budget bounds what such a segment costs; the tail it
-    /// did not integrate is freeze-padded with the last state, so this is a
-    /// cost/accuracy trade, not a free win — the fit's ODE-solver warning reports how
+    /// accuracy-limited. Setting a budget bounds what such a segment costs; the output
+    /// times it did not reach are `NaN`, so the parameter point is rejected: a trade, not a
+    /// free win — the fit's ODE-solver warning reports how
     /// many segments were cut short. Prefer `ode_method = auto` (the default) or a named
     /// stiff method first; reach for this when a fit is grinding and you want it to say
     /// so quickly. Copied onto `OdeSpec::solver_opts` via
@@ -12024,8 +12073,9 @@ impl<'de> serde::Deserialize<'de> for InnerKick {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InnerOptimizer {
-    /// Dense BFGS below `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`,
-    /// L-BFGS at/above it. Nelder–Mead remains the on-failure fallback in every mode.
+    /// Dense BFGS, on the structured metric where the subject has exact gradients and no kink;
+    /// without that metric, L-BFGS at/above
+    /// `crate::estimation::inner_optimizer::INNER_LBFGS_MIN_DIM`. Nelder–Mead remains the on-failure fallback in every mode.
     #[default]
     Auto,
     /// Always dense BFGS, regardless of inner dimension.

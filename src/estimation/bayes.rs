@@ -20,6 +20,7 @@
 //!     matrix inversion ([`inverse_wishart_draw`], [`wishart_draw`]).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::bayes_mu_design::{within_bounds, DrawOutcome, MuDesign};
@@ -34,17 +35,17 @@ use crate::types::{
     BayesResult, CompiledModel, EstimationMethod, FitOptions, ModelParameters, OmegaMatrix,
     Population, SigmaVector, Subject, ThetaTransform,
 };
+use ferx_model::dist::{ChiSquared, Distribution, Gamma, StandardNormal};
 use nalgebra::{Cholesky, DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
-use rand_distr::{ChiSquared, Distribution, Gamma, StandardNormal};
 
 /// Draw from an inverse-gamma distribution `InvGamma(shape, scale)` with the
 /// standard (Wikipedia) parameterization: density `∝ x^(−shape−1) exp(−scale/x)`,
 /// mean `scale / (shape − 1)` for `shape > 1`.
 ///
 /// Uses the identity `X ~ Gamma(shape, rate = scale) ⟹ 1/X ~ InvGamma(shape, scale)`.
-/// `rand_distr::Gamma` is parameterized by (shape, *scale* = 1/rate), so we pass
+/// `ferx_model::dist::Gamma` is parameterized by (shape, *scale* = 1/rate), so we pass
 /// `1/scale` as the Gamma scale.
 ///
 /// Posterior use: for a Normal residual with `n` observations, scatter
@@ -191,7 +192,7 @@ fn adapt_scale(scale: f64, accepted: u64, proposed: u64, target: f64) -> f64 {
         return scale;
     }
     let rate = accepted as f64 / proposed as f64;
-    (scale * (rate - target).exp()).clamp(ETA_SCALE_MIN, ETA_SCALE_MAX)
+    (scale * (rate - target).pexp()).clamp(ETA_SCALE_MIN, ETA_SCALE_MAX)
 }
 
 /// Per-subject adaptive proposal of the Metropolis η kernel (#1626).
@@ -578,8 +579,8 @@ impl ThetaScale {
     fn to_u(self, theta: f64) -> f64 {
         match self {
             ThetaScale::Identity => theta,
-            ThetaScale::Log => theta.max(TINY).ln(),
-            ThetaScale::Logit => (theta / (1.0 - theta)).ln(),
+            ThetaScale::Log => theta.max(TINY).pln(),
+            ThetaScale::Logit => (theta / (1.0 - theta)).pln(),
         }
     }
 
@@ -588,9 +589,9 @@ impl ThetaScale {
     fn from_u(self, u: f64) -> f64 {
         match self {
             ThetaScale::Identity => u,
-            ThetaScale::Log => u.exp(),
+            ThetaScale::Log => u.pexp(),
             ThetaScale::Logit if u > LOGIT_DRAW_LIMIT => f64::INFINITY,
-            ThetaScale::Logit => 1.0 / (1.0 + (-u).exp()),
+            ThetaScale::Logit => 1.0 / (1.0 + (-u).pexp()),
         }
     }
 }
@@ -686,7 +687,7 @@ fn mh_steps_mixture(
         );
         // Symmetric proposal cancels; the marginal prior+likelihood difference is
         // the full acceptance criterion.
-        if rng.random::<f64>().ln() < nll - nll_prop {
+        if rng.random::<f64>().pln() < nll - nll_prop {
             eta.copy_from_slice(&eta_prop);
             nll = nll_prop;
             n_accepted += 1;
@@ -740,7 +741,7 @@ fn mh_kappa_steps_mixture(
         );
         // Symmetric proposal cancels; the marginal prior+likelihood difference is
         // the full acceptance criterion.
-        if rng.random::<f64>().ln() < nll - nll_prop {
+        if rng.random::<f64>().pln() < nll - nll_prop {
             nll = nll_prop;
             n_accepted += 1;
         } else {
@@ -1110,7 +1111,7 @@ pub fn run_bayes(
                 .iter()
                 .map(|c| match *c {
                     PopCoord::Theta { idx, scale } => scale.to_u(theta[idx]),
-                    PopCoord::Sigma { idx } => sigma[idx].max(TINY).ln(),
+                    PopCoord::Sigma { idx } => sigma[idx].max(TINY).pln(),
                 })
                 .collect()
         };
@@ -1728,7 +1729,7 @@ pub fn run_bayes(
                         PopCoord::Sigma { idx } => (idx, ThetaScale::Log, false),
                     };
                     let u_old =
-                        if is_theta { scale.to_u(theta[idx]) } else { sigma[idx].max(TINY).ln() };
+                        if is_theta { scale.to_u(theta[idx]) } else { sigma[idx].max(TINY).pln() };
                     let u_new = u_old + rw_scales[c] * rng.sample::<f64, _>(StandardNormal);
                     // A θ outside its declared bounds has zero posterior
                     // density: reject without evaluating (#1626).
@@ -1751,7 +1752,7 @@ pub fn run_bayes(
                     if is_theta {
                         theta[idx] = scale.from_u(u_new);
                     } else {
-                        sigma[idx] = u_new.exp();
+                        sigma[idx] = u_new.pexp();
                     }
                     let nll_prop: Vec<f64> = (0..n_subjects)
                         .map(|i| {
@@ -1773,7 +1774,7 @@ pub fn run_bayes(
                     let sum_prop: f64 = nll_prop.iter().sum();
                     let d_nlp = 0.5 * ((u_new - u0[c]).powi(2) - (u_old - u0[c]).powi(2)) * inv_var;
                     prop_pop[c] += 1;
-                    if rng.random::<f64>().ln() < (sum_cur - sum_prop) - d_nlp {
+                    if rng.random::<f64>().pln() < (sum_cur - sum_prop) - d_nlp {
                         nll = nll_prop;
                         acc_pop[c] += 1;
                     } else if is_theta {
@@ -1786,11 +1787,11 @@ pub fn run_bayes(
                 // (a′) θ–z shift moves for density ETAs (#1716), see `shift_pairs`.
                 for (p, &(k, t, c)) in shift_pairs.iter().enumerate() {
                     let delta = shift_scales[p] * rng.sample::<f64, _>(StandardNormal);
-                    let u_old = theta[t].max(TINY).ln();
+                    let u_old = theta[t].max(TINY).pln();
                     let u_new = u_old + delta;
                     shift_prop[p] += 1;
                     if !within_bounds(
-                        u_new.exp(),
+                        u_new.pexp(),
                         t,
                         &init_params.theta_lower,
                         &init_params.theta_upper,
@@ -1798,7 +1799,7 @@ pub fn run_bayes(
                         continue;
                     }
                     let old_theta = theta[t];
-                    theta[t] = u_new.exp();
+                    theta[t] = u_new.pexp();
                     for e in etas.iter_mut() {
                         e[k] -= delta;
                     }
@@ -1822,7 +1823,7 @@ pub fn run_bayes(
                     let sum_prop: f64 = nll_prop.iter().sum();
                     let d_nlp = 0.5 * ((u_new - u0[c]).powi(2) - (u_old - u0[c]).powi(2)) * inv_var;
                     if sum_prop.is_finite()
-                        && rng.random::<f64>().ln() < (sum_cur - sum_prop) - d_nlp
+                        && rng.random::<f64>().pln() < (sum_cur - sum_prop) - d_nlp
                     {
                         nll = nll_prop;
                         shift_acc[p] += 1;
@@ -1852,7 +1853,7 @@ pub fn run_bayes(
                     for (c, &up) in pop_coords.iter().zip(&u_prop) {
                         match *c {
                             PopCoord::Theta { idx, scale } => theta_prop[idx] = scale.from_u(up),
-                            PopCoord::Sigma { idx } => sigma_prop[idx] = up.exp(),
+                            PopCoord::Sigma { idx } => sigma_prop[idx] = up.pexp(),
                         }
                     }
                     let in_bounds = pop_coords.iter().all(|c| match *c {
@@ -1893,7 +1894,7 @@ pub fn run_bayes(
                             * inv_var;
                     }
                     joint_prop += 1;
-                    if in_bounds && rng.random::<f64>().ln() < (sum_cur - sum_prop) - d_nlp {
+                    if in_bounds && rng.random::<f64>().pln() < (sum_cur - sum_prop) - d_nlp {
                         theta = theta_prop;
                         sigma = sigma_prop;
                         nll = nll_prop;
@@ -1936,7 +1937,7 @@ pub fn run_bayes(
                 for g in 0..kdens_step.len() {
                     if kdens_prop[g] > 0 {
                         let r = kdens_acc[g] as f64 / kdens_prop[g] as f64;
-                        kdens_step[g] = (kdens_step[g] * (r - 0.44).exp()).clamp(1e-3, 10.0);
+                        kdens_step[g] = (kdens_step[g] * (r - 0.44).pexp()).clamp(1e-3, 10.0);
                         kdens_acc[g] = 0;
                         kdens_prop[g] = 0;
                     }
@@ -1944,7 +1945,7 @@ pub fn run_bayes(
                 for g in 0..dens_step.len() {
                     if dens_prop[g] > 0 {
                         let r = dens_acc[g] as f64 / dens_prop[g] as f64;
-                        dens_step[g] = (dens_step[g] * (r - 0.44).exp()).clamp(1e-3, 10.0);
+                        dens_step[g] = (dens_step[g] * (r - 0.44).pexp()).clamp(1e-3, 10.0);
                         dens_acc[g] = 0;
                         dens_prop[g] = 0;
                     }
@@ -1953,7 +1954,7 @@ pub fn run_bayes(
                 for p in 0..shift_scales.len() {
                     if shift_prop[p] > 0 {
                         let r = shift_acc[p] as f64 / shift_prop[p] as f64;
-                        shift_scales[p] = (shift_scales[p] * (r - 0.44).exp()).clamp(1e-4, 10.0);
+                        shift_scales[p] = (shift_scales[p] * (r - 0.44).pexp()).clamp(1e-4, 10.0);
                         shift_acc[p] = 0;
                         shift_prop[p] = 0;
                     }
@@ -1962,7 +1963,7 @@ pub fn run_bayes(
                 for c in 0..n_pop {
                     if prop_pop[c] > 0 {
                         let r = acc_pop[c] as f64 / prop_pop[c] as f64;
-                        rw_scales[c] *= (r - 0.234).exp();
+                        rw_scales[c] *= (r - 0.234).pexp();
                         rw_scales[c] = rw_scales[c].clamp(1e-4, 100.0);
                         acc_pop[c] = 0;
                         prop_pop[c] = 0;
@@ -1971,7 +1972,7 @@ pub fn run_bayes(
                 // Global scale of the joint Haario proposal (≈0.234 target).
                 if joint_prop > 0 {
                     let r = joint_acc as f64 / joint_prop as f64;
-                    joint_scale *= (r - 0.234).exp();
+                    joint_scale *= (r - 0.234).pexp();
                     joint_scale = joint_scale.clamp(1e-4, 1e4);
                     joint_acc = 0;
                     joint_prop = 0;
@@ -1996,7 +1997,7 @@ pub fn run_bayes(
                     // until trajectories diverge (over-dispersing η, biasing σ). Same
                     // split SAEM uses for its η scale.
                     let target = if using_hmc { 0.7 } else { 0.234 };
-                    eta_scale *= (r - target).exp();
+                    eta_scale *= (r - target).pexp();
                     eta_scale = eta_scale.clamp(1e-4, 100.0);
                 }
                 acc_eta = 0;
@@ -2007,7 +2008,7 @@ pub fn run_bayes(
                 }
                 if prop_kappa > 0 {
                     let r = acc_kappa as f64 / prop_kappa as f64;
-                    kappa_scale *= (r - 0.234).exp();
+                    kappa_scale *= (r - 0.234).pexp();
                     kappa_scale = kappa_scale.clamp(1e-4, 100.0);
                 }
                 acc_kappa = 0;

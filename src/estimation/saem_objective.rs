@@ -32,6 +32,7 @@
 //! objective is free.
 
 use crate::types::CompiledModel;
+use ferx_model::math::PortableMath;
 
 /// Why a SAEM objective is not defined for this model: the caller reports the
 /// importance-sampled value and says so in a warning.
@@ -88,10 +89,10 @@ impl SaemObjAccumulator {
             let x = -v;
             if x > self.max[i] {
                 // Rescale the running sum to the new maximum (exp(-inf) = 0 on first use).
-                self.sum[i] = self.sum[i] * (self.max[i] - x).exp() + 1.0;
+                self.sum[i] = self.sum[i] * (self.max[i] - x).pexp() + 1.0;
                 self.max[i] = x;
             } else {
-                self.sum[i] += (x - self.max[i]).exp();
+                self.sum[i] += (x - self.max[i]).pexp();
             }
         }
         self.n += 1;
@@ -102,10 +103,10 @@ impl SaemObjAccumulator {
         if !self.enabled || self.n == 0 {
             return None;
         }
-        let ln_n = (self.n as f64).ln();
+        let ln_n = (self.n as f64).pln();
         let mut total = 0.0;
         for (m, s) in self.max.iter().zip(&self.sum) {
-            let l = m + s.ln() - ln_n;
+            let l = m + s.pln() - ln_n;
             if !l.is_finite() || *m < -crate::stats::likelihood::SUBJECT_SENTINEL_NLL * 0.5 {
                 return None;
             }

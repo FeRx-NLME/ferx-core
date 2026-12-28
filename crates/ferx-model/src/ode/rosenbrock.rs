@@ -437,6 +437,191 @@ fn method_gamma(method: OdeMethod) -> f64 {
     }
 }
 
+/// How a step's stages carry what one solve is given, as polynomials in `P = W⁻¹/(γh)`,
+/// coefficient `m` of `P^m` at `[m]`, every coefficient made positive. With `J` held, `W⁻¹J = P − I`
+/// and `W⁻¹/h = γP`, so every stage is such a polynomial times the first solve's result.
+struct Reach {
+    /// The largest stage value beyond `|u|`, of the first increment.
+    size: Poly,
+    /// The error of `u_new`, of an error in every one of the solves.
+    error: Poly,
+    /// The largest `γ·Σ_j |c_ij|`.
+    coupling: f64,
+    stages: usize,
+}
+
+type Poly = [f64; MAX_ROS_STAGES + 1];
+
+impl Reach {
+    fn of(method: OdeMethod) -> &'static Self {
+        static OF: [std::sync::OnceLock<Reach>; 3] = [const { std::sync::OnceLock::new() }; 3];
+        let z = [0.0; MAX_ROS_STAGES];
+        let row = |v: &[f64]| {
+            let mut r = z;
+            r[..v.len()].copy_from_slice(v);
+            r
+        };
+        let g = 1.0 / method_gamma(method);
+        match method {
+            OdeMethod::Rodas4 => OF[0].get_or_init(|| Self::new(&RODAS4, None)),
+            OdeMethod::Rodas5P => OF[1].get_or_init(|| Self::new(&RODAS5P, None)),
+            // `ros23_stages` in increments `γh·k₁` and `γh·(k₂ − k₁)`.
+            _ => OF[2].get_or_init(|| {
+                let (mut a, mut c) = ([z; MAX_ROS_STAGES], [z; MAX_ROS_STAGES]);
+                (a[1], c[1]) = (row(&[0.5 * g]), row(&[-g]));
+                let (alpha, d) = (row(&[0.0, 0.5]), row(&[ROS23_GAMMA]));
+                let (gamma, h) = (ROS23_GAMMA, [z; MAX_INTERP_ROWS]);
+                let tab =
+                    RosTableau { stages: 2, a, c, alpha, d, gamma, err_exp: 0.0, h, h_rows: 0 };
+                Self::new(&tab, Some(row(&[g, g])))
+            }),
+        }
+    }
+
+    /// `end`: `u_new = u + Σ end_j k_j`, where that is not the last stage's state and increment.
+    fn new(tab: &RosTableau, end: Option<[f64; MAX_ROS_STAGES]>) -> Self {
+        let s = tab.stages;
+        let end = end.unwrap_or_else(|| {
+            let mut e = tab.a[s - 1];
+            e[s - 1] = 1.0;
+            e
+        });
+        let add = |to: &mut Poly, p: &Poly, w: f64| (0..p.len()).for_each(|m| to[m] += w * p[m]);
+        // The increments, where solve `i` is given `source(i)` on top of the earlier ones.
+        let run = |source: &dyn Fn(usize) -> f64| {
+            let mut k = [[0.0; MAX_ROS_STAGES + 1]; MAX_ROS_STAGES];
+            for i in 0..s {
+                let mut r = [0.0; MAX_ROS_STAGES + 1];
+                r[0] = source(i);
+                for j in 0..i {
+                    let mut p = [0.0; MAX_ROS_STAGES + 1];
+                    p[1..].copy_from_slice(&k[j][..MAX_ROS_STAGES]);
+                    add(&mut r, &p, tab.a[i][j] + tab.gamma * tab.c[i][j]);
+                    add(&mut r, &k[j], -tab.a[i][j]);
+                }
+                k[i] = r;
+            }
+            k
+        };
+        let (mut size, mut error) = ([0.0f64; MAX_ROS_STAGES + 1], [0.0; MAX_ROS_STAGES + 1]);
+        for k in [run(&|_| 1.0), run(&|i| tab.alpha[i] + tab.d[i])] {
+            for i in 0..=s {
+                let mut p = [0.0; MAX_ROS_STAGES + 1];
+                for j in 0..s.min(i + 1) {
+                    let w = if i == s {
+                        end[j]
+                    } else if j == i {
+                        1.0
+                    } else {
+                        tab.a[i][j]
+                    };
+                    add(&mut p, &k[j].map(f64::abs), w.abs());
+                }
+                (0..p.len()).for_each(|m| size[m] = size[m].max(p[m]));
+            }
+        }
+        for at in 0..s {
+            let k = run(&|i| (i == at) as u8 as f64);
+            let mut p = [0.0; MAX_ROS_STAGES + 1];
+            (0..s).for_each(|j| add(&mut p, &k[j], end[j]));
+            add(&mut error, &p.map(f64::abs), 1.0);
+        }
+        let row = |i: usize| tab.c[i][..i].iter().map(|c| c.abs()).sum::<f64>();
+        let coupling = tab.gamma * (0..s).map(row).fold(0.0, f64::max);
+        Self { size, error, coupling, stages: s }
+    }
+}
+
+/// The largest pivot whose inverse cube is a normal number.
+pub(crate) const PIVOT_RANGE: f64 = 3.5e102;
+/// The shortest step worth trying. The pivot tolerance takes a matrix with a rate `λ` below
+/// `1e12/λ`, whatever the rate: were steps shorter than this allowed, a rate past [`PIVOT_RANGE`],
+/// refused at every longer step, would be walked through at steps of that size.
+pub(crate) const SHORTEST_STEP: f64 = 1e12 / PIVOT_RANGE;
+
+/// Whether a step over `W = I/(γh) − J` is accurate for all that `W`'s entries are of very
+/// different size, from its factors `lu` down the diagonal: rounding may cost it no more than the
+/// error test allows its truncation, so over any number of steps no more than doubles what that
+/// allows. `by = [u, f, h·f_t, abstol, reltol, 1/(γh), method]` at the step's start.
+///
+/// A solve with these factors is exact for a matrix within `γ_3n |L||U|` of `W` (Higham, *Accuracy
+/// and Stability*, thm 9.4), whatever the pivots; the rates and `J` carry roundings of the size of
+/// what they are made of, `|J||u|`. So a solve is off by at most `e = |W⁻¹| b`, `b` = `m` roundings
+/// of `|L||U| s` and of what is added to it, `s` the size of the step's values, and the step by
+/// [`Reach`]'s polynomial of `e`. For a pool emptied at the rate `λ` into the next, `e` is `ε·hλ` of
+/// it: the amount an error estimate, computed from the same rounded numbers, cannot see go. It
+/// vanishes with the pool, whatever `λ`.
+///
+/// `|W⁻¹|` is bounded by the substitutions with every sign against them, and through the computed
+/// factors is itself uncertain by `θ = max e/s`, once per solve in the bound. Every comparison is
+/// one that a `NaN` or an infinity fails.
+///
+/// The derivatives take the same steps. Those of `1/x` are `x⁻²` and `2x⁻³`, which a pivot past
+/// [`PIVOT_RANGE`] loses to underflow with nothing to show for it: such a step is refused too.
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn weigh(lu: &[f64], n: usize, by: &[f64]) -> bool {
+    let (u, f, hft, rest) = (&by[..n], &by[n..2 * n], &by[2 * n..3 * n], &by[3 * n..]);
+    let (abstol, reltol, inv_gh) = (rest[0], rest[1], rest[2]);
+    if !(0..n).all(|i| (1.0 / PIVOT_RANGE..=PIVOT_RANGE).contains(&lu[i * n + i].abs())) {
+        return false;
+    }
+    let method = [OdeMethod::Rosenbrock23, OdeMethod::Rodas4, OdeMethod::Rodas5P][rest[3] as usize];
+    let reach = Reach::of(method);
+    let solve = |b: &mut [f64], sign: f64, of: fn(f64) -> f64| {
+        for i in 0..n {
+            for c in 0..i {
+                b[i] += sign * of(lu[i * n + c]) * b[c];
+            }
+        }
+        for i in (0..n).rev() {
+            for c in i + 1..n {
+                b[i] += sign * of(lu[i * n + c]) * b[c];
+            }
+            b[i] /= of(lu[i * n + i]);
+        }
+    };
+    // `Σ_m p[m] |P|^m x`.
+    let apply = |p: &Poly, x: &[f64]| {
+        let mut y = vec![0.0; n];
+        for &w in p.iter().rev() {
+            solve(&mut y, 1.0, f64::abs);
+            for i in 0..n {
+                y[i] = y[i] * inv_gh + w * x[i];
+            }
+        }
+        y
+    };
+    let (mut k, mut kt) = (f.to_vec(), hft.to_vec());
+    solve(&mut k, -1.0, |x| x);
+    solve(&mut kt, -1.0, |x| x);
+    let k: Vec<f64> = k.iter().zip(&kt).map(|(k, t)| k.abs() + t.abs()).collect();
+    let s: Vec<f64> = apply(&reach.size, &k).iter().zip(u).map(|(k, u)| k + u.abs()).collect();
+    let us: Vec<f64> = (0..n).map(|i| (i..n).map(|c| lu[i * n + c].abs() * s[c]).sum()).collect();
+    // 3n of a factorization and its substitutions, n + 1 each of a rate and of an entry of `J`, two
+    // per earlier stage in a stage's state and right-hand side.
+    let unit = (5 * n + 2 + 2 * reach.stages) as f64 * 0.5 * f64::EPSILON;
+    let mut e: Vec<f64> = (0..n)
+        .map(|i| {
+            let lus = us[i] + (0..i).map(|c| lu[i * n + c].abs() * us[c]).sum::<f64>();
+            unit * (lus + (1.0 + reach.coupling) * inv_gh * s[i])
+        })
+        .collect();
+    solve(&mut e, 1.0, f64::abs);
+    let mut left = 1.0f64;
+    for i in 0..n {
+        if e[i] != 0.0 {
+            let l = 1.0 - e[i] / s[i];
+            if !(l > 0.0) {
+                return false;
+            }
+            left = left.min(l);
+        }
+    }
+    let e = apply(&reach.error, &e);
+    let sum: f64 = (0..n).map(|i| (e[i] / scale_tol(abstol, reltol, u[i], 0.0)).powi(2)).sum();
+    (sum / n as f64).sqrt() <= left.powi(MAX_ROS_STAGES as i32 + 2)
+}
+
 /// Per-method I-controller exponent.
 pub fn method_err_exp(method: OdeMethod) -> f64 {
     match method {
@@ -456,6 +641,8 @@ struct RosWorkspace<T> {
     n: usize,
     /// `∂f/∂u` at the step start, row-major `n×n`.
     jac: Vec<T>,
+    /// `jac` is a derivative, not a difference, whose error [`weigh`] does not know.
+    jac_exact: bool,
     /// `W = I/(γh) − J`, overwritten by its LU factorization each attempt.
     w: Vec<T>,
     piv: Vec<T>,
@@ -666,6 +853,7 @@ impl<T: PkNum> RosWorkspace<T> {
         Self {
             n,
             jac: vec![zero; n * n],
+            jac_exact: T::RECORDS_BRANCHES,
             w: vec![zero; n * n],
             piv: vec![T::from_f64(0.0); crate::sens::linsolve::lu_piv_len::<T>(n)],
             f0: vec![zero; n],
@@ -703,6 +891,7 @@ impl<T: PkNum> RosWorkspace<T> {
         clock: &StepClock<T>,
     ) {
         let t = clock.start();
+        self.jac_exact = true;
         if T::rhs_jacobian(rhs, u, params, t, &mut self.f0, &mut self.jac, &mut self.ft) {
             return;
         }
@@ -711,6 +900,7 @@ impl<T: PkNum> RosWorkspace<T> {
             && !self.registered_jacobian_g(rhs, u, params, t)
         {
             self.differenced_jacobian(stage, u, params, clock);
+            self.jac_exact = false;
         }
     }
 
@@ -797,7 +987,7 @@ impl<T: PkNum> RosWorkspace<T> {
 
     /// [`Self::factor_w`] with the singular verdict as a value
     /// ([`crate::sens::linsolve::lu_factor_flag_g`]).
-    fn factor_w_flag(&mut self, clock: &StepClock<T>, gamma: f64) -> T {
+    fn factor_w_flag(&mut self, clock: &StepClock<T>, gamma: f64, by: &[T]) -> T {
         let n = self.n;
         let inv_gamma_h = clock.inv_times_dt(gamma);
         for idx in 0..n * n {
@@ -806,14 +996,35 @@ impl<T: PkNum> RosWorkspace<T> {
         for i in 0..n {
             self.w[i * n + i] = self.w[i * n + i] + inv_gamma_h;
         }
-        crate::sens::linsolve::lu_factor_flag_g(&mut self.w, &mut self.piv, n)
+        crate::sens::linsolve::lu_factor_flag_g(&mut self.w, &mut self.piv, n, by)
     }
 
     /// `W = I/(γh) − J`, factored in place over the `J` [`refresh_jacobian`] left behind.
     ///
     /// This is the part that genuinely depends on `dt`, so it re-runs on every attempt —
     /// an `O(n³)` factorization, but no right-hand-side evaluations at all.
-    fn factor_w(&mut self, clock: &StepClock<T>, gamma: f64) -> Result<(), StepFailure> {
+    fn factor_w(
+        &mut self, clock: &StepClock<T>, gamma: f64, by: impl FnOnce(&Self) -> Vec<T>,
+    ) -> Result<(), StepFailure> {
+        let n = self.n;
+        self.form_w(clock, gamma);
+        if lu_factor_in_place_g(&mut self.w, &mut self.piv, n) {
+            return Ok(());
+        }
+        self.form_w(clock, gamma);
+        if self.jac_exact
+            && crate::sens::linsolve::lu_factor_diagonal_g(&mut self.w, &mut self.piv, n)
+        {
+            let by: Vec<f64> = by(self).iter().map(|v| v.plain()).collect();
+            let lu: Vec<f64> = self.w.iter().map(|v| v.plain()).collect();
+            if weigh(&lu, n, &by) {
+                return Ok(());
+            }
+        }
+        Err(StepFailure::SingularW)
+    }
+
+    fn form_w(&mut self, clock: &StepClock<T>, gamma: f64) {
         let n = self.n;
         let inv_gamma_h = clock.inv_times_dt(gamma);
         for idx in 0..n * n {
@@ -822,11 +1033,24 @@ impl<T: PkNum> RosWorkspace<T> {
         for i in 0..n {
             self.w[i * n + i] = self.w[i * n + i] + inv_gamma_h;
         }
-        if lu_factor_in_place_g(&mut self.w, &mut self.piv, n) {
-            Ok(())
-        } else {
-            Err(StepFailure::SingularW)
-        }
+    }
+
+    /// What a step from `u` is weighed by ([`weigh`]).
+    fn weighed_by(
+        &self, u: &[T], clock: &StepClock<T>, method: OdeMethod, (abstol, reltol): (f64, f64),
+    ) -> Vec<T> {
+        let (n, h) = (self.n, clock.dt_times(1.0));
+        let mut by = u[..n].to_vec();
+        by.extend_from_slice(&self.f0[..n]);
+        by.extend(self.ft[..n].iter().map(|&t| t * h));
+        by.extend([abstol, reltol].map(T::from_f64));
+        by.push(clock.inv_times_dt(method_gamma(method)));
+        by.push(T::from_f64(match method {
+            OdeMethod::Rosenbrock23 => 0.0,
+            OdeMethod::Rodas4 => 1.0,
+            _ => 2.0,
+        }));
+        by
     }
 
     /// One Rodas-family step from `(u, t)` over `dt`, filling `u_new` and `err`. Assumes
@@ -953,36 +1177,101 @@ impl<T: PkNum> RosWorkspace<T> {
             self.err[i] = (self.ks[0][i] - self.ks[1][i] * two + k3) * sixth_h;
         }
     }
-
-    /// RMS error norm over the scale band `abstol + reltol·max(|u_new|, |u|)`, on **values
-    /// only** — identical in form to the RK45 control so a model that converges under one
-    /// integrator sees the same accuracy contract under the other.
-    /// Non-recording: the adaptive driver decides on the value lane. A recording type never reaches it: `T::ode_segment` records the segment as a loop call (the f64 driver runs at run time) and returns before this code, except after the recording has already failed.
-    fn err_norm(&self, u: &[T], opts: &OdeSolverOptions) -> f64 {
-        ros_err_norm(
-            self.n,
-            |i| self.u_new[i].plain(),
-            |i| self.err[i].plain(),
-            |i| u[i].plain(),
-            opts,
-        )
-    }
 }
 
-/// `RosWorkspace::err_norm` over accessors: the stepper's own, and a compiled run's off its
-/// value lane (#2786).
+/// The error norm of a step over accessors: what the driver reads off a compiled run's value lane
+/// (#2786), but for [`err_norm_over_tolerance`].
 #[inline(always)]
 pub fn ros_err_norm(
     n: usize, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64, u: impl Fn(usize) -> f64,
     opts: &OdeSolverOptions,
 ) -> f64 {
-    let mut acc = 0.0;
+    ros_err_norms(n, u_new, err, u, |_| 0.0, 0.0, opts).0
+}
+
+/// The error norm, and the largest it could be with other slopes ([`err_norm_over_tolerance`]):
+/// that of `(1 + gh·|slope|)·err`. A `NaN` slope counts as none.
+#[inline(always)]
+fn ros_err_norms(
+    n: usize, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64, u: impl Fn(usize) -> f64,
+    slope: impl Fn(usize) -> f64, gh: f64, opts: &OdeSolverOptions,
+) -> (f64, f64) {
+    let (mut acc, mut most) = (0.0, 0.0);
     for i in 0..n {
         let scale = scale_tol(opts.abstol, opts.reltol, u_new(i), u(i));
         let e = err(i) / scale;
-        acc += e * e;
+        let e2 = e * e;
+        acc += e2;
+        // Multiplied first: the square of either may be out of range.
+        let m = (1.0 + gh * slope(i).abs()) * e;
+        let m = m * m;
+        most += if m > e2 { m } else { e2 };
     }
-    (acc / n as f64).sqrt()
+    ((acc / n as f64).sqrt(), most / n as f64)
+}
+
+/// The error norm of a step, judged by the slope each state has over its own tolerance instead of
+/// the slope at the one point `J` was taken at.
+///
+/// Every number a step computes went through `W⁻¹ = (I/(γh) − J)⁻¹`, its error estimate too: an
+/// amount `r` the step misses in state `i` shows in the estimate as `r/(1 + γhλ)`, `λ = |J_ii|`.
+/// That is right where `λ` is the rate at which a deviation dies out. The error test admits
+/// deviations up to the state's `scale`, and over that distance the rate is the secant's,
+/// `λ_s = |f_i(u + scale·e_i) − f_i(u)|/scale`. For `c' = q − k·cᵖ`, `p = 0.7`, at `c = 1e-30` the
+/// two are about 1e9 and 60: `W` says that any inflow `q` leaves at once, every stage stays at
+/// `q/λ`, the estimate is about `q/λ` and the inflow of the whole step is lost unseen. What is
+/// missing is the same `r` over the secant's rate, so the estimate of state `i` is multiplied by
+/// `(1 + γhλ)/(1 + γhλ_s)` where that is more than 1.
+///
+/// Where a slope holds over the tolerance the factor is 1 (up to rounding, for a linear field), and
+/// the norm is returned as it came unless the new one fails the test. The secant is taken only
+/// where a step that passed could fail with some slope. It leads away from zero, the way that stays
+/// inside the field's domain; a `NaN` from it, or in a diagonal entry nobody filled, changes nothing.
+///
+/// `at(i, x)` is `f_i` with state `i` at `x`, the others and the time at the step's start.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn err_norm_over_tolerance(
+    n: usize, method: OdeMethod, dt: f64, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64,
+    u: impl Fn(usize) -> f64, slope: impl Fn(usize) -> f64, f0: impl Fn(usize) -> f64,
+    at: impl FnMut(usize, f64) -> f64, opts: &OdeSolverOptions,
+) -> f64 {
+    let gh = method_gamma(method) * dt;
+    let (norm, most) = ros_err_norms(n, &u_new, &err, &u, &slope, gh, opts);
+    if norm <= 1.0 && most > 1.0 {
+        return with_secants(norm, n, gh, u_new, err, u, slope, f0, at, opts);
+    }
+    norm
+}
+
+/// [`err_norm_over_tolerance`] where a slope decides.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn with_secants(
+    norm: f64, n: usize, gh: f64, u_new: impl Fn(usize) -> f64, err: impl Fn(usize) -> f64,
+    u: impl Fn(usize) -> f64, slope: impl Fn(usize) -> f64, f0: impl Fn(usize) -> f64,
+    mut at: impl FnMut(usize, f64) -> f64, opts: &OdeSolverOptions,
+) -> f64 {
+    let mut acc = norm * norm * n as f64;
+    for i in 0..n {
+        let scale = scale_tol(opts.abstol, opts.reltol, u_new(i), u(i));
+        let (e, damped) = (err(i) / scale, 1.0 + gh * slope(i).abs());
+        // The states left out stay at or below 1 whatever their slope.
+        if damped * e.abs() > 1.0 {
+            let away = if u(i) < 0.0 { -scale } else { scale };
+            let secant = (at(i, u(i) + away) - f0(i)).abs() / scale;
+            let more = damped / (1.0 + gh * secant);
+            if more > 1.0 {
+                acc += (e * more) * (e * more) - e * e;
+            }
+        }
+    }
+    let seen = (acc / n as f64).sqrt();
+    if seen > 1.0 {
+        seen
+    } else {
+        norm
+    }
 }
 
 /// The stage count of a Rosenbrock `method`'s workspace (`ode23s` stores only k₁ and k₂: k₃
@@ -1046,6 +1335,8 @@ pub struct RosStepper<T> {
     /// A recording type's verdict on the last attempt's `W` (#2786): `1` or `0` as data,
     /// carried for the run's driver to read; every other type's is `usable`'s.
     usable_t: T,
+    /// `(abstol, reltol)` of the solve a recording is made for ([`weigh`]).
+    tol: (f64, f64),
     /// Whether `ws.f0` / `ws.jac` / `ws.ft` still describe the current `(u, t)`.
     ///
     /// Set once they are built and cleared in [`on_accept`](super::solver::Stepper::on_accept),
@@ -1062,6 +1353,7 @@ impl<T: PkNum> RosStepper<T> {
             method,
             usable: false,
             usable_t: T::from_f64(0.0),
+            tol: (0.0, 0.0),
             jac_valid: false,
         }
     }
@@ -1070,6 +1362,7 @@ impl<T: PkNum> RosStepper<T> {
 impl<T: PkNum> RosStepper<T> {
     /// [`Stepper::attempt`](super::solver::Stepper::attempt) over any [`StageRhs`], so the
     /// direct path is monomorphized and inlined; `rhs` keys the registrations.
+    /// Non-recording: an attempt is judged on the value lane. A recording type records `StepBody::step`, which judges nothing; the `f64` driver runs it.
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn attempt_with<R: StageRhs<T> + ?Sized>(
@@ -1085,7 +1378,9 @@ impl<T: PkNum> RosStepper<T> {
             self.jac_valid = true;
         }
 
-        if self.ws.factor_w(&clock, gamma).is_err() {
+        let (method, tol) = (self.method, (opts.abstol, opts.reltol));
+        let by = |ws: &RosWorkspace<T>| ws.weighed_by(u, &clock, method, tol);
+        if self.ws.factor_w(&clock, gamma, by).is_err() {
             // Singular `W`: no stage could be solved, so there is no `u_new` to score or to
             // force-accept. The driver shrinks `dt`, or gives up at `min_dt`.
             self.usable = false;
@@ -1100,11 +1395,34 @@ impl<T: PkNum> RosStepper<T> {
                 unreachable!("{other:?} does not use the Rosenbrock stepper")
             }
         }
-        self.ws.err_norm(u, opts)
+        let RosWorkspace { n, jac, f0, u_new, err, u_tmp, f_tmp, .. } = &mut self.ws;
+        let n = *n;
+        // The stages are done with `u_tmp` and `f_tmp`: every read-out is off `u_new` and `ks`.
+        let at = |i: usize, x: f64| {
+            u_tmp[..n].copy_from_slice(&u[..n]);
+            u_tmp[i] = T::from_f64(x);
+            stage.call(u_tmp, params, clock.start(), f_tmp);
+            f_tmp[i].plain()
+        };
+        err_norm_over_tolerance(
+            n,
+            self.method,
+            dt,
+            |i| u_new[i].plain(),
+            |i| err[i].plain(),
+            |i| u[i].plain(),
+            |i| jac[i * n + i].plain(),
+            |i| f0[i].plain(),
+            at,
+            opts,
+        )
     }
 }
 
 impl<T: PkNum> super::solver::StepBody<T> for RosStepper<T> {
+    fn set_tolerances(&mut self, opts: &OdeSolverOptions) {
+        self.tol = (opts.abstol, opts.reltol);
+    }
     fn start(
         &mut self, rhs: &crate::ode::solver::RhsG<'_, T>, u: &[T], params: &[T],
         clock: &StepClock<T>,
@@ -1118,12 +1436,15 @@ impl<T: PkNum> super::solver::StepBody<T> for RosStepper<T> {
     ) {
         self.jac_valid = true;
         let gamma = method_gamma(self.method);
+        let (method, tol) = (self.method, self.tol);
         if T::RECORDS_BRANCHES {
             // A singular `W` is a rejected attempt at run time, not a different recording.
-            self.usable_t = self.ws.factor_w_flag(clock, gamma);
+            let by = self.ws.weighed_by(u, clock, method, tol);
+            self.usable_t = self.ws.factor_w_flag(clock, gamma, &by);
             self.usable = true;
         } else {
-            self.usable = self.ws.factor_w(clock, gamma).is_ok();
+            let by = |ws: &RosWorkspace<T>| ws.weighed_by(u, clock, method, tol);
+            self.usable = self.ws.factor_w(clock, gamma, by).is_ok();
             self.usable_t = T::from_f64(if self.usable { 1.0 } else { 0.0 });
             if !self.usable {
                 return;

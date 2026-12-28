@@ -260,13 +260,31 @@ fn residual_inner_obs_is_zero_where_inv_mills_underflows() {
         let (h, z, m) = crate::stats::special::m3_censored_kernel(far, f, v, d, cens);
         assert!(h == 0.0 && z == f64::INFINITY && m.is_infinite(), "{far:e}: z={z}, m={m}");
         for y in [near, far] {
-            let (coef, ruv_term, _) =
-                residual_inner_obs(&model, 1, y, f, sigma, None, ruv_scale, true, cens, None, 0.0)
-                    .expect("positive variance");
+            let (coef, ruv_term, ..) = residual_inner_obs(
+                &model, 1, y, f, sigma, None, ruv_scale, true, cens, None, 0.0, None,
+            )
+            .expect("positive variance");
             assert!(coef == 0.0, "h·m at y={y:e}, cens={cens}: {coef}");
             assert!(ruv_term == 0.0, "h·z at y={y:e}, cens={cens}: {ruv_term}");
         }
     }
+}
+
+/// The variance the gradient pass hands to the objective's sum is the whole of the row's: the
+/// residual one under its random effect's scale, plus a stochastic state's. Mutation: without the
+/// latter.
+#[test]
+fn residual_inner_obs_returns_the_rows_whole_variance() {
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(0.2,0.001,10.0)\n  theta TVV(10.0,0.1,500.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_RUV ~ 0.05\n  sigma PROP_ERR ~ 0.2 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n  iiv_on_ruv = ETA_RUV\n",
+    )
+    .expect("parse");
+    let sigma = &model.default_params.sigma.values;
+    let (.., v) =
+        residual_inner_obs(&model, 1, 2.1, 2.0, sigma, None, 1.5, true, 0, None, 0.25, None)
+            .expect("positive variance");
+    let want = 1.5 * 0.04 * 4.0 + 0.25;
+    assert!((v - want).abs() < 1e-15, "{v} vs {want}");
 }
 
 #[test]
@@ -1589,6 +1607,8 @@ fn hessian_seed_applies_only_to_genuinely_warm_started_solves() {
 /// reddens exactly one of them.
 #[test]
 fn cold_seeded_solve_keeps_the_lower_of_both_metrics() {
+    // Two plain searches end apart here; the structured one ends at one mode from either seed.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model =
         crate::parser::model_parser::parse_model_file(Path::new("examples/warfarin_if.ferx"))
@@ -2257,7 +2277,8 @@ fn cached_schedule_inner_loop_matches_uncached() {
         id: "reset".into(),
         doses: vec![
             DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
-            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            // Steady state at the reset: that pair takes the event walk, so a schedule.
+            DoseEvent::new(12.0, 100.0, 1, 0.0, true, 12.0),
         ],
         obs_times: vec![1.0, 4.0, 8.0, 13.0, 16.0, 20.0],
         observations: vec![8.0, 5.0, 3.0, 8.0, 5.0, 3.0],
@@ -6062,6 +6083,7 @@ fn inner_drivers_stop_on_repeated_exact_non_moves() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6131,6 +6153,7 @@ fn inner_drivers_do_not_call_a_moving_gradient_stuck() {
                     false,
                     &|| false,
                     false,
+                    None,
                 )
             } else {
                 lbfgs_run(
@@ -6185,6 +6208,7 @@ fn inner_drivers_do_not_call_a_moving_iterate_stuck() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6238,6 +6262,7 @@ fn inner_drivers_do_not_call_a_cumulative_drift_stuck() {
                 false,
                 &|| false,
                 false,
+                None,
             )
         } else {
             lbfgs_run(
@@ -6308,6 +6333,8 @@ fn certified_stuck_partial_takes_only_the_stuck_exit() {
 /// with it on none does, all converge, and each returns the fallback's NLL and η̂.
 #[test]
 fn non_iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
+    // Only a plain search restarts here: the structured one reaches 1e-10 without the certificate.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_PARTIAL_CERT_OFF};
     const TOL: f64 = 1e-10;
     let prep = crate::prepare_run("examples/three_cpt_iv.ferx", Some("data/three_cpt_iv.csv"))
@@ -6365,33 +6392,34 @@ fn non_iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
 
 /// #2497: a FREM solve stuck at its mode still takes the Nelder–Mead restart — the FREM arm's
 /// restart is what re-centres the proposal (#1349), so `find_ebe` leaves FREM out of
-/// `certified_stuck_partial`. Fixture: `frem_model_and_subject` with `TV_WT = 72` (so the
-/// covariate η sits 18 from zero), solved at `1e-5` and re-solved from that mode at `1e-10`, the
-/// verification leg's shape, where its search ends `Stuck` (measured: one stuck exit). Since
-/// #2549 the cold `1e-10` solve this used to take converges without getting stuck at this
-/// `TV_WT` (measured: 0 stuck exits), so the fixture is warm. Asserts the premise (a stuck exit happened), that the FREM
-/// Nelder–Mead recovery actually ran (counted, not read off `used_fallback`), and that the solve
-/// reports it; dies when the FREM exclusion is dropped or the restart is skipped.
+/// `certified_stuck_partial`. Fixture: `frem_model_and_subject` with `TV_WT` from 60 to 84,
+/// each solved at `1e-5` and re-solved from that mode at `1e-10`, the verification leg's shape.
+/// Whether a search ends `Stuck` there is a matter of the objective's last bits, so the premise
+/// is that some of the 25 do (asserted), and every one that does must have run the Nelder–Mead
+/// recovery (counted, not read off `used_fallback`), converged and reported it; dies when the
+/// FREM exclusion is dropped or the restart is skipped.
 #[test]
 fn frem_solve_stuck_at_its_mode_keeps_the_nelder_mead_restart() {
     use crate::estimation::inner_optimizer::{NM_FALLBACKS, STUCK_EXITS};
     let (model, subject) = frem_model_and_subject();
-    let mut params = model.default_params.clone();
-    params.theta[2] = 72.0;
-    let start: Vec<f64> =
-        find_ebe(&model, &subject, &params, 200, 1e-5, None, None, 0).eta.iter().copied().collect();
-    STUCK_EXITS.with(|c| c.set(0));
-    let nm0 = NM_FALLBACKS.with(|c| c.get());
-    let r = find_ebe(&model, &subject, &params, 200, 1e-10, Some(&start), None, 0);
-    let stuck = STUCK_EXITS.with(|c| c.get());
-    let restarts = NM_FALLBACKS.with(|c| c.get()) - nm0;
-    assert!(restarts >= 1, "the FREM re-centring restart did not run ({restarts} restarts)");
-    assert!(stuck >= 1, "fixture premise: the FREM search must end Stuck, got {stuck} stuck exits");
-    assert!(r.converged, "the restart's certificate converges it");
-    assert!(
-        r.used_fallback,
-        "a stuck FREM solve skipped the Nelder–Mead restart that re-centres it"
-    );
+    let mut stuck_solves = 0;
+    for tv_wt in 60..=84 {
+        let mut params = model.default_params.clone();
+        params.theta[2] = f64::from(tv_wt);
+        let start = find_ebe(&model, &subject, &params, 200, 1e-5, None, None, 0).eta;
+        STUCK_EXITS.with(|c| c.set(0));
+        let nm0 = NM_FALLBACKS.with(|c| c.get());
+        let r = find_ebe(&model, &subject, &params, 200, 1e-10, Some(start.as_slice()), None, 0);
+        if STUCK_EXITS.with(|c| c.get()) == 0 {
+            continue;
+        }
+        stuck_solves += 1;
+        let restarts = NM_FALLBACKS.with(|c| c.get()) - nm0;
+        assert!(restarts >= 1, "TV_WT {tv_wt}: the FREM re-centring restart did not run");
+        assert!(r.converged, "TV_WT {tv_wt}: the restart's certificate converges it");
+        assert!(r.used_fallback, "TV_WT {tv_wt}: the restart that ran was not reported");
+    }
+    assert!(stuck_solves >= 1, "fixture premise: no FREM search ended Stuck");
 }
 
 /// #1564: the terminal η-Jacobian `find_ebe` builds `H` from reuses the last analytic
@@ -6515,8 +6543,8 @@ fn an_unusable_predicted_start_or_end_takes_the_mode() {
         (-24.07, false),
     ] {
         let mut eta = [40.0, 40.0];
-        start_at_fallback_if_unusable(at_start, &mut eta, &fallback);
-        assert_eq!(eta == fallback, replaced, "start objective {at_start:e}");
+        let given_up = start_at_fallback_if_unusable(at_start, &mut eta, &fallback);
+        assert_eq!((given_up, eta == fallback), (replaced, replaced), "start {at_start:e}");
         let end = EbeResult {
             eta: DVector::from_vec(vec![0.0; 2]),
             h_matrix: DMatrix::zeros(0, 2),
@@ -6597,7 +6625,10 @@ fn an_extrapolated_predicted_start_still_reaches_the_mode() {
             None,
             outcome,
         );
-        assert!(!got[2].0, "η = {far}: no Nelder–Mead recovery needed");
+        // Past η ≈ 400 every prediction is 0 and the objective about 3e14, with a wall of 1e20 and
+        // more between there and the mode. A descent does not cross it but by a lucky long step,
+        // so from +1000 the recovery may be what reaches the mode; from −750 and below none was needed.
+        assert!(far > 0.0 || !got[2].0, "η = {far}: no Nelder–Mead recovery needed");
         for (&a, &b) in got[2].1.iter().zip(&from_modes[2].1) {
             assert!(a.is_finite() && b.is_finite(), "η = {far}: {a} vs {b}");
             worst = worst.max((a - b).abs() / (1.0 + b.abs()));
@@ -6941,7 +6972,8 @@ fn ebe_gradient_fd_takes_the_roundoff_step_where_a_solve_is_unfinished() {
 
 /// #3145 through the production objective: the counters the gate reads are the ones a subject's
 /// own inner solve leaves. One model, one subject, both sides: at the default step budget every
-/// FD gradient takes the integrating step, and on a budget no segment can finish within, none.
+/// FD gradient takes the integrating step, and on a budget no segment can finish within the
+/// objective has no value, so none is taken.
 #[test]
 fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes() {
     let (_, subject, _) = tmdd_2868_fixture();
@@ -6957,7 +6989,7 @@ fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes()
     .expect("one-compartment ODE parses");
     model.gradient_method = GradientMethod::Fd;
     let params = model.default_params.clone();
-    for (max_steps, want) in [(None, Some(1e-3)), (Some(1), None)] {
+    for (max_steps, finishes) in [(None, true), (Some(1), false)] {
         let _fit =
             crate::ode::solver::arm_ode_solver_override(crate::ode::solver::OdeSolverOverride {
                 method: Some(crate::ode::OdeMethod::Rk45),
@@ -6969,8 +7001,8 @@ fn an_fd_inner_search_takes_the_integrating_step_only_where_the_solve_finishes()
         find_ebe(&model, &subject, &params, 20, 1e-5, None, None, 0);
         let calls = take_ebe_fd_calls();
         assert!(
-            !calls.is_empty() && calls.iter().all(|c| *c == (want, None)),
-            "max_steps {max_steps:?}: want step {want:?}, {calls:?}"
+            calls.is_empty() != finishes && calls.iter().all(|c| *c == (Some(1e-3), None)),
+            "max_steps {max_steps:?}: {calls:?}"
         );
     }
 }
@@ -7054,7 +7086,7 @@ fn fused_value_is_the_native_objective_value() {
                     (0..model.n_eta).map(|k| scale * (1.0 + 0.1 * k as f64)).collect();
                 let keys = model.error_spec.obs_keys(subj);
                 let mult = model.ruv_obs_mult(subj, &params.theta);
-                let mut v = None;
+                let mut v = PassExtras::default();
                 let g = analytic_eta_nll_value_gradient_with_schedule(
                     &model,
                     subj,
@@ -7087,7 +7119,7 @@ fn fused_value_is_the_native_objective_value() {
                     g0.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                     "the fused pass must return the plain gradient bit for bit"
                 );
-                let v = v.expect("a plain Gaussian subject is scored");
+                let v = v.value.expect("a plain Gaussian subject is scored");
                 n_fused += 1;
                 let want = individual_nll_into_prepared_with_schedule_frozen(
                     &model,
@@ -7125,79 +7157,257 @@ fn fused_value_is_the_native_objective_value() {
     }
 }
 
-/// The objective memo of one inner solve is one engine's values. The gradient pass's fused value
-/// ([`analytic_eta_nll_value_gradient_with_schedule`]) is the native objective to ~1e-15 on an ODE
-/// objective but not bit for bit (measured: 69 of 600 points over mm thetas x1..x10, worst
-/// relative gap 2e-15; `x3` and `x10` take the Rosenbrock stepper), so `find_ebe_solve` puts it in
-/// the memo for a closed-form objective only. Both sides of that gate in one test: an ODE
-/// subject at stiff thetas leaves the memo untouched by the plan, a closed-form one fills it.
-#[test]
-fn ode_objective_memo_holds_native_values_only_at_stiff_points() {
-    use std::path::Path;
-    let puts = |mf: &str, df: &str, scales: &[f64]| {
-        let model = crate::parser::model_parser::parse_model_file(Path::new(mf)).expect("model");
-        let pop = crate::read_nonmem_csv(Path::new(df), None, None).expect("data");
-        let before = MEMO_PLAN_PUTS.with(|c| c.get());
-        for &ts in scales {
-            let mut params = model.default_params.clone();
-            for (k, th) in params.theta.iter_mut().enumerate() {
-                *th *= if k % 2 == 0 { ts } else { 1.0 / ts };
-            }
-            for subj in pop.subjects.iter().take(8) {
-                let _ = find_ebe(&model, subj, &params, 500, 1e-8, None, None, 0);
-            }
+/// The plan values one [`find_ebe`] each of `subjects` put in its objective memo at an ODE
+/// objective, every one of them checked to be the native objective's bits, and how many it put
+/// in all.
+fn memoised_ode_values(
+    model: &CompiledModel, subjects: &[Subject], p: &ModelParameters,
+) -> [usize; 2] {
+    let before = MEMO_PLAN_PUTS.with(|c| c.get());
+    let mut n = 0;
+    for subj in subjects {
+        MEMO_ODE_PUTS.with(|c| c.borrow_mut().clear());
+        let _ = find_ebe(model, subj, p, 500, 1e-8, None, None, 0);
+        for (e, v) in MEMO_ODE_PUTS.with(|c| c.take()) {
+            let native = crate::stats::likelihood::individual_nll(
+                model,
+                subj,
+                &p.theta,
+                &e,
+                &p.omega,
+                &p.sigma.values,
+            );
+            assert!(v == native, "{}: {v:e} was memoised for {native:e} at {e:?}", subj.id);
+            n += 1;
         }
-        MEMO_PLAN_PUTS.with(|c| c.get()) - before
-    };
-    let ode = puts("examples/mm_oral.ferx", "data/mm_oral.csv", &[1.0, 3.0, 10.0]);
-    let closed = puts("examples/warfarin.ferx", "data/warfarin.csv", &[1.0]);
-    assert_eq!(ode, 0, "an ODE objective's memo took a plan value");
-    assert!(closed > 0, "the closed-form route stopped memoising the fused value");
+    }
+    [n, MEMO_PLAN_PUTS.with(|c| c.get()) - before]
 }
 
-/// A lagged closed-form model's plan value is up to 5 ulp off the native walk
-/// (`plan_value_bit_equal`), so the memo must not hold it: no fused value of an ALAG model is put
-/// in the objective memo, and the lag-free control of the same shape still is (both sides of the
-/// one predicate in one test).
+/// The objective memo of one inner solve is one engine's values. The gradient pass's fused value
+/// ([`analytic_eta_nll_value_gradient_with_schedule`]) is the native objective bit for bit where
+/// no implicit step was taken, and only to ~1e-15 where one was (measured: 69 of 600 points over
+/// mm thetas x1..x10): `x3` and `x10` make `auto` probe its way to the Rosenbrock stepper, so both
+/// sides of the gate are met, and a method that is implicit throughout memoises none.
 #[test]
-fn lagged_closed_form_memo_holds_native_values_only() {
+fn an_ode_objective_memoises_the_plan_value_of_explicit_runs_only() {
+    use std::path::Path;
+    let read = |mf: &str, df: &str| {
+        let model = crate::parser::model_parser::parse_model_file(Path::new(mf)).expect("model");
+        let mut pop = crate::read_nonmem_csv(Path::new(df), None, None).expect("data");
+        pop.subjects.truncate(8);
+        (model, pop.subjects)
+    };
+    let (mut mm, subjects) = read("examples/mm_oral.ferx", "data/mm_oral.csv");
+    for ts in [1.0, 3.0, 10.0] {
+        let mut p = mm.default_params.clone();
+        for (k, th) in p.theta.iter_mut().enumerate() {
+            *th *= if k % 2 == 0 { ts } else { 1.0 / ts };
+        }
+        let [ode, _] = memoised_ode_values(&mm, &subjects, &p);
+        assert!(ode > 0 || ts > 1.0, "no explicit run left its value at x{ts}");
+    }
+    let p = mm.default_params.clone();
+    mm.ode_spec.as_mut().expect("odes").solver_opts.method = crate::ode::OdeMethod::Rodas4;
+    assert_eq!(memoised_ode_values(&mm, &subjects, &p)[0], 0, "an implicit run's value");
+    let (wf, subjects) = read("examples/warfarin.ferx", "data/warfarin.csv");
+    let [ode, all] = memoised_ode_values(&wf, &subjects, &wf.default_params);
+    assert!(ode == 0 && all > 0, "the closed-form route stopped memoising the fused value");
+}
+
+/// The value a gradient pass leaves for the line search is the native objective's bits: with powers,
+/// functions and a Hill term in the right-hand side, and for every kind of record. Two that were
+/// not made the search compare two functions, fail, and fall back to the simplex: an exponent that
+/// an effect moves was `exp(e·ln x)` in the pass and `powf` in the native walk (last digits), and
+/// after a reset the pass took other steps (5e-6 of the value).
+#[test]
+fn an_explicit_run_memoises_the_native_value_for_every_function_and_record() {
+    use std::io::Write;
+    // Per subject: time, observation, EVID, amount, rate, covariate.
+    let subjects: [(&str, &[[f64; 6]]); 11] = [
+        (
+            "doses",
+            &[
+                [0., 0., 1., 100., 0., 70.],
+                [1., 1.2, 0., 0., 0., 70.],
+                [12., 0., 1., 80., 0., 70.],
+                [14., 1.6, 0., 0., 0., 70.],
+                [30., 0.4, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "infusion",
+            &[
+                [0., 0., 1., 110., 40., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "overlapping infusions",
+            &[
+                [0., 0., 1., 110., 10., 70.],
+                [5., 0., 1., 90., 20., 70.],
+                [6., 1.6, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 3., 0., 0., 70.],
+                [3.5, 0., 1., 70., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset and dose",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 4., 90., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+                [16., 0.6, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "reset in an infusion",
+            &[
+                [0., 0., 1., 110., 20., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 3., 0., 0., 70.],
+                [3.5, 0., 1., 70., 0., 70.],
+                [4.1, 1.4, 0., 0., 0., 70.],
+            ],
+        ),
+        (
+            "covariate moves",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [4.1, 1.4, 0., 0., 0., 81.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "covariate moves over doses",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [6., 0., 1., 80., 0., 85.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "covariate moves over an infusion",
+            &[
+                [0., 0., 1., 110., 20., 70.],
+                [1.1, 1.6, 0., 0., 0., 74.],
+                [4.1, 1.4, 0., 0., 0., 81.],
+                [16., 0.6, 0., 0., 0., 60.],
+            ],
+        ),
+        (
+            "other record",
+            &[
+                [0., 0., 1., 110., 0., 70.],
+                [1.1, 1.6, 0., 0., 0., 70.],
+                [3., 0., 2., 0., 0., 90.],
+                [4.1, 1.4, 0., 0., 0., 90.],
+                [16., 0.6, 0., 0., 0., 90.],
+            ],
+        ),
+        (
+            "observation with a dose",
+            &[
+                [0., 0., 1., 100., 0., 70.],
+                [12., 0.8, 0., 0., 0., 70.],
+                [12., 0., 1., 80., 0., 70.],
+                [14., 1.6, 0., 0., 0., 70.],
+                [14., 1.5, 0., 0., 0., 70.],
+            ],
+        ),
+    ];
+    let mut data = tempfile::NamedTempFile::new().expect("temp");
+    writeln!(data, "ID,TIME,DV,EVID,AMT,CMT,RATE,WT").expect("written");
+    for (id, (_, rows)) in subjects.iter().enumerate() {
+        for [t, dv, evid, amt, rate, wt] in *rows {
+            let cmt = if *evid == 0.0 { 2 } else { 1 };
+            writeln!(data, "{},{t},{dv},{evid},{amt},{cmt},{rate},{wt}", id + 1).expect("written");
+        }
+    }
+    let pop = crate::read_nonmem_csv(data.path(), None, None).expect("data");
+    assert_eq!(pop.subjects.len(), subjects.len());
+    for out in [
+        "CL/V*c*(1+c/V)^(CL/10)",
+        "CL/V*c^1.3/(1+c^0.4)",
+        "CL/V*c*(1+(c/V)^KA/(2^KA+(c/V)^KA))",
+        "CL/V*c*(1+exp(-c/V))",
+        "CL/V*c*log(2+c/V)",
+        "CL/V*c*sqrt(1+c/V)",
+        "CL/V*c*(1+0.2*exp(-TIME/10))",
+        "CL/V*c*(1+0.2*exp(-TAD/10))",
+    ] {
+        for method in ["rk45", "vern7", "auto"] {
+            let text = format!(
+                "[parameters]\n  theta TCL(5,0.1,250)\n  theta TV(50,1,2500)\n  theta TKA(1.2,0.02,60)\n  \
+                 omega ECL ~ 0.09\n  omega EV ~ 0.09\n  sigma S ~ 0.15 (sd)\n\
+                 [individual_parameters]\n  CL = TCL*(WT/70)^0.75*exp(ECL)\n  V = TV*exp(EV)\n  KA = TKA\n\
+                 [structural_model]\n  ode(obs_cmt=c, states=[d,c])\n\
+                 [odes]\n  d/dt(d) = -KA*d\n  d/dt(c) = KA*d - {out}\n\
+                 [scaling]\n  obs_scale = V\n[covariates]\n  WT continuous\n\
+                 [error_model]\n  DV ~ proportional(S)\n\
+                 [fit_options]\n  method = laplace\n  ode_method = {method}\n"
+            );
+            let model = crate::parser::model_parser::parse_model_string(&text).expect("model");
+            for (one, (label, _)) in pop.subjects.iter().zip(&subjects) {
+                let n = [1.0, 0.5, 2.0].map(|scale| {
+                    let mut p = model.default_params.clone();
+                    p.theta[0] *= scale;
+                    memoised_ode_values(&model, std::slice::from_ref(one), &p)[0]
+                });
+                assert!(n.iter().sum::<usize>() > 0, "{label}, {out}, {method}: none memoised");
+            }
+        }
+    }
+}
+
+/// A lagged closed-form model's plan value is the native walk's bits (`plan_value_bit_equal`),
+/// so its solves memoise the fused value as the lag-free control of the same shape does; those of
+/// a lagged `[odes]` model are checked against the native walk's.
+#[test]
+fn a_lagged_model_memoises_the_fused_value() {
     use std::path::Path;
     let puts = |mf: &str| {
         let model = crate::parser::model_parser::parse_model_file(Path::new(mf)).expect("model");
-        let pop = crate::read_nonmem_csv(Path::new("data/one_cpt_oral_lagtime.csv"), None, None)
-            .expect("data");
-        let (b0, b1) =
-            (MEMO_PLAN_PUTS.with(|c| c.get()), MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get()));
-        for subj in pop.subjects.iter().take(8) {
-            let _ = find_ebe(&model, subj, &model.default_params, 500, 1e-8, None, None, 0);
-        }
-        (MEMO_PLAN_PUTS.with(|c| c.get()) - b0, MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get()) - b1)
+        let mut pop =
+            crate::read_nonmem_csv(Path::new("data/one_cpt_oral_lagtime.csv"), None, None)
+                .expect("data");
+        pop.subjects.truncate(8);
+        memoised_ode_values(&model, &pop.subjects, &model.default_params)
     };
-    let lagged = puts("examples/oral_with_lagtime.ferx");
-    assert_eq!(lagged, (0, 0), "a lagged model's memo took a plan value");
-    let control = puts("examples/warfarin.ferx");
-    assert!(control.0 > 0, "the lag-free closed form stopped memoising");
+    assert!(puts("examples/oral_with_lagtime.ferx")[1] > 0, "a lagged closed form");
+    assert!(puts("examples/warfarin.ferx")[1] > 0, "the lag-free control");
+    puts("examples/warfarin_ode_lagtime.ferx");
 }
 
 /// The effective model is decided at each evaluation, not once per solve: an IG solve that
 /// starts in the closed form's domain and crosses into its ODE twin ([`ig_crossing_fixture`];
-/// transit has no such crossing since #3258) must put no fused value in the memo at an ODE-twin
-/// point, where plan and native integrations differ.
+/// transit has no such crossing since #3258) memoises there what the twin's own walk returns.
 #[test]
-fn memo_holds_no_plan_value_once_a_solve_crosses_into_the_ode_twin() {
+fn memo_holds_the_twins_values_once_a_solve_crosses_into_it() {
     for tvcl in [4.0_f64, 4.5] {
         let (m, subject) = ig_crossing_fixture(tvcl);
         let p = m.default_params.clone();
-        let b = MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get());
         let res = find_ebe(&m, &subject, &p, 200, 1e-6, None, None, 0);
         // The straddle: the solve starts in the closed form and ends in the twin.
         assert!(!crate::pk::absorption_flip_flop_at(&m, &subject, &p.theta, &vec![0.0; m.n_eta]));
         assert!(crate::pk::absorption_flip_flop_at(&m, &subject, &p.theta, res.eta.as_slice()));
-        assert_eq!(
-            MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.get()) - b,
-            0,
-            "TVCL = {tvcl}: a plan value was memoised at an ODE-twin point"
-        );
+        memoised_ode_values(&m, std::slice::from_ref(&subject), &p);
     }
 }
 
@@ -7222,7 +7432,7 @@ fn fused_value_gap_to_native_at_stiff_points_is_last_bits() {
                     (0..model.n_eta).map(|k| scale * (1.0 + 0.1 * k as f64)).collect();
                 let keys = model.error_spec.obs_keys(subj);
                 let mult = model.ruv_obs_mult(subj, &params.theta);
-                let mut v = None;
+                let mut v = PassExtras::default();
                 analytic_eta_nll_value_gradient_with_schedule(
                     &model,
                     subj,
@@ -7241,7 +7451,7 @@ fn fused_value_gap_to_native_at_stiff_points_is_last_bits() {
                     Some(&mut v),
                 )
                 .expect("in scope");
-                let Some(v) = v else { continue };
+                let Some(v) = v.value else { continue };
                 let want = individual_nll_into_prepared_with_schedule_frozen(
                     &model,
                     subj,
@@ -7414,6 +7624,8 @@ fn gradient_timing_follows_each_fits_reading_of_the_variable() {
 /// read-back at the end of the solve -> `ipreds` is `None` for the solves counted below.
 #[test]
 fn the_kept_walk_returns_the_modes_predictions_bit_for_bit() {
+    // Of the solves here only a plain search's has its last walk at a point other than its end.
+    let _plain = crate::estimation::inner_optimizer::plain_metric();
     use std::path::Path;
     let model = crate::parser::model_parser::parse_model_file(Path::new("examples/mm_oral.ferx"))
         .expect("model");
@@ -7488,6 +7700,51 @@ fn kept_walks_hold_the_mode_on_either_side_of_a_tie() {
     kept.offer(&[2.0], 2.0, &[20.0]);
     kept.offer(&[3.0], 2.0, &[30.0]);
     assert_eq!(kept.held(&[3.0]), Some(2.0), "`held` reads the tie slot");
+}
+
+/// A point walked before is not integrated again, unless its walk kept an unfinished segment or a
+/// clamped step, or abandoned a timeline: the finite-difference gradient decides on the first two
+/// and the fit reports the third, so each is met at every pass. Mutations: hold every walk, or
+/// those of any one of the three -> its case fails; hold none -> the first; drop the
+/// bound -> the length; hold a linear model's -> the last assert.
+#[test]
+fn a_clean_walk_is_held_and_an_unfinished_one_is_not() {
+    use crate::ode::solver::{record_to_stats_sink, with_solver_stats, OdeSolverStats};
+    let parse = |f: &str| {
+        crate::parser::model_parser::parse_model_file(std::path::Path::new(f)).expect("parses")
+    };
+    let [model, linear] = ["examples/mm_oral.ferx", "examples/two_cpt_iv_ode.ferx"].map(parse);
+    let clean = OdeSolverStats::default();
+    let unfinished = OdeSolverStats { unfinished_segments: 1, ..clean };
+    let clamped = OdeSolverStats { min_step_clamped_steps: 1, ..clean };
+    let abandoned = OdeSolverStats { abandoned_non_finite_timeline: 1, ..clean };
+    for (stats, runs) in [(clean, 1), (unfinished, 2), (clamped, 2), (abandoned, 2)] {
+        let (walked, n) = (Walked::default(), std::cell::Cell::new(0));
+        let at = |e: f64| {
+            with_solver_stats(|| {
+                walked.or_walk(&model, &Subject::default(), &[e], || {
+                    n.set(n.get() + 1);
+                    record_to_stats_sink(&stats);
+                    3.0 + e
+                })
+            })
+        };
+        let (first, again) = (at(0.0), at(0.0));
+        assert_eq!((first.0, again.0, n.get()), (3.0, 3.0, runs));
+        assert_eq!(again.1.kept_unfinished_segments(), stats.kept_unfinished_segments());
+        assert_eq!(again.1.kept_clamped_steps(), stats.kept_clamped_steps());
+        assert_eq!(again.1.abandoned_non_finite_timeline, stats.abandoned_non_finite_timeline);
+        at(-0.0);
+        assert_eq!(n.get(), runs + 1, "another point, to the bit");
+    }
+    let walked = Walked::default();
+    for i in 0..Walked::MAX + 5 {
+        assert_eq!(walked.or_walk(&model, &Subject::default(), &[i as f64], || i as f64), i as f64);
+    }
+    assert_eq!(walked.0.borrow().len(), Walked::MAX);
+    let walked = Walked::default();
+    walked.or_walk(&linear, &Subject::default(), &[0.0], || 1.0);
+    assert!(walked.0.borrow().is_empty(), "an exact linear value drives no solver");
 }
 
 /// A subject with no observations (doses only) has a prior-only inner problem and no data term
@@ -7885,5 +8142,97 @@ mod endpoint_programs_are_total {
         assert!((want[0] - ((theta[0] + 0.2).exp() + 0.52)).abs() < 1e-14);
         assert!((got[0] - want[0]).abs() < 1e-15);
         assert_served_and_matches_fd(&model, &s, &[&[0.0], &[0.3]]);
+    }
+}
+
+/// The gradient pass's value stands for the native objective only where it is that, bit for bit:
+/// under fixed event times, a forcing window that moves included, and not under a steady state, a
+/// lag or an infusion whose end moves (measured without the rule: off by 5e-5, 9e-13).
+/// Mutation: `fixed_timeline` answering `true`.
+#[test]
+fn a_gradient_pass_scores_for_the_objective_only_on_a_fixed_timeline() {
+    let model = |given: &str, input: &str| {
+        crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(10.0, 1.0, 100.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+             theta TVX(0.7, 0.01, 8.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_X ~ 0.02\n  \
+             sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+             V = TVV\n  X = TVX * exp(ETA_X)\n{given}[structural_model]\n  \
+             ode(obs_cmt=central, states=[central])\n[odes]\n  \
+             d/dt(central) = {input} - (CL/V) * central / (1 + central / 900)\n[scaling]\n  \
+             obs_scale = V\n[error_model]\n  DV ~ proportional(PROP_ERR)\n"
+        ))
+        .unwrap()
+    };
+    let bolus = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0);
+    let infusion = DoseEvent::new(0.0, 100.0, 1, 25.0, false, 0.0);
+    let steady = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
+    let modeled = DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, RateMode::ModeledDuration);
+    for (label, given, input, dose, fixed) in [
+        ("bolus", "", "0", bolus.clone(), true),
+        ("infusion", "", "0", infusion.clone(), true),
+        ("bolus under F", "  F1 = X\n", "0", bolus.clone(), true),
+        ("window", "", "zero_order(dur=X)", bolus.clone(), true),
+        ("steady state", "", "0", steady, false),
+        ("lag", "  ALAG1 = X\n", "0", bolus.clone(), false),
+        ("route lag", "", "zero_order(dur=V, lag=X)", bolus, false),
+        ("infusion under F", "  F1 = X\n", "0", infusion, false),
+        ("modelled duration", "  D1 = X\n", "0", modeled, false),
+    ] {
+        let m = model(given, input);
+        let times = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 13.0, 15.0, 17.5, 20.0, 24.0];
+        let subj = Subject {
+            id: "1".into(),
+            doses: vec![dose, DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0)],
+            obs_times: times.to_vec(),
+            observations: (0..times.len()).map(|j| 1.0 + 0.1 * j as f64).collect(),
+            obs_cmts: vec![1; times.len()],
+            cens: vec![0; times.len()],
+            ..Default::default()
+        };
+        let p = &m.default_params;
+        let (mut taken, mut worst) = (0, 0.0f64);
+        for k in 0..40 {
+            let e: Vec<f64> = (0..2).map(|i| 0.25 * ((5 * k + 11 * i + 1) as f64).sin()).collect();
+            let native = crate::stats::likelihood::individual_nll(
+                &m,
+                &subj,
+                &p.theta,
+                &e,
+                &p.omega,
+                &p.sigma.values,
+            );
+            let mut x = PassExtras::default();
+            let pass = || {
+                analytic_eta_nll_value_gradient_with_schedule(
+                    &m,
+                    &subj,
+                    &p.theta,
+                    &e,
+                    &p.omega,
+                    &p.sigma.values,
+                    m.residual_cov_at(p),
+                    None,
+                    None,
+                    m.error_spec.obs_keys(&subj).as_ref(),
+                    &mut Vec::new(),
+                    &mut DVector::zeros(2),
+                    &mut DVector::zeros(2),
+                    None,
+                    Some(&mut x),
+                )
+            };
+            let (g, is_native) = EvalRoute::at(&m, &subj, &p.theta, &e).value_is_native(pass);
+            assert!(g.is_some() && native.is_finite(), "{label}");
+            let v = x.value.expect("a value");
+            let gap = (v - native).abs() / native.abs();
+            assert!(gap.is_finite(), "{label}");
+            worst = worst.max(gap);
+            if is_native {
+                taken += 1;
+                assert_eq!(v.to_bits(), native.to_bits(), "{label} at {e:?}");
+            }
+        }
+        eprintln!("{label}: {taken} of 40 taken, worst gap {worst:.1e}");
+        assert_eq!(taken, if fixed { 40 } else { 0 }, "{label}");
     }
 }

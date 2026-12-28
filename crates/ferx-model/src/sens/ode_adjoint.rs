@@ -461,74 +461,32 @@ pub fn fixed_ebe_score(
     let scored: std::cell::RefCell<Option<(f64, Vec<f64>, Vec<f64>)>> = Default::default();
     let ng_adj: std::cell::RefCell<Option<(f64, Vec<f64>, Vec<Vec<f64>>)>> = Default::default();
     let score = |f: &[f64]| -> Option<Vec<Vec<f64>>> {
-        // The kernel plan's inputs: `H` and `η̂` held, so leaves the plan replays at new
-        // values, their adjoints unread.
-        let mut inp = kernel::Inputs::default();
-        let fr: Vec<kernel::Leaf> = f.iter().map(|&v| inp.leaf(v)).collect();
+        let jets = ng.as_ref().map(|(q, g, hq)| NgJets::to_second(*q, g, hq));
         // An SDE subject's variance rows (`f` holds `2n`) carry no η-jets here: `η̂` is held.
-        let gr: Vec<Vec<kernel::Leaf>> = (0..f.len())
-            .map(|j| {
-                (0..sc.width).map(|k| inp.leaf(if j < n_obs { h[(j, k)] } else { 0.0 })).collect()
-            })
-            .collect();
-        let er: Vec<kernel::Leaf> = sc.eta.iter().map(|&v| inp.leaf(v)).collect();
-        let pr0: Option<Vec<kernel::Leaf>> =
-            fpop.as_ref().map(|p| p.iter().map(|&v| inp.leaf(v)).collect());
-        let (pr, om) = param_leaves(&pv, &so, &mut inp);
-        let ngr = ng.as_ref().map(|(q, g, hq)| {
-            ng_leaves(
-                sc.width,
-                &NgJets {
-                    q: *q,
-                    g: g.clone(),
-                    h: (0..g.len()).map(|k| (0..g.len()).map(|l| hq[(k, l)]).collect()).collect(),
-                    t: NgThird::Full(Vec::new()),
-                },
-                &mut inp,
-            )
-        });
-        let variant = kernel::variant_of(&(
-            1u8,
+        let g = |j: usize, k: usize| if j < n_obs { h[(j, k)] } else { 0.0 };
+        let at = ObjectiveAt {
+            ctx: &ctx,
+            so: &so,
+            pv: &pv,
             interaction,
-            sc.width,
-            pr0.is_some(),
-            ng.as_ref().map(|j| j.1.len()),
-            &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
-        ));
-        let kr = kernel::kernel_run(
-            model,
-            subject,
-            variant,
-            crate::sens::num::vm::Layout::F64,
-            &inp.vals,
-            1,
-            &|lv| {
-                let t = |l: kernel::Leaf| l.tr(lv);
-                let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-                let g: Vec<Vec<kj_tr::Tr>> =
-                    gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-                let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-                let p0: Option<Vec<kj_tr::Tr>> =
-                    pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-                let p = param_tr(model, subject, &pr, lv)?;
-                let fv = match ngr.as_ref() {
-                    Some(n) => ng_f_grad(&ctx, &f, &g, &e, &p, &ng_tr(n, lv), interaction)?.0,
-                    None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?.0,
-                };
-                Some(vec![fv])
-            },
-        )?;
-        let sadj = kr.reverse_one(&[1.0])?;
-        let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&sadj) };
-        if let Some(ngr) = ngr.as_ref() {
+            f,
+            g: &g,
+            eta: &sc.eta,
+            fpop: fpop.as_deref(),
+            ng: jets.as_ref(),
+        };
+        let kr = objective_plan::objective_run(1, model, subject, &at, false)?;
+        let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&kr.base[0]) };
+        if let Some(ngr) = kr.ng.as_ref() {
             *ng_adj.borrow_mut() = Some(ng_adjoints(ngr, n_bsv, psi_of));
         }
-        let wf: Vec<f64> = fr.iter().map(|&x| psi_of(x)).collect();
+        let wf: Vec<f64> = kr.f.iter().map(|&x| psi_of(x)).collect();
         let wp: Vec<f64> =
-            pr0.as_ref().map(|p0| p0.iter().map(|&x| psi_of(x)).collect()).unwrap_or_default();
+            kr.fpop.as_ref().map(|p0| p0.iter().map(|&x| psi_of(x)).collect()).unwrap_or_default();
+        let (pr, om) = (&kr.pr, &kr.om);
         let base =
-            packed_gradient(model, template, params, pt.x.len(), &[], &psi_of, &pr, &om, &so, &pv);
-        *scored.borrow_mut() = Some((kr.value(0), base, wp));
+            packed_gradient(model, template, params, pt.x.len(), &[], &psi_of, pr, om, &so, &pv);
+        *scored.borrow_mut() = Some((kr.value, base, wp));
         Some(vec![wf])
     };
     // An endpoint-only subject has no prediction to record: its θ enter through the term.
@@ -634,72 +592,24 @@ pub fn fixed_ebe_score_iov(
         crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone())?,
     );
 
-    let mut inp = kernel::Inputs::default();
-    let fr: Vec<kernel::Leaf> = (0..n_obs).map(|j| inp.leaf(lanes[j * lw])).collect();
-    let gr: Vec<Vec<kernel::Leaf>> =
-        (0..fr.len())
-            .map(|j| {
-                (0..sc.width)
-                    .map(|k| {
-                        if k < n_bsv {
-                            inp.leaf(h[(j, k)])
-                        } else {
-                            inp.leaf(lanes[j * lw + 1 + k])
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-    let pr0: Option<Vec<kernel::Leaf>> =
-        pop.as_ref().map(|(_, v, _)| v.iter().map(|&x| inp.leaf(x)).collect());
-    let er: Vec<kernel::Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
-    let (pr, om) = param_leaves(&pv, &so, &mut inp);
-    let ngr = ng.as_ref().map(|(q, g, hq)| {
-        ng_leaves(
-            sc.width,
-            &NgJets {
-                q: *q,
-                g: g.clone(),
-                h: (0..g.len()).map(|k| (0..g.len()).map(|l| hq[(k, l)]).collect()).collect(),
-                t: NgThird::Full(Vec::new()),
-            },
-            &mut inp,
-        )
-    });
-    let variant = kernel::variant_of(&(
-        2u8,
+    let f: Vec<f64> = (0..n_obs).map(|j| lanes[j * lw]).collect();
+    // The BSV columns held at `h`, the κ columns the plan's own.
+    let g = |j: usize, k: usize| if k < n_bsv { h[(j, k)] } else { lanes[j * lw + 1 + k] };
+    let jets = ng.as_ref().map(|(q, g, hq)| NgJets::to_second(*q, g, hq));
+    let at = ObjectiveAt {
+        ctx: &ctx,
+        so: &so,
+        pv: &pv,
         interaction,
-        sc.width,
-        pr0.is_some(),
-        ng.as_ref().map(|j| j.1.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
-    ));
-    let kr = kernel::kernel_run(
-        model,
-        subject,
-        variant,
-        crate::sens::num::vm::Layout::F64,
-        &inp.vals,
-        1,
-        &|lv| {
-            let t = |l: kernel::Leaf| l.tr(lv);
-            let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-            let g: Vec<Vec<kj_tr::Tr>> =
-                gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-            let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-            let p0: Option<Vec<kj_tr::Tr>> =
-                pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-            let p = param_tr(model, subject, &pr, lv)?;
-            let fv = match ngr.as_ref() {
-                Some(n) => ng_f_grad(&ctx, &f, &g, &e, &p, &ng_tr(n, lv), interaction)?.0,
-                None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?.0,
-            };
-            Some(vec![fv])
-        },
-    )?;
-    let sadj = kr.reverse_one(&[1.0])?;
-    let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&sadj) };
-    let ng_adj = ngr.as_ref().map(|ngr| ng_adjoints(ngr, n_bsv, psi_of));
+        f: &f,
+        g: &g,
+        eta,
+        fpop: pop.as_ref().map(|(_, v, _)| v.as_slice()),
+        ng: jets.as_ref(),
+    };
+    let kr = objective_plan::objective_run(2, model, subject, &at, false)?;
+    let psi_of = |x: kernel::Leaf| -> f64 { x.adj(&kr.base[0]) };
+    let ng_adj = kr.ng.as_ref().map(|ngr| ng_adjoints(ngr, n_bsv, psi_of));
 
     // θ's adjoint: the predictions' (their value and κ-column seeds) through the plan's
     // reverse, and FOCE's population predictions' through theirs.
@@ -708,9 +618,9 @@ pub fn fixed_ebe_score_iov(
     if let Some((plan, _, fwd)) = planned.as_ref() {
         let mut du_bar = vec![0.0; n_obs * lw];
         for j in 0..n_obs {
-            du_bar[j * lw] = psi_of(fr[j]);
+            du_bar[j * lw] = psi_of(kr.f[j]);
             for k in n_bsv..sc.width {
-                du_bar[j * lw + 1 + k] = psi_of(gr[j][k]);
+                du_bar[j * lw + 1 + k] = kr.g_bar[j * sc.width + k];
             }
         }
         let (mut ub, mut pb) = (vec![0.0; sc.width * lw], vec![0.0; n_th * lw]);
@@ -721,7 +631,7 @@ pub fn fixed_ebe_score_iov(
             *t += pb[m * lw];
         }
     }
-    if let (Some((pp, _, pf)), Some(r0)) = (pop.as_ref(), pr0.as_ref()) {
+    if let (Some((pp, _, pf)), Some(r0)) = (pop.as_ref(), kr.fpop.as_ref()) {
         let du_bar: Vec<f64> = r0.iter().map(|&x| psi_of(x)).collect();
         let (mut ub, mut pb) = (vec![0.0; sc.width], vec![0.0; n_th]);
         if !pp.reverse_from(pf, crate::sens::num::vm::Layout::F64, 1, &mut ub, &mut pb, &du_bar) {
@@ -745,12 +655,12 @@ pub fn fixed_ebe_score_iov(
         pt.x.len(),
         &theta_adj,
         &psi_of,
-        &pr,
-        &om,
+        &kr.pr,
+        &kr.om,
         &so,
         &pv,
     );
-    let nll = kr.value(0);
+    let nll = kr.value;
     (nll.is_finite() && grad.iter().all(|g| g.is_finite())).then_some((nll, grad))
 }
 
@@ -852,6 +762,124 @@ pub fn adjoint_gradient(
     go(model, &sc, subject, template, x, objective, held, eta_dx)
 }
 
+/// Every row of `∂(∇_η l)/∂(η, θ)` through a plan's predictions ([`curvature_rows`]).
+pub(super) struct CurvatureRows {
+    n: usize,
+    u: Vec<f64>,
+    p: Vec<f64>,
+}
+
+impl CurvatureRows {
+    /// `∂(∇_η l)_o/∂η_k`, through the predictions.
+    pub(super) fn eta(&self, o: usize, k: usize) -> f64 {
+        self.u[k * (1 + self.n) + 1 + o]
+    }
+    /// `∂(∇_η l)_o/∂θ_j`, through the predictions.
+    pub(super) fn theta(&self, o: usize, j: usize) -> f64 {
+        self.p[j * (1 + self.n) + 1 + o]
+    }
+}
+
+/// The derivatives of `∇_η l` through the first-order forward `fwd` of `plan` in one sweep
+/// ([`kj_fwd::Plan::reverse_curvature_from`]). `seed(o, j)` is `(∂(∇_η l)_o/∂f_j,
+/// ∂(∇_η l)_o/∂G_jo)`: `l` meets η through row `j` only as `f_j`, so by the chain rule
+/// `(∇_η l)_o` reads `G_j` as `w_j·G_jo`, `w_j = ∂l/∂f_j` the same for every `o`, whatever
+/// couples the rows. `None` where the plan's reverse does not run; no rows without an η.
+pub(super) fn curvature_rows(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    if n == 0 {
+        return Some(CurvatureRows { n, u: Vec::new(), p: Vec::new() });
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if CURVATURE_BY_SEEDS.with(|c| c.get()) {
+        return curvature_rows_by_seeds(plan, fwd, n, seed);
+    }
+    let l = 1 + n;
+    let mut du_bar = vec![0.0; plan.n_out() * l];
+    curvature_seeds(n, seed, &mut du_bar);
+    let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; plan.n_theta() * l]);
+    if !plan.reverse_curvature_from(fwd, &mut u, &mut p, &du_bar) {
+        return None;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    CURVATURE_SWEEPS.with(|c| c.set(c.get() + 1));
+    Some(CurvatureRows { n, u, p })
+}
+
+/// [`curvature_rows`]' output adjoints: row `j`'s `w_j` on its value lane, `d_oj` on lane `1 + o`.
+fn curvature_seeds(n: usize, seed: impl Fn(usize, usize) -> (f64, f64), du_bar: &mut [f64]) {
+    for (j, row) in du_bar.chunks_exact_mut(1 + n).enumerate() {
+        for o in 0..n {
+            (row[1 + o], row[0]) = seed(o, j);
+        }
+    }
+}
+
+/// An objective's own first-order reverse of `plan`, seeded with `du_bar`, and
+/// [`curvature_rows`], in one walk back through the plan
+/// ([`kj_fwd::Plan::reverse_gradient_from`]): the η and θ adjoints (`1 + n` lanes each), and the
+/// rows.
+pub(super) fn gradient_and_curvature_rows(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, mut du_bar: Vec<f64>,
+    seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<(Vec<f64>, Vec<f64>, CurvatureRows)> {
+    let l = 1 + n;
+    let (nu, np) = (n * l, plan.n_theta() * l);
+    #[cfg(any(test, feature = "test-support"))]
+    let by_seeds = CURVATURE_BY_SEEDS.with(|c| c.get());
+    #[cfg(not(any(test, feature = "test-support")))]
+    let by_seeds = false;
+    if n == 0 || by_seeds {
+        let (mut u, mut p) = (vec![0.0; nu], vec![0.0; np]);
+        if !plan.reverse_from(fwd, terms::layout1(n), 1, &mut u, &mut p, &du_bar) {
+            return None;
+        }
+        return Some((u, p, curvature_rows(plan, fwd, n, seed)?));
+    }
+    let w = du_bar.len();
+    du_bar.resize(2 * w, 0.0);
+    curvature_seeds(n, seed, &mut du_bar[w..]);
+    let (mut u, mut p) = (vec![0.0; 2 * nu], vec![0.0; 2 * np]);
+    if !plan.reverse_gradient_from(fwd, &mut u, &mut p, &du_bar) {
+        return None;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    CURVATURE_SWEEPS.with(|c| c.set(c.get() + 1));
+    let rows = CurvatureRows { n, u: u.split_off(nu), p: p.split_off(np) };
+    Some((u, p, rows))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: [`curvature_rows`] by one first-order reverse per row.
+    pub static CURVATURE_BY_SEEDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The curvature sweeps that served on this thread, alone or with the objective's reverse.
+    pub static CURVATURE_SWEEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`curvature_rows`]' oracle: row `o` from its own seed of the first-order reverse.
+#[cfg(any(test, feature = "test-support"))]
+fn curvature_rows_by_seeds(
+    plan: &kj_fwd::Plan, fwd: &kj_fwd::Fwd, n: usize, seed: impl Fn(usize, usize) -> (f64, f64),
+) -> Option<CurvatureRows> {
+    let (l, np) = (1 + n, plan.n_theta());
+    let mut out = CurvatureRows { n, u: vec![0.0; n * l], p: vec![0.0; np * l] };
+    for o in 0..n {
+        let mut du = vec![0.0; plan.n_out() * l];
+        for j in 0..plan.n_out() {
+            (du[j * l], du[j * l + 1 + o]) = seed(o, j);
+        }
+        let (mut u, mut p) = (vec![0.0; n * l], vec![0.0; np * l]);
+        if !plan.reverse_from(fwd, terms::layout1(n), 1, &mut u, &mut p, &du) {
+            return None;
+        }
+        (0..n).for_each(|k| out.u[k * l + 1 + o] = u[k * l]);
+        (0..np).for_each(|j| out.p[j * l + 1 + o] = p[j * l]);
+    }
+    Some(out)
+}
+
 /// The gradient [`polish_mode`] walks `‖∇_η l‖∞` down to.
 pub const POLISH_TARGET_TOL: f64 = MODE_STATIONARY_TOL * 0.1;
 
@@ -912,6 +940,13 @@ impl Drop for PolishOff {
     fn drop(&mut self) {
         POLISH_BUDGET.with(|c| c.set(self.0));
     }
+}
+
+/// Test hook: how many AGQ node reverses this thread's streaming loop has run, a proof that a
+/// grid went through it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn agq_node_reverses() -> usize {
+    agq::NODE_REVERSES.with(|c| c.get())
 }
 
 pub fn polish_steps() -> usize {
@@ -1282,7 +1317,7 @@ pub fn apply_expression_scale<T: VmNum>(
         for y in preds.iter_mut() {
             // Production's order: the scale, then the LTBS log (`apply_output_transform`
             // left it for here).
-            *y = crate::sens::ode_provider::ltbs_readout(*y);
+            *y = crate::pk::ltbs_log_g(*y);
         }
     }
     Some(preds)
@@ -1368,10 +1403,24 @@ pub fn record_ode<T: VmNum>(
     let mr_off = MR_PLAN_OFF.with(|c| c.get());
     #[cfg(not(any(test, feature = "test-support")))]
     let mr_off = false;
-    if let Some(s) =
-        crate::pk::modified_release::mr_scope(model, subject, theta, eta).filter(|_| !mr_off)
+    if let Some(s) = crate::pk::modified_release::mr_scope_any_domain(model, subject, theta, eta)
+        .filter(|_| !mr_off)
     {
-        return record_modified_release(model, subject, &s, th, et, prog);
+        // [`mr_scope`](crate::pk::modified_release::mr_scope)'s test of the point, made on the
+        // recording's values: whichever engine records below, the plan's guard holds only
+        // where a recording would pick the same one (#3745).
+        let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
+        let params: Vec<T> =
+            by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
+        let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
+            s.spec,
+            &s.disp,
+            &params,
+            &subject.covariates,
+        )?;
+        if !crate::pk::modified_release::routes_flip(s.spec, &dp, &params) {
+            return record_modified_release(model, subject, &s, th, et, &by_slot, &params, &dp);
+        }
     }
     if static_walk_subject_supported(model, subject) {
         let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
@@ -1441,31 +1490,24 @@ thread_local! {
 /// Admission (`mr_scope`) is the value path's own gate, so value and plan serve one set of
 /// subjects; a point where a recorded branch (a flip-flop domain, a non-positive slope) flips
 /// fails the plan's guard and is re-recorded, where the gate declines to the ODE walk.
+#[allow(clippy::too_many_arguments)]
 pub fn record_modified_release<T: VmNum>(
     model: &CompiledModel, subject: &Subject, s: &crate::pk::modified_release::MrScope<'_>,
-    th: &ThetaLeaves<'_, T>, et: &[T], prog: &crate::parser::model_parser::IndivParamProgram,
+    th: &ThetaLeaves<'_, T>, et: &[T], by_slot: &[Option<T>], params: &[T],
+    dp: &crate::pk::modified_release::DispParams<T>,
 ) -> Option<Vec<T>> {
     use crate::types::{PK_IDX_F, PK_IDX_LAGTIME};
-    let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
-    let params: Vec<T> =
-        by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
-    let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
-        s.spec,
-        &s.disp,
-        &params,
-        &subject.covariates,
-    )?;
     let (lag_cmt, f_bio) = (params[PK_IDX_LAGTIME], params[PK_IDX_F]);
     let preds: Vec<T> = subject
         .obs_times
         .iter()
         .map(|&t| {
             let y = crate::pk::modified_release::mr_observable_g(
-                &dp,
+                dp,
                 &s.spec.input_rate,
                 &subject.doses,
                 T::from_f64(t),
-                &params,
+                params,
                 lag_cmt,
                 f_bio,
             );
@@ -1586,8 +1628,7 @@ pub fn record_analytic<T: VmNum>(
     et: &[T],
 ) -> Option<Vec<T>> {
     if !closed_form_serves(model, subject)
-        || closed_form_reshapes_f_window(model, subject)
-        || closed_form_init_reseeds_per_row(model, subject)
+        || crate::sens::provider::closed_form_walks(model, subject)
     {
         return None;
     }
@@ -1699,7 +1740,7 @@ pub fn closed_form_reshapes_f_window(model: &CompiledModel, subject: &Subject) -
 /// `t = 0` ones: the row carries its own covariates, or the model reads `TIME`. Production
 /// evaluates the re-seed's amount and decay at that row (#3304), which the static
 /// superposition's one snapshot cannot, so these subjects take the closed-form event walk.
-fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
+pub fn closed_form_init_reseeds_per_row(model: &CompiledModel, subject: &Subject) -> bool {
     !model.analytical_init.is_empty()
         && subject.has_resets()
         && (!subject.reset_covariates.is_empty()
@@ -2104,11 +2145,7 @@ pub fn record_cells<T: VmNum>(
         (false, true) => record_analytic_events(model, subject, lay, theta, eta, th, et),
         // Production's own route: the event walk for TV covariates / `TIME` / oral
         // infusion, the `t = 0` static superposition otherwise.
-        (false, false)
-            if crate::sens::provider::subject_routes_to_event_walk(model, subject)
-                || closed_form_reshapes_f_window(model, subject)
-                || closed_form_init_reseeds_per_row(model, subject) =>
-        {
+        (false, false) if crate::sens::provider::closed_form_walks(model, subject) => {
             record_analytic_events(model, subject, None, theta, eta, th, et)
         }
         (false, false) => record_analytic(model, subject, theta, eta, th, et),
@@ -2240,12 +2277,12 @@ fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Opti
 /// The subject's predictions at `eta` (the stacked `[η, κ]` under IOV) into `out`, from the
 /// compiled plan's value-only forward ([`kj_fwd::Plan::run_values`]) instead of the native
 /// predictor; `false` leaves the native predictor to answer. Served only where the plan is
-/// straight-line code (`chunks_only`): a closed form, or an `[odes]` model on the exact linear
+/// exact (`is_exact`): a closed form, or an `[odes]` model on the exact linear
 /// path. Both are one implementation with the native walk (the same generic kernels over `f64`
 /// and over the recording type, host analyses shared), so the values are bit-equal to it (pinned
 /// by `plan_values_are_bit_equal_to_the_native_predictor` and
 /// `linear_ode_plan_values_are_bit_equal_to_the_native_predictor`). A nonlinear ODE drives a
-/// solver loop, so its plan is not `chunks_only` and declines; so do a closed form rerouted to
+/// solver loop, so its plan is not exact and declines; so do a closed form rerouted to
 /// its ODE twin, an SDE and a FREM model, and a recording that is open.
 pub fn plan_values(
     model: &CompiledModel, subject: &Subject,
@@ -2278,7 +2315,7 @@ pub fn plan_values(
                 return None;
             }
             // Declined, not unserved: the plan is fine for the gradient, and must not be marked bad.
-            if !plan.chunks_only() {
+            if !plan.is_exact() {
                 return Some(false);
             }
             plan.run_values(theta, &eta_p, out).then_some(true)
@@ -2508,6 +2545,7 @@ pub fn kjit_record(
     let sane = std::cell::Cell::new(true);
     let rec = kj::recorded(&key.family(), || {
         let mut slot = theta.len();
+        kj::hold(key);
         let th: Vec<kj::Tr> = theta.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
         let et: Vec<kj::Tr> = eta.iter().enumerate().map(|(k, &v)| kj::Tr::eta(k, v)).collect();
         // The reduced basis's network outputs, parameter slots after θ: the networks stand aside.
@@ -2594,6 +2632,17 @@ pub fn plan_forward_in(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    plan_forward_as(model, subject, lay, theta, sigma, eta, layout, false)
+}
+
+/// [`plan_forward_in`]; `pairs`: at the first-order layout, kept for the predictions' curvature
+/// ([`kj_fwd::Plan::curvature_of`]).
+#[allow(clippy::too_many_arguments)]
+fn plan_forward_as(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
+    sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout, pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let (n, n_obs) = (eta.len(), subject.observations.len());
     let n_out = if sigma.is_some() { 2 * n_obs } else { n_obs };
     let l = layout.lanes();
@@ -2624,7 +2673,7 @@ pub fn plan_forward_in(
                 return Some((plan.clone(), du, fwd));
             }
         }
-        serve_forward(plan, layout, &u, &p, n_out)
+        serve_forward_as(plan, layout, &u, &p, n_out, pairs)
     })
 }
 
@@ -2633,9 +2682,19 @@ pub fn plan_forward_in(
 pub fn serve_forward(
     plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    serve_forward_as(plan, layout, u, p, n_obs, false)
+}
+
+fn serve_forward_as(
+    plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
+    pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let l = layout.lanes();
     let mut du = vec![0.0; (n_obs + 1) * l];
-    let fwd = plan.forward_layout(layout, u, p, &mut du)?;
+    let fwd = match pairs {
+        true => plan.forward_pairs(u, p, &mut du)?,
+        false => plan.forward_layout(layout, u, p, &mut du)?,
+    };
     if du[n_obs * l] != 1.0 {
         return None;
     }
@@ -2720,14 +2779,21 @@ impl<D: AsRef<[f64]>> PredLanes<D> {
     }
 }
 
+#[path = "ode_adjoint_coupled.rs"]
+mod coupled;
 #[path = "ode_adjoint_kernel.rs"]
 pub mod kernel;
+#[path = "ode_adjoint_objective.rs"]
+pub mod objective_plan;
+use objective_plan::{ObjectiveAt, ObjectiveRun};
 #[path = "ode_adjoint_terms.rs"]
 pub mod terms;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_tr;
 
 #[path = "ode_adjoint_agq.rs"]
 mod agq;
+#[cfg(any(test, feature = "test-support"))]
+pub use agq::SPLIT_W;
 
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_fwd;
 
@@ -3257,12 +3323,16 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
 
 /// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
 /// every record (the static walk has no per-record disposition, #1920) and the static walk's
-/// scope. Anything else takes the event-driven walk.
+/// scope. Anything else takes the event-driven walk. Not the predictions' condition
+/// (`static_walk_subject_supported`): the hazard's own value solve goes on through a reset.
 #[cfg(feature = "survival")]
 pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
     !subject.has_ss_doses()
+        && !subject.has_cmt_toggles()
+        && model.n_kappa == 0
+        && !subject.has_tv_covariates()
         && !crate::pk::subject_needs_per_event_pk(model, subject)
-        && static_walk_subject_supported(model, subject)
+        && crate::sens::ode_provider::plain_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
@@ -3759,8 +3829,9 @@ pub fn iov_frem_mismatch(model: &CompiledModel, subject: &Subject) -> bool {
 /// Why [`exact_inner_hessian_or_decline`] has no Hessian at a point. Each is a *value*
 /// condition at that `(θ, η)` or a shape the caller never builds, none a scope exclusion of a
 /// parsed model: the objective the Hessian belongs to is itself repelled (or never asked) there,
-/// so a consumer repels too. A decline at a point the objective *does* score is a plan defect,
-/// and only that takes the consumers' finite-difference safety net (`agq::anchor_hessian`,
+/// so a consumer repels too. Where a parameter is itself infinite (`exp(800)`) the objective may
+/// still score, at predictions of 0, while the Hessian's reverse has `0·∞`: that point, and a plan
+/// defect, take the consumers' finite-difference safety net (`agq::anchor_hessian`,
 /// `stats::likelihood`'s non-Gaussian curvature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HessianDecline {
@@ -3808,31 +3879,37 @@ pub fn exact_inner_hessian_or_decline(
         )
     };
     // An endpoint-only subject has no Gaussian rows to record.
-    let p = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
-        PredLanes::new(Vec::new(), w, true)
+    let fwd = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
+        None
     } else {
-        canonical_jets(
-            model,
-            subject,
-            lay.as_deref(),
-            &params.theta,
-            Some(&params.sigma.values),
-            &eta,
+        let sigma = sde_sigma(model, Some(&params.sigma.values)).ok_or(D::Predictions)?;
+        let lay = lay.as_deref();
+        let at = terms::layout1(w);
+        Some(
+            plan_forward_as(model, subject, lay, &params.theta, sigma, &eta, at, w > 0)
+                .ok_or(D::Predictions)?,
         )
-        .ok_or(D::Predictions)?
     };
+    let p = PredLanes::new(fwd.as_ref().map_or(&[][..], |f| f.1.as_slice()), w, false);
     let ctx = LikCtx::new(model, subject, params);
-    let omega = crate::sens::focei_kernel::OmegaT::from_chol_cached(stacked_chol(
-        model, subject, params, w,
-    ))
-    .ok_or(D::Omega)?;
+    let so = StackedOmega::by_entry(stacked_chol(model, subject, params, w));
+    let omega =
+        crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone()).ok_or(D::Omega)?;
     let pv = ParT::of_with_omega(model, subject, params, omega);
-    let f: Vec<f64> = (0..p.rows()).map(|j| p.v(j)).collect();
-    let g: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_g(j).to_vec()).collect();
-    let q: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_q(j).to_vec()).collect();
-    let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f, &g, &q, &eta, &pv)
-        .ok_or(D::Kernel)?;
-    let mut h = DMatrix::from_fn(w, w, |a, b| h[a][b]);
+    let (seeds, mut h) =
+        agq::hessian_seeds(model, subject, &ctx, &so, &pv, &p, &eta).ok_or(D::Kernel)?;
+    let rows = p.rows();
+    for a in 0..w {
+        for b in 0..w {
+            h[(a, b)] += (0..rows).map(|j| seeds[a * rows + j].0 * p.g(j, b)).sum::<f64>();
+        }
+    }
+    let mut h = (&h + h.transpose()) * 0.5;
+    if let Some((plan, _, fwd)) = fwd.as_ref().filter(|_| w > 0) {
+        let weights: Vec<f64> = seeds[..rows].iter().map(|s| s.1).collect();
+        let c = plan.curvature_of(fwd, &weights).ok_or(D::Predictions)?;
+        h.iter_mut().zip(&c).for_each(|(h, c)| *h += c);
+    }
     if !h.iter().all(|v| v.is_finite()) {
         return Err(D::Kernel);
     }
@@ -3990,6 +4067,14 @@ impl StackedOmega {
     fn empty() -> Self {
         StackedOmega { chol: Vec::new(), placed: Vec::new() }
     }
+    /// The factor `chol` alone, each entry a number of its own: a kernel, which is kept while Ω
+    /// moves, reads it. (An entry that is not placed is a constant of the kernel.)
+    fn by_entry(chol: Vec<Vec<f64>>) -> Self {
+        let entries = (0..chol.len()).flat_map(|r| (0..=r).map(move |c| (r, c)));
+        let placed = entries.filter(|&(r, c)| chol[r][c] != 0.0);
+        let placed = placed.map(|at| (usize::MAX, vec![at], 1.0)).collect();
+        StackedOmega { chol, placed }
+    }
 }
 
 pub fn stacked_omega(
@@ -4032,7 +4117,7 @@ pub fn stacked_parts(
         // the compact axes; a pair across two levels is a structural zero, with no leaf.
         let nested = model
             .has_nested_levels()
-            .then(|| crate::stats::stacked_layout::StackedLayout::sens_of(model, subject))
+            .then(|| crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject))
             .flatten();
         for (e, &(r, c)) in lower_tri_entries(nk, oi.diagonal).iter().enumerate() {
             let at: Vec<(usize, usize)> = match &nested {
@@ -4224,6 +4309,17 @@ pub(super) enum NgThird {
 }
 
 impl NgJets {
+    /// The term to second order, its third never read (`η̂` held).
+    fn to_second(q: f64, g: &[f64], h: &DMatrix<f64>) -> Self {
+        let n = g.len();
+        NgJets {
+            q,
+            g: g.to_vec(),
+            h: (0..n).map(|k| (0..n).map(|l| h[(k, l)]).collect()).collect(),
+            t: NgThird::Full(Vec::new()),
+        }
+    }
+
     /// `Σ_{k≥l} a_h[k][l]·∂³q/∂η_k∂η_l∂η_m` for every `m`.
     fn contract_t(&self, a_h: &[Vec<f64>]) -> Option<Vec<f64>> {
         let n = self.g.len();
@@ -4427,8 +4523,8 @@ pub fn run(
 
     // ---- 2. F and ∇_η l from the kernel plan, one (1 + N)-lane reverse ---------------------
     // Every derivative below is a combination of this sweep's input adjoints: `∇_η F` and
-    // `H = ∂(∇_η l)/∂η` through the predictions (one multi-seed reverse of their plans,
-    // seeded with each output's adjoints of `f` and `G`; f_pop does not depend on η), and
+    // `H = ∂(∇_η l)/∂η` through the predictions (one walk back through their plans, which runs
+    // `F`'s reverse and the curvature sweep of every `(∇_η l)_o`; f_pop does not depend on η), and
     // Ψ = F − wᵀ∇_η l and the mode-response rows as fixed linear combinations of the lanes.
     let ctx = LikCtx::new(model, subject, params);
     let so = stacked_omega(model, subject, template, params, n);
@@ -4438,58 +4534,26 @@ pub fn run(
         params,
         crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone())?,
     );
-    let mut inp = kernel::Inputs::default();
-    let fr: Vec<kernel::Leaf> = (0..n_rows).map(|j| inp.leaf(preds.v(j))).collect();
-    let gr: Vec<Vec<kernel::Leaf>> =
-        (0..n_rows).map(|j| (0..n).map(|k| inp.leaf(preds.g(j, k))).collect()).collect();
-    let pr0: Option<Vec<kernel::Leaf>> =
-        planned_pop.as_ref().map(|(_, v, _)| v.iter().map(|&x| inp.leaf(x)).collect());
-    let er: Vec<kernel::Leaf> = eta.iter().map(|&v| inp.leaf(v)).collect();
-    let (pr, om) = param_leaves(&pv, &so, &mut inp);
-    // The non-Gaussian term's value, η-gradient and (symmetric, one input per k ≥ l)
-    // η-Hessian as kernel inputs; their θ-derivatives are contracted with the adjoints in
-    // step 4.
-    let ng_r = ng.as_ref().map(|j| ng_leaves(n, j, &mut inp));
-    // The kernel's code: everything but its leaves that shapes it.
-    let variant = kernel::variant_of(&(
-        0u8,
+    let f: Vec<f64> = (0..n_rows).map(|j| preds.v(j)).collect();
+    let g = |j: usize, k: usize| preds.g(j, k);
+    let at = ObjectiveAt {
+        ctx: &ctx,
+        so: &so,
+        pv: &pv,
         interaction,
-        n,
-        pr0.is_some(),
-        ng.as_ref().map(|j| j.g.len()),
-        &so.placed.iter().map(|p| p.1.clone()).collect::<Vec<_>>(),
-    ));
-    let kr = kernel::kernel_run(
-        model,
-        subject,
-        variant,
-        crate::sens::num::vm::Layout::F64,
-        &inp.vals,
-        1 + n,
-        &|lv| {
-            let t = |l: kernel::Leaf| l.tr(lv);
-            let f: Vec<kj_tr::Tr> = fr.iter().map(|&l| t(l)).collect();
-            let g: Vec<Vec<kj_tr::Tr>> =
-                gr.iter().map(|r| r.iter().map(|&l| t(l)).collect()).collect();
-            let p0: Option<Vec<kj_tr::Tr>> =
-                pr0.as_ref().map(|v| v.iter().map(|&l| t(l)).collect());
-            let e: Vec<kj_tr::Tr> = er.iter().map(|&l| t(l)).collect();
-            let p = param_tr(model, subject, &pr, lv)?;
-            let (fv, lg) = match ng_r.as_ref() {
-                Some(n) => {
-                    objective_ng(&ctx, interaction, &f, &g, &e, p0.as_deref(), &ng_tr(n, lv), &p)?
-                }
-                None => objective(&ctx, interaction, &f, &g, &e, p0.as_deref(), &p)?,
-            };
-            Some(std::iter::once(fv).chain(lg).collect())
-        },
-    )?;
-    // Every output's adjoint at every leaf: one reverse seeded with each output.
-    let unit = |o: usize| -> Vec<f64> { (0..=n).map(|c| if c == o { 1.0 } else { 0.0 }).collect() };
-    let base = kr.reverse_values(&(0..=n).map(unit).collect::<Vec<_>>())?;
+        f: &f,
+        g: &g,
+        eta,
+        fpop: planned_pop.as_ref().map(|(_, v, _)| v.as_slice()),
+        ng: ng.as_ref(),
+    };
+    let kr = objective_plan::objective_run(0, model, subject, &at, true)?;
+    let ObjectiveRun { f: fr, fpop: pr0, eta: er, pr, om, ng: ng_r, base, .. } = &kr;
+    // `(∇_η l)_k`.
+    let grad_val = |k: usize| kr.grad_l[k];
     let ba = |o: usize, x: kernel::Leaf| x.adj(&base[o]);
-    // Every lane's adjoints of the predictions through their plans, one reverse each seeded
-    // with all `1 + N` lanes: per lane its η-derivative (value lanes of η's slots) and its θ
+    // Every lane's adjoints of the predictions through their plans
+    // (`gradient_and_curvature_rows`): per lane its η-derivative (value lanes of η's slots) and its θ
     // (then an SDE's σ) derivative, which step 4 combines per output.
     let n_sigma = if planned_p.is_some() { params.sigma.values.len() } else { 0 };
     let n_lanes = 1 + n;
@@ -4500,27 +4564,29 @@ pub fn run(
         let rows = plan.n_out();
         let l = fl.lanes();
         let w = rows * l;
-        let mut du_bar = vec![0.0; n_lanes * w];
-        for o in 0..n_lanes {
-            for j in 0..rows {
-                du_bar[o * w + j * l] = ba(o, fr[row0 + j]);
-                for k in 0..n {
-                    du_bar[o * w + j * l + 1 + k] = ba(o, gr[row0 + j][k]);
-                }
+        let mut du_bar = vec![0.0; w];
+        for j in 0..rows {
+            du_bar[j * l] = ba(0, fr[row0 + j]);
+            for k in 0..n {
+                du_bar[j * l + 1 + k] = kr.g_bar[(row0 + j) * n + k];
             }
         }
         let np = plan.n_theta();
-        let mut u_bar = vec![0.0; n_lanes * n * l];
-        let mut p_bar = vec![0.0; n_lanes * np * l];
-        if !plan.reverse_from(fwd, fl, n_lanes, &mut u_bar, &mut p_bar, &du_bar) {
-            return None;
+        let (u_bar, p_bar, rev) = gradient_and_curvature_rows(plan, fwd, n, du_bar, |o, j| {
+            (ba(1 + o, fr[row0 + j]), kr.s[row0 + j])
+        })?;
+        for (k, d) in pred_eta[0].iter_mut().enumerate() {
+            *d += u_bar[k * l];
         }
-        for o in 0..n_lanes {
-            for (k, d) in pred_eta[o].iter_mut().enumerate() {
-                *d += u_bar[(o * n + k) * l];
+        for (j, t) in pred_theta[0].iter_mut().take(np).enumerate() {
+            *t += p_bar[j * l];
+        }
+        for o in 0..n {
+            for (k, d) in pred_eta[1 + o].iter_mut().enumerate() {
+                *d += rev.eta(o, k);
             }
-            for (j, t) in pred_theta[o].iter_mut().take(np).enumerate() {
-                *t += p_bar[(o * np + j) * l];
+            for (j, t) in pred_theta[1 + o].iter_mut().take(np).enumerate() {
+                *t += rev.theta(o, j);
             }
         }
         row0 += rows;
@@ -4541,7 +4607,7 @@ pub fn run(
     let grad_f = DVector::from_column_slice(&d_eta(0)?);
     let rows: Vec<Vec<f64>> = (0..n).map(|k| d_eta(1 + k)).collect::<Option<_>>()?;
     let h = DMatrix::from_fn(n, n, |k, m| 0.5 * (rows[k][m] + rows[m][k]));
-    let grad_l: Vec<f64> = (0..n).map(|k| kr.value(1 + k)).collect();
+    let grad_l: Vec<f64> = (0..n).map(grad_val).collect();
     let fz = if interaction { None } else { planned_pop.as_ref().map(|(_, v, _)| v.clone()) };
     let Some(w) = mode_solve(&h, &grad_f, &grad_l, || {
         let mut g =
@@ -4561,7 +4627,7 @@ pub fn run(
     };
     if let Some(o) = eta_dx.as_deref_mut().filter(|o| o.polishing) {
         o.polish = polish_proposal(&h, &grad_l).filter(|p| !(p.gn <= POLISH_TARGET_TOL));
-        o.objective = Some(kr.value(0));
+        o.objective = Some(kr.value);
     }
 
     // ---- 3. Ψ = F − wᵀ∇_η l and (with the mode response) its rows, from the lanes -----
@@ -4576,7 +4642,7 @@ pub fn run(
     // Each output's adjoint row: its combination of the kernel outputs' rows.
     // Combined per leaf, at the leaves that are read: most of a recording's inputs are not.
     let row_at =
-        |o: usize, i: usize| -> f64 { coefs[o].iter().zip(&base).map(|(a, r)| a * r[i]).sum() };
+        |o: usize, i: usize| -> f64 { coefs[o].iter().zip(base).map(|(a, r)| a * r[i]).sum() };
     #[cfg(any(test, feature = "test-support"))]
     if n_outs > 1 && FAIL_RESPONSE_LANES.with(|f| f.get()) {
         return None;
@@ -4642,8 +4708,8 @@ pub fn run(
         x.len(),
         &lane_theta[0],
         &psi_of,
-        &pr,
-        &om,
+        pr,
+        om,
         &so,
         &pv,
     );
@@ -4660,8 +4726,8 @@ pub fn run(
                 x.len(),
                 &lane_theta[r + 1],
                 &of,
-                &pr,
-                &om,
+                pr,
+                om,
                 &so,
                 &pv,
             );
@@ -4810,7 +4876,63 @@ pub fn run_agq(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
     params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
-    eta_dx: Option<&mut ModeOut>,
+    mut eta_dx: Option<&mut ModeOut>,
+) -> Option<Vec<f64>> {
+    let not_served = std::cell::Cell::new(false);
+    let r = run_agq_via(
+        model,
+        subject,
+        lay,
+        template,
+        params,
+        x,
+        eta,
+        n_agq,
+        exact,
+        held,
+        eta_dx.as_deref_mut(),
+        contracted_route(),
+        &not_served,
+    );
+    // A contracted kernel (the Hessian's reverse, the row weights, the contracted forward or
+    // reverse) did not serve, where the full second-order layout may: take it once, rather than
+    // lose the exact gradient. Not a cost gate: the contracted route is the route.
+    #[cfg(any(test, feature = "test-support"))]
+    if r.is_some() && exact && contracted_route() && !subject.observations.is_empty() {
+        CONTRACTED_RUNS.with(|c| c.set(c.get() + 1));
+    }
+    if r.is_none() && not_served.get() {
+        #[cfg(any(test, feature = "test-support"))]
+        CONTRACTED_RETRIES.with(|c| c.set(c.get() + 1));
+        return run_agq_via(
+            model,
+            subject,
+            lay,
+            template,
+            params,
+            x,
+            eta,
+            n_agq,
+            exact,
+            held,
+            eta_dx,
+            false,
+            &not_served,
+        );
+    }
+    r
+}
+
+/// [`run_agq`] over one second-order route: with `contracted_ok` the exact anchor takes the
+/// contracted route, else the full layout. `not_served` records that a contracted kernel did not
+/// serve, the one failure the full layout may not share (any other — no mode, an undefined
+/// objective — is the subject's own).
+#[allow(clippy::too_many_arguments)]
+fn run_agq_via(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, template: &ModelParameters,
+    params: &ModelParameters, x: &[f64], eta: &[f64], n_agq: usize, exact: bool, held: bool,
+    eta_dx: Option<&mut ModeOut>, contracted_ok: bool, not_served: &std::cell::Cell<bool>,
 ) -> Option<Vec<f64>> {
     let theta = &params.theta;
     let ctx = LikCtx::new(model, subject, params);
@@ -4826,9 +4948,20 @@ pub fn run_agq(
     // ---- 1. values at η̂ (the plan's second-order forward): f, G, Q; the exact H and the
     // anchor. An endpoint-only subject has no Gaussian rows to record.
     let n_obs = subject.observations.len();
-    // Only the exact anchor (which differentiates through `H`) reads `Q`; the Gauss-Newton
-    // anchor runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
-    let lay_mode = if exact { terms::layout2(n) } else { terms::layout1(n) };
+    // The exact anchor differentiates through `H`, whose second-order content `Σⱼ ½ℓⱼ′·Qⱼ`
+    // the contracted route never forms as `Q` (design: `ode_adjoint_agq.rs`): it runs first
+    // order, takes `H` from one curvature sweep and contracts `Q` with `W` in one
+    // contracted forward. The full second-order layout, which forms `Q`, is the test oracle
+    // (`ExactRoute::Layout2`) and the fallback of a kernel that did not serve; a subject with no
+    // prediction rows has no `Q`. The Gauss-Newton anchor never reads
+    // `Q`: it runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
+    let contracted = exact && contracted_ok && n_obs > 0;
+    #[cfg(any(test, feature = "test-support"))]
+    if contracted && EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Declines {
+        not_served.set(true);
+        return None;
+    }
+    let lay_mode = if exact && !contracted { terms::layout2(n) } else { terms::layout1(n) };
     let p1 = if n_obs == 0 || model.is_sde() {
         None
     } else {
@@ -4850,7 +4983,7 @@ pub fn run_agq(
         None
     };
     let lanes_all: Vec<f64> = p1.iter().chain(&p_var).flat_map(|p| p.1.iter().copied()).collect();
-    let pl = PredLanes::new(lanes_all.as_slice(), n, exact);
+    let pl = PredLanes::new(lanes_all.as_slice(), n, exact && !contracted);
     let n_rows = pl.rows();
     let f1: Vec<f64> = (0..n_rows).map(|j| pl.v(j)).collect();
     let g1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_g(j).to_vec()).collect();
@@ -4863,11 +4996,30 @@ pub fn run_agq(
     } else {
         Some(ng_jets3(model, subject, theta, &eta[..n_bsv])?)
     };
+    let mut rev = None;
     let h_exact = if exact {
-        let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
-        let h =
-            crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f1, &g1, &q1, eta, &pv)?;
-        let mut h = DMatrix::from_fn(n, n, |a, b| h[a][b]);
+        let mut h = if contracted {
+            let r = agq::exact_hessian_by_reverse(
+                model,
+                subject,
+                &ctx,
+                &so,
+                &pv,
+                p1.as_ref().or(p_var.as_ref())?,
+                &pl,
+                eta,
+                not_served,
+            )?;
+            let h = r.h.clone();
+            rev = Some(r);
+            h
+        } else {
+            let q1: Vec<Vec<f64>> = (0..n_rows).map(|j| pl.row_q(j).to_vec()).collect();
+            let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(
+                &ctx, &f1, &g1, &q1, eta, &pv,
+            )?;
+            DMatrix::from_fn(n, n, |a, b| h[a][b])
+        };
         if let Some(j) = ng.as_ref() {
             for a in 0..n_bsv {
                 for b in 0..n_bsv {
@@ -4879,58 +5031,9 @@ pub fn run_agq(
     } else {
         None
     };
-    let mut h_a: Vec<Vec<f64>> = if let Some(h_exact) = h_exact.as_ref() {
-        (0..n).map(|a| (0..n).map(|b| h_exact[(a, b)]).collect()).collect()
-    } else {
-        let mut h = crate::sens::focei_kernel::focei_htilde(&ctx, &f1, &g1, eta, &pv)?;
-        if let Some(j) = ng.as_ref() {
-            for a in 0..n_bsv {
-                for b in 0..n_bsv {
-                    h[a][b] += j.h[a][b];
-                }
-            }
-        }
-        h
-    };
-    // Production's fallbacks when the anchor is not positive-definite (a mode the inner
-    // search left loosely converged, a flat direction): the jittered anchor, then the prior
-    // precision `Ω⁻¹`. Each is part of the objective, so the gradient follows it rather
-    // than declining.
-    let nh = h_a.len();
-    let lh = factor_anchor(&mut h_a, pv.omega_inv(nh))?;
-    // The tensor grid: per node its `z`, `c_j = Σ log w + ‖z‖²`, and `b_j` (f64).
-    let one_point = n_agq == 1;
-    let grid: Vec<(Vec<f64>, f64, Vec<f64>)> = if one_point {
-        Vec::new()
-    } else {
-        agq_grid(n_agq, n)
-            .into_iter()
-            .map(|(z, c)| {
-                // b = η̂ + √2·L⁻ᵀz
-                let mut step = vec![0.0; n];
-                for i in (0..n).rev() {
-                    let mut acc = z[i];
-                    for j in (i + 1)..n {
-                        acc -= lh[j][i] * step[j];
-                    }
-                    step[i] = acc / lh[i][i];
-                }
-                let b = (0..n).map(|k| eta[k] + std::f64::consts::SQRT_2 * step[k]).collect();
-                (z, c, b)
-            })
-            .collect()
-    };
-    // The term's value and η-gradient at every node, for its linearisation in `b` there.
-    let ng = match ng {
-        Some(jets) => {
-            let nodes = grid
-                .iter()
-                .map(|(_, _, b)| ng_value_grad(model, subject, theta, &b[..n_bsv]))
-                .collect::<Option<Vec<_>>>()?;
-            Some(AgqNg { jets, nodes })
-        }
-        None => None,
-    };
+    // Each node's `z` and `c = Σ log w + ‖z‖²`; its location follows from the kernel's own anchor
+    // factor (`agq_planned`), production's fallbacks where `H_a` is not positive-definite included.
+    let grid = if n_agq == 1 { Vec::new() } else { agq_grid(n_agq, n) };
     agq::agq_planned(
         model,
         subject,
@@ -4951,7 +5054,71 @@ pub fn run_agq(
         p1.as_ref(),
         p_var.as_ref(),
         &pl,
+        rev.as_ref(),
+        not_served,
     )
+}
+
+/// Which second-order route the exact anchor's gradient takes (test seam, [`set_exact_route`]).
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExactRoute {
+    /// Production: the contracted route ([`contracted_route`]).
+    Auto,
+    /// Always the full second-order layout, forming `Q`: the oracle.
+    Layout2,
+    /// The contracted route, named: what `Auto` takes, pinned by the parity tests and the
+    /// benchmark so they keep measuring it whatever production does.
+    Contracted,
+    /// The contracted route is taken and declines (`None`), whatever the subject: pins the
+    /// fallback to the full layout.
+    Declines,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONTRACTED_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Times this thread took the full layout after a contracted kernel did not serve.
+    pub static CONTRACTED_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Exact-anchor gradients this thread completed through the contracted route (test seam): a
+/// comparison with the full layout says nothing if the contracted route silently fell back.
+#[cfg(any(test, feature = "test-support"))]
+pub fn contracted_runs() -> usize {
+    CONTRACTED_RUNS.with(std::cell::Cell::get)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static EXACT_ROUTE: std::cell::Cell<ExactRoute> = const { std::cell::Cell::new(ExactRoute::Auto) };
+}
+
+/// Pin this thread's exact-anchor gradients (Laplace, exact AGQ) to one route.
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_exact_route(r: ExactRoute) {
+    EXACT_ROUTE.with(|c| c.set(r));
+}
+
+/// Whether the exact anchor takes the contracted route (the full second-order layout, forming
+/// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
+/// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
+/// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
+/// first-order reverse 2; contracted ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
+/// lanes stand in for reverse 2), the contracted forward and reverse (over `1 + 2q` lanes then, `2 + q` now), and
+/// the row-weight kernel, adopting the inner solve's first-order forward. Measured
+/// (`bench_contracted_routes`: interleaved, min of 600, Laplace, `ci-fast`, the fixture
+/// registered and the inner solve's forward kept as in a fit; µs dense → directional, two runs):
+/// closed form `q = 2` 21.5 → 21.6 and 21.6 → 21.4 (AGQ3 52.8 → 52.6, 53.4 → 52.0), `q = 3`
+/// 32.2 → 29.5, `q = 4` 43.0 → 36.6 (AGQ3 432.7 → 432.0, 452.9 → 455.9); ODE `q = 3` 39.2 → 37.6,
+/// `q = 4` 86.6 → 73.8, `q = 6` 4.6 → 3.5 ms, `q = 8` 16–18 → 10–11 ms (peak RSS 90 → 70 MB);
+/// IOV `q = 12` 308–322 → 296–302, `q = 14` 766–970 → 678–815.
+fn contracted_route() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if EXACT_ROUTE.with(std::cell::Cell::get) == ExactRoute::Layout2 {
+        return false;
+    }
+    true
 }
 
 /// The tensor Gauss–Hermite grid over `n` dimensions: per node its `z` and
@@ -4976,13 +5143,6 @@ pub fn agq_grid(n_agq: usize, n: usize) -> Vec<(Vec<f64>, f64)> {
             return out;
         }
     }
-}
-
-/// A subject's non-Gaussian term on the AGQ grid: its third-order η-jets at `η̂` and its
-/// value and η-gradient at each node.
-pub struct AgqNg {
-    jets: NgJets,
-    nodes: Vec<(f64, Vec<f64>)>,
 }
 
 /// The non-Gaussian term's value and η-gradient at `eta` (θ fixed).

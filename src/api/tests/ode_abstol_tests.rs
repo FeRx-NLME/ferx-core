@@ -208,3 +208,111 @@ fn a_closed_form_is_left_alone() {
     assert_eq!(options.ode_abstol, 1e-6);
     assert!(options.user_set_keys.is_empty());
 }
+
+/// The exact conditional Hessian (`laplace`) takes second derivatives of the trajectory, so its
+/// base is 100 times tighter, on data at any scale and wherever the stage sits in a chain; every
+/// other method keeps 1e-6, and a value the user wrote is not touched (#3757).
+#[test]
+fn the_exact_hessian_objective_starts_from_the_plateau() {
+    use EstimationMethod::{Foce, FoceI, Laplace, Saem};
+    let parsed = model(PROPORTIONAL);
+    let run = |methods: &[EstimationMethod], dv: &str, set: Option<f64>| {
+        let mut options = FitOptions {
+            method: *methods.last().expect("a method"),
+            methods: if methods.len() > 1 { methods.to_vec() } else { Vec::new() },
+            ..Default::default()
+        };
+        if let Some(v) = set {
+            options.ode_abstol = v;
+            options.user_set_keys.push("ode_abstol".to_string());
+        }
+        pin_ode_abstol(&parsed.model, &population(&parsed, "100", &[dv]), &mut options);
+        options.ode_abstol
+    };
+    assert_eq!(run(&[Laplace], "50,1,0", None), 1e-8);
+    assert_rel(run(&[Laplace], "1e-4,1,0", None), 1e-12);
+    assert_eq!(run(&[Saem, Laplace], "50,1,0", None), 1e-8);
+    assert_eq!(run(&[Laplace, FoceI], "50,1,0", None), 1e-8);
+    for other in [&[Foce][..], &[FoceI], &[Saem], &[Saem, FoceI]] {
+        assert_eq!(run(other, "50,1,0", None), 1e-6, "{other:?}");
+    }
+    assert_eq!(run(&[Laplace], "50,1,0", Some(1e-6)), 1e-6);
+}
+
+/// The tolerance is what the exact Hessian's derivatives need: under `laplace` the standard
+/// errors of an oral model written as `[odes]` are those of its closed form (#3757). Eight
+/// subjects followed for 120 h, `k_a·t` up to 360, at the closed form's own optimum. The depot is
+/// far below any tolerance after 24 h, and what is left of it carries derivatives no tolerance
+/// bounds. Realised worst standard error (Linux x86_64): 14 % off at `ode_abstol = 1e-6`, 0.16 %
+/// at the default, 0.012 % at 1e-9, 0.003 % at 1e-12.
+///
+/// `rk45` is named because `auto` solves a linear system by matrix exponential, which reads no
+/// tolerance; both sides of the comparison would then be exact.
+#[test]
+fn laplace_standard_errors_of_an_ode_match_the_closed_form() {
+    const T: [f64; 11] = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 48.0, 72.0, 96.0, 120.0];
+    // Per subject: CL, V, KA and the residuals' phase.
+    const P: [[f64; 3]; 8] = [
+        [0.15, 7.0, 1.9],
+        [0.18, 8.2, 1.2],
+        [0.21, 6.6, 2.6],
+        [0.16, 7.6, 1.6],
+        [0.23, 8.8, 2.1],
+        [0.19, 7.3, 1.0],
+        [0.14, 6.9, 3.0],
+        [0.20, 7.9, 1.8],
+    ];
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT\n");
+    for (i, [cl, v, ka]) in P.into_iter().enumerate() {
+        csv += &format!("{},0,.,1,100,1\n", i + 1);
+        for (j, t) in T.into_iter().enumerate() {
+            let k = cl / v;
+            let c = 100.0 * ka / (v * (ka - k)) * ((-k * t).exp() - (-ka * t).exp());
+            let dv = c * (1.0 + 0.13 * ((i * 7 + j * 3 + 1) as f64).sin());
+            csv += &format!("{},{t},{dv:.6},0,.,2\n", i + 1);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("data.csv");
+    std::fs::write(&path, csv).expect("write data");
+    let standard_errors = |structure: &str, extra: &str| {
+        let parsed = parse_full_model(&format!(
+            "[parameters]\n  theta TVCL(0.179915, 0.001, 10)\n  theta TVV(7.512135, 0.1, 100)\n  \
+             theta TVKA(1.791248, 0.01, 50)\n  omega ETA_CL ~ 0.023173\n  omega ETA_V ~ 0.007077\n  \
+             omega ETA_KA ~ 0.100723\n  sigma PROP ~ 0.107125 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  \
+             KA = TVKA * exp(ETA_KA)\n[structural_model]\n{structure}\n\
+             [error_model]\n  DV ~ proportional(PROP)\n\
+             [fit_options]\n  method = laplace\n  maxiter = 0\n  covariance = true\n{extra}"
+        ))
+        .expect("model parses");
+        let (pop, _) = crate::api::read_population_with(
+            &parsed.model,
+            &ReaderSettings::from_parsed(&parsed),
+            path.to_str().expect("utf-8 path"),
+        )
+        .expect("data reads");
+        let init = parsed.model.default_params.clone();
+        let fit = crate::fit(&parsed.model, &pop, &init, &parsed.fit_options).expect("evaluates");
+        let mut se = fit.se_theta.expect("theta standard errors");
+        se.extend(fit.se_omega.expect("omega standard errors"));
+        se
+    };
+    let ode = "  ode(obs_cmt=central, states=[depot, central])\n[odes]\n  \
+               d/dt(depot) = -KA * depot\n  \
+               d/dt(central) = KA * depot - CL / V * central\n[scaling]\n  y = central / V";
+    let exact = standard_errors("  pk one_cpt_oral(cl=CL, v=V, ka=KA)", "");
+    let worst = |extra: &str| {
+        let got = standard_errors(ode, &format!("  ode_method = rk45\n{extra}"));
+        assert_eq!(got.len(), exact.len());
+        got.iter().zip(&exact).fold(0.0f64, |w, (g, e)| {
+            assert!(g.is_finite() && e.is_finite() && *e > 0.0, "{got:?} against {exact:?}");
+            w.max((g / e - 1.0).abs())
+        })
+    };
+    let (default, loose) = (worst(""), worst("  ode_abstol = 1e-6\n"));
+    println!("worst SE error: default {default:.3e}, ode_abstol = 1e-6 {loose:.3e}");
+    // The straddle: on this data the old tolerance fails, so the bound below can fail too.
+    assert!(loose > 0.05, "ode_abstol = 1e-6 is off by {loose:e} only");
+    assert!(default < 0.01, "the default is off by {default:e}");
+}

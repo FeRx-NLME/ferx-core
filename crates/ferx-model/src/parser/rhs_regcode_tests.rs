@@ -410,7 +410,7 @@ fn the_reverse_pass_is_the_forward_tangents_transposed_on_random_programs() {
         Layout { n: 2, m: 0, th: false, wide: false, tan: 0 },
         Layout { n: 8, m: 0, th: false, wide: true, tan: 0 },
         Layout { n: 2, m: 3, th: false, wide: false, tan: 0 },
-        Layout { n: 2, m: 2, th: true, wide: false, tan: 0 },
+        Layout { n: 2, m: 1, th: true, wide: false, tan: 0 },
     ];
     let mut worst = 0.0f64;
     for case in 0..60 {
@@ -514,6 +514,63 @@ fn tangent_rows_split_the_primal_from_each_seeds_tangent_on_random_programs() {
     assert!(worst < 1e-12, "worst relative difference {worst:e}");
 }
 
+/// A direction known to be zero is left out as the tangent is made ([`ir::tangent`]'s `zero`): the
+/// same function, to the operation count, as making it and folding it away, and the same bits.
+#[test]
+fn a_direction_known_to_be_zero_is_never_made() {
+    use super::ir::{self, Layout};
+    use super::kernel_jit::fold_with;
+    const K: usize = 3;
+    let mut rng = Rng(0x5851_F42D_4C95_7F2D);
+    let (mut fewer, mut live) = (0, 0);
+    for case in 0..40 {
+        let odes = random_odes(&mut rng);
+        let prog = program(&odes);
+        let reg = RhsRegProgram::compile(&prog.stmts, &layout(&prog))
+            .unwrap_or_else(|e| panic!("case {case} did not compile ({e:?}):\n{odes}"));
+        let rev = ir::reverse(&ir::forward(&reg.code, reg.n_regs, Layout::F64));
+        let lens = [3, crate::types::EXT_PARAMS_LEN, 4, 3].repeat(2);
+        // Every third input tangent stays, the direction moving with the input.
+        let zero = |arg: u8, off: u32| arg < 12 && (off as usize / K + off as usize % K) % K != 0;
+        let made = |f: ir::Func| {
+            let f = fold_with(&f, |arg, off| (arg >= 8 && zero(arg, off)).then_some(0.0));
+            ir::dedup_calls(f, 0).0
+        };
+        let (dense, sparse) =
+            (ir::tangent(&rev, K, 0, |_, _| false).0, ir::tangent(&rev, K, 0, zero).0);
+        fewer += usize::from(sparse.insts.len() < dense.insts.len());
+        let (dense, sparse) = (made(dense), made(sparse));
+        // A fold shares its two constants with none of the function's own.
+        let ops =
+            |f: &ir::Func| f.insts.iter().filter(|i| !matches!(i, ir::Inst::Const(_))).count();
+        assert_eq!(ops(&dense), ops(&sparse), "case {case}\n{odes}");
+        let mut draw =
+            |n: usize, lo: f64| -> Vec<f64> { (0..n).map(|_| rng.unit() * 3.0 + lo).collect() };
+        let mut args: Vec<Vec<f64>> = lens.iter().map(|&n| draw(n, 0.2)).collect();
+        args.extend(lens.iter().map(|&n| draw(K * n, -1.5)));
+        for (arg, v) in args.iter_mut().enumerate().skip(8) {
+            for (off, x) in v.iter_mut().enumerate() {
+                if zero(arg as u8, off as u32) {
+                    *x = 0.0;
+                }
+            }
+        }
+        let run = |f: &ir::Func| {
+            let mut out = args.clone();
+            ir::interpret(f, &mut out.iter_mut().map(Vec::as_mut_slice).collect::<Vec<_>>());
+            out
+        };
+        for (arg, (a, b)) in run(&dense).iter().zip(&run(&sparse)).enumerate() {
+            for (off, (a, b)) in a.iter().zip(b).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "case {case} {arg}:{off}: {a} {b}\n{odes}");
+                live += usize::from(arg >= 12 && *a != args[arg][off]);
+            }
+        }
+    }
+    assert_eq!(fewer, 40);
+    assert!(live > 40, "the second-order adjoints must be written: {live}");
+}
+
 /// Forward-over-reverse (`ir::tangent` of `ir::reverse`) is the Hessian of `ū·f` applied
 /// to a direction. The oracle derives the same entries a second way, forward-over-forward
 /// (`ir::tangent` twice, which never runs the reverse pass): `∂²(ū·f)/∂uᵢ∂u_j` from a pair
@@ -540,7 +597,7 @@ fn forward_over_reverse_is_the_hessian_on_random_programs() {
         let du_bar: Vec<f64> = (0..3).map(|_| rng.unit() * 2.0 - 1.0).collect();
         let zeros = |n: usize| vec![0.0; n];
         // `ir::tangent` against the tangent interpreter, two directions at once.
-        let t2 = ir::tangent(&fwd, 2, 0).0;
+        let t2 = ir::tangent(&fwd, 2, 0, |_, _| false).0;
         let mut dirs: Vec<Vec<f64>> = [3, n_params, 4, 3].iter().map(|&n| zeros(2 * n)).collect();
         for (a, d) in dirs.iter_mut().enumerate().take(3) {
             for (i, x) in d.iter_mut().enumerate() {
@@ -568,8 +625,8 @@ fn forward_over_reverse_is_the_hessian_on_random_programs() {
         }
         // Forward-over-reverse: row `i` of `H = ∂²(ū·f)/∂u²`, the tangent of `ū` along `eᵢ`.
         let rev = ir::reverse(&fwd);
-        let fr = ir::tangent(&rev, 1, 0).0;
-        let ff = ir::tangent(&ir::tangent(&fwd, 1, 0).0, 1, 0).0;
+        let fr = ir::tangent(&rev, 1, 0, |_, _| false).0;
+        let ff = ir::tangent(&ir::tangent(&fwd, 1, 0, |_, _| false).0, 1, 0, |_, _| false).0;
         for i in 0..3 {
             let mut bufs: Vec<Vec<f64>> = vec![
                 u.clone(),
@@ -1489,7 +1546,7 @@ fn sqrt_derivatives_match_finite_differences() {
     for l in [
         Layout::F64,
         Layout { n: 2, m: 0, th: false, wide: false, tan: 0 },
-        Layout { n: 2, m: 2, th: true, wide: false, tan: 0 },
+        Layout { n: 2, m: 1, th: true, wide: false, tan: 0 },
     ] {
         let w = check_reverse(reg, l, &mut rng, &format!("{l:?}"));
         assert!(w.is_finite(), "{l:?}: {w}");
@@ -1511,7 +1568,7 @@ const ZERO_BASE_POW_ODES: &str = "  d/dt(x1) = x1^0.56
 /// singular at every step size, so `rodas5p`, `rosenbrock23` and `rodas4` could not take one
 /// step from an oral dose on a Hill coefficient below 1 (#3158). At a positive base the two
 /// still agree, the control. Dies when `powf_base_slope` drops its zero-base selection in
-/// `rhs_ir::tangent` (the `NaN`), or drops its `y ≠ 1` conjunct (`x3^1`'s slope reads `0`).
+/// `rhs_ir::tangent` (the `NaN`), or takes it for every exponent (`x3^1`'s slope reads `0`).
 #[test]
 fn the_native_jacobian_of_a_power_at_a_zero_base_is_the_jets() {
     let prog = program(ZERO_BASE_POW_ODES);
@@ -1557,23 +1614,33 @@ fn the_reverse_pass_of_a_power_at_a_zero_base_is_finite() {
     assert!(pb.iter().all(|v| v.is_finite()), "{pb:?}");
 }
 
-/// Every dual route takes the zero-base slope `powf_base_slope` takes: `1` for `x¹` (it is `x`,
-/// #3158 review), `0` for an exponent below 1 (whose true slope is infinite) and above 1, with
-/// the value `powf`'s. Mutation that reddens it: any of `DualT::pow`, `Dual2::powd` or
-/// `Taylor::pow` back to a constant at `x¹`.
+/// Every dual route has the derivatives of `xⁿ` at a zero base: `n(n−1)…(n−k+1)·0ⁿ⁻ᵏ`, with `0` for
+/// an infinite power (an exponent below the order, #3158), and the value `powf`'s. Mutations that
+/// redden it: any of `DualT::pow`, `Dual2::powd` or `Taylor::pow` constant at a zero base.
 #[test]
-fn every_dual_takes_the_zero_base_power_slope() {
+fn every_dual_takes_the_power_rule_at_a_zero_base() {
     use crate::sens::jet::DualT;
     use crate::sens::taylor::Taylor;
-    for (n, slope) in [(0.56, 0.0), (1.0, 1.0), (1.6, 0.0)] {
+    for (n, d) in [
+        (0.0, [1.0, 0.0, 0.0, 0.0]),
+        (0.56, [0.0; 4]),
+        (1.0, [0.0, 1.0, 0.0, 0.0]),
+        (1.6, [0.0; 4]),
+        (2.0, [0.0, 0.0, 2.0, 0.0]),
+        (3.0, [0.0, 0.0, 0.0, 6.0]),
+        (4.0, [0.0; 4]),
+    ] {
         let d2 = PkNum::pow(<Dual2<1> as PkNum>::var(0.0, 0), <Dual2<1> as PkNum>::from_f64(n));
-        assert_eq!((d2.value, d2.grad[0]), (0.0, slope), "Dual2, n = {n}");
-        let dt = PkNum::pow(<DualT<1, f64> as PkNum>::var(0.0, 0), DualT::<1, f64>::from_f64(n));
-        assert_eq!((dt.v, dt.g[0]), (0.0, slope), "DualT, n = {n}");
+        assert_eq!((d2.value, d2.grad[0], d2.hess[0][0]), (d[0], d[1], d[2]), "Dual2, n = {n}");
+        type D2 = DualT<1, DualT<1, f64>>;
+        let inner = <DualT<1, f64> as PkNum>::var(0.0, 0);
+        let dt = PkNum::pow(D2 { v: inner, g: [PkNum::from_f64(1.0)] }, D2::from_f64(n));
+        assert_eq!((dt.v.v, dt.g[0].v, dt.g[0].g[0]), (d[0], d[1], d[2]), "DualT, n = {n}");
         type S = Taylor<1, 3, 4>;
         let ty = PkNum::pow(<S as PkNum>::var(0.0, 0), <S as PkNum>::from_f64(n));
-        assert_eq!((ty.c[0], ty.c[1]), (0.0, slope), "Taylor, n = {n}");
-        assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
+        // A Taylor coefficient is the derivative over `k!`.
+        let want = [d[0], d[1], d[2] / 2.0, d[3] / 6.0];
+        assert_eq!(ty.c[..], want, "Taylor, n = {n}");
     }
 }
 
