@@ -53,8 +53,8 @@ row**. A dose row written before a co-timed `SS=1` row is wiped. A dose
 row written after it superposes on the steady state. NONMEM uses the
 same row order.
 
-Doses after the record are unaffected. A non-SS dose superposes on the
-steady state, and a later `SS=1` record resets the system again. So a
+Dose rows after the record are unaffected, with their `ADDL` doses. A
+non-SS dose superposes on the steady state, and a later `SS=1` record resets the system again. So a
 dataset that flags `SS=1` on every visit reads the steady state of the
 latest visit's regimen in each interval.
 
@@ -86,6 +86,8 @@ does:
 - a lagged infusion whose window opens after the record never starts;
 - an infusion or `zero_order(...)` row before a co-timed `SS=1` row never
   runs, and one after it does;
+- the `ADDL` doses still due from an earlier dose row are not given
+  ([#3762](https://github.com/FeRx-NLME/ferx-core/issues/3762));
 - the tail of an earlier `SS=1` infusion that was still running at its
   own record stops at a later `SS=1` record.
 
