@@ -1568,7 +1568,7 @@ const ZERO_BASE_POW_ODES: &str = "  d/dt(x1) = x1^0.56
 /// singular at every step size, so `rodas5p`, `rosenbrock23` and `rodas4` could not take one
 /// step from an oral dose on a Hill coefficient below 1 (#3158). At a positive base the two
 /// still agree, the control. Dies when `powf_base_slope` drops its zero-base selection in
-/// `rhs_ir::tangent` (the `NaN`), or drops its `y ≠ 1` conjunct (`x3^1`'s slope reads `0`).
+/// `rhs_ir::tangent` (the `NaN`), or takes it for every exponent (`x3^1`'s slope reads `0`).
 #[test]
 fn the_native_jacobian_of_a_power_at_a_zero_base_is_the_jets() {
     let prog = program(ZERO_BASE_POW_ODES);
@@ -1614,23 +1614,33 @@ fn the_reverse_pass_of_a_power_at_a_zero_base_is_finite() {
     assert!(pb.iter().all(|v| v.is_finite()), "{pb:?}");
 }
 
-/// Every dual route takes the zero-base slope `powf_base_slope` takes: `1` for `x¹` (it is `x`,
-/// #3158 review), `0` for an exponent below 1 (whose true slope is infinite) and above 1, with
-/// the value `powf`'s. Mutation that reddens it: any of `DualT::pow`, `Dual2::powd` or
-/// `Taylor::pow` back to a constant at `x¹`.
+/// Every dual route has the derivatives of `xⁿ` at a zero base: `n(n−1)…(n−k+1)·0ⁿ⁻ᵏ`, with `0` for
+/// an infinite power (an exponent below the order, #3158), and the value `powf`'s. Mutations that
+/// redden it: any of `DualT::pow`, `Dual2::powd` or `Taylor::pow` constant at a zero base.
 #[test]
-fn every_dual_takes_the_zero_base_power_slope() {
+fn every_dual_takes_the_power_rule_at_a_zero_base() {
     use crate::sens::jet::DualT;
     use crate::sens::taylor::Taylor;
-    for (n, slope) in [(0.56, 0.0), (1.0, 1.0), (1.6, 0.0)] {
+    for (n, d) in [
+        (0.0, [1.0, 0.0, 0.0, 0.0]),
+        (0.56, [0.0; 4]),
+        (1.0, [0.0, 1.0, 0.0, 0.0]),
+        (1.6, [0.0; 4]),
+        (2.0, [0.0, 0.0, 2.0, 0.0]),
+        (3.0, [0.0, 0.0, 0.0, 6.0]),
+        (4.0, [0.0; 4]),
+    ] {
         let d2 = PkNum::pow(<Dual2<1> as PkNum>::var(0.0, 0), <Dual2<1> as PkNum>::from_f64(n));
-        assert_eq!((d2.value, d2.grad[0]), (0.0, slope), "Dual2, n = {n}");
-        let dt = PkNum::pow(<DualT<1, f64> as PkNum>::var(0.0, 0), DualT::<1, f64>::from_f64(n));
-        assert_eq!((dt.v, dt.g[0]), (0.0, slope), "DualT, n = {n}");
+        assert_eq!((d2.value, d2.grad[0], d2.hess[0][0]), (d[0], d[1], d[2]), "Dual2, n = {n}");
+        type D2 = DualT<1, DualT<1, f64>>;
+        let inner = <DualT<1, f64> as PkNum>::var(0.0, 0);
+        let dt = PkNum::pow(D2 { v: inner, g: [PkNum::from_f64(1.0)] }, D2::from_f64(n));
+        assert_eq!((dt.v.v, dt.g[0].v, dt.g[0].g[0]), (d[0], d[1], d[2]), "DualT, n = {n}");
         type S = Taylor<1, 3, 4>;
         let ty = PkNum::pow(<S as PkNum>::var(0.0, 0), <S as PkNum>::from_f64(n));
-        assert_eq!((ty.c[0], ty.c[1]), (0.0, slope), "Taylor, n = {n}");
-        assert!(ty.c[2..].iter().all(|&c| c == 0.0), "Taylor, n = {n}: {:?}", ty.c);
+        // A Taylor coefficient is the derivative over `k!`.
+        let want = [d[0], d[1], d[2] / 2.0, d[3] / 6.0];
+        assert_eq!(ty.c[..], want, "Taylor, n = {n}");
     }
 }
 

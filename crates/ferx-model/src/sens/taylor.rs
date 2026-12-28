@@ -327,18 +327,15 @@ impl<const P: usize, const ORD: usize, const L: usize> PkNum for Taylor<P, ORD, 
         self.compose(&d[..=ORD])
     }
     fn pow(self, e: Self) -> Self {
-        // A constant exponent is the power rule (`0ⁿ` a constant at a zero base, as the
-        // other duals have it); otherwise `exp(e · ln a)`'s.
+        // A constant exponent is the power rule (at a zero base as `power_below` has it);
+        // otherwise `exp(e · ln a)`'s.
         if e.zero_jet() {
             let (a, n) = (self.c[0], e.c[0]);
-            if a == 0.0 {
-                // `x¹` is `x`, whose slope at zero is `1`; every other exponent is flat (#3158).
-                return if n == 1.0 { self } else { Self::constant(a.ppowf(n)) };
-            }
             let mut d = [0.0; MAX_ORD + 1];
-            let mut fall = 1.0;
-            for k in 0..=ORD {
-                d[k] = fall * a.ppowf(n - k as f64);
+            d[0] = a.ppowf(n);
+            let mut fall = n;
+            for k in 1..=ORD {
+                d[k] = fall * crate::sens::dual2::power_below(a, n - k as f64);
                 fall *= n - k as f64;
             }
             return self.compose(&d[..=ORD]);

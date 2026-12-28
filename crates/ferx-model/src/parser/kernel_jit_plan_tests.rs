@@ -3601,13 +3601,11 @@ fn a_power_has_one_value_at_every_layout() {
 }
 
 /// The inner Hessian by pairs where a power's base is exactly zero and depends on an effect, the
-/// point every search starts from (`TKA·(1 + ECL³)` at `η = 0`): the constant arm is the one that is
-/// kept there, and nothing of the other arm may reach the pairs. Against differences of the values
-/// for exponents whose second derivative at zero is zero, and against the packed second-order
-/// forward, which takes the same arm, for all.
+/// point every search starts from (`TKA·(1 + ECL²)` at `η = 0`): against differences of the values,
+/// and against the packed second-order forward.
 #[test]
-fn pairs_at_a_base_of_zero_are_the_kept_arms() {
-    for (n, differences) in [(2.0, false), (3.0, true), (4.0, true), (2.5, true), (1.0, true)] {
+fn pairs_at_a_base_of_zero_are_the_differences() {
+    for n in [1.0, 2.0, 2.5, 3.0, 4.0] {
         let f = |e: &[Tr]| -> Tr {
             let k = Tr::from_f64;
             let base = e[0] - k(0.5) * e[1];
@@ -3636,7 +3634,7 @@ fn pairs_at_a_base_of_zero_are_the_kept_arms() {
             let got = h[a * 2 + b];
             assert!((got - want).abs() < 1e-13, "exponent {n}, ({a}, {b}): {got} vs {want}");
             // (A base below zero has no real power of 2.5: the difference is one-sided there.)
-            if differences && n.fract() == 0.0 {
+            if n.fract() == 0.0 {
                 let d = 1e-4;
                 let at = |x: f64, y: f64| {
                     let mut v = [0.0; 2];
@@ -4118,15 +4116,15 @@ fn releasing_on_a_pool_leaves_every_worker_empty() {
 }
 
 /// The exact Jacobian of a power at a zero base (`kernel_jit::jacobian`, what a Rosenbrock
-/// step's start body records) is the forward duals' slope there, finite to second order: `0`
-/// below 1 — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
+/// step's start body records) is the forward duals' slope there, with its own derivative, which for
+/// `x²` is 2: `0` below 1 — not `0.56·0^(−0.44) = inf`, which left `W` singular at every step size, so a Hill
 /// term on a concentration that starts at zero never took a stiff step (#3158) — and `1` for
 /// `x¹`, which is `x` (#3158 review). Recorded on either side of the zero base and run on
 /// either side. Dies when the `Flat::Pow` tangent drops its zero-base selection (the `inf`) or
 /// its `e = 1` arm (`x¹`'s `J` reads `0`).
 #[test]
 fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
-    for n in [0.56, 1.0] {
+    for n in [0.56, 1.0, 1.6, 2.0, 3.0] {
         let jac_of = |e: &[Tr]| -> Vec<Tr> {
             let rhs = |u: &[Tr], p: &[Tr], _t: Tr, du: &mut [Tr]| {
                 du[0] = PkNum::pow(u[0], Tr::k(n)) * p[0]
@@ -4139,15 +4137,11 @@ fn a_recorded_jacobian_of_a_power_at_a_zero_base_is_the_duals_slope() {
             let out = run2(jac_of, [record_at, 3.0], [at, 3.0]);
             let what = format!("n = {n}, recorded at {record_at}, run at {at}");
             assert!(out[0].iter().all(|x| x.is_finite()), "{what}: {:?}", out[0]);
-            let slope = if n == 1.0 {
-                1.0
-            } else if at == 0.0 {
-                0.0
-            } else {
-                n * f64::powf(at, n - 1.0)
-            };
+            let power = |m: f64| if at == 0.0 && m < 0.0 { 0.0 } else { f64::powf(at, m) };
+            let slope = n * power(n - 1.0);
             close(out[0][0], slope * 3.0, &format!("J, {what}"));
             close(out[0][2], slope, &format!("dJ/dp, {what}"));
+            close(out[0][1], 3.0 * n * (n - 1.0) * power(n - 2.0), &format!("dJ/du, {what}"));
         }
     }
 }

@@ -16694,6 +16694,48 @@ fn adjoint_matches_reconverged_fd_on_a_hill_power_at_a_zero_base() {
     }
 }
 
+/// A squared effect at `η = 0`, where every search starts: the exact inner Hessian and the gradient
+/// are those of the product `η·η`, and the square is live there. In a parameter of a closed form and
+/// in the right-hand side of an ODE, also where the square is of a state that is still zero.
+/// Mutation: a power of a zero base without its second derivative (each of `rhs_ir`'s two rules and
+/// `Dual2::powd`).
+#[test]
+fn a_squared_effect_has_its_curvature_at_zero() {
+    let closed = "one_cpt_oral(cl=CL, v=V, ka=KA)";
+    let ode = "ode(obs_cmt=central, states=[depot, central])\n[odes]\n  \
+               d/dt(depot) = -KA * depot\n  \
+               d/dt(central) = KA * depot - CL/V * central * (1 + 0.01 * SQC)\n[scaling]\n  obs_scale = V";
+    for structure in [&format!("pk {closed}"), ode] {
+        let hessian = |sq: &str, sqc: &str| {
+            let text = format!(
+                "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 5.0, 500.0)\n  \
+                 theta TVKA(1.0, 0.05, 20.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.09\n  \
+                 sigma ADD_ERR ~ 0.05 (sd)\n[individual_parameters]\n  \
+                 CL = TVCL * (1 + 0.3 * ETA_CL + 0.4 * {sq})\n  V = TVV * exp(ETA_V)\n  KA = TVKA\n\
+                 [structural_model]\n  {}\n[error_model]\n  DV ~ additive(ADD_ERR)\n",
+                structure.replace("SQC", sqc)
+            );
+            let model = tight(parse_model_string(&text).unwrap());
+            let doses = vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+            ];
+            let s = subject(&model, doses, &TIMES, &[0.1, -0.05]);
+            exact_inner_hessian(&model, &s, &model.default_params, &[0.0, 0.0]).expect("a Hessian")
+        };
+        let power = hessian("ETA_CL^2", "central^2");
+        let product = hessian("ETA_CL * ETA_CL", "(central * central)");
+        let without = hessian("(0 * ETA_CL)", "(central * central)");
+        let gap = rel_gap(power.as_slice(), product.as_slice());
+        eprintln!(
+            "{structure:.8}: gap {gap:.1e}, the square's part {:.1e}",
+            (&product - &without).amax()
+        );
+        assert!(gap < 1e-10, "{gap:.2e}: {power} vs {product}");
+        assert!((&product - &without).amax() > 1e-3 * product.amax(), "the square is live");
+    }
+}
+
 /// #3612, #3611: `TAFD` and `TAD` restart with a reset that restarts `TIME`, in the adjoint as
 /// in the value path. Two doses per period (so `TAD` differs from `TAFD`), a constant input so
 /// the state is non-zero before a period's first dose. Layout 0: the restart row carries the
