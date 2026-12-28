@@ -292,6 +292,13 @@ fn record_pk_at_g<T: PkNum>(
 /// lag, the fixed arrivals and window ends that share an instant with a moving one. In dose
 /// order; the one construction of the list, shared by the interval walk
 /// ([`propagate_bounds_g`]) and an observation's reading ([`obs_group_reading`]).
+///
+/// Two breaks share an instant where their times are **equal**, here and everywhere in the walk
+/// (#3764). A tolerance would be a decision of its own: a recording guards the order of its
+/// breaks as earlier or equal, so one made with an infusion end `1e-10` h before a sample used
+/// to hold the pair as one instant and to serve every earlier end that way. Equality needs no
+/// slack, since every list of breaks computes a break's time by the same expression
+/// (`compute_propagation_bounds`, `DoseIndex`, the schedule's events).
 #[allow(clippy::too_many_arguments)]
 fn collect_breaks<T: PkNum>(
     lo: Option<f64>, hi: Option<f64>, doses: &[DoseEvent], dose_lagtimes: &[f64],
@@ -331,7 +338,7 @@ fn collect_breaks<T: PkNum>(
     // was pre-#486 — the ordinary fixed-dose subject (the hot path) pays nothing.
     //
     // Only doses with an arrival or window end near `[bounds[0], bounds[last]]` are visited
-    // (#2754): an entry can match a break only within `1e-9` of it, and every break lies in
+    // (#2754): an entry can match a break only at its own time, and every break lies in
     // that range, so the other doses' entries were dead — yet each cost a dual add and a push,
     // per dose per interval, which made this list most of a lagged walk. The candidates come
     // in dose order, so the surviving entries, and so every first match, are the scan's.
@@ -393,7 +400,7 @@ fn collect_breaks<T: PkNum>(
     // fixed break with the moving one's jet. Such breaks join the group at their own constant.
     if !has_lag && !moving_bounds.is_empty() {
         let mut fixed: Vec<(f64, T, BrkKind)> = Vec::new();
-        let hit = |v: f64| moving_bounds.iter().any(|m| (m.0 - v).abs() < 1e-9);
+        let hit = |v: f64| moving_bounds.iter().any(|m| m.0 == v);
         for &k in &near {
             let d = &doses[k];
             if !gate.live(doses, k) {
@@ -475,31 +482,31 @@ fn propagate_bounds_g<T: PkNum>(
     // the arrivals up to it and stops at the record's own, jet-free, position; the interval that
     // starts on it crosses the ends there, from that position.
     if let Some(h) = hi.filter(|_| rec_right) {
-        moving_bounds.retain(|m| (m.0 - h).abs() >= 1e-9 || matches!(m.2, BrkKind::Onset(_)));
-        if moving_bounds.iter().any(|m| (m.0 - h).abs() < 1e-9) {
+        moving_bounds.retain(|m| m.0 != h || matches!(m.2, BrkKind::Onset(_)));
+        if moving_bounds.iter().any(|m| m.0 == h) {
             moving_bounds.push((h, T::from_f64(h), BrkKind::Marker));
         }
     }
     if let Some(l) = lo.filter(|_| rec_left) {
-        moving_bounds.retain(|m| (m.0 - l).abs() >= 1e-9 || !matches!(m.2, BrkKind::Onset(_)));
+        moving_bounds.retain(|m| m.0 != l || !matches!(m.2, BrkKind::Onset(_)));
     }
     // Breaks that coincide at the value level cross together (below). A coincident group is
     // the only way this walk differs from the plain lookup, so the ordinary subject keeps it.
     let coincident = moving_bounds
         .iter()
         .enumerate()
-        .any(|(i, m)| moving_bounds[..i].iter().any(|u| (u.0 - m.0).abs() < 1e-9));
+        .any(|(i, m)| moving_bounds[..i].iter().any(|u| u.0 == m.0));
     let dual_pos = |w: f64| -> T {
         if coincident {
             // A group's position is its last member's: every break of it has been crossed.
             for &(val, dual, _) in moving_bounds.iter().rev() {
-                if (w - val).abs() < 1e-9 {
+                if w == val {
                     return dual;
                 }
             }
         } else {
             for &(val, dual, _) in &moving_bounds {
-                if (w - val).abs() < 1e-9 {
+                if w == val {
                     return dual;
                 }
             }
@@ -511,7 +518,6 @@ fn propagate_bounds_g<T: PkNum>(
         if w[1] - w[0] <= 0.0 {
             continue;
         }
-        let mid = 0.5 * (w[0] + w[1]);
         let rates = match known_rates {
             Some(r) => r[wi].map(|r| (r != 0.0).then(|| T::from_f64(r))),
             None => active_rates_g(
@@ -520,7 +526,7 @@ fn propagate_bounds_g<T: PkNum>(
                 dose_inf_dual,
                 topology,
                 reset_floor,
-                mid,
+                (w[0], w[1]),
                 false,
                 index,
             ),
@@ -530,9 +536,8 @@ fn propagate_bounds_g<T: PkNum>(
             // The interval starts on a covariate-change record: the window ends that cross at
             // this instant cross after the record's parameters are in force, from its own
             // position, under the rates that held before them.
-            let ends: Vec<usize> = (0..moving_bounds.len())
-                .filter(|&i| (moving_bounds[i].0 - w[0]).abs() < 1e-9)
-                .collect();
+            let ends: Vec<usize> =
+                (0..moving_bounds.len()).filter(|&i| moving_bounds[i].0 == w[0]).collect();
             if !ends.is_empty() {
                 let mut cur = rates;
                 for &i in &ends {
@@ -553,7 +558,7 @@ fn propagate_bounds_g<T: PkNum>(
             }
         }
         let group: Vec<usize> = if coincident {
-            (0..moving_bounds.len()).filter(|&i| (moving_bounds[i].0 - w[1]).abs() < 1e-9).collect()
+            (0..moving_bounds.len()).filter(|&i| moving_bounds[i].0 == w[1]).collect()
         } else {
             Vec::new()
         };
@@ -584,7 +589,7 @@ fn propagate_bounds_g<T: PkNum>(
     let edge = bounds.last().filter(|_| coincident).and_then(|last| {
         let mut back = moving_bounds.iter().rev();
         let of = |&(_, pos, kind): &(f64, T, BrkKind)| EdgeGroup { pos, last: kind };
-        back.find(|m| (m.0 - last).abs() < 1e-9).map(of)
+        back.find(|m| m.0 == *last).map(of)
     });
     (state, edge)
 }
@@ -759,8 +764,9 @@ fn residual_ends_g<T: PkNum>(
     ends.into_iter().map(|(j, e)| (e, e0 - T::from_f64(j as f64 * d.ii))).collect()
 }
 
-/// The infusion rates (`F·rate`, already summed per compartment) active at clock time `mid`,
-/// laid out as `(central, peripheral-1, peripheral-2, depot)` per the production model→cmt map.
+/// The infusion rates (`F·rate`, already summed per compartment) active all through `[from, to]`,
+/// an interval no infusion starts or stops inside (or a single instant), laid out as
+/// `(central, peripheral-1, peripheral-2, depot)` per the production model→cmt map.
 /// A **modeled** dose contributes its dual rate (`amt/D` or `R`), so the injected magnitude
 /// carries the PK-param jet; a fixed dose contributes its concrete `d.rate`.
 ///
@@ -768,12 +774,15 @@ fn residual_ends_g<T: PkNum>(
 /// correction in [`event_driven_sens_with_doses_g`], so the two cannot drift apart on which
 /// infusions are considered active at a given instant.
 ///
-/// `strict_start` selects the window convention at the query point itself:
-/// * `false` — `t_start <= mid && t_end >= mid`, inclusive at both ends, matching production.
-///   This is what the interval walk wants, where `mid` is strictly inside a sub-interval.
-/// * `true` — `t_start < mid`, i.e. the rates on the segment *immediately before* `mid`. The
-///   observation correction wants exactly this: an infusion **ending** at `mid` is still
-///   contributing (production's full-containment convention), while one **starting** at `mid`
+/// The interval's ends decide, not its midpoint: between two times one rounding step apart the
+/// midpoint is one of them, and a window that only touches the interval there would count.
+///
+/// `strict_start` selects the window convention at a single instant:
+/// * `false` — `t_start <= from && t_end >= to`, inclusive at both ends, matching production.
+///   This is what the interval walk wants.
+/// * `true` — `t_start < from`, i.e. the rates on the segment *immediately before* it. The
+///   observation correction wants exactly this: an infusion **ending** there is still
+///   contributing (production's full-containment convention), while one **starting** there
 ///   is not yet, since the walk propagated into that instant under the old rate set.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn active_rates_g<T: PkNum>(
@@ -782,19 +791,16 @@ pub(crate) fn active_rates_g<T: PkNum>(
     dose_inf_dual: &[Option<(T, T)>],
     topology: &PkTopology,
     reset_floor: f64,
-    mid: f64,
+    (from, to): (f64, f64),
     strict_start: bool,
     // A `DoseIndex` over these `doses` (#2754): binary-search reset cutoff, and only the
     // doses that can carry a rate (`duration > 0`), in dose order — the scan's sums exactly.
     index: &crate::dosing::DoseIndex,
 ) -> Rates<T> {
     let mut rates: Rates<T> = [None; 4];
-    // Built at `mid`; `propagate_bounds_g`'s breaks use the interval's start. No `SS=1` record
-    // lies inside an interval — every dose record is an event — so the two can differ only on a
-    // sliver that ends on a record and starts just over `EVENT_MATCH_TOL` below it, whose
-    // telescoping jet error is O(its width).
+    // The gate `collect_breaks` uses for the interval, at its start.
     let gate =
-        crate::ode::predictions::ResetGate::at_segment_indexed(index, doses, reset_floor, mid);
+        crate::ode::predictions::ResetGate::at_segment_indexed(index, doses, reset_floor, from);
     for &k in index.infusing() {
         let d = &doses[k];
         let lag = dose_lagtimes.get(k).copied().unwrap_or(0.0);
@@ -805,16 +811,16 @@ pub(crate) fn active_rates_g<T: PkNum>(
         if !gate.live(doses, k) {
             continue;
         }
-        let started = |t: f64| if strict_start { t < mid } else { t <= mid };
+        let started = |t: f64| if strict_start { t < from } else { t <= from };
         // The earlier pulses of an SS infusion still infusing after its record (#1121; every
         // overlapping pulse when `T_inf > II`), each on `[t, residual_end]`: a window of no
         // `DoseEvent`. Its reset floor is the record (`gate`), not the arrival.
         let residual = if started(d.time) {
-            crate::dosing::ss_residual_ends(d, lag, 1.0).count_ending_at_or_after(mid)
+            crate::dosing::ss_residual_ends(d, lag, 1.0).count_ending_at_or_after(to)
         } else {
             0
         };
-        let own = d.rate > 0.0 && d.duration > 0.0 && started(t_start) && t_end >= mid;
+        let own = d.rate > 0.0 && d.duration > 0.0 && started(t_start) && t_end >= to;
         let pulses = residual + usize::from(own);
         if pulses > 0 {
             let (one, _) = infusion_window_g(d, dose_inf_dual.get(k).copied().flatten());
@@ -873,7 +879,7 @@ fn obs_boundary_correction<T: PkNum>(
     // A window stopped by a reset — EVID=3/4 or an `SS=1` record reached at `t` (#1586) — has
     // no moving boundary to correct.
     let gate = crate::ode::predictions::ResetGate::at_segment_indexed(index, doses, reset_floor, t);
-    // Only doses with an arrival or window end near `t` can match within `1e-9` (#2754); they
+    // Only doses with an arrival or window end near `t` can have one at `t` (#2754); they
     // come in dose order, so the first match is the scan's, and no dual is built for the rest.
     for k in index.near_moving_points(t, t) {
         let d = &doses[k];
@@ -888,28 +894,19 @@ fn obs_boundary_correction<T: PkNum>(
         };
 
         // (a) The sample sits on this dose's *arrival*. Only moving under a lagtime.
-        if has_lag && (t_start - t).abs() < 1e-9 {
+        if has_lag && t_start == t {
             return Some((dual_start - T::from_f64(t), false));
         }
 
         // (b) The sample sits on the end of an earlier SS pulse still running after the record.
         if has_lag || dose_inf_dual.get(k).copied().flatten().is_some() {
-            for (e_val, e) in residual_ends_g(
-                k,
-                d,
-                dose_lagtimes,
-                dose_lag_dual,
-                dose_inf_dual,
-                t - 2e-9,
-                t + 2e-9,
-            ) {
-                if d.time < t && (e_val - t).abs() < 1e-9 {
-                    return Some((e - T::from_f64(t), true));
-                }
+            let ends = residual_ends_g(k, d, dose_lagtimes, dose_lag_dual, dose_inf_dual, t, t);
+            if let Some(&(_, e)) = ends.first().filter(|_| d.time < t) {
+                return Some((e - T::from_f64(t), true));
             }
         }
         // (c) The sample sits on this dose's infusion *end*.
-        if d.rate > 0.0 && d.duration > 0.0 && ((t_start + d.duration) - t).abs() < 1e-9 {
+        if d.rate > 0.0 && d.duration > 0.0 && t_start + d.duration == t {
             let dual_end = match dose_inf_dual.get(k).copied().flatten() {
                 Some((_, dur_bare)) => dual_start + dur_bare,
                 None if has_lag => dual_start + T::from_f64(d.duration),
@@ -1273,6 +1270,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 _ => (T::from_f64(ev.time), ev.time),
             })
             .collect();
+        let last_event = schedule.events.last().map_or(f64::NEG_INFINITY, |ev| ev.time);
         for (k, d) in eff_doses.iter().enumerate() {
             if d.rate > 0.0 && d.duration > 0.0 {
                 let dur = dose_inf_dual
@@ -1283,16 +1281,20 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 let end_v = d.time + schedule.dose_lagtimes[k] + d.duration;
                 breaks.push((arrival(k) + dur, end_v));
             }
-            for (e_val, e) in residual_ends_g(
-                k,
-                d,
-                &schedule.dose_lagtimes,
-                dose_lag_dual,
-                dose_inf_dual,
-                f64::NEG_INFINITY,
-                schedule.events.iter().map(|ev| ev.time).fold(f64::NEG_INFINITY, f64::max), // nan-ok: event times are finite
-            ) {
-                breaks.push((e, e_val));
+            // An SS infusion's earlier pulses: how many still run at the record, and where each
+            // stops, up to the first past the last event (the later ones stop after that one).
+            // Without it, a pulse that ends after the walk would be free to end inside it.
+            if d.ss && d.rate > 0.0 && d.duration > 0.0 {
+                let lag = schedule.dose_lagtimes[k];
+                let ends = crate::dosing::ss_residual_ends(d, lag, 1.0);
+                let dur = dose_inf_dual.get(k).copied().flatten();
+                let dur = dur.map_or(T::from_f64(d.duration), |(_, w)| w);
+                let lag = dose_lag_dual.get(k).copied().unwrap_or(T::from_f64(lag));
+                let (first, n) = crate::dosing::ss_residual_infusions_g(d, lag, dur);
+                for j in ends.count_ending_after(last_event).saturating_sub(1)..n {
+                    let e = T::from_f64(d.time) + first - T::from_f64(j as f64 * d.ii);
+                    breaks.push((e, ends.end(j)));
+                }
             }
         }
         breaks.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -1596,7 +1598,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                             &[],
                         )
                         .into_iter()
-                        .filter(|m| (m.0 - ev.time).abs() < 1e-9)
+                        .filter(|m| m.0 == ev.time)
                         .collect();
                         let group = here.len() >= 2;
                         let rates = active_rates_g(
@@ -1605,7 +1607,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                             dose_inf_dual,
                             topology,
                             reset_floor,
-                            ev.time,
+                            (ev.time, ev.time),
                             strict_start && !group,
                             &dose_index,
                         );
