@@ -928,11 +928,14 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
     // The first dose's own lag: past 0, a steady state is set at its record and the second dose
     // arrives there at once.
     let cases = doses.iter().flat_map(|&(rate, ii)| {
-        [(rate, ii, 0.0, false), (rate, ii, 0.5, false), (rate, ii, 0.0, true)]
+        let changes = [[5.0, 5.0], [10.0, 10.0], [0.0, 5.0]];
+        [(rate, ii, 0.5, changes[0])].into_iter().chain(changes.map(|cl| (rate, ii, 0.0, cl)))
     });
-    // `changes`: the clearance changes right after the doses, so the derivative has two sides.
+    // The clearances of the sample at the doses and of the later ones. Where they differ from the
+    // doses' own the derivative has two sides; one of 0 empties the system, at an instant here.
     let (mut bad, mut worst, mut moved) = (Vec::new(), 0.0_f64, 0);
-    for (rate, ii, lag, changes) in cases {
+    for (rate, ii, lag, [first, later]) in cases {
+        let changes = [first, later] != [5.0, 5.0];
         for before in ["nothing", "a dose", "a reset"] {
             for second in [None, Some(0.0), Some(50.0)] {
                 let mut rows = vec![row(5.0, if before == "a reset" { 4 } else { 1 }, rate, ii)];
@@ -945,7 +948,10 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
                 // The clearance changes, so the subject is walked.
                 rows.last_mut().unwrap().p[CL] = 7.0;
                 if changes {
-                    rows.iter_mut().filter(|r| r.evid == 0).for_each(|r| r.p[CL] = 10.0);
+                    rows.iter_mut().filter(|r| r.evid == 0).for_each(|r| {
+                        r.p[CL] = if r.t == 5.0 { first } else { later };
+                    });
+                    rows.last_mut().unwrap().p[CL] = 7.0;
                 }
                 let s = subject(&rows, &[CL, LAG], &m);
                 let g = crate::sens::provider::subject_eta_grad(&m, &s, &[1.0], &[0.0, 0.0])
@@ -979,7 +985,7 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
                     worst = worst.max(gap);
                     if gap > 1e-7 {
                         bad.push(format!(
-                            "rate {rate} ii {ii} lag {lag} changes {changes} after {before}, with {second:?}, sample {i}: {} {want}",
+                            "rate {rate} ii {ii} lag {lag} clearances {first} {later} after {before}, with {second:?}, sample {i}: {} {want}",
                             g.df_deta[1]
                         ));
                     }
@@ -988,8 +994,8 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
         }
     }
     eprintln!("worst {worst:e}, moved {moved}");
-    // 422 of the 432 samples have a derivative to lose.
-    assert!(moved > 410, "{moved}");
+    // 530 of the 540 samples have a derivative to lose.
+    assert!(moved > 520, "{moved}");
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 
@@ -1025,6 +1031,16 @@ fn a_state_set_at_a_dose_agrees_with_the_native_value() {
             }
             add("a negative lag", dose(-0.3, 5.0), see(5.0, 5.0));
             add("a negative lag, a sample between", dose(-0.3, 5.0), see(5.2, 6.0));
+            // The arrival is at a record before the dose's own, under other parameters.
+            let mut rows = vec![see(4.5, 20.0), dose(-0.5, 40.0), see(5.5, 10.0), see(9.0, 7.0)];
+            if early {
+                rows.insert(0, row(1.0, 1, 0.0, 0.0, 0.0, 5.0));
+            }
+            cases.push((
+                format!("arrives on a sample: rate {rate} ii {ii} early {early}"),
+                0,
+                rows,
+            ));
         }
     }
     for (rate, ii) in [(50.0, 2.0), (100.0, 2.0), (50.0, 0.0), (0.0, 2.0)] {

@@ -1211,12 +1211,11 @@ pub(crate) fn event_walk_g<T: PkNum>(
         let pos = T::from_f64(t);
         (!dose_lag_dual.is_empty()).then_some(EdgeGroup { pos, last: BrkKind::Marker })
     };
-    // The first event is a record, unless a negative lag puts an arrival ahead of all of them.
-    let starts_on_record = schedule.events[0].kind != EventKind::Dose;
-    let mut edge: Option<EdgeGroup<T>> = still(cur_t).filter(|_| starts_on_record);
+    let mut edge: Option<EdgeGroup<T>> = still(cur_t);
     // Whether the walk stands at an instant that does not move (`propagate_bounds_g`'s
-    // `rec_left`): a record or a reset, not a lagged arrival that shares its time with no record.
-    let mut on_record = starts_on_record;
+    // `rec_left`): a record, the first event or a reset, not a lagged arrival that shares its
+    // time with no record.
+    let mut on_record = true;
     // Whether the state was set at `cur_t`, by the start, a reset or a steady state, rather than
     // carried there by an interval, which holds what the infusions arriving at its end run from
     // their own arrival (a lag of 0 that moves).
@@ -1461,22 +1460,19 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     // walk's to carry on. Before a bolus that `gap` moves, the train alone.
                     let phase = if bolus && gap.is_some() { d.ii } else { 0.0 };
                     state = states.steady(&dose_pk, cmt_idx, &pulse, d.ii, T::from_f64(phase));
-                    if let Some(gap) = gap {
-                        // On to where the walk stands: up to the dose's own record under the
-                        // dose's parameters, as a lagged train is seeded there. The dose itself
-                        // comes below like any other.
-                        let own_record = ev.time == d.time;
-                        let pk = if own_record { &dose_pk } else { over };
+                    if let Some(gap) = gap.filter(|_| ev.time == d.time) {
+                        // At the dose's own record: up to it under the dose's parameters, with
+                        // the earlier pulses running, as a lagged train is seeded there. Back
+                        // from it under those that follow.
                         let (_, n) = crate::dosing::ss_residual_infusions_g(d, lag, d.duration);
-                        state = shift(&mut states, state, gap, pk, &running(n));
-                    } else {
-                        // Where there is none, this dose lands on the empty system: what a
-                        // lagged one, seeded at its record, finds at its arrival.
-                        landed = bolus && state.is_some();
+                        state = shift(&mut states, state, gap, &dose_pk, &running(n));
+                        state = shift(&mut states, state, T::from_f64(0.0) - gap, over, &none);
                     }
+                    // Where there is none, this dose lands on the empty system: what a lagged
+                    // one, seeded at its record, finds at its arrival.
+                    landed = bolus && gap.is_none() && state.is_some();
                     fresh = true;
-                }
-                if let Some(gap) = gap.filter(|_| bolus || fresh) {
+                } else if let Some(gap) = gap.filter(|_| bolus || fresh) {
                     state = shift(&mut states, state, T::from_f64(0.0) - gap, over, &none);
                 }
                 if bolus && !landed {
