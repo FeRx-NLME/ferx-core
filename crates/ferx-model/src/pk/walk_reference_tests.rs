@@ -922,8 +922,9 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
         ss: ii > 0.0,
         p,
     };
-    // Bolus and a 2 h infusion: single, at steady state, and with its pulses overlapping.
-    let doses = [(0.0, 0.0), (50.0, 0.0), (0.0, 3.0), (50.0, 3.0), (50.0, 1.5)];
+    // Bolus and a 2 h infusion: single, at steady state, as long as its interval, and with its
+    // pulses overlapping.
+    let doses = [(0.0, 0.0), (50.0, 0.0), (0.0, 3.0), (50.0, 3.0), (50.0, 2.0), (50.0, 1.5)];
     // The first dose's own lag: past 0, a steady state is set at its record and the second dose
     // arrives there at once.
     let cases = doses.iter().flat_map(|&(rate, ii)| {
@@ -987,18 +988,19 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
         }
     }
     eprintln!("worst {worst:e}, moved {moved}");
-    // 356 of the 360 samples have a derivative to lose.
-    assert!(moved > 340, "{moved}");
+    // 422 of the 432 samples have a derivative to lose.
+    assert!(moved > 410, "{moved}");
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 
 /// Doses whose state the walk sets at their own time, in rarer settings: next to parameters that
-/// empty the system, at a negative lag, and without a lag where an infusion with a moving end
-/// stops on a steady-state one as long as its interval. The gradient's and the plan's values are
-/// the native ones, and the derivative is one of the native value's one-sided ones.
+/// empty the system, at a negative lag, and an infusion as long as its steady-state interval:
+/// where another infusion's moving end stops on it, without a lag, or with one on the depot only.
+/// The gradient's and the plan's values are the native ones, and the derivative by the last
+/// parameter is one of the native value's one-sided ones.
 #[test]
 fn a_state_set_at_a_dose_agrees_with_the_native_value() {
-    let shape = Shape { nc: 1, oral: false };
+    let iv = Shape { nc: 1, oral: false };
     let row = |t: f64, evid: u8, rate: f64, ii: f64, lag: f64, cl: f64| {
         let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
         (p[LAG], p[CL]) = (lag, cl);
@@ -1013,7 +1015,7 @@ fn a_state_set_at_a_dose_agrees_with_the_native_value() {
                 if early {
                     rows.insert(0, row(1.0, 1, 0.0, 0.0, 0.0, 5.0));
                 }
-                cases.push((format!("{what}: rate {rate} ii {ii} early {early}"), LAG, rows));
+                cases.push((format!("{what}: rate {rate} ii {ii} early {early}"), 0, rows));
             };
             let dose = |lag: f64, cl: f64| row(5.0, 1, rate, ii, lag, cl);
             for cl in [0.0, -1.0] {
@@ -1032,20 +1034,42 @@ fn a_state_set_at_a_dose_agrees_with_the_native_value() {
             see(5.5, 5.0),
             see(9.0, 7.0),
         ];
-        cases.push((format!("an infusion ends on it: rate {rate} ii {ii}"), F, rows));
+        cases.push((format!("an infusion ends on it: rate {rate} ii {ii}"), 1, rows));
     }
-    let models = [LAG, F].map(|k| (k, model(shape, &[CL, V, k])));
+    // An estimated duration of 0.9 h into the central compartment.
+    for ii in [0.9, 1.8, 0.0] {
+        let mut dose = row(5.0, 1, -2.0, ii, 0.3, 5.0);
+        dose.cmt = 2;
+        let rows = vec![row(1.0, 1, 0.0, 0.0, 0.3, 5.0), dose, see(5.4, 5.0), see(9.0, 7.0)];
+        cases.push((format!("a lag on the depot only: ii {ii}"), 2, rows));
+    }
+    let models = [
+        (iv, vec![CL, V, LAG]),
+        (iv, vec![CL, V, F]),
+        (Shape { nc: 1, oral: true }, vec![CL, V, KA, LAG, D]),
+    ]
+    .map(|(shape, used)| (model(shape, &used), used));
     let mut bad = Vec::new();
-    for (what, moved, rows) in &cases {
-        let m = &models.iter().find(|m| m.0 == *moved).unwrap().1;
-        let used = [CL, V, *moved];
-        let s = subject(rows, &used, m);
+    for (what, which, rows) in &cases {
+        let (m, used) = &models[*which];
+        let last = used.len() - 1;
+        let eta = |h: f64| {
+            let mut eta = vec![0.0; used.len()];
+            eta[last] = h;
+            eta
+        };
+        let s = subject(rows, used, m);
         let theta = &m.default_params.theta;
-        let at = |h: f64| crate::pk::compute_predictions_with_tv(m, &s, theta, &[0.0, 0.0, h]);
-        let g = crate::sens::provider::subject_eta_grad(m, &s, theta, &[0.0; 3]).expect("served");
+        let at = |h: f64| crate::pk::compute_predictions_with_tv(m, &s, theta, &eta(h));
+        let g = crate::sens::provider::subject_eta_grad(m, &s, theta, &eta(0.0)).expect("served");
         let mut plan = Vec::new();
         let served = crate::sens::ode_provider::adjoint::plan_values(
-            m, &s, None, theta, &[0.0; 3], &mut plan,
+            m,
+            &s,
+            None,
+            theta,
+            &eta(0.0),
+            &mut plan,
         );
         assert!(served, "{what}: no plan");
         let (f, up, up2, down, down2) = (at(0.0), at(1e-5), at(2e-5), at(-1e-5), at(-2e-5));
@@ -1053,7 +1077,7 @@ fn a_state_set_at_a_dose_agrees_with_the_native_value() {
             let same = |x: f64| x == f[i] || (x - f[i]).abs() < 1e-10 * (1.0 + f[i].abs());
             let right = (4.0 * up[i] - 3.0 * f[i] - up2[i]) / 2e-5;
             let left = (3.0 * f[i] - 4.0 * down[i] + down2[i]) / 2e-5;
-            let d = g[i].df_deta[2];
+            let d = g[i].df_deta[last];
             let near = |x: f64| (d - x).abs() < 1e-5 * (1.0 + f[i].abs());
             if !(same(g[i].f) && same(plan[i]) && (near(right) || near(left))) {
                 bad.push(format!(
