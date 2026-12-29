@@ -57,6 +57,15 @@ section of the SDLC for the versioning policy).
   warning, until the next dose arrives. They were 4 to 9% off in one example. If the dose is
   cancelled at every lag the fit can reach, delete its row from the data. Models that do not read
   `TAD`, and doses without a lag, are not affected.
+- **Time-to-event data where a reset restarts `TIME`** (#3803). After an EVID=3/4 row that
+  restarts `TIME`, a single-event endpoint with a built-in `family` scores the event at a later
+  time than the data say, without a warning. An event at 20 h after a reset at 10 h was scored
+  at 31 h, with an objective of 32.39 instead of 21.39. In a model with an `[odes]` block, write
+  the hazard as a formula of `TIME` with `hazard =`, which reads the time in the data.
+- **A reset during follow-up with `hazard =`** (#3801). The reset sets the cumulative hazard to
+  zero, so a single-event record without `TENTRY` that ends after it counts only the hazard since
+  the reset, without a warning. If the hazard before the reset should count, add a `DV = 0`
+  record for the endpoint at the time of the reset, on the row before it.
 
 **Licensing changes in this release** (#3181, #3183, #3184).
 
@@ -103,6 +112,10 @@ names the line.
   below 1 (#2960), and starts from `1e-8` instead of `1e-6` in fits with `laplace` (#3757).
 - **Multi-start fits and model searches** keep `FIX` thetas at their value. With `n_starts > 1`,
   and in searches by default, they were moved before (#3768).
+- **Several records per subject on a single-event time-to-event endpoint** are refused where they
+  overlap, and `simulate()` takes one record per subject and `CMT`. The hazard was counted once
+  for every record before. A `TENTRY` after a reset that restarts `TIME` is now read in its own
+  period (#3797).
 
 A model search started with another ferx version cannot be resumed: run it again without
 `--resume` (#3768).
@@ -6456,6 +6469,21 @@ A model search started with another ferx version cannot be resumed: run it again
   in `[error_model]` follow the same rule, so their values change too for samples `II` or more
   after such a dose: a trough at exactly `II` now reads `II`, not 0. Doses given by `ADDL` or by
   further records restart `TAD`, as before.
+- **Several records of one subject on a single-event `[event_model]` endpoint no longer multiply
+  the hazard** (#3797). Each record counted the full hazard from time 0, without a warning: with
+  two records per subject simulated events came too early, and an extra `DV = 0` row per subject
+  moved a Weibull shape from 2.70 to 5.18. `fit()` and `ferx check` now refuse records that
+  overlap in time at risk, with `E_TTE_RECORDS`: keep one record per subject and `CMT`, or give
+  each record its start in `TENTRY`. `simulate()` takes one record per subject and `CMT` and
+  refuses more with `E_TTE_NOT_SIMULATABLE`, also when they do not overlap, because it drew wrong
+  event times for those too. `E_TTE_RECORDS` also refuses a record after the subject's event, and,
+  with a drug-driven `hazard =`, a reset between a record's `TENTRY` and its `TIME` or inside a
+  censoring interval.
+- **`TENTRY` follows a `TIME` that restarts** (#3797). After an EVID=3/4 row that restarts `TIME`,
+  the later rows were moved to a new period but their `TENTRY` was not, so the entry was read in
+  the first period and the objective was wrong without a warning (11.81 instead of 13.23 in one
+  two-period example). `TENTRY` now moves with `TIME`. Only data with a `TENTRY` above 0 in such a
+  period changes.
 
 ### Security
 - **The dependency tree no longer contains the unmaintained `unsafe-libyaml`**
