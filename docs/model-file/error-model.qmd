@@ -341,8 +341,9 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
   [below](#magnitude-indiv-names)), and on the individual prediction `IPRED`
   ([below](#magnitude-ipred)). It may **not** depend on a random effect (η), on an
   η-dependent individual parameter, on `PRED` or on `DV`. `TAD` — the data-derived time
-  after dose, steady-state aware, no lag time (#1182) — is available beside
-  `TIME`; `TAFD` is not. `TAD` groups a dose and an observation at the same
+  after dose, no lag time (#1182) — is available beside
+  `TIME`; `TAFD` is not. After an `SS=1` dose it keeps counting past `II`.
+  `TAD` groups a dose and an observation at the same
   `TIME` by dose group, as [`ruvsearch`](../tools/ruvsearch.qmd) does: the
   observation belongs to the *previous* dose (`TAD = II`, not `0`), or to
   group `0` at the first dose. At an `SS` dose, record order decides: listed

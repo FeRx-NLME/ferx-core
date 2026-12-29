@@ -2523,8 +2523,9 @@ pub mod tests {
 
     /// **An `SS=1` infusion record is the explicit infusion train**, on a right-hand side
     /// that reads `TAD` — the shape TeunP measured at 24.1 % on #1263 (`45.60` vs `36.74`),
-    /// where the walk's `TAD` anchor folded into `[0, II)` as though a pulse train existed
-    /// that this engine had never built. Now it builds one: the run-in's active and quiet
+    /// where the walk's `TAD` anchor was folded into `[0, II)` as though a pulse train existed
+    /// that this engine had never built. Now it builds one before the record (and the fold after
+    /// it is gone, #3786): the run-in's active and quiet
     /// windows carry the cycle's own pulse as their `TAD` anchor, and the record's residual
     /// infusion is admitted by `active_infusions` as on the ODE path. `F = 0.5` on top, so
     /// the `F`-reshaped window (`bioavailable_infusion`) is exercised on both arms.
@@ -2534,7 +2535,9 @@ pub mod tests {
         let mut pk = make_pk(1.0, 20.0);
         pk[crate::types::PK_IDX_F] = 0.5;
         // AMT 100 at RATE 20: a 5 h window, well inside II = 12.
-        let (ss, train, single, obs_times) = ss_fixture(100.0, 20.0);
+        let (ss, train, single, mut obs_times) = ss_fixture(100.0, 20.0);
+        // Past `II` too, where neither arm has a dose: `TAD` keeps counting (#3786).
+        obs_times.extend([492.0, 498.0, 510.0]);
         let run = |doses: &[DoseEvent]| {
             solve_ekf(
                 &rhs,
@@ -2552,7 +2555,7 @@ pub mod tests {
         };
         let (got, want, was) = (run(&ss), run(&train), run(&single));
         let (e_mean, e_cov) = worst_rel(&got, &want);
-        // Measured: 7.1e-13 / 9.9e-13.
+        // Measured: 7.0e-13 / 1.1e-12 on macOS arm64.
         assert!(
             e_mean < 1e-9 && e_cov < 1e-9,
             "SS=1 infusion vs the explicit infusion train: worst relative error ipred \

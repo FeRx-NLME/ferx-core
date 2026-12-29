@@ -3526,9 +3526,8 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         if t_event.br_cmp(Gt, cur_t) {
             // The segment's `TAD` anchor over every steady-state dose, at the segment start: the
             // same per-dose rule the value walks fold (`dosing::tad_referent`, here over `T`).
-            // An `SS=1` dose's referent is the pulse of whichever cycle the start falls in --
-            // the previous cycle's before the lagged arrival, each later cycle's after it -- so
-            // it moves at every cycle start, which the arrival event alone does not carry. Only
+            // An `SS=1` dose's referent is the previous cycle's pulse before the lagged arrival,
+            // which the arrival event alone does not carry, and that arrival after it. Only
             // an RHS reading `TAD` consumes the anchor; other doses keep their arrival, taken at
             // the dose events.
             if ss_tad_doses {

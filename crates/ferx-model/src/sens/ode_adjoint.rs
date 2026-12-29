@@ -3377,33 +3377,18 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
 }
 
 /// [`crate::ode::predictions::tad_anchor_for`] with each dose's lag a number of type `T`:
-/// the referent [`crate::dosing::tad_referent`] picks — an arrival, a steady state's last
-/// cycle start before `t`, or a seeded steady state's pre-record pulse — as an expression in
+/// the referent [`crate::dosing::tad_referent`] picks — an arrival, or a seeded steady state's
+/// pre-record pulse — as an expression in
 /// its dose's lag, and every choice between doses through the branch API, so a recording
 /// follows the lags. `lags` may be shorter than `doses` (a missing entry is no lag).
 #[cfg(feature = "survival")]
 pub fn tad_anchor_g<T: VmNum>(doses: &[crate::types::DoseEvent], lags: &[T], t: f64) -> T {
-    use crate::sens::num::BranchCmp::{Gt, Le, Lt};
+    use crate::sens::num::BranchCmp::{Gt, Lt};
     let tf = T::from_f64;
     let lag = |i: usize| lags.get(i).copied().unwrap_or(tf(0.0));
-    let eps = 1e-12; // `dosing::TAD_EPS`
-    let referent = |i: usize, d: &crate::types::DoseEvent| -> Option<T> {
-        let arrival = tf(d.time) + lag(i);
-        if arrival.br_cmp_c(Le, t + eps) {
-            if d.ss && d.ii > 0.0 {
-                // `t − (t − arrival).rem_euclid(II)`: the arrival plus its whole cycles by `t`.
-                let elapsed = tf(t) - arrival;
-                let m = elapsed.br_floor_div(d.ii);
-                return Some(arrival + tf(m * d.ii));
-            }
-            return Some(arrival);
-        }
-        (crate::dosing::ss_seeded_at_record_g(d, lag(i)) && d.time <= t + eps)
-            .then(|| tf(d.time) - crate::dosing::ss_seed_phase_g(d, lag(i)))
-    };
     let mut best: Option<T> = None;
     for (i, d) in doses.iter().enumerate() {
-        if let Some(r) = referent(i, d) {
+        if let Some(r) = crate::dosing::tad_referent_g(d, lag(i), tf(t)) {
             best = Some(match best {
                 Some(b) if !r.br_cmp(Gt, b) => b,
                 _ => r,
