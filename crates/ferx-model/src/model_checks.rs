@@ -1583,6 +1583,204 @@ pub fn first_param_reaching_slice<'m>(
     None
 }
 
+/// One event record's time at risk on a single-event `CMT`, `(start, end]`.
+#[cfg(feature = "survival")]
+#[derive(Clone, Copy)]
+pub struct AtRisk {
+    start: f64,
+    end: f64,
+    /// The record ends in the event (exact or interval-censored), not in a censoring.
+    event: bool,
+}
+
+/// Each subject's records on each single-event (`type = tte`) `CMT`, sorted by time at risk. The
+/// records on such a `CMT` are one person's follow-up, but the likelihood scores and
+/// `simulate_tte` draws each on its own (#3797).
+///
+/// A record is at risk from its entry time. An EVID=3/4 reset zeroes the cumulative-hazard
+/// state of an ODE-accumulated hazard, so there it starts no earlier than the latest reset at or
+/// before the record; an analytic `H(t)` runs from the time origin whatever the resets.
+#[cfg(feature = "survival")]
+pub fn single_event_records<'a>(
+    model: &'a CompiledModel, population: &'a Population,
+) -> impl Iterator<Item = (&'a Subject, usize, Vec<AtRisk>)> + 'a {
+    let cmts: Vec<(usize, bool)> = model
+        .endpoints
+        .iter()
+        .filter_map(|(&cmt, ep)| match ep {
+            EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, hazard, .. } => {
+                Some((cmt, matches!(hazard, HazardSpec::OdeAccumulated { .. })))
+            }
+            _ => None,
+        })
+        .collect();
+    population.subjects.iter().flat_map(move |subject| {
+        let on_cmt = |&(cmt, ode): &(usize, bool)| {
+            let mut spans: Vec<AtRisk> = subject
+                .obs_records
+                .iter()
+                .filter_map(|r| match r {
+                    ObsRecord::Event { time, entry_time, cmt: c, event_type } if *c == cmt => {
+                        let resets = subject.reset_times.iter().filter(|&t| ode && t <= time);
+                        Some(AtRisk {
+                            start: resets.copied().fold(*entry_time, f64::max),
+                            end: *time,
+                            event: !matches!(event_type, EventType::RightCensored),
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            spans.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+            (subject, cmt, spans)
+        };
+        cmts.iter().map(on_cmt).collect::<Vec<_>>()
+    })
+}
+
+/// `E_TTE_RECORDS` on block `event_model` (#3797): records on a single-event `CMT` that the
+/// likelihood would score wrongly without a word.
+///
+/// - Two records of a subject overlap in time at risk. Each adds its own `H(TIME) − H(TENTRY)`,
+///   so the overlap would count more than once. Records that do not overlap (start-stop
+///   records) add up to the hazard of the whole follow-up and pass.
+/// - A record follows the subject's event. Under an ODE-accumulated hazard a reset between them
+///   starts a new period, and the record passes.
+/// - Under an ODE-accumulated hazard, a reset lies between a record's delayed entry and its time,
+///   or inside its censoring interval, so `H` is read on both sides of the reset that zeroes it.
+///   An entry before the subject's first record is no delayed entry: `H` is 0 there.
+///
+/// Raised by `fit()` and `ferx check --data`, and by the steps that score the records again
+/// outside a fit: `run_covariance`, `run_sir` and a propensity-matched `compute_npde_npd`. Not
+/// by the predict entry points, which read no event record. `simulate*` takes one record per
+/// subject and refuses any more itself (`validate_tte_simulatable`).
+#[cfg(feature = "survival")]
+pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    let refuse = |message: String| {
+        vec![Diagnostic::error("E_TTE_RECORDS", message).with_block("event_model")]
+    };
+    for (subject, cmt, spans) in single_event_records(model, population) {
+        let who = format!("Subject '{}': single-event endpoint CMT={cmt} has", subject.id);
+        let at = |t: f64| shown(subject.param_time_at(t));
+        // 0 is "no delayed entry"; any other start is on the clock of the record's `TIME`.
+        let span = |s: &AtRisk| {
+            let start = if s.start == 0.0 { 0.0 } else { written_entry(subject, s.start, s.end) };
+            format!("({start}, {}]", at(s.end))
+        };
+        let ode = has_ode_hazard(model, cmt);
+        let per_period = if ode && !subject.reset_times.is_empty() {
+            " and period between EVID=3/4 resets"
+        } else {
+            ""
+        };
+        // Only an ODE-accumulated `H` starts again at a reset.
+        let new_period = |a: &AtRisk, b: &AtRisk| {
+            ode && subject.reset_times.iter().any(|&t| a.end <= t && t <= b.end)
+        };
+        for (i, b) in spans.iter().enumerate().skip(1) {
+            // At risk after an event, or a second event from it on. A censored record that ends
+            // with the event adds nothing after it.
+            let after = |a: &&AtRisk| {
+                let later = b.end > a.end || (b.event && b.start >= a.end);
+                a.event && later && !new_period(a, b)
+            };
+            if let Some(a) = spans[..i].iter().find(after) {
+                return refuse(format!(
+                    "{who} an event at TIME={} and a later record, at risk {}. A subject is no \
+                     longer at risk after the event of a single-event endpoint. Remove the later \
+                     record, or declare `type = rtte` if the event can repeat.",
+                    at(a.end),
+                    span(b),
+                ));
+            }
+            // Sorted by start, so if any two overlap, two neighbours do.
+            let a = &spans[i - 1];
+            if b.start < a.end {
+                return refuse(format!(
+                    "{who} records that overlap in time at risk: {} and {}. Each record counts the \
+                     hazard from its TENTRY (0 when absent) to its TIME, so the overlap would \
+                     count more than once. Keep one record per subject{per_period} on this CMT (a \
+                     `DV=0`, `DV=2` pair is one), at the event or the last follow-up time, or give \
+                     each record its own start in TENTRY. If the event can repeat, declare \
+                     `type = rtte`.",
+                    span(a),
+                    span(b),
+                ));
+            }
+        }
+        if ode {
+            if let Some(message) = reset_inside_record(subject, cmt) {
+                return refuse(format!("{who} {message}"));
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The `TENTRY` as written behind an event record's engine `entry_time`, for messages. The
+/// reader moves both by one offset, so it is read off the record's own `time` (#3797).
+#[cfg(feature = "survival")]
+pub fn written_entry(subject: &Subject, entry_time: f64, time: f64) -> f64 {
+    shown(entry_time - (time - subject.param_time_at(time)))
+}
+
+/// A time for a message: taking the reader's offset off again leaves a last-bit residue.
+#[cfg(feature = "survival")]
+fn shown(t: f64) -> f64 {
+    (t * 1e9).round() / 1e9
+}
+
+/// Whether the hazard of the endpoint on `cmt` is ODE-accumulated (`hazard = ...`), so that an
+/// EVID=3/4 reset zeroes its `H`.
+#[cfg(feature = "survival")]
+fn has_ode_hazard(model: &CompiledModel, cmt: usize) -> bool {
+    matches!(
+        model.endpoints.get(&cmt),
+        Some(EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
+    )
+}
+
+/// What to say of the first record of `subject` on the ODE-accumulated endpoint `cmt` that reads
+/// `H` on both sides of a reset: at a delayed entry and at its time, or at the two ends of its
+/// censoring interval.
+#[cfg(feature = "survival")]
+fn reset_inside_record(subject: &Subject, cmt: usize) -> Option<String> {
+    // `H` is 0 up to the first record, so an entry before it is no delayed entry (#1223).
+    let from = crate::ode::predictions::subject_integration_start(subject).max(0.0);
+    subject.obs_records.iter().find_map(|r| {
+        let ObsRecord::Event { time, entry_time, cmt: c, event_type } = r else {
+            return None;
+        };
+        if *c != cmt {
+            return None;
+        }
+        let reset_after = |start: f64| {
+            subject.reset_times.iter().find(|&&t| from < start && start < t && t <= *time)
+        };
+        let (what, reset) = match (reset_after(*entry_time), event_type) {
+            (Some(reset), _) => (
+                format!("a record with TENTRY={}", written_entry(subject, *entry_time, *time)),
+                reset,
+            ),
+            (None, EventType::IntervalCensored { left, .. }) => (
+                format!(
+                    "an interval-censored event after TIME={}",
+                    shown(subject.param_time_at(*left))
+                ),
+                reset_after(*left)?,
+            ),
+            _ => return None,
+        };
+        Some(format!(
+            "{what} and TIME={}, and an EVID=3/4 reset between them, at TIME={}. The reset zeroes \
+             the cumulative hazard of a `hazard = ...` endpoint, so the hazard between the two \
+             cannot be scored. End the record before the reset, or start it at the reset.",
+            shown(subject.param_time_at(*time)),
+            shown(subject.param_time_at(*reset)),
+        ))
+    })
+}
+
 /// The covariate half of the drug-driven arms of [`check_survival_tv_covariates`] (CTMM #1854,
 /// ODE-accumulated hazard #3155): the first time-varying covariate (sorted) that reaches an
 /// individual parameter the frozen `[odes]` solve feeds into `states`, as
