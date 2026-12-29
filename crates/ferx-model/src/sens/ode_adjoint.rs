@@ -3082,17 +3082,17 @@ pub fn tangent_jac_wins(d: usize, n_obs: usize) -> bool {
 }
 
 /// The predictions and `∂f_j/∂θ_{cols[c]}` (row-major `n_obs × cols.len()`) from one forward
-/// of the subject's plan with a tangent per column, θ's unit tangents seeded in `params` and
-/// η's zero. `None` where the plan cannot run that layout — it still serves the F64 forward,
+/// of the subject's plan with a tangent per column, θ's unit tangents seeded in `params`; the
+/// first `over_eta` columns are `∂f_j/∂η` instead, seeded in η. `None` where the plan cannot run that layout — it still serves the F64 forward,
 /// so the caller's reverse path runs — or where the guard fails at this point.
 pub fn tangent_forward(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], axes: &[f64],
-    cols: &[usize],
+    over_eta: usize, cols: &[usize],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     use crate::sens::num::vm::Layout;
     let n_obs = subject.observations.len();
-    let d = cols.len();
+    let d = over_eta + cols.len();
     let layout = Layout { tan: u8::try_from(d).ok()?, ..Layout::F64 };
     let l = layout.lanes();
     // `Some(None)`: the plan serves, but not at this layout — it must stay in the cache
@@ -3102,13 +3102,16 @@ pub fn tangent_forward(
         let mut u = vec![0.0; pn * l];
         for (k, &a) in axes.iter().enumerate() {
             u[k * l] = a;
+            if k < over_eta {
+                u[k * l + 1 + k] = 1.0;
+            }
         }
         let mut p = vec![0.0; theta.len() * l];
         for (i, &t) in theta.iter().enumerate() {
             p[i * l] = t;
         }
         for (c, &m) in cols.iter().enumerate() {
-            p[m * l + 1 + c] = 1.0;
+            p[m * l + 1 + over_eta + c] = 1.0;
         }
         let mut du = vec![0.0; (n_obs + 1) * l];
         match plan.forward_unkept(layout, &u, &p, &mut du) {
@@ -3123,6 +3126,24 @@ pub fn tangent_forward(
         jac[j * d..(j + 1) * d].copy_from_slice(&du[j * l + 1..j * l + 1 + d]);
     }
     Some((vals, jac))
+}
+
+/// The predictions and their derivatives in every effect and in θ `cols` (row-major
+/// `n_obs × (n_eta + cols.len())`), from one forward. `None` outside the recorders' scope, for an
+/// SDE model, under nested levels, or beyond the widest kernel. A FREM covariate row holds the
+/// PK prediction's values, for the caller to replace.
+pub fn joint_jacobian(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if model.is_sde() || !recorder_in_scope(model) || eta.len() + cols.len() > 48 {
+        return None;
+    }
+    let (rec, _, axes, lay) = resolve(model, subject, theta, eta, None)?;
+    if axes.len() != eta.len() || !(std::ptr::eq(rec, model) || recorder_in_scope(rec)) {
+        return None;
+    }
+    tangent_forward(rec, subject, lay.as_deref(), theta, &axes, eta.len(), cols)
+        .filter(|(f, j)| f.iter().chain(j).all(|v| v.is_finite()))
 }
 
 /// The plan reverses behind [`fixed_eta_theta_contractions`] and [`fixed_eta_theta_adjoint_cols`]:
@@ -3183,7 +3204,7 @@ pub fn fixed_eta_theta_sweeps(
     // weights' contraction of its rows, and no reverse sweep is made at all.
     let tangents = match jac_cols {
         Some(cols) if sigma.is_none() && tangent_jac_wins(cols.len(), n_obs) => {
-            tangent_forward(rec_model, subject, lay.as_deref(), theta, &axes, cols)
+            tangent_forward(rec_model, subject, lay.as_deref(), theta, &axes, 0, cols)
         }
         _ => None,
     };

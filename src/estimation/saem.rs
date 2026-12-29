@@ -4560,12 +4560,12 @@ fn mode_response_mstep(
     }
     let class = |i: usize| mix.map_or(0, |m| m.classes[i]);
     let mut slots: Vec<Option<&mut Posterior>> = hmc.at.iter_mut().map(Option::as_mut).collect();
-    let mut modes: Vec<Option<&mut Vec<f64>>> =
-        (0..n).map(|i| slots[class(i) * n + i].take().map(|p| &mut p.mode)).collect();
+    let mut at: Vec<Option<&mut Posterior>> =
+        (0..n).map(|i| slots[class(i) * n + i].take()).collect();
     let mut solves: Vec<Option<Solve>> =
         hmc.kept.iter_mut().map(|k| Some(k.get_mut().ok()?.take()?.1)).collect();
     let (keeps, damping) = (&hmc.keeps, &mut hmc.damping);
-    let moved = step.run(log_theta, &mut z, &mut modes, &mut solves, keeps, damping);
+    let moved = step.run(log_theta, &mut z, &mut at, &mut solves, keeps, damping);
     let Some(moved) = moved else { return };
     hmc.keeps.settle();
     for (k, solve) in hmc.kept.iter_mut().zip(solves) {

@@ -6218,7 +6218,7 @@ pub(crate) enum Keep {
 pub(crate) struct Solve {
     keep: Keep,
     rows: Vec<crate::sens::provider::ObsGrad>,
-    tape: Option<crate::sens::ode_provider::adjoint::ObsPull>,
+    tape: Option<Box<crate::sens::ode_provider::adjoint::ObsPull>>,
     /// The non-Gaussian records' term and its gradients in the η and in θ.
     events: Option<(f64, Vec<f64>, Vec<f64>)>,
     /// The σ of the derivatives; `None` while they are left for later.
@@ -6226,7 +6226,8 @@ pub(crate) struct Solve {
     /// `None` where the pass does not score the rows (censored or correlated ones).
     pub(crate) data: Option<f64>,
     pub(crate) d_z: Vec<f64>,
-    /// In raw θ, through the predictions and the events; empty for [`Keep::Rows`].
+    /// In raw θ, through the predictions and the events; empty for [`Keep::Rows`]. After a move of
+    /// a mu-referenced θ still that in every other one.
     pub(crate) d_theta: Vec<f64>,
 }
 
@@ -6284,7 +6285,8 @@ impl Solve {
             rows.clear();
             true
         } else if matches!(keep, Keep::Tape | Keep::Value) {
-            tape = adj::exact_obs_values_kept(model, subject, layout, theta, sde, eta, &mut rows);
+            tape = adj::exact_obs_values_kept(model, subject, layout, theta, sde, eta, &mut rows)
+                .map(Box::new);
             tape.is_some()
         } else {
             adj::exact_obs_grads_into(model, subject, layout, theta, sde, eta, &mut rows)

@@ -11,11 +11,13 @@
 //! `docs/estimation/saem.qmd`, "A θ without a random effect under `hmc`".
 
 use crate::estimation::inner_optimizer::Solve;
-use crate::estimation::saem_hmc::{prior_precision, Keeps, Target};
-use crate::estimation::saem_imh::{eta_jacobian_and_preds, gn_map_refine, IMH_GN_MAX_STEPS};
+use crate::estimation::saem_hmc::{prior_precision, Keeps, Posterior, Target};
+use crate::estimation::saem_imh::eta_jacobian_and_preds;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
-use crate::sens::ode_provider::adjoint::fixed_eta_data_score;
+use crate::sens::ode_provider::adjoint::{
+    fixed_eta_data_score, fixed_eta_theta_adjoint_cols, joint_jacobian,
+};
 use crate::stats::likelihood::conditional_eta_precision;
 use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Population, Subject};
 use ferx_model::internal::CompiledModelInternal as _;
@@ -23,10 +25,11 @@ use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use std::sync::{Mutex, PoisonError};
 
-/// One subject's response `A = dη̂/dκ` (`n_eta × n_κ`, packed κ), the η block of the curvature it
-/// solves and the subject's share of the gain.
+/// One subject's response `A = dη̂/dκ` (`n_eta × n_κ`, packed κ) and its share of the gain, at its
+/// mode as the steps since the last renewal have moved it: the step solves the same equations for
+/// any `A` fixed before the draw. Held between renewals it would save another tenth of a fit, and
+/// left one of eight models 0.05 [0.02, 0.08] higher.
 struct Response {
-    h_ee: DMatrix<f64>,
     a: DMatrix<f64>,
     gain: DMatrix<f64>,
 }
@@ -43,33 +46,42 @@ impl Response {
             // No prediction rows: event records, whose curvature is exact, or nothing at all.
             return Some((DMatrix::zeros(0, ne + nk), Vec::new()));
         }
-        let (mut h_eta, f, _) = eta_jacobian_and_preds(model, subject, theta, None, eta)?;
-        crate::estimation::inner_optimizer::overwrite_frem_pseudo_obs_rows(
-            &mut h_eta, model, subject, ne,
-        );
-        let weights = vec![0.0; f.len()];
-        let jac = crate::sens::ode_provider::adjoint::fixed_eta_theta_adjoint_cols(
-            model,
-            subject,
-            theta,
-            eta,
-            Some(cols),
-            &weights,
-        )?
-        .jac?;
+        let w = ne + nk;
+        // One forward over η and θ; past its widest kernel one for each.
+        let (mut f, jac) = match joint_jacobian(model, subject, theta, eta, cols) {
+            Some(x) => x,
+            None => {
+                let (h_eta, f, _) = eta_jacobian_and_preds(model, subject, theta, None, eta)?;
+                let over = Some(cols);
+                let weights = vec![0.0; f.len()];
+                let theta =
+                    fixed_eta_theta_adjoint_cols(model, subject, theta, eta, over, &weights)?.jac?;
+                let at = |j: usize, c: usize| match c.checked_sub(ne) {
+                    None => h_eta[(j, c)],
+                    Some(c) => theta[j * nt + cols[c]],
+                };
+                let jac = (0..f.len() * w).map(|k| at(k / w, k % w)).collect();
+                (f, jac)
+            }
+        };
         // A FREM covariate row predicts `θ + η`.
         let covariate = |j: usize| {
             let ft = subject.fremtype.get(j).filter(|&&ft| ft > 0)?;
-            model.frem_config.as_ref()?.fremtype_to_indices.get(ft).map(|at| at.0)
+            model.frem_config.as_ref()?.fremtype_to_indices.get(ft).copied()
         };
-        let h = DMatrix::from_fn(f.len(), ne + nk, |j, c| {
-            if c < ne {
-                return h_eta[(j, c)];
-            }
-            let t = cols[c - ne];
-            let slope = covariate(j).map_or(jac[j * nt + t], |own| f64::from(own == t));
-            slope * chain[c - ne]
+        let h = DMatrix::from_fn(f.len(), w, |j, c| {
+            let slope = match (covariate(j), c.checked_sub(ne)) {
+                (Some((_, own)), None) => f64::from(own == c),
+                (Some((own, _)), Some(k)) => f64::from(own == cols[k]),
+                (None, _) => jac[j * w + c],
+            };
+            slope * c.checked_sub(ne).map_or(1.0, |k| chain[k])
         });
+        for (j, f) in f.iter_mut().enumerate() {
+            if let Some((t, e)) = covariate(j) {
+                *f = theta[t] + eta[e];
+            }
+        }
         Some((h, f))
     }
 
@@ -118,10 +130,9 @@ impl Response {
             }
         }
         let h_ek = c.view((0, ne), (ne, nk)).into_owned();
-        let h_ee = c.view((0, 0), (ne, ne)).into_owned();
-        let a = -h_ee.clone().cholesky()?.solve(&h_ek);
+        let a = -c.view((0, 0), (ne, ne)).into_owned().cholesky()?.solve(&h_ek);
         let gain = c.view((ne, ne), (nk, nk)) + h_ek.transpose() * &a;
-        Some(Self { h_ee, a, gain })
+        Some(Self { a, gain })
     }
 }
 
@@ -195,26 +206,9 @@ impl ShiftStep<'_> {
         }
     }
 
-    /// The mode reached from `warm` and the response there, whose η block the steps go by.
-    fn response(&self, i: usize, warm: &[f64], chain: &[f64]) -> Option<(Vec<f64>, Response)> {
-        let last = std::cell::RefCell::new(None);
-        let curvature = |z: &[f64]| {
-            let subject = &self.population.subjects[i];
-            let r = Response::at(self.model, subject, self.params, z, self.cols, chain)?;
-            Some(last.borrow_mut().insert(r).h_ee.clone())
-        };
-        let gradient = |z: &[f64]| {
-            let target = Target { theta_score: false, ..self.target(i, &self.params.theta) };
-            target.nll_gradient(z, None).map(|v| v.gradient)
-        };
-        let prior = prior_precision(self.model, self.params, warm.len());
-        let (mode, ..) = gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)?;
-        Some((mode, last.into_inner()?))
-    }
-
     /// Move `x` (packed θ) and every η with it. `etas` holds the chains
     /// (stacked with their occasion effects under IOV)
-    /// one after another, `modes` each subject's mode, which follows its response. A subject
+    /// one after another, `at` each subject's posterior, whose mode follows its response. A subject
     /// without a mode or a response keeps its η, `A_i = 0`: the step is EM on the same likelihood
     /// for any `A_i`, only slower.
     /// Returns the θ it owns: those with a gain, the predictions' curvature in them. The others
@@ -222,7 +216,7 @@ impl ShiftStep<'_> {
     /// `None`: no subject has a response, nothing was moved. `kept`: the solve at each of the first
     /// chains, before and after.
     pub fn run(
-        &self, x: &mut [f64], etas: &mut [Vec<f64>], modes: &mut [Option<&mut Vec<f64>>],
+        &self, x: &mut [f64], etas: &mut [Vec<f64>], at: &mut [Option<&mut Posterior>],
         kept: &mut [Option<Solve>], keeps: &Keeps, damping: &mut f64,
     ) -> Option<Vec<usize>> {
         let ns = self.population.subjects.len();
@@ -239,20 +233,13 @@ impl ShiftStep<'_> {
         let solves: Vec<Mutex<Option<Solve>>> =
             (0..etas.len()).map(|i| Mutex::new(kept.get_mut(i).and_then(Option::take))).collect();
         let take = |i: usize| solves[i].lock().unwrap_or_else(PoisonError::into_inner).take();
-        // One mode and response per subject, whatever its number of chains (per chain under a
-        // mixture, whose chains differ in class).
-        let base: Vec<Option<Response>> = crate::par::map(modes.len(), |i| {
+        // One response per subject, whatever its number of chains (per chain under a mixture,
+        // whose chains differ in class).
+        let base: Vec<Option<Response>> = crate::par::map(at.len(), |i| {
             let (this, _class) = self.of(i);
-            this.response(i, modes[i].as_ref()?, &chain)
-        })
-        .into_iter()
-        .zip(modes.iter_mut())
-        .map(|(found, mode)| {
-            let (at, response) = found?;
-            **mode.as_mut()? = at;
-            Some(response)
-        })
-        .collect();
+            let mode = &at[i].as_ref()?.mode;
+            Response::at(model, &self.population.subjects[i], this.params, mode, cols, &chain)
+        });
         if base.iter().all(Option::is_none) {
             return None;
         }
@@ -353,12 +340,12 @@ impl ShiftStep<'_> {
         // damping grows (Marquardt 1963). The step descends for every μ, so once γ is small the
         // test always holds and the recursion is the plain Robbins-Monro one; its zeros are the
         // same for every positive definite gain.
-        let at: f64 = per.iter().map(|p| p.0).sum();
+        let before: f64 = per.iter().map(|p| p.0).sum();
         let (y, e, solves) = loop {
             let d = direction(*damping)?;
             let (y, e) = moved(&d);
             let there = trial(&y, &e);
-            if there.iter().map(|t| t.0).sum::<f64>() <= at {
+            if there.iter().map(|t| t.0).sum::<f64>() <= before {
                 *damping =
                     if *damping > MARQUARDT_START { *damping / MARQUARDT_FACTOR } else { 0.0 };
                 break (y, e, there.into_iter().map(|t| t.1).collect::<Vec<_>>());
@@ -375,9 +362,9 @@ impl ShiftStep<'_> {
         };
         // Each mode follows its own response, so the next search starts at the mode to first order.
         let dk = DVector::from_iterator(nk, cols.iter().map(|&t| y[t] - x[t]));
-        for (m, r) in modes.iter_mut().zip(&base) {
-            let (Some(m), Some(r)) = (m, r) else { continue };
-            for (m, d) in m.iter_mut().zip((&r.a * &dk).iter()) {
+        for (p, r) in at.iter_mut().zip(&base) {
+            let (Some(p), Some(r)) = (p, r) else { continue };
+            for (m, d) in p.mode.iter_mut().zip((&r.a * &dk).iter()) {
                 *m += d;
             }
         }
