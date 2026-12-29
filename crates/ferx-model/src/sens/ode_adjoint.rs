@@ -3870,13 +3870,12 @@ impl ObsPull {
 /// them back ([`ObsPull`]). `None` where that has no gradient.
 pub fn exact_obs_values_kept(
     model: &CompiledModel, subject: &Subject,
-    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
-    sigma: Option<&[f64]>, eta: &[f64], rows: &mut Vec<crate::sens::provider::ObsGrad>,
+    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
+    rows: &mut Vec<crate::sens::provider::ObsGrad>,
 ) -> Option<ObsPull> {
     let (eff, _, eta_p, lay) = resolve(model, subject, theta, eta, layout)?;
     let l = crate::sens::num::vm::Layout::F64;
-    let sigma = sde_sigma(eff, sigma)?;
-    let (plan, vals, fwd) = plan_forward_in(eff, subject, lay.as_deref(), theta, sigma, &eta_p, l)?;
+    let (plan, vals, fwd) = plan_forward_in(eff, subject, lay.as_deref(), theta, None, &eta_p, l)?;
     crate::scratch::give(eta_p);
     rows.resize_with(vals.len(), || crate::sens::provider::ObsGrad { f: 0.0, df_deta: Vec::new() });
     let fc = eff.frem_config.as_ref();

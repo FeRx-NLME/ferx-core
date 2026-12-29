@@ -6146,7 +6146,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
-    let d_theta = solve.pull(&sens, &w, &mut grad)?;
+    let d_theta = solve.pull(&sens, f_rows.len(), &w, &mut grad)?;
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
     }
@@ -6285,7 +6285,7 @@ impl Solve {
             rows.clear();
             true
         } else if matches!(keep, Keep::Tape | Keep::Value) {
-            tape = adj::exact_obs_values_kept(model, subject, layout, theta, sde, eta, &mut rows)
+            tape = adj::exact_obs_values_kept(model, subject, layout, theta, eta, &mut rows)
                 .map(Box::new);
             tape.is_some()
         } else {
@@ -6306,15 +6306,21 @@ impl Solve {
     /// Add `Σ_j w_j ∂row_j/∂z` to `grad`, over the rows' own `∂f/∂η` or by one reverse, which
     /// gives the same in θ.
     fn pull(
-        &self, rows: &[crate::sens::provider::ObsGrad], w: &[f64], grad: &mut [f64],
+        &self, rows: &[crate::sens::provider::ObsGrad], n_obs: usize, w: &[f64], grad: &mut [f64],
     ) -> Option<Vec<f64>> {
         match &self.tape {
             Some(_) if self.keep == Keep::Value => {}
             Some(tape) => return tape.pull(w, grad),
             None => {
-                for (row, w) in rows.iter().zip(w) {
-                    for (g, d) in grad.iter_mut().zip(&row.df_deta) {
-                        *g += w * d;
+                let mut add = |j: usize| {
+                    let row = grad.iter_mut().zip(&rows[j].df_deta);
+                    row.for_each(|(g, d)| *g += w[j] * d);
+                };
+                for j in 0..n_obs {
+                    add(j);
+                    // An SDE subject's variance row beside its prediction's.
+                    if rows.len() > n_obs {
+                        add(n_obs + j);
                     }
                 }
             }
@@ -6345,6 +6351,7 @@ impl Solve {
     }
 
     /// The value of the non-Gaussian records' term.
+    #[cfg(test)]
     pub(crate) fn events(&self) -> Option<f64> {
         self.events.as_ref().map(|e| e.0)
     }
@@ -6465,7 +6472,7 @@ fn dense_residual_data_gradient(
     let mut grad: Vec<f64> = if solve.tape.is_some() {
         w.extend(w_p.iter().map(|w| 0.5 * w));
         let mut grad = vec![0.0; n];
-        *d_theta = solve.pull(sens, &w, &mut grad)?;
+        *d_theta = solve.pull(sens, n_obs, &w, &mut grad)?;
         grad
     } else {
         (0..n)
@@ -6797,7 +6804,7 @@ fn iov_gradient_from_rows(
         }
     }
     if !coupled {
-        data.d_theta = solve.pull(rows, &w, &mut grad)?;
+        data.d_theta = solve.pull(rows, rows.len(), &w, &mut grad)?;
     }
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
