@@ -172,13 +172,23 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
     #[cfg(feature = "survival")]
     for subject in &population.subjects {
         for record in &subject.obs_records {
-            let crate::types::ObsRecord::Event { entry_time, .. } = record else {
+            let crate::types::ObsRecord::Event { entry_time, time, .. } = record else {
                 continue;
             };
             if *entry_time > h {
+                // After a reset that restarts `TIME` the entry is not the number in the file.
+                let written = crate::model_checks::written_entry(subject, *entry_time, *time);
+                let clock = if (written - entry_time).abs() > 1e-6 {
+                    format!(
+                        ", which is TENTRY={written} after a reset that restarts TIME: the \
+                         horizon counts from the subject's first period"
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(crate::entry_refusals::simulate_horizon(format!(
                     "{option_name} ({h}) is below subject '{}' entry_time \
-                     ({entry_time}); the administrative horizon must be ≥ every \
+                     ({entry_time}{clock}); the administrative horizon must be ≥ every \
                      subject's entry time",
                     subject.id
                 )));
@@ -253,7 +263,7 @@ pub(crate) fn validate_tte_simulatable(
 
     // `simulate_tte` draws one time per record, each a competing cause, so several records of
     // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
-    // drug-driven hazard "one record" is no way out of a reset or a late entry.
+    // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
     let one_record_per_subject = || {
         let mut records = crate::model_checks::single_event_records(model, population);
         match records.find(|(_, _, spans)| spans.len() > 1) {
@@ -370,6 +380,12 @@ pub(crate) fn validate_tte_simulatable(
         }
     }
     for subject in &population.subjects {
+        // A start-stop record enters late, its subject does not when another starts at 0.
+        let starts_at_zero = |on: &usize| {
+            subject.obs_records.iter().any(
+                |r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if cmt == on && *entry_time <= 0.0),
+            )
+        };
         if !subject
             .obs_records
             .iter()
@@ -387,7 +403,7 @@ pub(crate) fn validate_tte_simulatable(
         if let Some(ObsRecord::Event { entry_time, .. }) = subject
             .obs_records
             .iter()
-            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0))
+            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0 && !starts_at_zero(cmt)))
         {
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support left truncation \

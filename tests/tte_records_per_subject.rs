@@ -382,6 +382,7 @@ fn a_reset_inside_a_delayed_entry_is_refused_for_a_drug_driven_hazard() {
     // An analytic H(t) runs through the reset.
     let m = model(WEIBULL);
     let mut pop = events(&m, "7,40,1,0,2,5\n");
+    pop.subjects[0].pk_only_times = vec![0.0];
     pop.subjects[0].reset_times = vec![24.0];
     assert!(check_model_data(&m, &pop).iter().all(|d| d.code != "E_TTE_RECORDS"));
 }
@@ -408,4 +409,106 @@ fn a_record_after_the_event_is_refused() {
     // One event per period of a drug-driven hazard.
     let period = "1,0,.,4,100,1,0\n1,20,1,0,.,2,0\n";
     assert_eq!(joint_refusal(&format!("{period}{period}")), None);
+}
+
+/// Review round 2: only an ODE-accumulated `H` starts again at a reset, so an analytic hazard has
+/// one event whatever the resets, and a censored row at the event time is not "later".
+#[test]
+fn a_reset_does_not_excuse_a_second_event_of_an_analytic_hazard() {
+    let m = model(WEIBULL);
+    let codes = |rows: &str, resets: Vec<f64>| {
+        let mut pop = events(&m, rows);
+        pop.subjects[0].reset_times = resets;
+        let diags = check_model_data(&m, &pop);
+        diags
+            .into_iter()
+            .filter(|d| d.code == "E_TTE_RECORDS")
+            .map(|d| d.message)
+            .collect::<Vec<_>>()
+    };
+    let two = codes("7,20,1,0,2,0\n7,30,1,0,2,25\n", vec![25.0]);
+    assert!(two.len() == 1 && two[0].contains("an event at TIME=20"), "{two:?}");
+    // An event and a later row that both start at 0: named for the event, not the overlap.
+    let from_zero = codes("7,20,1,0,2,0\n7,30,0,0,2,0\n", vec![]);
+    assert!(from_zero.len() == 1 && from_zero[0].contains("an event at TIME=20"), "{from_zero:?}");
+    assert!(codes("7,20,1,0,2,0\n7,20,0,0,2,20\n", vec![]).is_empty(), "adds no hazard");
+    assert_eq!(codes("7,20,1,0,2,0\n7,20,1,0,2,20\n", vec![]).len(), 1, "a second event");
+}
+
+/// An interval-censored event with a reset inside its interval scored the 1e20 sentinel.
+#[test]
+fn a_reset_inside_a_censoring_interval_is_refused() {
+    let rows = |reset: &str| format!("7,0,.,1,100,1,0\n7,20,0,0,.,2,0\n{reset}7,40,2,0,.,2,0\n");
+    let refusal = joint_refusal(&rows("7,24,.,4,100,1,0\n")).expect("refused");
+    assert!(
+        refusal.contains("an interval-censored event after TIME=20 and TIME=40, and an EVID=3/4 reset between them, at TIME=24"),
+        "{refusal}"
+    );
+    assert_eq!(joint_refusal(&rows("")), None);
+}
+
+/// Messages print times as the file has them, and name the period where that is the unit.
+#[test]
+fn refusals_in_a_later_period_print_the_file_times() {
+    let first = "7,0,.,1,100,1,0\n7,20,0,0,.,2,0\n";
+    let overlap = |entry: &str| {
+        let rows = format!("{first}7,0,.,4,50,1,0\n7,10,0,0,.,2,{entry}\n7,30,1,0,.,2,{entry}\n");
+        joint_refusal(&rows).expect("overlap in period 2")
+    };
+    let text = overlap("5");
+    assert!(text.contains("(5, 10] and (5, 30]"), "{text}");
+    assert!(
+        text.contains("one record per subject and period between EVID=3/4 resets on"),
+        "{text}"
+    );
+    assert!(!OVERLAP.contains("period"));
+    // TENTRY=5 before the first row of period 2, analytic hazard.
+    let m = model(WEIBULL);
+    let mut pop = events(&m, "7,20,0,0,2,0\n7,61,1,0,2,26\n7,62,0,0,2,26\n");
+    pop.subjects[0].reset_times = vec![31.0];
+    pop.subjects[0].reset_period_times = vec![(31.0, 10.0), (61.0, 40.0), (62.0, 41.0)];
+    let diags = check_model_data(&m, &pop);
+    let text = &diags.iter().find(|d| d.code == "E_TTE_RECORDS").expect("refused").message;
+    assert!(text.contains("at risk (5, 41]"), "{text}");
+    // No TENTRY there: H runs from the first period, printed as 0 and not on period 2's clock.
+    let mut pop = events(&m, "7,20,0,0,2,0\n7,61,1,0,2,0\n");
+    pop.subjects[0].reset_period_times = vec![(31.0, 10.0), (61.0, 40.0)];
+    let diags = check_model_data(&m, &pop);
+    let text = &diags.iter().find(|d| d.code == "E_TTE_RECORDS").expect("refused").message;
+    assert!(text.contains("(0, 20] and (0, 40]"), "{text}");
+    // A reset tied with an earlier record moves the rows after it by a hair: not printed.
+    let tied = "7,0,.,1,100,1,0\n7,3,0,0,.,2,0\n7,3,.,4,100,1,0\n\
+                7,10,0,0,.,2,5\n7,40,1,0,.,2,5\n";
+    let text = joint_refusal(tied).expect("overlap after a tied reset");
+    assert!(text.contains("(5, 10] and (5, 40]"), "{text}");
+}
+
+/// `simulate()` names what stands in the way: the number of records when the subject itself
+/// enters at 0, and the written `TENTRY` when the horizon is below a moved entry.
+#[test]
+fn simulate_names_the_real_obstacle() {
+    let run = |m: &CompiledModel, pop: &Population| {
+        let horizon = SimulateOptions { horizon: Some(30.0), seed: Some(1), ..Default::default() };
+        simulate_with_options(m, pop, &m.default_params, 1, &horizon)
+            .err()
+            .expect("refused")
+            .message()
+            .to_string()
+    };
+    let m = model(JOINT);
+    let joint = |rows: &str| read(&m, "ID,TIME,DV,EVID,AMT,CMT,TENTRY", rows);
+    let dose = "7,0,.,1,100,1,0\n";
+    let split = run(&m, &joint(&format!("{dose}7,10,0,0,.,2,0\n7,30,1,0,.,2,10\n")));
+    assert_eq!(split, ONE_RECORD);
+    let late = run(&m, &joint(&format!("{dose}7,30,1,0,.,2,10\n")));
+    assert!(late.contains("does not support left truncation (entry_time=10"), "{late}");
+
+    let w = model(WEIBULL);
+    let mut pop = events(&w, "7,131,1,0,2,106\n");
+    pop.subjects[0].reset_period_times = vec![(101.0, 0.0), (131.0, 30.0)];
+    let below = run(&w, &pop);
+    assert!(below.contains("(106, which is TENTRY=5 after a reset that restarts TIME"), "{below}");
+    pop.subjects[0].reset_period_times.clear();
+    let below = run(&w, &pop);
+    assert!(below.contains("entry_time (106); the") && !below.contains("TENTRY"), "{below}");
 }
