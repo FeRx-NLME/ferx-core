@@ -255,14 +255,15 @@ fn a_clock_forward_rtte_ode_hazard_is_exact() {
 /// kernel and a compartment lag read per dose, a `TAD`-reading hazard, doses at 1 and 13
 /// (the second on residual drug), η on `CL`, the lag and the kernel, and a `CL` the
 /// disposition reads at `TIME = 0` (1.5×) but no dose record does; and a steady-state
-/// twin (`SS=1`, the plain drug-driven hazard). Both take the event-driven dual walk with
+/// twin (`SS=1`, the plain drug-driven hazard), and one whose hazard reads `TAD` with the event
+/// 29 h after a lone `SS=1` dose of `II = 12` (#3786). All take the event-driven dual walk with
 /// every segment on the disposition (`ode_states_at_g`), which the static walk declined.
 ///
 /// Value: the walk's `(H, h)` against production's dense single-pass solve
 /// (`ode_cumhaz_hazard`, a different engine) — dies if a dose quantity is read at the
 /// disposition (the kernel then delivers nothing, the lag moves every arrival), if a
 /// segment is integrated on a dose record's snapshot instead of the disposition (its `CL`),
-/// or if the `TAD` anchor drops the lag. Gradients: the exact η-gradient and θ-score
+/// if the `TAD` anchor drops the lag, or if it restarts at `II` after a lone `SS=1` dose. Gradients: the exact η-gradient and θ-score
 /// against Richardson differences of the production objective.
 #[test]
 fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
@@ -313,10 +314,16 @@ fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
         .replace("transit(n=NTR, mtt=MTT) - KA * depot", "-KA * depot")
         .replace("  MTT   = TVMTT * exp(ETA_MTT) - 10.0 * (if (TIME < 0.5) 1.0 else 0.0)\n", "")
         .replace("  ALAG1 = TVLAG * exp(ETA_LAG) + 10.0 * (if (TIME < 0.5) 1.0 else 0.0)\n", "")
-        .replace(" + 0.002 * TAD", "")
         .replace(" * (if (TIME < 0.5) 1.5 else 1.0)", "");
+    let ss_no_tad = ss_model.replace(" + 0.002 * TAD", "");
     let (mut worst_v, mut worst_g) = (0.0f64, 0.0f64);
-    for (src, ss) in [(MODEL, "0,0"), (ss_model.as_str(), "1,12")] {
+    // The last case has no dose after the `SS=1` one, so `TAD` in the hazard is 29 at 30 h.
+    let later = "1,13,.,1,100,1,0,1,0,0\n";
+    for (src, ss, later, t) in [
+        (MODEL, "0,0", later, 20.0),
+        (ss_no_tad.as_str(), "1,12", later, 20.0),
+        (ss_model.as_str(), "1,12", "", 30.0),
+    ] {
         let model = crate::parser::model_parser::parse_model_string(src).unwrap();
         let (cmt, chz) = model
             .endpoints
@@ -348,8 +355,7 @@ fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
                 "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,SS,II\n\
              1,1,.,1,100,1,0,1,{ss}\n\
              1,8,5,0,.,2,0,0,0,0\n\
-             1,13,.,1,100,1,0,1,0,0\n\
-             1,20,1,0,0,3,0,0,0,0\n"
+             {later}1,{t},1,0,0,3,0,0,0,0\n"
             );
             let mut f = tempfile::NamedTempFile::new().unwrap();
             f.write_all(data.as_bytes()).unwrap();
@@ -365,7 +371,7 @@ fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
             .unwrap();
             let s = &pop.subjects[0];
             assert!(tte_record_served(&model, s, cmt), "SS={ss}: served exactly");
-            let times = [20.0];
+            let times = [t];
             let walk = crate::sens::ode_provider::adjoint::ode_states_at_g::<f64>(
                 &model, s, &theta, &eta, &times,
             )
@@ -395,7 +401,7 @@ fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
                     eta[k],
                 );
                 assert!(fd.is_finite() && g[k].is_finite());
-                // Every η is live: the lag and the kernel move the hazard at 20.
+                // Every η is live: the lag and the kernel move the hazard at the event.
                 assert!(fd.abs() > 1e-4, "SS={ss}: η[{k}] is not live ({fd:.2e})");
                 worst_g = worst_g.max((g[k] - fd).abs() / (1.0 + fd.abs()));
             }
