@@ -2,11 +2,12 @@
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
 use super::{
-    likeliest_class, transition, Chain, Chains, Keeps, Posterior, Renewal, Target, Trajectory,
+    likeliest_class, second_try, transition, Chain, Chains, Posterior, Renewal, Target, Trajectory,
 };
 use crate::estimation::inner_optimizer::find_ebe;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
+use ferx_model::internal::IndivParamPartialsFields as _;
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -310,6 +311,40 @@ fn the_step_does_not_depend_on_the_state() {
     assert!(affine >= 17, "{affine} of 20");
 }
 
+/// The second try leaves the posterior alone: between any two ends the flow `e^{−H}·(1−α)·(1−α)·`
+/// acceptance, rejected and tried again, is the same both ways. (The draws themselves would show a
+/// missing factor only after 10⁵ transitions, a hard edge in the posterior included.)
+#[test]
+fn a_second_try_balances_its_two_ends() {
+    let flow = |h: f64, to: f64, a: f64, b: f64| {
+        (-h).exp() * (1.0 - a).powi(2) * second_try(h, to, a, b).min(1.0)
+    };
+    for (h, to) in [(1.0, 1.0), (0.4, 2.3), (3.0, 0.7)] {
+        for (a, b) in [(0.0, 0.0), (0.0, 0.6), (0.3, 0.9), (0.8, 0.1), (0.5, 1.0)] {
+            let (there, back) = (flow(h, to, a, b), flow(to, h, b, a));
+            // From an end whose first try is always taken no second one starts.
+            let back = if b == 1.0 { 0.0 } else { back };
+            assert!((there - back).abs() < 1e-14, "{h} to {to}, α {a} and {b}: {there}, {back}");
+        }
+    }
+}
+
+/// Where Gauss-Newton does not settle from the last mode, the full search finds the mode.
+#[test]
+fn an_unsettled_step_is_not_a_mode() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let (s, p) = (subject(), &model.default_params);
+    let at = |warm: Option<&[f64]>| {
+        Posterior::at(&model, &s, p, warm, None, &FitOptions::default()).expect("served").mode
+    };
+    let mode = at(None);
+    for warm in [[2.5, -2.0], [-3.0, 1.5], [0.1, 0.1]] {
+        for (got, want) in at(Some(&warm)).iter().zip(&mode) {
+            assert!((got - want).abs() < 1e-2, "from {warm:?}: {got}, the mode {want}");
+        }
+    }
+}
+
 /// Far down the tail of a two-compartment posterior, flat in absorption and volume together, the
 /// curvature is 30 times the mode's and the first step is unstable. A chain there has to come
 /// back at the rate the posterior asks for: with the second try half of them do within 25
@@ -366,20 +401,40 @@ fn a_kept_solve_weighed_again_is_a_new_one() {
     let m3 = format!("{MODEL}\n[fit_options]\n  bloq_method = m3\n");
     let combined = MODEL.replace("~ proportional(PROP)", "~ combined(PROP, ADD)");
     let combined = combined.replace("PROP ~ 0.04\n", "PROP ~ 0.04\n  sigma ADD ~ 0.3\n");
+    #[cfg(feature = "survival")]
+    let event = |time: f64, s: Subject| Subject {
+        obs_records: vec![ObsRecord::Event {
+            time,
+            event_type: EventType::Exact,
+            entry_time: 0.0,
+            cmt: if s.doses.is_empty() { 2 } else { 3 },
+        }],
+        ..s
+    };
+    #[cfg(feature = "survival")]
+    let joint =
+        example("examples/pktte_joint.ferx") + "  ode_reltol = 1e-11\n  ode_abstol = 1e-13\n";
     let cases = [
         ("plain", MODEL, subject()),
         ("occasions", IOV_MODEL, iov_subject()),
         ("FREM", FREM_MODEL, frem),
         ("censored", &m3, censored),
         ("two σ", &combined, subject()),
+        #[cfg(feature = "survival")]
+        ("an event", &example("examples/tte_gompertz.ferx"), event(61.0, Subject::default())),
+        #[cfg(feature = "survival")]
+        ("an event in the ODE", &joint, event(30.0, Subject { obs_cmts: vec![2; 2], ..subject() })),
     ];
     for (label, text, s) in cases {
         let model = parse_model_string(text).expect("parses");
+        // The θ of the first η.
+        let anchor = &model.mu_refs[&model.eta_names[0]].theta_name;
+        let anchor = model.theta_names.iter().position(|t| t == anchor).expect("declared");
         let mut after = model.default_params.clone();
         let n = model.n_eta + 2 * model.n_kappa;
         let z: Vec<f64> = (0..n).map(|d| [0.21, -0.13, 0.17][d % 3]).collect();
-        // CL's θ up by 0.1, its η down by as much; everything else about the prior and σ new.
-        after.theta[0] *= 0.1_f64.exp();
+        // The first η's θ up by 0.1, the η down by as much; everything else about the prior and σ new.
+        after.theta[anchor] *= 0.1_f64.exp();
         let mut moved = z.clone();
         moved[0] -= 0.1;
         after.omega = OmegaMatrix::from_matrix(
@@ -415,7 +470,10 @@ fn a_kept_solve_weighed_again_is_a_new_one() {
                     near(got.gradient[d], (at(h) - at(-h)) / (2.0 * h), "a random effect");
                 }
                 // Not in the θ that moved: its raw derivative carries `1/θ`.
-                for (t, d) in got.solve.d_theta.iter().take(model.n_theta).enumerate().skip(1) {
+                for (t, d) in got.solve.d_theta.iter().take(model.n_theta).enumerate() {
+                    if t == anchor {
+                        continue;
+                    }
                     let h = 1e-5 * after.theta[t];
                     let at = |by: f64| {
                         let mut p = after.clone();
@@ -426,16 +484,24 @@ fn a_kept_solve_weighed_again_is_a_new_one() {
                 }
                 assert_eq!(
                     got.solve.d_theta.is_empty(),
-                    !theta_score && n <= 3 && how == "weighed"
+                    !theta_score && n <= 3 && (how == "weighed" || s.observations.is_empty())
                 );
             }
         }
     }
 }
 
-/// The two steps that move the predictions at a chain's state after the first M-step drop its
-/// solve: the rescaling of an η (PX), and a covariate that varies within a subject. (Every fit of
-/// a test build compares each solve it uses again with a new one.)
+fn example(path: &str) -> String {
+    std::fs::read_to_string(path).expect("reads")
+}
+
+/// A step that moves the predictions at a chain's state drops its solve. (Every fit of a test
+/// build compares each solve it uses again with a new one.)
+/// - the rescaling of an η (PX);
+/// - a covariate that varies within a subject;
+/// - a θ without a gain, which the joint step leaves to the plain one: a count's dispersion, and a
+///   volume far from the data in a joint model;
+/// - with occasion effects, none of them.
 #[test]
 fn a_step_that_moves_the_predictions_drops_the_solves() {
     use crate::estimation::saem_shift::tests::exponent_fixture;
@@ -470,27 +536,63 @@ fn a_step_that_moves_the_predictions_drops_the_solves() {
         .replace("TVCL * exp(ETA_CL)", "TVCL * (WT/70)^BWT * exp(ETA_CL)");
     let model = parse_model_string(&covariate).expect("parses");
     run(&model, &varying, false);
+    let occasions = |i: usize| Subject { id: i.to_string(), ..iov_subject() };
+    let occasions = Population { subjects: (0..6).map(occasions).collect(), ..varying };
+    run(&parse_model_string(IOV_MODEL).expect("parses"), &occasions, false);
+    #[cfg(feature = "survival")]
+    for (model, data, from) in [
+        ("nonmem_anchor/count_nb.ferx", "nonmem_anchor/count_nb.csv", ["", ""]),
+        ("examples/pktte_joint.ferx", "data/pktte_joint.csv", ["TVV(10.0", "TVV(2.0"]),
+    ] {
+        let text = example(model).replace(from[0], from[1]);
+        let parsed = crate::parser::model_parser::parse_full_model(&text).expect("parses");
+        let decls = &parsed.covariate_decls;
+        let population =
+            crate::api::read_population_for(&parsed.model, decls, data, None, None, None, &[]);
+        run(&parsed.model, &population.expect("reads").0, false);
+    }
+}
+
+/// Which η a shift can undo is read off the model: not one another line reads, nor one whose θ
+/// goes somewhere else too.
+#[test]
+fn the_etas_of_a_shift_that_keeps_the_predictions() {
+    let v = "TVV * exp(ETA_V)";
+    let cases = [
+        ("each its own", MODEL.to_string(), vec![0, 1]),
+        ("η shared", MODEL.replace(v, "TVV * exp(ETA_V + 0.5 * ETA_CL)"), vec![1]),
+        ("θ shared", MODEL.replace(v, "TVV * TVCL * exp(ETA_V)"), vec![]),
+        ("a dose attribute", MODEL.replace(v, &format!("{v}\n  LAGTIME = TVCL / 100")), vec![1]),
+        (
+            "a θ that picks a branch",
+            MODEL.replace(
+                v,
+                &format!("{v}\n  if (TVV > 1) {{\n    X = 1\n  }} else {{\n    X = 2\n  }}\n  LAGTIME = 0.01 * X"),
+            ),
+            vec![0],
+        ),
+        (
+            "an η that picks a branch",
+            MODEL.replace(
+                v,
+                &format!("{v}\n  X = 1\n  if (ETA_CL > 0) {{\n    X = 2\n  }}\n  LAGTIME = 0.01 * X"),
+            ),
+            vec![1],
+        ),
+        #[cfg(feature = "survival")]
+        ("an event's", example("examples/tte_gompertz.ferx"), vec![0]),
+    ];
+    for (label, text, want) in cases {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(model.indiv_param_partials.exclusive_etas(), want, "{label}");
+    }
 }
 
 /// Where a second parameter reads the η of a mu-referenced θ, moving both changes the
-/// predictions: the fit finds that out on its first M-step and keeps no solve.
+/// predictions: no solve is kept, and the fit finds the data's θ.
 #[test]
 fn a_shared_random_effect_is_not_kept() {
     let shared = MODEL.replace("exp(ETA_V)", "exp(ETA_V + 0.5 * ETA_CL)");
-    for (text, want) in [(MODEL, true), (&shared, false)] {
-        let model = parse_model_string(text).expect("parses");
-        let s = subject();
-        let mut p = model.default_params.clone();
-        let z = [0.2, -0.1];
-        let solve = target(&model, &s, &p).nll_gradient(&z, None).expect("a gradient").solve;
-        p.theta[0] *= 0.1_f64.exp();
-        let mut keeps = Keeps::default();
-        keeps.settle();
-        assert!(keeps.across() && !keeps.known(), "settled by nothing");
-        assert_eq!(keeps.holds(&target(&model, &s, &p), &[0.1, -0.1], &solve), want);
-        keeps.settle();
-        assert_eq!((keeps.across(), keeps.known()), (want, want));
-    }
     let model = parse_model_string(&shared).expect("parses");
     let subjects = (0..24)
         .map(|i| {

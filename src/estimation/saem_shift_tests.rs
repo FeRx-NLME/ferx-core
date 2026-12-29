@@ -1,7 +1,7 @@
 //! The mode-response step: the marginal it must leave alone, and where it takes a θ.
 
 use super::{fixed_eta_theta_adjoint_cols, joint_jacobian, Response, ShiftStep};
-use crate::estimation::saem_hmc::{Keeps, Posterior};
+use crate::estimation::saem_hmc::Posterior;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
 use nalgebra::DMatrix;
@@ -17,7 +17,7 @@ fn run(
 ) {
     let mut at: Vec<Option<&mut Posterior>> = at.iter_mut().map(Some).collect();
     let mut kept: Vec<_> = etas.iter().map(|_| None).collect();
-    step.run(x, etas, &mut at, &mut kept, &Keeps::default(), damping).expect("a response");
+    step.run(x, etas, &mut at, &mut kept, damping).expect("a response");
     // Every chain's solve is the one at the state it is left in.
     for (i, (solve, z)) in kept.into_iter().zip(etas).enumerate() {
         let mut theta = step.params.theta.clone();

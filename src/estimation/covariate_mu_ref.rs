@@ -119,10 +119,8 @@ struct Design {
 }
 
 impl Design {
-    fn of(
-        spec: &CovariateMuRef, transform: MuTransform, n_theta: usize, population: &Population,
-    ) -> Option<Self> {
-        let log = transform == MuTransform::Log;
+    fn of(spec: &CovariateMuRef, n_theta: usize, population: &Population) -> Option<Self> {
+        let log = spec.transform == MuTransform::Log;
         let forms: Vec<_> = population
             .subjects
             .iter()
@@ -658,12 +656,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                     eta_idx: m.eta_idx,
                     transform: m.spec.transform,
                     spec: m.spec,
-                    design: Design::of(
-                        m.spec,
-                        m.spec.transform,
-                        model.theta_names.len(),
-                        population,
-                    ),
+                    design: Design::of(m.spec, model.theta_names.len(), population),
                 })
                 .collect(),
             theta_idx,

@@ -1180,6 +1180,7 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn lognormal_eta_chain(&self) -> Option<bool>;
     fn lognormal_eta_chain_mut(&mut self) -> &mut Option<bool>;
     fn mu_fold(&self) -> &MuFoldSpec;
+    fn exclusive_etas(&self) -> &[usize];
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec;
     fn mu_ref_owners(&self) -> &std::collections::BTreeMap<String, String>;
     fn mu_ref_owners_mut(&mut self) -> &mut std::collections::BTreeMap<String, String>;
@@ -1235,6 +1236,9 @@ impl IndivParamPartialsFields for IndivParamPartials {
     }
     fn mu_fold(&self) -> &MuFoldSpec {
         &self.mu_fold
+    }
+    fn exclusive_etas(&self) -> &[usize] {
+        &self.exclusive_etas
     }
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec {
         &mut self.mu_fold

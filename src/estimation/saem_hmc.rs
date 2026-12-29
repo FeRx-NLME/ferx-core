@@ -32,7 +32,7 @@
 //! The parameters at an iteration fix `L` and `ε`, never the chain's state or its past, so each
 //! transition leaves that iteration's posterior invariant.
 //!
-//! Measured against the alternatives in `docs/estimation/saem.qmd`, "Where each part comes from".
+//! Measured against the alternatives in `docs/estimation/saem-hmc.qmd`.
 
 use crate::estimation::inner_optimizer::{self as inner, Keep, Solve};
 use crate::estimation::saem_imh::{gn_map_refine, IMH_GN_MAX_STEPS};
@@ -50,7 +50,6 @@ use ferx_model::internal::CompiledModelInternal as _;
 use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::{Rng, RngExt};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `N(mode, L·Lᵀ)`, the Laplace approximation of one subject's conditional of `z = [η, κ₁..κ_K]`.
 #[derive(Clone, Debug)]
@@ -230,6 +229,16 @@ impl<'a> Target<'a> {
     /// the same predictions no new one: its rows are weighed again, or, at the σ it was last
     /// weighed with, only the prior is new. `None` where the engine has no gradient.
     pub(crate) fn nll_gradient(&self, z: &[f64], kept: Option<Solve>) -> Option<Eval> {
+        // In a test build every fit checks every solve it uses again.
+        #[cfg(test)]
+        if let Some(kept) = &kept {
+            let new = self.pass(z, Keep::Value, None).expect("a solve");
+            let all = |s: &Solve| s.preds().into_iter().chain(s.events()).collect::<Vec<_>>();
+            for (a, b) in all(kept).into_iter().zip(all(&new)) {
+                let near = (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
+                assert!(near, "a kept solve is not the one at the chain's state: {a}, {b}");
+            }
+        }
         let magnitude = self.model.has_custom_ruv_magnitude();
         let at_sigma = |s: &Solve| !magnitude && s.weighed.as_deref() == Some(self.sigma);
         let solve = match kept {
@@ -283,13 +292,10 @@ impl<'a> Target<'a> {
         let mut solve = extras.solve?;
         if solve.data.is_none() {
             // Rows the pass does not score one by one.
-            solve.data = Some(if model.is_sde() {
-                self.nll(z) - self.prior(z).0
-            } else {
-                let eta = &z[..model.n_eta];
-                let cov = model.residual_cov_theta(theta);
-                obs_nll_subject_from_preds(model, subject, &solve.preds(), theta, sigma, cov, eta)
-            });
+            let (eta, cov) = (&z[..model.n_eta], model.residual_cov_theta(theta));
+            let preds = solve.preds();
+            solve.data =
+                Some(obs_nll_subject_from_preds(model, subject, &preds, theta, sigma, cov, eta));
         }
         Some(solve)
     }
@@ -325,56 +331,6 @@ pub(crate) struct Eval {
     pub(crate) nll: f64,
     pub(crate) gradient: Vec<f64>,
     pub(crate) solve: Solve,
-}
-
-/// Whether an M-step leaves the predictions at the chains' states as they are. A move of a
-/// mu-referenced θ that its η undoes does, unless another parameter reads that η too. Settled on
-/// the first M-step of a fit, by a new solve for each kept one.
-#[derive(Default)]
-pub(crate) struct Keeps {
-    known: Option<bool>,
-    held: AtomicBool,
-    moved: AtomicBool,
-}
-
-impl Keeps {
-    /// Whether `solve` still holds at `z`. Once settled it does: where an M-step moves the
-    /// predictions none is kept across it ([`Self::across`]).
-    pub(crate) fn holds(&self, target: &Target<'_>, z: &[f64], solve: &Solve) -> bool {
-        let holds = || {
-            let same = |a: f64, b: f64| (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
-            target.pass(z, Keep::Value, None).is_some_and(|new| {
-                new.preds().iter().zip(solve.preds()).all(|(&a, b)| same(a, b))
-                    && new.events().zip(solve.events()).is_none_or(|(a, b)| same(a, b))
-            })
-        };
-        if self.known.is_some() {
-            // In a test build every fit checks every solve it uses again.
-            #[cfg(test)]
-            assert!(holds(), "a kept solve is not the one at the chain's state");
-            return true;
-        }
-        let holds = holds();
-        if holds { &self.held } else { &self.moved }.store(true, Ordering::Relaxed);
-        holds
-    }
-
-    /// Whether to keep a transition's solve for the M-step.
-    pub(crate) fn across(&self) -> bool {
-        self.known != Some(false)
-    }
-
-    /// Settled, and an M-step leaves the predictions as they are.
-    pub(crate) fn known(&self) -> bool {
-        self.known == Some(true)
-    }
-
-    pub(crate) fn settle(&mut self) {
-        let (held, moved) = (*self.held.get_mut(), *self.moved.get_mut());
-        if self.known.is_none() && (held || moved) {
-            self.known = Some(!moved);
-        }
-    }
 }
 
 /// The mean step and the number of steps of a quarter turn on a unit normal of `d` dimensions.
@@ -444,9 +400,16 @@ fn metropolis(from: f64, to: Option<&Point>) -> f64 {
     }
 }
 
+/// The probability of accepting a second try from energy `from` to `to`, `accept` the acceptance
+/// of the first try and `back` that of the first try from the other end: each end is left with
+/// `1 − α` for the rejection times `1 − α` for trying again (Modi et al., eq. 30).
+fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
+    let odds = (1.0 - back) / (1.0 - accept);
+    (from - to).pexp() * odds * odds
+}
+
 /// One transition; whether it moved. A rejected trajectory is tried again with a smaller step, with
-/// probability `1 − α` of the first try's acceptance `α`; `odds²` is what that and the first
-/// rejection contribute to the balance between the two ends (Modi et al., eq. 30).
+/// probability `1 − α` of the first try's acceptance `α`.
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
 ) -> bool {
@@ -473,14 +436,14 @@ pub(crate) fn transition(
         let (step2, steps2) = (step / RETRY as f64, RETRY * steps);
         end = start.leapfrog(1.0, l, target, step2, steps2).filter(|second| {
             let u = rng.random::<f64>();
-            let odds = |back: f64| (1.0 - back) / (1.0 - accept);
+            let (from, to) = (start.energy(), second.energy());
             // A NaN is no `<`, so it rejects.
-            let passes = |odds: f64| u < (start.energy() - second.energy()).pexp() * odds * odds;
+            let passes = |back: f64| u < second_try(from, to, accept, back);
             // What the first try from there, with the momentum reversed, would have done; not
             // needed where the test fails whatever that is.
-            passes(odds(0.0)) && {
+            passes(0.0) && {
                 let back = second.leapfrog(-1.0, l, target, step, steps);
-                passes(odds(metropolis(second.energy(), back.as_ref())))
+                passes(metropolis(to, back.as_ref()))
             }
         });
     }

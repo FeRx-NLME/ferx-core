@@ -1123,11 +1123,8 @@ impl TypicalProgram {
             walk.forms.push(form);
         }
         let root = walk.form(&self.root)?;
-        if log {
-            walk.log_of(root)
-        } else {
-            walk.sum_of(root)
-        }
+        let form = if log { walk.log_of(root) } else { walk.sum_of(root) };
+        form.filter(|f| !f.log.iter().any(|a| a.is_nan()))
     }
 
     /// The typical value as one tree, every reference replaced by its
@@ -1222,7 +1219,11 @@ pub struct LogLinear {
 impl LogLinear {
     fn plus(mut self, k: f64, other: &Self) -> Self {
         self.c += k * other.c;
-        self.log.iter_mut().zip(&other.log).for_each(|(a, b)| *a += k * b);
+        for (a, b) in self.log.iter_mut().zip(&other.log) {
+            // `ln θ − ln θ` is not zero for a θ below zero.
+            let cancelled = *a != 0.0 && *a + k * b == 0.0;
+            *a = if cancelled { f64::NAN } else { *a + k * b };
+        }
         self.lin.iter_mut().zip(&other.lin).for_each(|(a, b)| *a += k * b);
         self
     }
@@ -2079,15 +2080,7 @@ pub fn mu_fold_spec(
     if lines.is_empty() {
         return MuFoldSpec::default();
     }
-    // The names the likelihood reads: every other block's, and the dose attributes (`F1`,
-    // `ALAG2`, `D1`, …), which the engine applies by name with no textual reader (#993).
-    let mut outside = outside_idents.clone();
-    outside.extend(stmts.iter().filter_map(|s| match s {
-        Statement::Assign(n, _) if engine_dose_attr(n, false).is_some() => {
-            Some(n.to_ascii_uppercase())
-        }
-        _ => None,
-    }));
+    let outside = likelihood_names(stmts, outside_idents);
     // Per θ, the lines it reaches.
     let lines_of: Vec<Vec<usize>> = (0..theta_names.len())
         .map(|i| {
@@ -2127,6 +2120,36 @@ pub fn mu_fold_spec(
         .map(|(i, _)| i)
         .collect();
     MuFoldSpec { lines, thetas, reach }
+}
+
+/// The names the likelihood reads: every other block's, and the dose attributes (`F1`,
+/// `ALAG2`, `D1`, …), which the engine applies by name with no textual reader (#993).
+fn likelihood_names(stmts: &[Statement], outside_idents: &HashSet<String>) -> HashSet<String> {
+    let mut names = HashMap::new();
+    count_all_assignments(stmts, &mut names);
+    let doses = names.into_keys().filter(|n| engine_dose_attr(n, false).is_some());
+    outside_idents.iter().cloned().chain(doses.map(str::to_ascii_uppercase)).collect()
+}
+
+/// The η of the mu-references whose θ and η reach the likelihood through that one line alone: the
+/// θ moves no prediction when the η undoes its move. `owners`: the name each line assigns.
+fn exclusive_etas(
+    stmts: &[Statement], theta_names: &[String], eta_names: &[String],
+    outside_idents: &HashSet<String>, mu_refs: &HashMap<String, MuRef>,
+    owners: &std::collections::BTreeMap<String, String>,
+) -> Vec<usize> {
+    let outside = likelihood_names(stmts, outside_idents);
+    let exclusive = |e: usize| {
+        let (mu_ref, owner) = (mu_refs.get(&eta_names[e])?, owners.get(&eta_names[e])?);
+        let line = stmts.iter().rfind(|s| matches!(s, Statement::Assign(n, _) if n == owner))?;
+        let theta = std::slice::from_ref(&mu_ref.theta_name);
+        let line_of = OwnerOf::Statement(line);
+        (!eta_read_outside_the_group(stmts, line_of, e, eta_names, &outside)
+            && thetas_read_outside_the_group(stmts, theta_names, &outside, &[line], theta)
+                .is_empty())
+        .then_some(e)
+    };
+    (0..eta_names.len()).filter_map(exclusive).collect()
 }
 
 /// Whether a block other than `[individual_parameters]` names this η: the η side of
@@ -2200,26 +2223,32 @@ pub fn eta_read_outside_the_group(
 /// Whether `s` reads `eta_idx`, `skip` being the assignments that do not count
 /// ([`eta_read_outside_the_group`]).
 pub fn eta_read_by(s: &Statement, skip: OwnerOf, eta_idx: usize) -> bool {
+    let reads = |expr: &Expression| {
+        let mut reads = false;
+        visit_expr_nodes(expr, &mut |n| {
+            if let Expression::Eta(i) = n {
+                reads |= *i == eta_idx;
+            }
+        });
+        reads
+    };
     match s {
         Statement::Assign(name, expr) => {
             let skipped = match skip {
                 OwnerOf::Name(n) => name == n,
                 OwnerOf::Statement(o) => std::ptr::eq(o, s),
             };
-            if skipped {
-                return false;
-            }
-            let mut reads = false;
-            visit_expr_nodes(expr, &mut |n| {
-                if let Expression::Eta(i) = n {
-                    reads |= *i == eta_idx;
-                }
-            });
-            reads
+            !skipped && reads(expr)
         }
         Statement::If { branches, else_body } => {
             let any = |body: &[Statement]| body.iter().any(|b| eta_read_by(b, skip, eta_idx));
-            branches.iter().any(|(_, body)| any(body)) || else_body.as_deref().is_some_and(any)
+            let mut picks = false;
+            for (c, _) in branches {
+                for_each_condition_operand(c, &mut |e| picks |= reads(e));
+            }
+            picks
+                || branches.iter().any(|(_, body)| any(body))
+                || else_body.as_deref().is_some_and(any)
         }
         _ => false,
     }
@@ -2239,6 +2268,17 @@ pub enum OwnerOf<'a> {
 pub fn spread_theta_taint(
     stmts: &[Statement], theta_idx: usize, owners: &[&Statement], tainted: &mut HashSet<String>,
 ) {
+    let reads_theta = |expr: &Expression, tainted: &HashSet<String>| {
+        let mut reads = false;
+        visit_expr_nodes(expr, &mut |n| match n {
+            Expression::Theta(i) => reads |= *i == theta_idx,
+            Expression::Variable(v) | Expression::Covariate(v) => {
+                reads |= tainted.contains(&v.to_ascii_uppercase());
+            }
+            _ => {}
+        });
+        reads
+    };
     for s in stmts {
         match s {
             Statement::Assign(name, expr) => {
@@ -2246,19 +2286,21 @@ pub fn spread_theta_taint(
                     tainted.remove(&name.to_ascii_uppercase());
                     continue;
                 }
-                let mut reads = false;
-                visit_expr_nodes(expr, &mut |n| match n {
-                    Expression::Theta(i) => reads |= *i == theta_idx,
-                    Expression::Variable(v) | Expression::Covariate(v) => {
-                        reads |= tainted.contains(&v.to_ascii_uppercase());
-                    }
-                    _ => {}
-                });
-                if reads {
+                if reads_theta(expr, tainted) {
                     tainted.insert(name.to_ascii_uppercase());
                 }
             }
             Statement::If { branches, else_body } => {
+                // The θ picks the branch: every name one assigns depends on it.
+                let mut picks = false;
+                for (c, _) in branches {
+                    for_each_condition_operand(c, &mut |e| picks |= reads_theta(e, tainted));
+                }
+                if picks {
+                    let mut names = HashMap::new();
+                    count_all_assignments(std::slice::from_ref(s), &mut names);
+                    tainted.extend(names.into_keys().map(str::to_ascii_uppercase));
+                }
                 for (_, body) in branches {
                     spread_theta_taint(body, theta_idx, owners, tainted);
                 }
@@ -6497,6 +6539,15 @@ pub fn parse_full_model_with(
         &indiv_var_names,
     );
 
+    let exclusive_etas = exclusive_etas(
+        &indiv_stmts,
+        &theta_names,
+        &all_eta_names,
+        &outside_idents,
+        &mu_refs,
+        &mu_ref_owners,
+    );
+
     // Build pk_indices: maps each individual parameter (by declaration order)
     // to its PK parameter index. Needed for AD to place values in correct slots.
     let pk_indices: Vec<usize> = if !pk_param_map.is_empty() {
@@ -6703,6 +6754,7 @@ pub fn parse_full_model_with(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
+    indiv_param_partials.exclusive_etas = exclusive_etas;
     // A walk parameter that is neither evaluated nor read by a consuming block is
     // dead code (an `if`-assigned name nothing reads, with or without an `else`):
     // it moves nothing, so its factor is not measured (#3274 review r5). The η
@@ -8134,13 +8186,17 @@ pub fn parse_full_model_with(
     // mixed BIC (#1177): re-run the classification over the individual
     // parameters plus the endpoint expressions, which may reference them.
     // Mu-references an endpoint block spells itself (#3306).
-    model.mu_refs.extend(detect_endpoint_mu_refs(
+    let endpoint_mu_refs = detect_endpoint_mu_refs(
         &endpoint_stmts,
         &indiv_stmts,
         &extracted,
         &model.theta_names,
         &model.eta_names,
-    ));
+    );
+    // Each of them is read once, by its own line.
+    let own = (0..model.n_eta).filter(|&e| endpoint_mu_refs.contains_key(&model.eta_names[e]));
+    model.indiv_param_partials.exclusive_etas.extend(own);
+    model.mu_refs.extend(endpoint_mu_refs);
     if !endpoint_stmts.is_empty() {
         let mut all_stmts = indiv_stmts.clone();
         all_stmts.extend(endpoint_stmts);
@@ -36927,6 +36983,9 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
+    /// The η SAEM can shift with their θ and change no prediction ([`exclusive_etas`]). Empty for
+    /// hand-built fixtures.
+    pub(crate) exclusive_etas: Vec<usize>,
     /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
     /// took as that slot's **parameters** (`walked_scale`) that are evaluated or
     /// read by a consuming block: the η sign's set, less dead code. Read at fit time by the factor sign of the
@@ -36988,6 +37047,7 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
+            exclusive_etas: Vec::new(),
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
             derived_data_names: Vec::new(),
@@ -37065,6 +37125,7 @@ pub fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
+        exclusive_etas: Vec::new(),
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),
         derived_data_names: Vec::new(),

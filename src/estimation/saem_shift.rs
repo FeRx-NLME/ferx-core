@@ -8,10 +8,10 @@
 //!
 //! This is conditional augmentation with a location working parameter, chosen by the EM criterion
 //! (van Dyk & Meng 2001, §2, after Meng & van Dyk 1997). The derivation is in
-//! `docs/estimation/saem.qmd`, "A θ without a random effect under `hmc`".
+//! `docs/estimation/saem-hmc.qmd`, "A θ without a random effect".
 
 use crate::estimation::inner_optimizer::Solve;
-use crate::estimation::saem_hmc::{prior_precision, Keeps, Posterior, Target};
+use crate::estimation::saem_hmc::{prior_precision, Posterior, Target};
 use crate::estimation::saem_imh::eta_jacobian_and_preds;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
@@ -217,7 +217,7 @@ impl ShiftStep<'_> {
     /// chains, before and after.
     pub fn run(
         &self, x: &mut [f64], etas: &mut [Vec<f64>], at: &mut [Option<&mut Posterior>],
-        kept: &mut [Option<Solve>], keeps: &Keeps, damping: &mut f64,
+        kept: &mut [Option<Solve>], damping: &mut f64,
     ) -> Option<Vec<usize>> {
         let ns = self.population.subjects.len();
         let (model, params, cols) = (self.model, self.params, self.cols);
@@ -251,8 +251,7 @@ impl ShiftStep<'_> {
         let per = crate::par::map(etas.len(), |i| {
             let (this, _class) = self.of(i);
             let target = this.target(i % ns, theta);
-            let solve =
-                take(i).filter(|s| keeps.holds(&target, &etas[i], s) && !s.d_theta.is_empty());
+            let solve = take(i).filter(|s| !s.d_theta.is_empty());
             let at = target.nll_gradient(&etas[i], solve);
             let of_theta = match at.as_ref().filter(|_| !direct) {
                 Some(at) => at.solve.d_theta.clone(),

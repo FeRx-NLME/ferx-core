@@ -1661,6 +1661,8 @@ fn a_design_gives_the_mu_of_the_expression() {
         ("  CL = TVCL / 2 * sqrt((WT/70)^TH_WT) / exp(TH_X) * exp(ETA_CL)", true),
         ("  S = (WT/70)^TH_WT\n  CL = TVCL * S * exp(TH_X - S * 0) * exp(ETA_CL)", false),
         ("  CL = (if (SEX == 1) TVCL * (WT/70)^TH_WT else TVCL * exp(TH_X)) * exp(ETA_CL)", true),
+        ("  CL = TVCL^2 / TVCL * (WT/70)^TH_WT * exp(ETA_CL)", true),
+        ("  CL = TVCL * exp(log(TH_X)) / TH_X * (WT/70)^TH_WT * exp(ETA_CL)", false),
         ("  CL = (TVCL + TH_WT * WT / 70) * exp(ETA_CL)", false),
         ("  CL = TVCL * (1 + TH_X * SEX) * exp(ETA_CL)", false),
         ("  CL = TVCL * (WT/70)^(TH_WT * TH_X) * exp(ETA_CL)", false),

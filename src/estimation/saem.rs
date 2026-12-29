@@ -27,7 +27,7 @@ use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_hmc::{
-    likeliest_class, transition, Chain, Chains, Keeps, Posterior, Renewal, Target,
+    likeliest_class, transition, Chain, Chains, Posterior, Renewal, Target,
 };
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
@@ -2661,8 +2661,7 @@ fn sigma_rows<'a>(
     SigmaRows::new(model, theta, n * (1 + extra.len()), |r| {
         let (i, subject) = (r % n, &population.subjects[r % n]);
         let eta = if r < n { &etas[i] } else { &extra[r / n - 1][i] };
-        // (An SDE model's kept rows are its filter's.)
-        let kept = (r < n && !model.is_sde()).then(|| kept(i)).flatten();
+        let kept = (r < n).then(|| kept(i)).flatten();
         let preds = kept.unwrap_or_else(|| {
             let mut scratch = EventPkParams::default();
             let schedule = schedules.get(i).and_then(|s| s.as_ref());
@@ -4520,10 +4519,12 @@ pub(crate) fn hmc_solver_conflict(options: &FitOptions) -> Option<&'static str> 
 struct Hmc {
     on: bool,
     at: Vec<Option<Posterior>>,
-    /// The gradient at each chain's state with the solve it comes from. A solve is dropped where
-    /// the predictions at the state may have changed since.
+    /// The gradient at each chain's state with the solve it comes from.
     kept: Vec<std::sync::Mutex<Option<(Vec<f64>, Solve)>>>,
-    keeps: Keeps,
+    /// The packed θ and the η the kept solves hold at. A step that moves θ or η and leaves the
+    /// predictions as they are says so ([`Self::unchanged`]); after any other move the solves are
+    /// not used.
+    holds: (Vec<f64>, Vec<Vec<f64>>),
     renewal: Renewal,
     /// The mode-response step's damping, and whether the step ever moved a θ.
     damping: f64,
@@ -4533,9 +4534,15 @@ struct Hmc {
 }
 
 impl Hmc {
-    fn take(&self, i: usize) -> Option<(Vec<f64>, Solve)> {
-        let kept = self.kept.get(i)?;
-        kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    /// Whether chain `i`'s kept solve holds at this θ and its η here.
+    fn here(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> bool {
+        self.holds.0 == log_theta && self.holds.1.get(i) == Some(&etas[i])
+    }
+
+    /// Chain `i`'s gradient and solve, where they are still its state's.
+    fn take(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> Option<(Vec<f64>, Solve)> {
+        let mut kept = self.kept.get(i)?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.take().filter(|_| self.here(i, log_theta, etas))
     }
 
     /// Every posterior's mode, for [`Self::put_modes`]; `n` zeros for a subject without one.
@@ -4552,16 +4559,40 @@ impl Hmc {
         }
     }
 
-    /// The predictions at chain `i`'s state, where an M-step keeps them.
-    fn preds(&self, i: usize) -> Option<Vec<f64>> {
-        let kept = self.kept.get(i).filter(|_| self.keeps.known())?;
+    /// The predictions at chain `i`'s state, where its solve is kept.
+    fn preds(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> Option<Vec<f64>> {
+        let kept = self.kept.get(i).filter(|_| self.here(i, log_theta, etas))?;
         let kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         kept.as_ref().map(|k| k.1.preds())
     }
 
-    /// The predictions at every chain's state may have changed.
     fn forget(&mut self) {
-        (0..self.kept.len()).for_each(|i| drop(self.take(i)));
+        self.kept.iter_mut().for_each(|k| *k = Default::default());
+    }
+
+    /// The kept solves were made at this θ and these η.
+    fn solved(&mut self, log_theta: &[f64], etas: &[Vec<f64>]) {
+        if self.on {
+            self.holds = (log_theta.to_vec(), etas.to_vec());
+        }
+    }
+
+    /// Moving the θ `t` and the η `e` to where they are now left every prediction as it was.
+    fn unchanged(&mut self, t: &[usize], e: &[usize], log_theta: &[f64], etas: &[Vec<f64>]) {
+        if self.on {
+            t.iter().for_each(|&t| self.holds.0[t] = log_theta[t]);
+            for (held, eta) in self.holds.1.iter_mut().zip(etas) {
+                e.iter().for_each(|&e| held[e] = eta[e]);
+            }
+        }
+    }
+
+    /// Drop the solves unless they hold here: before steps that say what they leave unchanged.
+    fn check(&mut self, log_theta: &[f64], etas: &[Vec<f64>]) {
+        if self.on && (self.holds.0 != log_theta || self.holds.1 != etas) {
+            self.forget();
+            self.solved(log_theta, etas);
+        }
     }
 }
 
@@ -4622,16 +4653,14 @@ fn mode_response_mstep(
     if n_kappa == 0 {
         z.extend(extra.iter().flatten().cloned());
     }
+    let mut solves: Vec<Option<Solve>> =
+        (0..n).map(|i| Some(hmc.take(i, log_theta, &state.etas)?.1)).collect();
     let class = |i: usize| mix.map_or(0, |m| m.classes[i]);
     let mut slots: Vec<Option<&mut Posterior>> = hmc.at.iter_mut().map(Option::as_mut).collect();
     let mut at: Vec<Option<&mut Posterior>> =
         (0..n).map(|i| slots[class(i) * n + i].take()).collect();
-    let mut solves: Vec<Option<Solve>> =
-        hmc.kept.iter_mut().map(|k| Some(k.get_mut().ok()?.take()?.1)).collect();
-    let (keeps, damping) = (&hmc.keeps, &mut hmc.damping);
-    let moved = step.run(log_theta, &mut z, &mut at, &mut solves, keeps, damping);
+    let moved = step.run(log_theta, &mut z, &mut at, &mut solves, &mut hmc.damping);
     let Some(moved) = moved else { return };
-    hmc.keeps.settle();
     for (k, solve) in hmc.kept.iter_mut().zip(solves) {
         // The gradient at the new state is the rescoring's.
         *k = solve.map(|s| (Vec::new(), s)).into();
@@ -4647,6 +4676,7 @@ fn mode_response_mstep(
     for (e, v) in extra.iter_mut().flatten().zip(z) {
         *e = v;
     }
+    hmc.solved(log_theta, &state.etas);
     hmc.joint |= !moved.is_empty();
     for t in moved {
         (pins.0[t], pins.1[t]) = (log_theta[t], log_theta[t]);
@@ -5215,6 +5245,9 @@ pub fn run_saem(
                 && Some(i) != frem_cov_sigma_idx
         })
         .collect();
+
+    // The η whose shift keeps every prediction.
+    let exclusive_etas = model.indiv_param_partials.exclusive_etas();
 
     // Re-centering scales η_RUV by −mean, which multiplies the *whole* residual
     // variance R = Σ σ_c² (all components, e.g. additive + proportional) by
@@ -6035,6 +6068,7 @@ pub fn run_saem(
             use crate::parser::model_parser::MixtureClassGuard;
             use rayon::prelude::*;
             let theta_ref = &state.theta;
+            let log_theta_ref = log_theta.as_slice();
             let sigma_ref = &state.sigma_vals;
             let omega_ref = &omega_k;
             // Immutable view of the mixture state for the per-subject class draw
@@ -6221,8 +6255,11 @@ pub fn run_saem(
                                 schedule: schedules[i].as_ref(),
                                 theta_score: hmc_ref.joint,
                             };
-                            let mut chain =
-                                Chain { z: stacked(&eta_work, kappas_i), nll, at: hmc_ref.take(i) };
+                            let mut chain = Chain {
+                                z: stacked(&eta_work, kappas_i),
+                                nll,
+                                at: hmc_ref.take(i, log_theta_ref, &state.etas),
+                            };
                             let moved = transition(&mut chain, &p.l, &target, &mut rng);
                             let kappas = chain.z.split_off(n_eta);
                             #[rustfmt::skip]
@@ -6405,7 +6442,7 @@ pub fn run_saem(
                 moved_kappa[i] = kappas.is_some();
                 let (kappas, at) = kappas.unzip();
                 if let Some(at) = at {
-                    hmc.kept[i] = at.filter(|_| hmc.keeps.across()).into();
+                    hmc.kept[i] = at.into();
                 }
                 for (kap, v) in state.kappas[i]
                     .iter_mut()
@@ -6652,6 +6689,7 @@ pub fn run_saem(
             }
         }
         state.steps_since_adapt += 1;
+        hmc.solved(&log_theta, &state.etas);
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
         // #904: re-center the iiv_on_ruv η to zero mean, absorbing the shift into
@@ -6676,6 +6714,8 @@ pub fn run_saem(
                 &mut state.sigma_vals,
                 &ruv_sigma_absorb,
             );
+            // (Validation refuses this η in a parameter.)
+            hmc.unchanged(&[], &[kr], &log_theta, &state.etas);
         }
 
         // Mixture with `omega(k)` overrides (#987 review): the base Ω statistic
@@ -6777,7 +6817,6 @@ pub fn run_saem(
                 if let Some(log_a) =
                     px_log_scale_step(f_minus, f0, f_plus, h, &mut px_curvature[n], gamma_omega)
                 {
-                    hmc.forget();
                     px_rescale_eta(
                         &mut state.etas,
                         &mut extra_eta_draws,
@@ -6969,6 +7008,8 @@ pub fn run_saem(
             for &t in &density_owned_thetas {
                 log_theta[t] = pack_theta(t, theta_nat[t]);
             }
+            // No prediction reads them.
+            hmc.unchanged(&density_owned_thetas, &[], &log_theta, &state.etas);
         }
 
         // ---- Step 4: M-step theta, sigma (lightweight NLopt, warm-started) ----
@@ -6995,6 +7036,7 @@ pub fn run_saem(
             );
         };
         if run_mstep {
+            hmc.check(&log_theta, &state.etas);
             // #1445 / #1464: the σ half of the joint θ/σ maximiser takes its
             // own Robbins-Monro step, per component. The exploration cap stays
             // on a component the frozen-η objective identifies only weakly, and
@@ -7017,7 +7059,7 @@ pub fn run_saem(
                     &sigma_free,
                     &state.etas,
                     &schedules,
-                    &|i| hmc.preds(i),
+                    &|i| hmc.preds(i, &log_theta, &state.etas),
                 )
             } else {
                 None
@@ -7095,6 +7137,9 @@ pub fn run_saem(
                         &mut extra_eta_draws,
                         eta_idx,
                     );
+                    if exclusive_etas.contains(&eta_idx) {
+                        hmc.unchanged(&[theta_idx], &[eta_idx], &log_theta, &state.etas);
+                    }
                     // Pin so NLopt leaves the closed-form value unchanged.
                     temp_theta_lower[theta_idx] = log_theta[theta_idx];
                     temp_theta_upper[theta_idx] = log_theta[theta_idx];
@@ -7168,10 +7213,6 @@ pub fn run_saem(
                             &state.etas,
                             &mut group_eta_rest,
                         );
-                        if group.needs_data_term {
-                            // Its re-centring does not keep every prediction.
-                            hmc.forget();
-                        }
                         // Pinning happens below, inside this `Some` arm, so a
                         // skipped group leaves its thetas free for
                         // `theta_sigma_mstep_light` — no freeze, but the run is
@@ -7202,6 +7243,12 @@ pub fn run_saem(
                             for (i, e) in draw.iter_mut().enumerate() {
                                 group.recentre_eta(e, &deltas, i);
                             }
+                        }
+                        // (A subject whose mu is not finite kept its η.)
+                        let all = deltas.iter().flatten().all(|d| d.is_finite());
+                        if all && !group.needs_data_term {
+                            let e: Vec<usize> = group.members.iter().map(|m| m.eta_idx).collect();
+                            hmc.unchanged(&group.theta_idx, &e, &log_theta, &state.etas);
                         }
                     }
                 }
@@ -7277,7 +7324,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
-                            &|i| hmc.preds(i),
+                            &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -7470,7 +7517,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
-                            &|i| hmc.preds(i),
+                            &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -7589,14 +7636,14 @@ pub fn run_saem(
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 let target = Target::at(model, subject, &params, schedule, hmc.joint);
                 let z = stacked(&state.etas[i], &state.kappas[i]);
-                let solve = hmc.take(i).map(|k| k.1).filter(|s| hmc.keeps.holds(&target, &z, s));
+                let solve = hmc.take(i, &log_theta, &state.etas).map(|k| k.1);
                 match hmc.at[i].as_ref().and_then(|_| target.nll_gradient(&z, solve)) {
                     Some(at) => (at.nll, Some((at.gradient, at.solve)).into()),
                     None => (target.nll(&z), Default::default()),
                 }
             });
             (state.nll_cache, hmc.kept) = rescored.into_iter().unzip();
-            hmc.keeps.settle();
+            hmc.solved(&log_theta, &state.etas);
         } else if n_kappa > 0 {
             // IOV NLL cache refresh — sequential rather than rayon-parallel.
             // individual_nll_iov is cheap (analytical PK, few occasions) and
