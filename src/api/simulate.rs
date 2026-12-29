@@ -251,23 +251,23 @@ pub(crate) fn validate_tte_simulatable(
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
 
-    // `simulate_tte` draws one time per record, each a competing cause. A single-event CMT
-    // with several records of one subject would therefore draw it several times (#3797):
-    // overlapping records as `fit()` refuses them, the rest because drawing one time over
-    // start-stop records is not implemented.
-    first_error(&check_tte_records(model, population))?;
-    if let Some((subject, cmt, spans)) =
-        crate::model_checks::multi_record_single_events(model, population).next()
-    {
-        return Err(tte_not_simulatable(format!(
-            "simulation draws one event time per record, but subject '{}' has {} records on \
-             single-event endpoint CMT={cmt}, so its event times would be wrong. fit() accepts \
-             such start-stop records. To simulate, give the subject one record on this CMT, from \
-             its first TENTRY to its last TIME",
-            subject.id,
-            spans.len()
-        )));
-    }
+    // `simulate_tte` draws one time per record, each a competing cause, so several records of
+    // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
+    // drug-driven hazard "one record" is no way out of a reset or a late entry.
+    let one_record_per_subject = || {
+        let mut records = crate::model_checks::single_event_records(model, population);
+        match records.find(|(_, _, spans)| spans.len() > 1) {
+            None => Ok(()),
+            Some((subject, cmt, spans)) => Err(tte_not_simulatable(format!(
+                "simulation draws one event time per record, but subject '{}' has {} records on \
+                 single-event endpoint CMT={cmt}, so its event times would be wrong. Give the \
+                 subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first \
+                 TENTRY to its last TIME",
+                subject.id,
+                spans.len()
+            ))),
+        }
+    };
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators
     // (`survival::simulate_rtte_stream`, `simulate_ode_rtte_stream`) handle a single
@@ -358,7 +358,7 @@ pub(crate) fn validate_tte_simulatable(
     if !model.endpoints.values().any(|e| {
         matches!(e, EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
     }) {
-        return Ok(());
+        return one_record_per_subject();
     }
     match horizon {
         Some(h) if h.is_finite() && h > 0.0 => {}
@@ -397,7 +397,7 @@ pub(crate) fn validate_tte_simulatable(
             )));
         }
     }
-    Ok(())
+    one_record_per_subject()
 }
 
 /// Reject a `params` value that cannot drive an IOV (`kappa`) simulation.

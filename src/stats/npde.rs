@@ -581,6 +581,10 @@ fn matched_etas(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
     base_seed: u64, method: MatchMethod,
 ) -> Result<Vec<Vec<DVector<f64>>>, crate::diagnostics::EngineError> {
+    // The MAP pass scores the event records too, so records that count a hazard more than once
+    // would move the matched η (#3797).
+    #[cfg(feature = "survival")]
+    crate::diagnostics::first_error(&crate::model_checks::check_tte_records(model, population))?;
     let fitted = crate::api::propensity_fitted_etas(model, population, params, "Score the NPDE")?;
     let crate::api::SimClasses::Single { eta_factor, .. } =
         crate::api::SimClasses::new(model, params, base_seed)?

@@ -1583,78 +1583,146 @@ pub fn first_param_reaching_slice<'m>(
     None
 }
 
-/// Each subject with two or more records on one single-event (`type = tte`) `CMT`, with the
-/// time at risk `(start, end]` of each record, sorted. The records on such a `CMT` are one
-/// person's follow-up, but the likelihood scores and `simulate_tte` draws each on its own
-/// (#3797).
+/// One event record's time at risk on a single-event `CMT`, `(start, end]`.
+#[cfg(feature = "survival")]
+#[derive(Clone, Copy)]
+pub struct AtRisk {
+    start: f64,
+    end: f64,
+    /// The record ends in the event (exact or interval-censored), not in a censoring.
+    event: bool,
+}
+
+/// Each subject's records on each single-event (`type = tte`) `CMT`, sorted by time at risk. The
+/// records on such a `CMT` are one person's follow-up, but the likelihood scores and
+/// `simulate_tte` draws each on its own (#3797).
 ///
 /// A record is at risk from its entry time. An EVID=3/4 reset zeroes the cumulative-hazard
-/// state of an ODE-accumulated hazard, so there it is at risk from the latest reset before it;
-/// an analytic `H(t)` runs from the time origin whatever the resets.
+/// state of an ODE-accumulated hazard, so there it starts no earlier than the latest reset at or
+/// before the record; an analytic `H(t)` runs from the time origin whatever the resets.
 #[cfg(feature = "survival")]
-#[allow(clippy::type_complexity)]
-pub fn multi_record_single_events<'a>(
+pub fn single_event_records<'a>(
     model: &'a CompiledModel, population: &'a Population,
-) -> impl Iterator<Item = (&'a Subject, usize, Vec<(f64, f64)>)> + 'a {
-    let cmts = model.endpoints.iter().filter_map(|(&cmt, ep)| match ep {
-        EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, hazard, .. } => {
-            Some((cmt, matches!(hazard, HazardSpec::OdeAccumulated { .. })))
-        }
-        _ => None,
-    });
-    let cmts: Vec<(usize, bool)> = cmts.collect();
+) -> impl Iterator<Item = (&'a Subject, usize, Vec<AtRisk>)> + 'a {
+    let cmts: Vec<(usize, bool)> = model
+        .endpoints
+        .iter()
+        .filter_map(|(&cmt, ep)| match ep {
+            EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, hazard, .. } => {
+                Some((cmt, matches!(hazard, HazardSpec::OdeAccumulated { .. })))
+            }
+            _ => None,
+        })
+        .collect();
     population.subjects.iter().flat_map(move |subject| {
-        let at_risk = |cmt: usize, ode: bool| {
-            let mut spans: Vec<(f64, f64)> = subject
+        let on_cmt = |&(cmt, ode): &(usize, bool)| {
+            let mut spans: Vec<AtRisk> = subject
                 .obs_records
                 .iter()
                 .filter_map(|r| match r {
-                    ObsRecord::Event { time, entry_time, cmt: c, .. } if *c == cmt => {
-                        let resets = subject.reset_times.iter().filter(|&t| ode && t < time);
-                        Some((resets.copied().fold(*entry_time, f64::max), *time))
+                    ObsRecord::Event { time, entry_time, cmt: c, event_type } if *c == cmt => {
+                        let resets = subject.reset_times.iter().filter(|&t| ode && t <= time);
+                        Some(AtRisk {
+                            start: resets.copied().fold(*entry_time, f64::max),
+                            end: *time,
+                            event: !matches!(event_type, EventType::RightCensored),
+                        })
                     }
                     _ => None,
                 })
                 .collect();
-            spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            spans.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
             (subject, cmt, spans)
         };
-        let of_subject: Vec<_> = cmts.iter().map(|&(cmt, ode)| at_risk(cmt, ode)).collect();
-        of_subject.into_iter().filter(|(_, _, spans)| spans.len() > 1)
+        cmts.iter().map(on_cmt).collect::<Vec<_>>()
     })
 }
 
-/// `E_TTE_RECORDS` on block `event_model` (#3797): a subject whose records on one single-event
-/// `CMT` overlap in time at risk. Each record adds its own `H(TIME) − H(TENTRY)`, so the
-/// overlap would count more than once, in `fit()` as in `simulate()`. Records that do not
-/// overlap (start-stop records) add up to the hazard of the whole follow-up and pass.
+/// `E_TTE_RECORDS` on block `event_model` (#3797): records on a single-event `CMT` that the
+/// likelihood would score wrongly without a word.
 ///
-/// Raised by `fit()`, `ferx check --data` and the `simulate*` entry points, and by
-/// `run_covariance` / `run_sir`, which score the records again for a fit that may predate the
-/// refusal. Not by the predict entry points: they read no event record.
+/// - Two records of a subject overlap in time at risk. Each adds its own `H(TIME) − H(TENTRY)`,
+///   so the overlap would count more than once. Records that do not overlap (start-stop
+///   records) add up to the hazard of the whole follow-up and pass.
+/// - A record follows the subject's event, with no reset between them.
+/// - Under an ODE-accumulated hazard, a reset lies inside a delayed entry's time at risk (an
+///   entry before the subject's first record is none, `H` is 0 there):
+///   `H(TENTRY)` is read before the reset zeroes `H` and `H(TIME)` after it.
+///
+/// Raised by `fit()` and `ferx check --data`, and by the steps that score the records again
+/// outside a fit: `run_covariance`, `run_sir` and a propensity-matched `compute_npde_npd`. Not
+/// by the predict entry points, which read no event record. `simulate*` takes one record per
+/// subject and refuses any more itself (`validate_tte_simulatable`).
 #[cfg(feature = "survival")]
 pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
-    multi_record_single_events(model, population)
-        .find_map(|(subject, cmt, spans)| {
-            // Sorted by start, so if any two overlap, two neighbours do.
-            let pair = spans.windows(2).find(|w| w[1].0 < w[0].1)?;
-            let span = |(start, end): (f64, f64)| {
-                format!("({}, {}]", subject.param_time_at(start), subject.param_time_at(end))
-            };
-            let message = format!(
-                "Subject '{}': single-event endpoint CMT={cmt} has records that overlap in time \
-                 at risk: {} and {}. Each record counts the hazard from its TENTRY (0 when absent) \
-                 to its TIME, so the overlap would count more than once. Keep one record per \
-                 subject on this CMT, at the event or the last follow-up time, or give each \
-                 record its own start in TENTRY. If the event can repeat, declare `type = rtte`.",
-                subject.id,
-                span(pair[0]),
-                span(pair[1]),
-            );
-            Some(Diagnostic::error("E_TTE_RECORDS", message).with_block("event_model"))
-        })
-        .into_iter()
-        .collect()
+    let refuse = |message: String| {
+        vec![Diagnostic::error("E_TTE_RECORDS", message).with_block("event_model")]
+    };
+    for (subject, cmt, spans) in single_event_records(model, population) {
+        let who = format!("Subject '{}': single-event endpoint CMT={cmt} has", subject.id);
+        let at = |t: f64| subject.param_time_at(t);
+        let span = |s: &AtRisk| format!("({}, {}]", at(s.start), at(s.end));
+        // Sorted by start, so if any two overlap, two neighbours do.
+        for pair in spans.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if b.start < a.end {
+                return refuse(format!(
+                    "{who} records that overlap in time at risk: {} and {}. Each record counts the \
+                     hazard from its TENTRY (0 when absent) to its TIME, so the overlap would \
+                     count more than once. Keep one record per subject on this CMT (a `DV=0`, \
+                     `DV=2` pair is one), at the event or the last follow-up time, or give each \
+                     record its own start in TENTRY. If the event can repeat, declare \
+                     `type = rtte`.",
+                    span(a),
+                    span(b),
+                ));
+            }
+            if a.event && !subject.reset_times.iter().any(|&t| a.end <= t && t <= b.end) {
+                return refuse(format!(
+                    "{who} an event at TIME={} and a later record, at risk {}. A subject is no \
+                     longer at risk after the event of a single-event endpoint. Remove the later \
+                     record, or declare `type = rtte` if the event can repeat.",
+                    at(a.end),
+                    span(b),
+                ));
+            }
+        }
+        if let Some((entry, end, reset)) = reset_after_entry(model, subject, cmt) {
+            return refuse(format!(
+                "{who} a record with TENTRY={} and TIME={}, and an EVID=3/4 reset between them, at \
+                 TIME={}. The reset zeroes the cumulative hazard of a `hazard = ...` endpoint, so \
+                 the hazard between the two cannot be scored. End the record before the reset, or \
+                 start it at the reset.",
+                // On the clock of the record's own `TIME`, as the reader takes it.
+                entry - (end - at(end)),
+                at(end),
+                at(reset),
+            ));
+        }
+    }
+    Vec::new()
+}
+
+/// The first record of `subject` on the ODE-accumulated endpoint `cmt` with a reset between its
+/// delayed entry and its time, as `(entry, time, reset)`.
+#[cfg(feature = "survival")]
+fn reset_after_entry(
+    model: &CompiledModel, subject: &Subject, cmt: usize,
+) -> Option<(f64, f64, f64)> {
+    let Some(EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. }) =
+        model.endpoints.get(&cmt)
+    else {
+        return None;
+    };
+    // `H` is 0 up to the first record, so an entry before it is no delayed entry (#1223).
+    let from = crate::ode::predictions::subject_integration_start(subject).max(0.0);
+    subject.obs_records.iter().find_map(|r| match r {
+        ObsRecord::Event { time, entry_time, cmt: c, .. } if *c == cmt && *entry_time > from => {
+            let reset = subject.reset_times.iter().find(|&t| entry_time < t && t <= time)?;
+            Some((*entry_time, *time, *reset))
+        }
+        _ => None,
+    })
 }
 
 /// The covariate half of the drug-driven arms of [`check_survival_tv_covariates`] (CTMM #1854,

@@ -3321,11 +3321,14 @@ fn parse_subject(
                         .map(|s| parse_f64(s))
                         .unwrap_or(0.0)
                         .max(0.0);
-                    if raw_entry > time + 1e-12 {
-                        tentry_after_event.push((raw_entry, time, cmt));
+                    // Both as written: `TENTRY` is on the clock of its row's `TIME`.
+                    if raw_entry > raw_time + 1e-12 {
+                        tentry_after_event.push((raw_entry, raw_time, cmt));
                         continue;
                     }
-                    let entry_time = raw_entry;
+                    // A reset that restarts `TIME` moves the rows after it, and so their
+                    // `TENTRY` (#3797). 0 stays 0: it is "no delayed entry", not a time.
+                    let entry_time = if raw_entry > 0.0 { raw_entry + time_offset } else { 0.0 };
                     if any_tv {
                         endpoint_covariates.push(locf_state.clone());
                     }

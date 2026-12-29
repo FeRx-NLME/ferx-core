@@ -2,8 +2,9 @@
 //!
 //! `fit()` scores each record's own `H(TIME) - H(TENTRY)` and `simulate_tte` draws an event
 //! time for each record, so records that overlap in time at risk count the hazard more than
-//! once. They are refused as `E_TTE_RECORDS`. Records that do not overlap are scored correctly
-//! by `fit()` and refused by `simulate()` (`E_TTE_NOT_SIMULATABLE`).
+//! once. Where records are scored that is `E_TTE_RECORDS`; records that do not overlap are scored
+//! correctly. The same code refuses a record after the event, and a reset inside a delayed
+//! entry's time at risk under a drug-driven hazard. `simulate()` takes one record per subject and CMT (`E_TTE_NOT_SIMULATABLE`).
 //!
 //! The expected objectives are computed here from the closed-form Weibull `H(t) = (t/20)^1.5`,
 //! the hand calculation of the issue.
@@ -11,10 +12,10 @@
 
 use ferx_core::api::read_population_for;
 use ferx_core::parser::model_parser::parse_model_string;
-use ferx_core::types::{EventType, ObsRecord, SimOutcome};
+use ferx_core::types::{EventType, ModelParameters, ObsRecord, SimOutcome};
 use ferx_core::{
     check_model_data, fit, run_covariance, run_sir, simulate_with_options, simulate_with_seed,
-    CompiledModel, FitOptions, FitResult, Population, SimulateOptions,
+    CompiledModel, FitOptions, FitResult, MatchMethod, Population, SimulateOptions,
 };
 use std::io::Write;
 
@@ -92,22 +93,22 @@ fn weibull_data() -> Vec<(String, f64, bool)> {
 const OVERLAP: &str = "Subject '7': single-event endpoint CMT=2 has records that overlap in time \
     at risk: (0, 10] and (0, 30]. Each record counts the hazard from its TENTRY (0 when absent) \
     to its TIME, so the overlap would count more than once. Keep one record per subject on this \
-    CMT, at the event or the last follow-up time, or give each record its own start in TENTRY. \
+    CMT (a `DV=0`, `DV=2` pair is one), at the event or the last follow-up time, or give each \
+    record its own start in TENTRY. \
     If the event can repeat, declare `type = rtte`.";
 
-const START_STOP: &str = "simulation draws one event time per record, but subject '7' has 2 \
-    records on single-event endpoint CMT=2, so its event times would be wrong. fit() accepts \
-    such start-stop records. To simulate, give the subject one record on this CMT, from its \
-    first TENTRY to its last TIME";
+const ONE_RECORD: &str = "simulation draws one event time per record, but subject '7' has 2 \
+    records on single-event endpoint CMT=2, so its event times would be wrong. Give the subject \
+    one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first TENTRY to its last TIME";
 
 /// Subject 6 has one record, subject 7 is the one refused, so the message must name it.
 const OVERLAPPING: &str = "6,12,1,0,2,0\n7,10,0,0,2,0\n7,30,1,0,2,0\n";
 const SPLIT: &str = "6,12,1,0,2,0\n7,10,0,0,2,0\n7,30,1,0,2,10\n";
 
-/// Overlapping records are `E_TTE_RECORDS` from every entry point that scores or draws them.
+/// Overlapping records are `E_TTE_RECORDS` from every entry point that scores them.
 /// Mutation: drop the call at any one site and that site's assertion fails.
 #[test]
-fn overlapping_records_are_refused_wherever_they_are_scored_or_drawn() {
+fn overlapping_records_are_refused_wherever_they_are_scored() {
     let m = model(WEIBULL);
     let bad = events(&m, OVERLAPPING);
     let opts = FitOptions::default();
@@ -120,18 +121,43 @@ fn overlapping_records_are_refused_wherever_they_are_scored_or_drawn() {
     // A fit from before the refusal carries no fingerprint, or was made with these records.
     let mut old = at_initial(&m, &events(&m, "6,12,1,0,2,0\n7,30,1,0,2,0\n"));
     old.population_fingerprint = None;
-    let horizon = SimulateOptions { horizon: Some(30.0), seed: Some(1), ..Default::default() };
+    let matched = |m: &CompiledModel, pop: &Population, p: &ModelParameters| {
+        let by = Some(MatchMethod::Optimal);
+        ferx_core::stats::npde::compute_npde_npd(m, pop, p, 5, Some(1), None, by)
+    };
     for (entry, err) in [
         ("fit", fit(&m, &bad, p, &opts).err()),
         ("run_covariance", run_covariance(&old, Some(&m), Some(&bad), &opts).err()),
         ("run_sir", run_sir(&old, Some(&m), Some(&bad), &opts).err()),
-        ("simulate_with_seed", simulate_with_seed(&m, &bad, p, 1, 1).err()),
-        ("simulate_with_options", simulate_with_options(&m, &bad, p, 1, &horizon).err()),
+        ("matched compute_npde_npd", matched(&m, &bad, p).err()),
     ] {
         let err = err.unwrap_or_else(|| panic!("{entry} accepted overlapping records"));
         assert_eq!(err.code(), Some("E_TTE_RECORDS"), "{entry}: {err}");
         assert_eq!(err.message(), OVERLAP, "{entry}");
     }
+}
+
+/// `simulate()` refuses any second record on the CMT, overlapping or not, with the one remedy
+/// it has: its message does not offer `TENTRY` starts.
+#[test]
+fn simulate_takes_one_record_per_subject() {
+    let m = model(WEIBULL);
+    let p = &m.default_params;
+    let horizon = SimulateOptions { horizon: Some(30.0), seed: Some(1), ..Default::default() };
+    for rows in [OVERLAPPING, SPLIT] {
+        let pop = events(&m, rows);
+        for err in [
+            simulate_with_seed(&m, &pop, p, 1, 1).err(),
+            simulate_with_options(&m, &pop, p, 1, &horizon).err(),
+        ] {
+            let err = err.unwrap_or_else(|| panic!("simulate accepted {rows}"));
+            assert_eq!(err.code(), Some("E_TTE_NOT_SIMULATABLE"), "{err}");
+            assert_eq!((err.message(), err.block()), (ONE_RECORD, Some("event_model")));
+        }
+    }
+    // The advice works: one record from the first TENTRY to the last TIME.
+    let one = events(&m, "6,12,1,0,2,0\n7,30,1,0,2,0\n");
+    simulate_with_options(&m, &one, p, 1, &horizon).expect("one record each");
 }
 
 /// What counts as an overlap: any two records, in any order, whatever their event types;
@@ -157,6 +183,7 @@ fn the_overlap_rule() {
         ("a gap", "1,10,0,0,2,0\n1,30,1,0,2,12\n"),
         ("later interval written first", "1,30,1,0,2,10\n1,10,0,0,2,0\n"),
         ("a baseline row at TIME 0", "1,0,0,0,2,0\n1,30,1,0,2,0\n"),
+        ("the baseline row written last", "1,30,1,0,2,0\n1,0,0,0,2,0\n"),
         ("one record each of two subjects", "1,10,0,0,2,0\n2,30,1,0,2,0\n"),
     ] {
         assert!(!refused(rows), "{what} must be accepted");
@@ -164,9 +191,9 @@ fn the_overlap_rule() {
 }
 
 /// `fit()` on start-stop records gives the objective of the unsplit data, by hand 227.9733 on
-/// the bundled data (#3797); `simulate()` refuses them.
+/// the bundled data (#3797).
 #[test]
-fn start_stop_records_fit_and_do_not_simulate() {
+fn start_stop_records_score_as_one_record() {
     let m = model(WEIBULL);
     let data = weibull_data();
     let want: f64 = data.iter().map(|(_, t, e)| hand(*t, *e)).sum();
@@ -184,11 +211,6 @@ fn start_stop_records_fit_and_do_not_simulate() {
     let halves = events(&m, &split);
     assert!(halves.subjects.iter().all(|s| s.obs_records.len() == 2), "fixture: two records each");
     assert_ofv(at_initial(&m, &halves).ofv, want, "split at T/2 with TENTRY");
-
-    let pop = events(&m, SPLIT);
-    let err = simulate_with_seed(&m, &pop, &m.default_params, 1, 1).expect_err("refused");
-    assert_eq!(err.code(), Some("E_TTE_NOT_SIMULATABLE"), "{err}");
-    assert_eq!((err.message(), err.block()), (START_STOP, Some("event_model")));
 }
 
 /// `DV = 0` then `DV = 2` is one interval-censored record, not two.
@@ -272,6 +294,20 @@ fn a_reset_separates_the_records_of_a_drug_driven_hazard_only() {
     println!("reset: {both} against {one} + {other}, gap {:e}", both - one - other);
     assert!((both - one - other).abs() < 1e-6, "{both} against {one} + {other}");
 
+    // A baseline row at the reset itself reads H = 0: it adds nothing and is no overlap.
+    let baseline = ofv(&format!("{first}1,0,.,4,50,1\n1,0,0,0,.,2\n1,30,1,0,.,2\n"));
+    assert!((baseline - both).abs() < 1e-9, "{baseline} against {both}");
+    // `simulate()` names the reset, not the number of records: one record would not help.
+    let two_periods = read(&m, HEADER, &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n"));
+    let horizon = SimulateOptions { horizon: Some(30.0), seed: Some(1), ..Default::default() };
+    let err = simulate_with_options(&m, &two_periods, &m.default_params, 1, &horizon).err();
+    let err = err.expect("resets are refused");
+    assert!(err.message().contains("does not support EVID=3/4 resets"), "{err}");
+    // Without one, two records on the drug-driven endpoint are refused for their number.
+    let visits = read(&m, HEADER, "1,0,.,1,100,1\n1,10,0,0,.,2\n1,20,0,0,.,2\n");
+    let err = simulate_with_options(&m, &visits, &m.default_params, 1, &horizon).err();
+    assert!(err.is_some_and(|e| e.message().contains("has 2 records")));
+
     let codes = |m: &CompiledModel, rows: &str| {
         let diags = check_model_data(m, &read(m, HEADER, rows));
         diags.into_iter().find(|d| d.code == "E_TTE_RECORDS").map(|d| d.message)
@@ -283,4 +319,93 @@ fn a_reset_separates_the_records_of_a_drug_driven_hazard_only() {
         .replace("hazard = H0 * exp(BETA * (central / V))", "family = exponential\n  scale = TVH0");
     let msg = codes(&model(&analytic), &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n"));
     assert!(msg.is_some(), "an analytic hazard is not reset");
+}
+
+/// The refusal text for joint-model rows `ID,TIME,DV,EVID,AMT,CMT,TENTRY`, or `None`.
+fn joint_refusal(rows: &str) -> Option<String> {
+    let m = model(JOINT);
+    let diags = check_model_data(&m, &read(&m, "ID,TIME,DV,EVID,AMT,CMT,TENTRY", rows));
+    diags.into_iter().find(|d| d.code == "E_TTE_RECORDS").map(|d| d.message)
+}
+
+/// `TENTRY` is on the clock of its row's `TIME`, also in a period that restarts `TIME`: there it
+/// was read on period 1's clock, and two periods scored 11.8111 where the same periods as
+/// separate subjects score 13.2348.
+#[test]
+fn tentry_restarts_with_time() {
+    let m = model(JOINT);
+    let ofv = |rows: &str| at_initial(&m, &read(&m, "ID,TIME,DV,EVID,AMT,CMT,TENTRY", rows)).ofv;
+    let first = "1,0,.,1,100,1,0\n1,20,0,0,.,2,0\n";
+    let second = "1,30,1,0,.,2,5\n";
+    let want = ofv(first) + ofv(&format!("1,0,.,1,50,1,0\n{second}"));
+    assert!((want - 13.2348).abs() < 5e-5, "the review's measurement: {want}");
+    let both = ofv(&format!("{first}1,0,.,4,50,1,0\n{second}"));
+    println!("restarted TENTRY: gap {:e}", both - want);
+    assert!((both - want).abs() < 1e-6, "{both} against {want}");
+
+    // Start-stop records inside the second period score as its one record.
+    let split = ofv(&format!("{first}1,0,.,4,50,1,0\n1,10,0,0,.,2,0\n1,30,1,0,.,2,10\n"));
+    let whole = ofv(&format!("{first}1,0,.,4,50,1,0\n1,30,1,0,.,2,0\n"));
+    println!("restarted start-stop: gap {:e}", split - whole);
+    assert!((split - whole).abs() < 1e-4, "{split} against {whole}");
+
+    // TENTRY 25 is after TIME 20 of its own period, though not after the moved TIME.
+    let pop = read(
+        &m,
+        "ID,TIME,DV,EVID,AMT,CMT,TENTRY",
+        &format!("{first}1,0,.,4,50,1,0\n1,20,1,0,.,2,25\n"),
+    );
+    assert_eq!(pop.subjects[0].obs_records.len(), 1, "the row is not scored");
+    assert!(pop.warnings.iter().any(|w| w.contains("TENTRY=25 > TIME=20")), "{:?}", pop.warnings);
+}
+
+/// A reset between a delayed entry and its record's time zeroes a drug-driven `H`, so
+/// `H(TIME) - H(TENTRY)` means nothing. Entry at the reset is fine.
+#[test]
+fn a_reset_inside_a_delayed_entry_is_refused_for_a_drug_driven_hazard() {
+    let rows = |entry: &str| format!("7,0,.,1,100,1,0\n7,24,.,4,100,1,0\n7,40,1,0,.,2,{entry}\n");
+    assert_eq!(
+        joint_refusal(&rows("5")).as_deref(),
+        Some(
+            "Subject '7': single-event endpoint CMT=2 has a record with TENTRY=5 and TIME=40, and \
+             an EVID=3/4 reset between them, at TIME=24. The reset zeroes the cumulative hazard of \
+             a `hazard = ...` endpoint, so the hazard between the two cannot be scored. End the \
+             record before the reset, or start it at the reset."
+        )
+    );
+    for entry in ["0", "24", "30"] {
+        assert_eq!(joint_refusal(&rows(entry)), None, "TENTRY={entry}");
+    }
+    // Entry before the first record: H(TENTRY) = 0, nothing is subtracted.
+    let late_start = "7,10,.,1,100,1,0\n7,24,.,4,100,1,0\n7,40,1,0,.,2,5\n";
+    assert_eq!(joint_refusal(late_start), None);
+    // An analytic H(t) runs through the reset.
+    let m = model(WEIBULL);
+    let mut pop = events(&m, "7,40,1,0,2,5\n");
+    pop.subjects[0].reset_times = vec![24.0];
+    assert!(check_model_data(&m, &pop).iter().all(|d| d.code != "E_TTE_RECORDS"));
+}
+
+/// Nothing is at risk after the event of a single-event endpoint; a reset starts a new period.
+#[test]
+fn a_record_after_the_event_is_refused() {
+    let m = model(WEIBULL);
+    let refusal = |rows: &str| {
+        let diags = check_model_data(&m, &events(&m, rows));
+        diags.into_iter().find(|d| d.code == "E_TTE_RECORDS").map(|d| d.message)
+    };
+    assert_eq!(
+        refusal("7,10,1,0,2,0\n7,30,0,0,2,10\n").as_deref(),
+        Some(
+            "Subject '7': single-event endpoint CMT=2 has an event at TIME=10 and a later record, \
+             at risk (10, 30]. A subject is no longer at risk after the event of a single-event \
+             endpoint. Remove the later record, or declare `type = rtte` if the event can repeat."
+        )
+    );
+    let interval = refusal("7,5,0,0,2,0\n7,10,2,0,2,0\n7,30,0,0,2,10\n");
+    assert!(interval.is_some_and(|m| m.contains("an event at TIME=10")), "interval-censored event");
+    assert_eq!(refusal("7,10,0,0,2,0\n7,30,1,0,2,10\n"), None, "event last");
+    // One event per period of a drug-driven hazard.
+    let period = "1,0,.,4,100,1,0\n1,20,1,0,.,2,0\n";
+    assert_eq!(joint_refusal(&format!("{period}{period}")), None);
 }
