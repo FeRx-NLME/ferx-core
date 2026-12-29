@@ -263,8 +263,8 @@ fn a_clock_forward_rtte_ode_hazard_is_exact() {
 /// (`ode_cumhaz_hazard`, a different engine) — dies if a dose quantity is read at the
 /// disposition (the kernel then delivers nothing, the lag moves every arrival), if a
 /// segment is integrated on a dose record's snapshot instead of the disposition (its `CL`),
-/// if the `TAD` anchor drops the lag, or if it restarts at `II` after a lone `SS=1` dose. Gradients: the exact η-gradient and θ-score
-/// against Richardson differences of the production objective.
+/// if the `TAD` anchor drops the lag, or if that anchor alone restarts at `II`
+/// after a lone `SS=1` dose. Gradients: the exact η-gradient and θ-score against Richardson differences of the production objective.
 #[test]
 fn a_time_reading_pk_with_an_ode_hazard_is_exact() {
     const MODEL: &str = r"

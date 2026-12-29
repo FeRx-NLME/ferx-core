@@ -2683,17 +2683,17 @@ pub mod tests {
             };
             let (got, want, was) = (run(&ss), run(&train), run(&single));
             let (e_mean, e_cov) = worst_rel(&got, &want);
-            eprintln!("TMP {coef} {e_mean:.3e} {e_cov:.3e}");
+            // Measured on macOS arm64: 4.2e-11 / 3.0e-12, and 1.1e-12 / 3.4e-12 with `TAD`.
             assert!(
                 e_mean < 1e-9 && e_cov < 1e-9,
                 "overlapping SS=1 infusion vs the explicit train, TAD coefficient {coef}: worst \
-             relative error ipred {e_mean:.3e}, p_obs {e_cov:.3e}"
+                 relative error ipred {e_mean:.3e}, p_obs {e_cov:.3e}"
             );
             let (d_mean, d_cov) = worst_rel(&was, &want);
             assert!(
                 d_mean > 1e-1 && d_cov > 1e-1,
                 "the single-infusion arm must be far from the train: ipred {d_mean:.3e}, \
-             p_obs {d_cov:.3e}"
+                 p_obs {d_cov:.3e}"
             );
         }
     }
