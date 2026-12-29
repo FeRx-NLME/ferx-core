@@ -2296,9 +2296,10 @@ pub fn input_rate_undelivered<'p>(
 /// infusion ending at `0.1 + 0.7 = 0.7999999999999999` merges with an `SS=1` record at
 /// `0.8`). The walker still equilibrates the record's state there, and an exact
 /// comparison read the record as not reached for the whole segment — train off, earlier
-/// doses live (PR #1589 review finding 1: −51 % at t = 6). [`Self::at_segment`] and its
-/// indexed twin [`Self::at_segment_indexed`] are the only constructors, and both add the
-/// tolerance in one place (`with_cutoff`), so no caller can apply the gate without it.
+/// doses live (PR #1589 review finding 1: −51 % at t = 6). [`Self::at_segment`] adds the
+/// tolerance, so no caller of it can apply the gate without it. The closed-form event walk
+/// merges only equal times, and every `SS=1` record is one of its events, so no interval of it
+/// starts just below one: its constructor ([`Self::at_segment_indexed`]) is exact.
 ///
 /// It also carries the **EVID=3/4 reset** (#1587), keyed the same way: on the dose
 /// *record*, never its lagged arrival. NONMEM cancels a dose whose record precedes a reset
@@ -2323,15 +2324,17 @@ pub struct ResetGate<G = f64> {
 }
 
 impl ResetGate<f64> {
-    /// [`Self::at_segment`], with the `SS=1` cutoff found by binary search in `index`
-    /// (built from these `doses`) instead of a scan of every dose (#2754). The same
-    /// tolerance, the same cutoff, so the same gate. `f64` times only: a recording type's
-    /// segment time goes through [`Self::at_segment`]'s branch API.
+    /// [`Self::at_segment`] for the closed-form event walk, with the `SS=1` cutoff found by
+    /// binary search in `index` (built from these `doses`) instead of a scan of every dose
+    /// (#2754). `f64` times only: a recording type's segment time goes through
+    /// [`Self::at_segment`]'s branch API. No `EVENT_MATCH_TOL`: that walk merges only equal
+    /// times, and a recording of it guards no more than their order, so a reach past `t_seg`
+    /// would be a decision without a guard (#3764).
     #[inline]
     pub fn at_segment_indexed(
         index: &crate::dosing::DoseIndex, doses: &[DoseEvent], reset_floor: f64, t_seg: f64,
     ) -> Self {
-        Self::with_cutoff(reset_floor, t_seg, |reached| index.ss_cutoff(doses, reached))
+        Self { cutoff: index.ss_cutoff(doses, t_seg), reached: t_seg, reset_floor, t_seg }
     }
 }
 
@@ -2342,17 +2345,9 @@ impl<G: crate::sens::num::PkNum> ResetGate<G> {
     /// `reset_floor` it means no EVID=3/4 reset.
     #[inline]
     pub fn at_segment(doses: &[DoseEvent], reset_floor: G, t_seg: G) -> Self {
-        Self::with_cutoff(reset_floor, t_seg, |reached| {
-            crate::dosing::ss_reset_cutoff_g(doses, reached)
-        })
-    }
-
-    /// The one place the `EVENT_MATCH_TOL` reach is added: `cutoff` maps the reached time
-    /// to the `SS=1` record in force there.
-    #[inline]
-    fn with_cutoff(reset_floor: G, t_seg: G, cutoff: impl FnOnce(G) -> Option<usize>) -> Self {
         let reached = t_seg + G::from_f64(EVENT_MATCH_TOL);
-        Self { cutoff: cutoff(reached), reached, reset_floor, t_seg }
+        let cutoff = crate::dosing::ss_reset_cutoff_g(doses, reached);
+        Self { cutoff, reached, reset_floor, t_seg }
     }
 
     /// Whether dose `k` is live: not reset by a reached `SS=1` record, not recorded before the
