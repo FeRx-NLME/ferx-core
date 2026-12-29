@@ -5,55 +5,48 @@
 # drops a test.
 #
 # Written by `tools/ci-time-budget.py refresh-weights` from the coverage-shard
-# logs of PR run 51422713760: per run, the shards'
+# logs of green `main` runs 52410913365, 52398800329, 52394277361: per run, the shards'
 # logs concatenated and read by `tools/ci-test-shard.py weights core`, then the
 # runs averaged (an entry absent from a run counting as 0). Binaries under 3 s
 # and `lib:` lines under 1 s are omitted. `ci-weights-refresh.yml` runs it weekly.
-39 sde_residual_row
-36 cold_start_iov_scoring
-27 eta_density_fit
-27 wide_ode_nonmem_anchor
-24 iiv_ruv_dense_nonmem_anchor
-23 run_covariance_scoring_record
-22 guard_hold
-21 ebe_basin_shift
-19 run_covariance_per_engine
-17 trailing_doses_transit
-15 saem_covariate_mu_ref
-14 sir_scores_fitted_marginal
-13 compartment_states
-13 dw_advice_sequential_occasions
-13 model_edit_equivalence
-12 agq
-9 bootstrap_end_to_end
-8 <unit>
+41 saem_covariate_mu_ref
+36 eta_density_fit
+28 guard_hold
+28 run_covariance_per_engine
+27 restricted_mu_shift
+26 sir_scores_fitted_marginal
+20 iiv_ruv_dense_nonmem_anchor
+20 run_covariance_scoring_record
+16 agq
+15 cold_start_iov_scoring
+13 impmap_api
+12 compartment_states
+11 inner_kink_nonsmooth
+10 run_covariance_inner_scope
+8 mixture_override_se_nonmem_anchor
 8 run_covariance_fitrx_roundtrip
-8 run_covariance_inner_scope
-7 ode_hill_zero_base
-7 ode_switch_unobserved_state
+8 saem_objective_2973
+8 trailing_doses_transit
+8 wide_ode_nonmem_anchor
+7 model_edit_equivalence
 7 profiled_levels
-6 inner_kink_nonsmooth
-6 mixture_override_se_nonmem_anchor
-5 impmap_api
-5 nested_levels_correlation
-5 nested_levels_correlation_nonmem_anchor
-5 patterns_corpus
-5 residual_correlation_nonmem_anchor
-5 saem_objective_2973
+7 sde_residual_row
+7 weighted_error_all_methods
+6 <unit>
+6 ci_test_shards
+6 imp_estimator_api
+5 bootstrap_end_to_end
+5 npde_block_sigma_nonmem_anchor
 4 block_plus_diagonal_omega_structural_zeros
-4 derived_output
-4 npde_block_sigma_nonmem_anchor
-4 weighted_error_all_methods
-3 ci_test_shards
-3 nested_levels_nonmem_anchor
-3 reset_clock_nonmem_anchor
-3 ruv_magnitude
-9 lib:amd_cmd::tests
+4 new_optimizers
+4 patterns_corpus
+3 derived_output
+3 ode_switch_unobserved_state
+6 lib:amd_cmd::tests
 5 lib:lanes::tests
-3 lib:amd::tests
-2 lib:-
-2 lib:bootstrap::tests
-2 lib:bootstrap_cmd::tests
-2 lib:gam_cmd::tests
-2 lib:iovsearch_cmd::tests
-2 lib:summary_json::tests
+4 lib:amd::tests
+1 lib:-
+1 lib:bootstrap::tests
+1 lib:bootstrap_cmd::tests
+1 lib:gam_cmd::tests
+1 lib:summary_json::tests
