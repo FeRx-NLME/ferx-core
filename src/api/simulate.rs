@@ -172,13 +172,25 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
     #[cfg(feature = "survival")]
     for subject in &population.subjects {
         for record in &subject.obs_records {
-            let crate::types::ObsRecord::Event { entry_time, .. } = record else {
+            let crate::types::ObsRecord::Event { entry_time, time, .. } = record else {
                 continue;
             };
             if *entry_time > h {
+                // After a reset that restarts `TIME` the entry is not the number in the file.
+                let written = crate::model_checks::written_entry(subject, *entry_time, *time);
+                let moved = (written - entry_time).abs() > 1e-6;
+                let entry_time = if moved { *entry_time } else { written };
+                let clock = if moved {
+                    format!(
+                        ", which is TENTRY={written} after a reset that restarts TIME: the \
+                         horizon counts from the subject's first period"
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(crate::entry_refusals::simulate_horizon(format!(
                     "{option_name} ({h}) is below subject '{}' entry_time \
-                     ({entry_time}); the administrative horizon must be ≥ every \
+                     ({entry_time}{clock}); the administrative horizon must be ≥ every \
                      subject's entry time",
                     subject.id
                 )));
@@ -208,6 +220,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   a shared-horizon multi-stream draw);
 /// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
 ///   mid-stream.
+///
+/// On a **single-event** endpoint a subject may have one record per CMT (#3797).
 ///
 /// For **ODE-accumulated (joint PK-TTE)** endpoints, a model with no such endpoint is
 /// otherwise unaffected (returns `Ok`).
@@ -248,6 +262,24 @@ pub(crate) fn validate_tte_simulatable(
         ))
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
+
+    // `simulate_tte` draws one time per record, each a competing cause, so several records of
+    // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
+    // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
+    let one_record_per_subject = || {
+        let mut records = crate::model_checks::single_event_records(model, population);
+        match records.find(|(_, _, spans)| spans.len() > 1) {
+            None => Ok(()),
+            Some((subject, cmt, spans)) => Err(tte_not_simulatable(format!(
+                "simulation draws one event time per record, but subject '{}' has {} records on \
+                 single-event endpoint CMT={cmt}, so its event times would be wrong. Give the \
+                 subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first \
+                 TENTRY to its last TIME",
+                subject.id,
+                spans.len()
+            ))),
+        }
+    };
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators
     // (`survival::simulate_rtte_stream`, `simulate_ode_rtte_stream`) handle a single
@@ -338,7 +370,7 @@ pub(crate) fn validate_tte_simulatable(
     if !model.endpoints.values().any(|e| {
         matches!(e, EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
     }) {
-        return Ok(());
+        return one_record_per_subject();
     }
     match horizon {
         Some(h) if h.is_finite() && h > 0.0 => {}
@@ -350,6 +382,17 @@ pub(crate) fn validate_tte_simulatable(
         }
     }
     for subject in &population.subjects {
+        // A start-stop record of a single-event endpoint enters late, its subject does not when
+        // another starts at 0. A repeated-event stream enters at its first record.
+        let starts_at_zero = |on: &usize| {
+            let single = matches!(
+                model.endpoints.get(on),
+                Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, .. })
+            );
+            single && subject.obs_records.iter().any(
+                |r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if cmt == on && *entry_time <= 0.0),
+            )
+        };
         if !subject
             .obs_records
             .iter()
@@ -367,7 +410,7 @@ pub(crate) fn validate_tte_simulatable(
         if let Some(ObsRecord::Event { entry_time, .. }) = subject
             .obs_records
             .iter()
-            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0))
+            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0 && !starts_at_zero(cmt)))
         {
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support left truncation \
@@ -377,7 +420,7 @@ pub(crate) fn validate_tte_simulatable(
             )));
         }
     }
-    Ok(())
+    one_record_per_subject()
 }
 
 /// Reject a `params` value that cannot drive an IOV (`kappa`) simulation.

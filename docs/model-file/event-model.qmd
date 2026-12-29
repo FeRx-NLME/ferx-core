@@ -201,4 +201,6 @@ Weibull and Gompertz examples using this compact syntax.
 ## TENTRY column
 
 Add `TENTRY` to the data file to apply left-truncation (delayed entry):
-the likelihood conditions on survival past `TENTRY`.
+the likelihood conditions on survival past `TENTRY`. A single-event endpoint takes one record per
+subject, or several whose `TENTRY`-to-`TIME` intervals do not overlap
+([details](../estimation/tte.qmd#one-record)).

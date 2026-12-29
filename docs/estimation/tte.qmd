@@ -23,6 +23,7 @@ error code shown.
 | Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets, several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Repeated events, drug-driven `hazard =` ([**experimental**](#rtte-drug-driven)) | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
+| Single event, several records of a subject on one `CMT` ([rules](#one-record)) | yes, when they do not overlap; overlapping records refused (`E_TTE_RECORDS`) | refused (`E_TTE_NOT_SIMULATABLE`) | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 
 `[structural_model]`, `[error_model]` and `[individual_parameters]` are all optional for
@@ -178,6 +179,50 @@ ID,TIME,DV,EVID,CMT,TENTRY
 1,18.3, 1, 0, 2, 5.0   # subject entered at t=5, event at t=18.3
 2,30.0, 0, 0, 2, 5.0   # entered at t=5, censored at t=30
 ```
+
+`TENTRY` is on the same clock as the `TIME` of its row. When an EVID=3/4 row restarts `TIME`,
+`TENTRY` restarts with it. With a drug-driven `hazard =`, a reset between a record's `TENTRY` and
+its `TIME` is refused (`E_TTE_RECORDS`), because the reset zeroes the cumulative hazard. A
+`TENTRY` before the subject's first record has no hazard before it and is accepted. An
+interval-censored event whose interval contains a reset is refused for the same reason. A record
+without `TENTRY` that ends after a reset counts such a hazard from the latest reset only
+([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)).
+
+### One record per subject {#one-record}
+
+On a single-event endpoint, give each subject **one record** per `CMT`, at the event or the
+last follow-up time. A record is at risk from its `TENTRY` (0 when absent) to its `TIME`, and
+counts the hazard over that time. Two records of one subject that overlap would count the
+hazard in the overlap twice, so `fit()` and `ferx check` refuse them with
+`E_TTE_RECORDS` ([#3797](https://github.com/FeRx-NLME/ferx-core/issues/3797)). A data set with a
+`DV=0` row at every visit is the usual case:
+
+```
+ID,TIME,DV,EVID,CMT
+1, 7.0, 0, 0, 2   # refused: at risk (0, 7], which the next row covers again
+1,18.3, 1, 0, 2   # keep only this row
+```
+
+To keep several records, give each its own start. `fit()` then adds up the pieces, and the
+objective is that of the single record:
+
+```
+ID,TIME,DV,EVID,CMT,TENTRY
+1, 7.0, 0, 0, 2, 0.0
+1,18.3, 1, 0, 2, 7.0
+```
+
+`simulate()` draws one event time per record, so it refuses any second record of a subject on a
+`CMT`, overlapping or not, with `E_TTE_NOT_SIMULATABLE`. Give it one record per subject and `CMT`.
+
+`fit()` and `ferx check` also refuse a record after the subject's event, with `E_TTE_RECORDS`:
+nobody is at risk after the event of a single-event endpoint. If the event can repeat, declare
+`type = rtte`.
+
+These are not repeated records: one record per cause in a competing-risks model (each cause has
+its own `CMT`), a `DV=0`, `DV=2` interval-censored pair, and the records of a repeated-event
+endpoint (`type = rtte`). With a drug-driven `hazard =`, an EVID=3/4 reset restarts the
+cumulative hazard, so one record per period is accepted too.
 
 ## Hazard families
 
