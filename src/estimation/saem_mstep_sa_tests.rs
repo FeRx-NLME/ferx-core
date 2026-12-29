@@ -2235,9 +2235,7 @@ fn a_bobyqa_mstep_with_a_zero_residual_optimum_stops_on_the_absolute_floor() {
 /// and two σ, a magnitude per row, a residual η, covariate rows and occasions, over two draws.
 #[test]
 fn the_sigma_rows_are_the_general_score() {
-    use crate::estimation::fixed_eta_gradient::{
-        obs_nll_subject_score, obs_nll_subject_score_iov, SigmaRows,
-    };
+    use crate::estimation::fixed_eta_gradient::{obs_nll_subject_score, obs_nll_subject_score_iov};
     let base = "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
                 omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  sigma EPS ~ 0.04\nEXTRA\
                 [individual_parameters]\n  CL = TVCL * exp(ETA_CLKAP)\n  V = TVV * exp(ETA_V)\n\
@@ -2250,6 +2248,7 @@ fn the_sigma_rows_are_the_general_score() {
     };
     let add = "  sigma ADD ~ 0.1\n";
     let frem = "[fit_options]\n  frem_predictions = TV_WT/ETA_WT:100\n  frem_sigma = ADD\n";
+    let (ruv, residual) = ("iiv_on_ruv = ETA_R", format!("  omega ETA_R ~ 0.09\n{add}"));
     let frem_par = "  theta TV_WT(70.0, 1.0, 200.0)\n  omega ETA_WT ~ 100\n  sigma ADD ~ 0.1\n";
     let cases = [
         ("one σ", text("DV ~ proportional(EPS)", "", "", "")),
@@ -2259,6 +2258,20 @@ fn the_sigma_rows_are_the_general_score() {
             text("DV ~ combined(EPS, ADD)", &format!("  kappa K ~ 0.01\n{add}"), " + K", ""),
         ),
         ("covariate rows", text("DV ~ proportional(EPS)", frem_par, "", frem)),
+        ("a residual η", text(&format!("DV ~ combined(EPS, ADD)\n  {ruv}"), &residual, "", "")),
+        (
+            "a residual η beside covariate rows",
+            text(
+                &format!("DV ~ proportional(EPS)\n  {ruv}"),
+                &format!("{frem_par}  omega ETA_R ~ 0.09\n"),
+                "",
+                frem,
+            ),
+        ),
+        (
+            "a magnitude per row",
+            text("DV ~ combined(EPS, ADD) weight = SE", add, "", "[covariates]\n  SE continuous\n"),
+        ),
     ];
     for (label, text) in cases {
         let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
@@ -2268,6 +2281,12 @@ fn the_sigma_rows_are_the_general_score() {
             if model.n_kappa > 0 {
                 s.occasions = (0..n).map(|j| 1 + (j >= n / 2) as u32).collect();
                 s.dose_occasions = vec![1; s.doses.len()];
+            }
+            if label == "a magnitude per row" {
+                let at =
+                    |j: usize| [("SE".to_string(), 0.6 + 0.3 * j as f64)].into_iter().collect();
+                s.covariates = at(0);
+                s.obs_covariates = (0..n).map(at).collect();
             }
             if model.frem_config.is_some() {
                 s.fremtype = (0..n).map(|j| if j == 0 { 100 } else { 0 }).collect();
@@ -2309,23 +2328,12 @@ fn the_sigma_rows_are_the_general_score() {
                 }
             }
         }
-        let rows = SigmaRows::new(&model, &p.theta, 10, |i| {
-            let s = &population.subjects[i % 5];
-            let mut scratch = crate::pk::EventPkParams::default();
-            let preds = if model.n_kappa > 0 {
-                crate::pk::predict_iov(&model, s, &p.theta, &etas[i], &kappas)
-            } else {
-                crate::pk::compute_predictions_with_tv_into_with_schedule(
-                    &model,
-                    s,
-                    &p.theta,
-                    &etas[i],
-                    &mut scratch,
-                    None,
-                )
-            };
-            (s, etas[i].as_slice(), preds)
-        });
+        // The current draw and one before it.
+        let extra = [etas[5..].to_vec()];
+        let kappas = vec![kappas.clone(); 5];
+        let kappas = (model.n_kappa > 0).then_some(kappas.as_slice());
+        let rows =
+            sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[], &|_| None);
         let free: Vec<usize> = (0..ns).collect();
         let got = rows.score(&sigma, &free, true);
         assert_eq!(rows.score(&sigma, &free, false).val, got.val);
@@ -2333,6 +2341,36 @@ fn the_sigma_rows_are_the_general_score() {
         let got = all(&(got.val, got.grad, got.info));
         for (k, (a, b)) in got.iter().zip(all(&want)).enumerate() {
             assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()), "{label}, {k}: {a}, general {b}");
+        }
+        // The two share the rows' variances: the value also against the E-step's own scorer, and
+        // the score against differences of the value.
+        if model.n_kappa == 0 {
+            let native: f64 = etas
+                .iter()
+                .enumerate()
+                .map(|(i, eta)| {
+                    let s = &population.subjects[i % 5];
+                    crate::stats::likelihood::obs_nll_subject_into(
+                        &model,
+                        s,
+                        &p.theta,
+                        &sigma,
+                        model.residual_cov_theta(&p.theta),
+                        eta,
+                        &mut scratch,
+                    )
+                })
+                .sum();
+            assert!((got[0] - native).abs() < 1e-11 * native.abs(), "{label}: {} {native}", got[0]);
+        }
+        for a in 0..ns {
+            let at = |by: f64| {
+                let mut sigma = sigma.clone();
+                sigma[a] *= by.exp();
+                rows.score(&sigma, &free, false).val
+            };
+            let fd = (at(1e-5) - at(-1e-5)) / 2e-5;
+            assert!((got[1 + a] - fd).abs() < 1e-6 * (1.0 + fd.abs()), "{label}, σ{a}: {fd}");
         }
         assert!(want.1.iter().all(|g| g.abs() > 1e-3), "premise: {label} has a σ without a score");
     }
