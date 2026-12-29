@@ -31,16 +31,22 @@ Where a standard method exists it was run against ours in the same kernel (20 pa
 
 | Question | Standard method | Result | Used |
 |---|---|---|---|
-| Step size | Dual averaging (Hoffman and Gelman 2014, Algorithm 5; Stan's constants and first step; target 0.8), in exploration | with the same trajectory and no second try 18 to 23 % more work with a precise assay, 17 % on an 11-state ODE. On sparse data 0.9 better at 150 + 250 iterations and 3.2 [2.9, 3.5] worse at 1000 + 1000 (cause not examined) | fixed step |
-| | the same, target 0.65 | up to 6 % more work; 0.10 [0.05, 0.17] worse with occasion effects, 0.16 [0.07, 0.26] with a PK and a PD endpoint | fixed step |
+| Step size | Dual averaging (Hoffman and Gelman 2014, Algorithm 5; Stan's constants and first step; target 0.8), over the first half of the exploration, at most 150 transitions, then frozen; with the second try | as good on 18 models. No chain stays in one place (below). up to 8 % more work on most models, 3 % less with 27 effects, but 13 % more with a 0.03 % assay error, 29 % in long runs | fixed step |
+| | the same without the second try | as good, 2 to 28 % less work, but chains stay in long runs: 15 of 480 with the 0.03 % assay error, 4 of 480 with 0.3 % | fixed step |
+| | target 0.65 | sparse data 0.20 [0.02, 0.41] worse at 1000 + 1000 iterations | fixed step |
 | Trajectory | fixed length, step drawn within ±20 % | equal work; against a random number of steps, our first choice, 0.08 better with occasion effects, elsewhere no difference beyond the noise | standard |
 | A chain in a narrow tail | an independence draw from the normal at the mode each iteration (f-SAEM's kernel) | does not free it: 3 of 40 long fits of the shared-covariate model below end above 0.5, 2 without it | delayed rejection (0 of 40) |
+| | the factor 10 of the same grid, or a third try with a step 25 times smaller | factor 10: 17 % more work on the 11-state ODE and 19 % with 27 effects for the same fits, and 2 chains still stay. Third try: 77 and 101 % | factor 5 |
 | Renewal | every iteration (f-SAEM) | 1.5 to 3.6 times the work; 0.13 [0.02, 0.25] better with a 0.3 % assay error, no better on eight other models | our rule |
 | | every fifth iteration throughout | 5 to 25 % more work, no difference beyond the noise | our rule |
 
 ## Long runs {#saem-hmc-long-runs}
 
 On `covmuref_shared_saem` at 1000 + 1000 iterations a single subject's chain could enter the long narrow tail of its posterior, where volume and absorption fall together, and stay there for hundreds of iterations. The curvature there is 30 times that at the mode and 1 % of the first steps were accepted. The θ followed that chain: 3 of 80 fits ended 0.5 to 1.8 above the best. With the second try none of 80 did (largest gap 0.2). With a fixed assay error of 0.03 % the chains never reached the tail of the absorption rate without it, at any run length, and ω² of KA came out at 0.22 instead of 0.26.
+
+The second try does not free every chain. With a fixed assay error of 0.03 % at 1000 + 1000 iterations 16 of 960 chains stayed in one place for more than 100 iterations, the longest for 848. Far out in the tail of the absorption rate the curvature is 200 to 340 times the mode's, and a fifth of the step is still too long. The fits ended no worse for it (median gap 0.15, against 0.10 with an adapted step; paired difference 0.05 [−0.04, 0.13]).
+
+While a step adapts it depends on the chain's past, and the draws are not exactly from the posterior. SAEM estimates from them, so the adaptation has to end early: run through a long exploration phase, dual averaging without the second try was 3.2 worse on sparse data; frozen after 150 transitions it is not worse, with the second try or without.
 
 ## A θ without a random effect {#saem-hmc-theta}
 
