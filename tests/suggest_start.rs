@@ -306,3 +306,37 @@ fn test_trust_region_converges_with_inits_from_nca() {
         "trust_region + inits_from_nca should converge (OFV < 1000), got {ofv:.2}"
     );
 }
+
+/// Multi-start spreads its starts around the NCA values: start 0 begins at them, the others
+/// at perturbed ones, a `FIX` theta excepted. Every start used to begin at the NCA values
+/// themselves, so all of them "agreed" (review of #3775).
+#[test]
+fn multi_start_perturbs_the_nca_values() {
+    let (mut model, population) = warfarin();
+    let ka = model.default_params.theta_names.iter().position(|n| n == "TVKA").unwrap();
+    model.default_params.theta_fixed[ka] = true;
+    let nca = inits_from_nca(&model, &population, NcaInit::Nca).unwrap().params.theta;
+    let opts = ferx_core::FitOptions {
+        n_starts: 3,
+        inits_from_nca: Some(NcaInit::Nca),
+        outer_maxiter: 0, // each start's row holds the point it began at
+        run_covariance_step: false,
+        verbose: false,
+        ..Default::default()
+    };
+    let result = ferx_core::fit(&model, &population, &model.default_params, &opts).expect("fit");
+    let ratio = |start: usize, i: usize| result.starts[start].theta[i] / nca[i];
+
+    assert_ne!(nca[0], model.default_params.theta[0], "premise: NCA moves TVCL");
+    assert_eq!(result.starts.len(), 3);
+    for i in 0..nca.len() {
+        // The pack's log round trip: a few ulp.
+        assert!((ratio(0, i) - 1.0).abs() < 1e-14, "start 0, theta {i}: {}", ratio(0, i));
+        for k in 1..3 {
+            let moved = (ratio(k, i) - 1.0).abs();
+            let ok = if i == ka { moved < 1e-14 } else { moved > 1e-3 };
+            assert!(ok, "start {k}, theta {i}: moved by {moved}");
+        }
+    }
+    assert_eq!(result.inits_from_nca.as_deref(), Some("nca"));
+}

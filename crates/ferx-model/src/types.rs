@@ -4254,6 +4254,11 @@ impl RuvMagnitude {
         self.per_endpoint.get(&spec.obs_key(subject, j))
     }
 
+    /// [`Self::reads_prediction`] for the rows of endpoint `key` alone.
+    pub(crate) fn key_reads_prediction(&self, key: usize) -> bool {
+        self.fns_for_key(key).1.iter().any(|p| p.is_some())
+    }
+
     /// The per-sigma programs endpoint `key` reads: its own when the block has an
     /// entry for it, else the single-endpoint tables.
     fn fns_for_key(&self, key: usize) -> (&[Option<RuvMagFn>], &[Option<PredMagnitude>]) {
@@ -11471,7 +11476,7 @@ pub struct FitOptions {
     /// initials; starts 1..n are perturbed by `start_sigma`.
     pub n_starts: usize,
     /// Perturbation size for starts 1..n: log-packed θ × `exp(N(0, start_sigma))`,
-    /// identity-packed θ + `start_sigma * N(0,1)`. Default `0.3`.
+    /// identity-packed θ + `start_sigma * N(0,1)`; a `FIX` θ keeps its value. Default `0.3`.
     pub start_sigma: f64,
     /// RNG seed for the multi-start perturbations (independent of `saem_seed`); `None` → 42.
     pub multi_start_seed: Option<u64>,

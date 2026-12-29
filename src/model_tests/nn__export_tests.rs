@@ -1058,6 +1058,31 @@ mod parity {
         (model.pk_param_fn)(theta, eta, cov, 0.0)
     }
 
+    /// A weight read directly under a sign and a power keeps that sign as a literal: `-W^2` with
+    /// `W = 0.5` is `-(0.5^2)` before and after the export, for a positive and a negative weight.
+    /// Mutation: the tokenizer folding the sign into the literal.
+    #[test]
+    fn a_signed_power_of_a_weight_keeps_its_value_in_the_export() {
+        let text = FIXTURE_MODEL.replace(
+            "  V  = TVV * exp(ETA_V)",
+            "  V  = TVV * exp(ETA_V + (-W_TYPICAL_PK_1_1_1^2) + (-B_TYPICAL_PK_3_1^2))",
+        );
+        let dcm = parse_model_string(&text).expect("the DCM parses under nn");
+        let theta = parity_theta(&dcm);
+        let names = &dcm.default_params.theta_names;
+        let at = |n: &str| theta[names.iter().position(|t| t == n).unwrap()];
+        let (w, b) = (at("W_TYPICAL_PK_1_1_1"), at("B_TYPICAL_PK_3_1"));
+        assert!(w > 0.0 && b < 0.0, "{w} {b}");
+        let exported = export(&text, names, &theta, DcmWeightForm::Literal).unwrap();
+        let plain = parse_model_string(&exported).expect("parses");
+        let cov = &grid()[0];
+        let source = pk(&dcm, &theta, &[0.0; 3], cov);
+        let copy = pk(&plain, &plain_theta(&plain, &dcm, &theta), &[0.0; 3], cov);
+        assert_eq!(source.values.map(f64::to_bits), copy.values.map(f64::to_bits), "{exported}");
+        let v = at("TVV") * (-(w * w) - b * b).exp();
+        assert!((source.values[1] / v - 1.0).abs() < 1e-12, "{} {v}", source.values[1]);
+    }
+
     /// Exported model ≡ network, bit for bit, for every (hidden, output) pair.
     ///
     /// Three readings at each grid point, all compared on the exact bits of

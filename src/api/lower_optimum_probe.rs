@@ -37,7 +37,8 @@ fn near_singular_correlation(
                 && !init.omega_fixed.get(i).copied().unwrap_or(true)
                 && !init.omega_fixed.get(j).copied().unwrap_or(true);
             let denom = (omega[(i, i)] * omega[(j, j)]).sqrt();
-            if !free || !(denom > 0.0) {
+            let usable = denom > 0.0; // false for a NaN too
+            if !free || !usable {
                 continue;
             }
             let rho = omega[(i, j)] / denom;
@@ -59,7 +60,8 @@ fn probe_start(init: &ModelParameters, result: &FitResult) -> ModelParameters {
 }
 
 /// The probe's options: the fit's estimation settings without anything that only reports
-/// (covariance step, SIR, NPDE, final gradient, trace) or writes a checkpoint.
+/// (covariance step, SIR, NPDE, final gradient, trace), writes a checkpoint, or replaces
+/// the probe's start (`global_search`, `inits_from_nca`).
 fn probe_options(options: &FitOptions) -> FitOptions {
     FitOptions {
         run_covariance_step: false,
@@ -70,6 +72,7 @@ fn probe_options(options: &FitOptions) -> FitOptions {
         verbose: false,
         checkpoint: false,
         global_search: false,
+        inits_from_nca: None,
         n_starts: 1,
         ..options.clone()
     }

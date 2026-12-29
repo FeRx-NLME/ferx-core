@@ -931,9 +931,9 @@ fn parse_inits_from_nca_flag(args: &[String]) -> Result<Option<NcaInit>, String>
 mod tests {
     use super::{
         bundle_label, check_summary_line, classify_first_arg, edit_distance, is_help_flag,
-        no_huge_pages, normalize_args, parse_check_args, parse_inits_from_nca_flag,
-        parse_output_flag, parse_output_format, parse_threads_flag, print_check_human, run_check,
-        run_summary, subcommand, unknown_tool_hint, CheckArgsError, EstimatesFormat, FirstArg,
+        normalize_args, parse_check_args, parse_inits_from_nca_flag, parse_output_flag,
+        parse_output_format, parse_threads_flag, print_check_human, run_check, run_summary,
+        subcommand, unknown_tool_hint, CheckArgsError, EstimatesFormat, FirstArg,
         SEARCH_SUBCOMMANDS, SUBCOMMANDS,
     };
     use ferx_core::NcaInit;
@@ -946,7 +946,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn huge_pages_are_off() {
-        no_huge_pages();
+        super::no_huge_pages();
         // SAFETY: reads a flag of this process.
         assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
     }

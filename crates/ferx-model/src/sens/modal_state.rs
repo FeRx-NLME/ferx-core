@@ -508,7 +508,7 @@ impl<T: PkNum> ModalStates<T> {
             Pulse::Infusion(r, dur) if fed => {
                 // The constant input, less a step of the flux at every start and plus one at
                 // every end.
-                let end = t - dur + T::from_f64(running_pulses(dur, ii, t) * ii);
+                let (_, end) = running_pulses(dur, ii, t);
                 mode_infusion_ss(lam, r, dur, ii, t)
                     + r * (bateman_ss(lam, ka, end, ii) - bateman_ss(lam, ka, t, ii))
             }
