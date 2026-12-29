@@ -992,6 +992,80 @@ fn a_lag_of_zero_that_moves_has_its_derivative() {
     assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
 
+/// Doses whose state the walk sets at their own time, in rarer settings: next to parameters that
+/// empty the system, at a negative lag, and without a lag where an infusion with a moving end
+/// stops on a steady-state one as long as its interval. The gradient's and the plan's values are
+/// the native ones, and the derivative is one of the native value's one-sided ones.
+#[test]
+fn a_state_set_at_a_dose_agrees_with_the_native_value() {
+    let shape = Shape { nc: 1, oral: false };
+    let row = |t: f64, evid: u8, rate: f64, ii: f64, lag: f64, cl: f64| {
+        let mut p: Pars = [5.0, 50.0, 8.0, 90.0, 1.5, 200.0, 1.1, 1.0, 0.0, 0.9];
+        (p[LAG], p[CL]) = (lag, cl);
+        Row { t, evid, amt: 100.0, cmt: 1, rate, ii, ss: ii > 0.0, p }
+    };
+    let see = |t: f64, cl: f64| row(t, 0, 0.0, 0.0, 0.0, cl);
+    let mut cases = Vec::new();
+    for (rate, ii) in [(0.0, 0.0), (50.0, 0.0), (0.0, 3.0), (50.0, 3.0), (50.0, 1.3)] {
+        for early in [false, true] {
+            let mut add = |what: &str, dose: Row, next: Row| {
+                let mut rows = vec![dose, next, see(5.5, 5.0), see(9.0, 7.0)];
+                if early {
+                    rows.insert(0, row(1.0, 1, 0.0, 0.0, 0.0, 5.0));
+                }
+                cases.push((format!("{what}: rate {rate} ii {ii} early {early}"), LAG, rows));
+            };
+            let dose = |lag: f64, cl: f64| row(5.0, 1, rate, ii, lag, cl);
+            for cl in [0.0, -1.0] {
+                add("a sample at the dose without clearance", dose(0.0, 5.0), see(5.0, cl));
+                add("a dose without clearance", dose(0.0, cl), see(5.0, 5.0));
+                add("both without clearance", dose(0.0, cl), see(5.0, cl));
+            }
+            add("a negative lag", dose(-0.3, 5.0), see(5.0, 5.0));
+            add("a negative lag, a sample between", dose(-0.3, 5.0), see(5.2, 6.0));
+        }
+    }
+    for (rate, ii) in [(50.0, 2.0), (100.0, 2.0), (50.0, 0.0), (0.0, 2.0)] {
+        let rows = vec![
+            row(4.0, 1, 100.0, 0.0, 0.0, 5.0),
+            row(5.0, 1, rate, ii, 0.0, 5.0),
+            see(5.5, 5.0),
+            see(9.0, 7.0),
+        ];
+        cases.push((format!("an infusion ends on it: rate {rate} ii {ii}"), F, rows));
+    }
+    let models = [LAG, F].map(|k| (k, model(shape, &[CL, V, k])));
+    let mut bad = Vec::new();
+    for (what, moved, rows) in &cases {
+        let m = &models.iter().find(|m| m.0 == *moved).unwrap().1;
+        let used = [CL, V, *moved];
+        let s = subject(rows, &used, m);
+        let theta = &m.default_params.theta;
+        let at = |h: f64| crate::pk::compute_predictions_with_tv(m, &s, theta, &[0.0, 0.0, h]);
+        let g = crate::sens::provider::subject_eta_grad(m, &s, theta, &[0.0; 3]).expect("served");
+        let mut plan = Vec::new();
+        let served = crate::sens::ode_provider::adjoint::plan_values(
+            m, &s, None, theta, &[0.0; 3], &mut plan,
+        );
+        assert!(served, "{what}: no plan");
+        let (f, up, up2, down, down2) = (at(0.0), at(1e-5), at(2e-5), at(-1e-5), at(-2e-5));
+        for i in 0..f.len() {
+            let same = |x: f64| x == f[i] || (x - f[i]).abs() < 1e-10 * (1.0 + f[i].abs());
+            let right = (4.0 * up[i] - 3.0 * f[i] - up2[i]) / 2e-5;
+            let left = (3.0 * f[i] - 4.0 * down[i] + down2[i]) / 2e-5;
+            let d = g[i].df_deta[2];
+            let near = |x: f64| (d - x).abs() < 1e-5 * (1.0 + f[i].abs());
+            if !(same(g[i].f) && same(plan[i]) && (near(right) || near(left))) {
+                bad.push(format!(
+                    "{what}, sample {i}: value {} {} native {}, slope {d} right {right} left {left}",
+                    g[i].f, plan[i], f[i]
+                ));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), cases.len(), bad.join("\n"));
+}
+
 /// Two compartments whose modes nearly coincide: the discriminant as `s² − 4d` left the gradient
 /// 1e-3 to 1.8 off here. And three compartments with roots as close.
 #[test]
