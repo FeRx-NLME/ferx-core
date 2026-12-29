@@ -1972,6 +1972,8 @@ fn model_data_errors(
     #[cfg(feature = "survival")]
     diags.extend(check_rtte_records_diags(model, population));
     #[cfg(feature = "survival")]
+    diags.extend(crate::model_checks::check_tte_records(model, population));
+    #[cfg(feature = "survival")]
     diags.extend(check_binary_states(model, population));
     #[cfg(feature = "markov")]
     diags.extend(check_ctmm_records(model, population));

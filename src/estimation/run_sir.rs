@@ -250,6 +250,9 @@ fn run_sir_resolved(
     crate::diagnostics::first_error(&crate::model_checks::check_survival_tv_covariates(
         model_ref, pop_ref,
     ))?;
+    // …and event records that count a hazard more than once (#3797).
+    #[cfg(feature = "survival")]
+    crate::diagnostics::first_error(&crate::model_checks::check_tte_records(model_ref, pop_ref))?;
 
     // --- Reconstruct ModelParameters (the shape gate) ----------------------
     // Ω, σ and Ω_IOV against the model (#1833), before the EBE check below: a fit of a
