@@ -1387,13 +1387,14 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 // lag needs no separate suppression here — the walk threads `∂/∂lag`
                 // through the dual sub-interval lengths on either side of the arrival, and
                 // with no jump between them the two flows compose to one fixed-length flow.
-                let gate = crate::ode::predictions::ResetGate::at_segment_indexed(
+                if !crate::ode::predictions::ResetGate::at_segment_indexed(
                     &dose_index,
                     eff_doses,
                     reset_floor,
                     ev.time,
-                );
-                if !gate.live(eff_doses, ev.orig_idx) {
+                )
+                .live(eff_doses, ev.orig_idx)
+                {
                     continue;
                 }
                 dosed = true;
@@ -1427,7 +1428,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
                         e.pos - own
                     });
                 // Over a gap, which has no length: parameters that empty the system (`CL` or `V`
-                // degenerate) are in force for no time there.
+                // degenerate) are in force for no time there. Read with a gap only: a recording
+                // guards the comparison.
                 let empties = |pk: &PkDual<T>| cl_or_v_degenerate_g(pk.cl, pk.v);
                 let over = if gap.is_some() && empties(&pk_now) { &dose_pk } else { &pk_now };
                 let shift = |states: &mut ModalStates<T>, s, dt, pk: &PkDual<T>, on: &Rates<T>| {
@@ -1437,12 +1439,12 @@ pub(crate) fn event_walk_g<T: PkNum>(
                         states.flow(s, dt, pk, on)
                     }
                 };
-                // `n` of this dose's pulses running.
+                // `n` of this dose's pulses running (a bolus has none).
                 let running = |n: usize| {
                     let mut on: Rates<T> = [None; 4];
                     let opens = BrkKind::Onset(ev.orig_idx);
                     let jump = break_rate_jump(opens, eff_doses, dose_inf_dual, topology);
-                    if let Some((ch, r)) = jump.filter(|_| n > 0) {
+                    if let Some((ch, r)) = jump {
                         add_rate(&mut on, ch, r * T::from_f64(n as f64));
                     }
                     on
@@ -1480,7 +1482,7 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     state = Some(states.bolus(state, cmt_idx, amount, &pk_now));
                 }
                 if let Some(gap) = gap.filter(|_| bolus || fresh) {
-                    let mut on = running(usize::from(!bolus));
+                    let mut on = running(1);
                     if equilibrates && ev.time != d.time {
                         // Ahead of its record (a negative lag) the dose has not ended the
                         // earlier infusions, which its steady state leaves out: they run on
@@ -1495,10 +1497,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
                             &dose_index,
                         );
                         let after = schedule.events[i + 1..].iter();
-                        let here = after.take_while(|e| e.time == ev.time).filter(|e| {
-                            e.kind == EventKind::Dose && gate.live(eff_doses, e.orig_idx)
-                        });
-                        for e in here {
+                        let here = after.take_while(|e| e.time == ev.time);
+                        for e in here.filter(|e| e.kind == EventKind::Dose) {
                             let opens = BrkKind::Onset(e.orig_idx);
                             let jump = break_rate_jump(opens, eff_doses, dose_inf_dual, topology);
                             if let Some((ch, r)) = jump {
