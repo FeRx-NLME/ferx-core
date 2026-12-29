@@ -1168,7 +1168,8 @@ pub fn ss_residual_infusions_g<G: crate::sens::num::PkNum>(
 /// (a modeled infusion rate driven toward 0 makes `x ~ 1e11` and the loop `~1e10` long). The
 /// count is estimated from the value, then pinned by the two boundary comparisons the loop
 /// made at its end (`x > (n−1)·ii`, `¬ x > n·ii`), recorded as branches like the loop's.
-/// Saturates at `usize::MAX` for an `x` no finite count reaches.
+/// Saturates at `usize::MAX − 1` for an `x` no finite count reaches: a walk adds the dose's own
+/// pulse to it, and past `usize::MAX` that count would wrap to no pulse at all (#3761).
 pub fn count_gt_multiples<G: crate::sens::num::PkNum>(x: G, ii: f64) -> usize {
     use crate::sens::num::BranchCmp::Gt;
     debug_assert!(ii > 0.0, "count_gt_multiples needs an interval, got {ii}");
@@ -1178,7 +1179,7 @@ pub fn count_gt_multiples<G: crate::sens::num::PkNum>(x: G, ii: f64) -> usize {
     // value-read-ok: an estimate; the two comparisons recorded below pin `n`, the value is not a decision
     let v = x.probe_value();
     let mut n = if v.is_finite() { (v / ii).ceil() as usize } else { usize::MAX };
-    n = n.max(1);
+    n = n.clamp(1, usize::MAX - 1);
     // The loop's own arithmetic `n as f64 * ii`; correct the estimate by rounding.
     if n < (1usize << 52) {
         while n > 1 && v <= (n - 1) as f64 * ii {
@@ -1575,7 +1576,7 @@ pub fn evid_reset_live(record: f64, reset_floor: f64) -> bool {
 /// the PK, was most of a fit. Every query here returns a **superset** of the doses the old
 /// scan acted on, in ascending dose order, and the callers run the unchanged per-dose code
 /// over that subset. A skipped dose is one the old loop provably did nothing for (no rate,
-/// no break, no boundary within the match tolerance), so the walks take the same branches
+/// no break, no boundary at a time the walk looks at), so the walks take the same branches
 /// and do the same arithmetic in the same order: values are bit-identical.
 ///
 /// Built from one `(doses, dose_lagtimes)` pair and valid only for it. Times, `ss`/`ii`
@@ -1706,9 +1707,9 @@ impl DoseIndex {
     }
 
     /// Every dose with an arrival or window end within a margin of `[lo, hi]`, ascending
-    /// and deduplicated: a superset of the doses that have a moving boundary within the
-    /// walks' `1e-9` match tolerance of any time in `[lo, hi]`. The margin is far wider
-    /// than that tolerance, so rounding in the subtraction can never drop a match.
+    /// and deduplicated: a superset of the doses that have a moving boundary in
+    /// `[lo, hi]`, which the walks then match to their breaks by equality (#3764). The margin
+    /// is far wider than a rounding step, so none can be dropped.
     pub fn near_moving_points(&self, lo: f64, hi: f64) -> Vec<usize> {
         let margin = 1e-6 * (1.0 + lo.abs().max(hi.abs()));
         let (lo, hi) = (lo - margin, hi + margin);
@@ -1906,7 +1907,7 @@ mod dose_index_tests {
         }
     }
 
-    /// Every dose the walks' `1e-9` boundary match can pick within `[lo, hi]` is a
+    /// Every dose with a boundary in `[lo, hi]`, or up to `1e-9` outside it, is a
     /// candidate, and the candidates come ascending and once each — the order the scan's
     /// first match depends on.
     #[test]
@@ -2565,7 +2566,7 @@ mod residual_pulse_count_tests {
         assert_eq!(count_gt_multiples(6.0, 12.0), loop_count(6.0, 12.0));
         assert_eq!(count_gt_multiples(30.0, 12.0), loop_count(30.0, 12.0));
         assert_eq!(count_gt_multiples(1e6, 12.0), loop_count(1e6, 12.0));
-        assert_eq!(count_gt_multiples(1e300, 12.0), usize::MAX);
+        assert_eq!(count_gt_multiples(1e300, 12.0), usize::MAX - 1);
         // And through the dose entry point: `RATE = 1e-9` makes `T_inf = 1e11`, `n ~ 8.3e9`.
         let d = DoseEvent::new(0.0, 100.0, 1, 1e-9, true, 12.0);
         let (first, n) = ss_residual_infusions_g(&d, 0.0, d.duration);

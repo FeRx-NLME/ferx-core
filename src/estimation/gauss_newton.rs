@@ -1368,6 +1368,10 @@ fn subject_nll_pop_grad_analytical(
     } else {
         Vec::new()
     };
+    let r_point = use_pop_var.then_some(pop_preds.as_slice());
+    if crate::stats::likelihood::variance_preds_missing(model, subject, r_point) {
+        return None;
+    }
     let r_pred_point: &[f64] = if use_pop_var { &pop_preds } else { &f0 };
     // #484/#1029: the per-observation magnitude rides the sigma loadings, so the
     // Sheiner–Beal `R̃` is built from the same variance the FOCE marginal scores.
@@ -3376,6 +3380,46 @@ mod tests {
             1e-5,
             0.01,
         );
+    }
+
+    /// A subject with no prediction at `η = 0`, where FOCE holds the residual variance, has no
+    /// score at an `η̂` whose predictions are fine. Mutation: the check on `pop_preds` dropped,
+    /// which scores it with a variance of 1e-12.
+    #[test]
+    fn a_missing_population_prediction_has_no_foce_score() {
+        let mut model = make_model();
+        let template = model.default_params.clone();
+        let population = make_population();
+        let (x, bounds) = (pack_params(&template), compute_bounds(&template));
+        let options = FitOptions { interaction: false, ..FitOptions::default() };
+        let h = nalgebra::DMatrix::from_vec(3, 1, vec![2.0, 1.5, 0.8]);
+        let eta = DVector::from_vec(vec![0.1]);
+        let score = |m: &CompiledModel| {
+            subject_nll_pop_grad_analytical(
+                &x,
+                &template,
+                m,
+                &population,
+                0,
+                &eta,
+                &h,
+                &bounds,
+                &options,
+            )
+        };
+        assert!(score(&model).is_some());
+        model.pk_param_fn = Box::new(|theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _| {
+            let mut p = PkParams::default();
+            p.values[0] = if eta[0] == 0.0 { f64::NAN } else { theta[0] * eta[0].exp() };
+            p.values[1] = theta[1];
+            p
+        });
+        let at = |e: f64| {
+            let (s, th) = (&population.subjects[0], &template.theta);
+            crate::pk::compute_predictions_with_tv(&model, s, th, &[e])
+        };
+        assert!(at(0.1).iter().all(|f| f.is_finite()) && at(0.0).iter().all(|f| f.is_nan()));
+        assert!(score(&model).is_none());
     }
 
     /// Verify that the analytical gradient is correct when H is non-zero —

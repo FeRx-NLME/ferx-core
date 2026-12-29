@@ -539,6 +539,13 @@ the reset's `TIME`. Both stay at their written `TIME`, so `TIME`, `t` in `[odes]
 ferx moved such a reset past the end of the infusion or train, and every later row with
 it.
 
+An `SS=1` dose record (with `II > 0`) cancels the same way: the `ADDL` doses due after
+its `TIME`, from every dose row before it and in any compartment, are not given. Its
+`TIME` decides, not its lagged arrival. A dose due at that `TIME` is seen only by records
+listed before the `SS=1` row. The record's own `ADDL` doses, and those of a dose row after
+it, go on (`nonmem_anchor/addl_ss1`). Before
+[#3762](https://github.com/FeRx-NLME/ferx-core/issues/3762) ferx kept giving them.
+
 A reset written at the same `TIME` as the record before it (an observation, a dose or
 another reset) also stays at that `TIME`, after the tied records, as in NONMEM
 (`nonmem_anchor/reset_tie`). A tied observation reads the state before the reset, a tied

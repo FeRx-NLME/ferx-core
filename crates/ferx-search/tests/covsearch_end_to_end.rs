@@ -226,6 +226,65 @@ fn a_forward_step_compiles_every_candidate_and_reports_it() {
     assert!(dir.path().join("run/forward-1/search_journal.jsonl").exists());
 }
 
+/// #3768: with retries, the extra starts moved a `FIX` theta, so the search reported an OFV
+/// and a "fixed" value that belong to no model it wrote. Each start must hold the declared
+/// value, and `final.ferx` must score the reported OFV.
+#[test]
+fn a_search_with_retries_reports_the_fixed_theta_of_its_final_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_config(dir.path(), "", "COVARIATE?(CL, WT, pow)", "");
+    let config = std::fs::read_to_string(&path).unwrap().replace("retries = 0", "retries = 2");
+    std::fs::write(&path, config).unwrap();
+    let model = base_model("")
+        .replace("theta TVKA(1.0, 0.01, 10.0)", "theta TVKA(1.0, 0.01, 10.0, FIX)")
+        .replace("theta TVV2(80.0, 1.0, 500.0)", "theta TVV2(80.0, 1.0, 500.0, FIX)");
+    std::fs::write(dir.path().join("base.ferx"), &model).unwrap();
+
+    let config = SearchConfig::load(&path).unwrap();
+    let base = config.load_base().unwrap();
+    let run = dir.path().join("run");
+    let result = run_covsearch(
+        &config,
+        &base,
+        CovsearchRun { dir: Some(run.clone()), ..CovsearchRun::default() },
+    )
+    .expect("search");
+
+    let final_fit = result.final_fit.as_ref().expect("the final fit");
+    assert_eq!(final_fit.starts.len(), 3, "premise: the search ran its retries");
+    assert_ne!(
+        final_fit.starts[1].theta[0], final_fit.starts[0].theta[0],
+        "premise: a retry moves the free thetas"
+    );
+    for (name, value) in [("TVV2", 80.0), ("TVKA", 1.0)] {
+        let i = final_fit.theta_names.iter().position(|n| n == name).unwrap();
+        assert!(final_fit.theta_fixed[i]);
+        // Packing goes through a log: 3.3e-16 measured, so 1e-14 leaves a factor of 30.
+        let holds = |theta: &[f64]| (theta[i] / value - 1.0).abs() < 1e-14;
+        assert!(holds(&final_fit.theta), "{name}: {:?}", final_fit.theta);
+        for s in &final_fit.starts {
+            assert!(holds(&s.theta), "{name}, start {}: {:?}", s.start, s.theta);
+        }
+    }
+
+    // `final.ferx` declares the same values, and evaluating it gives the reported OFV.
+    let text = std::fs::read_to_string(run.join("final.ferx")).unwrap();
+    let parsed = ferx_core::parser::model_parser::parse_full_model(&text).unwrap();
+    let mut options = parsed.fit_options.clone().quiet();
+    options.threads = Some(2);
+    let refit =
+        fit(&parsed.model, &base.prepared.population, &parsed.model.default_params, &options)
+            .expect("refit of final.ferx");
+    // Measured: 0. The file prints its initials to 15 digits, hence not bit equality; the
+    // moved values were 517.7 off.
+    assert!(
+        (refit.ofv - result.final_ofv).abs() < 1e-8,
+        "final.ferx scores {} and the search reported {}",
+        refit.ofv,
+        result.final_ofv
+    );
+}
+
 /// `data/two_cpt_oral_cov.csv` with every dose coded `RATE=-2`, so its infusion
 /// duration comes from `D1` and from nowhere else.
 fn write_modeled_duration_data(dir: &Path) -> PathBuf {

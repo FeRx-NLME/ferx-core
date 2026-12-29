@@ -218,6 +218,23 @@ fn a_steady_state_agrees_with_its_pulses() {
     }
 }
 
+/// An infusion into the depot so long that the time since its last pulse ended rounds to -32768 h
+/// still gives the central compartment its mean, `r·dur/(k·II)`. Mutation: `end` without the
+/// floor of `running_pulses` -> `NaN` (#3761).
+#[test]
+fn a_depot_infusion_of_a_huge_duration_reaches_its_mean() {
+    let (p, ii, dur, t) = (pk::<f64>(0, false, false), 12.0, 2.8265625e20_f64, 0.5);
+    assert_eq!(t - dur + (((dur - t) / ii).floor() + 1.0) * ii, -32768.0, "nothing to floor");
+    let mut w = ModalStates::<f64>::over(PkModel::OneCptOral, true, &[]);
+    let s = w.steady(&p, 0, &Pulse::Infusion(1.0, dur), ii, t).expect("a steady state");
+    let at = w.read(&s);
+    let (got, mean) = (w.finish()[at], dur * p.v / (p.cl * ii));
+    let gap = (got / mean - 1.0).abs();
+    eprintln!("depot against its mean: {gap:e}");
+    // Measured 2.2e-16.
+    assert!(gap < 1e-14, "{got:e} against {mean:e}: {gap:e}");
+}
+
 /// Degenerate `CL` or `V` empty the system, and the empty system asks nothing of its parameters.
 #[test]
 fn degenerate_parameters() {
