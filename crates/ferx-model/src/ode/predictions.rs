@@ -1637,8 +1637,9 @@ pub fn active_infusions(
     .collect()
 }
 
-/// Running pulses of one dose listed individually by [`active_infusion_doses`] and
-/// [`push_residual_windows`]; more are one entry carrying their count.
+/// Running pulses of one dose listed individually by [`active_infusion_doses`],
+/// [`push_residual_windows`] and the gradient's walk (`integrate_tvcov_g`); more are one entry
+/// carrying their count.
 pub const PULSES_INDIVIDUAL: usize = 16;
 
 /// [`active_infusions`] with each entry's dose index: `(k, compartment, rate, pulses)` — `pulses`
