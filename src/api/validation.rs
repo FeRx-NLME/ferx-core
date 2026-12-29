@@ -7933,7 +7933,7 @@ pub(crate) fn check_model_data_warnings_rule(
     // The run-in that stands in for the infinite past does not integrate on the subject's
     // clock: it expands the periodic train on a clock local to each cycle, because that is
     // the only clock on which the one-cycle map is the same map every cycle. `TAD` survives
-    // that — it is bounded inside one interval, so the train has a limit and #1139 anchors it
+    // that — it restarts at every dose, so the train has a limit and #1139 anchors it
     // per window against NONMEM. `TAFD` and `T`/`TIME` do not, and they fail differently:
     // `T`/`TIME` come back finite, matching NONMEM's own steady-state routine (both engines
     // share the cycle-local convention) but sitting far from the model's own explicit dose
@@ -8036,7 +8036,7 @@ pub(crate) fn check_model_data_warnings_rule(
                          you write, since an absolute-clock train has no limit to converge \
                          to, and that dependence belongs to the model rather than to the \
                          solver. Or use `TAD` if a per-dose clock is what the model means — \
-                         it is bounded inside one dosing interval, so it does have a \
+                         it restarts at every dose of the train, so it does have a \
                          periodic steady state, and it is anchored against NONMEM. This is \
                          a property of the model and its SS=1 record rather than of the \
                          solver serving it: it does not go away by moving the model to \

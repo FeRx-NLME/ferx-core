@@ -3532,7 +3532,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // the dose events.
             if ss_tad_doses {
                 // Only the restart period's doses, as `period_doses` gives the value walks:
-                // an earlier period's pulse train does not run on past a restart (#3612).
+                // an earlier period's dose does not carry past a restart (#3612).
                 let period = subject.period_bounds(cur_t);
                 for (k, d) in subject.doses.iter().enumerate() {
                     if !(d.ss && d.ii > 0.0 && Subject::in_period(period, d)) {

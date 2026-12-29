@@ -3481,8 +3481,8 @@ pub fn tad_anchor(subject: &Subject, dose_lagtimes: &[f64], t_start: f64) -> f64
 /// segments there, so reading it at the segment start gives the same `TAD` whatever the other sample
 /// times (#3786).
 ///
-/// In the pre-arrival window of a *seeded* SS dose (#1126) the anchor is the previous cycle's pulse,
-/// which the state there was built from (`ss_state_at_phase`); a caller that does not perform that
+/// In the pre-arrival window of a *seeded* SS dose (#1126) that dose's referent is the previous
+/// cycle's pulse, which the state there was built from (`ss_state_at_phase`); a caller that does not perform that
 /// seed must not consume this anchor there.
 #[inline]
 pub fn tad_anchor_for(doses: &[DoseEvent], dose_lagtimes: &[f64], t_start: f64) -> f64 {
