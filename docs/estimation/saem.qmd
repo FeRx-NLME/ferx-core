@@ -165,13 +165,15 @@ Gap in −2 log L to the best value over all fits of a model (median over 20 to 
 | two compartments, covariates | 0.55 | 0.06 | 19 / 39 of 40 | 3.3 / 2.3 |
 | power covariate effect | 0.42 | 0.01 | 21 / 40 of 40 | 5.5 / 2.7 |
 | `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 5.1 |
-| `emax_pkpd` | 62 | 0.02 | 1 / 20 of 20 | 4.6 / 0.7 |
+| `emax_pkpd` | 62 | 0.02 | 1 / 20 of 20 | 4.5 / 0.7 |
 | fixed assay error 0.3 % | 0.25 | 0.13 | 14 / 16 of 20 | 1.4 / 1.5 |
 | fixed assay error 0.03 % | 4.6 | 0.18 | 1 / 18 of 20 | 1.4 / 1.6 |
 | sparse, 3 η | 2.5 | 1.9 | 0 / 0 of 20 | 15.7 / 9.3 |
 | 11-state ODE, 12 η | 3.7 | 2.6 | 0 / 0 of 20 | 47.8 / 12.6 |
 | `tte_gompertz`, events alone | 0.75 | 0.28 | 7 / 16 of 20 | 0.95 / 1.3 |
 | `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.8 |
+| `pktte_joint`, PK and an event | 0.21 | 0.01 | 16 / 20 of 20 | 23.1 / 5.0 |
+| `count_nb`, counts | 0.48 | 0.01 | 10 / 20 of 20 | 13.3 / 3.8 |
 
 On 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6. On 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
 
