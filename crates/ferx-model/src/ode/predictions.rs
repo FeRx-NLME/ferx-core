@@ -3433,8 +3433,8 @@ pub fn clamp_negative_predictions(readout: &OdeReadout, predictions: &mut [f64])
 }
 
 /// TAD anchor for `ext_params[MAX_PK_PARAMS + 1]`: the latest referent any of the subject's doses
-/// has at `t_start`, per [`crate::dosing::tad_referent`] (where the SS pulse-train fold and the
-/// seeded pre-arrival window, #1126, are defined once for every engine).
+/// has at `t_start`, per [`crate::dosing::tad_referent`] (where the seeded pre-arrival window,
+/// #1126, is defined once for every engine).
 ///
 /// Before any dose has a referent (the window a lagged *non*-SS first dose opens) it falls back to
 /// the subject's **earliest lagged arrival**, as both production ODE predictors do (this is their
@@ -3477,14 +3477,13 @@ pub fn tad_anchor(subject: &Subject, dose_lagtimes: &[f64], t_start: f64) -> f64
 /// in [`active_infusions`] and `api::output_columns::tad_at_time`); an engine with no lagtime concept
 /// passes `&[]`.
 ///
-/// **The `ss` branch describes a periodic pulse train.** It folds the elapsed time into `[0, II)` as
-/// though virtual doses had arrived at `t_dose + k·II`, so a caller whose state was *not* built from
-/// such a train gets an anchor its dose history does not justify (measured on #1263: a 24.1% `ipred`
-/// divergence for one `SS=1` infusion whose end break lands past a virtual pulse, when the EKF
-/// applied the record as a single dose; since #1260 it expands the train, `ode::ekf::equilibrate_ss_ekf`).
-/// Since #1126 that covers the pre-arrival window of a *seeded* SS dose (state from
-/// `ss_state_at_phase`); a caller that does not perform that seed must not consume this anchor
-/// there, and one that does not equilibrate an `SS` dose at all must warn.
+/// The anchor moves only at a dose's arrival or a seeded SS dose's record, and every walk breaks its
+/// segments there, so reading it at the segment start gives the same `TAD` whatever the other sample
+/// times (#3786).
+///
+/// In the pre-arrival window of a *seeded* SS dose (#1126) that dose's referent is the previous
+/// cycle's pulse, which the state there was built from (`ss_state_at_phase`); a caller that does not perform that
+/// seed must not consume this anchor there.
 #[inline]
 pub fn tad_anchor_for(doses: &[DoseEvent], dose_lagtimes: &[f64], t_start: f64) -> f64 {
     // `.get(..).unwrap_or(0.0)`, not `dose_lagtimes[i]`: a short slice means "no lag on
@@ -4545,7 +4544,7 @@ pub fn integrate_segment(
         return Vec::new();
     }
 
-    // TAD anchor (last effective dose before this segment, SS-aware), the reset period's
+    // TAD anchor (last effective dose before this segment), the reset period's
     // `TIME` offset (#1978) and the restart period's `TAFD` anchor (#3612).
     write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
@@ -9485,9 +9484,7 @@ pub fn ode_predictions_with_states(
         // returns an empty solution and the next segment starts from an undecayed state.
         let saveat = segment_saveat(&subject.obs_times, t_start, t_end);
 
-        // TAD anchor: last effective dose time before this segment, SS-aware.
-        // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
-        // TAD stays within one dosing interval — matching ode_predictions.
+        // TAD anchor: last effective dose time before this segment, as `ode_predictions`.
         write_segment_clocks(ode, &mut ext_params, subject, &dose_lagtimes, t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
@@ -10074,8 +10071,7 @@ pub fn apply_segment_boundary(
     let pk = disposition.at(t_end);
     let copy_n = pk.len().min(crate::types::MAX_PK_PARAMS);
     ext_params[..copy_n].copy_from_slice(&pk[..copy_n]);
-    // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
-    // time back into [0, II)).
+    // TAD anchor: last effective dose time before this segment, as `ode_predictions`.
     write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);

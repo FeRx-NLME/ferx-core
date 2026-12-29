@@ -3025,15 +3025,16 @@ fn ss_window_gaps(
 /// jet — the window's derivative twice on a linear disposition (whose exact segment takes a
 /// span's jet), a wrong `TAD` jet on any: ∂f/∂η 1.0 / 1.1 / 0.35 off FD (D1 / R1 / F1, linear),
 /// 0.10–0.13 under `TAD`. The lagged seed extended its quiet leg by the window's jet as well:
-/// 0.42–0.77. Measured now on Linux: ∂f/∂η ≤ 1.5e-10, gradient ≤ 7.4e-9 over the cells.
+/// 0.42–0.77. Measured now on Linux: ∂f/∂η ≤ 3.2e-10, gradient ≤ 8.2e-9 over the cells.
 /// (`R1`'s saturable lag cell is left out: its FOCEI EBE has two modes 0.07 apart in `η_R1`,
 /// between which the reconverged oracle jumps under a 1e-3 step; its ∂f/∂η at the moved
 /// parameters' EBE is 5.6e-11 and its values match production to 8e-13.)
 ///
 /// Per PR (#3665: 163 s of the core coverage run) only the cells that caught a named defect
 /// run, on every case: SS linear (the window's jet twice), SS under `TAD`, SS lagged (the
-/// seed's quiet leg) and the `II = 2` overlap. The saturable and control cells run under
-/// `slow-tests` ([`oracle_cells`]).
+/// seed's quiet leg), the `II = 2` overlap, and `TAD` under an overlap at `II = 4` (#3786: the
+/// anchor moved to a multiple of `II` at the window's end, so ∂f/∂η was up to 1.8 times FD). The
+/// saturable and control cells and `TAD` at `II = 2` run under `slow-tests` ([`oracle_cells`]).
 #[test]
 fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverged_fd() {
     for case in ["D1", "R1", "F1"] {
@@ -3049,8 +3050,10 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
             (false, false, false, true, 2.0),
             (true, false, false, true, 4.0),
             (false, false, true, true, 4.0),
+            (false, true, false, true, 4.0),
+            (false, true, false, true, 2.0),
         ];
-        for (mm, tad, lag, ss, ii) in oracle_cells(cells, &[1, 2, 5, 8]) {
+        for (mm, tad, lag, ss, ii) in oracle_cells(cells, &[1, 2, 5, 8, 11]) {
             if case == "R1" && mm && lag {
                 continue;
             }
@@ -5087,8 +5090,7 @@ fn route_lagged_zero_order_ss_model(tad: bool) -> CompiledModel {
 /// the SS train and the gap is O(1).
 #[test]
 fn ss_dose_into_a_route_lagged_zero_order_window_matches_reconverged_fd() {
-    const TIMES_ALL: [f64; 12] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 13.0, 15.0, 17.5, 20.0, 24.0];
-    const TIMES_TAD: [f64; 9] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 12.3, 12.6];
+    const TIMES: [f64; 12] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 13.0, 15.0, 17.5, 20.0, 24.0];
     for tad in [false, true] {
         let m = route_lagged_zero_order_ss_model(tad);
         let s = subject(
@@ -5097,26 +5099,16 @@ fn ss_dose_into_a_route_lagged_zero_order_window_matches_reconverged_fd() {
                 DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0),
                 DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
             ],
-            // The `TAD` cell stays inside the SS dose's first cycle (`< lag + II`): the walk's
-            // `TAD` anchor does not follow an SS dose's later cycle starts (`tad_referent`'s
-            // "arrival plus whole cycles"), so past the first wrap a dose of another lag
-            // re-anchors differently from the value path -- the `TAD`-with-a-lagged-SS-dose gap,
-            // independent of where the lag is spelled (measured: gap 2e-2 from t = 15).
-            if tad { &TIMES_TAD[..] } else { &TIMES_ALL[..] },
+            &TIMES,
             &[0.1, -0.08, 0.05],
         );
         let label = format!("route-lagged zero-order SS tad={tad}");
         let jac = jacobian_gap(&m, &s, &probe_eta(m.n_eta), &label);
+        let grad = parity(&m, &s);
+        eprintln!("{label}: ∂f/∂η {jac:.2e}; FOCEI gradient vs reconverged FD {grad:.2e}");
         assert!(jac < 2e-9, "{label}: ∂f/∂η {jac:.2e}");
-        // The FOCEI gradient is asserted without the `TAD` clock only: with it, the first-cycle
-        // observations give ∂f/∂η 5.8e-11 but a gradient 2.4e-5 off reconverged FD (measured,
-        // Linux) -- the `TAD`-with-a-lagged-SS-dose gap, open, not asserted away.
-        if !tad {
-            let grad = parity(&m, &s);
-            eprintln!("{label}: ∂f/∂η {jac:.2e}; FOCEI gradient vs reconverged FD {grad:.2e}");
-            // Measured 7.7e-8 on Linux.
-            assert!(grad < 1e-6, "{label}: gradient {grad:.2e}");
-        }
+        // Measured on Linux: 6.3e-9, and 7.4e-9 with `TAD`.
+        assert!(grad < 1e-7, "{label}: gradient {grad:.2e}");
     }
 }
 
@@ -5592,8 +5584,7 @@ fn an_iov_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_f
 }
 
 /// One `SS=1` bolus at 0 (`II = 12`, an estimated lag of about 0.4 h) and nothing else, observed
-/// across four cycles: after the lagged arrival every later cycle start is a virtual pulse that
-/// `TAD` re-anchors to, with no real dose to take over the anchor.
+/// to 40 h: `TAD` counts from the lagged arrival throughout, with no later dose to take it over.
 fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
     let first = DoseEvent::new(0.0, 100.0, 1, if inf { 5.0 } else { 0.0 }, true, 12.0);
     subject(
@@ -5607,12 +5598,12 @@ fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
     )
 }
 
-/// A lagged `SS=1` dose into a `TAD`-reading right-hand side, observed past its first cycle: the
-/// walk's `TAD` anchor follows every later cycle start (a virtual pulse before the record, and
-/// each cycle after the lagged arrival), as `dosing::tad_referent` does for the value.
+/// A lagged `SS=1` dose into a `TAD`-reading right-hand side, observed past `II`: the walk's `TAD`
+/// anchor is the previous cycle's pulse up to the lagged arrival and that arrival after it, as
+/// `dosing::tad_referent` gives the value.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
+fn a_lagged_ss_dose_anchors_tad_at_its_arrival_past_ii() {
     // ~77 s for the three cells locally; the plain-`TAD` bolus is contained in the combined
     // clock's bolus, so it runs under `slow-tests` only.
     let cells = oracle_cells(
@@ -5628,8 +5619,7 @@ fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
         let m = clock_model(factor, true);
         let s = ss_only_subject(&m, inf);
         let (jac, grad) = measure(&m, &s, &[0, 1, 2, 3], &label);
-        // Measured on Linux (dev profile): dF/dEta <= 1.6e-11, FOCEI gradient <= 9.8e-8. Without
-        // the per-cycle anchor the gradient is 0.1 .. 1.3 off from the first cycle on.
+        // Measured on Linux (dev profile): dF/dEta <= 1.6e-11, FOCEI gradient <= 9.8e-8.
         assert!(jac < 2e-10 && grad < 1e-6, "{label}: {jac:.2e} / {grad:.2e}");
     }
 }
@@ -5687,11 +5677,10 @@ fn the_individual_parameter_scope_clause_is_only_reachable_by_a_hand_built_spec(
 }
 
 /// An SS dose into a built-in absorption kernel (`zero_order` / `first_order`, with a compartment
-/// `ALAG1` or a per-route `lag=`) on a right-hand side reading `TAD`, observed across four
-/// cycles: served by the plan, ∂f/∂η and the FOCEI gradient against reconverged FD. The route
-/// lag of the zero-order kernel moves its window, not the SS dose's arrival, so only its
-/// compartment-lag cells have the lagged-SS anchor; the route cells are the control that the
-/// per-cycle anchor leaves an unlagged SS dose unchanged.
+/// `ALAG1` or a per-route `lag=`) on a right-hand side reading `TAD`, observed to 36 h: served by
+/// the plan, ∂f/∂η and the FOCEI gradient against reconverged FD. The route lag of the zero-order
+/// kernel moves its window, not the SS dose's arrival, so only its compartment-lag cells have the
+/// lagged-SS anchor; the route cells are the unlagged control.
 #[test]
 fn ss_into_absorption_with_a_lag_on_a_tad_rhs_matches_reconverged_fd() {
     let times = [0.4, 4.0, 6.5, 10.5, 13.5, 16.0, 19.0, 22.5, 26.5, 28.0, 31.0, 36.5];
@@ -5713,8 +5702,7 @@ fn ss_into_absorption_with_a_lag_on_a_tad_rhs_matches_reconverged_fd() {
         assert!(s.has_periodic_ss_dose());
         let (jac, grad) = measure(&m, &s, &[0, 2, 3], label);
         // Measured on Linux (dev profile): dF/dEta <= 4.8e-8, FOCEI gradient <= 4.2e-8 (the
-        // first-order rows, whose periodic sum the value path truncates at 1e-10 relative);
-        // 1.8e-2 / 0.46 off on the zero-order compartment-lag row without the per-cycle anchor.
+        // first-order rows, whose periodic sum the value path truncates at 1e-10 relative).
         assert!(jac < 5e-7 && grad < 5e-7, "{label}: {jac:.2e} / {grad:.2e}");
     }
 }
