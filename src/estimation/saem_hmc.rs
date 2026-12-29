@@ -22,6 +22,12 @@
 //! - Each transition draws its step from `ε·(1 ± 0.2)`, against near-periodic directions (Neal
 //!   §3.2, and the interval of his §3.3).
 //!
+//! Away from the mode the posterior can be far narrower than there, in a curved tail say, and
+//! there the step is unstable: a chain that gets in would stay for hundreds of iterations. So a
+//! trajectory rejected with acceptance `α` is, with probability `1 − α`, tried again from the same
+//! start with a fifth of the step and five times the steps: delayed rejection (Modi, Barnett &
+//! Carpenter, arXiv 2110.00610, §3 and eq. 30–31). Where the first step fits it hardly ever runs.
+//!
 //! The parameters at an iteration fix `L` and `ε`, never the chain's state or its past, so each
 //! transition leaves that iteration's posterior invariant.
 //!
@@ -174,12 +180,59 @@ pub(crate) struct Chain {
     pub(crate) gradient: Option<Vec<f64>>,
 }
 
-/// One transition; whether it moved. A gradient that fails on the way rejects.
+/// By how much a second try divides the step. From Modi et al.'s grid of 2, 5 and 10: with 2 a
+/// chain could still stay for hundreds of iterations where the curvature is 30 times the mode's.
+const RETRY: usize = 5;
+
+/// A point of phase space with its `−log p(y, z)` and gradient.
+struct Point {
+    z: DVector<f64>,
+    p: DVector<f64>,
+    nll: f64,
+    gradient: Vec<f64>,
+}
+
+impl Point {
+    fn energy(&self) -> f64 {
+        self.nll + 0.5 * self.p.norm_squared()
+    }
+
+    /// The end of `steps` leapfrog steps, the momentum first multiplied by `flip`. `None` where a
+    /// gradient fails on the way.
+    fn leapfrog(
+        &self, flip: f64, l: &DMatrix<f64>, target: &Target<'_>, step: f64, steps: usize,
+    ) -> Option<Point> {
+        let pull = |g: &[f64]| l.tr_mul(&DVector::from_column_slice(g)) * (0.5 * step);
+        let (mut z, mut p) = (self.z.clone(), &self.p * flip);
+        let mut end = (self.nll, self.gradient.clone());
+        for _ in 0..steps {
+            p -= pull(&end.1);
+            z += l * &p * step;
+            end = target.nll_gradient(z.as_slice())?;
+            p -= pull(&end.1);
+        }
+        Some(Point { z, p, nll: end.0, gradient: end.1 })
+    }
+}
+
+/// The Metropolis probability of moving from energy `from` to `to`; an undefined end is refused.
+fn metropolis(from: f64, to: Option<&Point>) -> f64 {
+    let gain = to.map_or(f64::NEG_INFINITY, |t| from - t.energy());
+    if gain.is_nan() {
+        0.0
+    } else {
+        gain.min(0.0).pexp()
+    }
+}
+
+/// One transition; whether it moved. A rejected trajectory is tried again with a smaller step, with
+/// probability `1 − α` of the first try's acceptance `α`; `odds²` is what that and the first
+/// rejection contribute to the balance between the two ends (Modi et al., eq. 30).
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
 ) -> bool {
     let d = chain.z.len();
-    let g = match chain.gradient.take() {
+    let gradient = match chain.gradient.take() {
         Some(g) => g,
         None => {
             let Some((nll, g)) = target.nll_gradient(&chain.z) else { return false };
@@ -189,29 +242,29 @@ pub(crate) fn transition(
     };
     let Trajectory { step, steps } = Trajectory::unit_normal(d);
     let step = step * rng.random_range(0.8..1.2);
-    let mut p = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
-    let start = chain.nll + 0.5 * p.norm_squared();
-    let mut z = DVector::from_column_slice(&chain.z);
-    let mut end = (chain.nll, g.clone());
-    let pull = |g: &[f64]| l.tr_mul(&DVector::from_column_slice(g)) * (0.5 * step);
-    for _ in 0..steps {
-        p -= pull(&end.1);
-        z += l * &p * step;
-        let Some(at) = target.nll_gradient(z.as_slice()) else {
-            chain.gradient = Some(g);
-            return false;
-        };
-        end = at;
-        p -= pull(&end.1);
+    let start = Point {
+        z: DVector::from_column_slice(&chain.z),
+        p: DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal)),
+        nll: chain.nll,
+        gradient,
+    };
+    let first = start.leapfrog(1.0, l, target, step, steps);
+    let accept = metropolis(start.energy(), first.as_ref());
+    let mut end = first.filter(|_| rng.random::<f64>() < accept);
+    if end.is_none() && rng.random::<f64>() < 1.0 - accept {
+        let (step2, steps2) = (step / RETRY as f64, RETRY * steps);
+        end = start.leapfrog(1.0, l, target, step2, steps2).filter(|second| {
+            // What the first try from there, with the momentum reversed, would have done.
+            let back = second.leapfrog(-1.0, l, target, step, steps);
+            let back = metropolis(second.energy(), back.as_ref());
+            let odds = (1.0 - back) / (1.0 - accept);
+            // A NaN is no `<`, so it rejects.
+            rng.random::<f64>() < (start.energy() - second.energy()).pexp() * odds * odds
+        });
     }
-    let gain = start - end.0 - 0.5 * p.norm_squared();
-    // A NaN energy is no `>`, so it rejects.
-    let moved = gain > rng.random::<f64>().pln();
-    if moved {
-        (chain.z, chain.nll, chain.gradient) = (z.as_slice().to_vec(), end.0, Some(end.1));
-    } else {
-        chain.gradient = Some(g);
-    }
+    let moved = end.is_some();
+    let Point { z, nll, gradient, .. } = end.unwrap_or(start);
+    (chain.z, chain.nll, chain.gradient) = (z.as_slice().to_vec(), nll, Some(gradient));
     moved
 }
 

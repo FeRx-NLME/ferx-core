@@ -5,7 +5,7 @@ use super::{transition, Chain, Posterior, Target, Trajectory};
 use crate::estimation::inner_optimizer::find_ebe;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
@@ -209,6 +209,71 @@ fn the_trajectory_forgets_its_start_on_a_unit_normal() {
             2.0 * crate::stats::special::normal_cdf(-(d as f64).sqrt() * step * step / 8.0);
         assert!(accept > 0.65, "{d} dimensions: acceptance {accept}");
     }
+}
+
+/// The step is drawn, not read off the chain: on a normal posterior a trajectory's end is then an
+/// affine function of its start, for the same draws.
+#[test]
+fn the_step_does_not_depend_on_the_state() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let mut s = subject();
+    (s.obs_times, s.observations, s.obs_cmts, s.cens) = (vec![], vec![], vec![], vec![]);
+    let p = &model.default_params;
+    let target = target(&model, &s, p);
+    let l = &p.omega.chol;
+    let affine = (0..20)
+        .filter(|&seed| {
+            let end = |at: f64| {
+                let z: Vec<f64> = (0..2).map(|d| at * l[(d, d)]).collect();
+                let mut chain = Chain { nll: target.nll(&z), z, gradient: None };
+                transition(&mut chain, l, &target, &mut StdRng::seed_from_u64(seed));
+                chain.z
+            };
+            let (a, b, c) = (end(0.0), end(0.3), end(0.6));
+            (0..2).all(|d| (a[d] - 2.0 * b[d] + c[d]).abs() < 1e-12)
+        })
+        .count();
+    // The others were rejected from one of the three starts.
+    assert!(affine >= 17, "{affine} of 20");
+}
+
+/// Far down the tail of a two-compartment posterior, flat in absorption and volume together, the
+/// curvature is 30 times the mode's and the first step is unstable. A chain there has to come
+/// back at the rate the posterior asks for: with the second try half of them do within 25
+/// transitions; without it in about 900.
+#[test]
+fn a_chain_comes_back_from_a_narrow_tail() {
+    let text = std::fs::read_to_string("examples/two_cpt_oral_cov.ferx").expect("reads");
+    let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+    let data = std::path::Path::new("data/two_cpt_oral_cov.csv");
+    let population = crate::io::datareader::read_nonmem_csv(data, None, None).expect("reads");
+    let s = population.subjects.iter().find(|s| s.id == "24").expect("subject 24");
+    // Where a long fit had left the parameters and this subject's chain.
+    let mut p = model.default_params.clone();
+    p.theta = vec![4.9203, 47.092, 9.6739, 94.807, 1.2160, 0.75564, 0.54713];
+    let omega = DVector::from_vec(vec![0.11058, 0.12130, 0.049188, 0.034765, 0.21142]);
+    p.omega = OmegaMatrix::from_matrix(
+        DMatrix::from_diagonal(&omega),
+        p.omega.eta_names.clone(),
+        p.omega.diagonal,
+    );
+    p.sigma.values = vec![0.018425];
+    let far = vec![-0.4583, -0.56116, -0.091929, -0.17991, -1.13223];
+    let target = target(&model, s, &p);
+    let at = Posterior::at(&model, s, &p, None, None, &FitOptions::default()).expect("served");
+    let ka = 4;
+    assert!((at.mode[ka] + 0.613).abs() < 0.02, "the mode is at {:?}", at.mode);
+    let back = (0..40)
+        .filter(|&seed| {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut chain = Chain { nll: target.nll(&far), z: far.clone(), gradient: None };
+            (0..150).any(|_| {
+                transition(&mut chain, &at.l, &target, &mut rng);
+                chain.z[ka] > 0.5 * (at.mode[ka] + far[ka])
+            })
+        })
+        .count();
+    assert!(back >= 35, "{back} of 40 chains came back within 150 transitions");
 }
 
 /// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
