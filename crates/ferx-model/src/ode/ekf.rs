@@ -2523,9 +2523,9 @@ pub mod tests {
 
     /// **An `SS=1` infusion record is the explicit infusion train**, on a right-hand side
     /// that reads `TAD` — the shape TeunP measured at 24.1 % on #1263 (`45.60` vs `36.74`),
-    /// where the walk's `TAD` anchor folded into `[0, II)` as though a pulse train existed
-    /// that this engine had never built. Now it builds one: the run-in's active and quiet
-    /// windows carry the cycle's own pulse as their `TAD` anchor, and the record's residual
+    /// where the walk's `TAD` anchor was folded into `[0, II)` as though a pulse train existed
+    /// that this engine had never built. Now it builds one before the record: the run-in's active
+    /// and quiet windows carry the cycle's own pulse as their `TAD` anchor, and the record's residual
     /// infusion is admitted by `active_infusions` as on the ODE path. `F = 0.5` on top, so
     /// the `F`-reshaped window (`bioavailable_infusion`) is exercised on both arms.
     #[test]
@@ -2654,39 +2654,48 @@ pub mod tests {
     /// The run-in used to return a zero pair for it (the single-dose answer, as the ODE run-in
     /// did); it now replays the always-running earlier pulse as a held rate, and the walk
     /// carries it past the record (`dosing::ss_residual_infusions_g`).
+    ///
+    /// Also on a right-hand side that reads `TAD`, observed past `II`: the record's own infusion
+    /// ends 20 h after it, so a segment starts there, where an anchor folded into `[0, II)` (#3786)
+    /// would put `TAD` at 8.
     #[test]
     fn ekf_overlapping_ss_infusion_is_the_explicit_train() {
         let pk = make_pk(1.0, 20.0);
         // AMT 100 at RATE 5: a 20 h window across II = 12.
-        let (ss, train, single, obs_times) = ss_fixture(100.0, 5.0);
-        let run = |doses: &[DoseEvent]| {
-            solve_ekf(
-                &one_cpt_rhs,
-                1,
-                0,
-                &[1.0],
-                &pk,
-                &Default::default(),
-                &[],
-                doses,
-                &obs_times,
-                &vec![0.01; obs_times.len()],
-                OdeSolverOptions::default(),
-            )
-        };
-        let (got, want, was) = (run(&ss), run(&train), run(&single));
-        let (e_mean, e_cov) = worst_rel(&got, &want);
-        assert!(
-            e_mean < 1e-9 && e_cov < 1e-9,
-            "overlapping SS=1 infusion vs the explicit train: worst relative error ipred \
-             {e_mean:.3e}, p_obs {e_cov:.3e}"
-        );
-        let (d_mean, d_cov) = worst_rel(&was, &want);
-        assert!(
-            d_mean > 1e-1 && d_cov > 1e-1,
-            "the single-infusion arm must be far from the train: ipred {d_mean:.3e}, \
-             p_obs {d_cov:.3e}"
-        );
+        let (ss, train, single, mut obs_times) = ss_fixture(100.0, 5.0);
+        obs_times.extend([492.0, 498.0, 510.0]);
+        for coef in [0.0, 0.05] {
+            let rhs = time_reading_rhs(crate::types::MAX_PK_PARAMS + 1, coef);
+            let run = |doses: &[DoseEvent]| {
+                solve_ekf(
+                    &rhs,
+                    1,
+                    0,
+                    &[1.0],
+                    &pk,
+                    &Default::default(),
+                    &[],
+                    doses,
+                    &obs_times,
+                    &vec![0.01; obs_times.len()],
+                    OdeSolverOptions::default(),
+                )
+            };
+            let (got, want, was) = (run(&ss), run(&train), run(&single));
+            let (e_mean, e_cov) = worst_rel(&got, &want);
+            // Measured on macOS arm64: 4.2e-11 / 3.0e-12, and 1.1e-12 / 3.4e-12 with `TAD`.
+            assert!(
+                e_mean < 1e-9 && e_cov < 1e-9,
+                "overlapping SS=1 infusion vs the explicit train, TAD coefficient {coef}: worst \
+                 relative error ipred {e_mean:.3e}, p_obs {e_cov:.3e}"
+            );
+            let (d_mean, d_cov) = worst_rel(&was, &want);
+            assert!(
+                d_mean > 1e-1 && d_cov > 1e-1,
+                "the single-infusion arm must be far from the train: ipred {d_mean:.3e}, \
+                 p_obs {d_cov:.3e}"
+            );
+        }
     }
 
     /// **A run-in that spends its cycle budget without converging warns** through the same

@@ -2083,9 +2083,9 @@ impl Subject {
         same_instant(&self.obs_times, j, k)
     }
 
-    /// Time after dose at observation `j`, from the data alone — no lag time,
-    /// steady-state aware (a `SS` dose with an interval contributes the most
-    /// recent implied dose time) — with the **dose-group convention for a dose
+    /// Time after dose at observation `j`, from the data alone — no lag time, and an
+    /// `SS=1` dose counts at its own record only, with no later implied doses
+    /// (#3786) — with the **dose-group convention for a dose
     /// and an observation at the same time**: an observation at exactly the time of
     /// a non-`SS` dose belongs to the *previous* dose, whichever side of the
     /// dose record it sits on, so a trough drawn at the dosing time reads
@@ -2159,7 +2159,7 @@ impl Subject {
     /// observation `j`, NONMEM's record-order convention (a dose record ahead
     /// of an observation at the same `TIME` is the most recent dose, `TAD =
     /// 0`) and the same tie rule as the lag-aware `tad_at_time` in
-    /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
+    /// `api/output_columns.rs`. No lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
     ///
@@ -2211,14 +2211,7 @@ impl Subject {
                 DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
                 DataTadTie::DoseGroup => d.time < obs_t - 1e-12,
             })
-            .map(|d| {
-                if d.ss && d.ii > 0.0 {
-                    let elapsed = obs_t - d.time;
-                    obs_t - elapsed.rem_euclid(d.ii)
-                } else {
-                    d.time
-                }
-            })
+            .map(|d| d.time)
             .fold(f64::NEG_INFINITY, f64::max);
         if last_eff.is_finite() {
             obs_t - last_eff

@@ -4794,9 +4794,8 @@ fn ode_predictions_event_driven_apply_per_compartment_bioavailability_and_lag() 
     assert!((c2[1] - 25.0).abs() < 1e-9, "cmt2 @t=10 (F2): {}", c2[1]);
 }
 
-/// Coverage: the steady-state branch of the event-driven TAD anchor in
-/// `ode_predictions_event_driven` (`last_dose_eff` reckons from the most
-/// recent SS cycle). Smoke-level — predictions must stay finite.
+/// Coverage: an `SS=1` dose observed past `II` in `ode_predictions_event_driven`.
+/// Smoke-level — predictions must stay finite.
 #[test]
 fn event_driven_ss_dose_predictions_finite() {
     let ode = one_cpt_ode_spec();
@@ -4824,7 +4823,7 @@ fn with_states_infusion_dose_runs() {
 
 /// Coverage: `ode_dense_solve_states` with a steady-state, *lagged* infusion —
 /// exercises the infusion break, the SS pre-seed at the dose record time, and
-/// the SS branch of the dense TAD anchor in a single pass.
+/// the seeded pre-arrival TAD anchor in a single pass.
 #[test]
 fn dense_solve_ss_lagged_infusion_runs() {
     let ode = one_cpt_ode_spec();
@@ -8207,46 +8206,38 @@ fn ode_with_states_applies_cmt_zero_to_the_default_compartment() {
     assert!(preds_one[0] > 0.0, "reference curve should be non-trivial");
 }
 
-/// Bug regression: TAD for SS doses must be computed with rem_euclid so it
-/// stays within [0, II).  Before the fix the raw elapsed time was used,
-/// injecting a growing TAD into the ODE RHS.  This test uses an ODE that
-/// writes TAD into its output so we can verify it.
+/// `TAD` after a lone `SS=1` dose, observed past `II`, on the three `f64` predictors: each
+/// matches the closed form `(trough + D)·Φ(t)`, `Φ(s) = exp(-k(s + c·s²/2))`, with and without a
+/// sample at a multiple of `II` (#3786).
+///
+/// Mutation: fold the elapsed time into `[0, II)` in `dosing::tad_referent_with` and the dense
+/// sample times fail on all three.
 #[test]
-fn ode_with_states_tad_stays_within_dosing_interval_for_ss() {
-    // ODE: dA/dt = -ke*A; but we read TAD = t - ext_params[TAD_SLOT] back
-    // as the compartment state for the diagnostic.  Use a second-state ODE:
-    //   dA/dt = -ke*A
-    //   dT/dt = 0  (T is just a placeholder; we seed it externally via the
-    //               TAD anchor update, which is non-state, so we use ipred)
-    // Actually simplest: verify ode_predictions and ode_predictions_with_states
-    // agree on ipred for an SS dose observed beyond one II, because the TAD
-    // error only shows up when TAD modulates the ODE.
-    //
-    // For a pure 1-cpt IV where the RHS does NOT use TAD, both paths must
-    // agree with the closed-form SS regardless of the TAD anchor.
-    let cl = 5.0_f64;
-    let v = 80.0_f64;
-    let ii = 24.0_f64;
-    let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, ii);
-    // Observations beyond one dosing interval.
-    let obs_times = vec![0.5, 6.0, 24.0, 30.0, 48.0, 53.0];
-    let subj = make_subject(vec![dose.clone()], obs_times.clone());
+fn tad_after_a_lone_ss_dose_is_the_time_since_it_on_every_predictor() {
+    let (cl, v, ii, amt) = (5.0_f64, 80.0_f64, 12.0_f64, 100.0_f64);
+    let ode = one_cpt_tad_ode_spec();
     let pk = pk_one(cl, v);
-    let ode = one_cpt_ode_spec();
-
-    let (preds_ws, states) = ode_predictions_with_states(&ode, &pk.values, &[], &[], &subj);
-    let preds_ref = ode_predictions(&ode, &pk.values, &[], &[], &subj);
-    for (j, &t) in obs_times.iter().enumerate() {
-        // ipred must agree with ode_predictions (which uses rem_euclid for TAD).
-        assert!(
-            approx::relative_eq!(preds_ws[j], preds_ref[j], max_relative = 1e-6),
-            "ipred diverges at t={t} — TAD anchor mismatch for SS dose"
-        );
-        // For ObsCmt(0) readout, ipred == u[0] == state[0], so they must agree.
-        assert!(
-            approx::relative_eq!(states[j][0], preds_ws[j], max_relative = 1e-9),
-            "state != ipred at t={t} — state not self-consistent with ipred"
-        );
+    let (k, c) = (cl / v, 0.3); // the coefficient `one_cpt_tad_ode_spec` hard-codes
+    let phi = |s: f64| (-k * (s + c * s * s / 2.0)).exp();
+    let peak = amt / (1.0 - phi(ii));
+    for times in [vec![0.5, 6.0, 20.0], vec![0.5, 6.0, 12.0, 15.0, 20.0]] {
+        let subj = make_subject(vec![DoseEvent::new(0.0, amt, 1, 0.0, true, ii)], times.clone());
+        let n = times.len();
+        let (with_states, states) = ode_predictions_with_states(&ode, &pk.values, &[], &[], &subj);
+        let walk =
+            ode_predictions_event_driven(&ode, &subj, &[], &[], &[pk], &vec![pk; n], &[], &[]);
+        for (j, &t) in times.iter().enumerate() {
+            let want = peak * phi(t);
+            for got in [
+                ode_predictions(&ode, &pk.values, &[], &[], &subj)[j],
+                with_states[j],
+                states[j][0],
+                walk[j],
+            ] {
+                assert!(got.is_finite());
+                assert_relative_eq!(got, want, max_relative = 1e-6);
+            }
+        }
     }
 }
 
