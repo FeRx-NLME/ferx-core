@@ -1387,14 +1387,13 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 // lag needs no separate suppression here — the walk threads `∂/∂lag`
                 // through the dual sub-interval lengths on either side of the arrival, and
                 // with no jump between them the two flows compose to one fixed-length flow.
-                if !crate::ode::predictions::ResetGate::at_segment_indexed(
+                let gate = crate::ode::predictions::ResetGate::at_segment_indexed(
                     &dose_index,
                     eff_doses,
                     reset_floor,
                     ev.time,
-                )
-                .live(eff_doses, ev.orig_idx)
-                {
+                );
+                if !gate.live(eff_doses, ev.orig_idx) {
                     continue;
                 }
                 dosed = true;
@@ -1453,7 +1452,8 @@ pub(crate) fn event_walk_g<T: PkNum>(
                 // The exact complement of the `DoseRecord` seed above, read from the same
                 // predicate: the walk must not both seed and re-equilibrate (which would
                 // discard the propagation), nor do neither.
-                if crate::dosing::ss_equilibrates_at_arrival(d, lag) {
+                let equilibrates = crate::dosing::ss_equilibrates_at_arrival(d, lag);
+                if equilibrates {
                     let inf = dose_inf_dual.get(ev.orig_idx).copied().flatten();
                     let pulse = pulse_g(d, inf, &dose_pk);
                     // The train at its newest pulse, a bolus in; an infusion's windows are the
@@ -1480,8 +1480,33 @@ pub(crate) fn event_walk_g<T: PkNum>(
                     state = Some(states.bolus(state, cmt_idx, amount, &pk_now));
                 }
                 if let Some(gap) = gap.filter(|_| bolus || fresh) {
-                    let own = running(usize::from(!bolus));
-                    state = shift(&mut states, state, gap, over, &own);
+                    let mut on = running(usize::from(!bolus));
+                    if equilibrates && ev.time != d.time {
+                        // Ahead of its record (a negative lag) the dose has not ended the
+                        // earlier infusions, which its steady state leaves out: they run on
+                        // beside it. Those that arrive here after it add their own below.
+                        on = active_rates_g(
+                            eff_doses,
+                            &schedule.dose_lagtimes,
+                            dose_inf_dual,
+                            topology,
+                            reset_floor,
+                            (ev.time, ev.time),
+                            &dose_index,
+                        );
+                        let after = schedule.events[i + 1..].iter();
+                        let here = after.take_while(|e| e.time == ev.time).filter(|e| {
+                            e.kind == EventKind::Dose && gate.live(eff_doses, e.orig_idx)
+                        });
+                        for e in here {
+                            let opens = BrkKind::Onset(e.orig_idx);
+                            let jump = break_rate_jump(opens, eff_doses, dose_inf_dual, topology);
+                            if let Some((ch, r)) = jump {
+                                add_rate(&mut on, ch, T::from_f64(0.0) - r);
+                            }
+                        }
+                    }
+                    state = shift(&mut states, state, gap, over, &on);
                 }
             }
             EventKind::Obs => {

@@ -1034,7 +1034,9 @@ fn a_state_set_at_a_dose_agrees_with_the_native_value() {
             // The arrival is at a record before the dose's own, under other parameters.
             let mut rows = vec![see(4.5, 20.0), dose(-0.5, 40.0), see(5.5, 10.0), see(9.0, 7.0)];
             if early {
-                rows.insert(0, row(1.0, 1, 0.0, 0.0, 0.0, 5.0));
+                // An infusion that runs across the arrival, and one that arrives with it.
+                rows.insert(0, row(3.0, 1, 50.0, 0.0, 0.0, 5.0));
+                rows.insert(3, row(5.0, 1, 80.0, 0.0, -0.5, 40.0));
             }
             cases.push((
                 format!("arrives on a sample: rate {rate} ii {ii} early {early}"),
