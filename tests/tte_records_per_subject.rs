@@ -433,6 +433,14 @@ fn a_reset_does_not_excuse_a_second_event_of_an_analytic_hazard() {
     assert!(from_zero.len() == 1 && from_zero[0].contains("an event at TIME=20"), "{from_zero:?}");
     assert!(codes("7,20,1,0,2,0\n7,20,0,0,2,20\n", vec![]).is_empty(), "adds no hazard");
     assert_eq!(codes("7,20,1,0,2,0\n7,20,1,0,2,20\n", vec![]).len(), 1, "a second event");
+    // That row hides no later record from the event before it.
+    let hidden = codes("7,20,1,0,2,0\n7,20,0,0,2,20\n7,30,0,0,2,20\n", vec![]);
+    assert!(hidden.len() == 1 && hidden[0].contains("at risk (20, 30]"), "{hidden:?}");
+    // The same event twice, or an earlier second one, is an overlap: neither is later.
+    for rows in ["7,20,1,0,2,0\n7,20,1,0,2,0\n", "7,20,1,0,2,0\n7,10,1,0,2,5\n"] {
+        let text = codes(rows, vec![]);
+        assert!(text.len() == 1 && text[0].contains("overlap in time at risk"), "{text:?}");
+    }
 }
 
 /// An interval-censored event with a reset inside its interval scored the 1e20 sentinel.
@@ -476,6 +484,10 @@ fn refusals_in_a_later_period_print_the_file_times() {
     let diags = check_model_data(&m, &pop);
     let text = &diags.iter().find(|d| d.code == "E_TTE_RECORDS").expect("refused").message;
     assert!(text.contains("(0, 20] and (0, 40]"), "{text}");
+    // A decimal TIME keeps no residue of the offset.
+    let rows = format!("{first}7,0,.,4,50,1,0\n7,10.1,0,0,.,2,0\n7,30,1,0,.,2,0\n");
+    let text = joint_refusal(&rows).expect("overlap in period 2");
+    assert!(text.contains("(0, 10.1] and (0, 30]"), "{text}");
     // A reset tied with an earlier record moves the rows after it by a hair: not printed.
     let tied = "7,0,.,1,100,1,0\n7,3,0,0,.,2,0\n7,3,.,4,100,1,0\n\
                 7,10,0,0,.,2,5\n7,40,1,0,.,2,5\n";
@@ -502,6 +514,15 @@ fn simulate_names_the_real_obstacle() {
     assert_eq!(split, ONE_RECORD);
     let late = run(&m, &joint(&format!("{dose}7,30,1,0,.,2,10\n")));
     assert!(late.contains("does not support left truncation (entry_time=10"), "{late}");
+
+    // A repeated-event stream enters at its first record, whatever a later row says.
+    let rtte = model(
+        &JOINT.replace("[event_model]\n", "[event_model]\n  type = rtte\n  clock = forward\n"),
+    );
+    let stream = format!("{dose}7,15,1,0,.,2,5\n7,30,0,0,.,2,0\n");
+    let stream = read(&rtte, "ID,TIME,DV,EVID,AMT,CMT,TENTRY", &stream);
+    let entry = run(&rtte, &stream);
+    assert!(entry.contains("does not support left truncation (entry_time=5"), "{entry}");
 
     let w = model(WEIBULL);
     let mut pop = events(&w, "7,131,1,0,2,106\n");

@@ -185,7 +185,8 @@ ID,TIME,DV,EVID,CMT,TENTRY
 its `TIME` is refused (`E_TTE_RECORDS`), because the reset zeroes the cumulative hazard. A
 `TENTRY` before the subject's first record has no hazard before it and is accepted. An
 interval-censored event whose interval contains a reset is refused for the same reason. A record
-without `TENTRY` that ends after a reset counts the hazard from the latest reset only.
+without `TENTRY` that ends after a reset counts such a hazard from the latest reset only
+([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)).
 
 ### One record per subject {#one-record}
 

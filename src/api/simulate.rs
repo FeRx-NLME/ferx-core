@@ -178,7 +178,9 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
             if *entry_time > h {
                 // After a reset that restarts `TIME` the entry is not the number in the file.
                 let written = crate::model_checks::written_entry(subject, *entry_time, *time);
-                let clock = if (written - entry_time).abs() > 1e-6 {
+                let moved = (written - entry_time).abs() > 1e-6;
+                let entry_time = if moved { *entry_time } else { written };
+                let clock = if moved {
                     format!(
                         ", which is TENTRY={written} after a reset that restarts TIME: the \
                          horizon counts from the subject's first period"
@@ -380,9 +382,14 @@ pub(crate) fn validate_tte_simulatable(
         }
     }
     for subject in &population.subjects {
-        // A start-stop record enters late, its subject does not when another starts at 0.
+        // A start-stop record of a single-event endpoint enters late, its subject does not when
+        // another starts at 0. A repeated-event stream enters at its first record.
         let starts_at_zero = |on: &usize| {
-            subject.obs_records.iter().any(
+            let single = matches!(
+                model.endpoints.get(on),
+                Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, .. })
+            );
+            single && subject.obs_records.iter().any(
                 |r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if cmt == on && *entry_time <= 0.0),
             )
         };

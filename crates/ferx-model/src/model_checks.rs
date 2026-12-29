@@ -1661,7 +1661,7 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
     };
     for (subject, cmt, spans) in single_event_records(model, population) {
         let who = format!("Subject '{}': single-event endpoint CMT={cmt} has", subject.id);
-        let at = |t: f64| subject.param_time_at(t);
+        let at = |t: f64| shown(subject.param_time_at(t));
         // 0 is "no delayed entry"; any other start is on the clock of the record's `TIME`.
         let span = |s: &AtRisk| {
             let start = if s.start == 0.0 { 0.0 } else { written_entry(subject, s.start, s.end) };
@@ -1673,13 +1673,18 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
         } else {
             ""
         };
-        // Sorted by start, so if any two overlap, two neighbours do.
-        for pair in spans.windows(2) {
-            let (a, b) = (&pair[0], &pair[1]);
-            // Only an ODE-accumulated `H` starts again at a reset. A censored record that ends
-            // with the event adds no time at risk after it.
-            let new_period = ode && subject.reset_times.iter().any(|&t| a.end <= t && t <= b.end);
-            if a.event && !new_period && (b.event || b.end > a.end) {
+        // Only an ODE-accumulated `H` starts again at a reset.
+        let new_period = |a: &AtRisk, b: &AtRisk| {
+            ode && subject.reset_times.iter().any(|&t| a.end <= t && t <= b.end)
+        };
+        for (i, b) in spans.iter().enumerate().skip(1) {
+            // At risk after an event, or a second event from it on. A censored record that ends
+            // with the event adds nothing after it.
+            let after = |a: &&AtRisk| {
+                let later = b.end > a.end || (b.event && b.start >= a.end);
+                a.event && later && !new_period(a, b)
+            };
+            if let Some(a) = spans[..i].iter().find(after) {
                 return refuse(format!(
                     "{who} an event at TIME={} and a later record, at risk {}. A subject is no \
                      longer at risk after the event of a single-event endpoint. Remove the later \
@@ -1688,6 +1693,8 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
                     span(b),
                 ));
             }
+            // Sorted by start, so if any two overlap, two neighbours do.
+            let a = &spans[i - 1];
             if b.start < a.end {
                 return refuse(format!(
                     "{who} records that overlap in time at risk: {} and {}. Each record counts the \
@@ -1712,10 +1719,15 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
 
 /// The `TENTRY` as written behind an event record's engine `entry_time`, for messages. The
 /// reader moves both by one offset, so it is read off the record's own `time` (#3797).
-/// Rounded: subtracting the offset leaves a last-bit residue.
 #[cfg(feature = "survival")]
 pub fn written_entry(subject: &Subject, entry_time: f64, time: f64) -> f64 {
-    ((entry_time - (time - subject.param_time_at(time))) * 1e9).round() / 1e9
+    shown(entry_time - (time - subject.param_time_at(time)))
+}
+
+/// A time for a message: taking the reader's offset off again leaves a last-bit residue.
+#[cfg(feature = "survival")]
+fn shown(t: f64) -> f64 {
+    (t * 1e9).round() / 1e9
 }
 
 /// Whether the hazard of the endpoint on `cmt` is ODE-accumulated (`hazard = ...`), so that an
@@ -1751,7 +1763,10 @@ fn reset_inside_record(subject: &Subject, cmt: usize) -> Option<String> {
                 reset,
             ),
             (None, EventType::IntervalCensored { left, .. }) => (
-                format!("an interval-censored event after TIME={}", subject.param_time_at(*left)),
+                format!(
+                    "an interval-censored event after TIME={}",
+                    shown(subject.param_time_at(*left))
+                ),
                 reset_after(*left)?,
             ),
             _ => return None,
@@ -1760,8 +1775,8 @@ fn reset_inside_record(subject: &Subject, cmt: usize) -> Option<String> {
             "{what} and TIME={}, and an EVID=3/4 reset between them, at TIME={}. The reset zeroes \
              the cumulative hazard of a `hazard = ...` endpoint, so the hazard between the two \
              cannot be scored. End the record before the reset, or start it at the reset.",
-            subject.param_time_at(*time),
-            subject.param_time_at(*reset),
+            shown(subject.param_time_at(*time)),
+            shown(subject.param_time_at(*reset)),
         ))
     })
 }
