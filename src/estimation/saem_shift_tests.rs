@@ -1,9 +1,31 @@
 //! The mode-response step: the marginal it must leave alone, and where it takes a θ.
 
-use super::ShiftStep;
+use super::{Response, ShiftStep};
+use crate::estimation::saem_hmc::Keeps;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
 use nalgebra::DMatrix;
+
+fn run(
+    step: &ShiftStep, x: &mut [f64], etas: &mut [Vec<f64>], at: &mut [Vec<f64>], damping: &mut f64,
+) {
+    let mut at: Vec<Option<&mut Vec<f64>>> = at.iter_mut().map(Some).collect();
+    let mut kept: Vec<_> = etas.iter().map(|_| None).collect();
+    step.run(x, etas, &mut at, &mut kept, &Keeps::default(), damping).expect("a response");
+    // Every chain's solve is the one at the state it is left in.
+    for (i, (solve, z)) in kept.into_iter().zip(etas).enumerate() {
+        let mut theta = step.params.theta.clone();
+        for &c in step.cols {
+            theta[c] = if step.packs_log[c] { x[c].exp() } else { x[c] };
+        }
+        let (this, _class) = step.of(i);
+        let target = this.target(i, &theta);
+        let (f, want) = (solve.expect("a solve"), target.nll_kept(z).1.expect("a solve"));
+        for (a, b) in f.preds().iter().zip(want.preds()) {
+            assert!((a - b).abs() < 1e-12 * b.abs(), "chain {i}: {a}, new {b}");
+        }
+    }
+}
 
 /// What every augmentation `η = u + A(x − x̄)` shares, by quadrature over one subject's η at
 /// little data: the marginal at another θ, and its slope as the posterior mean of the shifted
@@ -29,8 +51,9 @@ fn the_shift_leaves_the_marginal_and_removes_the_missing_information() {
     };
     // `x = ln BWT`, so `dθ/dx = θ`.
     let chain = [params.theta[2]];
-    let (_, response) = step.response(0, &[0.0, 0.0], &chain).expect("a response");
-    let response = response.a;
+    let subject = &population.subjects[0];
+    let response = Response::at(&model, subject, &params, &[0.0, 0.0], &vec![2], &chain);
+    let response = response.expect("a response").a;
     let other = DMatrix::from_column_slice(2, 1, &[0.3, -0.5]);
     let none = DMatrix::zeros(2, 1);
     let sd = [0.1_f64, 0.05_f64.sqrt()];
@@ -159,7 +182,7 @@ fn a_step_does_not_raise_the_complete_data_objective() {
                 .iter()
                 .map(|s| vec![off * (s.covariates["WT"] / 70.0).ln(), 0.0])
                 .collect();
-            let (mut modes, mut damping) = (vec![vec![0.0; 2]; n], 0.0);
+            let (modes, mut damping) = (vec![vec![0.0; 2]; n], 0.0);
             let step = ShiftStep {
                 model: &model,
                 population: &population,
@@ -177,8 +200,7 @@ fn a_step_does_not_raise_the_complete_data_objective() {
                 (0..n).map(|i| step.target(i, &theta).nll(&etas[i])).sum()
             };
             let before = objective(&x, &etas);
-            let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
-            step.run(&mut x, &mut etas, &mut slots, &mut damping).expect("a response");
+            run(&step, &mut x, &mut etas, &mut modes.clone(), &mut damping);
             let after = objective(&x, &etas);
             assert!(after <= before, "from {start}, {off}: {before} to {after}");
             damped |= damping > 0.0;
@@ -229,9 +251,8 @@ fn a_chain_moves_by_the_class_it_was_drawn_into() {
             upper: &upper,
             gamma: 1.0,
         };
-        let (mut etas, mut modes) = (vec![vec![0.05, -0.02]; n], vec![vec![0.0; 2]; n]);
-        let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
-        step.run(&mut x, &mut etas, &mut slots, &mut 0.0).expect("a response");
+        let mut etas = vec![vec![0.05, -0.02]; n];
+        run(&step, &mut x, &mut etas, &mut vec![vec![0.0; 2]; n], &mut 0.0);
         (x[cols[0]], etas)
     };
     let (want, etas) = moved(&single, None);
@@ -255,7 +276,7 @@ fn a_step_stops_at_a_bound() {
     let mut step_from = |population: &Population, start: f64, etas: &mut Vec<Vec<f64>>| {
         params.theta[2] = start;
         let mut x: Vec<f64> = params.theta.iter().map(|v| v.ln()).collect();
-        let (mut modes, mut damping) = (etas.clone(), 0.0);
+        let (modes, mut damping) = (etas.clone(), 0.0);
         let step = ShiftStep {
             model: &model,
             population,
@@ -268,8 +289,7 @@ fn a_step_stops_at_a_bound() {
             upper: &upper,
             gamma: 1.0,
         };
-        let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
-        step.run(&mut x, etas, &mut slots, &mut damping).expect("a response");
+        run(&step, &mut x, etas, &mut modes.clone(), &mut damping);
         x[2]
     };
     // The data were made with 0.75: `ln CL` misses `(0.75 − b)·ln(WT/70)`, which η carries.
@@ -370,7 +390,8 @@ fn an_event_response_is_the_derivative_of_the_mode() {
                 assert!((got - fd).abs() < 2e-4 * unit, "subject {i} ({a}, {b}): {got}, FD {fd}");
             }
         }
-        let (_, r) = step.response(i, &[at], &theta).expect("a response");
+        let subject = &population.subjects[i];
+        let r = Response::at(&model, subject, &params, &[at], &cols, &theta).expect("a response");
         for c in 0..2 {
             let moved = |s: f64| {
                 let mut p = params.clone();

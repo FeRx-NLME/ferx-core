@@ -1,7 +1,9 @@
 //! `saem_kernel = hmc` samples each subject's exact posterior, and the three things a fit with it
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
-use super::{likeliest_class, transition, Chain, Chains, Posterior, Renewal, Target, Trajectory};
+use super::{
+    likeliest_class, transition, Chain, Chains, Keeps, Posterior, Renewal, Target, Trajectory,
+};
 use crate::estimation::inner_optimizer::find_ebe;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -169,6 +171,7 @@ fn target<'a>(model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters) 
         omega_iov: p.omega_iov.as_ref(),
         sigma: &p.sigma.values,
         schedule: None,
+        theta_score: false,
     }
 }
 
@@ -266,7 +269,7 @@ fn a_misjudged_scale_changes_neither_the_target_nor_the_reach() {
     for (scale, n) in [(1.0, 20_000), (1.85, 20_000), (2.4, 60_000), (3.0, 60_000)] {
         let l = &at.l * scale;
         let mut rng = StdRng::seed_from_u64(3784);
-        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), gradient: None };
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
         let mut square = [0.0; 2];
         for _ in 0..n {
             transition(&mut chain, &l, &target, &mut rng);
@@ -295,7 +298,7 @@ fn the_step_does_not_depend_on_the_state() {
         .filter(|&seed| {
             let end = |at: f64| {
                 let z: Vec<f64> = (0..2).map(|d| at * l[(d, d)]).collect();
-                let mut chain = Chain { nll: target.nll(&z), z, gradient: None };
+                let mut chain = Chain { nll: target.nll(&z), z, at: None };
                 transition(&mut chain, l, &target, &mut StdRng::seed_from_u64(seed));
                 chain.z
             };
@@ -336,7 +339,7 @@ fn a_chain_comes_back_from_a_narrow_tail() {
     let back = (0..40)
         .filter(|&seed| {
             let mut rng = StdRng::seed_from_u64(seed);
-            let mut chain = Chain { nll: target.nll(&far), z: far.clone(), gradient: None };
+            let mut chain = Chain { nll: target.nll(&far), z: far.clone(), at: None };
             (0..150).any(|_| {
                 transition(&mut chain, &at.l, &target, &mut rng);
                 chain.z[ka] > 0.5 * (at.mode[ka] + far[ka])
@@ -344,6 +347,135 @@ fn a_chain_comes_back_from_a_narrow_tail() {
         })
         .count();
     assert!(back >= 35, "{back} of 40 chains came back within 150 transitions");
+}
+
+/// A solve kept across an M-step gives what a new one does: after a mu-referenced θ moved with its
+/// η, and Ω and σ changed. Checked against the native value and central differences of it, with
+/// the forward's own directions, with a reverse, and with the reverse left for later.
+#[test]
+fn a_kept_solve_weighed_again_is_a_new_one() {
+    let frem = Subject {
+        obs_times: vec![0.0, 1.0, 8.0],
+        observations: vec![75.0, 4.1, 1.6],
+        obs_cmts: vec![1; 3],
+        cens: vec![0; 3],
+        fremtype: vec![100, 0, 0],
+        ..subject()
+    };
+    let censored = Subject { cens: vec![0, 1], ..subject() };
+    let m3 = format!("{MODEL}\n[fit_options]\n  bloq_method = m3\n");
+    let combined = MODEL.replace("~ proportional(PROP)", "~ combined(PROP, ADD)");
+    let combined = combined.replace("PROP ~ 0.04\n", "PROP ~ 0.04\n  sigma ADD ~ 0.3\n");
+    let cases = [
+        ("plain", MODEL, subject()),
+        ("occasions", IOV_MODEL, iov_subject()),
+        ("FREM", FREM_MODEL, frem),
+        ("censored", &m3, censored),
+        ("two σ", &combined, subject()),
+    ];
+    for (label, text, s) in cases {
+        let model = parse_model_string(text).expect("parses");
+        let mut after = model.default_params.clone();
+        let n = model.n_eta + 2 * model.n_kappa;
+        let z: Vec<f64> = (0..n).map(|d| [0.21, -0.13, 0.17][d % 3]).collect();
+        // CL's θ up by 0.1, its η down by as much; everything else about the prior and σ new.
+        after.theta[0] *= 0.1_f64.exp();
+        let mut moved = z.clone();
+        moved[0] -= 0.1;
+        after.omega = OmegaMatrix::from_matrix(
+            &after.omega.matrix * 1.7,
+            after.omega.eta_names.clone(),
+            after.omega.diagonal,
+        );
+        after.sigma.values.iter_mut().for_each(|v| *v *= 0.6);
+        for theta_score in [false, true] {
+            let before = Target { theta_score, ..target(&model, &s, &model.default_params) };
+            let now = Target { theta_score, ..target(&model, &s, &after) };
+            let weighed = before.nll_gradient(&z, None).expect("a gradient").solve;
+            let (value, unweighed) = before.nll_kept(&z);
+            assert!((value - before.nll(&z)).abs() < 1e-9 * value.abs(), "{label}: {value}");
+            for (how, kept) in [("weighed", Some(weighed)), ("left for later", unweighed)] {
+                let got = now.nll_gradient(&moved, kept).expect("a gradient");
+                let native = now.nll(&moved);
+                let off = (got.nll - native).abs();
+                assert!(off < 1e-9 * native.abs(), "{label}, {how}: {} for {native}", got.nll);
+                let near = |got: f64, fd: f64, what: &str| {
+                    assert!(
+                        (got - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+                        "{label}, {how}, {what}: {got}, FD {fd}"
+                    );
+                };
+                for d in 0..n {
+                    let h = if n == 3 && d == 2 && label == "FREM" { 1e-4 } else { 1e-5 };
+                    let at = |by: f64| {
+                        let mut z = moved.clone();
+                        z[d] += by;
+                        now.nll(&z)
+                    };
+                    near(got.gradient[d], (at(h) - at(-h)) / (2.0 * h), "a random effect");
+                }
+                // Not in the θ that moved: its raw derivative carries `1/θ`.
+                for (t, d) in got.solve.d_theta.iter().take(model.n_theta).enumerate().skip(1) {
+                    let h = 1e-5 * after.theta[t];
+                    let at = |by: f64| {
+                        let mut p = after.clone();
+                        p.theta[t] += by;
+                        target(&model, &s, &p).nll(&moved)
+                    };
+                    near(*d, (at(h) - at(-h)) / (2.0 * h), "a θ");
+                }
+                assert_eq!(
+                    got.solve.d_theta.is_empty(),
+                    !theta_score && n <= 3 && how == "weighed"
+                );
+            }
+        }
+    }
+}
+
+/// Where a second parameter reads the η of a mu-referenced θ, moving both changes the
+/// predictions: the fit finds that out on its first M-step and keeps no solve.
+#[test]
+fn a_shared_random_effect_is_not_kept() {
+    let shared = MODEL.replace("exp(ETA_V)", "exp(ETA_V + 0.5 * ETA_CL)");
+    for (text, want) in [(MODEL, true), (&shared, false)] {
+        let model = parse_model_string(text).expect("parses");
+        let s = subject();
+        let mut p = model.default_params.clone();
+        let z = [0.2, -0.1];
+        let solve = target(&model, &s, &p).nll_gradient(&z, None).expect("a gradient").solve;
+        p.theta[0] *= 0.1_f64.exp();
+        let mut keeps = Keeps::default();
+        keeps.settle();
+        assert_eq!(keeps.holds(&target(&model, &s, &p), &[0.1, -0.1], &solve), want);
+        keeps.settle();
+        // Settled for the fit: no further solve is compared.
+        assert_eq!(keeps.holds(&target(&model, &s, &p), &[3.0, 3.0], &solve), want);
+    }
+    let model = parse_model_string(&shared).expect("parses");
+    let subjects = (0..24)
+        .map(|i| {
+            let u = |a: usize| 2.0 * ((i * a % 24) as f64 + 0.5) / 24.0 - 1.0;
+            let (e, f) = (0.5 * u(5), 0.35 * u(7));
+            let (cl, v) = (4.0 * e.exp(), 25.0 * (f + 0.5 * e).exp());
+            let obs_times = vec![1.0, 3.0, 6.0, 12.0];
+            let noise = |j: usize| 1.0 + 0.04 * (2.4 * (i * 4 + j) as f64).sin();
+            let c = |(j, t): (usize, &f64)| 100.0 / v * (-cl / v * t).exp() * noise(j);
+            Subject {
+                id: i.to_string(),
+                observations: obs_times.iter().enumerate().map(c).collect(),
+                obs_cmts: vec![1; 4],
+                cens: vec![0; 4],
+                obs_times,
+                ..subject()
+            }
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    for (t, want) in [(0, 4.0), (1, 25.0)] {
+        assert!((fit.theta[t] / want - 1.0).abs() < 0.03, "θ[{t}] {}, data {want}", fit.theta[t]);
+    }
+    assert!(fit.sigma[0] < 0.04, "σ {}", fit.sigma[0]);
 }
 
 /// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
@@ -364,7 +496,7 @@ fn hmc_samples_the_exact_posterior() {
             .collect();
         let (mean, cov) = grid_moments(d, &prior_sd, &mut |z| target.nll(z));
         let mut rng = StdRng::seed_from_u64(2986);
-        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), gradient: None };
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
         let draws: Vec<Vec<f64>> = (0..20_000)
             .map(|_| {
                 transition(&mut chain, &at.l, &target, &mut rng);
@@ -462,7 +594,7 @@ fn the_curvature_scales_unequally_informed_effects() {
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     let moves = |l: &DMatrix<f64>| {
         let mut rng = StdRng::seed_from_u64(1);
-        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), gradient: None };
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
         (0..500).filter(|_| transition(&mut chain, l, &target, &mut rng)).count()
     };
     let (ours, prior) = (moves(&at.l), moves(&p.omega.chol));
@@ -484,12 +616,7 @@ fn a_known_precise_assay_does_not_strand_the_chains() {
     assert_eq!(fit.saem_n_subjects_hmc, Some(24));
 }
 
-/// A FREM model: the covariate η is known to 10⁻⁴ of its prior's sd. Scaled by Ω no chain moves,
-/// and the residual error takes up part of the spread between subjects.
-#[test]
-fn a_frem_fit_keeps_its_pk_variability() {
-    let model = parse_model_string(
-        r"
+const FREM_MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -511,9 +638,13 @@ fn a_frem_fit_keeps_its_pk_variability() {
 [fit_options]
   frem_predictions = TV_WT/ETA_WT_FREM:100
   frem_sigma = EPSCOV
-",
-    )
-    .expect("parses");
+";
+
+/// A FREM model: the covariate η is known to 10⁻⁴ of its prior's sd. Scaled by Ω no chain moves,
+/// and the residual error takes up part of the spread between subjects.
+#[test]
+fn a_frem_fit_keeps_its_pk_variability() {
+    let model = parse_model_string(FREM_MODEL).expect("parses");
     let n = 20;
     let subjects: Vec<Subject> = (0..n)
         .map(|i| {

@@ -10,15 +10,18 @@
 //! (van Dyk & Meng 2001, §2, after Meng & van Dyk 1997). The derivation is in
 //! `docs/estimation/saem.qmd`, "A θ without a random effect under `hmc`".
 
-use crate::estimation::saem_hmc::{prior_precision, Target};
+use crate::estimation::inner_optimizer::Solve;
+use crate::estimation::saem_hmc::{prior_precision, Keeps, Target};
 use crate::estimation::saem_imh::{eta_jacobian_and_preds, gn_map_refine, IMH_GN_MAX_STEPS};
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
+use crate::sens::ode_provider::adjoint::fixed_eta_data_score;
 use crate::stats::likelihood::conditional_eta_precision;
 use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Population, Subject};
 use ferx_model::internal::CompiledModelInternal as _;
 use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
+use std::sync::{Mutex, PoisonError};
 
 /// One subject's response `A = dη̂/dκ` (`n_eta × n_κ`, packed κ), the η block of the curvature it
 /// solves and the subject's share of the gain.
@@ -165,11 +168,6 @@ fn min_norm_solve(g: DMatrix<f64>, b: &DVector<f64>, mu: f64) -> Option<DVector<
     Some((e.eigenvectors * c).component_mul(&unit))
 }
 
-/// The occasion effects of a stacked `z = [η, κ₁, κ₂, …]`.
-fn occasions(model: &CompiledModel, z: &[f64]) -> Vec<Vec<f64>> {
-    z[model.n_eta..].chunks(model.n_kappa.max(1)).map(<[f64]>::to_vec).collect()
-}
-
 impl ShiftStep<'_> {
     /// The step as chain `i` sees it: under a mixture, its drawn class (part of the complete
     /// data, so held here) selects the class's Ω and σ, and `MIXNUM` while the guard lives.
@@ -193,6 +191,7 @@ impl ShiftStep<'_> {
             omega_iov: p.omega_iov.as_ref().filter(|_| self.model.n_kappa > 0),
             sigma: &p.sigma.values,
             schedule: self.schedules[i].as_ref(),
+            theta_score: true,
         }
     }
 
@@ -204,7 +203,10 @@ impl ShiftStep<'_> {
             let r = Response::at(self.model, subject, self.params, z, self.cols, chain)?;
             Some(last.borrow_mut().insert(r).h_ee.clone())
         };
-        let gradient = |z: &[f64]| self.target(i, &self.params.theta).nll_gradient(z).map(|v| v.1);
+        let gradient = |z: &[f64]| {
+            let target = Target { theta_score: false, ..self.target(i, &self.params.theta) };
+            target.nll_gradient(z, None).map(|v| v.gradient)
+        };
         let prior = prior_precision(self.model, self.params, warm.len());
         let (mode, ..) = gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)?;
         Some((mode, last.into_inner()?))
@@ -217,10 +219,11 @@ impl ShiftStep<'_> {
     /// for any `A_i`, only slower.
     /// Returns the θ it owns: those with a gain, the predictions' curvature in them. The others
     /// (one read by the residual error alone) stay where they are, for the caller to move.
-    /// `None`: no subject has a response, nothing was moved.
+    /// `None`: no subject has a response, nothing was moved. `kept`: the solve at each of the first
+    /// chains, before and after.
     pub fn run(
         &self, x: &mut [f64], etas: &mut [Vec<f64>], modes: &mut [Option<&mut Vec<f64>>],
-        damping: &mut f64,
+        kept: &mut [Option<Solve>], keeps: &Keeps, damping: &mut f64,
     ) -> Option<Vec<usize>> {
         let ns = self.population.subjects.len();
         let (model, params, cols) = (self.model, self.params, self.cols);
@@ -233,9 +236,9 @@ impl ShiftStep<'_> {
         let chain: Vec<f64> =
             cols.iter().map(|&t| if self.packs_log[t] { theta[t] } else { 1.0 }).collect();
         let nt = theta.len();
-        // σ is not moved here: pinned, so the score skips it.
-        let wide = |b: &[f64]| [b, &vec![0.0; params.sigma.values.len()][..]].concat();
-        let (lower, upper) = (wide(self.lower), wide(self.upper));
+        let solves: Vec<Mutex<Option<Solve>>> =
+            (0..etas.len()).map(|i| Mutex::new(kept.get_mut(i).and_then(Option::take))).collect();
+        let take = |i: usize| solves[i].lock().unwrap_or_else(PoisonError::into_inner).take();
         // One mode and response per subject, whatever its number of chains (per chain under a
         // mixture, whose chains differ in class).
         let base: Vec<Option<Response>> = crate::par::map(modes.len(), |i| {
@@ -254,37 +257,32 @@ impl ShiftStep<'_> {
             return None;
         }
         let nb = base.len();
+        // At each draw the objective and its shifted score `∂_κ + Aᵀ∂_z`, both from the solve the
+        // transition ended on. A θ-dependent magnitude moves the variance beside the predictions,
+        // and a subject may have no gradient: these are scored on their own.
+        let direct = model.has_theta_dependent_ruv_magnitude();
         let per = crate::par::map(etas.len(), |i| {
-            let subject = &self.population.subjects[i % ns];
-            // The shifted score at the draw: ∂_κ + Aᵀ∂_η of the individual objective.
             let (this, _class) = self.of(i);
-            let sigma = &this.params.sigma.values;
-            let mut scratch = crate::pk::EventPkParams::default();
-            use crate::estimation::fixed_eta_gradient as fixed;
-            let (log, n_sig) = (self.packs_log, sigma.len());
-            let g = if model.n_kappa > 0 {
-                let occ = occasions(model, &etas[i]);
-                let eta = &etas[i][..model.n_eta];
-                #[rustfmt::skip]
-                let g = fixed::obs_nll_subject_score_iov(
-                    model, subject, theta, sigma, eta, &occ, log, &lower, &upper, nt, n_sig,
-                    &mut scratch, false, None, self.schedules[i % ns].as_ref(),
-                );
-                g.1
-            } else {
-                #[rustfmt::skip]
-                let g = fixed::obs_nll_subject_score(
-                    model, subject, theta, sigma, &etas[i], log, &lower, &upper, nt, n_sig,
-                    &mut scratch, false, None, self.schedules[i % ns].as_ref(),
-                );
-                g.1
+            let target = this.target(i % ns, theta);
+            let solve =
+                take(i).filter(|s| keeps.holds(&target, &etas[i], s) && !s.d_theta.is_empty());
+            let at = target.nll_gradient(&etas[i], solve);
+            let of_theta = match at.as_ref().filter(|_| !direct) {
+                Some(at) => at.solve.d_theta.clone(),
+                None => {
+                    let sigma = &this.params.sigma.values;
+                    fixed_eta_data_score(model, target.subject, theta, sigma, &etas[i])?.1
+                }
             };
-            let mut s = DVector::from_iterator(nk, cols.iter().map(|&t| g[t]));
+            let mut s = DVector::from_fn(nk, |c, _| chain[c] * of_theta[cols[c]]);
+            let (nll, gradient, solve) = match at {
+                Some(at) => (at.nll, Some(at.gradient), Some(at.solve)),
+                None => (target.nll(&etas[i]), None, None),
+            };
             if let Some(r) = &base[i % nb] {
-                let ge = this.target(i % ns, theta).nll_gradient(&etas[i])?.1;
-                s += r.a.tr_mul(&DVector::from_vec(ge));
+                s += r.a.tr_mul(&DVector::from_vec(gradient?));
             }
-            s.iter().all(|v| v.is_finite()).then_some(s)
+            s.iter().all(|v| v.is_finite()).then_some((nll, s, solve))
         });
         let per = per.into_iter().collect::<Option<Vec<_>>>()?;
         let chains = (etas.len() / nb) as f64;
@@ -293,7 +291,7 @@ impl ShiftStep<'_> {
         for r in base.iter().flatten() {
             gain += &r.gain * chains;
         }
-        for s in &per {
+        for (_, s, _) in &per {
             score += s;
         }
         let owned: Vec<usize> = (0..nk).filter(|&c| gain[(c, c)] > 0.0).map(|c| cols[c]).collect();
@@ -342,33 +340,36 @@ impl ShiftStep<'_> {
                 .collect();
             (y, e)
         };
-        let nll = |y: &[f64], e: &[Vec<f64>]| -> f64 {
+        // The value at a trial point, each chain's solve there kept.
+        let trial = |y: &[f64], e: &[Vec<f64>]| -> Vec<(f64, Option<Solve>)> {
             let th: Vec<f64> =
                 (0..nt).map(|t| if self.packs_log[t] { y[t].pexp() } else { y[t] }).collect();
             crate::par::map(e.len(), |i| {
                 let (this, _class) = self.of(i);
-                this.target(i % ns, &th).nll(&e[i])
+                this.target(i % ns, &th).nll_kept(&e[i])
             })
-            .into_iter()
-            .sum()
         };
         // The step stands where the shifted complete-data objective does not increase; else the
         // damping grows (Marquardt 1963). The step descends for every μ, so once γ is small the
         // test always holds and the recursion is the plain Robbins-Monro one; its zeros are the
         // same for every positive definite gain.
-        let at = nll(x, etas);
-        let (y, e) = loop {
+        let at: f64 = per.iter().map(|p| p.0).sum();
+        let (y, e, solves) = loop {
             let d = direction(*damping)?;
             let (y, e) = moved(&d);
-            if nll(&y, &e) <= at {
+            let there = trial(&y, &e);
+            if there.iter().map(|t| t.0).sum::<f64>() <= at {
                 *damping =
                     if *damping > MARQUARDT_START { *damping / MARQUARDT_FACTOR } else { 0.0 };
-                break (y, e);
+                break (y, e, there.into_iter().map(|t| t.1).collect::<Vec<_>>());
             }
             *damping = (*damping * MARQUARDT_FACTOR).max(MARQUARDT_START);
             if *damping > f64::EPSILON.recip() {
                 // Nothing left to gain at this draw.
                 *damping = 0.0;
+                for (k, (_, _, solve)) in kept.iter_mut().zip(per) {
+                    *k = solve;
+                }
                 return Some(owned);
             }
         };
@@ -379,6 +380,9 @@ impl ShiftStep<'_> {
             for (m, d) in m.iter_mut().zip((&r.a * &dk).iter()) {
                 *m += d;
             }
+        }
+        for (k, solve) in kept.iter_mut().zip(solves) {
+            *k = solve;
         }
         x.copy_from_slice(&y);
         for (old, new) in etas.iter_mut().zip(e) {
