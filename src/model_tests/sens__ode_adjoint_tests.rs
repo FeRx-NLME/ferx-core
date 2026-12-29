@@ -6911,17 +6911,31 @@ fn the_mu_fold_covers_iov_and_time_varying_covariates() {
     }
 }
 
-/// The covariance Hessian with the row sweeps composed of each call's run along its own inputs,
-/// or along the effects throughout (`off`), and the row forwards that were composed.
+/// How [`composed_cov_hessian`] runs the row sweeps.
+#[derive(Clone, Copy, PartialEq)]
+enum Sweeps {
+    /// As production chooses (`Pieces::shorter`).
+    Chosen,
+    /// Composed of each call's run along its own inputs, the shorter or not.
+    Composed,
+    /// Along the effects throughout.
+    Effects,
+}
+
+/// The covariance Hessian with the row sweeps run as `sweeps` says, and the row forwards that
+/// were composed.
 fn composed_cov_hessian(
-    m: &CompiledModel, s: &Subject, eta: &[f64], objective: Objective, off: bool,
+    m: &CompiledModel, s: &Subject, eta: &[f64], objective: Objective, sweeps: Sweeps,
 ) -> (DMatrix<f64>, usize) {
-    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{COMPOSED, PIECES_OFF};
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{
+        COMPOSED, PIECES_OFF, PIECES_ON,
+    };
     let params = moved_params(m);
     let x = pack_params(&params);
     std::thread::scope(|scope| {
         let run = || {
-            PIECES_OFF.set(off);
+            PIECES_OFF.set(sweeps == Sweeps::Effects);
+            PIECES_ON.set(sweeps == Sweeps::Composed);
             COMPOSED.set(0);
             let h = subject_adjoint_cov_hessian(m, s, &params, &x, eta, objective);
             (h.expect("in scope"), COMPOSED.get())
@@ -6935,8 +6949,8 @@ fn composed_cov_hessian(
 /// adjoints, of a run along the effects: the covariance Hessian is the same either way. Every
 /// subject has three occasions with a dose on residual drug in each; the cells cover closed
 /// forms, an ODE, a lagged and repeated dose, absorption functions, a κ outside the link scale
-/// (no fold, so θ are axes of their own) and parameters without an effect. The last column:
-/// whether the calls' own inputs are the shorter basis (`Pieces::shorter`), so that they compose.
+/// (no fold, so θ are axes of their own) and parameters without an effect. Composed throughout,
+/// also where production would not (`the_row_sweeps_take_the_shorter_basis` has the choice).
 #[test]
 fn row_sweeps_composed_of_calls_are_those_along_the_effects() {
     let saturable =
@@ -6952,40 +6966,41 @@ fn row_sweeps_composed_of_calls_are_those_along_the_effects() {
     let unfolded =
         FOLD_CF_IOV.replace("TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL) + KAPPA_CL");
     let cells = [
-        ("closed form", CF_IOV.to_string(), true),
-        ("ODE", ODE_IOV.to_string(), false),
-        ("transit", TRANSIT_IOV_GAMMA.to_string(), false),
-        ("inverse Gaussian", IG_IOV.to_string(), false),
-        ("lag and F, ODE", moving_dose(ODE_IOV), false),
-        ("lag and F, nonlinear ODE", moving_dose(&saturable), true),
+        ("closed form", CF_IOV.to_string()),
+        ("ODE", ODE_IOV.to_string()),
+        ("transit", TRANSIT_IOV_GAMMA.to_string()),
+        ("inverse Gaussian", IG_IOV.to_string()),
+        ("lag and F, ODE", moving_dose(ODE_IOV)),
+        ("lag and F, nonlinear ODE", moving_dose(&saturable)),
         (
             "lag, closed form",
             CF_IOV.replace("ka=KA)", "ka=KA, lagtime=LAG)").replace(
                 "  KA = TVKA\n",
                 "  KA = TVKA\n  LAG = 0.2 * TVKA * exp(ETA_V + KAPPA_CL)\n",
             ),
-            true,
         ),
-        ("fold", FOLD_CF_IOV.to_string(), true),
-        ("no fold", unfolded, true),
+        ("fold", FOLD_CF_IOV.to_string()),
+        ("no fold", unfolded),
     ];
     let laplace = Objective::Agq { n_agq: 1, exact: true };
     let agq = Objective::Agq { n_agq: 3, exact: true };
     let mut failed = Vec::new();
-    for (label, src, composed) in cells {
+    for (label, src) in cells {
         let m = parse_model_string(&src).unwrap();
         let s = if m.n_kappa == 1 { cf_iov_fixture(&src).1 } else { iov_subject(&m) };
         for objective in [Objective::Foce, Objective::Focei, laplace, agq] {
             let params = moved_params(&m);
             let eta = ebe_for(&m, &s, &params, 1e-10, objective != Objective::Foce);
-            let (h, runs) = composed_cov_hessian(&m, &s, eta.as_slice(), objective, false);
-            let (want, none) = composed_cov_hessian(&m, &s, eta.as_slice(), objective, true);
+            let (h, runs) =
+                composed_cov_hessian(&m, &s, eta.as_slice(), objective, Sweeps::Composed);
+            let (want, none) =
+                composed_cov_hessian(&m, &s, eta.as_slice(), objective, Sweeps::Effects);
             let gap = rel_gap(h.as_slice(), want.as_slice());
             println!("{label} {objective:?}: {runs} composed, gap {gap:.2e}");
             assert_eq!(none, 0, "{label}: the switch is the oracle's");
             let peak = want.iter().fold(0.0f64, |a, x| a.max(x.abs())); // nan-ok: `rel_gap` asserts every entry finite
             assert!(gap.is_finite() && peak > 1e-3, "{label}: {gap} on a Hessian of {peak}");
-            if gap >= 1e-10 || runs == 0 && objective == laplace && composed {
+            if gap >= 1e-10 || runs == 0 {
                 failed.push(format!("{label} {objective:?}: {runs} runs, {gap:.2e}"));
             }
         }
@@ -6993,35 +7008,63 @@ fn row_sweeps_composed_of_calls_are_those_along_the_effects() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// A part of a chunk is composed however many inputs it has: 24 effects on one parameter, whose
-/// 325 packed lanes were once too many, so that the whole plan went along all 26. The second dose
-/// is on residual drug.
-#[test]
-fn a_part_with_many_inputs_is_composed() {
-    let omegas: String = (0..26).map(|k| format!("  omega E{k} ~ 0.01\n")).collect();
-    let all: Vec<_> = (0..24).map(|k| format!("E{k}")).collect();
+/// One compartment, oral, with `n` effects on CL and one each on V and KA; the second dose is on
+/// residual drug.
+fn effects_on_cl(n: usize) -> (CompiledModel, Subject) {
+    let omegas: String = (0..n + 2).map(|k| format!("  omega E{k} ~ 0.01\n")).collect();
+    let all: Vec<_> = (0..n).map(|k| format!("E{k}")).collect();
     let src = format!(
         "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
          theta TVKA(1.0, 0.01, 10.0)\n{omegas}  sigma S ~ 0.1 (sd)\n[individual_parameters]\n  \
-         CL = TVCL * exp({})\n  V = TVV * exp(E24)\n  KA = TVKA * exp(E25)\n\
+         CL = TVCL * exp({})\n  V = TVV * exp(E{n})\n  KA = TVKA * exp(E{})\n\
          [structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
          [error_model]\n  DV ~ proportional(S)\n",
-        all.join(" + ")
+        all.join(" + "),
+        n + 1
     );
     let m = parse_model_string(&src).unwrap();
     let doses = [(0.0, 100.0), (7.0, 60.0)];
     let doses = doses.map(|(t, a)| DoseEvent::new(t, a, 1, 0.0, false, 0.0)).to_vec();
-    let eta: Vec<f64> = (0..26).map(|k| 0.02 * (k as f64).sin()).collect();
+    let eta: Vec<f64> = (0..n + 2).map(|k| 0.02 * (k as f64).sin()).collect();
     let s = subject(&m, doses, &TIMES, &eta);
-    let params = moved_params(&m);
+    (m, s)
+}
+
+/// A part of a chunk is composed however many inputs it has: 24 effects on one parameter, whose
+/// 325 packed lanes were once too many, so that the whole plan went along all 26.
+#[test]
+fn a_part_with_many_inputs_is_composed() {
+    let (m, s) = effects_on_cl(24);
     let laplace = Objective::Agq { n_agq: 1, exact: true };
-    let eta = ebe_for(&m, &s, &params, 1e-10, true);
-    let (h, runs) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, false);
-    let (want, none) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, true);
+    let eta = ebe_for(&m, &s, &moved_params(&m), 1e-10, true);
+    let (h, runs) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, Sweeps::Composed);
+    let (want, none) = composed_cov_hessian(&m, &s, eta.as_slice(), laplace, Sweeps::Effects);
     let gap = rel_gap(h.as_slice(), want.as_slice());
     println!("24 effects on a parameter: {runs} composed, gap {gap:.2e}");
     assert!(runs > 0 && none == 0, "{runs} composed, {none} by the oracle");
     assert!(gap < 1e-10, "{gap:.2e}");
+}
+
+/// The row sweeps are composed where that costs less (`Pieces::shorter`), on one closed form:
+/// with 12 and 26 effects they are, with 3 they are not. There the calls' own inputs are the fewer
+/// directions too, by a quarter of the operations, but each piece's boundary costs far more than
+/// that saves; the count without the boundary composed it.
+#[test]
+fn the_row_sweeps_take_the_shorter_basis() {
+    let laplace = Objective::Agq { n_agq: 1, exact: true };
+    for (n, objective, composed) in [
+        (1, Objective::Focei, false),
+        (1, laplace, false),
+        (10, Objective::Focei, true),
+        (24, laplace, true),
+    ] {
+        let (m, s) = effects_on_cl(n);
+        let eta = ebe_for(&m, &s, &moved_params(&m), 1e-10, true);
+        let runs = |w| composed_cov_hessian(&m, &s, eta.as_slice(), objective, w).1;
+        assert!(runs(Sweeps::Composed) > 0, "{n} effects on CL, {objective:?}: could compose");
+        let chosen = runs(Sweeps::Chosen) > 0;
+        assert_eq!(chosen, composed, "{n} effects on CL, {objective:?}");
+    }
 }
 
 /// An IOV line whose κ does not add on the link scale (`CL = TVCL·exp(η) + κ`) is not a mu
@@ -17167,11 +17210,12 @@ fn every_kind_of_row_is_contracted() {
         for n_agq in if q <= 4 { vec![1, 3] } else { vec![1] } {
             let grad = contracted_vs_layout2_gap(&m, &s, n_agq);
             let obj = Objective::Agq { n_agq, exact: true };
-            let (cov, _, n) = contracted_cov_gap(&m, &s, obj, false);
+            let (cov, _, own, n) = contracted_cov_gap(&m, &s, obj, false);
             eprintln!("{name}, n_agq {n_agq}: gradient {grad:.2e}, covariance {cov:.2e}");
             assert_eq!(n, 1, "{name} n_agq {n_agq}: the covariance basis was contracted");
             assert!(grad < 1e-13, "{name} n_agq {n_agq}: gradient {grad:.2e}");
             assert!(cov < 1e-13, "{name} n_agq {n_agq}: covariance {cov:.2e}");
+            assert!(own < 1e-12, "{name} n_agq {n_agq}: composed of its calls {own:.2e}");
         }
     }
 }
@@ -17303,11 +17347,12 @@ fn the_contraction_is_unit_free() {
             let label = format!("volume first {volume_first}, unit {unit:.0e}");
             let grad = contracted_vs_layout2_gap(&m, &s, 1);
             let obj = Objective::Agq { n_agq: 1, exact: true };
-            let (cov, _, n) = contracted_cov_gap(&m, &s, obj, false);
+            let (cov, _, own, n) = contracted_cov_gap(&m, &s, obj, false);
             eprintln!("{label}: gradient {grad:.2e}, covariance {cov:.2e}");
             assert_eq!(n, 1, "{label}: contracted");
             assert!(grad < 1e-12, "{label}: gradient {grad:.2e}");
             assert!(cov < 1e-14, "{label}: covariance {cov:.2e}");
+            assert!(own < 1e-12, "{label}: composed of its calls {own:.2e}");
         }
     }
 }
@@ -17475,7 +17520,7 @@ fn the_exact_anchor_contracts_at_every_q() {
 /// the contracted Hessian to either oracle and the contracted runs seen.
 fn contracted_cov_gap(
     model: &CompiledModel, s: &Subject, objective: Objective, struct_off: bool,
-) -> (f64, f64, usize) {
+) -> (f64, f64, f64, usize) {
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
@@ -17487,9 +17532,12 @@ fn contracted_cov_gap(
                     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
                         COV_CONTRACTED, COV_CONTRACT_OFF,
                     };
-                    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::PIECES_OFF;
+                    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{
+                        PIECES_OFF, PIECES_ON,
+                    };
                     use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
                     PIECES_OFF.with(|c| c.set(!pieces));
+                    PIECES_ON.with(|c| c.set(pieces));
                     COV_CONTRACT_OFF.with(|c| c.set(off));
                     STRUCT_OFF.with(|c| c.set(struct_off));
                     ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION
@@ -17514,10 +17562,9 @@ fn contracted_cov_gap(
     let ((h, g), n) = run(false, false, false);
     let ((h_dense, g_dense), n_dense) = run(true, false, false);
     let ((h_rpd, _), _) = run(false, true, false);
-    // And as production runs it: composed of the calls' own runs where those are the shorter.
+    // And composed of the calls' own runs, the shorter or not.
     let ((h_own, _), _) = run(false, false, true);
     let own = rel_gap(h_own.as_slice(), h_dense.as_slice());
-    assert!(own < 1e-12, "composed of its calls against the dense lanes: {own:.2e}");
     assert_eq!(n_dense, 0, "the switch keeps every curvature on the dense lanes");
     let g = g.expect("gradient");
     let g_dense = g_dense.expect("gradient");
@@ -17526,7 +17573,7 @@ fn contracted_cov_gap(
         rel_gap(h.as_slice(), h_rpd.as_slice()),
         rel_gap(&g, &g_dense),
     );
-    (a.max(c), b, n)
+    (a.max(c), b, own, n)
 }
 
 /// The contracted covariance Hessian (one contracted curvature per subject, counted) on closed
@@ -17563,10 +17610,11 @@ fn contracted_cov_hessian_matches_the_dense_q_route() {
             }
             for struct_off in [false, true] {
                 let obj = Objective::Agq { n_agq, exact: true };
-                let (dense, rpd, n) = contracted_cov_gap(m, s, obj, struct_off);
+                let (dense, rpd, own, n) = contracted_cov_gap(m, s, obj, struct_off);
                 eprintln!(
                     "contracted cov Hessian, {label}, n_agq {n_agq}, struct_off {struct_off}: \
-                     {n} contracted, vs dense {dense:.2e}, vs reverse per direction {rpd:.2e}"
+                     {n} contracted, vs dense {dense:.2e}, vs reverse per direction {rpd:.2e}, composed \
+                     of its calls {own:.2e}"
                 );
                 assert_eq!(n, 1, "{label}: the prediction basis's curvature was contracted");
                 assert!(
@@ -17576,8 +17624,10 @@ fn contracted_cov_hessian_matches_the_dense_q_route() {
                 // The reverse per direction runs every plan along the directions and the recorded
                 // quadrature: on the ODE AGQ fixture it sits 8.4e-10 from the dense route too
                 // (an ODE solve at other lanes), so it bounds only the one-node cases tightly.
+                // Composed of its calls it is as far there, 5.7e-10; elsewhere at most 1.1e-13.
                 let bound = if n_agq == 1 { 1e-12 } else { 1e-8 };
                 assert!(rpd < bound, "{label} n_agq {n_agq} struct_off {struct_off}: {rpd:.2e}");
+                assert!(own < bound, "{label} n_agq {n_agq} struct_off {struct_off}: {own:.2e}");
             }
         }
     }
@@ -17825,7 +17875,7 @@ fn the_mode_response_reverses_q_free_seeds_at_the_first_order_prefix() {
 /// route's, and the whole Hessian's block, with the calls composed and along the effects.
 #[test]
 fn a_small_cov_block_is_the_whole_ones() {
-    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::PIECES_OFF;
+    use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{PIECES_OFF, PIECES_ON};
     use ferx_model::sens::ode_provider::adjoint::hessian::basis::{
         COV_CONTRACTED, COV_CONTRACT_OFF,
     };
@@ -17841,6 +17891,7 @@ fn a_small_cov_block_is_the_whole_ones() {
                 .stack_size(crate::FIT_RAYON_STACK_SIZE)
                 .spawn_scoped(scope, || {
                     PIECES_OFF.set(!composed);
+                    PIECES_ON.set(composed);
                     COV_CONTRACT_OFF.with(|c| c.set(off));
                     let pt = PackedPoint::new(&params, &x).expect("packed point");
                     let h = subject_adjoint_cov_block_at(&m, &s, &pt, eta.as_slice(), obj, axes)

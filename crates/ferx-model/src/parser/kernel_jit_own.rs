@@ -48,14 +48,22 @@ pub(super) struct Pieces {
     work: Vec<(usize, usize)>,
 }
 
+/// What a piece costs besides its operations, in operations on a lane: its own forward and reverse
+/// set up, and the chain rule at its boundary. From instruction counts of covariance steps: a piece
+/// of a few operations costs some 25,000 a subject; an operation on a lane 18 a subject and about
+/// 1,000 once, to compile. With the compiling shared by 30 subjects that is `25000 / (18 + 33)`.
+/// More subjects would make it larger (1,400 at most), fewer smaller.
+const BOUNDARY: usize = 500;
+
 impl Pieces {
     /// Whether the pieces' own directions are the shorter basis for `n` effects: a sweep computes
     /// every operation on every lane, once for the values and once per seed, and there are as
     /// many seeds as directions (at least: the axes are the effects and what no effect carries).
+    /// Composed, each piece costs its [`BOUNDARY`] too: a small closed form goes along its effects.
     fn shorter(&self, n: usize, second: bool) -> bool {
         let lanes = |d: usize| 1 + d + if second { d * (d + 1) / 2 } else { 0 };
         let all = |d: usize| lanes(d) * (1 + d);
-        let own: usize = self.work.iter().map(|&(w, d)| w * all(d)).sum();
+        let own: usize = self.work.iter().map(|&(w, d)| w * all(d) + BOUNDARY).sum();
         own <= self.work.iter().map(|&(w, _)| w * all(n)).sum()
     }
 }
@@ -689,7 +697,12 @@ impl Plan {
         if n == 0 || (layout != packed && layout != (Layout { m: 0, ..packed })) {
             return None;
         }
-        self.pieces.get_or_init(|| self.in_pieces()).as_ref().filter(|p| p.shorter(n, layout.m > 0))
+        let pieces = self.pieces.get_or_init(|| self.in_pieces()).as_ref();
+        #[cfg(any(test, feature = "test-support"))]
+        if PIECES_ON.with(std::cell::Cell::get) {
+            return pieces;
+        }
+        pieces.filter(|p| p.shorter(n, layout.m > 0))
     }
 
     fn in_pieces(&self) -> Option<Pieces> {
@@ -834,6 +847,8 @@ impl Plan {
 thread_local! {
     /// Test switch: the row sweeps along the effects, the composed ones' oracle.
     pub static PIECES_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test switch: the row sweeps composed wherever the calls have pieces, the shorter or not.
+    pub static PIECES_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Row forwards this thread composed.
     pub static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
