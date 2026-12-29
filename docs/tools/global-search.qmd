@@ -282,7 +282,7 @@ retries, the same thread plan and `[odes]` cost tiers. Two consequences:
   carries is **re-scored** under this run's criterion and gate rather than
   fitted again. The directories are read recursively (a tool's whole run
   directory is one entry) and never written or locked; what makes a fit
-  reusable is the same dataset, start count and fit settings, and a
+  reusable is the same ferx version, dataset, start count and fit settings, and a
   directory that fails that test is skipped with a warning naming why. A
   reused fit is journalled as the run's own, so the other directory need
   not outlive it. The stepwise tools take the same `[run] reuse_from`, so

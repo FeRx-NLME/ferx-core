@@ -3067,6 +3067,37 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
     }
 }
 
+/// Steady-state pulses that overlap more than `PULSES_INDIVIDUAL` times: 21 with `D1 = 5` h every
+/// 0.25 h. One entry then carries the count, and every derivative with it.
+#[test]
+fn many_overlapping_steady_state_pulses_match_reconverged_fd() {
+    for case in ["D1", "R1"] {
+        let (jac, grad) = ss_window_gaps(case, false, false, false, false, true, 0.25);
+        assert!(jac < 2e-9, "{case}: ∂f/∂η {jac:.2e}");
+        assert!(grad < 1e-7, "{case}: gradient {grad:.2e}");
+    }
+}
+
+/// A search that drives a modeled rate toward 0 makes the infusion outlast its interval any
+/// number of times over. A recording that listed every running pulse held an addition for each in
+/// every segment: 83,333 pulses took 1.2 GB for one subject, and a fit used all memory.
+#[test]
+fn a_recording_does_not_grow_with_the_overlapping_steady_state_pulses() {
+    let m = ss_window_model("D1", false, false, false, false);
+    let s = ss_window_subject(&m, "D1", true, 12.0);
+    let d1 = m.theta_names.iter().position(|n| n == "TVD1").expect("the duration");
+    // Hours of infusion every 12 h: all but two of the pulses end after the last sample.
+    let size = |hours: f64| {
+        let mut theta = m.default_params.theta.clone();
+        theta[d1] = hours;
+        let run = plan_forward(&m, &s, None, &theta, &probe_eta(m.n_eta), terms::layout1(m.n_eta));
+        run.expect("the subject records and serves").0.n_insts()
+    };
+    let (few, many) = (size(2_400.0), size(240_000.0));
+    // 2094 and 2490: the search for the ends in reach takes a step more per doubling.
+    assert!(many < 2 * few, "{few} instructions at 200 pulses, {many} at 20000");
+}
+
 /// The same windows on the closed-form event walk, with and without `SS=1`. A recording
 /// keeps the walk's break order, which the moving window ends decide as much as a lagged
 /// arrival does: before every adjacent pair of breaks was guarded, a plan recorded with the
@@ -4442,8 +4473,7 @@ fn one_sided_jacobian(
 /// two coincident breaks reads them as a single break does (arrivals landed, ends still
 /// contributing). `∂f/∂η` against the one-sided second-order difference of the production
 /// predictor, which is how the kinked cells are read. Mutations, each failing this test:
-/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g` (the covariate-change
-/// cells); `obs_group_reading` returning the state unflowed (the sample cells).
+/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g`.
 #[test]
 fn breaks_on_a_fixed_record_are_served_and_match_one_sided_fd() {
     for ode in [false, true] {
@@ -7050,5 +7080,279 @@ fn an_unread_state_leaves_every_adjoint_bit_for_bit() {
         // Where the right-hand side switches, every state is taken for read.
         let less = unread && !["area", "switch"].contains(&p.label);
         assert_eq!(kept < whole, less, "{}: kept {kept} of {whole}", p.label);
+    }
+}
+
+// ---- breaks that nearly share an instant (#3764) -----------------------------------------
+
+/// The model of the near-tie cells: `pk one_cpt_iv` or its ODE twin with an estimated infusion
+/// rate `R1`, lag `ALAG1` and bioavailability `F1`, each with an η where it is estimated
+/// (`ETA_CL`, then these in this order). `WT` scales the clearance and differs between records, so
+/// that every closed-form cell takes the event walk: with constant covariates a lagged bolus is
+/// superposed.
+fn near_tie_model(ode: bool, rate: bool, lag: bool, f: bool) -> CompiledModel {
+    let mut theta = String::from("  theta TVCL(3.0, 0.01, 100)\n  theta TVV(30, 0.1, 1000)\n");
+    let mut omega = String::from("  omega ETA_CL ~ 0.1\n");
+    let mut indiv = String::from("  CL = TVCL*(WT/70)*exp(ETA_CL)\n  V = TVV\n");
+    for (on, name, start) in [(rate, "R1", 3.0), (lag, "ALAG1", 0.5), (f, "F1", 1.0)] {
+        if on {
+            theta += &format!("  theta TV{name}({start}, 0.001, 1000)\n");
+            omega += &format!("  omega ETA_{name} ~ 0.1\n");
+            indiv += &format!("  {name} = TV{name}*exp(ETA_{name})\n");
+        }
+    }
+    let structure = if ode {
+        "  ode(states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n[scaling]\n  y = central / V\n"
+    } else {
+        "  pk one_cpt_iv(cl=CL, v=V)\n"
+    };
+    let src = format!(
+        "[parameters]\n{theta}{omega}  sigma PROP ~ 0.15 (sd)\n[individual_parameters]\n{indiv}\
+         [structural_model]\n{structure}[covariates]\n  WT continuous\n[error_model]\n  DV ~ proportional(PROP)\n"
+    );
+    tight(parse_model_string(&src).unwrap())
+}
+
+/// A pair of breaks close to each other at the η a plan is recorded at, and apart at the η it
+/// then meets.
+struct NearTie {
+    label: &'static str,
+    /// Which of `R1`, `ALAG1`, `F1` the model estimates.
+    estimates: [bool; 3],
+    doses: Vec<DoseEvent>,
+    obs: Vec<f64>,
+    /// A covariate-change record (`EVID=2`).
+    record: Option<f64>,
+    /// The values of `R1`, `ALAG1` or `F1` (the one that moves) at the two points.
+    recorded: f64,
+    met: f64,
+    /// Whether the two points have the same order of breaks, so that the recorded plan serves
+    /// the second one; it must decline it otherwise.
+    same_order: bool,
+}
+
+fn near_tie_cells() -> Vec<NearTie> {
+    let ss = || vec![DoseEvent::modeled(0.0, 100.0, 1, true, 12.0, RateMode::ModeledRate)];
+    let obs = || vec![0.5, 1.0, 2.0, 4.0, 6.0, 9.0, 11.9];
+    let rate = |label, d0: f64, d1: f64, same_order| NearTie {
+        label,
+        estimates: [true, false, false],
+        doses: ss(),
+        obs: obs(),
+        record: None,
+        recorded: 100.0 / d0,
+        met: 100.0 / d1,
+        same_order,
+    };
+    let bolus = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    // `0 + 2` h, then drug left for the later samples.
+    let window = || vec![DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)];
+    // A lag `1e-10` h below or above 0.5 h, then 0.25 h further that way; `at` is sampled.
+    let lag = |label, doses, side: i32, at: f64| NearTie {
+        label,
+        estimates: [false, true, false],
+        doses,
+        obs: vec![1.0, at, at + 0.8, 8.0],
+        record: None,
+        recorded: 0.5 + 1e-10 * f64::from(side),
+        met: 0.5 + 0.25 * f64::from(side),
+        same_order: true,
+    };
+    vec![
+        // A 33 h steady-state window every 12 h: earlier pulses stop at 21 h and at 9 h.
+        rate("a pulse ends just before a sample", 33.0 - 1e-10, 32.5, true),
+        rate("a pulse ends before a sample, then just before it", 32.5, 33.0 - 1e-10, true),
+        rate("a pulse ends just after a sample", 33.0 + 1e-10, 33.5, true),
+        rate("a pulse ends just before a sample, then after it", 33.0 - 1e-10, 33.5, false),
+        rate("a pulse ends just after the dose", 24.0 + 1e-10, 24.4, true),
+        rate("a pulse ends after the dose, then just after it", 24.4, 24.0 + 1e-10, true),
+        // The pulse still running at the last sample (11.9 h) stops at 11.95 h, then at 11 h.
+        rate("a pulse ends past the last sample, then before it", 23.95, 23.0, false),
+        // The pulse's end and a fixed bolus: with no lag the bolus is a break of its own.
+        NearTie {
+            doses: ss().into_iter().chain([bolus(9.0)]).collect(),
+            obs: vec![1.0, 4.0, 8.0, 10.0, 11.9],
+            ..rate("a pulse ends just before a bolus", 33.0 - 1e-10, 32.5, true)
+        },
+        NearTie {
+            doses: ss().into_iter().chain([bolus(9.0)]).collect(),
+            obs: vec![1.0, 4.0, 8.0, 10.0, 11.9],
+            ..rate("a pulse ends just after a bolus", 33.0 + 1e-10, 33.5, true)
+        },
+        lag("a lagged bolus arrives just before a sample", vec![bolus(0.0), bolus(5.0)], -1, 5.5),
+        lag("a lagged bolus arrives just after a sample", vec![bolus(0.0), bolus(5.0)], 1, 5.5),
+        lag("a lagged window ends just before a sample", window(), -1, 2.5),
+        lag("a lagged window ends just after a sample", window(), 1, 2.5),
+        NearTie {
+            record: Some(2.5),
+            ..lag("a lagged window ends just before a covariate change", window(), -1, 2.2)
+        },
+        NearTie {
+            record: Some(2.5),
+            ..lag("a lagged window ends just after a covariate change", window(), 1, 2.2)
+        },
+        NearTie {
+            record: Some(5.5),
+            ..lag(
+                "a lagged bolus arrives just before a covariate change",
+                vec![bolus(0.0), bolus(5.0)],
+                -1,
+                5.2,
+            )
+        },
+        NearTie {
+            record: Some(5.5),
+            ..lag(
+                "a lagged bolus arrives just after a covariate change",
+                vec![bolus(0.0), bolus(5.0)],
+                1,
+                5.2,
+            )
+        },
+        // The arrival, a sample and a steady-state record all within 1e-12 h: the arriving dose
+        // is not yet reset at its own time.
+        NearTie {
+            label: "a lagged bolus arrives just before a sample and a steady-state record",
+            estimates: [false, true, false],
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(5.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(8.0, 100.0, 1, 0.0, true, 12.0),
+            ],
+            obs: vec![4.0, 8.0 - 3e-13, 9.0, 14.0],
+            record: None,
+            recorded: 3.0 - 6e-13,
+            met: 2.5,
+            same_order: true,
+        },
+        // `20.7 + 0.9` lies one rounding step before 21.6: the window's end and the next
+        // arrival, a tie on paper. `F1` moves the end away from the arrival.
+        NearTie {
+            label: "a window end one rounding step before the next arrival",
+            estimates: [false, true, true],
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(20.7, 90.0, 1, 100.0, false, 0.0),
+                DoseEvent::new(21.6, 90.0, 1, 100.0, false, 0.0),
+            ],
+            obs: vec![10.0, 21.4, 22.7, 24.7, 28.7],
+            record: None,
+            recorded: 1.0,
+            met: 0.8,
+            same_order: true,
+        },
+    ]
+}
+
+/// A plan recorded where two breaks nearly share an instant is right wherever its guards hold,
+/// and the plain prediction is the reference (#3764). The walk used to take breaks within
+/// `1e-9` h for one instant and to guard only their order, so a plan recorded with a pulse's
+/// end `1e-10` h before a sample served every earlier end without the time in between: 14 % off
+/// at 11.9 h. Each cell records at one η and meets the other: the plan serves it where the order
+/// of the breaks is the same and declines it where it is not, and values and `∂f/∂η` of whatever
+/// serves match the plain prediction and its difference at the second point. The ODE
+/// twin's walk guards its own tolerances, so there only the values and derivatives are checked.
+///
+/// Mutations, each failing this test: a `1e-9` h tolerance back in
+/// `compute_propagation_bounds`' merge, in `propagate_bounds_g`'s break positions, its left edge,
+/// its record edges, or its two groupings of coincident breaks together (either one alone
+/// changes nothing); `active_rates_g` deciding at the midpoint (the rounding-step
+/// cell); the reach of `ResetGate::at_segment_indexed` back to `EVENT_MATCH_TOL` (the
+/// steady-state record cell); the first pulse end past the last event left out of the guards
+/// (the last-sample cell).
+#[test]
+fn a_plan_recorded_at_a_near_tie_is_right_where_it_serves() {
+    for ode in [false, true] {
+        for c in near_tie_cells() {
+            let label = format!("{} / {}", if ode { "ODE" } else { "closed form" }, c.label);
+            let [rate, lag, f] = c.estimates;
+            let m = near_tie_model(ode, rate, lag, f);
+            let theta = m.default_params.theta.clone();
+            // The moving parameter is the last one estimated, its θ and η with it.
+            let eta_at = |v: f64| {
+                let mut eta = vec![0.0; m.n_eta];
+                eta[m.n_eta - 1] = (v / theta[theta.len() - 1]).ln();
+                eta
+            };
+            let (recorded, met) = (eta_at(c.recorded), eta_at(c.met));
+            let mut s = subject_shell(c.doses.clone(), &c.obs);
+            let wt = |v: f64| HashMap::from([("WT".to_string(), v)]);
+            s.covariates = wt(70.0);
+            s.dose_covariates = vec![wt(70.0); s.doses.len()];
+            s.obs_covariates = (0..c.obs.len()).map(|j| wt(70.0 + 5.0 * j as f64)).collect();
+            if let Some(t) = c.record {
+                s.pk_only_times = vec![t];
+                s.pk_only_raw_times = vec![t];
+                s.pk_only_covariates = vec![wt(140.0)];
+                s.pk_only_occasions = vec![1];
+            }
+            let layout = terms::layout1(m.n_eta);
+            let lanes = layout.lanes();
+            let plain = |eta: &[f64]| crate::pk::compute_predictions_with_tv(&m, &s, &theta, eta);
+            let worst_value = |du: &[f64], eta: &[f64]| {
+                let want = plain(eta);
+                let mut worst = 0.0f64;
+                for (j, w) in want.iter().enumerate() {
+                    let got = du[j * lanes];
+                    assert!(got.is_finite() && w.is_finite(), "{label}: {got} vs {w}");
+                    worst = worst.max((got - w).abs() / w.abs().max(1e-3));
+                }
+                worst
+            };
+
+            let (plan, du, _) = plan_forward(&m, &s, None, &theta, &recorded, layout)
+                .unwrap_or_else(|| panic!("{label}: no plan at the recorded point"));
+            let at_recorded = worst_value(&du, &recorded);
+            // The plan itself at the second point, not one recorded there.
+            if !ode {
+                let mut u = vec![0.0; m.n_eta * lanes];
+                let mut p = vec![0.0; theta.len() * lanes];
+                for k in 0..m.n_eta {
+                    u[k * lanes] = met[k];
+                    u[k * lanes + 1 + k] = 1.0;
+                }
+                for (j, &v) in theta.iter().enumerate() {
+                    p[j * lanes] = v;
+                }
+                let own = serve_forward(&plan, layout, &u, &p, c.obs.len());
+                assert_eq!(own.is_some(), c.same_order, "{label}: the recorded plan serves");
+            }
+            let (_, du, _) = plan_forward(&m, &s, None, &theta, &met, layout)
+                .unwrap_or_else(|| panic!("{label}: no plan at the second point"));
+            let at_met = worst_value(&du, &met);
+            // At a near tie the central difference would cross it: the second-order difference
+            // toward the recorded point, whose breaks have the same order.
+            let near_met = rate && [33.0, 24.0].iter().any(|d| (100.0 / c.met - d).abs() < 1e-6);
+            let h = 1e-6;
+            let fd = if near_met {
+                let toward = recorded[m.n_eta - 1] - met[m.n_eta - 1];
+                one_sided_jacobian(&m, &s, &theta, &met, toward.signum())
+            } else {
+                DMatrix::from_fn(c.obs.len(), m.n_eta, |j, k| {
+                    let at = |d: f64| {
+                        let mut e = met.clone();
+                        e[k] += d;
+                        plain(&e)[j]
+                    };
+                    (at(h) - at(-h)) / (2.0 * h)
+                })
+            };
+            let mut jac = 0.0f64;
+            for j in 0..c.obs.len() {
+                for k in 0..m.n_eta {
+                    let (got, fd) = (du[j * lanes + 1 + k], fd[(j, k)]);
+                    assert!(got.is_finite() && fd.is_finite(), "{label}: {got} vs {fd}");
+                    jac = jac.max((got - fd).abs() / (1.0 + fd.abs()));
+                }
+            }
+            eprintln!("{label}: values {at_recorded:.1e} {at_met:.1e}, dF/dEta vs FD {jac:.1e}");
+            // Measured (macOS): values equal to the bit in the closed form, <= 3.0e-14 in the ODE;
+            // derivatives <= 1.1e-9, and 9.6e-8 at a near tie (the difference's own error).
+            let value_tol = if ode { 1e-11 } else { 1e-14 };
+            let jac_tol = if near_met { 1e-6 } else { 1e-8 };
+            assert!(at_recorded < value_tol, "{label}: at the recorded point {at_recorded:.2e}");
+            assert!(at_met < value_tol, "{label}: at the second point {at_met:.2e}");
+            assert!(jac < jac_tol, "{label}: dF/dEta vs FD {jac:.2e}");
+        }
     }
 }

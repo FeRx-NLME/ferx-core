@@ -762,6 +762,7 @@ fn exact_cert<'a>(
         precond: None,
         stop_precond: None,
         stall_at: &never_stall,
+        may_kink: true,
         n,
         max_iter,
         tol,

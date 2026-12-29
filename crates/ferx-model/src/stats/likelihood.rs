@@ -869,6 +869,42 @@ pub fn population_variance_preds_iov(
     ))
 }
 
+/// Whether a row has no residual variance because the prediction `f0` it is held at is missing.
+/// FOCE's `R⁰` reads `f(η = 0)` ([`population_variance_preds`] and its IOV twin), and that solve
+/// can stop early where the one at `η̂` finishes. The variance is then undefined, not invalid:
+/// `guard_variance` would score the row at `MIN_VARIANCE` and the EBE search would fit it
+/// exactly. The subject has no objective at this θ, as where its individual solve stops.
+///
+/// A row whose variance does not read the prediction (an additive endpoint beside a
+/// proportional one) is not missing, nor is a FREM covariate row or a row of a non-Gaussian
+/// endpoint, neither of which is scored with `R⁰`.
+pub fn variance_preds_missing(
+    model: &CompiledModel, subject: &Subject, f0: Option<&[f64]>,
+) -> bool {
+    let Some(f0) = f0.filter(|f0| f0.iter().any(|f| f.is_nan())) else {
+        return false;
+    };
+    let keys = model.error_spec.obs_keys(subject);
+    // Read for whether the variance is a number at all, which no σ changes.
+    let sigma = &model.default_params.sigma.values;
+    f0.iter().enumerate().any(|(j, &f)| {
+        #[cfg(feature = "survival")]
+        if subject.obs_cmts.get(j).is_some_and(|c| model.endpoints.contains_key(c)) {
+            return false;
+        }
+        f.is_nan()
+            && subject.fremtype.get(j).is_none_or(|&ft| ft == 0)
+            && (model.ruv_magnitude.as_ref().is_some_and(|m| m.key_reads_prediction(keys[j]))
+                || model.error_spec.variance_at_raw(keys[j], f, sigma).is_nan())
+    })
+}
+
+/// The objective of a subject [`variance_preds_missing`] holds for, recorded into `parts`.
+fn undefined_variance_nll(parts: &mut PartSink<'_>) -> f64 {
+    note(parts, "residual variance at the population prediction (η = 0)", f64::NAN);
+    SUBJECT_SENTINEL_NLL
+}
+
 /// Whether value-only predictions may come from the compiled plan
 /// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
 /// cheaper ([`plan_value_bit_equal`]).
@@ -1766,6 +1802,18 @@ pub fn foce_subject_nll_cov_split(
     let frem_r_override =
         build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
 
+    // Without interaction every form below is evaluated at the mode of the search that holds
+    // the variance at `f(η = 0)` ([`population_variance_preds`]), the conditional ones beside an
+    // event or under a density too. Where that is missing there was no search and no mode.
+    let pop_preds = if interaction {
+        None
+    } else {
+        population_variance_preds(model, subject, theta, eta_hat.len())
+    };
+    if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+        return undefined_variance_nll(&mut parts);
+    }
+
     // TTE Laplace correction: add the TTE data term's η-Hessian (exact with a dual
     // program, else FD, #2437) to hrh so log|H̃| holds both curvatures. Pure-TTE subjects
     // get hrh entirely from it.
@@ -1899,7 +1947,6 @@ pub fn foce_subject_nll_cov_split(
         // FOCE: R at the population prediction f(η=0) (NONMEM no-interaction), not the
         // linearized f0, which can extrapolate to ≤ 0 and collapse R. Skipped for additive
         // error, where both give the same R.
-        let pop_preds = population_variance_preds(model, subject, theta, eta_hat.len());
         foce_subject_nll_standard_split(
             subject,
             &ipreds,
@@ -3378,6 +3425,15 @@ pub fn foce_subject_nll_iov_linearized_split(
         note(&mut parts, "IOV + FREM refusal", IOV_FREM_REFUSAL_NLL);
         return IOV_FREM_REFUSAL_NLL;
     }
+    // As in `foce_subject_nll_cov_split`: no mode without the prediction the search holds `R` at.
+    let pop_preds = if interaction {
+        None
+    } else {
+        population_variance_preds_iov(model, subject, theta, n_eta, n_iov, k_occ)
+    };
+    if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+        return undefined_variance_nll(&mut parts);
+    }
     // A density group's correction at b̂ (#1716). The stacked `Σ_b = Ω_BSV ⊕ Ω_IOV…` puts
     // the BSV block first, and a density reads BSV η only, so its inverse's BSV block is
     // `Ω_BSV⁻¹`.
@@ -3508,7 +3564,6 @@ pub fn foce_subject_nll_iov_linearized_split(
     } else {
         // FOCE: R at f(η=0, κ=0), matching the non-IOV marginal so Ω_iov→0 reduces exactly.
         // Additive error keeps f0 (bit-identical). `kappas` has one vector per occasion.
-        let pop_preds = population_variance_preds_iov(model, subject, theta, n_eta, n_iov, k_occ);
         foce_subject_nll_standard_split(
             subject,
             &ipreds,

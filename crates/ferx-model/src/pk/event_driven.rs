@@ -161,7 +161,7 @@ pub struct EventSchedule {
     pub dose_lagtimes: Vec<f64>,
     /// Per interval `i`, the active infusion rate per channel of each sub-interval
     /// of `bounds_per_interval[i]` (parallel to its `windows(2)`), as
-    /// [`active_rates_g`] computes it at that sub-interval's midpoint under the
+    /// [`active_rates_g`] computes it over that sub-interval under the
     /// reset floor the walk has at that point (#1477). Built from the `doses` this
     /// schedule was built from — see `rates_dose_key`.
     pub(crate) rates_per_interval: Vec<Vec<[f64; 4]>>,
@@ -331,8 +331,7 @@ impl EventSchedule {
                             &[],
                             pk_model.topology(),
                             reset_floor,
-                            0.5 * (w[0] + w[1]),
-                            false,
+                            (w[0], w[1]),
                             &dose_index,
                         )
                         .map(|r| r.unwrap_or(0.0))
@@ -387,20 +386,23 @@ pub fn is_record(k: EventKind) -> bool {
 /// #2754): every `rate > 0 && duration > 0` dose's lagged window start and end, plus —
 /// for a seeded SS dose (#1121) — the previous cycle's residual infusion end
 /// `residual_end`, which is a sub-interval boundary just like the dose's own window
-/// edges: `propagate_with_bounds` decides the rate from each sub-interval's midpoint, so
-/// an unsplit interval straddling `residual_end` would take the rate for all of it or
-/// none. The index was built from the `F`-reshaped `eff_doses`, so `f_bio = 1` there.
+/// edges: `active_rates_g` gives each sub-interval one set of rates, so an unsplit
+/// interval straddling `residual_end` would take the rate for all of it or none. The index
+/// was built from the `F`-reshaped `eff_doses`, so `f_bio = 1` there.
 /// The scan this replaced pushed the same values in dose order; the total-order sort
 /// below makes the result independent of push order, so it is the same `Vec`.
+///
+/// Only equal times are merged: a recorded walk guards the order of its breaks, and a tolerance
+/// here would be a decision no guard holds (#3764, `sens::propagate::collect_breaks`).
 pub fn compute_propagation_bounds(
     t_from: f64, t_to: f64, index: &crate::dosing::DoseIndex,
 ) -> Vec<f64> {
-    let inner = index.breaks_within(t_from + 1e-15, t_to - 1e-15);
+    let inner = index.breaks_within(t_from, t_to);
     let mut bounds: Vec<f64> = Vec::with_capacity(2 + inner.len());
     bounds.extend([t_from, t_to]);
     bounds.extend_from_slice(&inner);
     bounds.sort_by(|a, b| a.total_cmp(b));
-    bounds.dedup_by(|a, b| (*a - *b).abs() < 1e-15);
+    bounds.dedup();
     bounds
 }
 
@@ -2819,8 +2821,8 @@ pub mod tests {
         assert_eq!(schedule.bounds_per_interval.len(), 2);
         let bounds = &schedule.bounds_per_interval[1];
         // Bounds must include the interval endpoints AND the infusion stop.
-        // (Infusion start at t=0 is exactly at t_from, so the > t_from + eps
-        // guard inside compute_propagation_bounds keeps it out — that's
+        // (Infusion start at t=0 is exactly at t_from, and
+        // compute_propagation_bounds takes the breaks strictly inside — that's
         // fine because the start point is already implicit at t_from.)
         assert!(bounds.contains(&0.0));
         assert!(bounds.contains(&10.0));

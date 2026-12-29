@@ -2,8 +2,8 @@
 //! form, where the end-to-end fixture (`tests/inner_kink_nonsmooth.rs`) has none.
 
 use super::kink::{
-    everywhere, kick_restarts, kicks_allowed, kink_escape_allowed, min_norm_hull, stall_escape,
-    Stall, STALL_GNORM,
+    everywhere, kick_restarts, kicks_allowed, kink_escape_allowed, kink_minimum, may_kink,
+    min_norm_hull, stall_escape, Stall, STALL_GNORM,
 };
 use crate::types::InnerKick;
 
@@ -270,4 +270,296 @@ fn an_unflagged_model_runs_no_kick_by_default() {
         v
     };
     assert_eq!(kicked(InnerKick::Always), all, "`true` kicks every subject, on both sites");
+}
+
+/// [`kink_minimum`] from a search's end just off the kink (4e-3, where a Nelder–Mead stopped in
+/// #3774, further than the gradients are sampled) and off the valley's minimum: it reaches the
+/// minimum `(0, 3)`. A search that stopped short on a smooth objective is refused, on a slope
+/// with no minimum and in a curved valley; so are a smooth mode and a saddle, where the
+/// gradients cancel without a jump, a kink whose slope keeps its sign, and an objective that is
+/// not finite. Starts 1.1e-6 to 1e-5 off the kink are inside the gradient samples but not on it.
+/// Mutations: no halving onto the kink, or no step along it -> the first loop; no look at the
+/// neighbours in `onto_kink` -> `no change of sign`; no test of the jump -> `a smooth mode`.
+#[test]
+fn a_minimum_on_a_kink_is_found_and_a_smooth_search_that_stopped_short_is_not() {
+    for from in
+        [[4e-3, 3.05], [-4e-3, 2.9], [1e-9, 3.0], [1.1e-6, 3.0], [-8e-6, 3.0], [9.9e-6, 3.05]]
+    {
+        let taken = std::cell::Cell::new(0);
+        let counted = |p: &[f64]| {
+            taken.set(taken.get() + 1);
+            valley_grad(p)
+        };
+        let at = kink_minimum(&valley, &counted, &from).expect("a minimum on the kink");
+        eprintln!("{} gradients", taken.get());
+        // The most measured is 189; back on the kink only at the end, the walk crept.
+        assert!(taken.get() < 400, "from {from:?}: {} gradients", taken.get());
+        let gap = [at[0].abs(), (at[1] - 3.0).abs()];
+        eprintln!("from {from:?}: {gap:?}");
+        // The objective is flat to 1e-7 there: 1e-8 across the valley, 4e-4 along it.
+        assert!(gap[0] < 1e-7 && gap[1] < 1e-3, "from {from:?}: {at:?}");
+    }
+    let slope = |p: &[f64]| p[0] + 0.5 * p[1] * p[1];
+    assert!(kink_minimum(&slope, &|p| vec![1.0, p[1]], &[0.0, 0.5]).is_none(), "a slope");
+    let bend = |p: &[f64]| 100.0 * (p[1] - p[0] * p[0]).powi(2) + (1.0 - p[0]).powi(2);
+    let bend_grad = |p: &[f64]| {
+        let d = p[1] - p[0] * p[0];
+        vec![-400.0 * p[0] * d - 2.0 * (1.0 - p[0]), 200.0 * d]
+    };
+    assert!(kink_minimum(&bend, &bend_grad, &[-1.0, 1.0]).is_none(), "a curved valley");
+    let bowl = |p: &[f64]| 50.0 * p[0] * p[0] + p[1] * p[1];
+    let bowl_grad = |p: &[f64]| vec![100.0 * p[0], 2.0 * p[1]];
+    assert!(kink_minimum(&bowl, &bowl_grad, &[1e-6, 0.0]).is_none(), "a smooth mode");
+    let saddle = |p: &[f64]| p[0] * p[0] - p[1] * p[1];
+    let saddle_grad = |p: &[f64]| vec![2.0 * p[0], -2.0 * p[1]];
+    assert!(kink_minimum(&saddle, &saddle_grad, &[1e-8, 1e-8]).is_none(), "a saddle");
+    let steeper = |p: &[f64]| if p[0] > 0.0 { 3.0 * p[0] } else { p[0] };
+    let steeper_grad = |p: &[f64]| vec![if p[0] > 0.0 { 3.0 } else { 1.0 }, 0.0];
+    assert!(kink_minimum(&steeper, &steeper_grad, &[0.0, 0.5]).is_none(), "no change of sign");
+    let nan = |_: &[f64]| f64::NAN;
+    assert!(kink_minimum(&nan, &valley_grad, &[1e-9, 3.0]).is_none(), "no objective");
+}
+
+/// Where the gradients cancel across a kink but the objective is lower beside it, the point is no
+/// minimum: a ridge, a saddle on a kink, and the edge of a drop.
+/// Mutation: no look at the neighbours in `onto_kink` -> all three accepted.
+#[test]
+fn a_ridge_a_saddle_on_a_kink_and_the_edge_of_a_drop_are_no_minimum() {
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    let ridge = |p: &[f64]| -3.0 * p[0].abs();
+    assert!(kink_minimum(&ridge, &|p| vec![-3.0 * sign(p[0])], &[0.0]).is_none(), "a ridge");
+    let saddle = |p: &[f64]| 10.0 * p[0].abs() - 3.0 * p[1].abs();
+    let saddle_grad = |p: &[f64]| vec![10.0 * sign(p[0]), -3.0 * sign(p[1])];
+    assert!(kink_minimum(&saddle, &saddle_grad, &[0.0, 0.0]).is_none(), "a saddle on a kink");
+    let drop = |p: &[f64]| valley(p) - if p[1] > 3.0 + 5e-7 { 5.0 } else { 0.0 };
+    assert!(kink_minimum(&drop, &valley_grad, &[0.0, 3.0]).is_none(), "the edge of a drop");
+}
+
+/// On a kink that is not parallel to an axis (a duration that reads two etas, or an occasion
+/// effect on it) every step along an axis climbs both sides, so only the walk sees the slope left
+/// along the kink; and at a large objective the look at the neighbours misses it on any kink.
+/// Both must still end at the minimum. On a sharply curved kink the walk runs out of steps: refused.
+/// Worst measured 1.9e-5 across and along the slanted kink, 4.8e-4 along the other at 500.
+/// Mutation: accept a point before the walk is asked -> each assertion.
+#[test]
+fn a_slope_left_along_a_kink_is_followed_or_refused() {
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    let slanted = |p: &[f64]| 10.0 * (p[0] + p[1]).abs() + 0.25 * (p[0] - p[1] - 6.0).powi(2);
+    let slanted_grad = |p: &[f64]| {
+        let (s, d) = (10.0 * sign(p[0] + p[1]), 0.5 * (p[0] - p[1] - 6.0));
+        vec![s + d, s - d]
+    };
+    for from in [[2.0, -2.0], [2.004, -2.0], [0.0, 0.0], [2.9, -2.9]] {
+        let at = kink_minimum(&slanted, &slanted_grad, &from).expect("a minimum on the kink");
+        let gap = [(at[0] - 3.0).abs(), (at[1] + 3.0).abs()];
+        eprintln!("slanted, from {from:?}: {gap:?}");
+        assert!(gap[0] < 1e-4 && gap[1] < 1e-4, "from {from:?}: {at:?}");
+    }
+    let raised = |p: &[f64]| 500.0 + valley(p);
+    let at = kink_minimum(&raised, &valley_grad, &[1e-9, 2.7]).expect("a minimum on the kink");
+    eprintln!("raised: {at:?}");
+    assert!((at[1] - 3.0).abs() < 5e-3, "{at:?}");
+    let curved = |p: &[f64]| 10.0 * (p[1] - 0.5 * p[0] * p[0]).abs() + 0.5 * (p[0] - 1.0).powi(2);
+    let curved_grad = |p: &[f64]| {
+        let s = 10.0 * sign(p[1] - 0.5 * p[0] * p[0]);
+        vec![-s * p[0] + p[0] - 1.0, s]
+    };
+    assert!(kink_minimum(&curved, &curved_grad, &[0.5, 0.125]).is_none(), "a curved kink");
+}
+
+/// Two equal kinks inside one bracket leave half of the gradient's change on the one the
+/// halvings end on. Mutation: `KINK_KEEPS` at 0.5 -> refused.
+#[test]
+fn two_kinks_close_together_still_hold_a_minimum() {
+    let sign = |v: f64| if v >= 0.0 { 1.0 } else { -1.0 };
+    let twin = |p: &[f64]| 5.0 * (p[0].abs() + (p[0] - 4e-6).abs());
+    let twin_grad = |p: &[f64]| vec![5.0 * (sign(p[0]) + sign(p[0] - 4e-6))];
+    let at = kink_minimum(&twin, &twin_grad, &[1e-6]).expect("a minimum between the kinks");
+    assert!((-1e-9..4.001e-6).contains(&at[0]), "{at:?}");
+}
+
+/// Test 4 of `FallbackCertifier` on the valley, whose other tests one iteration cannot pass: it
+/// needs an objective that can have a kink, no solver noise floor, and an admissible end point.
+/// The point it certifies is the one it found. And `certify_adopted` runs it on a refused point
+/// that is not the solve's own, under the same conditions.
+/// Mutations: each of the three conditions dropped -> its own assertion; the point not moved ->
+/// `the kink's minimum`; a condition of `certify_adopted` dropped -> its own assertion.
+#[test]
+fn the_kink_test_runs_only_on_an_exact_objective_that_can_have_one() {
+    let from = vec![4e-3, 3.05];
+    let on_kink = |x: &[f64]| x[0].abs() < 1e-7 && (x[1] - 3.0).abs() < 1e-3;
+    // (certified, or for `certify_adopted` whether it ran, the end point); `adopted`: through `certify_adopted`, in place of `was`.
+    let run =
+        |may_kink: bool, noisy: bool, limit: f64, adopted: Option<(&[f64], super::InnerExit)>| {
+            let stall_at = |_: &[f64]| noisy;
+            let cert = super::FallbackCertifier {
+                grad: &valley_grad,
+                precond: None,
+                stop_precond: None,
+                stall_at: &stall_at,
+                may_kink,
+                n: 2,
+                max_iter: 1,
+                tol: 1e-8,
+            };
+            let mut x = from.clone();
+            let ok = match adopted {
+                Some((was, mut exit)) => {
+                    let ran = cert.certify_adopted(&valley, was, &mut x, &mut exit);
+                    assert!(!ran || exit.converged());
+                    ran
+                }
+                None => cert.certify_within(&valley, &mut x, &|p| p[1] > limit),
+            };
+            (ok, x)
+        };
+    let (ok, at) = run(true, false, 0.0, None);
+    assert!(ok && on_kink(&at), "the kink's minimum: {at:?}");
+    assert!(!run(false, false, 0.0, None).0, "no kink expected");
+    assert!(!run(true, true, 0.0, None).0, "a noise floor");
+    assert!(!run(true, false, 4.0, None).0, "not admissible");
+
+    let (other, refused) = ([1.0, 1.0], super::InnerExit::certified(false));
+    let (ok, at) = run(true, false, 0.0, Some((&other, refused)));
+    assert!(ok && on_kink(&at), "an adopted mode: {at:?}");
+    let untouched = [
+        ("no kink expected", run(false, false, 0.0, Some((&other, refused)))),
+        ("a noise floor", run(true, true, 0.0, Some((&other, refused)))),
+        ("the solve's own point", run(true, false, 0.0, Some((&from, refused)))),
+        (
+            "converged already",
+            run(true, false, 0.0, Some((&other, super::InnerExit::certified(true)))),
+        ),
+    ];
+    for (why, got) in untouched {
+        assert_eq!(got, (false, from.clone()), "adopted, {why}");
+    }
+}
+
+/// The objective can have a kink with an eta on the infusion's duration, on a flagged closed-form
+/// model, and under `inner_kick = true`; not with an eta on clearance and volume alone.
+#[test]
+fn an_objective_can_have_a_kink_where_an_eta_moves_a_dose_time_or_the_model_is_flagged() {
+    let pop = ss_population(0);
+    let ask = |text: &str, kick: InnerKick| {
+        let model = crate::parser::model_parser::parse_model_string(text).expect("parse");
+        may_kink(&model, &pop.subjects[0], kick)
+    };
+    let fixed_end = SS_MODEL.replace("D1 = TVD*exp(E3)", "D1 = TVD\n  KA = exp(E3)");
+    let flagged = fixed_end.replace("CL = TVCL*exp(E1)", "CL = max(TVCL*exp(E1), 1)");
+    assert!(ask(SS_MODEL, InnerKick::Auto), "an estimated duration");
+    assert!(!ask(&fixed_end, InnerKick::Auto), "a smooth model");
+    assert!(ask(&fixed_end, InnerKick::Always), "`inner_kick = true`");
+    assert!(ask(&flagged, InnerKick::Auto), "a flagged model");
+}
+
+/// Twelve simulated subjects of a steady-state infusion with an estimated duration, sampled at
+/// [`SS_TIMES`]; the ones at a corner are in [`SS_MODES`].
+#[rustfmt::skip]
+const SS_DV: [[f64; 7]; 12] = [
+    [3.0376, 2.4533, 3.2099, 2.7395, 3.6922, 2.5087, 2.9337],
+    [3.2051, 2.7657, 2.7055, 2.1727, 2.8788, 2.6397, 2.5232],
+    [2.5024, 4.1684, 2.6375, 3.6185, 3.091, 3.2864, 2.6868],
+    [2.5231, 2.5524, 2.9047, 2.6673, 2.5412, 2.8566, 2.2224],
+    [2.6747, 2.0459, 1.9411, 2.204, 2.6517, 2.4425, 2.7185],
+    [2.5214, 2.4823, 2.7361, 2.2411, 2.8296, 2.3764, 2.0897],
+    [1.9002, 1.9833, 2.0353, 2.029, 2.0345, 2.0772, 1.288],
+    [5.6597, 4.4726, 3.6601, 4.3432, 5.2802, 3.1879, 4.6217],
+    [1.5647, 1.7469, 1.4512, 1.6807, 1.7861, 2.2343, 1.4863],
+    [3.5311, 2.9519, 2.7887, 3.7491, 3.4914, 3.3081, 2.9499],
+    [2.8086, 2.419, 3.3494, 3.0343, 4.2397, 3.5957, 2.9716],
+    [3.541, 3.7727, 2.8183, 3.7373, 3.3628, 2.9344, 3.0606],
+];
+const SS_TIMES: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 6.0, 9.0, 11.9];
+/// The subjects (from 0) whose best duration ends a pulse exactly at a sample, by a minimisation
+/// outside ferx (the closed form profiled over `CL` and `V` on a grid of durations), as far as
+/// one cold descent finds that mode: subjects 1 and 10 have theirs at 18 and 16 h and end in
+/// another local minimum on that reference's list.
+const SS_MODES: [(usize, f64); 6] =
+    [(1, 12.5), (2, 13.0), (3, 14.0), (4, 11.9), (7, 12.5), (11, 13.0)];
+const SS_MODEL: &str = "
+[parameters]
+  theta TVCL(3.0, 0.01, 100)
+  theta TVV(30, 0.1, 1000)
+  theta TVD(12.0, 0.05, 1000)
+  omega E1 ~ 0.1
+  omega E2 ~ 0.1
+  omega E3 ~ 0.2
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL*exp(E1)
+  V = TVV*exp(E2)
+  D1 = TVD*exp(E3)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// `wt_step`: how much the covariate `WT`, which no model reads, rises per sample. Where it does,
+/// the multi-start scans every random effect.
+fn ss_population(wt_step: usize) -> crate::types::Population {
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,MDV,OCC,WT\n");
+    for (i, dv) in SS_DV.iter().enumerate() {
+        csv += &format!("{},0,.,1,100,1,-2,12,1,1,1,70\n", i + 1);
+        for (j, (t, y)) in SS_TIMES.iter().zip(dv).enumerate() {
+            csv += &format!("{},{t},{y},0,0,1,0,0,0,0,1,{}\n", i + 1, 70 + j * wt_step);
+        }
+    }
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("d.csv");
+    std::fs::write(&path, csv).expect("write");
+    crate::io::datareader::read_nonmem_csv(&path, None, Some("OCC")).expect("data")
+}
+
+/// Whether each subject's cold solve, as a fit runs it, converged, and its duration.
+fn ss_modes(text: &str, wt_step: usize, tol: f64, restarts: usize) -> Vec<(bool, f64)> {
+    let model = crate::parser::model_parser::parse_model_string(text).expect("parse");
+    (ss_population(wt_step).subjects.iter())
+        .map(|s| {
+            let (start, stage) = (&model.default_params, crate::types::FitOptions::default());
+            let e =
+                super::find_ebe_for_stage(&model, s, start, 200, tol, None, None, restarts, &stage);
+            (e.converged, 12.0 * e.eta[2].exp())
+        })
+        .collect()
+}
+
+fn assert_on_kinks(modes: &[(bool, f64)], on_kinks: &[(usize, f64)]) {
+    assert_eq!(modes.iter().filter(|m| !m.0).count(), 0, "{modes:?}");
+    for &(i, want) in on_kinks {
+        assert!((modes[i].1 - want).abs() < 1e-5, "subject {}: {:?}, not {want}", i + 1, modes[i]);
+    }
+}
+
+/// #3774: where a sample time meets the end of an estimated infusion the individual objective has
+/// a corner, and six of these twelve subjects end on one. All are converged. The multi-start
+/// finds the modes of subjects 1 and 10 on that reference's list, and they are converged too.
+/// Mutations: no fourth test in `FallbackCertifier::certify` -> the first two; no
+/// `certify_adopted` -> the third.
+#[test]
+fn a_mode_at_which_an_infusion_ends_at_a_sample_is_converged() {
+    assert_on_kinks(&ss_modes(SS_MODEL, 0, 1e-5, 0), &SS_MODES);
+    assert_on_kinks(&ss_modes(SS_MODEL, 0, 1e-8, 0), &SS_MODES);
+    let mut found = SS_MODES.to_vec();
+    found.extend([(0, 18.0), (9, 16.0)]);
+    let modes = ss_modes(SS_MODEL, 0, 1e-5, 1);
+    eprintln!("{modes:?}");
+    assert_on_kinks(&modes, &found);
+}
+
+/// The same on the inter-occasion path, with an occasion effect on clearance.
+/// Mutations: `may_kink` off there -> the first; no `certify_adopted` there -> the second.
+#[test]
+fn a_mode_on_a_kink_is_converged_with_an_occasion_effect() {
+    let text = SS_MODEL
+        .replace("  sigma PROP", "  kappa K1 ~ 0.01\n  sigma PROP")
+        .replace("exp(E1)", "exp(E1 + K1)")
+        + "[fit_options]\n  iov_column = OCC\n";
+    let modes = ss_modes(&text, 0, 1e-8, 0);
+    eprintln!("{modes:?}");
+    assert_on_kinks(&modes, &[]);
+    let modes = ss_modes(&text, 1, 1e-5, 1);
+    eprintln!("{modes:?}");
+    assert_on_kinks(&modes, &[]);
 }
