@@ -3594,7 +3594,15 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         );
                         let pulses = usize::from(own)
                             + ss_residual_pulses_spanning(k, d, cur_t, t_event, &gate);
-                        std::iter::repeat_n((d.cmt_idx(), inf_eff[k].0), pulses)
+                        // Past `PULSES_INDIVIDUAL` one entry carries the count, as in
+                        // `active_infusion_doses_g`: a modeled rate driven toward 0 overlaps
+                        // millions of pulses, and a recording holds every addition.
+                        let (cmt, rate) = (d.cmt_idx(), inf_eff[k].0);
+                        if pulses <= crate::ode::predictions::PULSES_INDIVIDUAL {
+                            std::iter::repeat_n((cmt, rate), pulses)
+                        } else {
+                            std::iter::repeat_n((cmt, rate * tf(pulses as f64)), 1)
+                        }
                     })
                     .collect()
             };
