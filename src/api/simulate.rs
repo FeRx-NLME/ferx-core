@@ -209,6 +209,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
 ///   mid-stream.
 ///
+/// On a **single-event** endpoint a subject may have one record per CMT (#3797).
+///
 /// For **ODE-accumulated (joint PK-TTE)** endpoints, a model with no such endpoint is
 /// otherwise unaffected (returns `Ok`).
 ///
@@ -248,6 +250,24 @@ pub(crate) fn validate_tte_simulatable(
         ))
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
+
+    // `simulate_tte` draws one time per record, each a competing cause. A single-event CMT
+    // with several records of one subject would therefore draw it several times (#3797):
+    // overlapping records as `fit()` refuses them, the rest because drawing one time over
+    // start-stop records is not implemented.
+    first_error(&check_tte_records(model, population))?;
+    if let Some((subject, cmt, spans)) =
+        crate::model_checks::multi_record_single_events(model, population).next()
+    {
+        return Err(tte_not_simulatable(format!(
+            "simulation draws one event time per record, but subject '{}' has {} records on \
+             single-event endpoint CMT={cmt}, so its event times would be wrong. fit() accepts \
+             such start-stop records. To simulate, give the subject one record on this CMT, from \
+             its first TENTRY to its last TIME",
+            subject.id,
+            spans.len()
+        )));
+    }
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators
     // (`survival::simulate_rtte_stream`, `simulate_ode_rtte_stream`) handle a single

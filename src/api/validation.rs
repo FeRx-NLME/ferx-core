@@ -15,8 +15,6 @@ use ferx_model::math::PortableMath;
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
 #[cfg(feature = "markov")]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk_diags;
-#[cfg(feature = "survival")]
-pub(crate) use crate::model_checks::check_survival_tv_covariates;
 /// Does this identifier read as a random-effect name (`ETA_CL`, `eta_v`,
 /// `KAPPA_CL`)?
 ///
@@ -34,6 +32,8 @@ pub(crate) use crate::model_checks::{
     check_modeled_dose_rates, check_ode_method_linear, model_scores_gaussian_observations,
     LevelDataEntry,
 };
+#[cfg(feature = "survival")]
+pub(crate) use crate::model_checks::{check_survival_tv_covariates, check_tte_records};
 
 pub(crate) fn is_random_effect_shaped(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
@@ -1971,6 +1971,8 @@ fn model_data_errors(
     // or interval-censored, a binary state outside {0, 1}, CTMM states and times (#1788).
     #[cfg(feature = "survival")]
     diags.extend(check_rtte_records_diags(model, population));
+    #[cfg(feature = "survival")]
+    diags.extend(check_tte_records(model, population));
     #[cfg(feature = "survival")]
     diags.extend(check_binary_states(model, population));
     #[cfg(feature = "markov")]

@@ -42,7 +42,9 @@ pub use validation::{
     validate_output_columns,
 };
 #[cfg(feature = "survival")]
-pub(crate) use validation::{check_rtte_records_diags, check_survival_tv_covariates};
+pub(crate) use validation::{
+    check_rtte_records_diags, check_survival_tv_covariates, check_tte_records,
+};
 pub(crate) use validation::{data_read_diagnostic, model_source_refusal};
 // The `Option<String>` core the `_diags` form wraps; only its unit tests read it directly.
 #[cfg(all(test, feature = "markov"))]

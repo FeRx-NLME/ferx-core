@@ -137,7 +137,8 @@ pub fn density_unsupported(message: impl Into<String>) -> EngineError {
 
 /// `E_TTE_NOT_SIMULATABLE`: a TTE endpoint and population the event-time simulator
 /// cannot draw from — more than one recurrent stream on a subject, a recurrent cause
-/// beside a competing single-event one, an EVID=3/4 reset under a recurrent or an
+/// beside a competing single-event one, several start-stop records of a subject on one
+/// single-event CMT (#3797), an EVID=3/4 reset under a recurrent or an
 /// ODE-accumulated hazard, or left truncation under an ODE-accumulated hazard.
 #[cfg(feature = "survival")]
 pub fn tte_not_simulatable(message: impl Into<String>) -> EngineError {

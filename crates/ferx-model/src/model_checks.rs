@@ -1583,6 +1583,80 @@ pub fn first_param_reaching_slice<'m>(
     None
 }
 
+/// Each subject with two or more records on one single-event (`type = tte`) `CMT`, with the
+/// time at risk `(start, end]` of each record, sorted. The records on such a `CMT` are one
+/// person's follow-up, but the likelihood scores and `simulate_tte` draws each on its own
+/// (#3797).
+///
+/// A record is at risk from its entry time. An EVID=3/4 reset zeroes the cumulative-hazard
+/// state of an ODE-accumulated hazard, so there it is at risk from the latest reset before it;
+/// an analytic `H(t)` runs from the time origin whatever the resets.
+#[cfg(feature = "survival")]
+#[allow(clippy::type_complexity)]
+pub fn multi_record_single_events<'a>(
+    model: &'a CompiledModel, population: &'a Population,
+) -> impl Iterator<Item = (&'a Subject, usize, Vec<(f64, f64)>)> + 'a {
+    let cmts = model.endpoints.iter().filter_map(|(&cmt, ep)| match ep {
+        EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, hazard, .. } => {
+            Some((cmt, matches!(hazard, HazardSpec::OdeAccumulated { .. })))
+        }
+        _ => None,
+    });
+    let cmts: Vec<(usize, bool)> = cmts.collect();
+    population.subjects.iter().flat_map(move |subject| {
+        let at_risk = |cmt: usize, ode: bool| {
+            let mut spans: Vec<(f64, f64)> = subject
+                .obs_records
+                .iter()
+                .filter_map(|r| match r {
+                    ObsRecord::Event { time, entry_time, cmt: c, .. } if *c == cmt => {
+                        let resets = subject.reset_times.iter().filter(|&t| ode && t < time);
+                        Some((resets.copied().fold(*entry_time, f64::max), *time))
+                    }
+                    _ => None,
+                })
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            (subject, cmt, spans)
+        };
+        let of_subject: Vec<_> = cmts.iter().map(|&(cmt, ode)| at_risk(cmt, ode)).collect();
+        of_subject.into_iter().filter(|(_, _, spans)| spans.len() > 1)
+    })
+}
+
+/// `E_TTE_RECORDS` on block `event_model` (#3797): a subject whose records on one single-event
+/// `CMT` overlap in time at risk. Each record adds its own `H(TIME) − H(TENTRY)`, so the
+/// overlap would count more than once, in `fit()` as in `simulate()`. Records that do not
+/// overlap (start-stop records) add up to the hazard of the whole follow-up and pass.
+///
+/// Raised by `fit()`, `ferx check --data` and the `simulate*` entry points, and by
+/// `run_covariance` / `run_sir`, which score the records again for a fit that may predate the
+/// refusal. Not by the predict entry points: they read no event record.
+#[cfg(feature = "survival")]
+pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+    multi_record_single_events(model, population)
+        .find_map(|(subject, cmt, spans)| {
+            // Sorted by start, so if any two overlap, two neighbours do.
+            let pair = spans.windows(2).find(|w| w[1].0 < w[0].1)?;
+            let span = |(start, end): (f64, f64)| {
+                format!("({}, {}]", subject.param_time_at(start), subject.param_time_at(end))
+            };
+            let message = format!(
+                "Subject '{}': single-event endpoint CMT={cmt} has records that overlap in time \
+                 at risk: {} and {}. Each record counts the hazard from its TENTRY (0 when absent) \
+                 to its TIME, so the overlap would count more than once. Keep one record per \
+                 subject on this CMT, at the event or the last follow-up time, or give each \
+                 record its own start in TENTRY. If the event can repeat, declare `type = rtte`.",
+                subject.id,
+                span(pair[0]),
+                span(pair[1]),
+            );
+            Some(Diagnostic::error("E_TTE_RECORDS", message).with_block("event_model"))
+        })
+        .into_iter()
+        .collect()
+}
+
 /// The covariate half of the drug-driven arms of [`check_survival_tv_covariates`] (CTMM #1854,
 /// ODE-accumulated hazard #3155): the first time-varying covariate (sorted) that reaches an
 /// individual parameter the frozen `[odes]` solve feeds into `states`, as
