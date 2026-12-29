@@ -351,6 +351,11 @@ impl Keeps {
         })
     }
 
+    /// Settled, and it does.
+    pub(crate) fn known(&self) -> bool {
+        self.known == Some(true)
+    }
+
     pub(crate) fn settle(&mut self) {
         let (held, moved) = (*self.held.get_mut(), *self.moved.get_mut());
         if self.known.is_none() && (held || moved) {

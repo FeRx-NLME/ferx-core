@@ -24,6 +24,7 @@
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
+use crate::estimation::mstep_newton::ValueGradInfo;
 use crate::estimation::nn_theta_gradient::NnGradPlan;
 use crate::estimation::pred_memo::{memoized, MemoSlot};
 use crate::pk::EventPkParams;
@@ -65,6 +66,93 @@ fn obs_dvar_dlogsigma(
     match mult_j {
         Some(m) => model.error_spec.dvar_dlogsigma_scaled(err_key, k, f, sigma_values, m),
         None => model.error_spec.dvar_dlogsigma(err_key, k, f, sigma_values),
+    }
+}
+
+/// A numerical M-step that moves σ alone: every draw's rows at the predictions, which no σ moves.
+/// The value, the score and the expected information are those of [`obs_nll_subject_score`] with
+/// every θ pinned, without its per-θ parts and its set-up per evaluation.
+pub(crate) struct SigmaRows<'a> {
+    model: &'a CompiledModel,
+    draws: Vec<DrawRows<'a>>,
+}
+
+/// One subject's rows at one draw.
+struct DrawRows<'a> {
+    subject: &'a Subject,
+    preds: Vec<f64>,
+    keys: std::borrow::Cow<'a, [usize]>,
+    mult: Option<Vec<Vec<f64>>>,
+    scale: f64,
+}
+
+impl<'a> SigmaRows<'a> {
+    /// `draws` rows in all, `of(i)` the subject, the η and the predictions of the `i`-th.
+    pub(crate) fn new<'e>(
+        model: &'a CompiledModel, theta: &[f64], draws: usize,
+        of: impl Fn(usize) -> (&'a Subject, &'e [f64], Vec<f64>) + Sync,
+    ) -> Self {
+        let draws = crate::par::map(draws, |i| {
+            let (subject, eta, preds) = of(i);
+            DrawRows {
+                subject,
+                preds,
+                keys: model.error_spec.obs_keys(subject),
+                mult: model.ruv_obs_mult(subject, theta),
+                scale: model.residual_var_scale(eta),
+            }
+        });
+        Self { model, draws }
+    }
+
+    /// The sum over the draws at σ, in `ln σ` of the `free` ones. Without `info` the value alone.
+    pub(crate) fn score(&self, sigma: &[f64], free: &[usize], info: bool) -> ValueGradInfo {
+        let m = free.len();
+        let per = crate::par::map(self.draws.len(), |i| {
+            let mut out = ValueGradInfo { val: 0.0, grad: vec![], info: vec![] };
+            if info {
+                (out.grad, out.info) = (vec![0.0; m], vec![0.0; m * m]);
+            }
+            self.add_draw(&self.draws[i], sigma, free, &mut out);
+            out
+        });
+        let mut sum = ValueGradInfo { val: 0.0, grad: vec![0.0; m], info: vec![0.0; m * m] };
+        for one in per {
+            sum.val += one.val;
+            sum.grad.iter_mut().zip(&one.grad).for_each(|(a, b)| *a += b);
+            sum.info.iter_mut().zip(&one.info).for_each(|(a, b)| *a += b);
+        }
+        sum
+    }
+
+    fn add_draw(&self, d: &DrawRows, sigma: &[f64], free: &[usize], out: &mut ValueGradInfo) {
+        let (model, m) = (self.model, free.len());
+        let frem = model.frem_config.as_ref();
+        let frem =
+            crate::stats::likelihood::build_frem_r_override(frem, &d.subject.fremtype, sigma);
+        let mut dv = vec![0.0; out.grad.len()];
+        for (j, (y, &f)) in d.subject.observations.iter().zip(&d.preds).enumerate() {
+            let mult = d.mult.as_ref().map(|m| m[j].as_slice());
+            let of_row = frem.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
+            let scale = if of_row.is_some() { 1.0 } else { d.scale };
+            let v = match of_row {
+                Some(v) => v.max(1e-12),
+                None => crate::stats::residual_error::guard_variance(
+                    model.residual_variance_at_scaled(d.keys[j], f, sigma, mult) * scale,
+                ),
+            };
+            let square = (y - f) * (y - f) / v;
+            out.val += 0.5 * (v.pln() + square);
+            for (dv, &k) in dv.iter_mut().zip(free) {
+                *dv = obs_dvar_dlogsigma(model, d.keys[j], k, f, sigma, mult, of_row) * scale / v;
+            }
+            for a in 0..dv.len() {
+                out.grad[a] += 0.5 * dv[a] * (1.0 - square);
+                for b in 0..m {
+                    out.info[a * m + b] += 0.5 * dv[a] * dv[b];
+                }
+            }
+        }
     }
 }
 

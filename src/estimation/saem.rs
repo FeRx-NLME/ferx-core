@@ -6,7 +6,7 @@ use ferx_model::math::PortableMath;
 use crate::estimation::covariate_mu_ref::GroupStepInput;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
-    obs_nll_subject_score_iov,
+    obs_nll_subject_score_iov, SigmaRows,
 };
 /// SAEM (Stochastic Approximation EM) for NLME population parameter estimation.
 ///
@@ -2577,17 +2577,9 @@ pub(crate) fn newton_scope_gap(model: &CompiledModel, is_mixture: bool) -> Optio
 /// That warning is for a solve with a θ to score: `theta_free` is whether the numerical
 /// M-steps have any θ the closed-form steps do not own (a σ-only solve's score is the exact σ
 /// score whatever the adjoint's scope).
-///
-/// `sigma_only_bobyqa` is where `auto` keeps `bobyqa` for a solve with no free θ: SAEM's, whose
-/// σ-only BOBYQA evaluations are *all* served by the prediction memo (one prediction pass per
-/// M-step, then residual arithmetic), so Newton's fused pass — a recording and its sweep — is
-/// extra work for no fewer evaluations (0–5% more instructions measured on the σ-only SAEM
-/// set). IMP/IMPMAP pass `false`: there BOBYQA keeps no memo (it is `subjects × K × n_obs`
-/// numbers at `imp_samples` per subject) and recomputes every σ-only evaluation, so Newton's
-/// memo is the gain (σ-only Newton is 0.39–0.54× BOBYQA's instructions).
 pub(crate) fn resolve_mstep_optimizer(
     model: &CompiledModel, requested: MstepOptimizer, score_sa_active: bool, is_mixture: bool,
-    theta_free: bool, sigma_only_bobyqa: bool, label: &str,
+    theta_free: bool, label: &str,
 ) -> (MstepOptimizer, Option<String>) {
     resolve_mstep_optimizer_for(
         requested,
@@ -2595,7 +2587,6 @@ pub(crate) fn resolve_mstep_optimizer(
         crate::sens::ode_provider::adjoint::recorder_in_scope(model),
         newton_scope_gap(model, is_mixture),
         theta_free,
-        sigma_only_bobyqa,
         label,
     )
 }
@@ -2611,17 +2602,16 @@ pub(crate) fn mstep_has_free_theta(n_theta: usize, theta_fixed: &[bool], owned: 
 /// whether any θ is left to the numerical solve.
 fn resolve_mstep_optimizer_for(
     optimizer: MstepOptimizer, score_sa_active: bool, exact_theta_score: bool,
-    newton_gap: Option<&str>, theta_free: bool, sigma_only_bobyqa: bool, label: &str,
+    newton_gap: Option<&str>, theta_free: bool, label: &str,
 ) -> (MstepOptimizer, Option<String>) {
     if optimizer == MstepOptimizer::Bobyqa {
         return (optimizer, None);
     }
     if optimizer == MstepOptimizer::Auto {
         // The documented rule, applied silently: Newton wherever its scope holds. Under
-        // `score_sa` there is no numerical solve to choose for, and where BOBYQA's σ-only
-        // evaluations are memo-served (`sigma_only_bobyqa`) a solve with no θ has none to gain.
+        // `score_sa` there is no numerical solve to choose for.
         return (
-            if score_sa_active || newton_gap.is_some() || (sigma_only_bobyqa && !theta_free) {
+            if score_sa_active || newton_gap.is_some() {
                 MstepOptimizer::Bobyqa
             } else {
                 MstepOptimizer::Newton
@@ -2736,6 +2726,8 @@ fn theta_sigma_mstep_light(
     mstep_optimizer: MstepOptimizer,
     // What a fit's Newton solves did, for its warning (`None`: not kept).
     tally: Option<&NewtonTally>,
+    // A subject's predictions at `etas`, where the E-step kept them.
+    kept: &(dyn Fn(usize) -> Option<Vec<f64>> + Sync),
 ) -> (Vec<f64>, Vec<f64>) {
     let n = n_theta + n_sigma;
 
@@ -2762,12 +2754,77 @@ fn theta_sigma_mstep_light(
             .collect()
     };
 
+    let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
+    let free: Vec<usize> =
+        (0..n_sigma).filter(|&k| lower[n_theta + k] < upper[n_theta + k]).collect();
+    if mstep_optimizer == MstepOptimizer::Newton && !theta_free && !free.is_empty() {
+        let theta = unpack_thetas(&x[..n_theta]);
+        let m = etas.len();
+        let rows = SigmaRows::new(model, &theta, m * (1 + extra_eta_draws.len()), |r| {
+            let (i, subject) = (r % m, &population.subjects[r % m]);
+            let eta = if r < m { &etas[i] } else { &extra_eta_draws[r / m - 1][i] };
+            // (An SDE model's kept rows are its filter's.)
+            let preds =
+                (r < m && !model.is_sde()).then(|| kept(i)).flatten().unwrap_or_else(|| {
+                    let mut scratch = EventPkParams::default();
+                    let schedule = schedules.get(i).and_then(|s| s.as_ref());
+                    match kappas_opt {
+                        Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
+                            model,
+                            subject,
+                            &theta,
+                            eta,
+                            &k[i],
+                            &mut scratch,
+                            schedule,
+                        ),
+                        None => crate::pk::compute_predictions_with_tv_into_with_schedule(
+                            model,
+                            subject,
+                            &theta,
+                            eta,
+                            &mut scratch,
+                            schedule,
+                        ),
+                    }
+                });
+            (subject, eta.as_slice(), preds)
+        });
+        let of = |s: &[f64]| {
+            let mut sigma: Vec<f64> = x[n_theta..].iter().map(|v| v.pexp()).collect();
+            for (&k, s) in free.iter().zip(s) {
+                sigma[k] = s.pexp();
+            }
+            sigma
+        };
+        let at = |v: &[f64]| free.iter().map(|&k| v[n_theta + k]).collect::<Vec<f64>>();
+        let (mut s, low, high) = (at(&x), at(&lower), at(&upper));
+        let budget = mstep_budget(maxiter, n, free.len(), mstep_optimizer, false);
+        let solve = newton_solve(
+            &mut s,
+            &low,
+            &high,
+            budget,
+            MSTEP_FTOL_REL,
+            |s| finite_value(rows.score(&of(s), &free, false).val),
+            |s| Some(rows.score(&of(s), &free, true)).filter(|r| r.val.is_finite()),
+            tally,
+        );
+        if solve.converged {
+            #[cfg(test)]
+            note_mstep_route(2);
+            for (&k, s) in free.iter().zip(&s) {
+                x[n_theta + k] = *s;
+            }
+            return (x[..n_theta].to_vec(), x[n_theta..].to_vec());
+        }
+    }
+
     // Predictions never depend on σ and every η/κ of this solve is fixed, so evaluations at one
     // θ share one prediction pass per `(subject, draw)` (`PredMemo`): every evaluation of a
     // σ-only solve, and a Newton solve's value pass and the fused pass at the same point. A
     // solve that never sees a θ twice keeps no predictions, and a mixture, which scores under a
     // per-class guard, keeps its own path.
-    let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
     let pred_memo = if mix_mstep.is_none() {
         PredMemo::for_solve(
             std::iter::repeat_n(1 + extra_eta_draws.len(), population.subjects.len()),
@@ -4495,6 +4552,13 @@ impl Hmc {
         kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
     }
 
+    /// The predictions at chain `i`'s state, where an M-step keeps them.
+    fn preds(&self, i: usize) -> Option<Vec<f64>> {
+        let kept = self.kept.get(i).filter(|_| self.keeps.known())?;
+        let kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref().map(|k| k.1.preds())
+    }
+
     /// The predictions at every chain's state may have changed.
     fn forget(&mut self) {
         (0..self.kept.len()).for_each(|i| drop(self.take(i)));
@@ -5708,7 +5772,6 @@ pub fn run_saem(
         use_score_sa,
         saem_mix.is_some(),
         mstep_has_free_theta(n_theta, &init_params.theta_fixed, &closed_form_owned),
-        true,
         "SAEM",
     );
     warnings.extend(mstep_optimizer_warning);
@@ -7210,6 +7273,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
+                            &|i| hmc.preds(i),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -7334,6 +7398,7 @@ pub fn run_saem(
                     &[],
                     mstep_optimizer,
                     Some(&newton_tally),
+                    &|_| None,
                 );
                 damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                 damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -7401,6 +7466,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
+                            &|i| hmc.preds(i),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -10110,6 +10176,7 @@ DV ~ proportional(EPS)
                 &[],
                 crate::types::MstepOptimizer::Bobyqa,
                 None,
+                &|_| None,
             )
         };
         let objective = |lt: &[f64], ls: &[f64]| {
@@ -10193,6 +10260,7 @@ DV ~ proportional(EPS)
             &[],
             crate::types::MstepOptimizer::Bobyqa,
             None,
+            &|_| None,
         );
         assert!(
             (theta_mix[0] - theta_ref[0]).abs() > 0.03,
@@ -10280,6 +10348,7 @@ DV ~ proportional(EPS)
             &[],
             crate::types::MstepOptimizer::Bobyqa,
             None,
+            &|_| None,
         );
         let f_b = objective(&theta_b, &sigma_b);
         assert!(f_b.is_finite() && f_start.is_finite());

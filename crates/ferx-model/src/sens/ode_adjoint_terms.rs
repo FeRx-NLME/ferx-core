@@ -286,8 +286,7 @@ pub fn non_gaussian_joint_hessian(
         .with_kind(TermKind::OverTheta.key())
         .with_variant(kj::Desc::of_value(&cols));
     let term = OverTheta { term: crate::survival::NonGaussianTerm::new(model, subject), cols };
-    let plans = term_plans_at(key, &term, theta, &z)?;
-    let (_, lanes, _) = forward(&plans, layout2(n), theta, &z)?;
+    let (_, lanes, _) = term_forward(key, &term, layout2(n), theta, &z)?;
     let (q, _, h) = jets2(n, &lanes);
     (q.is_finite() && h.iter().flatten().all(|v| v.is_finite())).then_some(h)
 }
