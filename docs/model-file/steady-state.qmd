@@ -392,8 +392,8 @@ An `[odes]` right-hand side may read the model-time builtins `TIME`/`T`, `TAFD` 
 steady-state run-in does not integrate on the subject's clock — it expands a periodic
 pulse train on a clock local to each cycle.
 
-`TAD` is the one of the three that has a periodic steady state at all: it is bounded
-inside one dosing interval, so an infinitely long dose train converges. ferx anchors it to
+`TAD` is the one of the three that has a periodic steady state at all: within the train it is
+bounded inside one dosing interval, so an infinitely long dose train converges. ferx anchors it to
 each run-in window's own pulse, so an `SS=1` dose on a `TAD`-reading RHS returns the
 periodic solution and agrees with the same model written as an explicit dose train.
 
@@ -419,14 +419,38 @@ every observation and a non-finite objective —
 including when the term's coefficient was **zero**, since `0.0 * NaN` is `NaN`, so merely
 mentioning `TAD` broke an otherwise ordinary steady-state model.
 
+### After the steady-state dose {#steady-state-tad-after-the-dose}
+
+An `SS=1` record gives its own dose and none after it. `TAD` therefore keeps counting from that
+dose until the data give the next one, past `II` too: with `II = 12`, a sample 30 h after a lone
+`SS=1` dose reads `TAD = 30`. The same regimen written out as ordinary doses gives the same
+predictions. If dosing goes on, say so in the data (`ADDL`, or further dose records), and `TAD`
+restarts at each of those doses. The sdtab `TAD` column, `[derived]` and `TAD` in
+`[error_model]` follow the same rule.
+
+Earlier versions restarted `TAD` at every multiple of `II` after the `SS=1` dose, also between
+later doses that were not on that grid. In `[odes]` that only took effect
+where a sample or another event fell, so a prediction could change with the other sample times
+([#3786](https://github.com/FeRx-NLME/ferx-core/issues/3786)).
+
+The model above, one `SS=1` record at `t = 480` and no later dose. NONMEM has no `TAD` in `$DES`,
+so its control streams write the time since the last dose by hand
+(`nonmem_anchor/ss_tad_past.ctl`, `train_tad_past.ctl`):
+
+| | t = 498 (`TAD` 18) | t = 510 (`TAD` 30) | worst relative error, 2 to 30 h |
+|---|---|---|---|
+| NONMEM `SS=1` | 3.1422831919 | 1.1195755820 | ferx 1.3e-8 |
+| NONMEM, 41 doses written out | 3.1422831873 | 1.1195755803 | ferx 1.2e-8 |
+| Closed form, outside both engines | 3.1422831546 | 1.1195755665 | ferx 8.6e-10 |
+
 ### Under a lagtime {#steady-state-tad-under-a-lagtime}
 
 A lagtime opens a window between the dose **record** and the lagged arrival,
 `[t_dose, t_dose + ALAG)`. Since ferx 0.3 the periodic state is loaded at the record and flows
 to the arrival, so the state in that window is the *previous* cycle's decaying tail — and `TAD`
 measures from that cycle's pulse, at `t_dose − max(II − ALAG, 0)`. It therefore runs
-`II − ALAG … II` across the window and resets to `0` when the dose lands, which is the same
-sawtooth an explicit dose train produces.
+`II − ALAG … II` across the window and resets to `0` when the dose lands, as it does in an
+explicit dose train.
 
 The same model with `ALAG1 = 3`, one `SS=1` record at `t = 480` (so the arrival is at 483) and
 samples at 481 / 482, both **inside** the window:

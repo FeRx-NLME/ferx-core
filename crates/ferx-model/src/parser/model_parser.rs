@@ -19143,7 +19143,7 @@ pub fn build_ode_spec_with(
     let pk_view: &[Statement] = &pk_stmts;
     // The **absolute-clock** half of `pk_reads_model_time`, split by spelling (#1139 T3).
     //
-    // `tad_slot` is deliberately absent: `TAD` is bounded inside one dosing interval, so a
+    // `tad_slot` is deliberately absent: `TAD` restarts at every dose of the train, so a
     // steady-state run-in has a periodic limit to converge to, and it is anchored per
     // run-in window since #1139 T2. These two spellings have no such limit — measured, an
     // explicit absolute-clock dose train moves 0.294 per doubling of its length against
@@ -34621,7 +34621,7 @@ impl OdeRhsProgram {
     /// **The PK block reads an *absolute* clock**: `TAFD`, `T`/`t`/`time`, or the bare
     /// `TIME` built-in — [`Self::pk_reads_model_time`] with `TAD` removed.
     ///
-    /// `TAD` is excluded because it is the one spelling bounded inside a dosing interval,
+    /// `TAD` is excluded because it is the one spelling that restarts at every dose of the train,
     /// so an infinitely long dose train converges and a steady-state run-in has a periodic
     /// limit to reproduce; it is anchored per run-in window and NONMEM-anchored (#1139).
     /// The spellings here have no such limit, so a steady-state dose cannot equilibrate

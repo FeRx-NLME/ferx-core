@@ -285,6 +285,31 @@ fn ss_tad_states_engine_matches_nonmem() {
     assert!(worst < 5e-8, "worst relative error {worst:.3e}");
 }
 
+/// **Past `II`, with no dose there** (#3786): the same model observed 2 to 30 h after its one
+/// `SS=1` record. `TAD` keeps counting from the record, so ferx matches NONMEM's `SS=1` record
+/// (`ss_tad_past.ctl`), NONMEM's 41 written-out doses with a hand-coded time after the last dose
+/// (`train_tad_past.ctl`), and the closed form `(trough + D)·Φ(t)/V`.
+///
+/// Mutation: fold the elapsed time into `[0, II)` in `dosing::tad_referent_with` and ferx is
+/// 11 % off at 498 h, more after it.
+#[test]
+fn tad_past_ii_after_a_lone_ss_dose_matches_nonmem() {
+    assert_fixture_constants_unchanged();
+    let m = model("ss_tad_fit.ferx");
+    let (k, c, ii) = (1.0 / 20.0, 0.03, 12.0);
+    let peak = 100.0 / (1.0 - phi(ii, k, c)) / 20.0;
+    // Measured: 8.6e-10 from the closed form, 1.3e-8 from NONMEM (its `TOL = 9`).
+    for csv in ["ss_tad_past", "train_tad_past"] {
+        let got = ferx_rows(&m, &population(&format!("{csv}.csv")), compute_predictions_with_tv);
+        assert!(got.iter().filter(|(t, _)| *t > 480.0 + ii).count() >= 3, "samples past II");
+        let exact: Vec<_> = got.iter().map(|&(t, _)| (t, peak * phi(t - 480.0, k, c))).collect();
+        let vs_exact = worst_rel_external(&got, &exact, "vs the closed form");
+        let vs_nonmem = worst_rel_external(&got, &nonmem_ipred(csv), "vs NONMEM");
+        eprintln!("{csv}: {vs_exact:.2e} from the closed form, {vs_nonmem:.2e} from NONMEM");
+        assert!(vs_exact < 1e-8 && vs_nonmem < 5e-8, "{csv}: {vs_exact:.2e} / {vs_nonmem:.2e}");
+    }
+}
+
 /// **The objective, end to end through `fit()`** — #1139's *reported* symptom, which none of
 /// the prediction tests above actually touches.
 ///

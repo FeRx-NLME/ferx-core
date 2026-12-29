@@ -4477,8 +4477,9 @@ fn dose_group_tad_follows_record_order_on_nudged_rows() {
     assert_eq!(bits(&ss_after, 2), want(&[at, 4.0]), "SS listed after: previous dose");
     let ss_first_after = subject(vec![ss(120.0)], vec![at, 124.0]);
     assert_eq!(bits(&ss_first_after, 2), want(&[0.0, 4.0]), "SS listed after: group 0");
-    let ss_before = subject(vec![ss(120.0)], vec![100.0, 120.0, 124.0]);
-    assert_eq!(bits(&ss_before, 3), want(&[0.0, 0.0, 4.0]), "SS listed before: that dose");
+    // The last row is past `II = 12`: an `SS=1` record gives no later dose (#3786).
+    let ss_before = subject(vec![ss(120.0)], vec![100.0, 120.0, 124.0, 140.0]);
+    assert_eq!(bits(&ss_before, 4), want(&[0.0, 0.0, 4.0, 20.0]), "SS listed before: that dose");
 }
 
 fn saem_ofv_opts(chain: &[EstimationMethod], saem_ofv: SaemOfv, keys: &[&str]) -> FitOptions {

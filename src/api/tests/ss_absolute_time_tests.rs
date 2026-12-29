@@ -144,7 +144,7 @@ fn every_absolute_clock_spelling_warns_and_names_its_own_consequence() {
 }
 
 /// **The discriminating negative.** `TAD` is model time but not an absolute clock: it is
-/// bounded inside one dosing interval, so the run-in *does* have a periodic limit and #1139
+/// restarted at every dose of the train, so the run-in *does* have a periodic limit and #1139
 /// T2 anchored it against NONMEM. A gate wired to `pk_reads_model_time` instead of
 /// `pk_reads_absolute_time` passes every other test in this file and fails only this one.
 ///
@@ -279,7 +279,9 @@ fn the_finding_is_a_warning_that_counts_subjects() {
         .expect("must warn");
     assert!(!d.is_error(), "must be Warning severity, not Error");
     assert_eq!(d.block.as_deref(), Some("odes"));
-    assert!(d.suggestion.is_some(), "must carry a remediation suggestion");
+    // `TAD` may pass `II` after the dose (#3786), so the advice rests on the train's doses.
+    let advice = d.suggestion.as_deref().expect("must carry a remediation suggestion");
+    assert!(advice.contains("it restarts at every dose of the train"), "{advice}");
     // And it rides the *warning* bundle, not the fatal one — `fit()` consumes that one
     // through `first_error` and would refuse the model.
     assert!(

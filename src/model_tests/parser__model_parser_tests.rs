@@ -25295,7 +25295,7 @@ fn magnitude_expression_reads_tad() {
 /// `Subject::time_after_dose` is the data TAD with the dose-group convention:
 /// an observation at exactly a non-SS dose's time belongs to the previous dose
 /// (`dose@0, dose@24, obs@24` → `24`, not `0`; at the first dose, group `0`),
-/// steady-state aware, and a pre-dose observation is dose group `0` — its
+/// past `II` after an `SS=1` dose too, and a pre-dose observation is dose group `0` — its
 /// offset from the subject's first pre-dose record, `0` for a lone baseline
 /// sample. The sdtab fallback `time_after_dose_at_or_before` keeps NONMEM's
 /// record-order `0` on the same-time row and `NaN` before the first dose.
@@ -25368,7 +25368,7 @@ fn subject_time_after_dose_is_the_data_tad() {
         0.0,
         "an observation at an SS dose's time stays with that dose (no swap)"
     );
-    assert_eq!(ss.time_after_dose(1), 2.0, "SS with II=12: last implied dose at 24");
+    assert_eq!(ss.time_after_dose(1), 26.0, "past II: SS=1 gives no later dose (#3786)");
     // An SS dose at the observation's time counts under the dose-group rule
     // even when a non-SS dose precedes it.
     let ss_later = Subject {

@@ -98,7 +98,7 @@ rely on the sign.
 `SS=1` the periodic fiction *does* have a prior pulse, at
 `t_dose − max(II − ALAG, 0)`, and the state in the pre-arrival window is that
 cycle's decaying tail. `TAD` there is measured from that pulse, so it is positive
-and continuous with the post-arrival sawtooth rather than negative. See
+rather than negative, and restarts at `0` when the dose arrives. See
 [Steady-state doses](steady-state.qmd#steady-state-tad-under-a-lagtime).
 
 A subject with **no** doses at all still reads `NaN` — `TAD` has no referent
