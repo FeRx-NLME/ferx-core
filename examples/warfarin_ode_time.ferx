@@ -2,7 +2,7 @@
 #
 # TIME (alias T) is the current ODE solver time.
 # TAFD is solver time minus the first dose time.
-# TAD is solver time minus the most recent effective dose time (SS-aware).
+# TAD is solver time minus the most recent effective dose time.
 # All four are injected into the ODE RHS at each solver step.
 
 [parameters]

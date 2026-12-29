@@ -2344,7 +2344,7 @@ fn sdtab_rows(
         cols.push(("TAFD".to_string(), vals));
     }
 
-    // TAD — mandatory, SS-aware. When compute_extra_output_columns has run
+    // TAD — mandatory. When compute_extra_output_columns has run
     // (lagtime models or models with [derived]/[output] blocks), per_obs_tad
     // already reflects the individual lagtime; fall back to lagtime=0 otherwise.
     {
@@ -5840,7 +5840,8 @@ pub mod tests {
     /// Dies on: the `TAD` or `TAFD` arm of `append_discrete_rows` back to `NaN`;
     /// `row.time` read for `row.model_time` (subject 4, whose clocks differ by 100);
     /// `DataTadTie::RecordOrder` swapped for `DoseGroup` (the record at 14 reads 12, not
-    /// 0); the steady-state branch of `data_tad_at` dropped (subject 2 reads 17 and 29).
+    /// 0); `data_tad_at` restarting at every `II` after a lone `SS=1` dose (subject 2 reads 5
+    /// at 17 and 29, #3786).
     #[test]
     fn sdtab_discrete_rows_carry_the_gaussian_tad_and_tafd() {
         let (result, population) = discrete_tad_fixture();
@@ -5850,7 +5851,7 @@ pub mod tests {
         assert_eq!(bits(&d_tafd), bits(&g_tafd), "TAFD: discrete {d_tafd:?}, Gaussian {g_tafd:?}");
         // The values themselves, so a change to the shared engine cannot pass as agreement.
         let want_tad =
-            [f64::NAN, 4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 5.0, 5.0, 0.0, 4.0, 6.0];
+            [f64::NAN, 4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 17.0, 29.0, 0.0, 4.0, 6.0];
         assert_eq!(bits(&d_tad), bits(&want_tad), "{d_tad:?}");
         let want_tafd =
             [-1.0, 4.0, 12.0, 26f64.next_down() - 2.0, 28.0, 5.0, 17.0, 29.0, 0.0, 4.0, 6.0];

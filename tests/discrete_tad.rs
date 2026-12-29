@@ -231,7 +231,7 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
 
     /// No lag, no `[derived]`/`[output]`: the sdtab fallback engine. The trough at 26
     /// reads 12 less an ULP (the dose listed after it does not count, #2568), the SS
-    /// subject reads 5 everywhere, and the record before the first dose has `TAD` NaN,
+    /// subject keeps counting past `II` (5, 17, 29; #3786), and the record before the first dose has `TAD` NaN,
     /// `TAFD` −1.
     #[test]
     fn discrete_rows_carry_the_gaussian_tad_and_tafd() {
@@ -253,12 +253,12 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         assert_eq!(same_clock, vec![(1.0, 14.0), (1.0, 26.0)]);
         assert!(tad[0].is_nan(), "before the first dose: TAD NaN, got {}", tad[0]);
         let got: Vec<u64> = tad[1..].iter().map(|t| t.to_bits()).collect();
-        let want = [4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 5.0, 5.0];
+        let want = [4.0, 0.0, 26f64.next_down() - 14.0, 4.0, 5.0, 17.0, 29.0];
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
         assert_eq!(cell(&f.cols, 1.0, 3.0, 1.0).1, -1.0, "TAFD before the first dose");
         assert_eq!(cell(&f.cols, 1.0, 4.0, 30.0).1, 28.0, "TAFD after the first dose");
         assert!(f.res.subjects.iter().all(|s| s.per_tte_tad.is_empty()), "fallback path");
-        assert_eq!(compare_tte_to_gaussian(&f), vec![4.0, 5.0]);
+        assert_eq!(compare_tte_to_gaussian(&f), vec![4.0, 29.0]);
     }
 
     /// `lagtime = 1.5`: `compute_extra_output_columns` runs, so the discrete rows read the
@@ -271,10 +271,10 @@ ID,TIME,DV,EVID,AMT,CMT,SS,II,MDV
         let (tad, same_clock) = compare_to_gaussian(&f);
         assert_eq!(same_clock, vec![(1.0, 14.0), (1.0, 26.0)]);
         let got: Vec<u64> = tad[1..].iter().map(|t| t.to_bits()).collect();
-        let want = [2.5, 10.5, 26f64.next_down() - 15.5, 2.5, 3.5, 3.5, 3.5];
+        let want = [2.5, 10.5, 26f64.next_down() - 15.5, 2.5, 3.5, 15.5, 27.5];
         assert_eq!(got, want.map(f64::to_bits), "{:?}", &tad[1..]);
         assert!(f.res.subjects.iter().all(|s| s.per_tte_tad.len() == s.tte_rows.len()));
-        assert_eq!(compare_tte_to_gaussian(&f), vec![2.5, 3.5]);
+        assert_eq!(compare_tte_to_gaussian(&f), vec![2.5, 27.5]);
     }
 
     /// #3545's interleaved ties at 24, through the real reader. Subject 1 lists

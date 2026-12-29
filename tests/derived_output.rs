@@ -182,13 +182,13 @@ fn tad_nan_when_dose_after_obs() {
 }
 
 #[test]
-fn tad_ss_modular() {
-    // SS dose at t=0, II=12, obs at t=50 → TAD = 50 mod 12 = 2
+fn tad_after_a_lone_ss_dose_keeps_counting() {
+    // SS dose at t=0, II=12, obs at t=50 → TAD = 50: SS=1 gives no dose after its own (#3786)
     let mut dose = DoseEvent::new(0.0, 100.0, 1, 0.0, false, 12.0);
     dose.ss = true;
     let subj = make_subject_with_doses(vec![50.0], vec![dose]);
     let (_, tad) = tafd_tad_for_subject(&subj, 0, &[]);
-    assert!((tad - 2.0).abs() < 1e-10, "TAD(SS) should be 2, got {tad}");
+    assert_eq!(tad, 50.0);
 }
 
 #[test]
@@ -1548,8 +1548,8 @@ fn bolus_train(arrivals: &[f64], c0: f64, k: f64, t: f64, before: bool) -> f64 {
 /// tad = 12)` is the trough before the next dose (read after it, the next peak), `time = 24` the
 /// trough before the dose at 24, `tad = 18` crosses the next dose, and `tad = 11.9999` is not
 /// snapped onto the dose at 12. `at(IPRED, time = 13)` at a sample with no dose is that row's
-/// `IPRED`. Subject 2 has one `SS=1, II=12` dose and no `ADDL`: its prediction decays, while its
-/// sdtab `TAD` keeps wrapping into the period, and `at(…, tad =)` inherits that wrap.
+/// `IPRED`. Subject 2 has one `SS=1, II=12` dose and no `ADDL`: its prediction decays, its sdtab
+/// `TAD` keeps counting from that dose, and `at(…, tad = 12)` reads 12 h after it (#3786).
 #[test]
 fn at_reads_the_left_limit_after_the_referent_dose() {
     let model = at_iv_model(
@@ -1616,10 +1616,9 @@ fn at_reads_the_left_limit_after_the_referent_dose() {
     // ferx's prediction decays after a lone SS dose (asserted before the `at` columns).
     check("SS IPRED at 30".into(), sr.ipred[0], ss(30.0));
     check("SS IPRED at 40".into(), sr.ipred[1], ss(40.0));
-    // TAD wraps: 30 → 6 (referent 24), 40 → 4 (referent 36).
-    assert_eq!(sr.per_obs_tad, vec![6.0, 4.0]);
-    check("SS CTR at 30".into(), dense::col(sr, "CTR")[0], ss(36.0));
-    check("SS CTR at 40".into(), dense::col(sr, "CTR")[1], ss(48.0));
+    assert_eq!(sr.per_obs_tad, vec![30.0, 40.0]);
+    check("SS CTR at 30".into(), dense::col(sr, "CTR")[0], ss(12.0));
+    check("SS CTR at 40".into(), dense::col(sr, "CTR")[1], ss(12.0));
     check("SS C24".into(), dense::col(sr, "C24")[0], ss(24.0));
     eprintln!("A1 worst |rel| vs closed form: {worst:e}");
 }
