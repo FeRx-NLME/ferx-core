@@ -4439,29 +4439,34 @@ pub fn ng_theta_adjoint(
     None
 }
 
-/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its
-/// exact θ-gradient at fixed `eta` (the BSV η): one scalar-tape recording with θ as inputs and
-/// one reverse sweep. `(0, 0)` for a subject with no non-Gaussian records; `None` when a record
-/// has no exact channel or on a non-finite result. Overwrites the scalar tape.
-#[cfg(feature = "survival")]
+/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its exact
+/// gradients in the BSV η and in θ: one forward of the term's plan and one reverse. Zeros for a
+/// subject with no non-Gaussian records; `None` when a record has no exact channel or on a
+/// non-finite result.
+#[cfg_attr(not(feature = "survival"), allow(unused_variables))]
+pub fn non_gaussian_score(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    if subject.obs_records.is_empty() {
+        return Some((0.0, vec![0.0; eta.len()], vec![0.0; theta.len()]));
+    }
+    #[cfg(feature = "survival")]
+    {
+        terms::non_gaussian_score_planned(model, subject, theta, eta).filter(|(q, u, p)| {
+            q.is_finite()
+                && *q < crate::survival::REPEL_SENTINEL_FLOOR
+                && u.iter().chain(p).all(|v| v.is_finite())
+        })
+    }
+    #[cfg(not(feature = "survival"))]
+    None
+}
+
+/// [`non_gaussian_score`]'s value and θ-gradient.
 pub fn non_gaussian_theta_score(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    if subject.obs_records.is_empty() {
-        return Some((0.0, vec![0.0; theta.len()]));
-    }
-    let (q, out) = terms::non_gaussian_theta_score_planned(model, subject, theta, eta)?;
-    (q.is_finite()
-        && q < crate::survival::REPEL_SENTINEL_FLOOR
-        && out.iter().all(|v| v.is_finite()))
-    .then_some((q, out))
-}
-
-#[cfg(not(feature = "survival"))]
-pub fn non_gaussian_theta_score(
-    _: &CompiledModel, subject: &Subject, theta: &[f64], _: &[f64],
-) -> Option<(f64, Vec<f64>)> {
-    subject.obs_records.is_empty().then(|| (0.0, vec![0.0; theta.len()]))
+    non_gaussian_score(model, subject, theta, eta).map(|(q, _, p)| (q, p))
 }
 
 #[allow(clippy::too_many_arguments)]
