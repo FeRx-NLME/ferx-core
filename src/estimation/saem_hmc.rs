@@ -3,8 +3,9 @@
 //!
 //! Each subject has one object, its conditional mode and the Gauss–Newton curvature `H` there
 //! ([`Posterior`]), a function of the data and the parameters alone. The chain starts at the mode
-//! (again at each renewal while Ω is held) and moves in `x`, `z = mode + L·x`, `L·Lᵀ = H⁻¹`, over `z = [η, κ₁..κ_K]`. However unequally
-//! the data inform the random effects, every direction of `x` then has about unit scale; under
+//! (again at each renewal while Ω is held) and moves in `x`, `z = mode + L·x`, `L·Lᵀ = H⁻¹`,
+//! over `z = [η, κ₁..κ_K]`. However unequally the data inform the random effects, every direction
+//! of `x` then has about unit scale; under
 //! `Ω`'s factor instead, a transition costs the ratio of the widest to the narrowest
 //! posterior-to-prior standard deviation (Neal 2011, §4.2), 10⁴ for a FREM subject. Mode and
 //! curvature are the f-SAEM proposal's (Karimi, Lavielle & Moulines 2020, eq. 17), used as a
@@ -34,6 +35,7 @@
 //! Measured against the alternatives in `docs/estimation/saem.qmd`, "Where each part comes from".
 
 use crate::estimation::inner_optimizer as inner;
+use crate::estimation::saem_imh::{gn_map_refine, IMH_GN_MAX_STEPS};
 use crate::pk::event_driven::EventSchedule;
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{
@@ -56,31 +58,53 @@ pub(crate) struct Posterior {
 }
 
 impl Posterior {
-    /// At `params`, the mode followed from an earlier one (`warm`). Without one it is the lowest
-    /// that FOCEI's cold multi-start finds: a chain does not leave the basin it starts in. `None`
-    /// where the engine has no curvature for the subject.
+    /// At `params`, the mode followed from an earlier one (`warm`) by Gauss–Newton steps on the
+    /// curvature, by the full search where those do not settle. Without one it is the lowest that
+    /// FOCEI's cold multi-start finds: a chain does not leave the basin it starts in. `None` where
+    /// the engine has no curvature for the subject.
     pub(crate) fn at(
         model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: Option<&[f64]>,
         schedule: Option<&EventSchedule>, options: &FitOptions,
     ) -> Option<Self> {
-        let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
-        #[rustfmt::skip]
-        let ebe = match warm {
-            Some(_) => inner::find_ebe_cached(
-                model, subject, params, iterations, tol, warm, None, 0, schedule,
-                inner::InnerSolvePolicy { init_is_warm: true, ..Default::default() },
-            ),
-            None => inner::find_ebe_for_stage(
-                model, subject, params, iterations, tol, None, None, options.inner_restarts, options,
-            ),
+        let curvature = |z: &[f64]| {
+            if subject.observations.is_empty() && subject.obs_records.is_empty() {
+                // Nothing observed: the posterior is the prior.
+                return Some(prior_precision(model, params, z.len()));
+            }
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, z)
+                .filter(|h| h.nrows() == z.len())
         };
-        let mode: Vec<f64> =
-            ebe.eta.iter().chain(ebe.kappas.iter().flat_map(|k| k.iter())).copied().collect();
-        if ebe.hard_reject || !mode.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let h = crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &mode)
-            .filter(|h| h.nrows() == mode.len())?;
+        let followed = warm.and_then(|warm| {
+            let target = Target::at(model, subject, params, schedule);
+            let gradient = |z: &[f64]| target.nll_gradient(z).map(|v| v.1);
+            let prior = prior_precision(model, params, warm.len());
+            gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)
+        });
+        let (mode, h) = match followed {
+            Some((mode, h, true)) => (mode, h),
+            _ => {
+                let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
+                #[rustfmt::skip]
+                let ebe = match warm {
+                    // Further than Gauss–Newton follows: the parameters jumped.
+                    Some(_) => inner::find_ebe_cached(
+                        model, subject, params, iterations, tol, warm, None, 0, schedule,
+                        inner::InnerSolvePolicy { init_is_warm: true, ..Default::default() },
+                    ),
+                    None => inner::find_ebe_for_stage(
+                        model, subject, params, iterations, tol, None, None,
+                        options.inner_restarts, options,
+                    ),
+                };
+                let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
+                let mode: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
+                if ebe.hard_reject || !mode.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let h = curvature(&mode)?;
+                (mode, h)
+            }
+        };
         let l = h.cholesky()?.inverse().cholesky()?.l();
         Some(Self { mode, l })
     }
@@ -88,6 +112,60 @@ impl Posterior {
     /// `ln |L|`: with the density at the mode, the Laplace value of the marginal.
     pub(crate) fn log_det(&self) -> f64 {
         self.l.diagonal().iter().map(|d| d.pln()).sum()
+    }
+}
+
+/// The precision of the prior of `z = [η, κ₁..κ_K]`, `n` long.
+pub(crate) fn prior_precision(
+    model: &CompiledModel, params: &ModelParameters, n: usize,
+) -> DMatrix<f64> {
+    let (n_eta, n_kappa) = (model.n_eta, model.n_kappa.max(1));
+    let mut inv = DMatrix::zeros(n, n);
+    inv.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.inv);
+    for at in (n_eta..n).step_by(n_kappa) {
+        let iov = params.omega_iov.as_ref().expect("occasion effects have an Ω");
+        inv.view_mut((at, at), (n_kappa, n_kappa)).copy_from(&iov.inv);
+    }
+    inv
+}
+
+/// The likeliest class of a mixture's subject by the Laplace value of each class's marginal,
+/// `log_p` the classes' prior log probabilities and `at` each one's posterior with the NLL at its
+/// mode. `None` where no class has a posterior.
+pub(crate) fn likeliest_class(log_p: &[f64], at: &[Option<(Posterior, f64)>]) -> Option<usize> {
+    let evidence = |c: usize| at[c].as_ref().map(|(p, nll)| log_p[c] - nll + p.log_det());
+    (0..at.len())
+        .filter_map(|c| Some((evidence(c)?, c)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|v| v.1)
+}
+
+/// When mode and curvature are taken again: once Ω and σ, which with the data set the curvature,
+/// can have moved the whole way to their targets. Per iteration they go at most the share `gamma`
+/// of it. Our own rule; f-SAEM renews at every iteration, for 1.5 to 3.6 times the work of a fit
+/// and hardly better estimates.
+#[derive(Default)]
+pub(crate) struct Renewal {
+    moved: f64,
+}
+
+/// What a renewal does with the chains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Chains {
+    /// They start at the mode: at first, and while Ω is held, when the first M-steps can carry θ,
+    /// and the posterior with it, further than a chain follows.
+    Start,
+    Stay,
+}
+
+impl Renewal {
+    pub(crate) fn due(&mut self, k: usize, gamma: f64, burnin: usize) -> Option<Chains> {
+        self.moved += gamma;
+        if k > 1 && self.moved < 1.0 - f64::EPSILON.sqrt() {
+            return None;
+        }
+        self.moved = 0.0;
+        Some(if k <= burnin.max(1) { Chains::Start } else { Chains::Stay })
     }
 }
 
@@ -102,7 +180,22 @@ pub(crate) struct Target<'a> {
     pub(crate) schedule: Option<&'a EventSchedule>,
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    pub(crate) fn at(
+        model: &'a CompiledModel, subject: &'a Subject, params: &'a ModelParameters,
+        schedule: Option<&'a EventSchedule>,
+    ) -> Self {
+        Self {
+            model,
+            subject,
+            theta: &params.theta,
+            omega: &params.omega,
+            omega_iov: params.omega_iov.as_ref().filter(|_| model.n_kappa > 0),
+            sigma: &params.sigma.values,
+            schedule,
+        }
+    }
+
     pub(crate) fn nll(&self, z: &[f64]) -> f64 {
         let Self { model, subject, theta, omega, omega_iov, sigma, schedule } = *self;
         let (eta, kappas) = z.split_at(model.n_eta);

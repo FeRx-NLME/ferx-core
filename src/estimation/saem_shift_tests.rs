@@ -26,14 +26,11 @@ fn the_shift_leaves_the_marginal_and_removes_the_missing_information() {
         lower: &bounds,
         upper: &bounds,
         gamma: 1.0,
-        inner_maxiter: 200,
-        inner_tol: 1e-10,
     };
     // `x = ln BWT`, so `dθ/dx = θ`.
     let chain = [params.theta[2]];
-    let at = step.at_mode(0, &[0.0, 0.0], &chain).expect("a mode");
-    let subject = &population.subjects[0];
-    let response = at.response(&model, subject, &params, step.cols, &chain).expect("a response").a;
+    let (_, response) = step.response(0, &[0.0, 0.0], &chain).expect("a response");
+    let response = response.a;
     let other = DMatrix::from_column_slice(2, 1, &[0.3, -0.5]);
     let none = DMatrix::zeros(2, 1);
     let sd = [0.1_f64, 0.05_f64.sqrt()];
@@ -69,11 +66,7 @@ fn the_shift_leaves_the_marginal_and_removes_the_missing_information() {
     assert!(left < 0.3 * variance, "the score's variance: {left}, plain {variance}");
 }
 
-/// A weight exponent on CL that no random effect carries, its start half the value (0.75) the
-/// noise-free data of 30 subjects were made with.
-pub(crate) fn exponent_fixture() -> (CompiledModel, Population) {
-    let model = parse_model_string(
-        r"
+pub(crate) const EXPONENT_MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -98,17 +91,27 @@ pub(crate) fn exponent_fixture() -> (CompiledModel, Population) {
 
 [error_model]
   DV ~ proportional(PROP)
-",
-    )
-    .expect("parses");
+";
+
+/// A weight exponent on CL that no random effect carries, its start half the value (0.75) the
+/// noise-free data of 30 subjects were made with.
+pub(crate) fn exponent_fixture() -> (CompiledModel, Population) {
+    exponent_fixture_with(|_| 1.0)
+}
+
+/// [`exponent_fixture`] with every subject's clearance multiplied by `factor`.
+pub(crate) fn exponent_fixture_with(factor: impl Fn(usize) -> f64) -> (CompiledModel, Population) {
+    let model = parse_model_string(EXPONENT_MODEL).expect("parses");
     assert!(model.covariate_mu_refs.is_empty(), "the exponent must be left to the M-step");
     let n = 30;
     let subjects: Vec<Subject> = (0..n)
         .map(|i| {
             let u = |a: usize| 2.0 * ((i * a % n) as f64 + 0.5) / n as f64 - 1.0;
             let wt = 70.0 * (0.5 * u(7)).exp();
-            let (cl, v) =
-                (3.0 * (wt / 70.0).powf(0.75) * (0.1 * u(11)).exp(), 20.0 * (0.2 * u(13)).exp());
+            let (cl, v) = (
+                factor(i) * 3.0 * (wt / 70.0).powf(0.75) * (0.1 * u(11)).exp(),
+                20.0 * (0.2 * u(13)).exp(),
+            );
             let obs_times = vec![1.0, 4.0, 8.0, 16.0];
             let observations =
                 obs_times.iter().map(|t: &f64| 100.0 / v * (-cl / v * t).exp()).collect();
@@ -135,72 +138,247 @@ pub(crate) fn exponent_fixture() -> (CompiledModel, Population) {
     (model, population)
 }
 
-/// The mode-response step (`saem_shift`) brings a θ that no random effect carries from half its
-/// value to its marginal optimum in a few steps, and stays there.
+/// A step is taken only where the complete-data objective does not rise. From η far off their
+/// modes the full step at a wide bound would raise it.
 #[test]
-fn the_mode_response_moves_a_theta_without_a_random_effect() {
+fn a_step_does_not_raise_the_complete_data_objective() {
     let (model, population) = exponent_fixture();
     let n = population.subjects.len();
     let mut params = model.default_params.clone();
-    let cols = vec![2_usize];
-    let packs_log = vec![true; 3];
-    let lower: Vec<f64> = params.theta_lower.iter().map(|v| v.ln()).collect();
-    let upper: Vec<f64> = params.theta_upper.iter().map(|v| v.ln()).collect();
-    let mode_at = |p: &ModelParameters| -> Vec<Vec<f64>> {
-        population
-            .subjects
-            .iter()
-            .map(|s| {
-                let e = crate::estimation::inner_optimizer::find_ebe(
-                    &model, s, p, 200, 1e-10, None, None, 0,
-                );
-                e.eta.as_slice().to_vec()
-            })
-            .collect()
-    };
-    let mut one_step = |start: f64| {
-        params.theta[2] = start;
+    let packs_log = [true; 3];
+    let log = |v: &[f64]| v.iter().map(|v| v.ln()).collect::<Vec<f64>>();
+    let (lower, upper) = (log(&params.theta_lower), log(&params.theta_upper));
+    let mut damped = false;
+    for start in [0.02, 0.1, 0.4, 1.5, 2.9] {
+        for off in [-1.5, -0.7, 0.7, 1.5] {
+            params.theta[2] = start;
+            let mut x = log(&params.theta);
+            // Off along the weight, which is what the exponent answers to.
+            let mut etas: Vec<Vec<f64>> = population
+                .subjects
+                .iter()
+                .map(|s| vec![off * (s.covariates["WT"] / 70.0).ln(), 0.0])
+                .collect();
+            let (mut modes, mut damping) = (vec![vec![0.0; 2]; n], 0.0);
+            let step = ShiftStep {
+                model: &model,
+                population: &population,
+                schedules: &vec![None; n],
+                params: &params,
+                classes: None,
+                cols: &vec![2],
+                packs_log: &packs_log,
+                lower: &lower,
+                upper: &upper,
+                gamma: 1.0,
+            };
+            let objective = |x: &[f64], etas: &[Vec<f64>]| -> f64 {
+                let theta: Vec<f64> = x.iter().map(|v| v.exp()).collect();
+                (0..n).map(|i| step.target(i, &theta).nll(&etas[i])).sum()
+            };
+            let before = objective(&x, &etas);
+            let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
+            step.run(&mut x, &mut etas, &mut slots, &mut damping).expect("a response");
+            let after = objective(&x, &etas);
+            assert!(after <= before, "from {start}, {off}: {before} to {after}");
+            damped |= damping > 0.0;
+        }
+    }
+    assert!(damped, "premise: no start needs a shorter step");
+}
+
+/// [`EXPONENT_MODEL`] in two classes with a clearance each.
+pub(crate) fn exponent_mixture() -> String {
+    EXPONENT_MODEL
+        .replace(
+            "  theta TVV(",
+            "  theta TVCL2(10.0, 0.5, 60.0)\n  theta MIXL(0.0, -10.0, 10.0)\n  theta TVV(",
+        )
+        .replace("[covariates]", "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n\n[covariates]")
+        .replace(
+            "  CL = TVCL * WTN ^ BWT * exp(ETA_CL)",
+            "  CL = if (MIXNUM == 1) TVCL * WTN ^ BWT * exp(ETA_CL) else TVCL2 * WTN ^ BWT * exp(ETA_CL)",
+        )
+}
+
+/// A chain drawn into the second class moves as in a model that is that class alone.
+#[test]
+fn a_chain_moves_by_the_class_it_was_drawn_into() {
+    let (single, population) = exponent_fixture_with(|_| 4.0);
+    let mixture = parse_model_string(&exponent_mixture()).expect("parses");
+    let n = population.subjects.len();
+    let moved = |model: &CompiledModel, class: Option<usize>| {
+        let mut params = model.default_params.clone();
+        let at = |name: &str| model.theta_names.iter().position(|t| t == name).expect("a θ");
+        params.theta[at(if class.is_some() { "TVCL2" } else { "TVCL" })] = 12.0;
+        let cols = vec![at("BWT")];
+        let nt = params.theta.len();
+        let packs_log = vec![true; nt];
         let mut x: Vec<f64> = params.theta.iter().map(|v| v.ln()).collect();
-        let mut etas = mode_at(&params);
-        let (mut modes, mut damping) = (etas.clone(), 0.0);
-        let before = etas.clone();
+        let (lower, upper) = (vec![-9.0; nt], vec![9.0; nt]);
+        let (classes, by_class) = (vec![class.unwrap_or(0); n], vec![params.clone(); 2]);
         let step = ShiftStep {
-            model: &model,
+            model,
             population: &population,
             schedules: &vec![None; n],
             params: &params,
-            classes: None,
+            classes: class.map(|_| (classes.as_slice(), by_class.as_slice())),
             cols: &cols,
             packs_log: &packs_log,
             lower: &lower,
             upper: &upper,
             gamma: 1.0,
-            inner_maxiter: 200,
-            inner_tol: 1e-8,
         };
-        assert_eq!(
-            step.run(&mut x, &mut etas, &mut modes.iter_mut().collect::<Vec<_>>(), &mut damping),
-            Some(cols.clone())
-        );
-        // `ln CL_i` before and after: carried by η, not by θ.
-        assert!(etas.iter().flatten().chain(&x).all(|v| v.is_finite()));
-        let drift: Vec<f64> = population
-            .subjects
-            .iter()
-            .zip(before.iter().zip(&etas))
-            .map(|(s, (b, a))| {
-                let w = (s.covariates["WT"] / 70.0).ln();
-                (w * (x[2].exp() - start) + a[0] - b[0]).abs()
-            })
-            .collect();
-        (x[2].exp(), drift)
+        let (mut etas, mut modes) = (vec![vec![0.05, -0.02]; n], vec![vec![0.0; 2]; n]);
+        let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
+        step.run(&mut x, &mut etas, &mut slots, &mut 0.0).expect("a response");
+        (x[cols[0]], etas)
     };
-    // The data carry no noise, so with η held at the modes the plain M-step would not move at all.
-    let (first, _) = one_step(0.4);
-    assert!(first > 0.58, "one step from 0.4 to {first}");
-    let near = (0..5).fold(first, |at, _| one_step(at).0);
-    assert!((near - 0.75).abs() < 0.03, "after six steps at {near}");
-    let (next, drift) = one_step(near);
-    assert!((next - near).abs() < 1e-3, "still moving from {near} to {next}");
-    assert!(drift.iter().all(|d| *d < 1e-3), "individual clearances moved by {drift:?}");
+    let (want, etas) = moved(&single, None);
+    let (got, same) = moved(&mixture, Some(1));
+    assert!((want - 0.4_f64.ln()).abs() > 0.1, "premise: the step moves: {want}");
+    assert!((got - want).abs() < 1e-9, "the exponent's log {got}, alone {want}");
+    for (a, b) in etas.iter().flatten().zip(same.iter().flatten()) {
+        assert!((a - b).abs() < 1e-9, "an η {b}, alone {a}");
+    }
+}
+
+/// A θ stops at its bound and the η with it; at the bound it stays, and comes off it when the data
+/// ask for less.
+#[test]
+fn a_step_stops_at_a_bound() {
+    let (model, population) = exponent_fixture();
+    let n = population.subjects.len();
+    let mut params = model.default_params.clone();
+    let packs_log = [true; 3];
+    let (lower, upper) = (vec![-9.0; 3], vec![9.0, 9.0, 0.6_f64.ln()]);
+    let mut step_from = |population: &Population, start: f64, etas: &mut Vec<Vec<f64>>| {
+        params.theta[2] = start;
+        let mut x: Vec<f64> = params.theta.iter().map(|v| v.ln()).collect();
+        let (mut modes, mut damping) = (etas.clone(), 0.0);
+        let step = ShiftStep {
+            model: &model,
+            population,
+            schedules: &vec![None; n],
+            params: &params,
+            classes: None,
+            cols: &vec![2],
+            packs_log: &packs_log,
+            lower: &lower,
+            upper: &upper,
+            gamma: 1.0,
+        };
+        let mut slots: Vec<Option<&mut Vec<f64>>> = modes.iter_mut().map(Some).collect();
+        step.run(&mut x, etas, &mut slots, &mut damping).expect("a response");
+        x[2]
+    };
+    // The data were made with 0.75: `ln CL` misses `(0.75 − b)·ln(WT/70)`, which η carries.
+    let modes = |b: f64| -> Vec<Vec<f64>> {
+        let miss = |s: &Subject| (0.75 - b) * (s.covariates["WT"] / 70.0).ln();
+        population.subjects.iter().map(|s| vec![miss(s), 0.0]).collect()
+    };
+    let mut etas = modes(0.55);
+    let before = etas.clone();
+    assert_eq!(step_from(&population, 0.55, &mut etas), upper[2], "beyond 0.6 without the bound");
+    for (s, (a, b)) in population.subjects.iter().zip(etas.iter().zip(&before)) {
+        let w = (s.covariates["WT"] / 70.0).ln();
+        let drift = 0.05 * w + a[0] - b[0];
+        assert!(drift.abs() < 0.01, "ln CL moved by {drift}, η by {}", a[0] - b[0]);
+    }
+    let held = etas.clone();
+    assert_eq!(step_from(&population, 0.6, &mut etas), upper[2]);
+    assert_eq!(etas, held, "θ held, η moved");
+    // Clearances made with 0.4 ask for less.
+    let ln_wt = |i: usize| 0.5 * (2.0 * ((i * 7 % 30) as f64 + 0.5) / 30.0 - 1.0);
+    let (_, population) = exponent_fixture_with(|i| (-0.35 * ln_wt(i)).exp());
+    let mut etas: Vec<Vec<f64>> = (0..n).map(|i| vec![-0.2 * ln_wt(i), 0.0]).collect();
+    assert!(step_from(&population, 0.6, &mut etas) < upper[2]);
+}
+
+/// For events the curvature is exact: the joint Hessian of the term is the objective's by
+/// central differences, and the response is the derivative of the mode.
+#[test]
+#[cfg(feature = "survival")]
+fn an_event_response_is_the_derivative_of_the_mode() {
+    let text = std::fs::read_to_string("examples/tte_gompertz.ferx").expect("reads");
+    let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+    let subjects = [(61.16, EventType::Exact), (80.0, EventType::RightCensored)]
+        .into_iter()
+        .map(|(time, event_type)| Subject {
+            id: time.to_string(),
+            obs_records: vec![ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 }],
+            ..Default::default()
+        })
+        .collect();
+    let population = Population {
+        subjects,
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let mut params = model.default_params.clone();
+    params.omega = OmegaMatrix::from_matrix(
+        DMatrix::from_element(1, 1, 0.5),
+        params.omega.eta_names.clone(),
+        true,
+    );
+    let theta = params.theta.clone();
+    let cols = vec![0, 1];
+    let mode = |i: usize, p: &ModelParameters| {
+        let s = &population.subjects[i];
+        crate::estimation::inner_optimizer::find_ebe(&model, s, p, 500, 1e-12, None, None, 0).eta[0]
+    };
+    for i in 0..2 {
+        let at = mode(i, &params);
+        let step = ShiftStep {
+            model: &model,
+            population: &population,
+            schedules: &[None, None],
+            params: &params,
+            classes: None,
+            cols: &cols,
+            packs_log: &[true; 2],
+            lower: &[-20.0; 2],
+            upper: &[5.0; 2],
+            gamma: 1.0,
+        };
+        let nll = |z: &[f64]| step.target(i, &z[1..]).nll(&z[..1]);
+        let z = [at, theta[0], theta[1]];
+        let h: Vec<f64> = vec![1e-3, 1e-3 * theta[0], 1e-3 * theta[1]];
+        let hessian = crate::sens::ode_provider::adjoint::terms::non_gaussian_joint_hessian(
+            &model,
+            &population.subjects[i],
+            &theta,
+            &[at],
+            &cols,
+        )
+        .expect("an exact Hessian");
+        for a in 0..3 {
+            for b in 0..3 {
+                let f = |sa: f64, sb: f64| {
+                    let mut z = z;
+                    z[a] += sa * h[a];
+                    z[b] += sb * h[b];
+                    nll(&z)
+                };
+                let fd = (f(1.0, 1.0) - f(1.0, -1.0) - f(-1.0, 1.0) + f(-1.0, -1.0))
+                    / (4.0 * h[a] * h[b]);
+                let prior = if a + b == 0 { params.omega.inv[(0, 0)] } else { 0.0 };
+                let (got, unit) = (hessian[a][b] + prior, 1e-3 / h[a] * (1e-3 / h[b]));
+                assert!((got - fd).abs() < 2e-4 * unit, "subject {i} ({a}, {b}): {got}, FD {fd}");
+            }
+        }
+        let (_, r) = step.response(i, &[at], &theta).expect("a response");
+        for c in 0..2 {
+            let moved = |s: f64| {
+                let mut p = params.clone();
+                p.theta[c] *= (s * 1e-3).exp();
+                mode(i, &p)
+            };
+            let fd = (moved(1.0) - moved(-1.0)) / 2e-3;
+            assert!((r.a[(0, c)] - fd).abs() < 1e-3, "subject {i}, θ{c}: {}, FD {fd}", r.a[(0, c)]);
+        }
+    }
 }

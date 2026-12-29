@@ -1,7 +1,7 @@
 //! `saem_kernel = hmc` samples each subject's exact posterior, and the three things a fit with it
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
-use super::{transition, Chain, Posterior, Target, Trajectory};
+use super::{likeliest_class, transition, Chain, Chains, Posterior, Renewal, Target, Trajectory};
 use crate::estimation::inner_optimizer::find_ebe;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -208,6 +208,76 @@ fn the_trajectory_forgets_its_start_on_a_unit_normal() {
         let accept =
             2.0 * crate::stats::special::normal_cdf(-(d as f64).sqrt() * step * step / 8.0);
         assert!(accept > 0.65, "{d} dimensions: acceptance {accept}");
+    }
+}
+
+/// At the default run length mode and curvature are renewed every fifth iteration of the
+/// exploration, 18 times in the averaging phase; the chains start again only in the burn-in.
+#[test]
+fn the_renewals_of_a_default_run() {
+    let o = FitOptions::default();
+    let k1 = o.saem_n_exploration;
+    let mut renewal = Renewal::default();
+    let (mut start, mut stay) = (vec![], vec![]);
+    for k in 1..=k1 + o.saem_n_convergence {
+        let gamma = crate::estimation::saem::sa_step(k, k1, o.saem_step_exponent).min(0.2);
+        match renewal.due(k, gamma, o.saem_omega_burnin) {
+            Some(Chains::Start) => start.push(k),
+            Some(Chains::Stay) => stay.push(k),
+            None => {}
+        }
+    }
+    assert_eq!(start, [1, 6, 11, 16]);
+    assert_eq!(stay.iter().filter(|&&k| k > k1).count(), 18, "{stay:?}");
+    assert!(stay.iter().filter(|&&k| k <= k1).eq((21..=k1).step_by(5).collect::<Vec<_>>().iter()));
+}
+
+/// With equal densities at the modes and equal shares the wider posterior has the larger marginal.
+#[test]
+fn the_likeliest_class_counts_the_width_of_its_posterior() {
+    let of = |sd: f64, nll: f64| {
+        let l = DMatrix::from_diagonal_element(2, 2, sd);
+        Some((Posterior { mode: vec![0.0; 2], l }, nll))
+    };
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
+    // Width 25 times against a density e⁵ times as high, then against the prior shares.
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 8.0), of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[-6.0, -0.01], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[0.0, 0.0], &[None, of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[0.0], &[None]), None);
+}
+
+/// A subject nothing was observed in has its prior as posterior, an exact normal. In that:
+/// - a scale 1.85 times too wide makes two steps a half turn, `x → −x`, which a trajectory of
+///   fixed length and step never leaves; the drawn step does.
+/// - scales 2 to 3 times too wide put the first step at the stability limit, so that rejections and
+///   second tries are common: the moments stay the prior's.
+#[test]
+fn a_misjudged_scale_changes_neither_the_target_nor_the_reach() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let mut s = subject();
+    (s.obs_times, s.observations, s.obs_cmts, s.cens) = (vec![], vec![], vec![], vec![]);
+    let p = &model.default_params;
+    let target = target(&model, &s, p);
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("the prior");
+    assert!(at.mode.iter().all(|m| m.abs() < 1e-12));
+    assert!((&at.l - &p.omega.chol).amax() < 1e-12, "its posterior is not its prior: {}", at.l);
+    for (scale, n) in [(1.0, 20_000), (1.85, 20_000), (2.4, 60_000), (3.0, 60_000)] {
+        let l = &at.l * scale;
+        let mut rng = StdRng::seed_from_u64(3784);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), gradient: None };
+        let mut square = [0.0; 2];
+        for _ in 0..n {
+            transition(&mut chain, &l, &target, &mut rng);
+            for d in 0..2 {
+                square[d] += chain.z[d].powi(2) / n as f64;
+            }
+        }
+        for d in 0..2 {
+            let ratio = square[d] / p.omega.matrix[(d, d)];
+            assert!((ratio - 1.0).abs() < 0.05, "scale {scale}, η{d}: variance ratio {ratio}");
+        }
     }
 }
 
@@ -480,13 +550,186 @@ fn a_frem_fit_keeps_its_pk_variability() {
     }
 }
 
-/// The same θ through a fit: with the plain M-step it has hardly left its start at the end.
+/// A θ without a random effect, through a fit: with the plain M-step it has hardly left its start
+/// at the end. A subject without observations takes part with its prior, and does not stop it.
 #[test]
 fn a_fit_reaches_a_theta_without_a_random_effect() {
-    let (model, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let mut empty = population.subjects[0].clone();
+    empty.id = "dose only".into();
+    (empty.obs_times, empty.observations) = (vec![], vec![]);
+    (empty.obs_cmts, empty.cens) = (vec![], vec![]);
+    population.subjects.push(empty);
     let fit = fit_hmc(&model, population.subjects, &["WT"]);
     assert!((fit.theta[2] - 0.75).abs() < 0.03, "the exponent is {}", fit.theta[2]);
-    assert!(!fit.warnings.iter().any(|w| w.contains("NO associated ETA")), "{:?}", fit.warnings);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(31));
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+fn warns(fit: &FitResult, text: &str) -> bool {
+    fit.warnings.iter().any(|w| w.contains(text))
+}
+
+/// One subject on the random walk (FREM rows with occasions) keeps its η in the joint step; the
+/// others still bring the θ to its value.
+#[test]
+fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("  sigma PROP", "  kappa KAPPA_V ~ 0.001\n  sigma PROP")
+        .replace("exp(ETA_V)", "exp(ETA_V + KAPPA_V)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut subjects = population.subjects;
+    for s in &mut subjects {
+        s.occasions = vec![1; 4];
+        s.dose_occasions = vec![1];
+    }
+    subjects[4].fremtype = vec![0, 0, 0, 1];
+    let fit = fit_hmc(&model, subjects, &["WT"]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(29));
+    assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
+    assert!(warns(&fit, "1 of 30 subjects have no gradient"), "{:?}", fit.warnings);
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+/// In a mixture every chain moves with the response of the class it was drawn into: clearances four
+/// times apart in the two classes, one exponent.
+#[test]
+fn a_mixture_reaches_a_theta_without_a_random_effect() {
+    use crate::estimation::saem_shift::tests::{exponent_fixture_with, exponent_mixture};
+    let (_, population) = exponent_fixture_with(|i| if i % 2 == 0 { 1.0 } else { 4.0 });
+    let text = exponent_mixture();
+    let model = parse_model_string(&text).expect("parses");
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    let value = |n: &str| fit.theta[fit.theta_names.iter().position(|t| t == n).expect(n)];
+    assert!((value("BWT") - 0.75).abs() < 0.05, "the exponent is {}", value("BWT"));
+    assert!((value("TVCL") / 3.0 - 1.0).abs() < 0.1, "class 1: {}", value("TVCL"));
+    assert!((value("TVCL2") / 12.0 - 1.0).abs() < 0.1, "class 2: {}", value("TVCL2"));
+}
+
+/// The same for an event endpoint, whose curvature is its own.
+#[test]
+#[cfg(feature = "survival")]
+fn an_event_model_brings_its_thetas_to_the_optimum() {
+    let read = |p: &str| std::fs::read_to_string(p).expect("reads");
+    let model = crate::parser::model_parser::parse_full_model(&read("examples/tte_gompertz.ferx"))
+        .expect("parses")
+        .model;
+    let subjects: Vec<Subject> = read("data/tte_gompertz.csv")
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let event_type = if f[2] == "1" { EventType::Exact } else { EventType::RightCensored };
+            let time = f[1].parse().expect("a time");
+            Subject {
+                id: f[0].into(),
+                obs_records: vec![ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 }],
+                ..Default::default()
+            }
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    // The best of ten long fits: 398.559 by importance sampling, at α 0.0020, γ 0.050.
+    assert!((fit.theta[1] / 0.05 - 1.0).abs() < 0.3, "γ {}", fit.theta[1]);
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+/// One averaging iteration leaves some of 24 chains where they were, and the fit counts them; over
+/// a whole averaging phase every chain moves.
+#[test]
+fn chains_that_do_not_move_are_counted() {
+    let model = parse_model_string(SHARP_MODEL).expect("parses");
+    let population = Population {
+        subjects: (0..24).map(sharp_subject).collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    for (n, still) in [(1, true), (250, false)] {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_n_convergence: n,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        assert_eq!(
+            warns(&fit, "subjects did not move in the averaging"),
+            still,
+            "{n} iterations {:?} {:?}",
+            fit.warnings,
+            fit.omega
+        );
+    }
+}
+
+/// Where the joint step is not available the fit says which θ move the slow way.
+#[test]
+fn a_fit_without_the_joint_step_says_so() {
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("  DV ~ proportional(PROP)", "  log(DV) ~ additive(PROP)");
+    let model = parse_model_string(&text).expect("parses");
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    assert!(warns(&fit, "estimated parameter(s) [BWT]"), "{:?}", fit.warnings);
+}
+
+/// In the averaging phase a θ without a random effect moves by the Robbins–Monro step: its
+/// estimate varies between seeds by far less than one draw's.
+#[test]
+fn the_joint_step_averages() {
+    let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    // 40 % residual noise, a fixed pattern.
+    for (i, s) in population.subjects.iter_mut().enumerate() {
+        for (j, y) in s.observations.iter_mut().enumerate() {
+            *y *= 1.0 + 0.4 * (((i * 7 + j * 11) % 13) as f64 / 6.0 - 1.0);
+        }
+    }
+    let estimates: Vec<f64> = (1..=6)
+        .map(|seed| {
+            let options = FitOptions {
+                method: EstimationMethod::Saem,
+                saem_kernel: SaemKernel::Hmc,
+                saem_seed: Some(seed),
+                saem_n_exploration: 40,
+                saem_n_convergence: 200,
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            crate::fit(&model, &population, &model.default_params, &options).expect("fits").theta[2]
+        })
+        .collect();
+    let mean = estimates.iter().sum::<f64>() / 6.0;
+    let sd = (estimates.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / 5.0).sqrt();
+    assert!(sd < 0.01, "sd over seeds {sd}: {estimates:?}");
+}
+
+/// The averaged score moves the same θ alone, so the two are refused together, by the check too.
+#[test]
+fn hmc_refuses_the_averaged_score() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        saem_mstep_solver: SaemMstepSolver::ScoreSa,
+        ..FitOptions::default()
+    };
+    let population = Population {
+        subjects: vec![subject(); 4],
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let e = crate::fit(&model, &population, &model.default_params, &options).unwrap_err();
+    assert!(e.to_string().contains("mstep_solver = score_sa"), "{e}");
 }
 
 /// A subject the engine has no curvature for keeps the random walk, and the fit says so: here

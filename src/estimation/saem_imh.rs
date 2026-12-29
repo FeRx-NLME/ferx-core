@@ -103,7 +103,7 @@ const GN_STEP_MAHA_CAP: f64 = 3.0;
 /// extra Jacobian). Once the cached η̂ tracks the mode, steps fall well below
 /// this and the rebuild stops happening — which is what makes a steady-state
 /// refresh cost one gradient and one Jacobian.
-pub(crate) const GN_RECURVE_MAHA: f64 = 0.25;
+const GN_RECURVE_MAHA: f64 = 0.25;
 
 /// Newton-step length, in the same `H̃` metric, below which the MAP search is
 /// converged: the step is a rounding error on the conditional's own scale.
@@ -472,8 +472,8 @@ pub(crate) fn refresh_proposal(
         g
     };
 
-    let Some((eta_hat, precision)) =
-        gn_map_refine(&gradient_at, &curvature_at, eta_warm, omega, max_steps.max(1))
+    let Some((eta_hat, precision, _)) =
+        gn_map_refine(&gradient_at, &curvature_at, eta_warm, &omega.inv, max_steps.max(1))
     else {
         counters.decline();
         return None;
@@ -599,23 +599,26 @@ fn chol_solve(l: &DMatrix<f64>, g: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Gauss-Newton MAP refinement, returning `(η̂, H̃ at η̂)`.
+/// Gauss-Newton MAP refinement, returning `(η̂, H̃ at η̂, settled)`.
 ///
 /// Each step solves `H̃ δ = g` and moves to `η − δ`, trust-regioned at
 /// [`GN_STEP_MAHA_CAP`] in the `H̃` metric (`‖δ‖²_H̃ = gᵀδ`) and rejected
-/// outright if it would leave the prior ball ([`GN_RUNAWAY_MAHA_PER_ETA`]).
+/// outright if it would leave the prior ball ([`GN_RUNAWAY_MAHA_PER_ETA`]), `prior` its
+/// precision.
 ///
 /// Convergence ([`GN_CONVERGED_MAHA`]) and re-curvature ([`GN_RECURVE_MAHA`])
 /// are separate decisions: an earlier version used the re-curvature threshold as
 /// the convergence test too, which stopped the search after one short step and
 /// left it 7 prior SDs from the mode on the stress fixture. The curvature
-/// returned is always one built within `GN_RECURVE_MAHA` of the returned η̂.
-fn gn_map_refine(
+/// returned is always one built within `GN_RECURVE_MAHA` of the returned η̂. Last whether the
+/// search settled: its final step was shorter than that.
+pub(crate) fn gn_map_refine(
     gradient_at: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
-    curvature_at: &dyn Fn(&[f64]) -> Option<DMatrix<f64>>, eta_warm: &[f64], omega: &OmegaMatrix,
+    curvature_at: &dyn Fn(&[f64]) -> Option<DMatrix<f64>>, eta_warm: &[f64], prior: &DMatrix<f64>,
     steps: usize,
-) -> Option<(Vec<f64>, DMatrix<f64>)> {
+) -> Option<(Vec<f64>, DMatrix<f64>, bool)> {
     let n_eta = eta_warm.len();
+    let mut settled = false;
     let runaway = GN_RUNAWAY_MAHA_PER_ETA * n_eta as f64;
     let mut eta = eta_warm.to_vec();
     let mut precision = curvature_at(&eta)?;
@@ -634,12 +637,13 @@ fn gn_map_refine(
             break;
         }
         let len = len2.max(0.0).sqrt();
+        settled = len < GN_RECURVE_MAHA;
         if len < GN_CONVERGED_MAHA {
             break;
         }
         let scale = if len > GN_STEP_MAHA_CAP { GN_STEP_MAHA_CAP / len } else { 1.0 };
         let cand: Vec<f64> = (0..n_eta).map(|j| eta[j] - scale * delta[j]).collect();
-        if !cand.iter().all(|v| v.is_finite()) || quad_form(&omega.inv, &cand) > runaway {
+        if !cand.iter().all(|v| v.is_finite()) || quad_form(prior, &cand) > runaway {
             break;
         }
         eta = cand;
@@ -649,7 +653,7 @@ fn gn_map_refine(
             stale_by = 0.0;
         }
     }
-    Some((eta, precision))
+    Some((eta, precision, settled))
 }
 
 // ---------------------------------------------------------------------------
