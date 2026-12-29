@@ -23,7 +23,40 @@ section of the SDLC for the versioning policy).
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-11-28
+## [0.5.0] - 2026-12-29
+
+**Known issues in this release.**
+
+- **Memory of Laplace fits** (#3619). A `laplace` fit with inter-occasion variability and
+  multiple dosing can still need many gigabytes of memory, and more with more doses. The
+  covariance step sets the peak: on one such fit (macOS, 8 threads) it was about 14 GB, against
+  3 GB with `covariance = false`. If memory runs out, set `analytic_cov_hessian = false`, which
+  computes the standard errors by finite differences. On the same fit that peaked at about 4 GB
+  and took about three times as long, with the standard errors within 1%. Running on 1 thread
+  only lowered the peak to 11 GB.
+- **`TIME` compared with a number in `[odes]`** (#3523). The ODE solver does not stop at a
+  switch such as `if (TIME > 7)`, so predictions just after it can be off by a few percent at the
+  default tolerance. Put the number in an individual parameter (`TON = 7`, then
+  `if (TIME > TON)`), which makes the solver stop there, or set a tighter `ode_reltol`.
+- **An additional dose that falls on an `SS=1` dose** (#3544). Additional doses are given
+  at `TIME + k*II`. With an interval such as 8.1 h this sum can round to just below the `TIME`
+  written for a later `SS=1` dose. An observation at that same `TIME`, listed before the `SS=1`
+  dose, then misses the additional dose, without a warning. Write that additional dose
+  as its own row at that `TIME`, and lower `ADDL` to match. Intervals of 6, 8, 12 and 24 h were
+  not affected in our checks.
+- **An estimated infusion duration or rate** (#3780). When a subject's infusion ends
+  exactly at a sample time, its individual estimate lies on a corner of the objective, and the
+  gradient of the fit is wrong there. The predictions and the objective value are
+  correct, but the fit can end as `not_converged`, or stop slightly above the lowest objective:
+  about 4 in 10 fits to our simulated datasets did not converge. Try other starting values and
+  keep the fit with the lowest objective. In about 1 fit in 100 the standard errors were far too
+  large, with a warning.
+- **A cancelled dose with a lag still changes `TAD` in `[odes]`** (#3794). When an `SS=1` record
+  or a reset cancels a lagged dose before it arrives, a model whose `[odes]` block reads `TAD`
+  still counts from the planned arrival. Predictions after that time are wrong, without a
+  warning, until the next dose arrives. They were 4 to 9% off in one example. If the dose is
+  cancelled at every lag the fit can reach, delete its row from the data. Models that do not read
+  `TAD`, and doses without a lag, are not affected.
 
 **Licensing changes in this release** (#3181, #3183, #3184).
 
@@ -52,6 +85,27 @@ CV% for log-normal variances (#1858), adaptive-dosing outcome metrics scored on 
 signal (#946), and `fit()` honouring `FitOptions::bloq_method` (#1824). Model files that
 parsed before may now be refused where ferx used to ignore part of them; `ferx check`
 names the line.
+
+**Results that can change.** Refit a model that one of these applies to:
+
+- **Every SAEM fit** moves a little: the convergence step is now `(k − K1)^-0.6`.
+  `saem_step_exponent = 1` restores the old step (#3433).
+- **A minus sign in front of a power** applies to the whole power: `-X^2` is now `-(X^2)`, and
+  was `(-X)^2` (#3778).
+- **A bare bioavailability or lag time** applies only to doses into compartment 1. Declare
+  `F{n}` / `ALAG{n}` for doses into compartment n (#3620).
+- **An `SS=1` dose record** cancels the `ADDL` doses still due, as in NONMEM (#3762).
+- **`TAD` after an `SS=1` dose** keeps counting past `II` until the next dose in the data. It
+  used to restart at every multiple of `II` (#3786).
+- **An ODE solve that does not finish** counts as failed. Its last value was scored as a
+  prediction before (#3738).
+- **The default `ode_abstol`** follows the scale of the data when doses or observations are
+  below 1 (#2960), and starts from `1e-8` instead of `1e-6` in fits with `laplace` (#3757).
+- **Multi-start fits and model searches** keep `FIX` thetas at their value. With `n_starts > 1`,
+  and in searches by default, they were moved before (#3768).
+
+A model search started with another ferx version cannot be resumed: run it again without
+`--resume` (#3768).
 
 ### Added
 - **A fit records the settings of the stage that produced its estimates, and `run_covariance`
@@ -1057,6 +1111,228 @@ names the line.
   spellings ferx-r writes), and `AdaptiveSummaryMetric::from_label` / `SCALARS` read a
   scalar metric back. `summarize_adaptive`'s threshold refusal now names the metric by
   its label (`the threshold for CUM_DOSE is inf`) instead of its Rust name.
+- **`[diffusion]` accepts explicit bounds** (#19): `central ~ 0.1 (1e-6, 100)` sets the
+  lower and upper bound of `DIFF_CENTRAL` (default `[0, ∞)`), so a small positive lower
+  bound can keep the EKF away from a zero variance. Trailing text on a `[diffusion]`
+  line, such as a malformed bounds group, is now a parse error instead of being
+  silently ignored.
+- Adaptive dosing: the default-on verifier now re-derives every controller dose's bioavailability `F` from the PK its decision reads and fails the run when the dose ledger's `f_applied` differs, naming the subject, decision, compartment and both values; it also checks that each decision's ledger rows match the doses its log reports. The frozen-schedule replay reuses the ledger's `F`, so it could not see an `F` taken from the wrong PK snapshot (#947).
+- Adaptive dosing: the default-on verifier now audits every decision of a declarative `[adaptive_dosing]` controller. It replays the block's rules (first match, `confirm`, level and interval saturation, `stop`, points not yet due) on the signal values the decision log recorded, from the subject's own dose plan. It fails the run, naming the subject and the decision, when a decision's time, its outcome, a dose's time, amount, compartment or rate, or the interval left in force differs to the bit. A closure controller passed to `simulate_adaptive` has no rules and is not audited (#947).
+- **`Strictness::max_rse_pct` excludes a candidate with a non-identified θ** (#1557):
+  a new strictness gate (and `.ferxsearch` `[strictness]` key) fails a fit whose
+  free-θ relative standard error exceeds the bound, default **1000 %**. It catches
+  a collapsed peripheral compartment whose covariance step did not floor and so
+  left a well-conditioned matrix (warfarin's one-peripheral candidate: condition
+  number 12.5, TVQ RSE 64 087 %), which `check_strictness` previously passed and
+  model search ranked. Searches with default strictness now exclude such candidates;
+  set a larger `max_rse_pct` to keep them.
+- **Random-effect shape transforms: `boxcox(η, λ)`, `tdist(η, ν)`, `johndraper(η, λ)` and the
+  `[eta_shape]` block** ([#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716)). Write
+  `CL = TVCL * exp(boxcox(ETA_CL, LAMBDA))`, or keep `CL = TVCL * exp(ETA_CL)` and declare
+  `ETA_CL ~ boxcox(LAMBDA)` (or `boxcox()` to auto-declare `LAMBDA_ETA_CL` at Pharmpy's defaults) in
+  `[eta_shape]`. The transforms are Petersson et al. 2009's, the formulas Pharmpy generates;
+  `boxcox` is exact through λ = 0, where the hand-written form is `0/0`. Gradients stay analytic
+  (including `∂/∂λ`), and the objective, posthoc ETAs and IPRED match NONMEM 7.6 to ~1e-7. A
+  shaped ETA's omega row prints no CV% for now; a shape-aware spread is planned.
+- **Non-Gaussian random-effect distributions on the omega line**
+  ([#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716)): `omega ETA ~ ω density KIND`,
+  with every distribution Pumas's `@random` block takes for a scalar or vector random effect
+  (t, logistic, Laplace, Cauchy, Gumbel, NIG, p-generalized Gaussian, GEV, the bounded kernels,
+  gamma, inverse gamma, log-normal (`lognormal`, median 1: the classic `TV·exp(η)`, compiled
+  as that Gaussian ETA; `lognormal_mean`, mean 1), chi, Weibull, Fréchet, inverse Gaussian, beta prime,
+  noncentral χ², Pareto, GPD, Lévy, beta, logit-normal and more) and `truncated(KIND, lo, hi)`.
+  As in Pumas, the ETA is the distributed quantity: `CL = TVCL * ETA_CL` under `density gamma`
+  is a Gamma clearance of mean `TVCL`. Blocks take `density t(ν)` (multivariate t),
+  `density lognormal` / `lognormal_mean` (multivariate log-normal) and `density copula(ETA_A = KIND, …)` (a
+  Gaussian copula of named univariate margins); IOV `kappa` lines take a density; FREM and
+  `[mixture]` class overrides work with density ETAs; Bayes takes
+  `bayes_omega_prior = inversewishart | wishart | lkj(η)`. The exact prior enters FOCE, FOCEI,
+  Laplace, IMP/IMPMAP, SAEM/MCEM, Bayes and VI with exact gradients, and simulation draws each
+  distribution. Kinds with a kink or a positive-density edge are refused where the reported
+  objective reads the prior's curvature (the FOCE family, Laplace, `vi_final_ofv = laplace`,
+  `saem_ofv = focei`); under IMP their `ofv`, AIC and BIC are the importance-sampling −2 log L,
+  and the covariance step is skipped (`W_DENSITY_NO_COVARIANCE`). A positive density ETA read
+  under `exp`/`log` is refused with the line to write, and a density with a shape transform on
+  the same ETA is refused. A density ETA's omega or KAPPA row is followed by its distribution,
+  its exact mean with CV% or SD, and the 5th/50th/95th percentiles of its effect with 95%
+  intervals from the covariance matrix (console and fit YAML). EBEs, the conditional
+  distribution and supplied η (`SuppliedEtas`) are on the effect's scale, and shrinkage is
+  computed there (by IQR where the effect has no closed-form moments). Every θ row that is a
+  parameter's typical value says whether it is the mean, median or geometric mean
+  (`typical_value_of` / `typical_value_statistic` in the fit YAML). A shape transform is declared in
+  `[eta_shape]` only, and an `[eta_shape]` `tdist` θ whose bounds reach ν < 3 is refused
+  ([#1731](https://github.com/FeRx-NLME/ferx-core/issues/1731)).
+- **Every copula Copulas.jl 1.0.1 has that can be a random-effect prior**
+  ([#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716)): a `copula (ETA_A, ETA_B) ~
+  FAMILY(θ)` line joins ETAs declared on their own `omega` lines, each keeping its own margin,
+  with the Archimedean families (Clayton, Frank, Gumbel, Joe, AMH, inverse Gaussian,
+  Gumbel–Barnett, BB1–BB3, BB6–BB10), the extreme-value ones (Galambos, mixed, Hüsler–Reiss,
+  extremal-t, asymmetric logistic / Galambos / mixed), the Archimax BB4 and BB5, FGM and
+  Plackett, and the constructions `survival(…)`, `rotated90/180/270(…)`, `khoudraji(…)`,
+  `liebscher(…)` and `nested(…)`. The t copula is `family = t(NU)` on a `block_omega`
+  copula. Each is checked against Copulas.jl, with exact gradients under every estimator.
+- SIR's kept resamples now carry one descriptor per packed column (name, block, packing kind) on `FitResult.sir_resamples_columns`, written to `.fitrx` as `sir.resamples_columns`, so a reader can back-transform each column of `sir_resamples_packed` without rebuilding the packing rule; `PackingKind::unpack` applies it (#1863).
+- **A drug-driven (ODE-accumulated) hazard now supports a `TIME`-dependent disposition**
+  (#1920): the hazard pass runs `$PK` at every record, as NONMEM and the Gaussian predictions
+  do, so `CL = TVCL * (1 + KT * TIME)` reaching `[event_model] hazard =` through the `[odes]`
+  RHS or an `init(...)` seed now fits, predicts and simulates instead of being refused with
+  `E_ENDPOINT_TIME_DEPENDENT_PK` (#1853). The objective, its exact gradients,
+  `predict_survival()` and `simulate()`'s event times all read the per-record convention,
+  validated against NONMEM (`nonmem_anchor/pktte_tdep_pk.ctl`). A subject whose records share
+  one `$PK` snapshot is unchanged bit for bit.
+- **`W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE`** (#2647): `ferx check` and `fit()` now warn when
+  `bloq_method = m3` runs under the FOCEI objective with proportional or combined error, which biases
+  ω² up and the OFV down. Use AGQ (`method = laplace` with `n_agq > 1`) for M3 with that error model. It also warns for
+  `saem_ofv = focei`, whose reported OFV uses the same approximation (the SAEM estimates are unaffected).
+- A FOCE/FOCEI fit whose gradient line search fails now reports whether the objective jumps at the final estimates, and for how many subjects (#2713).
+- **`stats::npde::compute_tte_npde_for_fit`** (#2969): runs the time-to-event npde as
+  a fit with `npde_nsim > 0` does, returning the scores (or `None`) and the warnings in
+  the fit's wording — only `W_TTE_SOLVE_FAILED` kept, an unscorable input reported as
+  `W_NPDE_TTE_SKIPPED`. `fit()` calls it, so post-hoc callers such as ferx-r's
+  `ferx_calc_npde()` no longer restate those rules.
+- **K-PD models documented** (#2970): a new page, *K-PD Models (No Concentrations)*,
+  shows how to write linear, turnover and nonlinear (A50) K-PD models with the
+  existing closed forms, `[odes]` and Form C readouts, and when the EDK50 and A50
+  parameterisations differ. Three new examples (`kpd_linear_emax.ferx`,
+  `kpd_idr.ferx`, `kpd_nonlinear_a50.ferx`); the linear and nonlinear ones are
+  anchored against NONMEM 7.5.1.
+- **`vpc_cif()` warns about a stratum with no band** (#3115): like `vpc_tte()`,
+  `vpc_rtte()` and `vpc_kmmc()`, it now adds `W_VPC_EMPTY_STRATUM` to its `warnings`
+  when no grid time of a stratum has a band point, once per stratum (every cause band
+  shares the all-cause band's replicate count). The message names the stratum and the
+  reason: every grid time past the last time of every replicate curve, or too few
+  replicate curves defined at any grid time.
+- **`type = rtte, clock = forward` fits with an ODE-accumulated `hazard = ...` (joint PK-RTTE)** (#3152): the combination was refused at parse time. Each gap scores `H(tₖ) − H(tₖ₋₁)` off the one integrated cumulative hazard, so there is no new solve per gap; on the bundled RTTE data it matches the analytic exponential and Weibull families. `clock = reset` with an ODE hazard is still refused, now naming `clock = forward`, and `simulate()` refuses the model with `E_TTE_NOT_SIMULATABLE` (its event stream draws analytic hazards only).
+- New example page, **Concentration-QTc: a compartment-free model**: the Garnett 2018 white-paper C-QTc model (categorical TIME as indicator covariates, IIV on intercept and slope) and its placebo-subtracted crossover variant fitted to PhysioNet ECGRDVQ dofetilide and verapamil data, with the delta-method 90% CI at Cmax and a NONMEM `$PRED` and nlme comparison (#3163).
+- `[derived]` compartment reads (`depot`, `central`, `peripheral`, `compartments[i]`, and `integral(...)` over them) on a closed-form transit or inverse-Gaussian model now give exact states for a subject the model's ODE equivalent serves (a steady-state or infusion dose, an inverse-Gaussian flip-flop, a `TIME`-reading parameter, a time-varying covariate), in the closed form's `[depot, central, …]` layout, instead of `NaN`; the `W_DERIVED_CMT_TWIN_ANALYTICAL` warning is gone (#3179).
+- `summarize_adaptive` rows carry a Monte Carlo standard error `mc_se` (delete-one jackknife over sims, `None` for `Median`), so `summarize_contrast` reports the mean controller effect with a paired SE even without parameter uncertainty (#3215).
+- **`simulate()` draws a repeated-event stream from an ODE-accumulated `hazard = ...` (joint PK-RTTE, `clock = forward`)** (#3224): the model was refused with `E_TTE_NOT_SIMULATABLE`. The drug-driven threshold search carries on through each event on one solve, and on a hazard that does not read the PK it draws the analytic family's stream event for event. `clock = reset` with an ODE hazard stays refused, now citing #3507.
+- **DTMM simulation and prediction** (#3319): `simulate()` now draws a `[markov_model]
+  type = dtmm` endpoint record by record — the first record of each subject keeps its data
+  state, and each later state is drawn from the one-step transition probabilities given the
+  state simulated before — so simulation-based checks such as a VPC of state occupancy work
+  for DTMM models. `predict_categorical()` returns each record's one-step state
+  probabilities given the observed previous state. The refusals that remain (`predict()`
+  with no continuous row, IOV, a `[simulation]` design with no data) carry the new code
+  `E_DTMM_UNSUPPORTED` instead of `E_CTMM_UNSUPPORTED`.
+- `CompiledModel::has_structural_model()` reports whether a model declares a structural model; it is `false` for endpoint-only models (binary, count, CTMM/DTMM, PK-free TTE/RTTE), whose `pk_model` is only a placeholder (#3342).
+- **A converged fit with a near-singular Ω is checked for a lower optimum** (#3366):
+  when a single-start `foce` / `focei` / `laplace` / `gn` / `gn_hybrid` fit converges with
+  an estimated Ω correlation at `|ρ| ≥ 0.99`, ferx refits once from its θ and σ with the
+  initial Ω and warns with `W_LOWER_OPTIMUM_FOUND` (status `converged_with_issues`) when
+  that refit lands more than 0.5 OFV lower, giving its full estimate in the message and in
+  the warning's `details`; otherwise it notes `W_LOWER_OPTIMUM_NOT_FOUND` at Info. The
+  reported estimates are not replaced. On a
+  melphalan two-compartment model the default fit stopped at 2686.67 with no warning while
+  a lower optimum sat at 2685.91.
+- **The covtab marks records `[data_selection]` excluded** (#3369): `{model}-covtab.csv`,
+  the `.fitrx` bundle's `covtab.csv` and `FitResult::covariate_table`
+  (`CovariateRow::used`) gain a `USED` column, `1` for a record the fit used and `0`
+  for one an `ignore`, `accept` or `ignore_subjects` rule removed (or whose subject
+  the filter dropped). The table still echoes every input row. `USED` is now a
+  reserved `[covariates]` name. The `.fitrx` `format_version` moves to `"3"` and the
+  fit JSON `schema_version` to `2`; older bundles and fit JSON files are refused
+  with a version error and must be refitted.
+- `[fit_options] npde_match = optimal | nearest | rank` (and a `match_method` argument on `stats::npde::compute_npde_npd`/`compute_npde_npd_diag`) propensity-score matches the NPDE/NPD reference distribution's η to the subjects' posthoc η, as `SimulateOptions::match_method` does for the VPC, so adaptively dosed data no longer show a spurious NPDE trend against the design. A matched fit records the method as `npde_match` in the fit YAML and `.fitrx` (#3388).
+- **`[derived]` `max`, `min` and `tmax` take `step=` and a window, and `integral()` takes
+  `obs = true`** (#3423). `max(IPRED, step=0.01)` reads the model's peak on a grid joined with
+  the observation times, where the bare `max(IPRED)` (unchanged) reports the highest sampled
+  prediction, 5–12 % low on a sparse design. `window=P` (with `anchor=`) or `from=`/`to=` give a
+  value per window `[from, to)`. On the grid a window also reads the level just before its right
+  edge, so `min(IPRED, window=12, step=0.1)` is the trough before each next dose.
+  Without a window, `step=` gives one value per `EVID=3`/`4` session. On `DV`, which exists
+  only at the observations, `step=` is ignored with `W_DERIVED_STEP_IGNORED`. An aggregate with
+  no non-`NaN` point is `NaN` (it was `-inf` / `+inf`).
+  `integral(IPRED, …, obs = true)` integrates over the observation times only. An engine that
+  cannot be read between records (compartment-free, FREM, several observed compartments with no
+  `cmt = N` on the column) gives `NaN` there, with one new `W_DERIVED_DENSE_UNSUPPORTED`
+  warning.
+- **`[derived]` `at(expr, time = T)` and `at(expr, tad = X)`** (#3423): the value of an
+  expression at one time read off the model, e.g. `CTR = at(IPRED, tad = 12)` for the trough 12 h
+  after each row's dose, or `C24 = at(IPRED, time = 24)`. It reads the level just before any dose
+  at that instant; `time =` gives one value per `EVID=3`/`4` session on the data's clock, `tad =`
+  one per row. Checked against NONMEM's grid `IPRED` to 7e-9.
+- **Simulate a fit's subjects at their EBEs** (#3424): `simulate_at_etas_diag()` simulates
+  each subject at its own η̂ and, on an IOV model, the κ̂ of each occasion it was fitted on,
+  keyed by occasion label (a new occasion draws its κ). On the fitted data, `ipred` equals
+  the fit's sdtab `IPRED` bit for bit. `FitResult::ebe_kappa_occasions` now records the
+  label of each κ̂ (also in `.fitrx`), `SuppliedEtas::from_fit` carries the κ̂, and
+  `SuppliedEtas::with_kappas` supplies κ from a table.
+- **Dense `[derived]` readouts on closed-form transit and inverse-Gaussian absorption** (#3440):
+  `step=` columns such as `max(IPRED, step = 0.05)` or `integral(IPRED, …, step = 0.05)` are
+  now computed exactly by the closed-form walk instead of coming back `NaN` with
+  `W_DERIVED_DENSE_UNSUPPORTED`. Subjects the walk does not cover (an `SS=1` dose, an
+  infusion, a reset, a `TIME`-reading parameter, an IG flip-flop pair) are read by the
+  model's ODE twin, as their `IPRED` is.
+- **Dense `[derived]` readouts on closed-form models with `[initial_conditions]`** (#3441):
+  `step=` columns such as `max(IPRED, step = 0.1)` or `integral(IPRED, …, step = 0.1)` now
+  include the `init(...)` amount, decayed from the first record or the latest `EVID=3/4`
+  reset under the governing record's occasion, instead of coming back `NaN` with
+  `W_DERIVED_DENSE_UNSUPPORTED`. A grid point on a reset's left side reads the old amount.
+- **Dense `[derived]` readouts through a closed-form `y = <expr>` output** (#3442):
+  on a closed-form model with a Form C output (including `y[CMT=N]`), `step=` columns such as
+  `max(IPRED, step = 0.05)` or `integral(IPRED, …, step = 0.05)` are now computed instead of
+  coming back `NaN` with `W_DERIVED_DENSE_UNSUPPORTED`. Each grid point reads the output with
+  the depot amount and `TIME` there, and the governing record's individual parameters,
+  covariates, occasion and `CMT`.
+- **`[derived]` grid readouts on several observed compartments: `cmt = N`** (#3443):
+  `max`, `min`, `tmax` and `integral` take `cmt = N`, so a parent + metabolite (or
+  PK + PD) subject's grid columns read compartment `N` instead of being `NaN`
+  (`max(IPRED, step=0.05, cmt=2)` is the metabolite's model Cmax). `cmt = N` also
+  restricts the observation rows to CMT `N`, with or without `step=`; without it,
+  `max(IPRED)` mixes the rows of every compartment, as before. A column with no
+  `cmt=` on such a subject stays `NaN`, and `W_DERIVED_DENSE_UNSUPPORTED` now says
+  how to name one. An `N` the model does not read is a parse error.
+- **SAEM: opt-in parameter expansion, `saem_px = true`** (#3495): after each Ω update,
+  every mu-referenced diagonal η is rescaled by the factor the data choose at the current
+  draws (PX-SAEM, Lavielle & Meza 2007), so Ω no longer creeps up at EM's `1 − r` rate
+  under high missing information. On the `rtte_exponential` frailty anchor the 20-seed
+  mean ω² moves from 0.152 to 0.164–0.168 at 400 + 200 iterations, a little above the
+  exact MLE 0.1608 (seed SE 0.002–0.003); with `n_convergence = 2000` it lands on it (#3496). Block Ω,
+  IOV, mixture and FREM models are left unexpanded, with a warning.
+- **Clock-reset repeated events with a drug-driven hazard** (#3507): a `type = rtte, clock = reset` endpoint with an ODE-accumulated `hazard = ...` was refused. It now fits, the hazard reading the gap clock `TSLE`, the time since the subject's previous record on the endpoint's `cmt`, while `TIME` stays absolute and the PK carries on across events. `TSLE` is reserved in `[odes]`. `simulate()` (and so `vpc_rtte()`) draws their stream, restarting `TSLE` at each drawn event. These models take finite-difference gradients.
+- **Per-draw SIR diagnostics** (#3540): every SIR run now keeps each proposal
+  draw, its ΔOFV, proposal density, Jacobian, log-weight and outcome, and the
+  resampling order on `FitResult.sir_diagnostics` and in the `.fitrx` bundle, so a
+  PsN-style SIR report can be drawn from the fit. About 170 KB at the default 1000
+  draws; set `sir_keep_diagnostics = false` to drop it from a large run. Weights,
+  ESS and intervals are unchanged either way.
+- **A fit with `npde_nsim > 0` now says which subjects got no NPDE** (#3573). Before
+  this, NPDE and PWRES were blank, with no warning, for every subject with a row
+  censored under `bloq_method = m3`, and for every subject with at least `npde_nsim`
+  observations. `W_NPDE_CENSORED_SUBJECTS` and `W_NPDE_RANK_DEFICIENT` give the number
+  of such subjects and the share of observations they hold. The second also names the
+  count `npde_nsim` must exceed to score them all. On a rich-plus-sparse dataset these can be most of
+  the observations. `compute_npde_npd_diag()` returns the same warnings. Imputing
+  censored rows is planned for 0.6.0 (#3575).
+- `ferx_core::parser::model_parser::zero_fix_drops` returns the `omega`/`kappa NAME ~ 0 FIX` placeholder names the parse removes from a model (the names its `W_ZERO_FIX_ETA_DROPPED` note lists), using the parse's own selection, and answers even for a file that fails to parse after its blocks are read (an unknown block is still an error). `parse_fit_options` is now exported beside it (#3583).
+- **`simulate()` and sdtab rows carry the record's data-file row** (#3591). The new column is `ROW`, and on a `simulate()` row it is `SimulationResult::row`. It is the record's 1-based row in the data file, header excluded, counted before `[data_selection]`. Join output back to the data on it instead of on `(CMT, ID, TIME)`. That key pairs a kept record with a dropped twin's columns, and a `TIME` parsed elsewhere can differ in its last bit. Gaussian, binary, count and DTMM simulated rows carry it, and so do adaptive trajectories. A sampled time-to-event row has none. The `.fitrx` prediction entries carry it as an optional column, and older bundles load without it. The binary and time-to-event entries now read their optional columns (`NPDE`, `ROW`) by name and skip one they do not know, so a later optional column leaves a bundle loadable. `ROW` is now a reserved sdtab name: a `[derived] ROW` is refused, and an `[output] ROW`, which used to echo a data column of that name, is ignored with a `W_OUTPUT_DUPLICATE` that says how to keep that column (rename it in `[data]`).
+- **`parameter_correlation()`: the parameter correlation matrix on the natural scale**
+  (#3605). Indexed like `covariance_matrix`, with held coordinates as `NaN` rows. For a
+  `block_omega` or block κ it gives the ω correlations NONMEM's `.cor` reports (warfarin
+  block Ω: r(ω₁₁, ω₂₁) = 0.1617, against 0.0819 from the correlation of the stored
+  Cholesky-scale matrix).
+- **New warning `W_OBS_CMT_UNREAD`** (#3621): when Gaussian observations sit on two
+  or more compartments and the model has one output for all of them (no per-CMT
+  entry, and no data column it reads that separates them), `fit()`, `predict()`,
+  `simulate()` and `ferx check` now say so, naming each compartment and its row
+  count. Previously a PK+PD dataset fitted with a PK-only model scored the PD rows
+  as concentrations without a word.
+- **New warning `W_OBS_CMT_NOT_PREDICTED`** (#3621): an observation recorded on the
+  depot (CMT 1 of an oral `pk` or `ode_template` model) or a peripheral compartment is predicted as
+  the central concentration by ferx but read as that compartment's amount by
+  NONMEM. `fit()`, `predict()`, `simulate()` and `ferx check` now report it. The
+  bundled oral datasets (`data/warfarin.csv` and others) now record observations on
+  `CMT=2`, as NONMEM expects; ferx's predictions and fits on them are unchanged.
+- **`trust_region_hessian = bhhh | exact | auto`** (#3638): the `trust_region` outer optimizer can
+  build its quadratic model from the exact adjoint Hessian (the covariance step's matrix) instead
+  of the rank-limited BHHH outer product. Default `bhhh` is unchanged.
+- **`FERX_PROFILE=1` now also reports the ODE sensitivity lanes** (#3638): per fit, the plan's ODE calls, states per call, η axes and Jacobian density, the lanes a per-state reachability analysis would remove (first and second order), the adjoint states with no path to an output (followed back across segments), and, per logged forward run, lanes per state, steps (median, maximum), log bytes and the estimated removable share of the saved lanes. Each recording structure is counted once. Measurement only: no plan, kernel or result changes, but profiled timings carry the counting overhead.
+- `[data_selection]` accepts ordered comparisons on `ID` (`ignore = ID > 1200`, NONMEM's `IGNORE=(ID.GT.1200)`), comparing IDs as numbers; a dataset with a non-numeric ID is refused with `E_FILTER_ID_NOT_NUMERIC`, naming the condition and the ID (#3641).
+- **New `practically_unidentifiable` warning** (#3657): when the covariance shows a
+  combination of THETAs that the data do not determine to within a factor of e, the fit
+  names those THETAs and suggests fixing one, reparameterizing, replacing a process that runs
+  toward a limit (for example a binding rate) by its limit, or changing the design.
 
 ### Changed
 - **Large models keep the analytic R-matrix** (#486). Above 100 free parameters a defaulted
@@ -1946,6 +2222,165 @@ names the line.
   binary was built without search rather than calling it an unknown tool. Default
   builds are unchanged.
 - **The inner stall escape now runs by default on an ODE model with a kink in its prediction** (#3210): an `if`, `min`, `max`, `clamp`, `abs`, `floor`, `ceil` or `round` that reads a random effect or a state, in `[individual_parameters]` or a `[scaling]` `y` readout. On such a model a subject's EBE no longer stops on a kink's valley floor without `inner_kick = true` (on the clipped fixture of #3159, two EBEs that ended 0.054 and 0.026 from their minima now end within 1e-5). A default fit on such a model can now end with `W_EBE_START_DEPENDENT` where a cold re-solve does not reach the mode the escape found (on the clipped fixture's full fit, where main reported converged at the same OFV; `inner_kick = true` removes it there). A model without such a branch is unchanged, bit for bit. `inner_kick` still adds the second-mode kicks and turns the escape on for every model. `CompiledModel` gains the field `prediction_has_kink`.
+- **Adaptive simulation draws each subject's η from a stream keyed by its ID** (#947):
+  a subject's η in `simulate_adaptive` and `simulate_adaptive_from_spec` no longer
+  depends on the subjects before it, so it is the same in any subset or ordering of the
+  population, across `n_reps` and with or without supplied η for other subjects. Seeded
+  runs with drawn η give different (equally valid) numbers than before, once. A drawn η
+  is no longer shared with `simulate()` at the same seed; compare the two at supplied η
+  (`with_etas` and `simulate_at_etas_diag`).
+- **SIR intervals use the standard type-7 percentile** (#1864): `sir_ci_theta`,
+  `sir_ci_omega`, `sir_ci_sigma`, `sir_ci_kappa` and the SIR intervals of
+  `theta NAME[...]` levels are now the 2.5th and 97.5th percentiles under
+  Hyndman–Fan type 7 (the default of R's `quantile()` and numpy), so they can be
+  reproduced from `sir_resamples_packed`. The old nearest-rank rule sat one rank
+  high on both sides; every SIR bound moves slightly. The rule is documented in
+  the SIR page.
+- **`check_model_data` now reports `E_ENDPOINT_TIME_DEPENDENT_PK`** (#1926), the
+  `TIME`-axis refusal on a drug-driven CTMM generator (#1918) that `fit()` already
+  raised, beside the covariate-axis one (#741) it already carried. The public
+  `stats::likelihood::individual_nll*` kernels validate nothing and now say so: a caller
+  using them directly runs `check_model_data` once first, or scores a refused model with its
+  frozen snapshot silently.
+- **A fit whose plateau check rejects its stop now says why** (#2194): when the
+  outer optimizer stops on a flat objective but a cold re-solve of the EBEs at the
+  best point scores materially worse than the best-seen OFV, a convergence warning
+  now gives both OFVs, the tolerance, and the `inner_maxiter` / `inner_restarts`
+  advice, alongside the bare "Outer optimization did not converge" line.
+- `vpc_tte`, `vpc_kmmc` and `compute_tte_npde` now check a TTE endpoint's records with one shared implementation (#2935). Every refusal message and code is unchanged; the only visible difference is that `vpc_tte` and `vpc_kmmc` now check every subject's records before a missing stratification covariate, so an input with both faults is refused for the record first.
+- **The default `ode_abstol` now follows the scale of the data** (#2960): when it is
+  not set, a fit integrates at `1e-6 × min(1, s)`, with `s` the smallest of each
+  continuous endpoint's largest `|DV|` and the smallest dose. Estimates no longer depend
+  on the concentration unit. Fits with data and doses at or above 1 are unchanged, and an
+  explicit `ode_abstol` is used as written. The fit YAML reports the value used.
+- **`inner_kick` takes `auto`, `true` or `false`, default `auto`** (#3219): `auto` kicks on
+  a model with a flagged kink, on the analytic inner gradient, except in the
+  `W_ODE_OFV_NOT_SETTLED` re-score; `true` kicks in every solve that reads the option, on
+  every model, as before; `false` never kicks. Every spelling of a boolean the option took
+  (`yes`, `on`, `0`, …) still parses. A `.fitrx` written before this records a boolean, and
+  one without the key reads as `false`, so a re-score reproduces the fit it records.
+- Installation docs now say the ferx R package needs only a stable Rust toolchain (the GNU-ABI one on Windows), selected through rustup, and that its first install takes a few minutes (#3237).
+- **From-source builds now use stable Rust** (#3238): `rust-toolchain.toml` pins `stable` instead of nightly, so the `ferx` CLI and ferx-core build, are linted and are tested on the same compiler as the ferx R package. Nightly is no longer needed or fetched; the ``option `Z` `` troubleshooting entry is gone with it.
+- **An additive ETA's spread is now a ±1 SD range** (#3250): with
+  `typical_value_spread` (shown by wrappers such as ferx-r's `print()`), the
+  OMEGA row of an additive ETA reads `+/-1 SD = [θ − SD, θ + SD] at NAME = θ`
+  instead of `CV% = SD/θ·100 at NAME = θ`. The CV% grew without limit for a θ
+  at or near 0, such as one held at a lower bound of 0; the range is finite for
+  every θ, so a location θ such as `TVE0(0, -50, 50)` shows one too.
+  `EtaLinkedTheta` loses its `lower` field.
+- A propensity-matched `simulate_with_options` draws each replicate's η pool from a stream keyed by the seed and the replicate, shared with the matched NPDE reference, so the two pair every subject with the same η at the same seed. A seeded matched simulation's values differ from earlier releases (#3388).
+- **Three features new in 0.5.0 are labelled experimental** (#3402): random-effect
+  distributions and copulas (`density` on an `omega` or `kappa` line or block, and
+  `copula (…) ~ FAMILY(…)` lines), repeated events with a drug-driven hazard (joint
+  PK-RTTE, either clock), and parameter-expanded SAEM (`saem_px`). They are
+  tested on a small number of examples, and their syntax and results may change. The
+  labels are in the Feature Maturity table and on each page.
+- **A `FitResult` JSON without `ofv_data` is refused** (#3420): the key was read as
+  `0.0` when absent, so `model_selection::bic()` on such a result returned its penalty
+  alone. Every file ferx writes carries the key, so no saved fit is affected.
+- **SAEM convergence step now `(k − K1)^-0.6`** (#3433): the convergence phase used the
+  classical `1/(k − K1)` step, which forgets the state exploration ended in only very
+  slowly when a variance is weakly identified, so that state's noise stayed in the
+  estimate. On the `rtte_exponential` anchor the 20-seed mean frailty ω² was 0.152
+  against the exact MLE 0.161 (#3496); it is now 0.160. Every SAEM fit's numbers move. The new
+  `[fit_options]` key `saem_step_exponent` (in (0.5, 1]) sets the exponent, and
+  `saem_step_exponent = 1` restores the old step.
+- A `[derived]` column, ODE state, individual parameter, theta or eta whose name starts with `__cmt_` (any case) is now refused at parse: that prefix is reserved for compartment reads (`compartments[i]` is read as `__cmt_<i>`), so such a name would mean one thing where it is defined and another in `[derived]` (#3465).
+- **An `[output]` name matches a column or individual parameter as `[derived]` does**
+  (#3476): as written, in all upper case or in all lower case. A mixed-case name with
+  no exact match (`Wt` against a `WT` column) is now refused with
+  `E_OUTPUT_UNKNOWN_COLUMN` naming the column, instead of echoing it.
+- Adaptive dosing without `[iov]`: a decision between data records, or before the subject's first record, now evaluates `[individual_parameters]` that read `TIME` at the decision's own `TIME` (as written), as it already did with `[iov]`. The readout, monitored signals and a dose's `F` there now match `predict()` on the realized doses; they used the `TIME` of the last record before, or `TIME` 0 before the first record. Models whose parameters do not read `TIME`, and decisions on a record, are unchanged (#3482).
+- **A `[data_selection]` covariate column in mixed case no longer reads a header
+  spelt differently** (#3493): `Bw >= 30` used to read a `BW` or `bw` column; it now
+  reads only a `Bw` header, the rule `[derived]` uses, and a
+  `W_FILTER_COLUMN_ABSENT` warning names it, as written, when there is none.
+  `BW` still reads a `bw` column and `bw` a `BW` column. Standard columns (`TIME`,
+  `DV`, …) stay case-insensitive.
+- **Record columns that differ only in case are refused, and `iov_column` reads by
+  the column-name rule** (#3529): a dataset with two headers that spell one record
+  column in different cases (`TIME` and `time`, also after the `[data]` renames)
+  used to read whichever came first, so the header order chose the time axis or
+  the response; it is now refused with `E_DATA_AMBIGUOUS_RECORD_COLUMN`. A single
+  header of any casing still reads. `iov_column` now reads the header spelt as
+  written, otherwise the single header it is the all-upper- or all-lower-case
+  spelling of: `iov_column = OCC` over `OCC` and `occ` reads `OCC`, and `occ` is
+  kept as a covariate; `iov_column = Occ` over a lone `OCC`, which used to read,
+  is now not found; two headers matching only by case are refused with
+  `E_DATA_AMBIGUOUS_COLUMN`.
+- A `[data]` remap source (`WT = Bw`) now reads the header spelt exactly as written,
+  otherwise the single header it is the all-upper- or all-lower-case spelling of
+  (#3530). Before, it renamed the first header that matched in any case, so over
+  headers `bW,Bw` it renamed `bW`, silently reading the wrong column. Two or more
+  headers matched by case alone, none as written (`WT = BW` over `Bw` and `bW`), are
+  now refused with `E_DATA_AMBIGUOUS_COLUMN`. A mixed-case source no longer reads a
+  differently cased lone header: `WT = Bw` over a lone `BW` is now "not found", and
+  the error, like `iov_column`'s, names the header that matches only by case and what
+  to write. A fit saved with such a map no longer re-reads its data (`load_fit` of a
+  bundle with data, `run_covariance`, SIR): write the header's spelling in `[data]`,
+  then refit or re-save. A rename target that collides in case with a surviving header
+  is now refused whatever the header order.
+- A non-verbatim name in the covariate list of `read_nonmem_csv` or `fit_from_files` (`covariate_columns`) or `read_population_for` (`fallback_columns`) is now resolved by the column rule (the header spelt as written, else the single header it is the all-upper- or all-lower-case spelling of), and a case-ambiguous one is refused with `E_DATA_AMBIGUOUS_COLUMN`, instead of taking the first case-insensitive match in header order; a mixed-case name such as `Wt` no longer reads a `WT` header (#3531).
+- **Bootstrap `--stratify-on` and the ID column follow the column-name rule** (#3532):
+  the stratify column and a `[data]`-mapped ID header (`ID = Subj`) read the header
+  spelt as written, else the single header they are the all-upper- or all-lower-case
+  spelling of. Before, the first case-insensitive match won, so over headers `GRP,grp`
+  `--stratify-on grp` silently stratified on `GRP`. Several such headers, none spelt as
+  written, now fail with `E_BOOTSTRAP_AMBIGUOUS_COLUMN`, and `ID` case twins (`ID,id`)
+  with `E_DATA_AMBIGUOUS_RECORD_COLUMN`. This narrows two reads that worked before:
+  `--stratify-on Grp` over a lone `GRP`, and `ID = Subj` over a lone `SUBJ`, are now
+  not found; write the header as it is spelt. A mapped ID header that is absent is an
+  error naming it, as in the data reader, rather than a fall-back to an `ID` header.
+- **A model whose `theta`, `omega` or `sigma` names differ only in case no longer
+  parses** (#3533): `theta TVCL` beside `theta tvcl` (or an η or σ pair)
+  is refused with `E_PARAMETERS_CASE_TWINS`, naming both spellings and their kinds,
+  because a FREM warm start from the fit gave the second name the first one's value.
+  FREM conversion likewise refuses, with `E_FREM_CASE_TWINS`, a supplied fit whose θ
+  or η names hold such a pair and requested covariates that would generate the same
+  `TV_*` / `ETA_*_FREM` names (`WT` with `wt`); a covariate name that two data
+  columns or two `[covariates]` declarations match only by case is refused with
+  `E_FREM_AMBIGUOUS_COLUMN`.
+- **`ferx_tools::bootstrap::strata_from_csv`: the `ID` case-twin error now uses the data
+  reader's wording** (#3548): a header row such as `ID,id` is refused with the same
+  `E_DATA_AMBIGUOUS_RECORD_COLUMN` message the data reader gives, since both now call
+  one check, the new public `ferx_core::columns::record_column` (#3529, #3532).
+  `ferx bootstrap` is unchanged: it reads the dataset first and already gave this message.
+- `compute_npde_npd()` and `compute_npde_npd_diag()` now refuse `nsim = 0` with `E_NPDE_INPUT` instead of returning `NaN` for every score; `fit()` is unaffected, since `npde_nsim = 0` skips the NPDE step (#3573).
+- **Bioavailability and lag time belong to the compartment a dose enters** (#3620), as in
+  NONMEM, on `pk`, `ode_template` and hand-written `[odes]` models alike. A bare `f=` /
+  `lagtime=` (or the bare `F` / `LAGTIME` of an ODE model) is compartment 1's (`F1` /
+  `ALAG1`) only; a dose into compartment n takes `F{n}` / `ALAG{n}` when declared, else
+  F = 1 and no lag. Before, the bare value also scaled and delayed doses into every other
+  compartment, so a model with an oral F and an IV dose into central under-predicted the
+  IV dose. `pk` models now accept `F{n}` / `ALAG{n}` by name; `f=F2` is refused with a
+  pointer to that form, and a bare F or lag that reaches no dose warns
+  (`W_BARE_DOSE_ATTR_NOT_CMT1`). The ORAL-flag workaround `F = ORAL*F_ORAL + (1-ORAL)` is no
+  longer needed and gives the same fit as `f=F_ORAL`.
+- **Refusal messages no longer promise a "later slice" or "follow-up"** (#3629): the
+  `E_TTE_NOT_SIMULATABLE`, `E_CTMM_UNSUPPORTED`, absorption SS-infusion, adaptive-dosing,
+  `[markov_model]` `init` and `[covariate_nn]`-feature messages now say what is not
+  supported in this release (with the issue where one exists). The refusal codes are
+  unchanged.
+- A steady-state dose in a closed-form model with time-varying covariates, inter-occasion
+  variability or resets uses the exact steady state instead of a pulse train of limited length.
+  Where the dose reaches a compartment that never empties (`CL` of 0, `KA` of 0 for a dose into
+  the depot, `Q` or `Q3` of 0 for one into that compartment) there is no steady state: the
+  unbounded accumulation is left out, the dose itself counts once, and a warning says so (#3735).
+- **An ODE solve that does not finish now counts as failed** (#3738). When a solver ran out of
+  `ode_max_steps`, or stopped at the minimum step size, the times it had not reached were filled
+  with the state it had stopped in, and scored as predictions: an OFV could be wrong by orders
+  of magnitude. Those times are now `NaN`, for every `ode_method`, and the fit rejects such
+  parameter values. `W_ODE_SOLVE_UNFINISHED` reports how many solves did not finish, during the
+  fit and at the final estimates. A fit whose objective is not usable at its estimates, for this
+  or any other reason, no longer computes standard errors. A fit whose starting values cannot be
+  integrated within `ode_max_steps` no longer converges: raise `ode_max_steps` or name a stiff
+  `ode_method`. `--simulate` stops with `E_NONFINITE_DV` where a solve did not finish; it used
+  to fit `DV = 0.001` there. This changes nothing, to the bit, for models on which every solve
+  finishes.
+- **A search no longer resumes or reuses fits of another ferx version** (#3768): the search
+  directory now records the version. `--resume` on a directory of another version, or of
+  one that did not record it, stops with an error; `--reuse-from` and `reuse_from` skip
+  such a directory with a warning. Run the search again without `--resume`.
 
 ### Deprecated
 - **`bind_theta_levels_from_fit`**: use `bind_from_fit` with the fit's `data_bindings`,
@@ -1995,6 +2430,15 @@ names the line.
   `survival::{simulate_tte, tte_data_term, tte_nll_from_curves}`. Use `fit()`, `simulate()` and
   the other entry points instead; `run_imp`, `run_impmap`, `mixture_gradient`,
   `draw_parameter_samples` and `ModelSource::read_verified` stay public.
+- **`DoseLedgerEntry::pre_state` and `post_state` are removed** (#947): both fields
+  were always `None`, and nothing read them.
+- **`W_TRANSIT_FLIP_FLOP` and `E_TRANSIT_FLIP_FLOP` are gone** (#3258): a transit
+  absorption model has no flip-flop limit any more, so there is nothing to warn about or
+  refuse. The inverse-Gaussian codes `W_IG_FLIP_FLOP` and `E_IG_FLIP_FLOP` are unchanged.
+- **`EbeResult::grad_norm` is removed** (#3281). The public field was documented as the
+  L2 gradient norm at the inner solution, but every inner solve set it to `0.0` and nothing
+  read it, so it reported a perfectly converged mode for every subject. Use `converged` and
+  `used_fallback` for the inner search's outcome.
 
 ### Fixed
 - **`inner_optimizer` and `ebe_warm_start` apply to their own call only** (#426). They
@@ -5150,6 +5594,868 @@ names the line.
   segment, and what `rk45` can cost.
 - The documentation no longer says the `[covariate_model]` default inits and bounds are PsN's verbatim; it lists where they differ from PsN 5.7.2. (#3182)
 - The bootstrap documentation no longer claims feature parity with `PsN::bootstrap`; it describes the method as modelled on it and lists where it differs, and gives the confidence-interval sample-size condition correctly. (#3182)
+- **`fit_from_files` reads the caller's `iov_column`** (#832): an IOV model whose
+  occasions come from a data column (`FitOptions::iov_column = Some("OCC")`) now
+  fits through `fit_from_files` instead of refusing with "no occasion labels were
+  found". The model file's `[fit_options]` are still ignored on this entry point.
+- **A `[diffusion]` (SDE) fit is now a state-space likelihood** (#1285): the extended
+  Kalman filter corrects its state mean with each observation (`x += K·(y − ŷ)`), and
+  every SDE objective scores the innovation `y − ŷ` against `R + P`, where `ŷ` is the
+  filter's one-step-ahead prediction. Before, the mean was never corrected, so the fit
+  scored the open-loop ODE prediction with an inflated variance and could not see serial
+  correlation. SDE objective values change. Records at one time are now assimilated in
+  turn. The sdtab `IPRED` of an SDE fit is the filter's prediction, and `IWRES` is scaled
+  by `sqrt(R + P)`. Inter-occasion `kappa` terms, `bloq_method = m3` and FREM covariate
+  models with `[diffusion]` are now refused (`E_SDE_INCOMPATIBLE`), and a time-varying covariate the model reads raises
+  `W_SDE_TV_COVARIATE`, because the filter reads each subject's baseline values.
+- **The ODE event-time search now counts its steps in the solver diagnostics** (#1412). The
+  cumulative-hazard threshold search behind `simulate()`'s TTE draws and the adaptive driver
+  ran on its own driver, which never reported to the solver-statistics scope. So its
+  attempted, accepted and rejected steps, its min-`dt` clamps and its stiff escalations read
+  `0` behind `W_ODE_SOLVER_DIAGNOSTICS` even on a search that integrated. They are counted
+  now. A stiff attempt the search throws away and re-solves explicitly is counted as a
+  rejected escalation, with its clamps marked discarded, as on the other solves. The segment
+  whose search fails counts nothing: `W_TTE_SOLVE_FAILED` already reports it, and the solver advice
+  would not fit a right-hand side that diverged. Locating the crossing inside the bracketing
+  step only interpolates, so it adds no steps.
+- **The docs now say what `maxiter` counts** (#1430). On the NLopt optimizers it caps
+  objective evaluations, `maxiter × (n + 1)` for `n` packed parameters (plus `40 × (n + 1)` for
+  `bobyqa`), and a fit's `n_iterations` counts those evaluations; on `trust_region` and
+  Gauss–Newton it caps iterations. The fit-options and FOCE pages called it iterations for
+  every optimizer, and the Gauss–Newton page did for the `gn_hybrid` polish.
+- **An individual parameter read only by a named endpoint block is no longer reported
+  "computed but never used"** (#1455). The census behind that warning read the unnamed blocks
+  only. So a parameter used solely by a named endpoint block (`[event_model LABEL]`,
+  `[binary_model LABEL]`, `[count_model LABEL]`, `[markov_model LABEL]`), such as `scale = LAM`,
+  was reported dead, with advice to remove it that would have broken the predictor. The census now
+  reads the named blocks too, except `[covariate_nn NAME]`, whose output names would hide a dead
+  parameter.
+- **An observed compartment with no `y[CMT=N]` entry is now refused on analytical and
+  compartment-free models too** (#1457). `E_PER_CMT_SCALING` checked only an `[odes]` model's
+  per-CMT readout, so `pk one_cpt_iv(...)` with `y[CMT=1]` / `y[CMT=2]` against data observed
+  on CMT 3 passed `ferx check`. The fit then ran to the divergence sentinel under
+  `W_NONFINITE_OBJECTIVE`, whose advice does not mention the missing entry. On a
+  compartment-free model the error names `[structural_model]`, where its entries are written.
+- **`W_FILTER_COLUMN_ABSENT` names the missing columns per key** (#1492): the columns read by
+  `ignore` conditions, which exclude nothing, and those read by `accept` conditions, which
+  exclude every record. Previously one list covered both keys.
+- **`method = bayes` keeps a logit-probability theta inside (0, 1)** (#1554): a
+  theta used as `inv_logit(logit(THETA) + ETA)` is now random-walked on the logit
+  scale, with its N(init, sd = 10) prior on logit θ. Before, with an upper bound
+  above 1 the posterior could sit above 1, where the clamped logit makes the
+  likelihood flat. Such a theta must now start strictly inside (0, 1).
+- **A dose into another compartment no longer trips `E_ABSORPTION_DOMAIN` /
+  `E_ABSORPTION_FRACTION`** (#1574): the typical-value absorption checks now read only
+  dose records into the absorption function's own compartment, which are the only doses
+  the engine applies it to. An IV dose into `central` at a record where a depot's `MTT`
+  or pathway fraction is out of range used to make `fit()`, `predict()`, `simulate()`
+  and adaptive dosing refuse the data; it is now accepted, and gives the same numbers as
+  an in-domain value there. The same value on a dose into the depot is still rejected.
+- **A reset inside a running infusion or `ADDL` train stays at its written `TIME`**
+  (#1609): the data reader moved an `EVID=3`/`4` reset written inside a running
+  infusion or `ADDL` train past the dose's end, and every later row of the subject
+  with it, so `t` in `[odes]` and `TAD` read a shifted clock (up to 14 % off NONMEM
+  on `t`). The reset now stays where it is written, stops the infusion and cancels
+  the `ADDL` doses at or after it, as NONMEM does. A reset at or before an earlier
+  record's `TIME` (a restart or a tie) is moved as before.
+- **Fits give the same numbers on macOS and Linux** (#1688): ferx now uses its own
+  portable `exp`, `log`, `pow` and similar functions, and portable random draws, instead of
+  the operating system's math library, whose last digit differs between platforms. Results
+  can change in the last digits compared with earlier versions. A fit that stops along a
+  flat direction, mostly with `gradient = fd`, can change more, and so can its number of
+  iterations.
+- **Bayes mixes when the conjugate θ move is off**
+  ([#1716](https://github.com/FeRx-NLME/ferx-core/issues/1716)): a log mu-referenced typical
+  value left to the random walk (a model with a non-Gaussian random effect, or with only some
+  ETAs mu-referenced) is now also moved jointly with its ETAs (`log θ + δ`, `η − δ`), which
+  leaves every individual parameter unchanged. On warfarin with a Gamma clearance the chains
+  went from ESS ≈ 3 and R̂ 2.4–3.3 to ESS 4,000–28,000 and R̂ ≤ 1.001, and agree with Stan.
+- **A model file that does not parse is named in the error** (#1807): every entry that reads a
+  model file through `ModelSource` (`fit_from_files()`, `prepare_run()`, `run_model*()`, the CLI
+  `ferx model.ferx`, `prepare_frem()`, `run_sir()`, `run_covariance()`, the post-hoc resolver,
+  and so ferx-r's `ferx_fit()`) reported a parse failure with the parser's message alone. They
+  now say `error parsing the model file {path}: …`, as the read and hash failures already name
+  the file. The error codes are unchanged.
+- **A hand-built parameter set whose residual correlation does not fit the model's σ is now refused** (#1838). `simulate*`, `compute_npde_npd`, `predict`, `fit()`'s initial parameters and the post-fit steps that rebuild parameters from a fit (`simulate_with_uncertainty`, `run_covariance`, `run_sir`) refuse a `residual_correlations` entry whose `sigma_i` or `sigma_j` is past the model's σ, or whose ρ is not a finite value in `[-1, 1]`, with `E_PARAM_SHAPE`. Before, an index past σ ran `simulate()` to `Ok` with `NaN` DVs and NPDE to `Ok` with every score `NaN`.
+- **`FitOptions::lbfgs_memory` and `FitOptions::gn_lambda` are deprecated since 0.5.0** (#1841):
+  their `#[deprecated]` attributes and the API docs said 0.4.1, a version that was never
+  released. Both fields are read by nothing and go in 0.6.0.
+- **`[odes]` / `[individual_parameters]` analyses ignore a dead definition** (#1931): a
+  `TIME`-dependent assignment or derivative row that a later line overwrites on every path
+  no longer triggers the drug-driven CTMM `TIME`-dependent-disposition refusal, a dose
+  attribute (`F`, `ALAG`, …) read only into such a dead `[odes]` assignment is no longer
+  rejected as a double use, and a dead `TIME` read no longer makes the PK block count as
+  non-autonomous. An overwrite inside one `if` arm still counts the old value, since the
+  other path keeps it.
+- **`TIME` reads the written clock after a reset that restarts it** (#1978): on data where
+  an `EVID=3`/`4` row restarts `TIME` (for example a period 2 written from 0 again), `TIME`
+  and `T` inside `[odes]`, `TIME` in a `[binary_model]` or `[count_model]` predictor and in
+  an `[event_model] hazard` now read the `TIME` as written, matching NONMEM's `$DES` and
+  `$ERROR`. They read the reader's shifted internal clock before, which moved the objective
+  on the reference fixtures by 7648 (`[odes]`), 135 (`[binary_model]`) and 239 (`hazard`).
+  Re-run affected fits.
+- **A failed ODE event-time search now names every state the failing step made non-finite**
+  (#2088). On a stiff (`rodas5p`) search, the implicit step that reaches a pole in an
+  unmonitored `[odes]` state can turn the cumulative hazard non-finite in the same step, and
+  `W_TTE_SOLVE_FAILED` then named only the cumulative hazard. It now reads, for example,
+  "[odes] state `X` and the cumulative hazard became non-finite at t=…", and the warning adds
+  that the `[odes]` right-hand side diverged.
+- **An observation between two co-timed doses now sees only the first** (#2568, #2369), as in
+  NONMEM, including when the first is an `ADDL`-implied dose and the second an `SS=1`
+  dose; before, it saw both. A time-to-event, count, discrete-state or CTMM record now
+  follows record order at a co-timed dose too: listed before the dose, it no longer sees
+  it.
+  A tie whose records would have to move past another event written within 1e-10 of
+  it is refused with `E_TIE_TOO_CLOSE`, and one that also holds a compartment on/off
+  row with `E_CMT_TOGGLE_TIE`.
+- **The time-to-event and CTMM refusals name a θ level block and say how to re-key it**
+  (#2592): when the time-varying input that `E_ENDPOINT_TV_COVARIATE` reports for an
+  analytic hazard, an ODE-accumulated hazard, a CTMM transition intensity, or the
+  disposition a drug-driven CTMM generator reads is a level block whose level changes
+  within a subject, the message now names the block (``θ level block `PLACEBO` ``) instead
+  of the engine's internal `__level_PLACEBO` column, and advises keying it on columns that
+  are constant within the subject. The CTMM-intensity text no longer says the generator is
+  time-homogeneous or that a drug-driven generator is future work: the intensities read the
+  baseline covariates for both kinds. Which models are refused is unchanged.
+- **A fit's resume checkpoint no longer takes the point of an internal probe** (#2628). After
+  a fit stops, its floor escape and short-stop completions score a few points
+  evaluation-only (the floor probe, the re-scores, the re-score of a start that scored `∞`).
+  When the checkpoint interval elapsed during one of them, it could write that point, which
+  the fit did not report, over the fit's own checkpoint, and a run interrupted later (e.g. in
+  a following chain stage) resumed from it. These evaluations now run with checkpointing off.
+- The FOCEI gradient is now exact for an `[odes]` right-hand side with a kink, such as `min`, `max`, or an `if` whose arms meet (`if (rb < CIRC0) (CIRC0 / rb)^0.16 else 1.0`), where the switch depends on a parameter. It missed a second-order jump there, which could be most of the gradient and stop a fit short (#2713).
+- ODE switch location now agrees with the model comparison at exact equality, preventing spurious changes in the prediction Jacobian that could stall a FOCEI line search (#2713).
+- **A binding quadratic's root in `[odes]` no longer loses its digits** (#2846). The usual
+  quasi-steady-state form `B + sqrt(B*B + C)` cancels when `B` is large and negative: with
+  `B ≈ −4e7` only about five digits of the free concentration survived. The analytic gradient
+  amplified that noise on an explicit stepper, and FOCEI reported OFV 1119.23 instead of 429.89
+  at the true values on the issue's synthetic FcRn-recycling model. `[odes]` now compiles the
+  root in a form that does not cancel for either sign of `B`, so that model gives 429.8927 on
+  `rk45` with no change to the model file. It matches `sqrt` or `^0.5`, `B*B` or `B^2`, the
+  radicand's terms in either order, `+ C` or `- D` under the root, and the sums and
+  differences `B + S`, `S - B`, `-B + S`, `B - S` and `-B - S` (so also the
+  complex-concentration form `B - sqrt(B*B - 4*Ctot*Rtot)`), with or without a literal factor
+  common to both terms (`0.5*B + 0.5*S`). `S` may be written inline or held in an
+  intermediate assigned once, when `B` and `C` read nothing assigned after it. A root inside
+  a condition is left as written.
+- **Seeding a model from a fit now carries over its `[covariate_model]` coefficients**
+  (#2864): `ModelEdit::SeedInits` (`ferx_update_model()`, a search's seeding) wrote
+  estimates into `[parameters]` only, so a coefficient a `[covariate_model]` line
+  generates restarted at the form's default and the seeded model was not the fit's
+  optimum (19.85 OFV off on `examples/two_cpt_oral_covmodel.ferx` with bare lines). Each
+  fitted coefficient is now written into its relation as `=> NAME(estimate)`, and a new
+  `NAME(init)` form of the `=>` clause keeps the form's default bounds.
+- An `ADDL`-implied dose whose route lag variable is also read by the same `d/dt` line (e.g. `first_order(ka=L, lag=L)`) now reads that other use at its governing record and takes only the lag from the parent row, as NONMEM does (#2873).
+- **A fit's own estimate on a declared bound is a valid start again** (#2896): a log-packed
+  `theta` that ends on its bound is reported one ULP outside it (`exp(ln(10))` is
+  10.000000000000002), so starting a new fit from those estimates was refused with
+  `E_THETA_INIT_OUTSIDE_BOUNDS`, and an evaluation-only run warned with
+  `W_THETA_INIT_OUTSIDE_BOUNDS`. A value within its bound's round trip now counts as inside.
+- A fit whose first attempt never left its start, and whose #2506 start probe then spent the rest of the evaluation budget without a verdict, now reports `eval_budget_spent = true` and the "increase maxiter" advice, as a restart leg's probe already did (#2902).
+- **A start-dependence warning follows the point a start probe reports** (#2904): when a start probe
+  verified a point and the unmoved run's own point was the lower one, the fit reported that point's
+  estimates with the *probe's* `W_EBE_START_DEPENDENT` warning, which names the subjects of the
+  probe's point. On the ODE twin of the bundled flip-flop fixture the restart's own warning names 8
+  subjects and the probe's 7, so the reported fit left one out. The reported point's own warning is
+  kept now; the probe's verdict and its other warnings are unchanged.
+- A warm start at an optimum on a multimodal inner problem is now verified by the first attempt's start probe even when the probe's own leg lands in another EBE basin: the probe runs the fit's basin-shift restart chain before its verdict is read, as a restart leg's probe already did, instead of leaving the fit `converged: false` or flagged `W_STALLED_AT_INIT` (#2905).
+- A `correlation cs(RHO) by ID` line (or `by` any column with one value per subject) next to a subject-level random effect that shifts every observation alike, under a plain `additive(σ)` error, is now refused with `E_RESIDUAL_CORRELATION_CONFOUNDED_ETA`: the two are the same covariance, so the fit reported ρ and the eta variance as two estimates the objective could not tell apart. The same finding on a less plain error (a constant magnitude or `weight =`, `log_additive`, a held θ) warns with `W_RESIDUAL_CORRELATION_CONFOUNDED_ETA`, and blocks that are whole subjects in only some subjects warn with `W_RESIDUAL_CORRELATION_PARTLY_CONFOUNDED_ETA` (#2928).
+- **TTE npde warnings fold only on a real warning code** (#2934): `compute_tte_npde`
+  merges repeated simulator warnings by their `W_`/`E_` code only; a warning without
+  one is passed through as is, instead of being merged with any other warning that
+  shares its text up to the first colon.
+- **The automatic VPC grid ends at the horizon exactly** (#2957): `VpcGrid::Auto` in
+  `vpc_tte()`, `vpc_rtte()`, `vpc_kmmc()` and `vpc_cif()` computed its last point as
+  `H·n/n`, which can round 1 ULP off `H`, on either side. Above `H`, the last grid point
+  lay past the horizon, where no curve is defined; below it, a stratum with an observed
+  time at `H` had two grid points 1 ULP apart. The last point is now `H` itself; no other
+  grid value changes.
+- **A singular `S` under `covariance_method = s` now names the design limit when subjects with no score cause it** (#3092). The design sentence ("With N subjects and n free parameters S has rank at most N…") counted every listed subject, including those whose score is zero (no scored record, or every record excluded). A rank shortfall from such subjects was reported as collinearity among all the parameters. The count is now the subjects that contribute a non-zero score, on the unprofiled and profiled covariance steps alike, and in the warning when a non-positive-definite `R` falls back to a singular `S`.
+- **The `R`→`S` covariance fallback now names the parameters behind a singular
+  `S`** (#3093): when a non-positive-definite `R` falls back to `S` and `S` is
+  singular too, the warning names the zero-score or collinear parameters exactly as
+  `covariance_method = s` does, instead of a generic "typically fewer subjects than
+  free parameters, or collinear per-subject scores" hedge.
+- An `EVID=3/4` reset on a subject's first record (the common layout with every first dose written `EVID=4`) no longer blanks an analytical model's `[derived]` compartment outputs to `NaN` or raises `W_DERIVED_CMT_RESET_ANALYTICAL` or `W_SDE_RESET`, and no longer makes an IOV subject's inner multi-start scan every coordinate: such a reset applies nothing (#3094).
+- An endpoint row (time-to-event, count or discrete-state) ahead of every other record of a subject that has other records now starts the integration clock, as NONMEM's first record does; before, a subject with a count row at `TIME 0` and a dose at `TIME 2` integrated from 2, and the outcome depended on file order (#3095).
+- **A small-declared θ gets a resolved finite-difference step in two more places**
+  (#3096): a mixture model's `gradient = fd` outer gradient, and a profiled fit's
+  re-solved θ × level covariance block, now grow a `|θ₀|`-floored step until the
+  difference agrees with an inner re-solve at τ/100, as the other re-solved
+  stencils do since #2406. On a mixture covariate exponent declared at `1e-6`
+  the `gradient = fd` outer gradient was 46 % off the exact one; it is now 8e-6.
+- **The profiled covariance step's `W_PROFILE_FD_GRADIENT` warning names only subjects
+  the result used** (#3097): a subject whose level gradient fell back to finite differences
+  only at a step the resolution gate then discarded is no longer counted. An AGQ/Laplace
+  finite-difference score whose difference overflows now declines rather than reading 0
+  for that parameter.
+- **An analytical model's `[initial_conditions]` baseline is laid down again at an `EVID=3/4` reset** (#3140), as NONMEM re-applies `A_0` and `[odes] init(...)` already re-seeds. Before, the reset dropped it from every later observation, so an `EVID=4` first dose (the usual NONMEM layout) lost the whole baseline: 75% of the prediction on a one-compartment probe. The amount is still the subject's `t = 0` evaluation, where NONMEM re-evaluates it at the reset row: a baseline that reads a covariate, or an individual parameter that reads `TIME`, and steps at the reset needs an `[odes]` model.
+- **An analytical model's `[initial_conditions]` baseline is laid down at the subject's first record, not at `t = 0`** (#3142), as NONMEM applies `A_0` and `[odes] init(...)` already does. A subject whose records start later read the baseline already decayed by `exp(−k·t_first)` (−13.6% on a one-compartment oral probe), and an observation listed before a co-timed dose at a subject's first record lost the baseline entirely.
+- **`W_ODE_OFV_SETTLEMENT_UNCHECKED` no longer calls a damaged OFV unaffected** (#3154):
+  when the solve at the fit's own ODE tolerance did not integrate cleanly (the check's
+  re-score, or with `ode_ofv_check = false` the post-fit solve at the final estimates), the
+  warning now says the OFV is not reliable and must not be used to compare models, and its
+  details carry `ofv_unreliable: true`.
+- **A joint PK-TTE (ODE-accumulated hazard) fit no longer refuses an unrelated
+  time-varying column** (#3155): `E_ENDPOINT_TV_COVARIATE` now fires only when the
+  time-varying covariate reaches an individual parameter the hazard's ODE states depend
+  on, and names that parameter. A visit number, a flag, or a covariate read only by a
+  state the hazard never sees is accepted, and leaves the OFV unchanged.
+- **`rodas5p`, `rosenbrock23` and `rodas4` integrate a power below 1 of a state that is
+  exactly zero** (#3158): a Hill term such as `(central/V)^0.56` after an oral dose made every
+  Rosenbrock step's Jacobian `NaN`, so the fit clamped at the minimum step and returned the
+  failure objective (8.7e14) while `rk45` integrated it. At a zero base every derivative route
+  now takes slope 0 for an exponent other than 1, and slope 1 for `x^1`. When `ode_method = auto`
+  discards a stiff escalation, the warning no longer recommends another stiff method: it says
+  `rk45` integrated those segments, and suggests naming `ode_method = rk45` only when every
+  escalation was discarded.
+- A fit with `ode_method = auto` no longer aborts out of memory in the post-fit ODE tolerance check when the tightened `ode_reltol` crosses into another stiff stepper: an ODE segment whose analytic-gradient recording fails is no longer integrated step by step into the discarded recording (#3161).
+- **A `[count_model]` or `[binary_model]` predictor that reads a PK state is refused when
+  the model is parsed** (#3165): `ferx check` used to pass a predictor such as
+  `log_lambda = … central / V` (directly or through an `[individual_parameters]` value), and the fit then refused `central` as a covariate missing
+  from the data. Now `ferx check`, fit, simulate and predict all report
+  `E_ENDPOINT_READS_STATE`, naming the block, the key and the state, and suggest an
+  exposure summary in `[individual_parameters]`.
+- A SAEM fit whose `ofv` is the SAEM objective (the default `saem_ofv = saem`) or its `imp`/`agq` readout no longer has its post-hoc per-subject `ofv_contribution` presented as terms of that objective in `W_NONFINITE_OBJECTIVE` (`contributions_are_objective_terms` is now `false`); the docs say these contributions sum to `saem_objective.foce_ofv` (#3168).
+- **An estimated exponent on a zero-base power in `[odes]` keeps the exact covariance Hessian** (#3173, #3151): `(central/V)^GAMMA` with `GAMMA` a θ took `ln 0` from a state that is 0 at the dose time, and the second-order pass turned it into `NaN`, so the covariance step lost its exact Hessian at any exponent. The logarithm now reads a safe base where its arm is discarded.
+- Steady-state non-convergence notes from `predict_diag`, the `simulate*` `_diag` family and adaptive dosing are no longer silently dropped after a panic in another task poisons the note collector; the run's notes are still reported and its bucket freed (#3174).
+- **IOV fits keep the `kappa` mode their cold multi-start chose** (#3176). An ODE model with
+  IOV restarted every occasion's `kappa` at 0 in its warm inner solves, and a `[mixture]`
+  model with IOV did so in every class, closed form included. Because the subject's `η̂` was
+  non-zero, those starts counted as warm and the multi-start never scanned `kappa` again. A
+  subject with a second `kappa` mode was therefore scored in the shallow one at every
+  evaluation after the first, and a fit could stall at its initial estimates. An ODE model
+  now starts from the `κ̂` the last cold solve chose; a mixture class takes the same start as
+  the single population does.
+- `inner_screen` no longer misses a lower individual mode at some screen sizes that a smaller screen reached: the screen now keeps descending from further starts until three descents end at different points, up to 8 descents per cold solve (was a fixed 3) (#3178).
+- **A `[data_selection]` rule that removes every subject is reported as such** (#3190):
+  on a model that reads a covariate, `fit()` and `ferx check` refused with "Model
+  references column(s) that are in the data but were not read as covariates", a
+  symptom of having no subject left. They now give the zero-subject
+  `E_NO_SCORED_OBSERVATIONS` refusal, which names the filter, and no other data error.
+- **`ln` in `[odes]` no longer sends subjects to finite differences** (#3193): the
+  compiled plan recorded the right-hand side's `ln` floor (`1e-30`) as a branch, and a
+  branch is a guard, so a segment recorded on one side of the floor declined once its
+  argument crossed it. A hand-coded Savic transit input, `ln(KTR * TAD)` (zero at each
+  dose), put 24 of 24 subjects on `W_PLAN_FD_FALLBACK` and took 32 s against 0.3 s, at
+  the same OFV. It is now one total node with the interpreter's value, flat below the floor.
+- **`W_NONFINITE_OBJECTIVE` names the failed term under quadrature** (#3195): under
+  `method = laplace`, AGQ or an `agq_eval_only` readout, an unusable subject now lists
+  its own `quadrature marginal (n_agq = n)` term in the message and in
+  `unusable_subjects[].failed_terms`, which were empty for a subject with no
+  non-Gaussian data term.
+- **A stalled EBE search at a large gradient that no kink escape checked now warns** (#3205): a
+  subject certified by the objective-stall stop at a gradient norm of 1 or more, where the escape
+  did not run (no analytic inner gradient, no detected kink without `inner_kick`, a multi-start
+  descent, or its 25 escapes spent) or its samples were non-finite, is named in the new
+  `W_EBE_NOT_STATIONARY` (`ebe_not_stationary`).
+- **`W_ODE_SOLVER_ESCALATION_NOTE` names the stiff method `ode_method = auto` escalated to**
+  (#3206): `rodas5p` at `ode_reltol <= 1e-9`, `rodas4` otherwise, read from the tolerance the
+  fit integrated at (a model file's pin unless the caller set one), instead of offering both.
+- **A dosed subject left by `[data_selection]` with a single Markov (DTMM / CTMM) record is now warned that it contributes nothing to the likelihood** (#3207). A Markov chain scores transitions, so one record scores nothing, but the reader counted it as a scored row and dropped the warning. The objective was unaffected.
+- A fit refused at entry (or failing later) now carries the data reader's warnings: `EngineError::warnings()` returns them and the error's text lists each on a `Warning:` line, so `accept = STUDY == 7` on data with no `STUDY` column now reports `W_FILTER_COLUMN_ABSENT` beside `E_NO_SCORED_OBSERVATIONS` from `ferx` and `ferx_fit()`, as `ferx check` does. The warning also no longer claims an absent-column condition excludes no rows: under `accept` it excludes every row (#3209).
+- **A default fit of a model whose prediction has a kink now kicks its inner solves and
+  converges** (#3219): on a model with a flagged clip or threshold (an `if`, `min`, `max`,
+  `abs`, … on a state or a random effect), each EBE solve on the analytic inner gradient now
+  tries the second-mode kicks by default, so a fit no longer ends unconverged with
+  `W_EBE_START_DEPENDENT` because the search's EBEs sit in the wrong mode (the clipped
+  fixture: converged at OFV −4844.3147 under both inner drivers, in fewer iterations). The
+  reported EBE can be the lower mode, so such a model's OFV can move at the same estimates
+  (FOCE −4826.219 → −4825.744 on that fixture at `maxiter = 0`). Models without a flagged
+  kink are unchanged, bit for bit. `inner_kick = false` restores the previous behaviour.
+- **`predict()` and `simulate()` refuse an observed compartment with no `y[CMT=N]` entry**
+  (#3225): an observed `CMT` that no per-CMT scaling or readout entry covers is now
+  refused as `E_PER_CMT_SCALING`, with the same message `fit()` and `ferx check` give,
+  instead of returning NaN predictions and simulated values for that compartment with
+  no diagnostic.
+- **`parse_full_model_file` names the model file it cannot read or parse** (#3227). It
+  returned the parser's message alone, so callers that read a model through it (the R
+  package's glue among them) reported an unparseable file without saying which one. It now
+  reads through `ModelSource::read` and fails as every other model read does:
+  `error parsing the model file {path}: {message}`, or `cannot read the model file {path}: {e}.`
+  for a file it cannot open (was `Failed to read model file: {e}`). `parse_model_file`
+  inherits the change.
+- **A seeded `[covariate_model]` clause now carries over to other data** (#3228): an
+  init-only part (`=> NAME(init)`, what `ferx_update_model()` and a search's seeding
+  write) whose init falls outside the bounds the new data gives the form starts on the
+  nearer bound with a warning, instead of a start the fit refuses. A categorical part now
+  names its level (`NAME(init, level = 1)`), so on data with other levels it is matched by
+  level, and a missing or unknown level is refused by name rather than the init being
+  attached to whichever level sits at that position.
+- Model edits that rewrite a line (`SeedInits`, `SetFitOption`, `SetStructural`, η and covariate edits) now keep that line's end-of-line comment instead of dropping it (#3229).
+- **The CLI `{model}-sdtab.csv` writes each subject's `ID` as written in the data**
+  (#3231). It used to write a number (`1.000000`), which merged IDs such as `1`,
+  `1.0` and `001`, blanked `NaN` / `1e400`, and replaced a text ID such as `S1` by
+  its position, which could collide with a real subject's ID. The "Non-numeric
+  subject IDs detected" fit warning, which described that fallback, is removed.
+- **`FitResult::n_obs` counts every scored record** (#3232): a binary, count,
+  Markov or time-to-event record counts as an observation, as it already did in the
+  BIC, so an endpoint-only fit no longer reports `n_obs = 0` and its estimation log
+  no longer says "0 observations". The new `Population::n_scored_records()` is that
+  count; `Population::n_obs()` and the per-subject `SubjectResult::n_obs` still count
+  Gaussian observations only.
+- **A dosed IOV subject with no observations keeps the exact derivatives** (#3233): its
+  outer gradient and covariance term are no longer finite-differenced (no
+  `W_COV_ANALYTIC_SALVAGE` for it), and it reports κ̂ = 0 for each of its occasions
+  instead of no κ̂ at all.
+- **An IOV transit / IG subject near the flip-flop switch keeps its exact derivatives** (#3234).
+  When the inner mode's polish step crossed between the closed-form absorption walk and its
+  ODE fallback, the derivative was recorded on the wrong engine and the subject fell back to
+  finite differences for the rest of the fit, inner search included, which made such a fit
+  run for hours. Each step now records on the engine its own parameters route to, and a
+  recording declined at one point costs finite differences at that point only.
+- **No more CV% for an additive ETA on a θ that can be negative** (#3236): the
+  OMEGA row's `CV% = … at NAME = …` (shown by wrappers such as ferx-r's
+  `print()`) is now limited to a positive θ declared non-negative. An intercept
+  or offset such as `TVE0(0, -50, 50)` prints its SD alone, instead of a CV%
+  that grows without limit as the estimate nears 0 (205% at `TVE0 = -4.13`).
+  `FitResult` gains `theta_lower`, saved in `.fitrx` bundles.
+- **Exact CV% for a log-scale residual SD** (#3236): under
+  log-transform-both-sides, the SIGMA row of `log(DV) ~ additive(S)` now shows
+  `CV% = √(exp(σ²) − 1)·100` (it showed none), and the PROP row of
+  `log_combined` shows the same exact value instead of the first-order `σ·100`
+  (σ = 0.5: 53.3, not 50.0). Console and fit YAML agree; `FitResult` gains
+  `sigma_log_scale`, saved in `.fitrx` bundles, and wrappers can print the
+  engine's SIGMA rows with `format_sigma_row`. The error-model page now says
+  that a bare `sigma` initial value is a variance.
+- **Every fit table reports a parameter's SE and %RSE the same way** (#3241): the fit
+  YAML/JSON, `parameter_table`, the console and the comparison table now read one
+  parameter-row model. A NaN or infinite SE prints as no SE (`~` / `null` / `---` /
+  `N/A`), never `NaN`; an estimate at zero has no %RSE (`~`, `---`) instead of `NaN`; a
+  FIX or held θ no longer shows `(0.0%)` in `format_comparison`; the YAML/JSON list
+  the same Ω/κ off-diagonals as `parameter_table` (a block covariance estimated at 0 or
+  below `1e-15` is no longer dropped), and a covariance inside a fixed block reads
+  `fixed: true`, `se: ~` instead of `se: 0.000000`; a `[mixture]` override both FIX
+  and held reads FIX, as a base parameter does. The `InflatedRse` warning and
+  `max_rse_pct` gate on the %RSE the tables print, to the bit.
+- **`max_correlation` names its pair by natural coordinates** (#3241): the
+  `check_strictness` failure read a natural-scale correlation but named the pair by
+  its packed Cholesky coordinates (`CL ~ chol_eta_V_eta_CL`); it now says
+  `(CL and eta_V ~ eta_CL)`. The new `ferx_core::io::output::natural_coordinate_names`
+  gives those names for every packed coordinate, spelled as ferx-r's `cov_matrix`
+  dimnames, or `None` when the fit does not record its Ω/κ layout.
+- **A transit / IG model's ODE fallback applies a `[covariate_model]` relation once** (#3243).
+  For `pk one_cpt_transit`, `two_cpt_transit`, `one_cpt_ig` and `two_cpt_ig` with a
+  `[covariate_model]`, every subject served by the ODE fallback was predicted with each
+  relation applied twice, so its concentrations were off by the covariate factor (up to 130 %
+  on a real dataset). That is **every** subject of a model that reads `TIME`, plus time-varying
+  covariate and IOV subjects outside the closed form's domain, flip-flop subjects, `SS` and
+  infusion doses, `Q = 0` and resets. When a relation named its θ explicitly (`=> NAME(...)`),
+  the model instead got no fallback at all, and the subjects that need one were refused.
+  Subjects on the closed form were never affected.
+- **`W_FD_JACOBIAN_NOT_TIGHTENED` no longer counts subjects with no Gaussian
+  observations** (#3245). A subject with doses only, or with count, TTE or categorical rows
+  only, has nothing to difference, and its `H` now takes no FD pass. Before, a subject with
+  doses only or count rows only (the cases measured) still ran one. On a model without IOV,
+  that pass could miss the Jacobian's tighter tolerance, and the subject was counted in
+  "`N` of `M` subjects' finite-difference Jacobian could not be integrated cleanly". The OFV
+  was never affected: such a subject's `H` has no rows.
+- **`obs_scale = <expr>` is evaluated per observation** (#3248): a `[scaling]` expression
+  divisor such as `obs_scale = V` now reads each observation's own covariates and `TIME`, as
+  NONMEM's `S2 = V` reads `V` on the current record. Before, it was evaluated once per subject
+  at the baseline covariates and `t = 0`, so a time-varying covariate on `V` divided every later
+  observation by the baseline `V`. This also affected closed-form transit and
+  inverse-Gaussian subjects routed to their ODE twin, and the signal an adaptive-dosing
+  monitor without an `observe` expression hands its controller. A subject whose covariates do not change
+  is unaffected, unless an individual parameter the scale reads uses `TIME`.
+- **The `omega_param_corr` / `omega_iov_param_corr` fallback warning names each
+  ETA's actual scale** (#3249): a pair that is not both log-normal now reads
+  `ETA_V × ETA_CL are not both log-normal (ETA_V is log_normal, ETA_CL is custom)`
+  instead of calling a shaped (Box-Cox, t, John-Draper) ETA "additive". The
+  reported correlation is unchanged.
+- **No SIGMA CV% for a σ scaled per observation** (#3251): a σ under `weight =`, a
+  magnitude expression or a `power(...)` exponent has residual SD `σ·m_i`, so the
+  CV% printed from σ alone held only at magnitude 1. The console row, the YAML
+  `cv_pct` and `format_sigma_row` now omit it; `FitResult::sigma_magnitude` (and
+  `SigmaRow::magnitude`) record which σ is scaled.
+- **`omega_param_corr` / `omega_iov_param_corr` are chosen from each ETA's
+  reported type** (#3256), not from whether ferx found a single-θ
+  mu-reference. Reported values move for log-normal ETAs whose typical value
+  is not one bare θ (a covariate such as `TVCL * (WT/70)^TH * exp(ETA)`,
+  `exp(TVCL + ETA)`, a conditional or mixture branch) and for kappas or ETAs
+  sharing one `exp` (`exp(ETA_V + KAPPA_V)`: 0.2 → 0.1992 at
+  `[0.01, 0.002, 0.01]`). These were reported at the eta level and now take the
+  log-normal formula. A log-normal × additive pair now reports
+  `ω_ij / √(ω_jj (e^{ω_ii} − 1))` with no warning. An ETA typed `custom`
+  (used at two scales, or twice in one product) now reports the eta-level
+  value with a warning; so does any pair with a `logit`, `logit_probability`,
+  `custom` or unknown type, which used to be silent when neither ETA was
+  log-normal.
+- **Transit absorption in the flip-flop regime is now served by the closed form** (#3258).
+  When elimination is at least as fast as absorption (`ke ≥ KTR`, or `α ≥ KTR` for
+  2-cpt), `one_cpt_transit` / `two_cpt_transit` subjects used to be evaluated on the
+  equivalent ODE model, whose integration error (6e-5 relative at default tolerances)
+  reached Laplace, IMP, FOCEI and SAEM objectives, `predict`, `simulate` and the
+  VPC/NPDE results. The closed form now covers that regime too (2e-15 from exact values),
+  so results for such subjects change by that error. A twin-less transit model (one with a
+  user `[odes]`, `[scaling]` or `[initial_conditions]` block) that started in flip-flop used
+  to be refused; it now fits. The closed form's second derivatives just below `KTR`, which
+  were up to 1e-1 off at `k = KTR(1 − 1e-6)`, are now accurate to about 1e-10 there.
+- `W_IOV_NO_OCCASIONS` no longer counts subjects whose only records are non-Gaussian endpoint rows (`[count_model]`, `[binary_model]`, `[event_model]` or `[markov_model]`), such as an undosed placebo arm. IOV cannot reach those rows, and the warning used to tell them to label occasions they already carried (#3259).
+- `gn_hybrid` with `maxiter = 0` now evaluates the objective at the given parameters, like `gn`, instead of running its FOCEI polish: it previously moved the estimates (warfarin: OFV −182.67 → −286.00) and reported the run converged, so a bootstrap Δofv sweep or a fixed-set score on a `gn_hybrid` model came back near zero for every start. `evaluation_only` is now `true` for it, `ferx gam --no-fit` accepts it, and the start-side checks treat it as an evaluation (#3261).
+- `omega_param_corr` and `omega_iov_param_corr` now have the right sign for a negated ETA (`exp(-ETA)`, `TV / exp(ETA)`, `exp(TV - ETA)`, `TV - ETA`) and for a log-normal parameter with a negative typical value (`-TV * exp(ETA)`); both were silently positive. An ETA that enters with both signs (`+ETA` in one `if` branch or parameter, `-ETA` in another), or a log-normal parameter whose value is positive for some subjects and negative for others, now falls back to the eta-level correlation with a warning (#3262).
+- Under IOV, an observation with no occasion label now gets κ = 0 in its structural parameters, the adjoint gradient, the reported `[derived]`/output columns and the simulated-parameters table, as its `[scaling]` divisor and unlabelled dose rows already did. When a dose row carried `OCC = 0`, these used to read occasion 0's κ. Only hand-built subjects reach this: the data reader labels every row or none (#3271).
+- **`fit()`'s ODE solver warnings name the model file's `ode_method` and `ode_stiff_abort_after`**
+  (#3273) when the caller's `FitOptions` leaves them at their defaults, as the integrator does,
+  instead of reporting `ode_method = auto` for a model that pins `rk45`.
+- The parse error for `TIME` in a `[markov_model]` CTMM/mCTMM transition intensity no longer says the CTMM is time-homogeneous and that a drug-driven `Q(t)` is future work: it now says intensities are evaluated without the record time for every generator kind, and points to a clock ODE state `d/dt(clock) = 1` (which counts from the subject's first dose, Gaussian observation, EVID 2 row or reset, and restarts at an EVID 3/4 reset), documented in the drug-driven intensities section (#3275).
+- Under IOV, a hand-built subject that labels only its first observations now divides its unlabelled observations by their `[scaling]` divisor and reads them out through a Form C readout, both at κ = 0 as their structure already was. They used to be left unscaled and unread, and the adjoint gradient disagreed with the predictions (#3278).
+- Under IOV, the sdtab's and a `.fitrx` bundle's `OCC` column now leave an observation with no occasion label empty instead of writing `0`, which could be a real occasion whose κ that observation does not read. Only hand-built subjects reach this: the data reader labels every row or none (#3279).
+- **A warm-started inner search on an ODE model now completes a small move of its mode**
+  (#3282): while every inner gradient the search has taken is exact, a step whose gain is below what the ODE
+  objective resolves is now accepted when the gradient at least halves there, as on an exact
+  objective, instead of being backtracked to a near-zero step until the stall stop fired.
+  A re-solve started at the previous mode used to stop up to ~1e-8 short of the mode in η, a
+  first-order error in the FOCEI objective that spoiled finite-difference gradients with small
+  steps; it now converges to the inner tolerance.
+- **An individual parameter named like a block keyword is no longer read as a model
+  parameter** (#3283): the random-effect scale and sign classification treated a
+  variable named like a key, keyword or fixed option word of `[structural_model]`,
+  `[odes]`, `[scaling]` or a likelihood block (`PK`, `ODE`, `STATES`, `D`, `DT`, `Y`,
+  `OBS_CMT`, `WEIBULL`, `RESET`) as read by that block, so `omega_param_corr` could take
+  the wrong sign or fall back to the eta-level correlation. Only names a block reads as
+  values count now.
+- An analytical model's `[initial_conditions]` baseline re-seeded at an `EVID=3/4` reset now reads the reset row's own covariates and `TIME` (the later row when two share a time), for both its amount and its decay, as NONMEM and `[odes] init(...)` do; it used to reuse the subject's `t = 0` snapshot. Under IOV the decay now reads the lay-down record's covariates and `TIME` with each observation's occasion κ, rather than the observation row's own snapshot (#3304).
+- **A mu-referenced hazard in an endpoint block is now detected** (#3306): `scale =
+  TVLAMBDA * exp(ETA_LAMBDA)` written directly in `[event_model]` (or a `[binary_model]`,
+  `[count_model]` or `[markov_model]` expression) is mu-referenced like the same line in
+  `[individual_parameters]`, when that θ and that η are read nowhere else. SAEM and
+  IMP/IMPMAP now give the θ their closed-form shift, and SAEM no longer warns that it is
+  not mu-referenced. Event-only models, which cannot have an `[individual_parameters]`
+  route, were the ones affected.
+- A SAEM fit with `saem_ofv = imp` no longer warns that `imp_seed`, `imp_proposal_df`, `imp_low_ess_threshold` or `imp_adapt_passes` "will be ignored": the importance-sampled readout reads them (#3318).
+- `W_DEGENERATE_CL_V` no longer fires on a model with no structural model (binary, count, CTMM/DTMM, PK-free TTE/RTTE), whose placeholder `pk_model` was read as `CL = V = 0` (#3342, #3230).
+- **A branch on a state in `[odes]` no longer sends the fit to finite differences** (#3350). `CE = max(eff, 0)`, `min` and `if` on a state made every subject's compiled plan fail (`W_PLAN_FD_FALLBACK`); the fit ran on finite-difference gradients, about 14× slower on a 17-subject example, and could stop at a worse optimum. The exact gradient is used again; the objective at given parameters is unchanged.
+- **An ODE model with IOV holds the cold solve's `kappa` only for subjects whose multi-start
+  moved it** (#3386). Since #3176 every subject's warm inner solve started from the `κ̂` of
+  the last cold solve, which kept subjects of a model with several `kappa` modes (a readout
+  clipped at a threshold that carries IOV) in one mode for the whole fit: 1.6–2.6× the fit
+  time, and sometimes a worse endpoint. A subject whose scan found no second `kappa` mode now
+  starts `kappa` at 0 again, as before #3176; one whose scan moved its `kappa` keeps the
+  deeper mode.
+- **`bic()` no longer includes the prior penalty** (#3399). On a fit with parameter priors
+  all four BIC variants were built on `ofv`, the penalized total, so each was too high by
+  `ofv_prior` and `BicType::Fixed` disagreed with `FitResult::bic`. They now use `ofv_data`,
+  as AIC and BIC already did. A model search that ranks on a BIC no longer ranks candidates
+  partly on their prior penalties. Fits without priors are unchanged.
+- **A search resume refits a candidate whose cached fit is gone** (#3421): a
+  journalled candidate whose `fits/<hash>.json` was missing or unreadable used to
+  be ranked on the criterion its journal row recorded, which a build before #3399
+  computed as the penalized BIC for a priored model while every other candidate
+  was re-scored under the current definition. Such a candidate is now refitted.
+- **The sdtab and `[derived]` `TAD` follow record order at a same-`TIME` tie** (#3422):
+  a sample listed before its co-timed dose now reads the time since the previous dose,
+  the history its `PRED` comes from, instead of `−1.4e-14` (or `II` for an `SS=1`
+  dose, or `10` for a lagged one); a sample before the first dose reads `NaN`, and an
+  `ADDL` dose computed a rounding error after a sample no longer reads negative. No
+  `TAD` row is negative. The `[derived]` idiom `min(IPRED, TAD < 1e-10)` now finds a
+  dose-time sample only when the dose record comes first; use the grid trough
+  `min(IPRED, window=II, step=dt)`, which does not depend on record order. The model's
+  own `TAD` is untouched.
+- **The `[error_model]` `TAD` and `ruvsearch`'s `TAD` cuts match Pharmpy at a same-`TIME` dose tie** (#3422): a sample listed before a co-timed `SS=1` dose now reads the time since the previous dose (it read `II`), and a sample at the first dose's `TIME` is in dose group `0`, reading its offset from the first earlier record (it read `0`, or `−1.4e-14` when listed before the dose). Checked against Pharmpy 2.4.0's `add_time_after_dose`. Fits of a model whose error magnitude reads `TAD` can move on such data, and so can the residual draws of `simulate()` and the adaptive assay noise.
+- **A `[derived]` `integral()` of `IPRED` or `PRED` on its grid now reads the model, not the
+  nearest observation** (#3423). Every grid point took the `IPRED` of the closest sample (and
+  `PRED` took it too), so on a sparse design the AUC was wrong whatever `step=` was: up to
+  17 % off the closed form on a q12h design with two samples per interval. A grid point is now
+  read off the model between records, under the parameters of the record that ends its interval
+  (NONMEM's convention), with that record's covariates, individual parameters and occasion
+  `κ` in the expression's context. The same design is now within 1e-5 of the closed form.
+  The grid's last point is the level just before `to`, so a dose or `EVID=3`/`4` reset at
+  `to` is not in the area.
+  Values of such columns change. The sdtab `IPRED`, `PRED`, `CWRES` and OFV do not. The docs
+  said an `IPRED` integral without `step=` used the observation times; it used a 501-point
+  grid. `obs = true` (see the added entry) gives the observation trapezoid.
+- **A `[derived]` aggregate nested in a larger expression now says what is wrong** (#3423):
+  `X = 2 * max(IPRED, step=0.1)` failed with "missing closing parenthesis … exactly two
+  arguments", and `2 * tmax(…)` / `2 * integral(…)` with "unknown function". Each now says the
+  aggregate must be the whole right-hand side and to compute it in its own column, the message a
+  trailing `max(IPRED) * 2` gives. The numeric `max(a, b)` / `min(a, b)` still nests.
+- **A binding quadratic's root in `[odes]` with its literal factor on opposite sides of the two
+  terms (`0.5*B + S*0.5`) is now compiled without cancellation too** (#3427). Before, only the
+  same side (`0.5*B + 0.5*S`) was matched, and the root kept its rounding noise.
+- **`[derived]` reads `CMT` per row, and refuses a name that resolves to nothing**
+  (#3445): `if (CMT == 2) IPRED else 0` gave 0 on every row, and an unknown, misspelt or
+  wrong-case name (`FOO`, `WTT`, `Ipred`), a record column (`AMT`) or a column a
+  `[covariates]` block leaves undeclared read as 0 (or made an aggregate `NaN`) with no
+  warning. `fit()`, `simulate()` and `ferx check` now refuse such a read with
+  `E_DERIVED_UNKNOWN_NAME`, naming the column, the name and, where one is close, the
+  name meant.
+- **`E_DERIVED_UNKNOWN_NAME` gives a true message for a renamed or record column**
+  (#3452): a `[derived]` read of a header the `[data]` block renames (`X = CONC` under
+  `DV = CONC`) said the name was not a data column. It now says the column is read
+  only under its new name, and to write that. A read of a record column (`AMT`, …) no
+  longer claims `[derived]` cannot read it: it states that the reader keeps the column
+  in the dose and observation records, not as a covariate.
+- **A time-varying column read only by `[derived]` or echoed only by `[output]` reads
+  each row's value** (#3456): it read the subject's first value on every sdtab row,
+  with no warning, because `fit()` drops the per-row values of columns no individual
+  parameter reads. Grid aggregates (`max(WT, step=1)`, `integral(WT, …)`) read each
+  grid point's governing record, a declared `AMT` carries the last dose forward, and a
+  declared `iov_column` reads each row's occasion. Fit numbers (OFV, IPRED,
+  compartment states) are unchanged.
+- **A `[derived]` grid point reads `CMT` as the column's `cmt = N`** (#3457): on a
+  `max`/`min`/`tmax` with `step=` or a grid `integral`, a filter or value reading `CMT`
+  saw `NaN`, so `CMT == 2` silently dropped every grid point. Without `cmt=`, `CMT` at a
+  grid point stays `NaN`. An earlier `[derived]` column read at such a grid point now
+  takes its value from the last row on CMT `N`, not from a row on another compartment. A
+  grid column that reads `CMT` without `cmt = N` now warns `W_DERIVED_GRID_CMT_NAN`.
+- **A hand-written `__cmt_<i>` in `[derived]` is refused unless `compartments[i]` would
+  produce it** (#3462): `X = __cmt_300` or `X = __cmt_03` passed `ferx check --data` and read 0
+  on every row, while `compartments[300]` was refused. Such a name now fails with
+  `E_DERIVED_UNKNOWN_NAME`, naming `compartments[i]` (or the 0–255 range) as the
+  spelling to use. `__cmt_3` and every model that still parses read as before.
+- `compartments[i]` in `[derived]` now always reads compartment `i`'s state; a data column, covariate, individual parameter or state name spelt `__cmt_<i>` in any case used to replace it (an undeclared column `__CMT_0` turned `compartments[0]` into that column) (#3465).
+- **A subject id that names two subjects is refused where the id is a key** (#3469):
+  the data reader starts a new subject wherever `ID` changes, so IDs `1, 2, 1` are
+  three subjects, two of them with id 1. An adaptive run drew identical assay noise,
+  κ and mixture class for those two subjects, `simulate*` on a `[mixture]` model drew
+  them the same class, and supplied η gave both the same row. These runs now fail
+  with `E_DUPLICATE_SUBJECT_ID`, naming the id and both subjects' positions.
+  `fit()` and `simulate*` without `[mixture]` key nothing on the id and still accept
+  such data.
+- **A saved fit whose subject id names two subjects reloads** (#3469): with IDs `1, 2, 1`,
+  `load_fit` refused an IOV, nested-level or conditional-distribution `.fitrx` as corrupt,
+  because `ebes_kappa.csv`, `ebes_kappa_<LEVEL>.csv` and `conddist.csv` matched rows by
+  `ID` alone and put both "1" subjects' rows on one. Each such ID's k-th block of rows now
+  goes to its k-th subject.
+- **A reset at the same `TIME` as the record before it stays at that `TIME`** (#3470):
+  the data reader moved an `EVID=3`/`4` reset written at the `TIME` of the record
+  before it past the latest event, a running infusion's end or an `ADDL` train's last
+  dose included, and every later row of the subject with it, so `t` in `[odes]` read a
+  shifted clock (off NONMEM by up to 0.12 × (1 + |prediction|)). The reset now runs at
+  its written `TIME`, after the tied records, and cuts the infusion or cancels the `ADDL`
+  doses still due, as NONMEM does. In `simulate_adaptive` and an `[adaptive_dosing]` block, a decision at or after that
+  `TIME` moves with the rows after the reset: at the reset's `TIME` it runs after the
+  reset, and later it reads the covariates written at its own `TIME`, so
+  `W_ADAPTIVE_DECISION_BEFORE_MOVED_RESET` is gone. A reset
+  whose `TIME` goes back (a restart) is moved as before.
+- **A `[derived]` name reads the column spelt as written when two differ only in
+  case** (#3474): with data columns `WT` and `wt` (or individual parameters `CL` and
+  `cl`, or `[derived]` columns `Y` and `y`), `WT` reads `WT` and `wt` reads `wt`.
+  Before, either could win, differing between subjects, rows and runs, with no
+  warning. A read that two names match only by case, neither spelt as written
+  (`Wt` and `wT`, read as `WT`), is now refused with `E_DERIVED_AMBIGUOUS_NAME`.
+- **An `[output]` name echoes the column spelt as written when two differ only in
+  case** (#3476): with data columns `WT` and `wt` (or individual parameters `CL` and
+  `cl`), `[output] WT` echoes `WT` and `wt` echoes `wt` on every row. Before, each row
+  echoed a random one of the two, in fit and simulate alike. A name matching two
+  columns by case alone, neither as written (`Wt` and `wT` for `WT`), is refused with
+  `E_OUTPUT_AMBIGUOUS_COLUMN`.
+- **`simulate()` refuses an unknown or ambiguous `[output]` name** (#3476), as `fit()`
+  and `ferx check` do, with `E_OUTPUT_UNKNOWN_COLUMN` or `E_OUTPUT_AMBIGUOUS_COLUMN`.
+  Before, the simulated parameter table wrote a `NaN` column with no warning, and
+  the other simulate entries (adaptive included) ignored the name.
+- **A `[data_selection]` condition on a dataset with two columns spelt alike reads
+  one of them, always the same one** (#3493): with headers `BW` and `bw`,
+  `ignore = BW >= 30` read either column at random, differently for each subject
+  and run, and the `[covariates]` block or header order could pick the other. It
+  now reads the header spelt as written, else the single header it is the
+  all-upper- or all-lower-case spelling of; two headers matching only by case
+  (`Bw` and `bW` for `BW`) are refused with `E_FILTER_AMBIGUOUS_COLUMN` before any
+  row is read.
+- **Docs: the frailty RTTE reference's exact MLE is ω² = 0.1608, not 0.1646** (#3496):
+  0.1646 was `glmer`'s default Laplace approximation (`nAGQ = 1`), the same value FOCEI and
+  NONMEM LAPLACE give. SAEM converges to the exact MLE (adaptive quadrature); the
+  "E-step offset" reported against 0.1646 was the gap between the two, and SAEM's
+  Metropolis-Hastings kernels reproduce the exact conditional moments.
+- **A block `if` on `TIME` in `[odes]` gets the right analytic derivatives** (#3514): a
+  condition spelled `TIME` or `time` (not `T`) in an `if (…) { … }` statement read a clock of 0
+  in the compiled per-subject plan, so the derivatives kept the arm taken at t = 0 for the whole
+  subject. An η acting only in an arm that switched on later had a zero inner gradient: its
+  EBE stayed at 0, and the OFV was wrong without a warning. On IOV models this held under
+  `gradient = fd` too, which took the κ columns analytically (#3515, fixed separately). The
+  predictions were right.
+- **`gradient = fd` takes the IOV κ columns of the FOCE/FOCEI `log|H̃|` by finite differences** (#3515):
+  on an IOV model those columns, and the κ columns of the importance-sampling proposal, still
+  came from the analytic plan, so `fd` did not check the analytic derivatives there. Where those
+  derivatives were wrong (#3514), the `fd` OFV was too low by a roughly constant amount per
+  subject. The post-fit diagnostics that reuse this linearisation follow the same setting.
+- **FREM reads a covariate whose data column differs in case from the name given**
+  (#3533): `covariates = ["WT"]` over a column `wt` passed the existence check and
+  then read every value as missing. The name now resolves to its column by the
+  `[derived]` rule (as written, else the one column it is the all-upper- or
+  all-lower-case spelling of) and is read under that column; the `[covariates]`
+  selection and the categorical override resolve the same way, so `covariates =
+  ["wt"]` with `WT` and `wt` both declared selects `wt`. A categorical spelt
+  otherwise than its column (`race` over `RACE`) is now expanded into indicators
+  instead of being modelled as continuous, which changes that fit's numbers; one
+  that matches no column is refused.
+- **Exact duplicate record-column headers are no longer described as a case difference**
+  (#3548): a dataset with two `ID` (or `TIME`, `DV`, …) headers spelt identically is still
+  refused with `E_DATA_AMBIGUOUS_RECORD_COLUMN`, but the message now says some of them are
+  spelt identically instead of "differing only in case".
+- FOCEI on an `[odes]` model with a switch the trajectory crosses and recrosses within one solver step (`if (rb < CIRC0) ...`, `min`, `max`) no longer stops early: the switch is now located, where missing it made the objective jump and L-BFGS end in `Failure` (#3558).
+- **Runs from a fit integrate at all of its ODE settings** (#3565): `simulate_at_etas_diag`,
+  `predict_survival_at_etas_diag` and adaptive runs with `SuppliedEtas::from_fit` now use the
+  fit's recorded ODE settings, so on small-unit data a subject simulated at its EBEs gets the
+  fit's IPRED; before, they ran at the model's tolerance (IPRED up to 48 % off). The fit's
+  `ode_reltol`, `ode_max_steps`, `ode_method`, `ode_stiff_abort_after` and `ode_auto_switch` now
+  also reach `simulate_with_uncertainty` and adaptive uncertainty runs, which applied only
+  `ode_abstol`, and the `[derived]` / `[output]` columns of all these runs now integrate at the
+  fit's settings too (they ran at the model's). A fit now records every ODE setting it ran at, a
+  model file's pinned `ode_reltol` or `ode_method` included (it recorded the call's options),
+  these runs fall back to a `.fitrx`'s SIR record when it has no other, and `run_covariance` /
+  `run_sir` take a recorded `ode_abstol` over a model file's own. The new
+  `ScoringSettings::ode_options` maps a fit's record onto the model file's `[fit_options]` for
+  `CompiledModel::sync_ode_solver_opts`, before `predict()`, `simulate()` or `vpc_*`.
+- **A fit whose EBE sits on a kink of a clipped prediction no longer restarts a verified
+  optimum** (#3578): the cold re-solve at a verified stop could land a hair from a subject's
+  held EBE on the other side of the kink, where the FOCE term jumps (8.2 OFV units on the
+  `clipped_decay` fixture) while the mode does not move. That was read as start dependence
+  and sent the stop to restarts and a start probe that could not lower the objective. Where
+  the warm legs certified the stop and the two EBEs are one mode of the individual objective
+  (within 1e-3 of each other there, either way, and no barrier on the segment between them),
+  the held EBE is kept; the variance-collapse and rail probes' cold re-score of the stop gets the
+  same test of one mode. A subject given its held EBE back is no longer named in the stall
+  warning about the cold one. On macOS the kicked (`inner_kick = true`) `clipped_decay` fit now
+  converges in 95 outer iterations instead of 342, at the same OFV; Linux fits are unchanged.
+- **A post-hoc step on a fit with no scoring record integrates at the data-scaled `ode_abstol`**
+  (#3579): `run_covariance` and `run_sir` on a `FitResult` without `scoring_settings` now use the
+  `ode_abstol` `fit()` would pick for the fit's data, instead of the unscaled `1e-6`; on
+  small-unit `[odes]` data their standard errors moved by up to 8e-5 (relative). Runs from such
+  a fit (`simulate_with_uncertainty`, adaptive runs, and `simulate_at_etas_diag` /
+  `predict_survival_at_etas_diag` with `SuppliedEtas::from_fit`) scale it to the population they
+  run on. A model file's or caller's own `ode_abstol` is kept. `SuppliedEtas::from_fit` on such a
+  fit no longer compares equal to `SuppliedEtas::from_table` on the same rows.
+- Binary (`[binary_model]`), count (`[count_model]`) and time-to-event sdtab rows now carry `TAD`, `TAFD` and `OCC`, by the Gaussian rows' rules (steady state, lag time, NONMEM record order at a co-timed dose; `OCC` from the record's own data row or the model-side occasion rule); they were blank. A reloaded `.fitrx` bundle now keeps a lag model's `TAD` on every row, where it was recomputed without the lag. Bundles gain `MODEL_TIME` and an optional `TAD` column in `predictions_discrete.csv` and `predictions_tte.csv`, and an optional `TAD` column in `predictions.csv`, read by name; an older bundle still loads, with those endpoint cells blank (#3586).
+- **A cold EBE re-solve that lands on the optimizer's own mode, worse or better only across a
+  kink of a clipped prediction, is no longer read as start dependence** (#3588): Gauss–Newton's
+  and the trust region's final EBE check named such a subject in `W_EBE_START_DEPENDENT` (and
+  the trust region could report its higher cold term when the gap was under 0.05). The check
+  now applies the NLopt verified stop's test of one mode (#3578) and keeps the optimizer's EBE.
+  The test is now two-sided in these checks and at the NLopt verified stop (the collapse/rail
+  re-score keeps a kink's lower reading, the baseline its cold probes are read against): a cold
+  term on the optimizer's mode that is *lower* only across a kink no longer demotes the fit as
+  a basin shift ("1 subject's EBEs stayed in a higher
+  individual mode"), and the trust region reports the optimizer's term for that subject, not
+  the lower one. A fit where such a subject used to mask a lower cold mode in another subject
+  now reports that basin shift and is not marked converged. The `W_EBE_START_DEPENDENT`
+  messages that print the cold objective say how many subjects were given back the
+  optimizer's EBE, and such a subject stays named in the Sobol-screen warning (its EBE is at
+  the mode the screen found). The `clipped_decay` fits are unchanged on Linux and macOS.
+- **A time-to-event, count or discrete-state record between a co-timed reset and a
+  dose reads the reset state** (#3593): it ran before the reset, so a drug-driven
+  hazard read the drug from before it (NONMEM anchor `reset_record_tie`). An `EVID=4`
+  row with an empty `AMT` no longer holds a later observation at the tie as if it were
+  a dose (after a trough, a non-Gaussian record there is still refused); an event written just *after* an interleaved tie is no longer refused with
+  `E_TIE_TOO_CLOSE`; the refusal a shifted reset causes says so instead of advising
+  to round the `TIME`s apart; and at `TIME` ≥ 524288, two record groups of a tie, or
+  records on either side of a co-timed reset, are no longer read as one instant.
+- **A dose co-timed with an EVID=3/4 reset is no longer misplaced in the time-to-event
+  objective** (#3595): with a reset, an event and a dose at one `TIME` (or the dose up to
+  1e-12 after the reset), the static ODE hazard walk behind the objective applied the dose
+  before the reset's own record read it, so the event read a post-dose hazard, and then
+  re-fired the reset at the dose's break and wiped the dose, so every later time read the
+  hazard as if the dose had never been given. The dense hazard pass (the objective for
+  subjects the static walk does not serve, and the curves of `predict_survival()`) wiped the
+  first of two doses that followed the reset inside that band, and at or below `TIME = 8`,
+  where the reader places the record one ULP before the dose, read the event post-dose. Each
+  event now fires at the last break at or before it, and a reset only at or after its own
+  time.
+- **Events closer together than the event-matching band** (#3602): the SDE/EKF filter read a
+  later dose within 1e-12 of a record, and the zero-order duration gradient doubled the
+  rate-off term when another event lay within 1e-9 of the window end (non-modified-release
+  models). Each now fires once, at its own break.
+- **`max_abs_correlation` and the `max_correlation` gate no longer count a held block
+  variance** (#3605). A block's `L_ii` held on the internal guard kept a positive natural
+  variance through its free `L_ij` and could report |r| ≈ 0.999, failing the gate and
+  adding a search penalty for an artifact of the hold. A block Ω/κ in a result that does
+  not record its layout (an older `.fitrx`) is no longer read on the Cholesky scale: the
+  gate is skipped with a reason that says so.
+- **`TAD` restarts with a reset that restarts `TIME`** (#3611): in `[odes]`, the sdtab,
+  `[derived]` and an ODE-accumulated hazard, `TAD` reads only the doses of the restart
+  period. Before that period's first dose `[odes]` reads it negative (to the period's first
+  dose) and the sdtab `NaN`, as at a subject's start, instead of the time since period 1's
+  last dose across the gap. The data-format page no longer says the sdtab `TAD` resets per
+  occasion, which it never did on a reset that does not restart `TIME`.
+- **`TAFD` in `[odes]` restarts with a reset that restarts `TIME`** (#3612): a reset that
+  restarts `TIME` now starts a new dose history, so inside a restart period `TAFD` counts from
+  that period's first dose (negative before it, `NaN` in a period with no dose) in `predict()`,
+  `fit()`, the adjoint and `simulate_adaptive()`. It used to count from the subject's first
+  dose on ferx's internal shifted clock, so its value depended on the gap the reader leaves
+  between periods (9.7 OFV units off NONMEM on the new `reset_clock_tad` anchor). A new
+  warning, `W_DOSE_CLOCK_NO_DOSE`, names the subjects whose `TAFD`/`TAD`-reading predictions
+  are `NaN` for want of a dose, after a restart or in a subject with none. Fits of data whose
+  resets restart `TIME` and whose `[odes]` read `TAFD` change.
+- **The Laplace covariance step now forms the analytic R-matrix for transit and
+  inverse-Gaussian closed forms** (#3619): the incomplete-gamma and transit-series derivatives
+  it reads stopped at third order, so the analytic R-matrix failed for every subject and the
+  step fell back to the finite-difference stencil. Standard errors now come from the exact
+  R-matrix; estimates and objective values are unchanged.
+- **A θ on the log or logit scale reports `log` / `logit` however the model writes it**
+  (#3624): `theta_transform` is now read from every appearance of the θ, so
+  `exp(TVCL) * exp(ETA_CL)`, ETA-free `exp(TVCL)`, `exp(TVCL + 0.75*log(WT/70) + ETA_CL)`,
+  an intermediate (`ECL = TVCL + ETA_CL`, `CL = exp(ECL)`), a shaped ETA, and
+  `inv_logit(TH + 0.1*WT + ETA)` or ETA-free `inv_logit(TH)` report `log` / `logit` instead
+  of `identity`, and ferx-r's `estimate_natural` is filled for them. Only the exact
+  `exp(TVCL + ETA_CL)` / `inv_logit(TH + ETA)` did before. A θ that is also read raw
+  elsewhere now reports `identity`. Reporting only: no estimate or OFV changes.
+- **A probability-scale θ with a covariate, or without an ETA, stays inside (0, 1)
+  in SIR, the uncertainty draws and Bayes** (#3625): a θ read only as `logit(θ)` in
+  an `inv_logit` / `expit` sum, such as `inv_logit(logit(TH) + 0.1*WT + ETA_F)` or
+  `inv_logit(logit(TH))`, also through an intermediate (`LP = logit(TH) + 0.1*WT`,
+  `F = inv_logit(LP + ETA_F)`), now reports `theta_transform = logit_probability` like the
+  two-term `inv_logit(logit(TH) + ETA_F)`. Before, it reported `identity` and was
+  drawn log-normal, so with an upper bound above 1 draws could pass 1. FOCE/FOCEI,
+  Laplace and SAEM estimates and the OFV are unchanged. A θ also read elsewhere
+  (`F1 = inv_logit(logit(TH) + ETA_F)`, `CL = F1 * TH`) is no longer
+  `logit_probability`, so those draws no longer confine it to (0, 1).
+- **A wrapped `ignore_subjects` list is no longer cut after its first line** (#3640):
+  a `[data_selection]` list spanning several lines is read up to its `]`, so every
+  subject on it is excluded. An unclosed `[`, and any line in the block that is not
+  `key = value` (e.g. a mistyped `ignore DV < 0.001`), are now parse errors instead
+  of being silently skipped.
+- **`run_covariance()` re-derives `inflated_rse`, `high_correlation` and `practically_unidentifiable`** (#3659): they are read off the covariance matrix, and the fit's own ones described the matrix the call replaced.
+- **An infusion under a bioavailability of zero or less delivers nothing** (#3700): closed-form
+  models gave the whole dose as a bolus into the central compartment when `F` closed a
+  `RATE > 0` infusion's window. An infinite bioavailability at steady state no longer hangs.
+- Models with a non-elliptical copula (`copula (...) ~ clayton(...)`, `frank`, `gumbel` and the
+  others) use the exact analytic gradient. Every subject fell back to finite differences before,
+  with the same results but slower (#3704).
+- An error magnitude that reads `sqrt(IPRED)` no longer breaks a FOCEI fit whose data hold a
+  sample with a prediction of exactly 0, such as a pre-dose one (#3710). The objective was the failure
+  value and the fit never left its initial estimates. The slope of `sqrt` at 0 now reads 0 there
+  too, as everywhere else in ferx.
+- **A variable first assigned inside an `if` in `[odes]` no longer costs the exact gradient** (#3714): such a model fell back to finite differences with `W_PLAN_FD_FALLBACK`.
+- **`saem`, `imp` and `impmap` no longer converge to a wrong typical value beside a fixed one
+  under `block_omega`** (#3717): with the typical value of one of two correlated random effects
+  `FIX`, on a bound or without a mu-reference, the update of the other ignored the correlation
+  and settled away from the maximum of the likelihood, whatever the number of iterations. In a
+  simulated example (100 subjects, correlation 0.7) `TVCL` was 15 % off and −2 log L 30 too
+  high. The same step now weights the classes of a `[mixture]` by their own variances where
+  they share a typical value.
+- **A FOCE/FOCEI fit on the fixed-EBE gradient with `nlopt_lbfgs`, `slsqp` or `mma` no longer reports a stalled point as converged** (#3718): with `gradient = fd`, or on a model without an exact gradient, that gradient holds the random effects fixed, so the optimizer could stop tens to hundreds of OFV units above the optimum with `converged: true`. Such a stop is now restarted on an unbiased gradient first, and the fit reports `converged: false` with a warning when that restart cannot evaluate the stop or its gradient. On `examples/mm_iv.ferx` with `nlopt_lbfgs` the OFV goes from −218.32 to −336.60, the exact gradient's optimum. On a model without an exact gradient these fits take longer, most of all with many parameters; above 64 free parameters a warning says so. Fits on the exact gradient, which `gradient = auto` uses wherever it is available, keep their gradient.
+- **A verification restart no longer replaces the optimizer's stop with a worse point** (#3722): when the restart of an `nlopt_lbfgs`, `slsqp` or `mma` fit could not evaluate the stop at its tight inner tolerance, it carried on from elsewhere, and the fit reported where that ended even if it was higher. It now goes back to the stop when every restart ends more than 0.1 above it, with `converged: false`. `examples/mm_oral.ferx` with `gradient = fd`, `optimizer = slsqp` and `maxiter = 20` reported OFV 371.97 instead of −340.69.
+- **The finite-difference gradient of a `[mixture]` model treats an objective it cannot evaluate as missing** (#3723): with `gradient = fd`, a step to a point where the objective is undefined gave a gradient of about 1e23, or a zero read as a stationary point. The gradient now uses the other side, and an `nlopt_lbfgs` or `slsqp` fit whose stop has no gradient on either side reports `converged: false`.
+- **SDE gradients follow the same solver steps as the objective** (#3724): under
+  `ode_method = auto`, the recorded gradient of a `[diffusion]` model carried the
+  stiffness detector from one interval to the next, while the objective starts it
+  afresh. The two could then pick different steppers. Fits where this happened can
+  differ slightly from earlier releases: in a multi-dose example the estimates moved in the
+  sixth digit, and the standard error of a parameter the data do not determine changed.
+- **Mixture gradients are zero at fixed parameters** (#3724): the outer gradient of a
+  `[mixture]` model could keep a slope at a `FIX` parameter, which entered the step length,
+  the stopping test, and the reported gradient. It is now zero there, as in a model without a
+  mixture. Mixture fits with `FIX` parameters can differ slightly from earlier releases.
+- Closed-form models handle an inter-compartmental clearance or an absorption rate of 0
+  consistently where covariates vary, occasions or resets are present: the other compartments go
+  on as the smaller model, where before every compartment stood still. A three-compartment model
+  with `Q2` and `Q3` both 0 predicts its one compartment instead of 0 (#3735).
+- The gradient of a two-compartment closed form no longer loses its digits where the two rate
+  constants nearly coincide, nor that of a three-compartment one whose middle rate lies close to
+  another (#3735).
+- A SIR interval of equal resamples no longer has a lower end one rounding above its upper end
+  (#3735).
+- **Laplace fits of ODE models with resets reach the optimum again** (#3742): since #3735, a fit of data
+  with `EVID` 3 or 4 could end far from it, or take many times as long, because the search for the
+  random effects compared likelihood values from two slightly different integrations. No release
+  has this error.
+- Fits of an ODE model whose exponent has a random effect (`(1 + c/V)^(CL/10)`) no longer compare two
+  slightly different likelihood values in the search for the random effects. Since #3735 that search
+  failed there more often and fell back to a slower one. A power now has one value everywhere (#3742).
+- **Fits of modified-release `[odes]` models (`igd()`, `first_order()`,
+  `zero_order()`, …) are repeatable across thread counts and runs** (#3745).
+  When a trial point crossed an absorption route's flip-flop bound, the fit kept
+  two compiled forms of the predictions, the closed form and the numerical
+  integration, and could evaluate a point with either, depending on which had
+  been built or used first. Each point is now evaluated by the one `predict()`
+  uses. Results of such fits can differ from earlier versions within the ODE
+  solver's tolerance.
+- **A dose into a compartment that had emptied by a power below 1 was partly lost** (#3746). With
+  an elimination such as `0.5*CL*central^0.7`, the default `ode_method = auto`, `rodas4` and
+  `rosenbrock23` could skip the inflow of the first step or steps after the dose and report the
+  result as accurate: 0.623 where 0.798 is right, half an hour after an oral dose. The error
+  estimate of a stiff method now accounts for a slope that holds only at an amount far below the
+  tolerance. Predictions and derivatives follow. Other models give the same results, except that a
+  step close to its error limit can now be repeated with a shorter one.
+- **A power such as `ETA_CL^2` has its second derivative where its base is exactly 0** (#3750). ferx
+  took such a power as a constant there, so the exact Hessian of a subject whose random effect is
+  exactly 0 left out the curvature of a square, and third derivatives that of a cube. `ETA_CL^2` and
+  `ETA_CL * ETA_CL` now give the same. An exponent below 1 keeps a slope of 0 at 0, where the true
+  one is infinite.
+- **A Laplace fit of an `[odes]` model integrates at `ode_abstol = 1e-8` by default** (#3757),
+  scaled to the data as before, instead of `1e-6`. The objective takes second derivatives of the
+  trajectory, and those of a compartment that has emptied to below `ode_abstol` were not
+  controlled: fits stopped short of the optimum as not converged, and standard errors could be
+  wrong by orders of magnitude. In two sets of 40 starts of a 24-subject PK/PD model 40 and
+  39 now converge, against 23 and 30. A value you set is kept, and other methods are unchanged. The "polish leg … failed its line
+  search" warning now names the ODE tolerances on a model that integrates.
+- **An `EVID=4` bolus gets its own amount when two dose events coincide before the reset** (#3760):
+  in a one- to three-compartment closed form (`pk ...`), a bolus and an infusion at one time, or an
+  infusion that ends as the next dose starts, with no sample between them and the reset, scaled the
+  bolus given at the reset by the time since them. There was no warning. After a steady state of
+  overlapping infusions the predictions were wrong. Otherwise, with a lag time or a modeled duration, only the
+  objective was, and a fit could converge to wrong estimates. An `EVID=3` with a bolus at the same
+  time had the same defect. `[odes]` models were not affected.
+- A FOCEI or Laplace fit of a closed-form model with a steady-state infusion (`SS = 1`) and an estimated duration, rate or bioavailability with an eta could run without end when the search tried a very long infusion. The infusions still running at steady state are now added in one closed form, at the same cost for any number of them; predictions where they overlap can change in the last digits (#3761).
+- **An `SS=1` dose record now cancels the `ADDL` doses still due** (#3762), as in NONMEM.
+  Additional doses due after the record's `TIME`, from any earlier dose row and in
+  any compartment, were still given after it, with no warning, so every later prediction of
+  such a subject was wrong. Subjects without an `SS=1` record inside a running `ADDL` train
+  are unaffected. Refit a model whose data has one.
+- **Closed-form models with an estimated lag, infusion duration or rate, or `F`: the objective
+  and its gradient no longer go wrong around an infusion end or a dose arrival that nearly
+  coincides with another event** (#3764, #3770). Times less than 1e-9 h apart were treated as one
+  instant, and the compiled code for a subject could keep that treatment at other parameter
+  values and skip the time in between: up to 14% on a concentration with an overlapping
+  steady-state infusion, and a fit that could end at a different objective from run to run with
+  two or more threads. An infusion that ends one rounding step before the next dose arrives (20.7 + 0.9 h
+  against 21.6 h) also gave a wrong FOCEI objective at the initial values. Now only equal times
+  are one instant. The gradient was also wrong
+  where an infusion ends at the time of a sample or dose and covariates change there, and where
+  steady-state infusions overlap under a lag of exactly 0 that has a random effect. `predict`
+  and simulations were not affected.
+- **Closed-form oral models with an estimated `F` on the depot: the objective no longer leaves out
+  part of an infusion into the central compartment that runs while two others end at the same
+  instant** (#3764). In an example with four subjects the FOCEI objective was -7.167 instead of
+  -6.740. `predict` and simulations were not affected.
+- **`[odes]` fits with a steady-state infusion and an estimated rate or duration no longer use all
+  memory when the search tries a very slow infusion** (#3766). Computing the gradient kept a
+  separate entry for every overlapping dose: 83,333 of them took 1.2 GB for one subject, and some
+  fits never ended. The memory no longer depends on their number.
+- **FOCE no longer scores a subject whose ODE solve at `η = 0` did not finish** (#3767): with
+  `method = foce` and a residual error that depends on the prediction, the missing population
+  predictions gave a residual variance of `1e-12`, so the individual predictions were pulled onto
+  the data and the OFV and the estimates were wrong. The parameter values are now rejected, as
+  where an individual solve does not finish. A fit that cannot leave such a point ends with
+  `converged: false` and `W_NONFINITE_OBJECTIVE`, which names the subject. `W_ODE_SOLVE_UNFINISHED` now also
+  suggests a looser `ode_reltol` and, after such a FOCE fit, `method = focei`.
+- **Multi-start keeps `FIX` thetas at their value** (#3768): with `n_starts > 1`, every
+  start except the first moved each `FIX` theta to a random value, and the output reported
+  the moved value as fixed, with the OFV of that other model. The search tools run extra
+  starts by default (`retries = 2`), so their candidate OFVs and `final-fit.yaml` had the
+  same error. Every start now holds the value from the model file. The other thetas start
+  where they did before, so a model without a `FIX` theta gives the same results.
+  A checkpoint that holds a moved `FIX` value is no longer resumed.
+- **`inits_from_nca` keeps a `FIX` omega on clearance** (#3768): the variance of the
+  clearance eta was replaced by the between-subject variance of the NCA clearances even
+  when it was declared `FIX`, and the output reported the replaced value as fixed. A `FIX`
+  variance now stays at the value from the model file.
+- **Multi-start spreads its starts under `inits_from_nca` and after a resume** (#3768): the
+  NCA values replaced the perturbed ones, so with `n_starts > 1` every start began at the
+  same point and the summary reported that all starts agreed. The starts are now perturbed
+  around the NCA values. A resumed multi-start fit also began every start at the point in
+  the checkpoint; now only start 0 saves and resumes it. The refit that checks for a lower
+  optimum no longer starts from the NCA values either.
+- **`W_CMT_DEFAULTED` counts only the doses given** (#3769), not the `ADDL` doses that a reset
+  or an `SS=1` record cancels.
+- A subject whose empirical Bayes estimate lies exactly where an estimated infusion ends at a sample time now counts as converged. Before, a Laplace or FOCEI fit with an estimated infusion duration or rate could reject its own starting estimates for this and end at a much higher objective, with parameters at their bounds and `converged: false` (#3774).
+- **A minus sign in front of a power applies to the whole power** (#3778): `-X^2` was read as
+  `(-X)^2` and is now `-(X^2)`, as in NONMEM and R. This holds wherever a model file takes an
+  expression. Before, `exp(-(TAD - MU)^2 / S)` grew instead of falling, and a sign in front of a
+  power with a fractional exponent gave `NaN`. A model that squares a negative value on purpose
+  needs `(-X)^2`; expressions such as `A - X^2` and `-(X^2)` are unchanged.
+- **`TAD` after an `SS=1` dose keeps counting past `II` until the data give the next dose**
+  (#3786). It used to restart at every multiple of `II`, although no dose is given there. In
+  `[odes]` the restart only took effect where a sample or another event fell, so predictions
+  could change with the other sample times: 0.0166 or 0.0701 at 30 h for the same subject in one
+  example. With a steady-state infusion longer than `II` and an estimated duration or rate, the
+  gradient was wrong too. This affects models that read `TAD` in `[odes]` when a subject has such an
+  infusion, or samples or events more than `II` after an `SS=1` dose, unless later doses follow
+  at every multiple of `II` with the same lag. The `TAD` column in sdtab, `[derived]` and `TAD`
+  in `[error_model]` follow the same rule, so their values change too for samples `II` or more
+  after such a dose: a trough at exactly `II` now reads `II`, not 0. Doses given by `ADDL` or by
+  further records restart `TAD`, as before.
 
 ### Security
 - **The dependency tree no longer contains the unmaintained `unsafe-libyaml`**
@@ -5854,6 +7160,291 @@ names the line.
   rayon's adaptive split, which could leave one thread working through a long run of subjects
   alone. FOCEI on a 1,518-subject ODE+IOV model on 2 threads went from 277 s to 210 s
   (1.43× to 1.88× over one thread); results are unchanged.
+- **FOCE/FOCEI fits skip a verification leg that has nothing to gain** (#2462): the
+  tight-tolerance leg that checks a gradient optimizer's stop now ends at its first point
+  when a Newton step from there is predicted (BHHH decrement) to gain at most 1e-10 OFV.
+  Such legs used to spend 5 to 12 evaluations at `inner_tol = 1e-10` to gain nothing.
+  Fits are 16% faster on `transit_2cpt` and 3–4% faster on `warfarin`,
+  `two_cpt_oral_cov` and `three_cpt_iv`; the objective is unchanged to six decimals. A leg
+  predicted to gain more runs as before.
+- ODE fits no longer restart the integrator at an `EVID=2` row whose model inputs equal the next record's, so a daily dose diary carried as a time-varying covariate fits several times faster, and a dataset predicts the same with or without such rows. Results move by about `ode_reltol` (#2764).
+- **Linear `[odes]` models on the matrix-exponential path fit faster** (#3003): the compiled plan's
+  matrix products and solves skip the entries that are zero in every lane (a compartment chain's
+  Padé matrices are mostly such zeros), and its calls no longer copy their arguments one slot at a
+  time. The parent–metabolite repro of #3003 fits 15–20% faster with every estimate and OFV unchanged
+  to the bit; it is still about 2–3× slower than before #2939.
+- **SAEM, IMP and IMPMAP take Newton's M-step under a θ-free residual magnitude** (#3064):
+  `weight = SE`, the usual MBMA weighting, reads no θ, so the expected
+  information stays exact and `mstep_optimizer = auto` (and `mstep_solver = score_sa`) now
+  serve it instead of falling back to BOBYQA, which since #3001 runs to tolerance. A SAEM
+  fit of the `mbma_placebo` example takes 0.17 s instead of 7.2 s at the same objective. A
+  magnitude that reads a θ stays outside the scope.
+- **A power whose exponent carries an η at a zero base in `[odes]` keeps the exact outer gradient** (#3194):
+  `(central/V)^GAMMA` with `GAMMA = TVGAMMA * exp(ETA_G)` read `ln 0` from a state that is 0 at the
+  dose time, and every subject fell back to finite-difference gradients. At a zero base the power now
+  takes the flat `0ᵉ` the constant-exponent case has.
+- **A `kappa NAME ~ 0 FIX` placeholder, and an η placeholder read by an endpoint block, are now
+  removed from the model** (#3201), as an `omega NAME ~ 0 FIX` read by the structural model already
+  was (#3150). NONMEM holds a zero-`FIX` `$OMEGA` at 0 for IOV too; ferx carried each such κ
+  through every occasion of the inner problem at variance `1e-8`, which made `warfarin_iov` with two
+  of them about 20% slower and moved its OFV by 6e-4. An all-zero `FIX` `block_kappa` goes whole,
+  and no κ goes when none would be left. The `W_ZERO_FIX_ETA_DROPPED` note names
+  what went, and a supplied `omega_iov` sized for the declared shape is refused quoting it.
+- **Faster transit / IG predictions on long regimens** (#3234). The incomplete gamma behind
+  the absorption walk returns its limit without iterating where the result underflows to it
+  exactly, as it does for most windows of old doses; predictions and derivatives are unchanged.
+- **Transit flip-flop fits no longer integrate an ODE** (#3258). One Laplace evaluation of a
+  100-subject 2-cpt transit model in the flip-flop regime takes 0.6 s instead of 13.5 s, and
+  the reported reproduction's Laplace fit converges in 2.7 s, where it did not finish in
+  150 s before (macOS arm64, 8 threads).
+- A fit no longer spends tens of seconds on one core before its first iteration when subjects run on the transit/IG ODE twin with long regimens. The per-subject checks behind the `gradient:` line and the finite-difference fallback warning now run in parallel: 93–146 s became 53–64 s for a `maxiter = 0` evaluation of 96 subjects with 112 doses each (#3260).
+- **A `TIME`-dependent individual parameter read only by `[error_model]` no longer
+  slows the fit** (#3349): such a name (`WSD = if (TIME > 168) 3 else 1` with
+  `DV ~ additive(WSD * SIG)`) used to send the whole model down the per-event,
+  time-varying route, up to ~100× slower on an ODE model. It now takes the same
+  route, and gives the same OFV, as the `TIME` expression written inside
+  `[error_model]`.
+- **Faster exact gradients for ODE models with time-varying parameters** (#3356): recording
+  each ODE segment of a subject with a `TIME`-dependent parameter or a time-varying covariate
+  no longer re-walks the subject's whole recording, a cost that grew with the square of its
+  records. One objective evaluation of a 4-state model with ~150 records per subject went
+  from 5.6 s to 3.8 s (macOS arm64, one thread); OFVs are unchanged.
+- **A model whose every omega is `~ 0 FIX` fits as the fixed-effects model it is** (#3381): when every η is a placeholder and the file's method chain is `foce`, `focei` or `laplace`, all are removed, as NONMEM ignores `$OMEGA 0 FIX`, instead of each staying an inner-problem dimension at variance `1e-8`. On a two-compartment model with four such ηs a FOCEI fit took 2.8× (analytical) and 2.3× (`[odes]`) as long, and its evaluation's OFV carried the floor's residue. Behaviour change: such a model fitted with `saem`, `imp`, `impmap` or `bayes` set at call time is now refused, with the placeholders named, where it ran with them at `1e-8`; a file whose own method chain names one of those, or `gn` / `gn_hybrid` / `vi`, keeps them.
+- **Dense `[derived]` aggregates are much faster** (#3458): a grid point no longer
+  builds a fresh map of every variable name, and subjects are evaluated in parallel.
+  A `max(IPRED, step = 0.05)` column on 120 subjects took 41 s and now takes 0.2 s at
+  8 threads (1.6 s on one). Values are unchanged, bit for bit.
+- **Laplace fits with inter-occasion variability and multiple dosing need much less memory**
+  (#3619) when a θ that may be negative, such as a covariate exponent, starts near zero. The
+  check that decides such a θ's optimizer scale prepared the covariance step's second
+  derivatives for every subject at the start of the fit; it now differences the gradient the
+  fit uses anyway. On one such fit (macOS, 8 threads) the peak fell from about 36 GB
+  to 9 GB without the covariance step and to 20 GB with it, and the fit became about a quarter
+  faster, with the same estimates. The check itself takes longer on models with many such θ
+  or many subjects: about 2 s instead of 0.1 s for 10 of them and 6,000 subjects.
+- **The covariance Hessian folds mu-referenced θ under inter-occasion variability and
+  time-varying covariates** (#3638): a θ that reaches the predictions only through
+  exclusive lines `P = g⁻¹(μ(θ) + η + κ)` no longer takes a plan axis of its own, so an IOV
+  model's prediction plan runs along a basis of its random effects where it had run along
+  every direction. A θ whose `∂μ/∂θ` differs between records (a covariate effect under a
+  time-varying covariate) keeps its axis. Standard errors are unchanged.
+- **Built-in BFGS/L-BFGS line search predicts its probes** (#3638): each probe of the
+  backtracking line search of `Optimizer::Bfgs`/`Optimizer::Lbfgs` (Rust API only; the
+  model-file keywords `bfgs`/`lbfgs` select NLopt L-BFGS and are unaffected) now starts from the
+  first-order mode prediction `eta_hat + (d eta_hat/dx) dx` instead of the previous mode, and the
+  accepted probe's EBEs start the gradient pass, so the accepted step is no longer solved twice
+  from a prediction. Inner gradient evaluations on warfarin FOCEI fall by about two thirds with
+  unchanged estimates. Models outside the predictor's scope (IOV, mixtures, covariate-NN, AGQ
+  with several nodes) and the NLopt optimizers are unchanged. `FERX_PROBE_PREDICT=0` restores
+  the old probes.
+- **The covariance step no longer recomputes the gradient its R-matrix pass already formed** (#3638). The
+  stationarity test that follows the analytic R-matrix (the default for FOCE and FOCEI) took a
+  second forward and reverse sweep over the whole population for the gradient at the estimate. It
+  now reads the per-subject total gradient the Hessian pass produces, adds the prior and
+  covariate-NN penalty terms, and gives the same standard errors, Newton decrement and
+  warnings. The #2159 identity-scale pre-flight likewise reads its slope from its curvature pass.
+- **The covariance step is faster on M3 (BLOQ) models** (#3638). The analytic R-matrix now shares one row-by-row pass across all of its directions on M3-censored rows under FOCEI, Laplace and AGQ, where it ran one full sweep per direction; the standard errors are identical to rounding. On the shipped `warfarin_bloq` and `warfarin_ode_bloq` examples the covariance step took about 40 % less wall-clock time (debug build of the `ferx` CLI, three runs each).
+- **The covariance step is faster on `iiv_on_ruv` models** (#3638). The analytic R-matrix now shares one row-by-row pass across all of its directions under FOCEI and the Gauss-Newton-anchor Laplace when the residual error has IIV (without M3-censored rows), where it ran one full sweep per direction; the standard errors are identical to rounding. On the shipped `iiv_on_ruv` example the covariance step took about 55 % less wall-clock time (debug build of the `ferx` CLI, three runs each).
+- **The Laplace and AGQ exact-anchor gradient contracts its second-order state** (#3693): the
+  η-Hessian of the predictions is folded into one directional sweep instead of carrying all
+  q(q+1)/2 packed lanes, for closed-form, ODE, SDE and IOV models, every kind of observation row
+  and every number of random effects. Gradients and the mode response agree with the packed route
+  to round-off (≤ 1e-12 relative). One subject's gradient is level at 2–4 random effects, about
+  1.3× faster at 5 on closed-form models, 1.3–1.7× faster on ODE chains with 5–8 and 1.4–1.8×
+  faster on IOV models with 6–14. Whole Laplace fits ran 5–23% fewer instructions on six of eight
+  test problems; an AGQ fit was level and a small Michaelis–Menten fit took 1.6% more.
+- **The Laplace / exact-AGQ covariance step contracts the predictions' η-Hessians too** (#3693):
+  its curvature term runs along a triangular factorisation of the inner Hessian's adjoint, ordered
+  per model so that derivative lanes known to be zero are skipped, instead of along the dense
+  second-order lanes. Models without a nonlinear ODE read those directional values off the
+  second-order pass already run, and linear-ODE matrix-exponential calls carry every direction in
+  one call. A block of few parameters keeps the dense lanes where those are fewer. The covariance
+  Hessian agrees with the dense route to round-off. Per subject it is 1.1–1.3× faster on
+  closed-form models with 2–5 random effects, 2.0–2.4× on ODE chains with 5–8 and 1.1–1.5× on IOV
+  models with 6–14.
+- **The FOCE/FOCEI outer gradient reverses each output group on a cut of the objective's plan**
+  (#3694): the objective `F` and the η-gradient `∇_η l` are one recorded plan, run forward once,
+  and the reverse of each group of outputs runs only the instructions in that group's backward
+  cone. `∇_η l`'s seeds no longer run through the objective's log-determinant. Gradients are
+  bit-identical; the gradient of one subject is 4% faster with 4 random effects, 8–16% at 8
+  and 13–23% at 12 (an IOV model with three kappas).
+- **ODE models do derivative work only for the random effects that can reach each state** (#3695, #3638 item 9): a state that a random effect cannot influence, such as a transit compartment upstream of it, no longer carries that effect's sensitivity. This holds for every ODE method, and across moving switches, repeated doses and steady-state doses. The Rosenbrock methods solve their linear systems block by block along the model's structure, and the steady-state search no longer keeps a history of the cycles it tries. An evaluation ran 7–13% fewer instructions with `rk45` and 7–36% fewer with `rodas4`, and 23–46% fewer with steady-state doses. The first subject of an ODE model takes longer to prepare (about twice as long for a 24-state chain: 0.1 s more). Results are unchanged for `rk45` and `vern7`; the Rosenbrock methods and `auto` differ from before by rounding.
+- **AGQ fits are faster and their memory no longer grows with the quadrature grid** (#3696):
+  the gradient pass now runs the grid as a loop of one node at a time (a small location plan, a
+  small term plan and the node's forward, each node's reverse taken as soon as it is made under
+  a streaming log-sum-exp), instead of one plan unrolled over every node. The plan is O(1) in the
+  grid, its JIT compile is a few ms, and peak memory at `n_agq = 5` with four random effects falls
+  from 285 MB to 122 MB. Together with the objective being taken from the gradient pass's plan
+  (no second walk of the grid): closed-form `n_agq = 5` 7.1 s to 1.1 s CPU, ODE `n_agq = 5` 22.9 s
+  to 13.5 s. A kernel of tens of thousands of instructions also waits proportionally longer for
+  its first JIT compile. Objective traces are identical and gradients agree to round-off.
+- **Fits with transit chains or linear `[odes]` solved by matrix exponentials run faster** (#3699):
+  the compiled kernels take all derivative directions of a matrix entry together, skip zero
+  entries at every derivative order and no longer repeat each linear solve in the reverse pass.
+  Whole fits run 23–37% fewer instructions on transit and metabolite-chain models, with
+  Laplace and covariance steps included. Estimates and objectives are identical; standard
+  errors change by round-off only.
+- **Closed-form 1–3 compartment models with many doses fit much faster** (#3700): the doses are
+  carried forward from one to the next instead of being summed again at every observation, for
+  predictions, compartment states and derivatives, with steady state, lag, infusions and resets
+  included. Whole fits run about 50% fewer instructions at 8 doses per subject and 85% fewer at
+  28 doses with an estimated lag; single-dose fits run 2–6% fewer. Results change by round-off
+  only.
+- **Fits by FOCE, FOCEI and Laplace run faster** (#3701): the outer gradient's
+  derivatives of every random effect's score now come from one sweep through the compiled model
+  instead of one sweep per random effect, for closed-form and ODE models alike. Whole fits run up
+  to 18% fewer instructions, most with many random effects or occasions; very small fits can run
+  slightly more. Recording an ODE model's equations also no longer rescans every input at every
+  step. The gradient agrees to
+  round-off, so estimates move only within the optimizer's stopping tolerance.
+- **Individual random-effect estimates are found in fewer steps** (#3702): the search for each
+  subject's EBEs now forms the main part of its objective's curvature exactly, from the gradients
+  it already has, and learns only the rest. Whole FOCE, FOCEI and Laplace fits typically run 10% to 50%
+  fewer instructions, most with nonlinear elimination or many occasions, where the search also no
+  longer switches to a slower method from 32 random effects per subject. Models with correlated
+  residuals gain as much, most of all with occasions. The modes are the same;
+  estimates move only within the optimizer's stopping tolerance.
+- **The cold multi-start stops a descent that leads back to a known mode** (#3703): most of its
+  descents end at a mode the search already has. Each now stops as soon as Newton's convergence
+  bound shows that, and gives the same individual estimates. Whole fits run about 7% fewer
+  instructions, evaluations at fixed parameters (`maxiter = 0`) about 11%.
+- FOCE, FOCEI, Laplace and AGQ gradients take their matrix algebra in closed form instead of
+  recording and differentiating it entry by entry. The saving grows with the number of random
+  effects, so it is largest for models with inter-occasion variability and many occasions (#3704).
+- **FOCE and FOCEI fits with correlated residuals are faster** (#3706): models with a `correlation`
+  line (`cs`, `ar1`, `car1`) or a `block_sigma` across endpoints take their gradient's matrix
+  algebra in closed form. The saving grows with the number of observations per subject; fits with
+  16 to 32 correlated observations ran 39% to 64% fewer instructions under FOCEI with `ar1`.
+  Estimates do not change.
+- **FOCEI fits with correlated residuals evaluate their objective faster** (#3708): the curvature term
+  that needed one matrix per observation is now a single quadratic form, and `ar1` / `car1`
+  correlations are multiplied along time instead of raised to a power per pair of rows. Whole fits
+  with a `correlation` line ran 4% to 22% fewer instructions under FOCEI, and 48% fewer in a FOCE
+  fit with `car1`. Estimates do not change.
+- **The covariance step is faster with correlated residuals** (#3709): fits with a `correlation` line
+  or a `block_sigma` across endpoints that also compute standard errors ran 5% to 31% fewer
+  instructions, most with many observations per subject. AGQ and Laplace fits with such a
+  `block_sigma` ran 3% to 7% fewer. Estimates and standard errors do not change.
+- **Exact gradients of ODE models cost less** (#3713): the backward pass now reads what the forward
+  solve already computed instead of solving each step a second time.
+- **Fits hold less memory at their peak** (#3714): the `ferx` binary's peak on a stiff 9-state ODE model with 100 subjects falls from 225 to 98 MB on 8 threads and from 116 to 65 MB on 4, and with the covariance step on 4 threads from 263 to 151 MB. A small closed-form fit on several threads is unchanged. Results are identical; a fit runs under 1 % more instructions on average, at most about 2 %.
+- **Fits of ODE models with many random effects per subject take less time and memory** (#3715): with
+  between-occasion variability on several parameters, the gradient is solved along the inputs of each
+  stretch between events instead of along every random effect.
+- **Fits with a stiff ODE solver take less time when the states exchange both ways** (#3716), as in a
+  physiologically based model, written in amounts or in concentrations: the gradient's solves skip
+  what the model's structure makes zero.
+- **The restart that checks a stop under `gradient = fd` uses the exact gradient where the model has one** (#3721), for the inner solves too; `gradient = fd` then governs only the search before it. `warfarin_dcm` (147 parameters) with `gradient = fd` takes 2.2 s, and the ODE example `mm_oral`, which stopped up to 224 OFV units above its optimum and was reported as not converged, reaches it.
+- **The value of a stiff ODE model takes less time** (#3724): each step solves its linear system over
+  the entries that can be nonzero. The value of an 11-state model needs 30 % fewer instructions;
+  results are the same to the last digit.
+- **A linear ODE model without a closed form takes less time** (#3724): the matrix products and
+  solves of its exact propagation run over the entries that can be nonzero, and one that repeats an
+  earlier one of the same prediction takes its result. The value of a transit model with regular
+  sampling needs 48 % fewer instructions and its gradient 34 % fewer; results are the same to the
+  last digit.
+- **SDE (`[diffusion]`) fits are faster** (#3724): the filter's mean is now integrated
+  once over each interval between records, not from every record to the end of the
+  dosing interval. Measured on whole FOCEI fits: 1.6× fewer instructions with 11
+  records per subject, 3.7 to 4.3× with 80. Predictions, gradients and objectives are
+  unchanged, except as described in the companion fix under `ode_method = auto`, and
+  except that gradients and standard errors can move in the last digits (up to 1e-13
+  relative) where an estimated bioavailability or duration moves the end of an infusion:
+  the same terms are added in another order. With
+  any `ode_method`, solver warnings can report fewer steps, clamped steps and unfinished
+  segments, because trouble past the record that ends a solve is no longer met. Nor
+  does it make a fit fall back to a coarser finite difference or skip a convergence
+  check, so a fit that met such trouble can end elsewhere.
+- **Gradients leave out what nobody asks for** (#3724): a θ that is `FIX`, and a state that no
+  prediction depends on (an AUC kept for the output table), no longer cost anything in the
+  backward sweeps of FOCE, FOCEI, Laplace, AGQ and the covariance step. With every θ without a
+  random effect `FIX`, one iteration of an 11-state model takes 5 to 8 % fewer instructions and
+  its covariance step 5 to 10 %. Results are the same to the last digit.
+- **Fits and sampling with ODE models take less time** (#3724): a step of the solver and its gradient
+  keep and copy only what the next step reads, an initial condition (`init(...)`) no longer costs a
+  table of names at every prediction, and a stiff step works on the entries its matrix can have.
+  Results are unchanged to the last digit.
+- The backward pass of a model's gradient has fewer operations: a term that enters as a difference is
+  subtracted where it is added up. Results are the same to the last digit. (#3724)
+- **ODE models take less time in every method** (#3724): the compiled solver steps, and the forward
+  and backward passes of their gradients, now do the same operation on two neighbouring states at a
+  time. An 11-state model needs 6 to 16 % fewer instructions. Results are the same to the last digit.
+- Setting up the compiled kernels of an ODE model takes less work: a kernel is derived only along
+  the directions that are live, cleaned up once, and shared by the passes that need it. (#3724)
+- The search for a subject's random effects on an ODE model no longer integrates again a point it
+  has already evaluated in the same search. (#3724)
+- Looking up an observation's error model and scale costs less on models with several endpoints.
+  (#3724)
+- Predictions of ODE models that are linear in their states take less time: an unchanged rate matrix
+  is taken apart only once, and small systems are stepped without loops. (#3724)
+- Linear `[odes]` models solved by the matrix exponential (transit chains, `ode_method = linear`)
+  fit several times faster: gaps between observations that scale to the same matrix share one
+  exponential, and its derivatives are formed once for all of them (#3735).
+- One-, two- and three-compartment models fit faster, most of all with time-varying covariates or
+  inter-occasion variability: an interval costs one exponential per rate constant, intervals of
+  equal length under the same parameters share them, and derivatives need none of their own
+  (#3735).
+- Stiff ODE models solved with a Rosenbrock method compute their gradients faster: the
+  factorizations of a step that swaps no rows are part of the compiled model (#3735).
+- The exponential function costs a third of what it did and returns the correctly rounded value
+  more often, which speeds up every model that uses it; results can differ from earlier versions
+  in the last digits (#3735).
+- One-, two- and three-compartment models fit faster again: their step matrices and the gradients
+  through them take about half the work, and a subject's Gaussian objective one logarithm instead
+  of one per observation. Objective values can differ from earlier versions in the last digits
+  (#3735).
+- Models with nonlinear `[odes]` solved by an explicit method fit faster: accepted steps are no
+  longer copied, and a random-effects search takes its starting objective from the gradient
+  computed there (#3735).
+- Laplace and adaptive Gauss-Hermite gradients that use the exact Hessian carry one set of summed
+  second derivatives instead of one per random effect, which speeds them up most with many random
+  effects; results can differ from earlier versions in the last digits (#3735).
+- **Closed-form fits keep getting faster past 8 threads** (#3737): subjects that share a
+  design no longer make the threads wait for each other. A one-compartment oral fit of
+  5,000 subjects on 16 threads takes 0.44 s instead of 0.92 s from this change alone
+  (macOS arm64), with an identical report. ODE fits and single-thread fits are unchanged.
+- **A fit no longer repeats a cold multi-start that found nothing** (#3737): when the extra
+  starting points (`inner_restarts`, `inner_screen`, `inner_twin_seed`) left a subject's EBE
+  where it was, later cold solves of the same fit at the same estimates skip them. FOCEI
+  fits take 1–19% less time on one thread from this change alone, with identical reports.
+  Subjects the extra starts moved are still searched every time, and subjects with occasions
+  in a `kappa` model are unchanged.
+- **Extreme rates no longer exhaust the stiff solver** (#3738). Where a random effect took a rate to
+  1e10 or more, a stiff solve could spend `ode_max_steps` on steps limited by the size of the rate
+  alone, or be discarded for a step at the minimum step size, and be solved again explicitly, which
+  spent the budget too and returned the state it had stopped in. Such a solve now takes some 10 to
+  200 steps and returns the solution. On a model with an absorption threshold the first evaluation
+  takes 61 to 90% fewer instructions and a fit 48 to 72% fewer. Solves that never met either limit are
+  unchanged, to the bit.
+- **A trial step without an objective costs no gradient** (#3738). Where a subject has no
+  objective, for example because its ODE solve did not finish, NLopt's L-BFGS bisects and reads no
+  gradient, so none is formed, and an inner search that starts there ends at once. Fits without
+  such a trial are unchanged, to the bit.
+- **A trial step the optimizer is certain to reject costs less** (#3738). Under NLopt's L-BFGS
+  (FOCE, FOCEI), a subject that needs a finite-difference gradient at a trial above the start of the
+  run is solved again twice, for the slope along the step, instead of twice per parameter. A
+  fit that meets such a trial can take another path afterwards; all others are unchanged, to the bit.
+- Laplace and AGQ fits need fewer instructions: 4 to 11 % on three ODE models and a closed form,
+  and far less where many random effects meet few equations (a two-state ODE with 5 subjects: 3
+  times fewer at 12 effects, 10 times at 50). The exact inner Hessian comes from first-order
+  sensitivities and one adjoint, and no longer from second-order sensitivities (#3739).
+- The covariance step costs far less where many random effects or occasions meet few parameters:
+  each piece of a prediction is differentiated along its own inputs and the chain rule does the
+  rest, so the compiled code no longer grows with the number of effects. Whole runs with Laplace:
+  2 times fewer instructions at 8 to 16 occasions of a closed form, 5 to 20 times at 12 to 50
+  effects on a two-state ODE; with FOCEI up to 1.5 times. Results are unchanged (#3739).
+- The covariance step of one-compartment closed-form models with up to 3 random effects and no
+  occasions does not differentiate each piece of a prediction along its own inputs (#3739): there
+  that costs more than it saves. With 3 random effects and 5,000 subjects the step takes 0.14 s
+  instead of 0.24 s. Results are unchanged (#3793).
+- **FOCE/FOCEI fits of ODE models with few subjects are slightly faster on many cores** (#3740):
+  scoring the subjects at given random effects now runs in parallel from one subject per
+  thread, instead of eight. Michaelis-Menten models with 50 subjects take 1 to 4% less
+  estimation time on 8 threads; small linear ODE models show no measurable difference.
+  Results are unchanged.
+- The covariance step with Laplace no longer takes a slower route where one parameter or one time gap
+  depends on more than 21 inputs: a closed form with 50 random effects runs in a quarter fewer
+  instructions (#3748).
 
 ## [0.4.0] - 2026-09-25
 
