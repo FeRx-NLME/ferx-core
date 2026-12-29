@@ -944,6 +944,7 @@ fn damp_mstep_sigma_variance(cur: &mut [f64], new: &[f64], gamma: &[f64]) {
 fn sigma_log_se(
     model: &CompiledModel, population: &Population, theta: &[f64], sigma: &[f64], free: &[bool],
     etas: &[Vec<f64>], schedules: &[Option<crate::pk::event_driven::EventSchedule>],
+    kept: KeptPreds<'_>,
 ) -> Option<Vec<f64>> {
     let free_idx: Vec<usize> =
         (0..sigma.len()).filter(|&k| free.get(k).copied().unwrap_or(false)).collect();
@@ -951,48 +952,10 @@ fn sigma_log_se(
     if m == 0 {
         return None;
     }
-    // Collected in subject order and folded serially, as everywhere else in
-    // this file: a parallel reduction would depend on the worker count (#703).
-    let per_subj: Vec<Vec<f64>> =
-        crate::par::map_init(population.subjects.len(), EventPkParams::default, |scratch, i| {
-            let subject = &population.subjects[i];
-            let preds = crate::pk::compute_predictions_with_tv_into_with_schedule(
-                model,
-                subject,
-                theta,
-                &etas[i],
-                scratch,
-                schedules.get(i).and_then(|s| s.as_ref()),
-            );
-            // An `iiv_on_ruv` scale `s` would multiply ∂V and V alike and
-            // cancel in ∂V·∂V/V², so the information is scale-free; that
-            // shape is out of scope anyway (`sigma_cap_release_scope_gap`).
-            let keys = model.error_spec.obs_keys(subject);
-            let mut info = vec![0.0f64; m * m];
-            let mut dv = vec![0.0f64; m];
-            for (j, &f) in preds.iter().enumerate().take(subject.observations.len()) {
-                let v = crate::stats::residual_error::guard_variance(
-                    model.residual_variance_at_scaled(keys[j], f, sigma, None),
-                );
-                for (a, &k) in free_idx.iter().enumerate() {
-                    dv[a] = model.error_spec.dvar_dlogsigma(keys[j], k, f, sigma);
-                }
-                for a in 0..m {
-                    for b in 0..m {
-                        info[a * m + b] += 0.5 * dv[a] * dv[b] / (v * v);
-                    }
-                }
-            }
-            info
-        });
-    let mut info = DMatrix::<f64>::zeros(m, m);
-    for s in &per_subj {
-        for a in 0..m {
-            for b in 0..m {
-                info[(a, b)] += s[a * m + b];
-            }
-        }
-    }
+    // An `iiv_on_ruv` scale would cancel; that shape is out of scope anyway
+    // (`sigma_cap_release_scope_gap`).
+    let rows = sigma_rows(model, population, theta, etas, None, &[], schedules, kept);
+    let info = DMatrix::from_row_slice(m, m, &rows.score(sigma, &free_idx, true).info);
     if info.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -2686,6 +2649,50 @@ pub(crate) fn note_mstep_route(optimizer: usize) {
     });
 }
 
+/// The rows a σ-only step scores, at `etas` and the `extra` draws: the predictions the E-step
+/// `kept` at `etas`, or new ones.
+#[allow(clippy::too_many_arguments)]
+fn sigma_rows<'a>(
+    model: &'a CompiledModel, population: &'a Population, theta: &[f64], etas: &[Vec<f64>],
+    kappas: Option<&[Vec<Vec<f64>>]>, extra: &[Vec<Vec<f64>>],
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], kept: KeptPreds<'_>,
+) -> SigmaRows<'a> {
+    let n = etas.len();
+    SigmaRows::new(model, theta, n * (1 + extra.len()), |r| {
+        let (i, subject) = (r % n, &population.subjects[r % n]);
+        let eta = if r < n { &etas[i] } else { &extra[r / n - 1][i] };
+        // (An SDE model's kept rows are its filter's.)
+        let kept = (r < n && !model.is_sde()).then(|| kept(i)).flatten();
+        let preds = kept.unwrap_or_else(|| {
+            let mut scratch = EventPkParams::default();
+            let schedule = schedules.get(i).and_then(|s| s.as_ref());
+            match kappas {
+                Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
+                    model,
+                    subject,
+                    theta,
+                    eta,
+                    &k[i],
+                    &mut scratch,
+                    schedule,
+                ),
+                None => crate::pk::compute_predictions_with_tv_into_with_schedule(
+                    model,
+                    subject,
+                    theta,
+                    eta,
+                    &mut scratch,
+                    schedule,
+                ),
+            }
+        });
+        (subject, eta.as_slice(), preds)
+    })
+}
+
+/// A subject's predictions at its current draw, where the E-step kept them.
+type KeptPreds<'k> = &'k (dyn Fn(usize) -> Option<Vec<f64>> + Sync);
+
 #[allow(clippy::too_many_arguments)]
 fn theta_sigma_mstep_light(
     model: &CompiledModel,
@@ -2727,7 +2734,7 @@ fn theta_sigma_mstep_light(
     // What a fit's Newton solves did, for its warning (`None`: not kept).
     tally: Option<&NewtonTally>,
     // A subject's predictions at `etas`, where the E-step kept them.
-    kept: &(dyn Fn(usize) -> Option<Vec<f64>> + Sync),
+    kept: KeptPreds<'_>,
 ) -> (Vec<f64>, Vec<f64>) {
     let n = n_theta + n_sigma;
 
@@ -2759,37 +2766,16 @@ fn theta_sigma_mstep_light(
         (0..n_sigma).filter(|&k| lower[n_theta + k] < upper[n_theta + k]).collect();
     if mstep_optimizer == MstepOptimizer::Newton && !theta_free && !free.is_empty() {
         let theta = unpack_thetas(&x[..n_theta]);
-        let m = etas.len();
-        let rows = SigmaRows::new(model, &theta, m * (1 + extra_eta_draws.len()), |r| {
-            let (i, subject) = (r % m, &population.subjects[r % m]);
-            let eta = if r < m { &etas[i] } else { &extra_eta_draws[r / m - 1][i] };
-            // (An SDE model's kept rows are its filter's.)
-            let preds =
-                (r < m && !model.is_sde()).then(|| kept(i)).flatten().unwrap_or_else(|| {
-                    let mut scratch = EventPkParams::default();
-                    let schedule = schedules.get(i).and_then(|s| s.as_ref());
-                    match kappas_opt {
-                        Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
-                            model,
-                            subject,
-                            &theta,
-                            eta,
-                            &k[i],
-                            &mut scratch,
-                            schedule,
-                        ),
-                        None => crate::pk::compute_predictions_with_tv_into_with_schedule(
-                            model,
-                            subject,
-                            &theta,
-                            eta,
-                            &mut scratch,
-                            schedule,
-                        ),
-                    }
-                });
-            (subject, eta.as_slice(), preds)
-        });
+        let rows = sigma_rows(
+            model,
+            population,
+            &theta,
+            etas,
+            kappas_opt,
+            extra_eta_draws,
+            schedules,
+            kept,
+        );
         let of = |s: &[f64]| {
             let mut sigma: Vec<f64> = x[n_theta..].iter().map(|v| v.pexp()).collect();
             for (&k, s) in free.iter().zip(s) {
@@ -4550,6 +4536,20 @@ impl Hmc {
     fn take(&self, i: usize) -> Option<(Vec<f64>, Solve)> {
         let kept = self.kept.get(i)?;
         kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    }
+
+    /// Every posterior's mode, for [`Self::put_modes`]; `n` zeros for a subject without one.
+    fn take_modes(&mut self, n: usize) -> Vec<Vec<f64>> {
+        let mode = |p: &mut Option<Posterior>| p.as_mut().map(|p| std::mem::take(&mut p.mode));
+        self.at.iter_mut().map(|p| mode(p).unwrap_or_else(|| vec![0.0; n])).collect()
+    }
+
+    fn put_modes(&mut self, modes: Option<Vec<Vec<f64>>>) {
+        for (p, mode) in self.at.iter_mut().zip(modes.into_iter().flatten()) {
+            if let Some(p) = p {
+                p.mode = mode;
+            }
+        }
     }
 
     /// The predictions at chain `i`'s state, where an M-step keeps them.
@@ -6405,7 +6405,7 @@ pub fn run_saem(
                 moved_kappa[i] = kappas.is_some();
                 let (kappas, at) = kappas.unzip();
                 if let Some(at) = at {
-                    hmc.kept[i] = at.into();
+                    hmc.kept[i] = at.filter(|_| hmc.keeps.across()).into();
                 }
                 for (kap, v) in state.kappas[i]
                     .iter_mut()
@@ -7017,6 +7017,7 @@ pub fn run_saem(
                     &sigma_free,
                     &state.etas,
                     &schedules,
+                    &|i| hmc.preds(i),
                 )
             } else {
                 None
@@ -7080,6 +7081,8 @@ pub fn run_saem(
                     let class = ShiftClass { weight: 1.0, mean, omega: &state.omega_mat, theta };
                     joint_mu_shift(&[class], means, &room)
                 };
+                // The modes move with the draws: at the same φ the data term is where it was.
+                extra_eta_draws.push(hmc.take_modes(n_eta));
                 for &(theta_idx, eta_idx) in &mu_ref_pairs {
                     let Some(step) = steps[theta_idx] else { continue };
                     closed_form_mu_shift(
@@ -7202,6 +7205,7 @@ pub fn run_saem(
                         }
                     }
                 }
+                hmc.put_modes(extra_eta_draws.pop());
                 // Each pinned mu-ref dim avoids 2 obs_nll_sum calls per NLopt
                 // gradient request, capped at `mstep_maxiter` requests. FIXed
                 // thetas are not pinned by the closed form (NLopt sees them as

@@ -433,6 +433,45 @@ fn a_kept_solve_weighed_again_is_a_new_one() {
     }
 }
 
+/// The two steps that move the predictions at a chain's state after the first M-step drop its
+/// solve: the rescaling of an η (PX), and a covariate that varies within a subject. (Every fit of
+/// a test build compares each solve it uses again with a new one.)
+#[test]
+fn a_step_that_moves_the_predictions_drops_the_solves() {
+    use crate::estimation::saem_shift::tests::exponent_fixture;
+    let (model, population) = exponent_fixture();
+    let run = |model: &CompiledModel, population: &Population, saem_px: bool| {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_px,
+            saem_n_exploration: 40,
+            saem_n_convergence: 20,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        crate::fit(model, population, &model.default_params, &options).expect("fits")
+    };
+    run(&model, &population, true);
+    let mut varying = population;
+    for s in &mut varying.subjects {
+        let wt = s.covariates["WT"];
+        let at = |k: usize| [("WT".to_string(), wt * (1.0 + 0.1 * k as f64))].into_iter().collect();
+        s.obs_covariates = (0..s.obs_times.len()).map(at).collect();
+        s.dose_covariates = vec![at(0)];
+    }
+    let covariate = MODEL
+        .replace("  omega ETA_CL", "  theta BWT(0.5, 0.01, 3.0)\n  omega ETA_CL")
+        .replace(
+            "[individual_parameters]\n",
+            "[covariates]\n  WT continuous\n\n[individual_parameters]\n",
+        )
+        .replace("TVCL * exp(ETA_CL)", "TVCL * (WT/70)^BWT * exp(ETA_CL)");
+    let model = parse_model_string(&covariate).expect("parses");
+    run(&model, &varying, false);
+}
+
 /// Where a second parameter reads the η of a mu-referenced θ, moving both changes the
 /// predictions: the fit finds that out on its first M-step and keeps no solve.
 #[test]
@@ -447,10 +486,10 @@ fn a_shared_random_effect_is_not_kept() {
         p.theta[0] *= 0.1_f64.exp();
         let mut keeps = Keeps::default();
         keeps.settle();
+        assert!(keeps.across() && !keeps.known(), "settled by nothing");
         assert_eq!(keeps.holds(&target(&model, &s, &p), &[0.1, -0.1], &solve), want);
         keeps.settle();
-        // Settled for the fit: no further solve is compared.
-        assert_eq!(keeps.holds(&target(&model, &s, &p), &[3.0, 3.0], &solve), want);
+        assert_eq!((keeps.across(), keeps.known()), (want, want));
     }
     let model = parse_model_string(&shared).expect("parses");
     let subjects = (0..24)

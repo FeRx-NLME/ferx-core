@@ -338,20 +338,33 @@ pub(crate) struct Keeps {
 }
 
 impl Keeps {
-    /// Whether `solve` still holds at `z`.
+    /// Whether `solve` still holds at `z`. Once settled it does: where an M-step moves the
+    /// predictions none is kept across it ([`Self::across`]).
     pub(crate) fn holds(&self, target: &Target<'_>, z: &[f64], solve: &Solve) -> bool {
-        self.known.unwrap_or_else(|| {
+        let holds = || {
             let same = |a: f64, b: f64| (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
-            let holds = target.pass(z, Keep::Value, None).is_some_and(|new| {
+            target.pass(z, Keep::Value, None).is_some_and(|new| {
                 new.preds().iter().zip(solve.preds()).all(|(&a, b)| same(a, b))
                     && new.events().zip(solve.events()).is_none_or(|(a, b)| same(a, b))
-            });
-            if holds { &self.held } else { &self.moved }.store(true, Ordering::Relaxed);
-            holds
-        })
+            })
+        };
+        if self.known.is_some() {
+            // In a test build every fit checks every solve it uses again.
+            #[cfg(test)]
+            assert!(holds(), "a kept solve is not the one at the chain's state");
+            return true;
+        }
+        let holds = holds();
+        if holds { &self.held } else { &self.moved }.store(true, Ordering::Relaxed);
+        holds
     }
 
-    /// Settled, and it does.
+    /// Whether to keep a transition's solve for the M-step.
+    pub(crate) fn across(&self) -> bool {
+        self.known != Some(false)
+    }
+
+    /// Settled, and an M-step leaves the predictions as they are.
     pub(crate) fn known(&self) -> bool {
         self.known == Some(true)
     }
@@ -459,12 +472,16 @@ pub(crate) fn transition(
     if end.is_none() && rng.random::<f64>() < 1.0 - accept {
         let (step2, steps2) = (step / RETRY as f64, RETRY * steps);
         end = start.leapfrog(1.0, l, target, step2, steps2).filter(|second| {
-            // What the first try from there, with the momentum reversed, would have done.
-            let back = second.leapfrog(-1.0, l, target, step, steps);
-            let back = metropolis(second.energy(), back.as_ref());
-            let odds = (1.0 - back) / (1.0 - accept);
+            let u = rng.random::<f64>();
+            let odds = |back: f64| (1.0 - back) / (1.0 - accept);
             // A NaN is no `<`, so it rejects.
-            rng.random::<f64>() < (start.energy() - second.energy()).pexp() * odds * odds
+            let passes = |odds: f64| u < (start.energy() - second.energy()).pexp() * odds * odds;
+            // What the first try from there, with the momentum reversed, would have done; not
+            // needed where the test fails whatever that is.
+            passes(odds(0.0)) && {
+                let back = second.leapfrog(-1.0, l, target, step, steps);
+                passes(odds(metropolis(second.energy(), back.as_ref())))
+            }
         });
     }
     let moved = end.is_some();
