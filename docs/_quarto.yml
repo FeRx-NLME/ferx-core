@@ -108,6 +108,7 @@ website:
           - estimation/agq.qmd
           - estimation/gauss-newton.qmd
           - estimation/saem.qmd
+          - estimation/saem-hmc.qmd
           - estimation/sir.qmd
           - estimation/importance-sampling.qmd
           - estimation/frem.qmd

@@ -143,19 +143,19 @@ differ by less than the run-to-run spread.
 
 `saem_kernel = hmc` replaces the random walk by one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
 
-- **Scale.** Each subject's conditional mode and the Gauss-Newton curvature there, $H = G^\top R^{-1}G + \tfrac12\nabla R^\top R^{-2}\nabla R + \Omega^{-1}$ (FOCEI's: the middle term is the residual variance's own dependence on η), give coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a fixed precise assay error).
-- **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations): the first M-steps can carry θ further than a chain follows.
-- **Trajectory.** On a unit normal, $n$ leapfrog steps of $2\sin(\pi/4n)$ end independent of the start. $n$ is 2 up to 34 random effects and grows as $d^{1/4}$. Each transition draws its step within ±20 % of that. Where the posterior is much narrower than at its mode, in a curved tail say, that step is too long: a trajectory rejected with acceptance $\alpha$ is, with probability $1-\alpha$, tried again with a fifth of the step and five times the steps.
+- **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
+- **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
+- **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a trajectory rejected with acceptance $\alpha$ is, with probability $1-\alpha$, tried again with a fifth of the step and five times the steps.
 - **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
-- **θ without a random effect.** With the η held, such a θ moves the slower, the more the random effects can absorb of its change. The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions ([derivation](#saem-hmc-theta)).
+- **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change.
 
-A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. Such a subject keeps its η in the joint step, which is then slower but has the same solutions. The joint step is not available with a correlated (`block_sigma`) or log-transformed residual or an SDE model; a θ without a random effect then keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`.
+Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
 
-A chain changes between well separated modes of a posterior only if a trajectory crosses; `hmc` has no move for that. A warning counts the chains that did not move in the averaging phase.
+**Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. With a correlated (`block_sigma`) or log-transformed residual a θ without a random effect keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
-**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects (up to three effects, one solve with their directions); a transition takes two, three to five where second tries are common. Nothing else in an iteration solves the model again for its own sake: the M-step moves a mu-referenced θ together with its η, which leaves every prediction as it is, so the chain is scored after it, and σ is estimated, on the predictions the transition ended with. The joint step adds one solve at each subject's mode and one at the moved draw. Where another parameter reads the η of a mu-referenced θ the predictions do move; the fit finds that out on its first M-step and then solves again. The random walk scores 6 to 20 values.
+**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two, three to five where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The random walk scores 6 to 20 values.
 
-Gap in −2 log L to the best value over all fits of a model (median over 20 to 40 seeds, scored by adaptive quadrature or importance sampling; the two models with a fixed assay error by an integral that is exact in the absorption rate, whose posterior has a tail 5 to 15 quadrature nodes do not reach), and the instructions of a fit, at the default 150 + 250 iterations:
+Gap in −2 log L to the best value over all fits of a model (median over 20 to 40 seeds, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
 
 | model | gap `rw` | gap `hmc` | within 0.5, `rw` / `hmc` | 10⁹ instructions, `rw` / `hmc` |
 |---|---|---|---|---|
@@ -173,51 +173,23 @@ Gap in −2 log L to the best value over all fits of a model (median over 20 to 
 | `tte_gompertz`, events alone | 0.75 | 0.28 | 7 / 16 of 20 | 0.95 / 1.3 |
 | `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.8 |
 
-On 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6.
+On 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6. On 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
 
-##### Where each part comes from {#saem-hmc-sources}
+##### Longer runs with `hmc` {#saem-hmc-run-length}
 
-| Part | Source |
-|---|---|
-| Leapfrog HMC with a Metropolis test | Neal 2011 (*Handbook of MCMC*, ch. 5) |
-| Mode and Gauss-Newton curvature of each subject | f-SAEM's proposal: Karimi, Lavielle and Moulines 2020, eq. 17, $J^\top J/\sigma^2+\Omega^{-1}$, here with FOCEI's term for a variance that depends on η. As an HMC metric: Neal 2011, §4.1 |
-| Start at the mode | Karimi et al. start their MALA comparison there, and use mode-centred kernels in the first 20 SAEM iterations only. The multi-start, and starting again at each renewal of the burn-in, are our choice: without the second, 1 fit in 60 of a turnover model left a chain stranded and ended 43 above the optimum |
-| Quarter turn | Exact for a normal: the leapfrog rotates $(x, p)$ by $a$ with $\cos a = 1-\varepsilon^2/2$, and $n a = \pi/2$ gives $\varepsilon = 2\sin(\pi/4n)$ |
-| $n \ge 0.826\,d^{1/4}$ | The leapfrog conserves $p^2 + (1-\varepsilon^2/4)x^2$, so the energy error is $\varepsilon^2(\lVert x'\rVert^2-\lVert x\rVert^2)/8$ and the acceptance about $2\Phi(-\sqrt d\,\varepsilon^2/8)$. The optimum 0.651 and the $d^{1/4}$ law: Beskos et al., arXiv 1001.4460, Theorem 4.1 (for large $d$) |
-| $n \ge 2$ | Our choice: room to the stability limit |
-| Step within ±20 % | Neal 2011, §3.2 (against periodicity) and the interval of his §3.3 |
-| Second try with a smaller step | Delayed rejection: Modi, Barnett and Carpenter 2021 (arXiv 2110.00610), §3, with the probability of their eq. 31. The factor 5 is from their grid of 2, 5 and 10 |
-| Renewal of mode and curvature | Our choice: when the Robbins-Monro steps of σ since the last one sum to one |
-| θ without a random effect | Conditional augmentation: van Dyk and Meng 2001, §2, after Meng and van Dyk 1997. Its use for a θ without a random effect in SAEM is ours |
+The defaults are 150 + 250 iterations. Median gap in −2 log L to the best fit found, by `n_exploration` + `n_convergence`, over 6 seeds each, so small differences are within the noise:
 
-Where a standard method exists it was run against ours in the same kernel (20 paired seeds on 9 to 16 models, up to 280 on the closest). A standard method that was as good, within the noise and 0.1 in −2 log L, at no more than 10 % extra work was taken:
+| model | 150 + 250 | 150 + 1000 | 400 + 1000 | 1000 + 250 | 1000 + 1000 |
+|---|---|---|---|---|---|
+| two compartments, covariates | 0.06 | 0.007 | 0.02 | 0.05 | 0.03 |
+| occasions | 0.09 | 0.03 | 0.03 | 0.10 | 0.02 |
+| sparse | 1.39 | 0.76 | 0.29 | 0.52 | 0.28 |
+| 11-state ODE, 12 subjects, 12 effects | 1.49 | 0.75 | 1.93 | 2.34 | 2.00 |
 
-| Question | Standard method | Result | Used |
-|---|---|---|---|
-| Step size | Dual averaging (Hoffman and Gelman 2014, Algorithm 5; Stan's constants and first step; target 0.8), in exploration | with the same trajectory and no second try 18 to 23 % more work with a precise assay, 17 % on an 11-state ODE. On sparse data 0.9 better at 150 + 250 iterations and 3.2 [2.9, 3.5] worse at 1000 + 1000 (cause not examined) | fixed step |
-| | the same, target 0.65 | up to 6 % more work; 0.10 [0.05, 0.17] worse with occasion effects, 0.16 [0.07, 0.26] with a PK and a PD endpoint | fixed step |
-| Trajectory | fixed length, step drawn within ±20 % | equal work; against a random number of steps, our first choice, 0.08 better with occasion effects, elsewhere no difference beyond the noise | standard |
-| A chain in a narrow tail | an independence draw from the normal at the mode each iteration (f-SAEM's kernel) | does not free it: 3 of 40 long fits of the shared-covariate model below end above 0.5, 2 without it | delayed rejection (0 of 40) |
-| Renewal | every iteration (f-SAEM) | 1.5 to 3.6 times the work; 0.13 [0.02, 0.25] better with a 0.3 % assay error, no better on eight other models | our rule |
-| | every fifth iteration throughout | 5 to 25 % more work, no difference beyond the noise | our rule |
-
-**Long runs.** On `covmuref_shared_saem` at 1000 + 1000 iterations a single subject's chain could enter the long narrow tail of its posterior, where volume and absorption fall together, and stay there for hundreds of iterations. The curvature there is 30 times that at the mode and 1 % of the first steps were accepted. The θ followed that chain: 3 of 80 fits ended 0.5 to 1.8 above the best. With the second try none of 80 did (largest gap 0.2). With a fixed assay error of 0.03 % the chains never reached the tail of the absorption rate without it, at any run length, and ω² of KA came out at 0.22 instead of 0.26.
-
-##### A θ without a random effect under `hmc` {#saem-hmc-theta}
-
-Write $\kappa$ for such θ (on the scale they are estimated on), $\bar\kappa$ for their current value and $\ell_i(\eta,\kappa) = \log p(y_i,\eta;\kappa)$.
-
-**Augmentation.** For any matrix $A_i$ that depends on the current parameters and the data only, define $u_i$ by $\eta_i = u_i + A_i(\kappa-\bar\kappa)$ and take $u_i$ as the missing data. The map from $u_i$ to $\eta_i$ is a translation, with Jacobian one, so
-$$\int p(y_i,\,u + A_i(\kappa-\bar\kappa);\,\kappa)\,du = \int p(y_i,\eta;\kappa)\,d\eta = p(y_i;\kappa)\quad\text{for every } A_i .$$
-EM with $u$ held in the M-step is therefore EM on the same likelihood: it never lowers it and has the same stationary points. In van Dyk and Meng's terms $A_i$ is a working parameter: the complete data identify it, the observed data do not.
-
-**Choice of $A$.** At $\bar\kappa$ the complete-data score is $s_i = \partial_\kappa\ell_i + A_i^\top\partial_\eta\ell_i$. The second term has posterior mean zero. With $H$ the blocks of the expected $-\nabla^2\ell_i$, the complete-data information is
-$$I_i(A) = H_{\kappa\kappa} + A^\top H_{\eta\kappa} + H_{\kappa\eta}A + A^\top H_{\eta\eta}A = I_i(A^*) + (A-A^*)^\top H_{\eta\eta}(A-A^*),\qquad A^* = -H_{\eta\eta}^{-1}H_{\eta\kappa}.$$
-$H_{\eta\eta}$ is positive definite, so $A^*$ gives the smallest information of all $A$, $H_{\kappa\kappa} - H_{\kappa\eta}H_{\eta\eta}^{-1}H_{\eta\kappa}$. EM's error shrinks per iteration by $I - I_\text{obs}I(A)^{-1}$ (Dempster, Laird and Rubin 1977), so the smallest information is the fastest EM. Taken at the mode, $A^* = d\hat\eta_i/d\kappa$. In a linear model with normal errors $I(A^*)$ is the observed information: one step reaches the optimum and the score has no Monte Carlo noise.
-
-**Relatives.** PX-EM (Liu, Rubin and Wu 1998; here through van Dyk 2000, §2.2) estimates the working parameter in every M-step instead of fixing it at its best value, which needs an M-step in closed form. Interweaving (Yu and Meng 2011) lets one draw of the missing data serve two augmentations in turn, for one parameter in their component-wise form. Here one draw serves $\kappa$ with $u$ held, and then μ, Ω and σ with the moved η held. Their theorems are for Gibbs samplers; for SAEM only the stationary points above are claimed.
-
-**A safe step.** The step is $d = (G + \mu\,\mathrm{diag}\,G)^{-1}\sum_i s_i$ times the Robbins-Monro step, with $G = \sum_i I_i(A^*)$ and Marquardt's (1963) damping $\mu$, zero at first. $G$ is positive semidefinite, so $d$ increases the complete-data log-likelihood to first order for every $\mu \ge 0$. The step is taken only if that log-likelihood does not fall at the moved draws; else $\mu$ grows tenfold. The zeros of the recursion do not depend on $G$ or $\mu$. Directions the data say nothing about are left alone.
+- **For a final fit, lengthen `n_convergence` first.** 150 + 1000 is better on all four models, for 2.1 to 2.6 times the work.
+- **With sparse data, lengthen `n_exploration` as well.**
+- **With few subjects and many random effects, do not.** On the 11-state model small variances shrank towards zero in fits with a long exploration phase. The likely reason is that its step is 1, so nothing is averaged there; that is inferred from the phase in which it happens, not proven.
+- **`saem_step_exponent = 1`** (equal weights) came closer to the best on three simple covariate models at 2000 + 1000 iterations (mean gap 0.001 to 0.009 against 0.004 to 0.031, 8 seeds), but was worse than the default 0.6 on three of the four models above at 1000 + 1000.
 
 #### HMC (Hamiltonian Monte Carlo, `n_leapfrog > 0`)
 
