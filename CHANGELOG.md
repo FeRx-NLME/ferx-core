@@ -57,6 +57,15 @@ section of the SDLC for the versioning policy).
   warning, until the next dose arrives. They were 4 to 9% off in one example. If the dose is
   cancelled at every lag the fit can reach, delete its row from the data. Models that do not read
   `TAD`, and doses without a lag, are not affected.
+- **Time-to-event data where a reset restarts `TIME`** (#3803). After an EVID=3/4 row that
+  restarts `TIME`, a single-event endpoint with a built-in `family` scores the event at a later
+  time than the data say, without a warning. An event at 20 h after a reset at 10 h was scored
+  at 31 h, with an objective of 32.39 instead of 21.39. In a model with an `[odes]` block, write
+  the hazard as a formula of `TIME` with `hazard =`, which reads the time in the data.
+- **A reset during follow-up with `hazard =`** (#3801). The reset sets the cumulative hazard to
+  zero, so a single-event record without `TENTRY` that ends after it counts only the hazard since
+  the reset, without a warning. If the hazard before the reset should count, add a `DV = 0`
+  record for the endpoint at the time of the reset, on the row before it.
 
 **Licensing changes in this release** (#3181, #3183, #3184).
 
