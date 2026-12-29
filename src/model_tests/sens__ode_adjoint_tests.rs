@@ -17215,6 +17215,9 @@ fn every_kind_of_row_is_contracted() {
             assert_eq!(n, 1, "{name} n_agq {n_agq}: the covariance basis was contracted");
             assert!(grad < 1e-13, "{name} n_agq {n_agq}: gradient {grad:.2e}");
             assert!(cov < 1e-13, "{name} n_agq {n_agq}: covariance {cov:.2e}");
+            // An SDE filter's plan runs one axis at a time, never as a row sweep.
+            assert_eq!(own.is_some(), name != "SDE", "{name} n_agq {n_agq}: composed of its calls");
+            let own = own.unwrap_or(0.0);
             assert!(own < 1e-12, "{name} n_agq {n_agq}: composed of its calls {own:.2e}");
         }
     }
@@ -17352,6 +17355,7 @@ fn the_contraction_is_unit_free() {
             assert_eq!(n, 1, "{label}: contracted");
             assert!(grad < 1e-12, "{label}: gradient {grad:.2e}");
             assert!(cov < 1e-14, "{label}: covariance {cov:.2e}");
+            let own = own.expect("a closed form composes");
             assert!(own < 1e-12, "{label}: composed of its calls {own:.2e}");
         }
     }
@@ -17513,14 +17517,18 @@ fn the_exact_anchor_contracts_at_every_q() {
 }
 
 /// The exact anchor's covariance Hessian with its `Q` contracted along `W`'s directions
-/// (`COV_CONTRACTED` counts each) against the same Hessian on the dense `Q` lanes
-/// (`COV_CONTRACT_OFF`) and against a reverse per direction (`REVERSE_PER_DIRECTION`, the
-/// forward-over-reverse sweep's own oracle, which never contracts). `(structured, recorded)`:
-/// the structured kernel's pass and the recorded kernel's. Returns the worst relative gap of
-/// the contracted Hessian to either oracle and the contracted runs seen.
+/// (`COV_CONTRACTED` counts each), through the structured kernel's pass or, with `struct_off`, the
+/// recorded one's. Returns
+/// - its gap to the same Hessian on the dense `Q` lanes (`COV_CONTRACT_OFF`), or the gradients'
+///   where that is worse;
+/// - its gap to a reverse per direction (`REVERSE_PER_DIRECTION`, the forward-over-reverse sweep's
+///   own oracle, which never contracts);
+/// - the gap of the Hessian composed of the calls' own runs (`PIECES_ON`) to the dense one, `None`
+///   where a call of the plan has no pieces, so that nothing was composed;
+/// - the contracted runs seen.
 fn contracted_cov_gap(
     model: &CompiledModel, s: &Subject, objective: Objective, struct_off: bool,
-) -> (f64, f64, f64, usize) {
+) -> (f64, f64, Option<f64>, usize) {
     let params = moved_params(model);
     let x = pack_params(&params);
     let eta = ebe_for(model, s, &params, 1e-12, true);
@@ -17533,7 +17541,7 @@ fn contracted_cov_gap(
                         COV_CONTRACTED, COV_CONTRACT_OFF,
                     };
                     use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::own::{
-                        PIECES_OFF, PIECES_ON,
+                        COMPOSED, PIECES_OFF, PIECES_ON,
                     };
                     use ferx_model::sens::ode_provider::adjoint::hessian::st::STRUCT_OFF;
                     PIECES_OFF.with(|c| c.set(!pieces));
@@ -17543,6 +17551,7 @@ fn contracted_cov_gap(
                     ferx_model::sens::ode_provider::adjoint::hessian::REVERSE_PER_DIRECTION
                         .with(|c| c.set(per_dir));
                     COV_CONTRACTED.with(|c| c.set(0));
+                    COMPOSED.with(|c| c.set(0));
                     let h = ferx_model::sens::ode_provider::adjoint::subject_adjoint_cov_hessian_with_gradient_at(
                         model,
                         s,
@@ -17552,19 +17561,21 @@ fn contracted_cov_gap(
                         objective,
                     )
                     .expect("in adjoint scope");
-                    (h, COV_CONTRACTED.with(std::cell::Cell::get))
+                    let count = std::cell::Cell::get;
+                    (h, COV_CONTRACTED.with(count), COMPOSED.with(count))
                 })
                 .expect("spawn")
                 .join()
                 .expect("join")
         })
     };
-    let ((h, g), n) = run(false, false, false);
-    let ((h_dense, g_dense), n_dense) = run(true, false, false);
-    let ((h_rpd, _), _) = run(false, true, false);
+    let ((h, g), n, none) = run(false, false, false);
+    assert_eq!(none, 0, "the switch keeps the contracted run along the effects");
+    let ((h_dense, g_dense), n_dense, _) = run(true, false, false);
+    let ((h_rpd, _), _, _) = run(false, true, false);
     // And composed of the calls' own runs, the shorter or not.
-    let ((h_own, _), _) = run(false, false, true);
-    let own = rel_gap(h_own.as_slice(), h_dense.as_slice());
+    let ((h_own, _), _, composed) = run(false, false, true);
+    let own = (composed > 0).then(|| rel_gap(h_own.as_slice(), h_dense.as_slice()));
     assert_eq!(n_dense, 0, "the switch keeps every curvature on the dense lanes");
     let g = g.expect("gradient");
     let g_dense = g_dense.expect("gradient");
@@ -17614,7 +17625,7 @@ fn contracted_cov_hessian_matches_the_dense_q_route() {
                 eprintln!(
                     "contracted cov Hessian, {label}, n_agq {n_agq}, struct_off {struct_off}: \
                      {n} contracted, vs dense {dense:.2e}, vs reverse per direction {rpd:.2e}, composed \
-                     of its calls {own:.2e}"
+                     of its calls {own:?}"
                 );
                 assert_eq!(n, 1, "{label}: the prediction basis's curvature was contracted");
                 assert!(
@@ -17627,6 +17638,9 @@ fn contracted_cov_hessian_matches_the_dense_q_route() {
                 // Composed of its calls it is as far there, 5.7e-10; elsewhere at most 1.1e-13.
                 let bound = if n_agq == 1 { 1e-12 } else { 1e-8 };
                 assert!(rpd < bound, "{label} n_agq {n_agq} struct_off {struct_off}: {rpd:.2e}");
+                // A steady state's cycle in an ODE has no pieces, so its plan is never composed.
+                assert_eq!(own.is_some(), label != p1, "{label}: composed of its calls");
+                let own = own.unwrap_or(0.0);
                 assert!(own < bound, "{label} n_agq {n_agq} struct_off {struct_off}: {own:.2e}");
             }
         }

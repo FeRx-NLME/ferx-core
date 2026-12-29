@@ -50,9 +50,11 @@ pub(super) struct Pieces {
 
 /// What a piece costs besides its operations, in operations on a lane: its own forward and reverse
 /// set up, and the chain rule at its boundary. From instruction counts of covariance steps: a piece
-/// of a few operations costs some 25,000 a subject; an operation on a lane 18 a subject and about
-/// 1,000 once, to compile. With the compiling shared by 30 subjects that is `25000 / (18 + 33)`.
-/// More subjects would make it larger (1,400 at most), fewer smaller.
+/// of a few operations costs some 25,000 a subject with 1 to 3 effects; an operation on a lane 18 a
+/// subject and about 1,000 once, to compile. With the compiling shared by 30 subjects that is
+/// `25000 / (18 + 33)`. More subjects would make it larger, and so would more effects, of which the
+/// chain rule has products to form: from some number of subjects on, some closed forms with 6
+/// or more effects are composed although that costs more.
 const BOUNDARY: usize = 500;
 
 impl Pieces {
