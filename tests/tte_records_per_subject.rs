@@ -346,9 +346,10 @@ fn only_a_restart_separates_the_records() {
         let rows = format!("{first}1,24,.,4,50,1\n1,30,0,0,.,2\n1,40,2,0,.,2\n");
         assert!(codes(m, &rows).expect("overlap").contains(advice));
         // Which reset it names: the first of several, one at the end of the earlier record, one at
-        // the start of a pair; not one at the later record's own time, which leaves no time at risk.
+        // the start of a pair. Not one at the later record's own time: nothing would be at risk.
         for (rows, named) in [
             ("1,20,0,0,.,2\n1,24,.,4,50,1\n1,30,.,4,50,1\n1,40,1,0,.,2\n", Some(24)),
+            ("1,20,.,4,50,1\n1,20,0,0,.,2\n1,40,1,0,.,2\n", Some(20)),
             ("1,20,0,0,.,2\n1,20,.,4,50,1\n1,40,1,0,.,2\n", Some(20)),
             ("1,20,0,0,.,2\n1,24,.,4,50,1\n1,24,0,0,.,2\n1,40,2,0,.,2\n", Some(24)),
             ("1,20,0,0,.,2\n1,40,.,4,50,1\n1,40,1,0,.,2\n", None),
