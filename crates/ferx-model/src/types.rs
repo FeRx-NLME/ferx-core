@@ -4928,6 +4928,10 @@ pub struct CovariateMuRef {
     /// the group — it forces the prior-plus-data engine, which evaluates the
     /// observation term with the shift applied.
     pub(crate) eta_shared: bool,
+    /// Whether a θ of this typical value or its η reaches the predictions by a route that a step
+    /// holding the `φ_i` of the groups and single anchors does not hold, conditions and dose
+    /// attributes counted.
+    pub(crate) moves_predictions: bool,
     /// [`Self::read_outside_groups`] with the taint also stopped at every
     /// recorded **single-anchor** statement (`V2 = TVV2 * exp(ETA_V2)`, see
     /// [`Self::colliding_anchors`]).
@@ -11916,6 +11920,12 @@ pub enum SaemKernel {
     /// with a warning. A subject without a curvature uses the random walk until its next
     /// refresh. Neither gate reads a clock, so seeded fits are reproducible.
     Imh,
+    /// One Hamiltonian Monte Carlo transition per subject and iteration, jointly over η and the
+    /// occasion effects, scaled by the curvature at the subject's conditional mode, where the
+    /// chains start. Nothing is tuned. A θ without a random effect moves together with every η
+    /// in the M-step. A subject the AD engine has no gradient or curvature for keeps the random
+    /// walk.
+    Hmc,
 }
 
 /// Which solver moves the SAEM numerical θ/σ M-step (`[fit_options] mstep_solver`,

@@ -120,6 +120,7 @@ fn sigma_log_se_of_a_single_additive_sigma_is_one_over_root_2n() {
             &[true],
             &zero_etas(&model, &pop),
             &[],
+            &|_| None,
         )
         .expect("one free additive σ has a positive-definite block");
         let want = 1.0 / (2.0_f64 * n_obs).sqrt();
@@ -139,6 +140,7 @@ fn sigma_log_se_of_a_single_additive_sigma_is_one_over_root_2n() {
         &[false],
         &zero_etas(&model, &pop),
         &[],
+        &|_| None
     )
     .is_none());
 }
@@ -178,7 +180,7 @@ fn sigma_log_se_inverts_the_combined_block() {
     let theta = &model.default_params.theta;
     let etas = zero_etas(&model, &pop);
     // σ order follows the declaration: [PROP_ERR, ADD_ERR].
-    let se = sigma_log_se(&model, &pop, theta, &[sp, sa], &[true, true], &etas, &[])
+    let se = sigma_log_se(&model, &pop, theta, &[sp, sa], &[true, true], &etas, &[], &|_| None)
         .expect("a dense combined design identifies both components");
     for (k, (got, want)) in [(se[0], want_p), (se[1], want_a)].into_iter().enumerate() {
         assert!(
@@ -197,8 +199,9 @@ fn sigma_log_se_inverts_the_combined_block() {
         );
     }
 
-    let se_fix = sigma_log_se(&model, &pop, theta, &[sp, sa], &[false, true], &etas, &[])
-        .expect("one free component");
+    let se_fix =
+        sigma_log_se(&model, &pop, theta, &[sp, sa], &[false, true], &etas, &[], &|_| None)
+            .expect("one free component");
     assert_eq!(se_fix[0], f64::INFINITY, "a FIXed σ is not a coordinate");
     let want_marginal = 1.0 / i_aa.sqrt();
     assert!(
@@ -499,6 +502,7 @@ fn the_release_threshold_separates_the_1445_and_busulfan_shapes() {
         &[true, true],
         &zero_etas(&sparse, &sp),
         &[],
+        &|_| None,
     )
     .expect("sparse block is positive definite");
 
@@ -512,6 +516,7 @@ fn the_release_threshold_separates_the_1445_and_busulfan_shapes() {
         &[true, true],
         &zero_etas(&dense, &dp),
         &[],
+        &|_| None,
     )
     .expect("dense block is positive definite");
 
