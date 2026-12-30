@@ -799,15 +799,17 @@ fn a_reset_keeps_the_accumulated_hazard_nonmem_empties() {
             r.cum_hazard,
             r.hazard
         );
-        worst_h = worst_h.max(((r.cum_hazard - chz) / chz).abs());
-        worst_h = worst_h.max(((r.hazard - haz) / haz).abs());
+        let (err_h, err_haz) = ((r.cum_hazard - chz) / chz, (r.hazard - haz) / haz);
+        assert!(err_h.is_finite() && err_haz.is_finite(), "t={t}: {err_h}, {err_haz}");
+        worst_h = worst_h.max(err_h.abs()).max(err_haz.abs());
 
         let pr = pred
             .iter()
             .find(|p| (p.time - t).abs() < 1e-9)
             .unwrap_or_else(|| panic!("no ferx PK row at t={t}"));
-        assert!(pr.pred.is_finite(), "non-finite PRED at t={t}");
-        worst_pred = worst_pred.max(((pr.pred - ipred) / ipred).abs());
+        let err = (pr.pred - ipred) / ipred;
+        assert!(err.is_finite(), "non-finite PRED at t={t}");
+        worst_pred = worst_pred.max(err.abs());
         compared += 1;
     }
     assert_eq!(compared, 4, "expected all four records to be compared, not {compared}");

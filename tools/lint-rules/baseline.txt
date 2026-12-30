@@ -270,7 +270,6 @@ nan-fold 1 tests/sir_proposal_identity_theta_units.rs::sir_intervals_do_not_move
 nan-fold 1 tests/sir_scores_fitted_marginal.rs::laplace_run_covariance_takes_the_fits_method
 nan-fold 1 tests/ss_arrival_flow_nonmem_anchor.rs::check_matches
 nan-fold 3 tests/ss_chz_nonmem_anchor.rs::a_lagged_mid_record_ss_dose_keeps_the_hazard_and_matches_nonmem
-nan-fold 3 tests/ss_chz_nonmem_anchor.rs::a_reset_zeroes_the_accumulated_hazard_and_matches_nonmem
 nan-fold 3 tests/ss_chz_nonmem_anchor.rs::a_second_ss_dose_keeps_the_hazard_and_matches_nonmem
 nan-fold 2 tests/ss_chz_nonmem_anchor.rs::a_simulated_steady_state_subject_draws_a_distribution_of_event_times
 nan-fold 1 tests/ss_chz_nonmem_anchor.rs::cumulative_hazard_after_an_ss_dose_matches_nonmem

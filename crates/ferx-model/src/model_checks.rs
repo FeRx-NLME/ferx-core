@@ -1653,7 +1653,7 @@ pub fn single_event_records<'a>(
 ///   records) add up to the hazard of the whole follow-up and pass.
 /// - A record follows the subject's event, with no reset that restarts `TIME` between them.
 /// - A reset that restarts `TIME` lies inside a record's censoring interval or, under an
-///   ODE-accumulated hazard, between its delayed entry and its time ([`restart_inside_record`]).
+///   ODE-accumulated hazard, between its delayed entry and its time (`restart_inside_record`).
 ///   An entry before the subject's first record is no delayed entry: `H` is 0 there.
 ///
 /// Raised by `fit()` and `ferx check --data`, and by the steps that score the records again
