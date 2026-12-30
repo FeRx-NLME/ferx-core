@@ -122,7 +122,7 @@ const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/api/run.rs",
-        "run_model_simulate_with_overrides",
+        "simulate_design",
         1,
         "the simulation step's own uncoded failures (e.g. a non-finite posthoc EBE) under the \
          `simulation failed: ` prefix, whose coded ones keep their code; every [simulation] \
