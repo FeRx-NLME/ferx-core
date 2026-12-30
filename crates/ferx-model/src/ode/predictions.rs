@@ -615,6 +615,20 @@ pub fn restore_chz(ode: &crate::ode::OdeSpec, u: &mut [f64], chz_before: &[f64])
     }
 }
 
+/// Re-seed the state at an EVID=3/4 reset at `rt`: the compartments, not the hazard accumulators.
+/// The subject stays at risk through a reset, so `H` carries over it, unless the reset restarts
+/// `TIME`, which starts a new follow-up (#3801).
+#[inline]
+pub fn reset_state(
+    ode: &crate::ode::OdeSpec, subject: &Subject, rt: f64, u: &mut Vec<f64>, seed_pk: &[f64],
+) {
+    let chz_before = chz_snapshot(ode, u);
+    *u = ode.initial_state(seed_pk);
+    if !subject.restart_times.contains(&rt) {
+        restore_chz(ode, u, &chz_before);
+    }
+}
+
 /// [`crate::dosing::periodic_ss_fixed_point_g`] restricted to the PK sub-system. Under
 /// [`mask_chz`] an accumulator row of `I − M` is all zeros, so the system is singular for every
 /// joint PK-TTE model; projecting those rows out restores the PK propagator. The returned vector
@@ -5255,7 +5269,7 @@ pub fn ode_predictions_with_extra_breaks_and_stats(
         // uses (Reset < Dose < Obs). No-op when the subject carries no resets.
         let mut first_event = earliest_reset_at_break(&subject.reset_times, t_start, f64::INFINITY);
         if first_event.is_finite() {
-            u = ode.initial_state(pk_params_flat);
+            reset_state(ode, subject, first_event, &mut u, pk_params_flat);
             reset_floor = t_start;
             // A reset turns every compartment back on (#2732).
             off_states.clear();
@@ -6785,7 +6799,7 @@ pub fn ode_predictions_adaptive_impl(
                 }
                 None => pk_readout,
             };
-            u = ode.initial_state(seed_pk);
+            reset_state(ode, subject, subject.reset_times[r], &mut u, seed_pk);
             reset_floor = t_start;
             // A reset turns every compartment back on (#2732).
             off_states.clear();
@@ -8016,7 +8030,7 @@ pub fn adaptive_frozen_replay_tv(
                 subject.reset_times.len(),
                 "event_pk.reset must be parallel to subject.reset_times (#1133)"
             );
-            u = ode.initial_state(&event_pk.reset[r].values);
+            reset_state(ode, subject, subject.reset_times[r], &mut u, &event_pk.reset[r].values);
             reset_floor = t_start;
             off_states.clear();
             first_event = first_event.min(earliest_reset_at_break(
@@ -9110,7 +9124,13 @@ pub fn event_driven_walk(
                 // For EVID=4 the dose at this same time follows (Reset sorts
                 // before Dose), so it lands on the re-seeded state. Record the
                 // reset time so infusions started earlier stop contributing.
-                u = ode.initial_state(&pk_at_reset[idx].values);
+                reset_state(
+                    ode,
+                    subject,
+                    subject.reset_times[idx],
+                    &mut u,
+                    &pk_at_reset[idx].values,
+                );
                 reset_floor = t_event;
                 off_states.clear();
             }
@@ -9978,7 +9998,7 @@ pub fn apply_segment_boundary(
     let mut first_event = earliest_reset_at_break(&subject.reset_times, t_start, t_next);
     if let Some(r) = subject.reset_times.iter().rposition(|&rt| on_this_break(rt)) {
         let rt = subject.reset_times[r];
-        *u = ode.initial_state(init_reads.reset(disposition.at(rt), r));
+        reset_state(ode, subject, rt, u, init_reads.reset(disposition.at(rt), r));
     }
 
     // SS + lagtime: at the dose *record* time (before the lagged pulse arrives)

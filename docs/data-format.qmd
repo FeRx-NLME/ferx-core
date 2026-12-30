@@ -495,7 +495,7 @@ Limits:
 
 ## System Resets (EVID=3 / EVID=4)
 
-A reset record empties every compartment at its `TIME`, as if the subject's drug history started over from that point. `EVID=3` is a pure reset; `EVID=4` resets and then administers the row's dose into the freshly emptied system. This matches NONMEM's reset-event semantics and is useful for, e.g., modelling washout between treatment cycles or re-using one subject record for independent dosing episodes.
+A reset record empties every compartment at its `TIME`, as if the subject's drug history started over from that point. `EVID=3` is a pure reset; `EVID=4` resets and then administers the row's dose into the freshly emptied system. This matches NONMEM's reset-event semantics and is useful for, e.g., modelling washout between treatment cycles or re-using one subject record for independent dosing episodes. The cumulative hazard of an `[event_model]` endpoint is not a compartment: it goes on through a reset, unless the reset restarts `TIME` ([time-to-event models](estimation/tte.qmd#tte-reset)).
 
 ```csv
 ID,TIME,DV,EVID,AMT,CMT,MDV

@@ -4990,6 +4990,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             // #2093); now it is the adjoint's `fd_oracle` (`sens/ode_adjoint_tests.rs`), which
             // differences the production objective, and beneath that the NONMEM anchor in
             // `tests/reset_init_snapshot_nonmem_anchor.rs`.
+            let chz_before = chz_rows(ode, &u);
             match init_seed::<T>(ode, &pk_at_reset[idx]) {
                 Some(seed) => u = seed,
                 None => {
@@ -5008,6 +5009,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             if subject.restart_times.contains(&rt) {
                 last_dose_eff = period_seed(subject.period_bounds(rt));
                 anchor_is_seed = true;
+            } else {
+                // `H` carries through a reset on a running clock, as in the f64 `reset_state` (#3801).
+                restore_chz_rows(ode, &mut u, &chz_before);
             }
         }
     }
@@ -5386,7 +5390,12 @@ fn integrate_g<T: crate::sens::num::vm::VmNum>(
             .filter(|&rt| on_this_break(rt) && tf(rt).br_cmp(Ge, t_start))
             .fold(f64::INFINITY, f64::min);
         if reset_here.is_finite() {
+            // `H` carries through a reset on a running clock, as in the f64 `reset_state` (#3801).
+            let chz_before = chz_rows(ode, &u);
             u.copy_from_slice(init_state);
+            if !subject.restart_times.contains(&reset_here) {
+                restore_chz_rows(ode, &mut u, &chz_before);
+            }
             reset_floor = t_start;
             first_event = reset_here;
         }

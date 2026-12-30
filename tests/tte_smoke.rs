@@ -1036,26 +1036,30 @@ mod survival_smoke {
         );
     }
 
-    /// EVID=3/4 resets on an RTTE subject would disturb the hazard clock mid-stream
-    /// (no selective per-state reset); simulation must reject them.
+    /// An EVID=3/4 reset that restarts `TIME` starts a new risk window, which one stream per
+    /// subject cannot draw: rejected. Any other reset leaves the hazard alone, so the events are
+    /// those drawn without it (#3801).
     #[test]
-    fn rtte_simulate_resets_are_rejected() {
+    fn rtte_simulate_rejects_a_restart_only() {
         use ferx_core::{simulate_with_options, SimulateOptions};
         let model = parse_model_string(RTTE_EXP_FIT_MODEL).expect("RTTE model must parse");
         let mut pop = rtte_pop();
-        pop.subjects[0].reset_times = vec![10.0];
         let opts = SimulateOptions {
             seed: Some(1),
             match_method: None,
             horizon: Some(30.0),
             iov_occasion: None,
         };
-        let err = simulate_with_options(&model, &pop, &model.default_params, 1, &opts)
-            .expect_err("RTTE simulation with resets must be rejected");
-        assert!(
-            err.to_string().contains("resets"),
-            "error should flag EVID=3/4 resets, got: {err}"
-        );
+        let draw = |pop: &Population| {
+            simulate_with_options(&model, pop, &model.default_params, 1, &opts)
+                .map(|rows| format!("{rows:?}"))
+        };
+        let without = draw(&pop).expect("no reset");
+        pop.subjects[0].reset_times = vec![10.0];
+        assert_eq!(draw(&pop).expect("a reset on a running clock"), without);
+        pop.subjects[0].restart_times = vec![10.0];
+        let err = draw(&pop).expect_err("a restart must be rejected");
+        assert!(err.to_string().contains("restarts TIME"), "error should name it, got: {err}");
     }
 
     /// A single recurrent stream per subject only: multiple RTTE CMTs are not supported
@@ -2232,10 +2236,10 @@ mod survival_smoke {
         );
     }
 
-    /// ODE-accumulated TTE simulation rejects EVID-3/4 resets (a full reset would
-    /// zero the cumulative-hazard accumulator mid-flight) with a clean Err.
+    /// ODE-accumulated TTE simulation rejects an EVID=3/4 reset that restarts `TIME` (it starts
+    /// the accumulator again mid-flight) with a clean Err, and accepts any other (#3801).
     #[test]
-    fn simulate_ode_tte_with_resets_errors() {
+    fn simulate_ode_tte_with_a_restart_errors() {
         use ferx_core::{simulate_with_options, SimulateOptions};
         let model = parse_model_string(ODE_TTE_MODEL).expect("ODE-TTE model parses");
         let mut pop = common::tte_pop_from_pairs(&[(30.0, 0u8)]);
@@ -2253,9 +2257,12 @@ mod survival_smoke {
             horizon: Some(30.0),
             iov_occasion: None,
         };
+        simulate_with_options(&model, &pop, &model.default_params, 1, &opts)
+            .expect("a reset on a running clock");
+        pop.subjects[0].restart_times = vec![10.0];
         let err = simulate_with_options(&model, &pop, &model.default_params, 1, &opts)
-            .expect_err("ODE-accumulated TTE simulation with resets must error");
-        assert!(err.to_string().contains("reset"), "error must name the unsupported resets: {err}");
+            .expect_err("ODE-accumulated TTE simulation with a restart must error");
+        assert!(err.to_string().contains("restarts TIME"), "error must name the restart: {err}");
     }
 
     /// `predict_survival` must keep the partition invariant `Σ_k CIF_k + S_all = 1`

@@ -735,20 +735,18 @@ fn nonmem_rows_r4() -> Vec<(f64, f64, f64, f64)> {
     rows
 }
 
-/// **A reset zeroes the accumulated hazard, and NONMEM agrees.**
+/// **A reset empties the compartments and keeps the accumulated hazard.**
 ///
-/// Zeroing on reset is a *convention choice*, not a derivation: carrying `H` across a reset is
-/// just as implementable, and #1210's fix deliberately keeps a later `SS=1` dose from zeroing
-/// while leaving `EVID=3`/`4` as the things that do. Until this arm, that choice was checked
-/// only against ferx's own closed form — self-referential in exactly the way the
-/// preserve-not-zero rule was before r3, which is the comparison that proved the issue's
-/// suggested alternative wrong.
+/// NONMEM's hazard is a compartment, so its `EVID=4` empties it with the others. The subject
+/// stays at risk, so ferx carries `H` through the reset (#3801): its `H` is NONMEM's plus
+/// NONMEM's `H` just before the reset. `nonmem_anchor/hazard_through_reset.ctl` carries it in
+/// the control stream and is compared directly (`tests/hazard_through_reset.rs`).
 ///
 /// The r2 harness needs no change: the `$DES` gate is on absolute `T`, so after a reset the
 /// hazard keeps accruing while `A(3)` restarts from zero. NONMEM's `EVID=4` resets every
 /// compartment, accumulator included, and the reference reads `0.080 / 0.118` before the
-/// reset and `0.040 / 0.120` after — i.e. the clock restarts at `t = 6`. Preserving instead
-/// would give `0.158` and `0.238`.
+/// reset and `0.040 / 0.120` after: it accrues `0.02 · (t − 6)`. ferx adds the `0.120` accrued
+/// by `t = 6` and reads `0.160` and `0.240`.
 ///
 /// **`EVID=4`, not `EVID=3`, and that is measured rather than stylistic.** An `EVID=3` reset
 /// zeroes the PK compartments too, so with no further dose `IPRED = 0` at the post-reset
@@ -761,7 +759,7 @@ fn nonmem_rows_r4() -> Vec<(f64, f64, f64, f64)> {
 /// restarted from one dose, so it says nothing the const arm does not, while giving up the
 /// exact closed form that makes a convention test readable.
 #[test]
-fn a_reset_zeroes_the_accumulated_hazard_and_matches_nonmem() {
+fn a_reset_keeps_the_accumulated_hazard_nonmem_empties() {
     let (m, pop) = load_with("const", DATA_RESET);
     let sv = predict_survival(&m, &pop, &m.default_params, &GRID_R4).unwrap();
     let pred = predict(&m, &pop, &m.default_params).unwrap();
@@ -784,10 +782,13 @@ fn a_reset_zeroes_the_accumulated_hazard_and_matches_nonmem() {
         reference[2].2
     );
 
+    // The hazard is the constant H0, so `H` at the reset is the 5.9 h record's plus 0.1 h of it.
+    let at_reset = h_before + H0 * 0.1;
     let mut worst_h = 0.0f64;
     let mut worst_pred = 0.0f64;
     let mut compared = 0usize;
     for (t, ipred, chz, haz) in reference {
+        let chz = if t > 6.0 { chz + at_reset } else { chz };
         let r = sv
             .iter()
             .find(|r| (r.time - t).abs() < 1e-9)

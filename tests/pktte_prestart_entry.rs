@@ -28,8 +28,7 @@
 //!     reader dropped the row, and A5 was bit-identical to A1.
 //!   * **A6** — A1 plus an `EVID=3` reset at 25, after the event, with and without A5's
 //!     record. The reset sends it to the dedicated engine, and the same closed form must
-//!     hold there. A4 cannot carry this check, because its reset at 15 zeroes the
-//!     accumulated hazard before the event.
+//!     hold there.
 //!
 //! The population is loaded through the **routed** `read_population_for`, not
 //! `read_nonmem_csv`: since #1199 the model-blind reader builds no event records at all, so
@@ -53,9 +52,10 @@ const HEADER: &str = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,SS,II,TENTRY\n";
 /// legs below are what test the fix, and this is the guard against both sides of such a pair
 /// drifting together to some other objective.
 const A1_OFV: f64 = 24.417862686939927;
-/// Measured the same way. Unchanged by the fix — A4 declines the share and runs the dedicated
-/// engine, which already filled the pre-start node.
-const A4_OFV: f64 = 16.97903614243416;
+/// Measured the same way, with the hazard before the reset at 15 counted (#3801). #1223 did not
+/// move it: A4 declines the share and runs the dedicated engine, which already filled the
+/// pre-start node.
+const A4_OFV: f64 = 23.52771241949317;
 
 /// A1: dose at 10, PK observation at 12, exact event at 20 with `TENTRY = entry`.
 /// The first record is the dose, so any `0 < entry < 10` is pre-start.

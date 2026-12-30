@@ -3,8 +3,8 @@
 //! `fit()` scores each record's own `H(TIME) - H(TENTRY)` and `simulate_tte` draws an event
 //! time for each record, so records that overlap in time at risk count the hazard more than
 //! once. Where records are scored that is `E_TTE_RECORDS`; records that do not overlap are scored
-//! correctly. The same code refuses a record after the event, and a reset inside a delayed
-//! entry's time at risk under a drug-driven hazard. `simulate()` takes one record per subject and CMT (`E_TTE_NOT_SIMULATABLE`).
+//! correctly. The same code refuses a record after the event, and a reset that restarts `TIME`
+//! inside a censoring interval or a drug-driven delayed entry's time at risk. `simulate()` takes one record per subject and CMT (`E_TTE_NOT_SIMULATABLE`).
 //!
 //! The expected objectives are computed here from the closed-form Weibull `H(t) = (t/20)^1.5`,
 //! the hand calculation of the issue.
@@ -31,7 +31,7 @@ const COMPETING: &str = "[parameters]\n  theta LA(0.10, 0.001, 10.0)\n  \
     [event_model a]\n  cmt = 2\n  family = exponential\n  scale = LA\n\
     [event_model b]\n  cmt = 3\n  family = exponential\n  scale = LB\n";
 
-/// A drug-driven hazard: its cumulative hazard is an ODE state, which an EVID=4 row zeroes.
+/// A drug-driven hazard: its cumulative hazard is an ODE state.
 const JOINT: &str = "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  \
     theta TVV(10.0, 0.1, 500.0)\n  theta TVH0(0.03, 1e-5, 10.0)\n  \
     theta TVBETA(0.25, -10.0, 10.0)\n  sigma PROP_ERR ~ 0.05 (sd)\n\
@@ -279,11 +279,12 @@ fn repeated_events_stay_accepted() {
     simulate_with_options(&m, &pop, &m.default_params, 1, &horizon).expect("simulate accepts it");
 }
 
-/// An EVID=4 row zeroes the cumulative hazard of a drug-driven hazard, so one event record per
-/// period does not count it twice: two periods score as two subjects with one period each. An
-/// analytic `H(t)` runs through the reset, so there the same records overlap.
+/// An EVID=4 row that restarts `TIME` starts the cumulative hazard again, so one event record per
+/// period does not count it twice: two periods score as two subjects with one period each. On a
+/// running clock the hazard goes on through the reset (#3801), so there the same records overlap,
+/// for a drug-driven hazard as for a built-in family.
 #[test]
-fn a_reset_separates_the_records_of_a_drug_driven_hazard() {
+fn only_a_restart_separates_the_records() {
     const HEADER: &str = "ID,TIME,DV,EVID,AMT,CMT";
     let m = model(JOINT);
     let ofv = |rows: &str| at_initial(&m, &read(&m, HEADER, rows)).ofv;
@@ -301,8 +302,8 @@ fn a_reset_separates_the_records_of_a_drug_driven_hazard() {
     let two_periods = read(&m, HEADER, &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n"));
     let horizon = SimulateOptions { horizon: Some(30.0), seed: Some(1), ..Default::default() };
     let err = simulate_with_options(&m, &two_periods, &m.default_params, 1, &horizon).err();
-    let err = err.expect("resets are refused");
-    assert!(err.message().contains("does not support EVID=3/4 resets"), "{err}");
+    let err = err.expect("a restart is refused");
+    assert!(err.message().contains("EVID=3/4 reset that restarts TIME"), "{err}");
     // Without one, two records on the drug-driven endpoint are refused for their number.
     let visits = read(&m, HEADER, "1,0,.,1,100,1\n1,10,0,0,.,2\n1,20,0,0,.,2\n");
     let err = simulate_with_options(&m, &visits, &m.default_params, 1, &horizon).err();
@@ -318,11 +319,22 @@ fn a_reset_separates_the_records_of_a_drug_driven_hazard() {
     let analytic = JOINT
         .replace("hazard = H0 * exp(BETA * (central / V))", "family = exponential\n  scale = TVH0");
     let analytic = model(&analytic);
-    // A reset does not zero an analytic hazard, but one that restarts `TIME` starts its clock
-    // again (#3803).
-    let msg = codes(&analytic, &format!("{first}1,24,.,4,50,1\n1,30,1,0,.,2\n"));
-    assert!(msg.is_some(), "an analytic hazard is not reset");
-    assert_eq!(codes(&analytic, &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n")), None);
+    for m in [&m, &analytic] {
+        let msg = codes(m, &format!("{first}1,24,.,4,50,1\n1,30,1,0,.,2\n")).expect("overlap");
+        assert!(msg.contains(": (0, 20] and (0, 30]."), "{msg}");
+        // The way out it names is the one that is scored.
+        let advice =
+            " The EVID=3/4 reset at TIME=24 does not start the hazard again: to start the \
+                      later record there, set its TENTRY to 24. If";
+        assert!(msg.contains(advice), "{msg}");
+        assert_eq!(codes(m, &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n")), None);
+        // An overlap no reset separates does not name one.
+        let rows = format!("{first}1,24,.,4,50,1\n1,26,0,0,.,2\n1,30,1,0,.,2\n");
+        let msg = codes(m, &rows.replacen("1,20,0,0,.,2\n", "", 1)).expect("overlap");
+        assert!(!msg.contains("reset at TIME"), "{msg}");
+    }
+    let entry = "1,0,.,1,100,1,0\n1,20,0,0,.,2,0\n1,24,.,4,50,1,0\n1,30,1,0,.,2,24\n";
+    assert_eq!(joint_refusal(entry), None);
 }
 
 /// The refusal text for joint-model rows `ID,TIME,DV,EVID,AMT,CMT,TENTRY`, or `None`.
@@ -363,22 +375,28 @@ fn tentry_restarts_with_time() {
     assert!(pop.warnings.iter().any(|w| w.contains("TENTRY=25 > TIME=20")), "{:?}", pop.warnings);
 }
 
-/// A reset between a delayed entry and its record's time zeroes a drug-driven `H`, so
-/// `H(TIME) - H(TENTRY)` means nothing. Entry at the reset is fine.
+/// A reset on a running clock between a delayed entry and its record's time leaves a drug-driven
+/// `H` alone (#3801). In a period that restarts `TIME`, a drug-driven `H` starts at that period's
+/// first row, so a `TENTRY` before that row has none; entry at the row is fine.
 #[test]
-fn a_reset_inside_a_delayed_entry_is_refused_for_a_drug_driven_hazard() {
+fn a_restart_inside_a_delayed_entry_is_refused_for_a_drug_driven_hazard() {
     let rows = |entry: &str| format!("7,0,.,1,100,1,0\n7,24,.,4,100,1,0\n7,40,1,0,.,2,{entry}\n");
+    for entry in ["0", "5", "24", "30"] {
+        assert_eq!(joint_refusal(&rows(entry)), None, "TENTRY={entry}");
+    }
+    let restarted = |entry: &str| {
+        format!("7,0,.,1,100,1,0\n7,50,.,2,.,1,0\n7,24,.,4,100,1,0\n7,40,1,0,.,2,{entry}\n")
+    };
     assert_eq!(
-        joint_refusal(&rows("5")).as_deref(),
+        joint_refusal(&restarted("5")).as_deref(),
         Some(
-            "Subject '7': single-event endpoint CMT=2 has a record with TENTRY=5 and TIME=40, and \
-             an EVID=3/4 reset between them, at TIME=24. The reset zeroes the cumulative hazard of \
-             a `hazard = ...` endpoint, so the hazard between the two cannot be scored. End the \
-             record before the reset, or start it at the reset."
+            "Subject '7': single-event endpoint CMT=2 has a record with TENTRY=5 in a period that \
+             an EVID=3/4 reset starts at TIME=24. A `hazard = ...` endpoint follows the hazard \
+             from that reset on, so it has none at the TENTRY. Set TENTRY to 24, or leave it at 0."
         )
     );
     for entry in ["0", "24", "30"] {
-        assert_eq!(joint_refusal(&rows(entry)), None, "TENTRY={entry}");
+        assert_eq!(joint_refusal(&restarted(entry)), None, "TENTRY={entry} after a restart");
     }
     // Entry before the first record: H(TENTRY) = 0, nothing is subtracted.
     let late_start = "7,10,.,1,100,1,0\n7,24,.,4,100,1,0\n7,40,1,0,.,2,5\n";
@@ -415,8 +433,8 @@ fn a_record_after_the_event_is_refused() {
     assert_eq!(joint_refusal(&format!("{period}{period}")), None);
 }
 
-/// Review round 2: only an ODE-accumulated `H` starts again at a reset, so an analytic hazard has
-/// one event whatever the resets, and a censored row at the event time is not "later".
+/// Review round 2: a reset on a running clock does not start `H` again, so an analytic hazard has
+/// one event whatever such resets, and a censored row at the event time is not "later".
 #[test]
 fn a_reset_does_not_excuse_a_second_event_of_an_analytic_hazard() {
     let m = model(WEIBULL);
@@ -447,16 +465,18 @@ fn a_reset_does_not_excuse_a_second_event_of_an_analytic_hazard() {
     }
 }
 
-/// An interval-censored event with a reset inside its interval scored the 1e20 sentinel.
+/// An interval-censored event with a restart of `TIME` inside its interval has its two ends on two
+/// clocks. A reset on a running clock is no obstacle (#3801).
 #[test]
-fn a_reset_inside_a_censoring_interval_is_refused() {
+fn a_restart_inside_a_censoring_interval_is_refused() {
     let rows = |reset: &str| format!("7,0,.,1,100,1,0\n7,20,0,0,.,2,0\n{reset}7,40,2,0,.,2,0\n");
-    let refusal = joint_refusal(&rows("7,24,.,4,100,1,0\n")).expect("refused");
-    assert!(
-        refusal.contains("an interval-censored event after TIME=20 and TIME=40, and an EVID=3/4 reset between them, at TIME=24"),
-        "{refusal}"
-    );
-    assert_eq!(joint_refusal(&rows("")), None);
+    let refusal = joint_refusal(&rows("7,5,.,4,100,1,0\n")).expect("refused");
+    let want = "an interval-censored event from TIME=20 to TIME=40, and an EVID=3/4 reset that \
+                restarts TIME between them.";
+    assert!(refusal.contains(want), "{refusal}");
+    for reset in ["", "7,24,.,4,100,1,0\n"] {
+        assert_eq!(joint_refusal(&rows(reset)), None, "{reset}");
+    }
 }
 
 /// Messages print times as the file has them, and name the period where that is the unit.
@@ -470,7 +490,9 @@ fn refusals_in_a_later_period_print_the_file_times() {
     let text = overlap("5");
     assert!(text.contains("(5, 10] and (5, 30]"), "{text}");
     assert!(
-        text.contains("one record per subject and period between EVID=3/4 resets on"),
+        text.contains(
+            "one record per subject and period between EVID=3/4 resets that restart TIME on"
+        ),
         "{text}"
     );
     assert!(!OVERLAP.contains("period"));

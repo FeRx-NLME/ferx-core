@@ -22,6 +22,9 @@
 //! the dose. B alone reddens the first pair only; C alone reddens neither (one dose: the reset
 //! re-fires before it on its break; C needs two doses, G5 in `reset_band_tests.rs`).
 //!
+//! ID 3 and 4 get `TENTRY = 6` on the ferx side (#3801, see the test). ID 1 and 2 carry the same
+//! `H(6)` on both sides of the pair, which cancels.
+//!
 //! A likelihood (`F_FLAG=1`) carries other additive constants in NONMEM than in ferx, so
 //! the compared object is the difference of the subjects' objective terms within each
 //! pair, which cancels them. NONMEM: 0 and −1.6380778651. A third computation outside both
@@ -53,8 +56,17 @@ fn a_read_on_a_reset_ignores_a_dose_later_in_its_band() {
     let src = std::fs::read_to_string(format!("nonmem_anchor/{NAME}_fit.ferx")).unwrap();
     let parsed = parse_full_model(&src).expect("model");
     let data = format!("nonmem_anchor/{NAME}.csv");
-    let (pop, _) = read_population_for(&parsed.model, &None, &data, None, None, None, &[])
+    let (mut pop, _) = read_population_for(&parsed.model, &None, &data, None, None, None, &[])
         .expect("population");
+    // NONMEM's hazard is a compartment, which the reset at 6 empties; ferx carries `H` through a
+    // reset (#3801). A record entering at 6 is the same likelihood on both: `H` from 6 on.
+    for s in &mut pop.subjects[2..] {
+        for r in &mut s.obs_records {
+            if let ObsRecord::Event { entry_time, .. } = r {
+                *entry_time = 6.0;
+            }
+        }
+    }
     // The reader leaves the data-written geometry alone: the dose stays 1e-13 after the reset.
     let s1 = &pop.subjects[0];
     assert_eq!(s1.reset_times, vec![6.0], "ID 1 reset");

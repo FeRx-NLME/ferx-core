@@ -18,10 +18,10 @@ error code shown.
 | Hazard | `fit()` | `simulate()` | Kaplan–Meier VPC | npde |
 |---|---|---|---|---|
 | Single event, `family = exponential`, `weibull` or `gompertz` | yes | yes | `vpc_tte()`, `vpc_kmmc()` | yes |
-| Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
+| Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); an EVID=3/4 reset that [restarts `TIME`](#tte-restart) and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
 | Competing risks (several single-event causes, analytic families) | yes | yes | `vpc_cif()`; `vpc_tte()` with `cmt` set | refused (`E_NPDE_TTE_INPUT`) |
-| Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets, several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
-| Repeated events, drug-driven `hazard =` ([**experimental**](#rtte-drug-driven)) | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); an EVID=3/4 reset that [restarts `TIME`](#tte-restart), several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events, drug-driven `hazard =` ([**experimental**](#rtte-drug-driven)) | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset that [restarts `TIME`](#tte-restart) inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); an EVID=3/4 reset that [restarts `TIME`](#tte-restart) and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Single event, several records of a subject on one `CMT` ([rules](#one-record)) | yes, when they do not overlap; overlapping records refused (`E_TTE_RECORDS`) | refused (`E_TTE_NOT_SIMULATABLE`) | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
@@ -181,12 +181,22 @@ ID,TIME,DV,EVID,CMT,TENTRY
 ```
 
 `TENTRY` is on the same clock as the `TIME` of its row. When an EVID=3/4 row restarts `TIME`,
-`TENTRY` restarts with it. With a drug-driven `hazard =`, a reset between a record's `TENTRY` and
-its `TIME` is refused (`E_TTE_RECORDS`), because the reset zeroes the cumulative hazard. A
-`TENTRY` before the subject's first record has no hazard before it and is accepted. An
-interval-censored event whose interval contains a reset is refused for the same reason. A record
-without `TENTRY` that ends after a reset counts such a hazard from the latest reset only
-([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)).
+`TENTRY` restarts with it. A `TENTRY` before the subject's first record has no hazard before it
+and is accepted.
+
+### Resets and the hazard {#tte-reset}
+
+An EVID=3 or EVID=4 row empties the compartments. The subject stays at risk through it, so the
+cumulative hazard goes on, for a built-in family and for a drug-driven `hazard =`
+([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)). An event at 40 after a reset at 24
+counts the hazard from 0 to 40.
+
+This differs from a NONMEM control stream that integrates the hazard in a compartment: the reset
+empties that compartment too, so the hazard before it is lost unless the control stream saves it
+and adds it back. With that done (`nonmem_anchor/hazard_through_reset.ctl`), ferx agrees with
+NONMEM 7.6.0 to 9e-10 in the objective of each subject, for one event, an interval-censored event
+and repeated events. To count a record's hazard from the reset on, as a hazard compartment
+without the add-back does, set the record's `TENTRY` to the time of the reset.
 
 ### A reset that restarts `TIME` {#tte-restart}
 
@@ -195,11 +205,13 @@ data. When an EVID=3/4 row restarts `TIME`, a new follow-up starts there: the ha
 `TIME` 0 again, or from `TENTRY`, and what came before the reset does not matter to it. The
 objective, the residuals, `simulate()`, npde and the VPCs all use that clock, so an event at
 `TIME` 20 scores the same after a first period of 10 or of 100
-([#3803](https://github.com/FeRx-NLME/ferx-core/issues/3803)). A reset on a `TIME` that keeps
-running does not change a built-in hazard.
+([#3803](https://github.com/FeRx-NLME/ferx-core/issues/3803)). A drug-driven `hazard =` also
+starts again at such a reset, from the reset's own row. A `TENTRY` before that row is refused for
+it with `E_TTE_RECORDS`, because the hazard does not exist there.
 
-A subject may have one record, or one event, in each such period. A repeated-event endpoint
-starts a new risk window there. A censoring interval cannot run across the restart, because its
+A subject may have one record, or one event, in each such period. A repeated-event endpoint with a
+built-in family starts a new risk window there; one with a drug-driven `hazard =` is
+[refused](#rtte-resets-truncation). A censoring interval cannot run across the restart, because its
 two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS`.
 
 ferx agrees with NONMEM 7.6.0 on these data to 4e-15 in the objective of each subject, for every
@@ -240,8 +252,8 @@ nobody is at risk after the event of a single-event endpoint. If the event can r
 These are not repeated records: one record per cause in a competing-risks model (each cause has
 its own `CMT`), a `DV=0`, `DV=2` interval-censored pair, and the records of a repeated-event
 endpoint (`type = rtte`). One record per period is accepted too, where a period is what lies
-between resets that [restart `TIME`](#tte-restart), and with a drug-driven `hazard =` between any
-two EVID=3/4 resets, because there each reset restarts the cumulative hazard.
+between resets that [restart `TIME`](#tte-restart). Any other reset does not start the hazard
+again, so give a record after it its own `TENTRY`.
 
 ## Hazard families
 
@@ -605,7 +617,8 @@ PK + cumulative-hazard system until `H(T) = −log U` — the ODE analogue of th
 inverse-CDF — localizing the crossing inside the solver step. Because a drug-driven
 hazard can vanish (the drug clears, the hazard falls toward baseline, and an event may
 never fire), an ODE-TTE simulation **requires a finite `[simulation] horizon`**; a
-subject that has not crossed by the horizon is right-censored there. EVID-3/4 resets,
+subject that has not crossed by the horizon is right-censored there. The hazard goes on through
+an EVID=3/4 reset. A reset that restarts `TIME`,
 left-truncated entry (`entry_time > 0`) and a repeated-events (`type = rtte`) endpoint are
 refused for ODE-TTE simulation with `E_TTE_NOT_SIMULATABLE` (repeated events: #3224). A negative or non-finite hazard fails loudly
 during sampling — it is never silently treated as a censor.
@@ -809,9 +822,10 @@ matches a hand quadrature on multi-dose data.
 
 ### Resets and left truncation {#rtte-resets-truncation}
 
-With a drug-driven `hazard =`, an EVID=3/4 reset inside a subject's risk window is refused under
-either clock (after TIME 0, from its entry to its last record): the reset zeroes the cumulative
-hazard, so the gaps across it cannot be scored (`E_RTTE_RECORDS`).
+The hazard goes on through an EVID=3/4 reset, under either clock ([above](#tte-reset)). With a
+drug-driven `hazard =`, a reset that restarts `TIME` inside a subject's risk window is refused
+(after TIME 0, from its entry to its last record): the cumulative hazard starts again there, so
+the gaps across it cannot be scored (`E_RTTE_RECORDS`).
 
 With a built-in family, a reset that [restarts `TIME`](#tte-restart) starts a new risk window:
 the first event after it is measured from `TIME` 0, or from that period's own `TENTRY`. Under
@@ -884,7 +898,8 @@ followed by one administrative censor (`DV = 0`) at the horizon, so simulated da
 round-trips straight back through the data reader. A finite horizon is required (the
 stream has no implicit end). Left truncation is supported: the stream is drawn conditional
 on survival to entry. Multiple RTTE causes, an RTTE cause mixed with a competing
-single-event cause, and EVID=3/4 resets are refused with `E_TTE_NOT_SIMULATABLE`.
+single-event cause, and an EVID=3/4 reset that restarts `TIME` are refused with
+`E_TTE_NOT_SIMULATABLE`.
 
 A drug-driven hazard draws the same stream by the threshold search of a
 [single drug-driven event](#simulating-drug-driven-event-times), carried through each event on
@@ -896,7 +911,7 @@ does, so on a hazard that does not read the PK the two draw the same events, dra
 `clock = reset` the gap clock `TSLE` restarts at each event the walk draws, not at the
 subject's recorded ones, so each gap's `H(tₖ) − H(tₖ₋₁)` is `Eₖ`, as the analytic reset stream
 draws it (#3507; its Weibull twin agrees to 1e-6). Left truncation and
-EVID=3/4 resets are refused as for a single drug-driven event, and a failed solve censors the
+a reset that restarts `TIME` are refused as for a single drug-driven event, and a failed solve censors the
 subject at the horizon, dropping the events drawn before it, with `W_TTE_SOLVE_FAILED`.
 
 Unlike fitting, `simulate()` **regenerates** each subject's stream from `t = 0` out of the

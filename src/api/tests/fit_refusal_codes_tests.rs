@@ -606,13 +606,14 @@ fn rtte_records_out_of_order_are_coded() {
     assert!(check.iter().any(|d| d.code == "E_RTTE_RECORDS"), "{check:?}");
 }
 
-/// #3152: on an ODE-accumulated clock-forward RTTE endpoint, an EVID=3/4 reset inside the
-/// risk window zeroes `H` and scored the subject at the silent 1e20 sentinel. It is
-/// `E_RTTE_RECORDS`; a reset at TIME 0 or after the last record is not. Under `clock = reset`
-/// the model is scored (#3507) and the risk-window reset is still refused.
+/// #3152: on an ODE-accumulated clock-forward RTTE endpoint, a reset that restarts `TIME` inside
+/// the risk window zeroes `H` and scored the subject at the silent 1e20 sentinel. It is
+/// `E_RTTE_RECORDS`; one at TIME 0 or after the last record is not, nor is a reset on a running
+/// clock, which leaves `H` alone (#3801). Under `clock = reset` the model is scored (#3507) and
+/// the restart in the risk window is still refused.
 #[cfg(feature = "survival")]
 #[test]
-fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
+fn an_ode_rtte_restart_inside_the_risk_window_is_coded() {
     use crate::types::{EndpointLikelihood, EventType, ObsRecord, RtteClock, TteRecurrence};
     let src = crate::test_models::ODE_9.replace("  cmt    = 2\n", "  cmt    = 2\n  type = rtte\n");
     let mut model = parse_model_string(&src).expect("parse");
@@ -628,7 +629,8 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
                 rec(20.0, EventType::Exact),
                 rec(30.0, EventType::RightCensored),
             ],
-            reset_times,
+            reset_times: reset_times.clone(),
+            restart_times: reset_times,
             ..Default::default()
         }])
     };
@@ -637,12 +639,15 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
         crate::api::check_model_data(model, pop).into_iter().find(|d| d.code == "E_RTTE_RECORDS")
     };
     let want = "Subject '1': RTTE endpoint CMT=2 has an ODE-accumulated `hazard = ...` and an \
-                EVID=3/4 reset at TIME=14, inside its risk window. The reset zeroes the \
-                cumulative hazard, so the gaps across it cannot be scored. Drop the reset, or \
-                end the subject's records before it.";
+                EVID=3/4 reset that restarts TIME at 14 inside its risk window. The cumulative \
+                hazard starts again there, so the gaps across it cannot be scored. Keep TIME \
+                running over the reset, or end the subject's records before it.";
     let err = fit_refusal(&model, &pop(vec![14.0]), &model.default_params, &FitOptions::default());
     assert_coded(&err, "reset", "E_RTTE_RECORDS", Some("event_model"), want);
     assert_eq!(coded(&model, &pop(vec![14.0])).expect("check").message, want);
+    let mut running = pop(vec![14.0]);
+    running.subjects[0].restart_times.clear();
+    assert!(coded(&model, &running).is_none(), "a reset on a running clock");
     for t in [0.0, 31.0] {
         assert!(coded(&model, &pop(vec![t])).is_none(), "a reset at {t} is outside the window");
     }
@@ -650,7 +655,7 @@ fn an_ode_rtte_reset_inside_the_risk_window_is_coded() {
     // record (8), at the last record (30), and at a first record's entry (4).
     for (entry, t) in [(0.0, 8.0), (0.0, 30.0), (4.0, 4.0)] {
         let d = coded(&model, &pop_entering_at(entry, vec![t])).expect("a window end is inside");
-        assert!(d.message.contains(&format!("reset at TIME={t},")), "{}", d.message);
+        assert!(d.message.contains(&format!("restarts TIME at {t} inside")), "{}", d.message);
     }
     // The window starts at the first record's entry: a reset at 2 on a subject entering at 4
     // precedes both reads of `H`, so it is not refused (#3600 review round 1, row 1).
