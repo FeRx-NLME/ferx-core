@@ -1108,6 +1108,25 @@ impl TypicalProgram {
         eval_expr(&self.root, theta, &[], &TypicalEnv { covariates, defs: values }, &[])
     }
 
+    /// The typical value for one subject's covariates as [`LogLinear`], in closed form: its
+    /// logarithm with `log`, else itself. `None` where it is not of that form.
+    pub fn log_linear(
+        &self, n_theta: usize, covariates: &HashMap<String, f64>, log: bool,
+    ) -> Option<LogLinear> {
+        let mut walk = LogLinearWalk { n_theta, covariates, values: Vec::new(), forms: Vec::new() };
+        for d in &self.defs {
+            let form = walk.form(d);
+            walk.values.push(match form {
+                Some(Form::Constant(v)) => v,
+                _ => f64::NAN,
+            });
+            walk.forms.push(form);
+        }
+        let root = walk.form(&self.root)?;
+        let form = if log { walk.log_of(root) } else { walk.sum_of(root) };
+        form.filter(|f| !f.log.iter().any(|a| a.is_nan()))
+    }
+
     /// The typical value as one tree, every reference replaced by its
     /// definition — the `2^d` tree on a diamond, so for small test inputs only.
     #[cfg(any(test, feature = "test-support"))]
@@ -1185,6 +1204,150 @@ impl CovariateSource for HashMap<String, f64> {
     #[inline]
     fn covariate(&self, name: &str) -> f64 {
         self.get(name).copied().unwrap_or(0.0)
+    }
+}
+
+/// `c + Σ_j (log_j ln θ_j + lin_j θ_j)`, one coefficient per θ: what the logarithm of a product
+/// of scales and covariate powers is, `ln TVCL + TH·ln(WT/70)`, or a sum of slopes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogLinear {
+    pub c: f64,
+    pub log: Vec<f64>,
+    pub lin: Vec<f64>,
+}
+
+impl LogLinear {
+    fn plus(mut self, k: f64, other: &Self) -> Self {
+        self.c += k * other.c;
+        for (a, b) in self.log.iter_mut().zip(&other.log) {
+            // `ln θ − ln θ` is not zero for a θ below zero.
+            let cancelled = *a != 0.0 && *a + k * b == 0.0;
+            *a = if cancelled { f64::NAN } else { *a + k * b };
+        }
+        self.lin.iter_mut().zip(&other.lin).for_each(|(a, b)| *a += k * b);
+        self
+    }
+}
+
+/// What an expression is in θ, for one subject.
+#[derive(Clone, Debug)]
+enum Form {
+    Constant(f64),
+    Sum(LogLinear),
+    /// Its exponential: positive.
+    Exp(LogLinear),
+}
+
+/// [`TypicalProgram::log_linear`]'s walk. What reads no θ is [`eval_expr`]'s.
+struct LogLinearWalk<'a> {
+    n_theta: usize,
+    covariates: &'a HashMap<String, f64>,
+    /// Each definition's value where it is a constant.
+    values: Vec<f64>,
+    forms: Vec<Option<Form>>,
+}
+
+impl LogLinearWalk<'_> {
+    fn zero(&self, c: f64) -> LogLinear {
+        LogLinear { c, log: vec![0.0; self.n_theta], lin: vec![0.0; self.n_theta] }
+    }
+
+    fn constant(&self, e: &Expression) -> bool {
+        match e {
+            Expression::Literal(_) | Expression::Covariate(_) | Expression::Variable(_) => true,
+            Expression::VariableIdx(j) => {
+                matches!(self.forms.get(*j), Some(Some(Form::Constant(_))))
+            }
+            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+                self.constant(l) && self.constant(r)
+            }
+            Expression::UnaryFn(_, a) => self.constant(a),
+            Expression::Conditional(c, t, f) => {
+                self.constant_condition(c) && self.constant(t) && self.constant(f)
+            }
+            _ => false,
+        }
+    }
+
+    fn constant_condition(&self, c: &Condition) -> bool {
+        let mut constant = true;
+        for_each_condition_operand(c, &mut |e| constant &= self.constant(e));
+        constant
+    }
+
+    fn env(&self) -> TypicalEnv<'_, HashMap<String, f64>> {
+        TypicalEnv { covariates: self.covariates, defs: &self.values }
+    }
+
+    fn sum_of(&self, f: Form) -> Option<LogLinear> {
+        match f {
+            Form::Constant(v) => Some(self.zero(v)),
+            Form::Sum(l) => Some(l),
+            Form::Exp(_) => None,
+        }
+    }
+
+    /// The logarithm: of a positive constant, of an exponential, and of `k·θ_j` alone.
+    fn log_of(&self, f: Form) -> Option<LogLinear> {
+        match f {
+            Form::Constant(v) => (v > 0.0 && v.is_finite()).then(|| self.zero(v.pln())),
+            Form::Exp(l) => Some(l),
+            Form::Sum(l) => {
+                let mut read = (0..self.n_theta).filter(|&j| l.lin[j] != 0.0);
+                let (j, more) = (read.next()?, read.next());
+                let alone = more.is_none() && l.c == 0.0 && l.log.iter().all(|a| *a == 0.0);
+                (alone && l.lin[j] > 0.0).then(|| {
+                    let mut out = self.zero(l.lin[j].pln());
+                    out.log[j] = 1.0;
+                    out
+                })
+            }
+        }
+    }
+
+    fn form(&self, e: &Expression) -> Option<Form> {
+        if self.constant(e) {
+            return Some(Form::Constant(eval_expr(e, &[], &[], &self.env(), &[])));
+        }
+        let scaled = |l: LogLinear, k: f64| self.zero(0.0).plus(k, &l);
+        Some(match e {
+            Expression::Theta(j) => {
+                let mut l = self.zero(0.0);
+                *l.lin.get_mut(*j)? = 1.0;
+                Form::Sum(l)
+            }
+            Expression::VariableIdx(j) => self.forms.get(*j)?.clone()?,
+            Expression::BinOp(l, op, r) => {
+                let (l, r) = (self.form(l)?, self.form(r)?);
+                match (op, l, r) {
+                    (BinOp::Add, l, r) => Form::Sum(self.sum_of(l)?.plus(1.0, &self.sum_of(r)?)),
+                    (BinOp::Sub, l, r) => Form::Sum(self.sum_of(l)?.plus(-1.0, &self.sum_of(r)?)),
+                    (BinOp::Mul, Form::Constant(k), Form::Sum(l))
+                    | (BinOp::Mul, Form::Sum(l), Form::Constant(k)) => Form::Sum(scaled(l, k)),
+                    (BinOp::Div, Form::Sum(l), Form::Constant(k)) if k.abs() >= 1e-30 => {
+                        Form::Sum(scaled(l, 1.0 / k))
+                    }
+                    (BinOp::Mul, l, r) => Form::Exp(self.log_of(l)?.plus(1.0, &self.log_of(r)?)),
+                    (BinOp::Div, l, r) => Form::Exp(self.log_of(l)?.plus(-1.0, &self.log_of(r)?)),
+                    _ => return None,
+                }
+            }
+            Expression::Power(base, by) => match (self.form(base)?, self.form(by)?) {
+                (base, Form::Constant(k)) => Form::Exp(scaled(self.log_of(base)?, k)),
+                (Form::Constant(v), by) if v > 0.0 => Form::Exp(scaled(self.sum_of(by)?, v.pln())),
+                _ => return None,
+            },
+            Expression::UnaryFn(name, a) => match (name.as_str(), self.form(a)?) {
+                ("exp", a) => Form::Exp(self.sum_of(a)?),
+                ("log" | "ln", a) => Form::Sum(self.log_of(a)?),
+                ("sqrt", a) => Form::Exp(scaled(self.log_of(a)?, 0.5)),
+                _ => return None,
+            },
+            Expression::Conditional(c, t, f) if self.constant_condition(c) => {
+                self.form(if eval_cond(c, &[], &[], &self.env(), &[]) { t } else { f })?
+            }
+            _ => return None,
+        })
     }
 }
 
