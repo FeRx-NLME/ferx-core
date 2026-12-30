@@ -155,6 +155,19 @@ fn sigma_score(
     (grad, dv)
 }
 
+/// The score of the Gaussian rows in every `ln σ_k`, at predictions `preds`.
+pub(crate) fn sigma_scores(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &[f64],
+    sigma: &[f64],
+) -> Vec<f64> {
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem = errors.frem(sigma);
+    let rows: Vec<_> =
+        preds.iter().enumerate().map(|(j, &f)| errors.at(j, f, sigma, &frem)).collect();
+    let residuals: Vec<f64> = subject.observations.iter().zip(preds).map(|(y, f)| y - f).collect();
+    (0..sigma.len()).map(|k| sigma_score(&errors, k, preds, sigma, &rows, &residuals).0).collect()
+}
+
 /// Row by row, the score's factor in `V`: `∂(½ ln V + ½ r²/V)/∂V`.
 fn d_nll_d_v(resid: f64, v: f64) -> f64 {
     0.5 * (1.0 / v - resid * resid / (v * v))
