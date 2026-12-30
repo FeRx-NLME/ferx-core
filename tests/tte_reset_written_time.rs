@@ -340,6 +340,9 @@ fn simulate_refuses_records_on_both_sides_of_a_restart() {
     // Two records within the second period: one follow-up, so the advice is one record.
     let within = refusal("1,10,.,2,1,0\n1,0,.,3,1,0\n1,5,0,0,2,0\n1,20,1,0,2,5\n");
     assert!(within.is_some_and(|m| m.contains("from its first TENTRY to its last TIME")));
+    // So are two records with a reset between them that does not restart TIME.
+    let running = refusal("1,10,0,0,2,0\n1,12,.,3,1,0\n1,20,1,0,2,10\n");
+    assert!(running.is_some_and(|m| m.contains("from its first TENTRY to its last TIME")));
     // The advice works, and so does an interval within a period.
     for ok in
         ["1,10,1,0,2,0\n2,20,1,0,2,0\n", "1,10,.,2,1,0\n1,0,.,3,1,0\n1,10,0,0,2,8\n1,20,2,0,2,8\n"]
