@@ -195,6 +195,7 @@ fn maximiser_tallied(
         extra,
         optimizer,
         tally,
+        &|_| None,
     )
 }
 
@@ -2217,6 +2218,7 @@ fn a_bobyqa_mstep_with_a_zero_residual_optimum_stops_on_the_absolute_floor() {
         &[],
         Bobyqa,
         None,
+        &|_| None,
     );
     let evals = MSTEP_EVALS.with(|c| c.get());
     let budget = mstep_budget(1, 3, 2, Bobyqa, false);
@@ -2330,7 +2332,8 @@ fn the_sigma_rows_are_the_general_score() {
         let extra = [etas[5..].to_vec()];
         let kappas = vec![kappas.clone(); 5];
         let kappas = (model.n_kappa > 0).then_some(kappas.as_slice());
-        let rows = sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[]);
+        let rows =
+            sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[], &|_| None);
         let free: Vec<usize> = (0..ns).collect();
         let got = rows.score(&sigma, &free, true);
         assert_eq!(rows.score(&sigma, &free, false).val, got.val);

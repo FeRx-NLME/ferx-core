@@ -3948,8 +3948,12 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     assert_eq!(opts.saem_kernel, SaemKernel::Imh);
     assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
     assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk);
-    let err = apply_fit_option(&mut opts, "saem_kernel", "hmc").expect_err("unknown kernel");
-    assert!(err.contains("rw/imh") && err.contains("hmc"), "got: {err}");
+    let err = apply_fit_option(&mut opts, "saem_kernel", "gibbs").expect_err("unknown kernel");
+    assert!(err.contains("rw/imh/hmc") && err.contains("gibbs"), "got: {err}");
+    assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk, "a refused value changed the kernel");
+    assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "HMC"), Ok(true));
+    assert_eq!(opts.saem_kernel, SaemKernel::Hmc);
+    assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
 
     // Each message is asserted whole: every clause is something the user reads
     // (what the key is, the bound, the value they wrote), so deleting any of them

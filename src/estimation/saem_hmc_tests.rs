@@ -1,0 +1,1083 @@
+//! `saem_kernel = hmc` samples each subject's exact posterior, and the three things a fit with it
+//! rests on: the curvature, the start at the mode and the θ that moves with the η.
+
+use super::{
+    likeliest_class, second_try, transition, Chain, Chains, Posterior, Renewal, Target, Trajectory,
+};
+use crate::estimation::inner_optimizer::find_ebe;
+use crate::parser::model_parser::parse_model_string;
+use crate::types::*;
+use ferx_model::internal::IndivParamPartialsFields as _;
+use nalgebra::{DMatrix, DVector};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+
+const MODEL: &str = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.05
+  sigma PROP ~ 0.04
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+const IOV_MODEL: &str = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  omega ETA_CL ~ 0.09
+  kappa KAPPA_CL ~ 0.04
+  sigma PROP ~ 0.04
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// Two observations after one dose: a posterior far from Gaussian in (η_CL, η_V).
+fn subject() -> Subject {
+    Subject {
+        id: "1".into(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: vec![1.0, 8.0],
+        observations: vec![4.1, 1.6],
+        obs_cmts: vec![1; 2],
+        cens: vec![0; 2],
+        ..Default::default()
+    }
+}
+
+/// Two occasions of two observations each, one dose per occasion.
+fn iov_subject() -> Subject {
+    Subject {
+        id: "1".into(),
+        doses: vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(48.0, 100.0, 1, 0.0, false, 0.0),
+        ],
+        dose_occasions: vec![1, 2],
+        obs_times: vec![1.0, 8.0, 49.0, 56.0],
+        observations: vec![4.4, 2.0, 4.6, 1.2],
+        obs_cmts: vec![1; 4],
+        occasions: vec![1, 1, 2, 2],
+        cens: vec![0; 4],
+        ..Default::default()
+    }
+}
+
+/// Exact mean and covariance of `exp(−U(x))` by quadrature: a coarse grid over the prior's
+/// ±6 sd finds the bulk, then a fine grid over its mean ± 7 sd integrates it.
+fn grid_moments(
+    dim: usize, prior_sd: &[f64], u: &mut dyn FnMut(&[f64]) -> f64,
+) -> (Vec<f64>, DMatrix<f64>) {
+    let pass = |centre: &[f64], half: &[f64], n: usize, u: &mut dyn FnMut(&[f64]) -> f64| {
+        let total = n.pow(dim as u32);
+        let mut pts = Vec::with_capacity(total);
+        let mut vals = Vec::with_capacity(total);
+        for idx in 0..total {
+            let mut r = idx;
+            let x: Vec<f64> = (0..dim)
+                .map(|d| {
+                    let i = r % n;
+                    r /= n;
+                    centre[d] - half[d] + 2.0 * half[d] * i as f64 / (n - 1) as f64
+                })
+                .collect();
+            vals.push(u(&x));
+            pts.push(x);
+        }
+        assert!(vals.iter().all(|v| v.is_finite()), "the NLL is finite on the grid");
+        let umin = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let w: Vec<f64> = vals.iter().map(|v| (umin - v).exp()).collect();
+        let sw: f64 = w.iter().sum();
+        let mean: Vec<f64> = (0..dim)
+            .map(|d| pts.iter().zip(&w).map(|(p, wi)| wi * p[d]).sum::<f64>() / sw)
+            .collect();
+        let mut cov = DMatrix::<f64>::zeros(dim, dim);
+        for (p, wi) in pts.iter().zip(&w) {
+            for a in 0..dim {
+                for b in 0..dim {
+                    cov[(a, b)] += wi * (p[a] - mean[a]) * (p[b] - mean[b]) / sw;
+                }
+            }
+        }
+        (mean, cov)
+    };
+    let zero = vec![0.0; dim];
+    let wide: Vec<f64> = prior_sd.iter().map(|s| 6.0 * s).collect();
+    let (m0, c0) = pass(&zero, &wide, if dim > 2 { 31 } else { 81 }, u);
+    let half: Vec<f64> = (0..dim).map(|d| 7.0 * c0[(d, d)].sqrt()).collect();
+    pass(&m0, &half, if dim > 2 { 41 } else { 161 }, u)
+}
+
+/// The chain's moments against the exact ones: means within four batch-means standard
+/// errors (40 batches), covariances within 10 % of `sqrt(Σ_aa Σ_bb)`.
+fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f64>) {
+    let dim = mean.len();
+    let n = draws.len();
+    let m: Vec<f64> =
+        (0..dim).map(|d| draws.iter().map(|x| x[d]).sum::<f64>() / n as f64).collect();
+    let n_batch = 40;
+    let bs = n / n_batch;
+    for d in 0..dim {
+        let bm: Vec<f64> = (0..n_batch)
+            .map(|b| draws[b * bs..(b + 1) * bs].iter().map(|x| x[d]).sum::<f64>() / bs as f64)
+            .collect();
+        let mb = bm.iter().sum::<f64>() / n_batch as f64;
+        let se = (bm.iter().map(|v| (v - mb).powi(2)).sum::<f64>()
+            / (n_batch * (n_batch - 1)) as f64)
+            .sqrt();
+        assert!(
+            (m[d] - mean[d]).abs() < 4.0 * se + 1e-3 * cov[(d, d)].sqrt(),
+            "{label}: mean[{d}] {} vs exact {} (se {se:.2e})",
+            m[d],
+            mean[d]
+        );
+    }
+    for a in 0..dim {
+        for b in 0..dim {
+            let c = draws.iter().map(|x| (x[a] - m[a]) * (x[b] - m[b])).sum::<f64>() / n as f64;
+            let scale = (cov[(a, a)] * cov[(b, b)]).sqrt();
+            assert!(
+                (c - cov[(a, b)]).abs() < 0.1 * scale,
+                "{label}: cov[{a},{b}] {c:.4e} vs exact {:.4e}",
+                cov[(a, b)]
+            );
+        }
+    }
+}
+
+fn target<'a>(model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters) -> Target<'a> {
+    Target {
+        model,
+        subject: s,
+        theta: &p.theta,
+        omega: &p.omega,
+        omega_iov: p.omega_iov.as_ref(),
+        sigma: &p.sigma.values,
+        schedule: None,
+        theta_score: false,
+    }
+}
+
+fn fit_hmc(model: &CompiledModel, subjects: Vec<Subject>, covariates: &[&str]) -> FitResult {
+    let population = Population {
+        subjects,
+        covariate_names: covariates.iter().map(|c| c.to_string()).collect(),
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    crate::fit(model, &population, &model.default_params, &options).expect("fits")
+}
+
+/// The number of steps is a quarter turn: on a unit normal the end point does not depend on
+/// the start. The count follows `d^¼`, never below two.
+#[test]
+fn the_trajectory_forgets_its_start_on_a_unit_normal() {
+    for (d, want) in [(1, 2), (12, 2), (34, 2), (50, 3), (500, 4)] {
+        let Trajectory { step, steps } = Trajectory::unit_normal(d);
+        assert_eq!(steps, want, "{d} dimensions");
+        let (mut x, mut p) = (1.0, 0.0);
+        for _ in 0..steps {
+            p -= 0.5 * step * x;
+            x += step * p;
+            p -= 0.5 * step * x;
+        }
+        assert!(f64::abs(x) < 1e-12, "{d} dimensions: {x} of the start is left");
+        let accept =
+            2.0 * crate::stats::special::normal_cdf(-(d as f64).sqrt() * step * step / 8.0);
+        assert!(accept > 0.65, "{d} dimensions: acceptance {accept}");
+    }
+}
+
+/// At the default run length mode and curvature are renewed every fifth iteration of the
+/// exploration, 18 times in the averaging phase; the chains start again only in the burn-in.
+#[test]
+fn the_renewals_of_a_default_run() {
+    let o = FitOptions::default();
+    let k1 = o.saem_n_exploration;
+    let mut renewal = Renewal::default();
+    let (mut start, mut stay) = (vec![], vec![]);
+    for k in 1..=k1 + o.saem_n_convergence {
+        let gamma = crate::estimation::saem::sa_step(k, k1, o.saem_step_exponent).min(0.2);
+        match renewal.due(k, gamma, o.saem_omega_burnin) {
+            Some(Chains::Start) => start.push(k),
+            Some(Chains::Stay) => stay.push(k),
+            None => {}
+        }
+    }
+    assert_eq!(start, [1, 6, 11, 16]);
+    assert_eq!(stay.iter().filter(|&&k| k > k1).count(), 18, "{stay:?}");
+    assert!(stay.iter().filter(|&&k| k <= k1).eq((21..=k1).step_by(5).collect::<Vec<_>>().iter()));
+}
+
+/// With equal densities at the modes and equal shares the wider posterior has the larger marginal.
+#[test]
+fn the_likeliest_class_counts_the_width_of_its_posterior() {
+    let of = |sd: f64, nll: f64| {
+        let l = DMatrix::from_diagonal_element(2, 2, sd);
+        Some((Posterior { mode: vec![0.0; 2], l }, nll))
+    };
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
+    // Width 25 times against a density e⁵ times as high, then against the prior shares.
+    assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 8.0), of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[-6.0, -0.01], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[0.0, 0.0], &[None, of(0.1, 3.0)]), Some(1));
+    assert_eq!(likeliest_class(&[0.0], &[None]), None);
+}
+
+/// A subject nothing was observed in has its prior as posterior, an exact normal. In that:
+/// - a scale 1.85 times too wide makes two steps a half turn, `x → −x`, which a trajectory of
+///   fixed length and step never leaves; the drawn step does.
+/// - scales 2 to 3 times too wide put the first step at the stability limit, so that rejections and
+///   second tries are common: the moments stay the prior's.
+#[test]
+fn a_misjudged_scale_changes_neither_the_target_nor_the_reach() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let mut s = subject();
+    (s.obs_times, s.observations, s.obs_cmts, s.cens) = (vec![], vec![], vec![], vec![]);
+    let p = &model.default_params;
+    let target = target(&model, &s, p);
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("the prior");
+    assert!(at.mode.iter().all(|m| m.abs() < 1e-12));
+    assert!((&at.l - &p.omega.chol).amax() < 1e-12, "its posterior is not its prior: {}", at.l);
+    for (scale, n) in [(1.0, 20_000), (1.85, 20_000), (2.4, 60_000), (3.0, 60_000)] {
+        let l = &at.l * scale;
+        let mut rng = StdRng::seed_from_u64(3784);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let mut square = [0.0; 2];
+        for _ in 0..n {
+            transition(&mut chain, &l, &target, &mut rng);
+            for d in 0..2 {
+                square[d] += chain.z[d].powi(2) / n as f64;
+            }
+        }
+        for d in 0..2 {
+            let ratio = square[d] / p.omega.matrix[(d, d)];
+            assert!((ratio - 1.0).abs() < 0.05, "scale {scale}, η{d}: variance ratio {ratio}");
+        }
+    }
+}
+
+/// The step is drawn, not read off the chain: on a normal posterior a trajectory's end is then an
+/// affine function of its start, for the same draws.
+#[test]
+fn the_step_does_not_depend_on_the_state() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let mut s = subject();
+    (s.obs_times, s.observations, s.obs_cmts, s.cens) = (vec![], vec![], vec![], vec![]);
+    let p = &model.default_params;
+    let target = target(&model, &s, p);
+    let l = &p.omega.chol;
+    let affine = (0..20)
+        .filter(|&seed| {
+            let end = |at: f64| {
+                let z: Vec<f64> = (0..2).map(|d| at * l[(d, d)]).collect();
+                let mut chain = Chain { nll: target.nll(&z), z, at: None };
+                transition(&mut chain, l, &target, &mut StdRng::seed_from_u64(seed));
+                chain.z
+            };
+            let (a, b, c) = (end(0.0), end(0.3), end(0.6));
+            (0..2).all(|d| (a[d] - 2.0 * b[d] + c[d]).abs() < 1e-12)
+        })
+        .count();
+    // The others were rejected from one of the three starts.
+    assert!(affine >= 17, "{affine} of 20");
+}
+
+/// The second try leaves the posterior alone: between any two ends the flow `e^{−H}·(1−α)·(1−α)·`
+/// acceptance, rejected and tried again, is the same both ways. (The draws themselves would show a
+/// missing factor only after 10⁵ transitions, a hard edge in the posterior included.)
+#[test]
+fn a_second_try_balances_its_two_ends() {
+    let flow = |h: f64, to: f64, a: f64, b: f64| {
+        (-h).exp() * (1.0 - a).powi(2) * second_try(h, to, a, b).min(1.0)
+    };
+    for (h, to) in [(1.0, 1.0), (0.4, 2.3), (3.0, 0.7)] {
+        for (a, b) in [(0.0, 0.0), (0.0, 0.6), (0.3, 0.9), (0.8, 0.1), (0.5, 1.0)] {
+            let (there, back) = (flow(h, to, a, b), flow(to, h, b, a));
+            // From an end whose first try is always taken no second one starts.
+            let back = if b == 1.0 { 0.0 } else { back };
+            assert!((there - back).abs() < 1e-14, "{h} to {to}, α {a} and {b}: {there}, {back}");
+        }
+    }
+}
+
+/// Where Gauss-Newton does not settle from the last mode, the full search finds the mode.
+#[test]
+fn an_unsettled_step_is_not_a_mode() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let (s, p) = (subject(), &model.default_params);
+    let at = |warm: Option<&[f64]>| {
+        Posterior::at(&model, &s, p, warm, None, &FitOptions::default()).expect("served").mode
+    };
+    let mode = at(None);
+    for warm in [[2.5, -2.0], [-3.0, 1.5], [0.1, 0.1]] {
+        for (got, want) in at(Some(&warm)).iter().zip(&mode) {
+            assert!((got - want).abs() < 1e-2, "from {warm:?}: {got}, the mode {want}");
+        }
+    }
+}
+
+/// Far down the tail of a two-compartment posterior, flat in absorption and volume together, the
+/// curvature is 30 times the mode's and the first step is unstable. A chain there has to come
+/// back at the rate the posterior asks for: with the second try half of them do within 25
+/// transitions; without it in about 900.
+#[test]
+fn a_chain_comes_back_from_a_narrow_tail() {
+    let text = std::fs::read_to_string("examples/two_cpt_oral_cov.ferx").expect("reads");
+    let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+    let data = std::path::Path::new("data/two_cpt_oral_cov.csv");
+    let population = crate::io::datareader::read_nonmem_csv(data, None, None).expect("reads");
+    let s = population.subjects.iter().find(|s| s.id == "24").expect("subject 24");
+    // Where a long fit had left the parameters and this subject's chain.
+    let mut p = model.default_params.clone();
+    p.theta = vec![4.9203, 47.092, 9.6739, 94.807, 1.2160, 0.75564, 0.54713];
+    let omega = DVector::from_vec(vec![0.11058, 0.12130, 0.049188, 0.034765, 0.21142]);
+    p.omega = OmegaMatrix::from_matrix(
+        DMatrix::from_diagonal(&omega),
+        p.omega.eta_names.clone(),
+        p.omega.diagonal,
+    );
+    p.sigma.values = vec![0.018425];
+    let far = vec![-0.4583, -0.56116, -0.091929, -0.17991, -1.13223];
+    let target = target(&model, s, &p);
+    let at = Posterior::at(&model, s, &p, None, None, &FitOptions::default()).expect("served");
+    let ka = 4;
+    assert!((at.mode[ka] + 0.613).abs() < 0.02, "the mode is at {:?}", at.mode);
+    let back = (0..40)
+        .filter(|&seed| {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut chain = Chain { nll: target.nll(&far), z: far.clone(), at: None };
+            (0..150).any(|_| {
+                transition(&mut chain, &at.l, &target, &mut rng);
+                chain.z[ka] > 0.5 * (at.mode[ka] + far[ka])
+            })
+        })
+        .count();
+    assert!(back >= 35, "{back} of 40 chains came back within 150 transitions");
+}
+
+/// A solve kept across an M-step gives what a new one does: after a mu-referenced θ moved with its
+/// η, and Ω and σ changed. Checked against the native value and central differences of it, with
+/// the forward's own directions, with a reverse, and with the reverse left for later.
+#[test]
+fn a_kept_solve_weighed_again_is_a_new_one() {
+    let frem = Subject {
+        obs_times: vec![0.0, 1.0, 8.0],
+        observations: vec![75.0, 4.1, 1.6],
+        obs_cmts: vec![1; 3],
+        cens: vec![0; 3],
+        fremtype: vec![100, 0, 0],
+        ..subject()
+    };
+    let censored = Subject { cens: vec![0, 1], ..subject() };
+    let m3 = format!("{MODEL}\n[fit_options]\n  bloq_method = m3\n");
+    let combined = MODEL.replace("~ proportional(PROP)", "~ combined(PROP, ADD)");
+    let combined = combined.replace("PROP ~ 0.04\n", "PROP ~ 0.04\n  sigma ADD ~ 0.3\n");
+    #[cfg(feature = "survival")]
+    let event = |time: f64, s: Subject| Subject {
+        obs_records: vec![ObsRecord::Event {
+            time,
+            event_type: EventType::Exact,
+            entry_time: 0.0,
+            cmt: if s.doses.is_empty() { 2 } else { 3 },
+        }],
+        ..s
+    };
+    #[cfg(feature = "survival")]
+    let joint =
+        example("examples/pktte_joint.ferx") + "  ode_reltol = 1e-11\n  ode_abstol = 1e-13\n";
+    let cases = [
+        ("plain", MODEL, subject()),
+        ("occasions", IOV_MODEL, iov_subject()),
+        ("FREM", FREM_MODEL, frem),
+        ("censored", &m3, censored),
+        ("two σ", &combined, subject()),
+        #[cfg(feature = "survival")]
+        ("an event", &example("examples/tte_gompertz.ferx"), event(61.0, Subject::default())),
+        #[cfg(feature = "survival")]
+        ("an event in the ODE", &joint, event(30.0, Subject { obs_cmts: vec![2; 2], ..subject() })),
+    ];
+    for (label, text, s) in cases {
+        let model = parse_model_string(text).expect("parses");
+        // The θ of the first η.
+        let anchor = &model.mu_refs[&model.eta_names[0]].theta_name;
+        let anchor = model.theta_names.iter().position(|t| t == anchor).expect("declared");
+        let mut after = model.default_params.clone();
+        let n = model.n_eta + 2 * model.n_kappa;
+        let z: Vec<f64> = (0..n).map(|d| [0.21, -0.13, 0.17][d % 3]).collect();
+        // The first η's θ up by 0.1, the η down by as much; everything else about the prior and σ new.
+        after.theta[anchor] *= 0.1_f64.exp();
+        let mut moved = z.clone();
+        moved[0] -= 0.1;
+        after.omega = OmegaMatrix::from_matrix(
+            &after.omega.matrix * 1.7,
+            after.omega.eta_names.clone(),
+            after.omega.diagonal,
+        );
+        after.sigma.values.iter_mut().for_each(|v| *v *= 0.6);
+        for theta_score in [false, true] {
+            let before = Target { theta_score, ..target(&model, &s, &model.default_params) };
+            let now = Target { theta_score, ..target(&model, &s, &after) };
+            let weighed = before.nll_gradient(&z, None).expect("a gradient").solve;
+            let (value, unweighed) = before.nll_kept(&z);
+            assert!((value - before.nll(&z)).abs() < 1e-9 * value.abs(), "{label}: {value}");
+            for (how, kept) in [("weighed", Some(weighed)), ("left for later", unweighed)] {
+                let got = now.nll_gradient(&moved, kept).expect("a gradient");
+                let native = now.nll(&moved);
+                let off = (got.nll - native).abs();
+                assert!(off < 1e-9 * native.abs(), "{label}, {how}: {} for {native}", got.nll);
+                let near = |got: f64, fd: f64, what: &str| {
+                    assert!(
+                        (got - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+                        "{label}, {how}, {what}: {got}, FD {fd}"
+                    );
+                };
+                for d in 0..n {
+                    let h = if n == 3 && d == 2 && label == "FREM" { 1e-4 } else { 1e-5 };
+                    let at = |by: f64| {
+                        let mut z = moved.clone();
+                        z[d] += by;
+                        now.nll(&z)
+                    };
+                    near(got.gradient[d], (at(h) - at(-h)) / (2.0 * h), "a random effect");
+                }
+                // Not in the θ that moved: its raw derivative carries `1/θ`.
+                for (t, d) in got.solve.d_theta.iter().take(model.n_theta).enumerate() {
+                    if t == anchor {
+                        continue;
+                    }
+                    let h = 1e-5 * after.theta[t];
+                    let at = |by: f64| {
+                        let mut p = after.clone();
+                        p.theta[t] += by;
+                        target(&model, &s, &p).nll(&moved)
+                    };
+                    near(*d, (at(h) - at(-h)) / (2.0 * h), "a θ");
+                }
+                assert_eq!(
+                    got.solve.d_theta.is_empty(),
+                    !theta_score && n <= 3 && (how == "weighed" || s.observations.is_empty())
+                );
+            }
+        }
+    }
+}
+
+fn example(path: &str) -> String {
+    std::fs::read_to_string(path).expect("reads")
+}
+
+/// A step that moves the predictions at a chain's state drops its solve. (Every fit of a test
+/// build compares each solve it uses again with a new one.)
+/// - the rescaling of an η (PX);
+/// - a covariate that varies within a subject;
+/// - a θ without a gain, which the joint step leaves to the plain one: a count's dispersion, and a
+///   volume far from the data in a joint model;
+/// - with occasion effects, none of them.
+#[test]
+fn a_step_that_moves_the_predictions_drops_the_solves() {
+    use crate::estimation::saem_shift::tests::exponent_fixture;
+    let (model, population) = exponent_fixture();
+    let run = |model: &CompiledModel, population: &Population, saem_px: bool| {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_px,
+            saem_n_exploration: 40,
+            saem_n_convergence: 20,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        crate::fit(model, population, &model.default_params, &options).expect("fits")
+    };
+    run(&model, &population, true);
+    let mut varying = population;
+    for s in &mut varying.subjects {
+        let wt = s.covariates["WT"];
+        let at = |k: usize| [("WT".to_string(), wt * (1.0 + 0.1 * k as f64))].into_iter().collect();
+        s.obs_covariates = (0..s.obs_times.len()).map(at).collect();
+        s.dose_covariates = vec![at(0)];
+    }
+    let covariate = MODEL
+        .replace("  omega ETA_CL", "  theta BWT(0.5, 0.01, 3.0)\n  omega ETA_CL")
+        .replace(
+            "[individual_parameters]\n",
+            "[covariates]\n  WT continuous\n\n[individual_parameters]\n",
+        )
+        .replace("TVCL * exp(ETA_CL)", "TVCL * (WT/70)^BWT * exp(ETA_CL)");
+    let model = parse_model_string(&covariate).expect("parses");
+    run(&model, &varying, false);
+    let occasions = |i: usize| Subject { id: i.to_string(), ..iov_subject() };
+    let occasions = Population { subjects: (0..6).map(occasions).collect(), ..varying };
+    run(&parse_model_string(IOV_MODEL).expect("parses"), &occasions, false);
+    #[cfg(feature = "survival")]
+    for (model, data, from) in [
+        ("nonmem_anchor/count_nb.ferx", "nonmem_anchor/count_nb.csv", ["", ""]),
+        ("examples/pktte_joint.ferx", "data/pktte_joint.csv", ["TVV(10.0", "TVV(2.0"]),
+    ] {
+        let text = example(model).replace(from[0], from[1]);
+        let parsed = crate::parser::model_parser::parse_full_model(&text).expect("parses");
+        let decls = &parsed.covariate_decls;
+        let population =
+            crate::api::read_population_for(&parsed.model, decls, data, None, None, None, &[]);
+        run(&parsed.model, &population.expect("reads").0, false);
+    }
+}
+
+/// Which η a shift can undo is read off the model: not one another line reads, nor one whose θ
+/// goes somewhere else too.
+#[test]
+fn the_etas_of_a_shift_that_keeps_the_predictions() {
+    let v = "TVV * exp(ETA_V)";
+    let cases = [
+        ("each its own", MODEL.to_string(), vec![0, 1]),
+        ("η shared", MODEL.replace(v, "TVV * exp(ETA_V + 0.5 * ETA_CL)"), vec![1]),
+        ("θ shared", MODEL.replace(v, "TVV * TVCL * exp(ETA_V)"), vec![]),
+        (
+            "its parameter assigned again",
+            MODEL.replace(v, &format!("{v}\n  CL = CL * exp(0.5 * ETA_CL)")),
+            vec![1],
+        ),
+        (
+            "assigned again in a branch",
+            MODEL.replace(v, &format!("{v}\n  if (WT > 70) {{\n    CL = CL * exp(0.5 * ETA_CL)\n  }}")),
+            vec![1],
+        ),
+        ("a dose attribute", MODEL.replace(v, &format!("{v}\n  LAGTIME = TVCL / 100")), vec![1]),
+        (
+            "a θ that picks a branch",
+            MODEL.replace(
+                v,
+                &format!("{v}\n  if (TVV > 1) {{\n    X = 1\n  }} else {{\n    X = 2\n  }}\n  LAGTIME = 0.01 * X"),
+            ),
+            vec![0],
+        ),
+        (
+            "an η that picks a branch",
+            MODEL.replace(
+                v,
+                &format!("{v}\n  X = 1\n  if (ETA_CL > 0) {{\n    X = 2\n  }}\n  LAGTIME = 0.01 * X"),
+            ),
+            vec![1],
+        ),
+        #[cfg(feature = "survival")]
+        ("an event's", example("examples/tte_gompertz.ferx"), vec![0]),
+    ];
+    for (label, text, want) in cases {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(model.indiv_param_partials.exclusive_etas(), want, "{label}");
+    }
+}
+
+/// Where a second parameter reads the η of a mu-referenced θ, moving both changes the
+/// predictions: no solve is kept, and the fit finds the data's θ.
+#[test]
+fn a_shared_random_effect_is_not_kept() {
+    let shared = MODEL.replace("exp(ETA_V)", "exp(ETA_V + 0.5 * ETA_CL)");
+    let model = parse_model_string(&shared).expect("parses");
+    let subjects = (0..24)
+        .map(|i| {
+            let u = |a: usize| 2.0 * ((i * a % 24) as f64 + 0.5) / 24.0 - 1.0;
+            let (e, f) = (0.5 * u(5), 0.35 * u(7));
+            let (cl, v) = (4.0 * e.exp(), 25.0 * (f + 0.5 * e).exp());
+            let obs_times = vec![1.0, 3.0, 6.0, 12.0];
+            let noise = |j: usize| 1.0 + 0.04 * (2.4 * (i * 4 + j) as f64).sin();
+            let c = |(j, t): (usize, &f64)| 100.0 / v * (-cl / v * t).exp() * noise(j);
+            Subject {
+                id: i.to_string(),
+                observations: obs_times.iter().enumerate().map(c).collect(),
+                obs_cmts: vec![1; 4],
+                cens: vec![0; 4],
+                obs_times,
+                ..subject()
+            }
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    for (t, want) in [(0, 4.0), (1, 25.0)] {
+        assert!((fit.theta[t] / want - 1.0).abs() < 0.03, "θ[{t}] {}, data {want}", fit.theta[t]);
+    }
+    assert!(fit.sigma[0] < 0.04, "σ {}", fit.sigma[0]);
+}
+
+/// A covariate group whose θ or η a condition or a dose attribute reads too: its step moves the
+/// predictions, and the fit uses no solve made before it (a test build checks every one it uses).
+#[test]
+fn a_group_read_elsewhere_keeps_no_solve() {
+    let group = MODEL
+        .replace("  omega ETA_CL", "  theta TH_WT(0.55, 0.05, 2.0)\n  omega ETA_CL")
+        .replace("TVCL * exp", "TVCL * (WT/70)^TH_WT * exp");
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let with = |line: &str| group.replace("exp(ETA_V)", &format!("exp(ETA_V)\n  {line}"));
+    let branch = |c: &str| {
+        with(&format!("S = 1\n  if ({c}) {{\n    S = 3\n  }}\n  LAGT = 0.1 * S"))
+            .replace("v=V)", "v=V, lagtime=LAGT)")
+    };
+    // (By name, so for an ODE model.)
+    let dose = with("ALAG1 = 0.5 * TH_WT").replace(
+        "pk one_cpt_iv(cl=CL, v=V)",
+        "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
+         [scaling]\n  obs_scale = V",
+    );
+    for text in [branch("TH_WT > 0.6"), branch("ETA_CL > 0"), dose] {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(model.covariate_mu_refs.len(), 1, "{text}");
+        let fit = fit_hmc(&model, population.subjects.clone(), &["WT"]);
+        assert!(fit.theta.iter().all(|t| t.is_finite()), "{text}: {:?}", fit.theta);
+    }
+}
+
+/// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
+/// two η, and jointly over an η and two occasions' κ.
+#[test]
+fn hmc_samples_the_exact_posterior() {
+    for (label, model, s) in [("eta", MODEL, subject()), ("iov", IOV_MODEL, iov_subject())] {
+        let model = parse_model_string(model).expect("parses");
+        let p = &model.default_params;
+        let target = target(&model, &s, p);
+        let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+        let d = at.mode.len();
+        let prior_sd: Vec<f64> = (0..d)
+            .map(|j| match j.checked_sub(model.n_eta) {
+                None => p.omega.matrix[(j, j)].sqrt(),
+                Some(_) => p.omega_iov.as_ref().expect("a κ").matrix[(0, 0)].sqrt(),
+            })
+            .collect();
+        let (mean, cov) = grid_moments(d, &prior_sd, &mut |z| target.nll(z));
+        let mut rng = StdRng::seed_from_u64(2986);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let draws: Vec<Vec<f64>> = (0..20_000)
+            .map(|_| {
+                transition(&mut chain, &at.l, &target, &mut rng);
+                chain.z.clone()
+            })
+            .collect();
+        assert_moments(label, &draws, &mean, &cov);
+    }
+}
+
+/// A chain does not leave the basin it starts in, so the start is the lowest mode. In the
+/// flip-flop model (absorption and elimination exchanged) the descent from the prior's mode ends
+/// in the wrong one for some subject.
+#[test]
+fn the_start_is_the_lowest_mode() {
+    let read = |p: &str| std::fs::read_to_string(p).expect("reads");
+    let model =
+        crate::parser::model_parser::parse_full_model(&read("examples/warfarin_ode_lagtime.ferx"))
+            .expect("parses")
+            .model;
+    let data = std::path::Path::new("data/warfarin_ode_lagtime.csv");
+    let population = crate::io::datareader::read_nonmem_csv(data, None, None).expect("reads");
+    let p = &model.default_params;
+    let gains: Vec<f64> = population
+        .subjects
+        .iter()
+        .map(|s| {
+            let target = target(&model, s, p);
+            let at = Posterior::at(&model, s, p, None, None, &FitOptions::default());
+            let descent = find_ebe(&model, s, p, 200, 1e-8, None, None, 0);
+            target.nll(descent.eta.as_slice()) - target.nll(&at.expect("served").mode)
+        })
+        .collect();
+    assert!(gains.iter().all(|g| *g > -1e-6), "a start above the descent's end: {gains:?}");
+    assert!(gains.iter().any(|g| *g > 5.0), "premise: no subject has a lower mode: {gains:?}");
+}
+
+/// Three random effects of which the data pin two, to 10⁻³ of the prior's sd, and leave the
+/// third (`KA`, sampled long after absorption) near its prior.
+const SHARP_MODEL: &str = r"
+[parameters]
+  theta TVCL(0.25, 0.001, 10.0)
+  theta TVV(12.0, 0.1, 500.0)
+  theta TVKA(1.2, 0.01, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.04
+  omega ETA_KA ~ 0.25
+  sigma PROP ~ 0.0003 (sd) FIX
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// Subject `i` of 24, its parameters spread over the prior and its residuals of the model's size.
+fn sharp_subject(i: usize) -> Subject {
+    let u = |a: usize| 2.0 * ((i * a % 24) as f64 + 0.5) / 24.0 - 1.0;
+    let (cl, v, ka) =
+        (0.2 * (0.5 * u(5)).exp(), 10.0 * (0.35 * u(7)).exp(), 1.5 * (0.8 * u(11)).exp());
+    let k = cl / v;
+    let obs_times = vec![4.0, 8.0, 12.0, 24.0, 48.0, 72.0, 96.0, 120.0];
+    let observations = obs_times
+        .iter()
+        .enumerate()
+        .map(|(j, t): (usize, &f64)| {
+            let c = 100.0 / v * ka / (ka - k) * ((-k * t).exp() - (-ka * t).exp());
+            c * (1.0 + 0.0003 * 1.4 * (2.4 * (i * 8 + j) as f64).sin())
+        })
+        .collect();
+    Subject {
+        id: i.to_string(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_cmts: vec![1; 8],
+        cens: vec![0; 8],
+        obs_times,
+        observations,
+        ..Default::default()
+    }
+}
+
+/// The curvature is what lets a chain move when the data inform the effects unequally: in Ω's
+/// scale hardly any transition is accepted.
+#[test]
+fn the_curvature_scales_unequally_informed_effects() {
+    let model = parse_model_string(SHARP_MODEL).expect("parses");
+    let (s, p) = (sharp_subject(3), &model.default_params);
+    let target = target(&model, &s, p);
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let moves = |l: &DMatrix<f64>| {
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        (0..500).filter(|_| transition(&mut chain, l, &target, &mut rng)).count()
+    };
+    let (ours, prior) = (moves(&at.l), moves(&p.omega.chol));
+    assert!(ours > 250 && prior < 25, "of 500 transitions {ours} moved, in Ω's scale {prior}");
+}
+
+/// A model whose assay error is known and small: from the prior's mode the chains start hundreds
+/// of posterior standard deviations from the data and do not get there.
+#[test]
+fn a_known_precise_assay_does_not_strand_the_chains() {
+    let model = parse_model_string(SHARP_MODEL).expect("parses");
+    let fit = fit_hmc(&model, (0..24).map(sharp_subject).collect(), &[]);
+    // Uniform on ±0.5, ±0.35, ±0.8: variances 0.083, 0.041, 0.21.
+    for (d, want) in [(0, 0.083), (1, 0.041), (2, 0.21)] {
+        let got = fit.omega[(d, d)];
+        assert!((got / want - 1.0).abs() < 0.25, "Ω[{d}] {got}, data {want}");
+    }
+    assert!((fit.theta[0] / 0.2 - 1.0).abs() < 0.05, "CL {}", fit.theta[0]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(24));
+}
+
+const FREM_MODEL: &str = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  theta TV_WT(70.0, 1.0, 200.0) FIX
+  block_omega (ETA_CL, ETA_V, ETA_WT_FREM) = [0.09, 0.0, 0.05, 0.0, 0.0, 100.0]
+  sigma PROP ~ 0.04
+  sigma EPSCOV ~ 1e-6 FIX
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  frem_predictions = TV_WT/ETA_WT_FREM:100
+  frem_sigma = EPSCOV
+";
+
+/// A FREM model: the covariate η is known to 10⁻⁴ of its prior's sd. Scaled by Ω no chain moves,
+/// and the residual error takes up part of the spread between subjects.
+#[test]
+fn a_frem_fit_keeps_its_pk_variability() {
+    let model = parse_model_string(FREM_MODEL).expect("parses");
+    let n = 20;
+    let subjects: Vec<Subject> = (0..n)
+        .map(|i| {
+            let u = |a: usize| 2.0 * ((i * a % n) as f64 + 0.5) / n as f64 - 1.0;
+            let (cl, v) = (3.0 * (0.5 * u(3)).exp(), 20.0 * (0.35 * u(7)).exp());
+            let obs_times = vec![0.0, 1.0, 3.0, 6.0, 12.0, 24.0];
+            let mut observations: Vec<f64> = obs_times
+                .iter()
+                .enumerate()
+                .map(|(j, t): (usize, &f64)| {
+                    let eps = 0.03 * 1.4 * (2.4 * (i * 6 + j) as f64).sin();
+                    100.0 / v * (-cl / v * t).exp() * (1.0 + eps)
+                })
+                .collect();
+            observations[0] = 70.0 + 15.0 * u(3);
+            Subject {
+                id: i.to_string(),
+                doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+                obs_cmts: vec![1; 6],
+                cens: vec![0; 6],
+                fremtype: vec![100, 0, 0, 0, 0, 0],
+                obs_times,
+                observations,
+                ..Default::default()
+            }
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    assert!(fit.sigma[0] < 0.05, "the PK residual error is {}", fit.sigma[0]);
+    // Uniform on ±0.5 and ±0.35: variances 0.083 and 0.041.
+    for (d, want) in [(0, 0.083), (1, 0.041)] {
+        let got = fit.omega[(d, d)];
+        assert!((got / want - 1.0).abs() < 0.3, "Ω[{d}] {got}, data {want}");
+    }
+}
+
+/// `mstep_damping` does not reach the joint step of θ and η, and a fit that sets it says so.
+#[test]
+fn damping_that_does_not_reach_theta_is_named() {
+    let (model, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    for damping in [Some(0.03), None] {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_mstep_damping: damping,
+            saem_n_exploration: 5,
+            saem_n_convergence: 2,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        let named = warns(&fit, "`mstep_damping` damps only sigma");
+        assert_eq!(named, damping.is_some(), "{:?}", fit.warnings);
+    }
+}
+
+/// A θ without a random effect, through a fit: with the plain M-step it has hardly left its start
+/// at the end. A subject without observations takes part with its prior, and does not stop it.
+#[test]
+fn a_fit_reaches_a_theta_without_a_random_effect() {
+    let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let mut empty = population.subjects[0].clone();
+    empty.id = "dose only".into();
+    (empty.obs_times, empty.observations) = (vec![], vec![]);
+    (empty.obs_cmts, empty.cens) = (vec![], vec![]);
+    population.subjects.push(empty);
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    assert!((fit.theta[2] - 0.75).abs() < 0.03, "the exponent is {}", fit.theta[2]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(31));
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+fn warns(fit: &FitResult, text: &str) -> bool {
+    fit.warnings.iter().any(|w| w.contains(text))
+}
+
+/// One subject on the random walk (FREM rows with occasions) keeps its η in the joint step; the
+/// others still bring the θ to its value.
+#[test]
+fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("  sigma PROP", "  kappa KAPPA_V ~ 0.001\n  sigma PROP")
+        .replace("exp(ETA_V)", "exp(ETA_V + KAPPA_V)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut subjects = population.subjects;
+    for s in &mut subjects {
+        s.occasions = vec![1; 4];
+        s.dose_occasions = vec![1];
+    }
+    subjects[4].fremtype = vec![0, 0, 0, 1];
+    let fit = fit_hmc(&model, subjects, &["WT"]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(29));
+    assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
+    assert!(warns(&fit, "1 of 30 subjects have no gradient"), "{:?}", fit.warnings);
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+/// In a mixture every chain moves with the response of the class it was drawn into: clearances four
+/// times apart in the two classes, one exponent.
+#[test]
+fn a_mixture_reaches_a_theta_without_a_random_effect() {
+    use crate::estimation::saem_shift::tests::{exponent_fixture_with, exponent_mixture};
+    let (_, population) = exponent_fixture_with(|i| if i % 2 == 0 { 1.0 } else { 4.0 });
+    let text = exponent_mixture();
+    let model = parse_model_string(&text).expect("parses");
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    let value = |n: &str| fit.theta[fit.theta_names.iter().position(|t| t == n).expect(n)];
+    assert!((value("BWT") - 0.75).abs() < 0.05, "the exponent is {}", value("BWT"));
+    assert!((value("TVCL") / 3.0 - 1.0).abs() < 0.1, "class 1: {}", value("TVCL"));
+    assert!((value("TVCL2") / 12.0 - 1.0).abs() < 0.1, "class 2: {}", value("TVCL2"));
+}
+
+/// The same for an event endpoint, whose curvature is its own.
+#[test]
+#[cfg(feature = "survival")]
+fn an_event_model_brings_its_thetas_to_the_optimum() {
+    let read = |p: &str| std::fs::read_to_string(p).expect("reads");
+    let model = crate::parser::model_parser::parse_full_model(&read("examples/tte_gompertz.ferx"))
+        .expect("parses")
+        .model;
+    let subjects: Vec<Subject> = read("data/tte_gompertz.csv")
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let event_type = if f[2] == "1" { EventType::Exact } else { EventType::RightCensored };
+            let time = f[1].parse().expect("a time");
+            Subject {
+                id: f[0].into(),
+                obs_records: vec![ObsRecord::Event { time, event_type, entry_time: 0.0, cmt: 2 }],
+                ..Default::default()
+            }
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    // The best of ten long fits: 398.559 by importance sampling, at α 0.0020, γ 0.050.
+    assert!((fit.theta[1] / 0.05 - 1.0).abs() < 0.3, "γ {}", fit.theta[1]);
+    assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+/// One averaging iteration leaves some of 24 chains where they were, and the fit counts them; over
+/// a whole averaging phase every chain moves.
+#[test]
+fn chains_that_do_not_move_are_counted() {
+    let model = parse_model_string(SHARP_MODEL).expect("parses");
+    let population = Population {
+        subjects: (0..24).map(sharp_subject).collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    for (n, still) in [(1, true), (250, false)] {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_n_convergence: n,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        assert_eq!(
+            warns(&fit, "subjects did not move in the averaging"),
+            still,
+            "{n} iterations {:?} {:?}",
+            fit.warnings,
+            fit.omega
+        );
+    }
+}
+
+/// Where the joint step is not available the fit says which θ move the slow way.
+#[test]
+fn a_fit_without_the_joint_step_says_so() {
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("  DV ~ proportional(PROP)", "  log(DV) ~ additive(PROP)");
+    let model = parse_model_string(&text).expect("parses");
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    assert!(warns(&fit, "estimated parameter(s) [BWT]"), "{:?}", fit.warnings);
+}
+
+/// In the averaging phase a θ without a random effect moves by the Robbins–Monro step: its
+/// estimate varies between seeds by far less than one draw's.
+#[test]
+fn the_joint_step_averages() {
+    let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    // 40 % residual noise, a fixed pattern.
+    for (i, s) in population.subjects.iter_mut().enumerate() {
+        for (j, y) in s.observations.iter_mut().enumerate() {
+            *y *= 1.0 + 0.4 * (((i * 7 + j * 11) % 13) as f64 / 6.0 - 1.0);
+        }
+    }
+    let estimates: Vec<f64> = (1..=6)
+        .map(|seed| {
+            let options = FitOptions {
+                method: EstimationMethod::Saem,
+                saem_kernel: SaemKernel::Hmc,
+                saem_seed: Some(seed),
+                saem_n_exploration: 40,
+                saem_n_convergence: 200,
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            crate::fit(&model, &population, &model.default_params, &options).expect("fits").theta[2]
+        })
+        .collect();
+    let mean = estimates.iter().sum::<f64>() / 6.0;
+    let sd = (estimates.iter().map(|e| (e - mean).powi(2)).sum::<f64>() / 5.0).sqrt();
+    assert!(sd < 0.01, "sd over seeds {sd}: {estimates:?}");
+}
+
+/// The averaged score moves the same θ alone, so the two are refused together, by the check too.
+#[test]
+fn hmc_refuses_the_averaged_score() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        saem_mstep_solver: SaemMstepSolver::ScoreSa,
+        ..FitOptions::default()
+    };
+    let population = Population {
+        subjects: vec![subject(); 4],
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let e = crate::fit(&model, &population, &model.default_params, &options).unwrap_err();
+    assert!(e.to_string().contains("mstep_solver = score_sa"), "{e}");
+}
+
+/// A subject the engine has no curvature for keeps the random walk, and the fit says so: here
+/// two with FREM rows in a model with occasions.
+#[test]
+fn a_subject_without_a_curvature_keeps_the_random_walk() {
+    let model = parse_model_string(IOV_MODEL).expect("parses");
+    let subjects = (0..6)
+        .map(|i| {
+            let mut s = iov_subject();
+            s.id = format!("{i}");
+            if i < 2 {
+                s.fremtype = vec![0, 0, 0, 1];
+            }
+            s
+        })
+        .collect();
+    let fit = fit_hmc(&model, subjects, &[]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(4));
+    assert!(fit.warnings.iter().any(|w| w.contains("2 of 6 subjects have no gradient")));
+}
