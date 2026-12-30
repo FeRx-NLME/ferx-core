@@ -24,7 +24,7 @@ use std::path::Path;
 const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "src/api/run_spec.rs",
-        "load",
+        "merge",
         1,
         "internal only: `parse_full_model_source` has read the same `[data]` block just before",
     ),
