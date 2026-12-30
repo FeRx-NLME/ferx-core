@@ -1570,3 +1570,37 @@ impl EtaDensityInternal for EtaDensity {
 }
 
 impl sealed::Sealed for EtaDensity {}
+
+pub trait RunOptionsInternal: sealed::Sealed {
+    const KEYS: [&'static str; 8];
+    const ADAPTIVE_KEYS: [&'static str; 3];
+    const DEFAULT_SEED: u64;
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String>;
+    fn get(&self, key: &str) -> Option<String>;
+}
+
+impl RunOptionsInternal for RunOptions {
+    const KEYS: [&'static str; 8] = RunOptions::KEYS;
+    const ADAPTIVE_KEYS: [&'static str; 3] = RunOptions::ADAPTIVE_KEYS;
+    const DEFAULT_SEED: u64 = RunOptions::DEFAULT_SEED;
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.set(key, value)
+    }
+    fn get(&self, key: &str) -> Option<String> {
+        self.get(key)
+    }
+}
+
+impl sealed::Sealed for RunOptions {}
+
+pub trait ModelTextInternal: sealed::Sealed {
+    fn set_option(&mut self, block: &str, key: &str, value: &str) -> Result<(), String>;
+}
+
+impl ModelTextInternal for crate::edit::ModelText {
+    fn set_option(&mut self, block: &str, key: &str, value: &str) -> Result<(), String> {
+        self.set_option(block, key, value)
+    }
+}
+
+impl sealed::Sealed for crate::edit::ModelText {}

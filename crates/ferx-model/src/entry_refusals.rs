@@ -222,8 +222,8 @@ pub fn adaptive_options(message: impl Into<String>) -> EngineError {
 }
 
 /// `E_RUN_SPEC`: a run-spec file (`.ferxsim`, #948) that does not describe a run — no
-/// `[model]` block, a block that is also in the model file, one that belongs to the model
-/// file or is no block at all, one written twice, a line outside any block — or a run whose
+/// `[model]` block, a `[simulation]` or `[adaptive_dosing]` block that is also in the model
+/// file, one that belongs to the model file or is no block at all, one written twice, a line outside any block — or a run whose
 /// block or arguments do not fit the kind of simulation asked for.
 pub fn run_spec_diag(block: Option<&str>, message: impl Into<String>) -> Diagnostic {
     diag("E_RUN_SPEC", block, message.into())

@@ -13119,7 +13119,7 @@ pub struct RunOptions {
 
 impl RunOptions {
     /// Every key, in the order a resolved spec writes them.
-    pub const KEYS: [&'static str; 8] = [
+    pub(crate) const KEYS: [&'static str; 8] = [
         "seed",
         "n_sim",
         "n_reps",
@@ -13131,14 +13131,14 @@ impl RunOptions {
     ];
 
     /// The seed of a run that states none.
-    pub const DEFAULT_SEED: u64 = 42;
+    pub(crate) const DEFAULT_SEED: u64 = 42;
 
     /// The keys only an adaptive run reads.
-    pub const ADAPTIVE_KEYS: [&'static str; 3] = ["n_reps", "verify", "max_decisions"];
+    pub(crate) const ADAPTIVE_KEYS: [&'static str; 3] = ["n_reps", "verify", "max_decisions"];
 
     /// Set `key` from its text. The `ode_*` keys are read by `apply_fit_option`, so
     /// `[simulation]` and `[fit_options]` accept the same values.
-    pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         let count =
             || {
                 value.parse::<usize>().ok().filter(|n| *n >= 1).ok_or_else(|| {
@@ -13176,7 +13176,7 @@ impl RunOptions {
     }
 
     /// The text of `key`'s value, as [`set`](Self::set) reads it back; `None` when unstated.
-    pub fn get(&self, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
         match key {
             "seed" => self.seed.map(|v| v.to_string()),
             "n_sim" => self.n_sim.map(|v| v.to_string()),

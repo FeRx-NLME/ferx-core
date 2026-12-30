@@ -16,10 +16,10 @@ pub enum VerificationCheck {
 
 impl VerificationCheck {
     /// Every kind of row, as the documentation lists them.
-    pub const KINDS: [&'static str; 3] = ["spec_hash", "model_hash", "override:<key>"];
+    pub(crate) const KINDS: [&'static str; 3] = ["spec_hash", "model_hash", "override:<key>"];
 
     /// The kind of this row, one of [`KINDS`](Self::KINDS).
-    pub fn kind(&self) -> &'static str {
+    fn kind(&self) -> &'static str {
         match self {
             Self::SpecHash => Self::KINDS[0],
             Self::ModelHash => Self::KINDS[1],

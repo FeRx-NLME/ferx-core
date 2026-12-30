@@ -287,9 +287,6 @@ pub ferx_core::api::UnmatchedSubjects::Refuse
 pub ferx_core::api::VerificationCheck::ModelHash
 pub ferx_core::api::VerificationCheck::Override(alloc::string::String)
 pub ferx_core::api::VerificationCheck::SpecHash
-impl ferx_core::VerificationCheck
-pub const ferx_core::VerificationCheck::KINDS: [&'static str; 3]
-pub fn ferx_core::VerificationCheck::kind(&self) -> &'static str
 impl core::fmt::Display for ferx_core::VerificationCheck
 pub fn ferx_core::VerificationCheck::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum ferx_core::api::VpcCensoring
@@ -2083,9 +2080,6 @@ pub ferx_core::UnmatchedSubjects::Refuse
 pub ferx_core::VerificationCheck::ModelHash
 pub ferx_core::VerificationCheck::Override(alloc::string::String)
 pub ferx_core::VerificationCheck::SpecHash
-impl ferx_core::VerificationCheck
-pub const ferx_core::VerificationCheck::KINDS: [&'static str; 3]
-pub fn ferx_core::VerificationCheck::kind(&self) -> &'static str
 impl core::fmt::Display for ferx_core::VerificationCheck
 pub fn ferx_core::VerificationCheck::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum ferx_core::VpcCensoring

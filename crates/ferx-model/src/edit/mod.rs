@@ -198,7 +198,7 @@ impl ModelText {
     ///
     /// A key or value that would not read back as written: empty key, a line break, or a
     /// comment marker.
-    pub fn set_option(&mut self, block: &str, key: &str, value: &str) -> Result<(), String> {
+    pub(crate) fn set_option(&mut self, block: &str, key: &str, value: &str) -> Result<(), String> {
         apply::set_block_option(self, block, key, value)
     }
 

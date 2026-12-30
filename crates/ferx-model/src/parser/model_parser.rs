@@ -6835,7 +6835,26 @@ pub fn parse_full_model_with(
     // it up to its `]` first. A line that is still not `key = value` is an error,
     // never skipped: a skipped wrapped line once kept its subjects in the fit.
     if let Some(lines) = blocks.get("data_selection") {
-        apply_data_selection_block(lines, &mut fit_options)?;
+        for line in join_wrapped_subject_lists(lines)? {
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(format!(
+                    "[data_selection]: `{}` is not a `key = value` line — valid keys are \
+                     ignore, accept, ignore_subjects",
+                    line.trim()
+                ));
+            };
+            let (key, value) = (key.trim(), value.trim());
+            if key != "ignore" && key != "accept" && key != "ignore_subjects" {
+                return Err(format!(
+                    "[data_selection]: unknown key `{key}` — valid keys are \
+                     ignore, accept, ignore_subjects"
+                ));
+            }
+            match apply_fit_option(&mut fit_options, key, value) {
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     // The file's `bloq_method` is also the model's own (#1824): a caller that parses this file
@@ -15059,29 +15078,6 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
     }
     opts.user_set_keys.push(key.to_string());
     Ok(true)
-}
-
-/// Read the lines of a `[data_selection]` block into `opts`, where the read-time
-/// filtering code looks for them.
-pub fn apply_data_selection_block(lines: &[String], opts: &mut FitOptions) -> Result<(), String> {
-    for line in join_wrapped_subject_lists(lines)? {
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(format!(
-                "[data_selection]: `{}` is not a `key = value` line — valid keys are \
-                 ignore, accept, ignore_subjects",
-                line.trim()
-            ));
-        };
-        let (key, value) = (key.trim(), value.trim());
-        if key != "ignore" && key != "accept" && key != "ignore_subjects" {
-            return Err(format!(
-                "[data_selection]: unknown key `{key}` — valid keys are \
-                 ignore, accept, ignore_subjects"
-            ));
-        }
-        apply_fit_option(opts, key, value)?;
-    }
-    Ok(())
 }
 
 /// Join an `ignore_subjects = [` list wrapped over several `[data_selection]`
