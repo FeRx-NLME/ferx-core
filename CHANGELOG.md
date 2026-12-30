@@ -128,17 +128,20 @@ names the line.
 - **Every `[diffusion]` (SDE) fit:** the filter now corrects its state with each observation, so
   the OFV and estimates change (#1285).
 - **`optimizer = auto`** now picks L-BFGS instead of BOBYQA for time-to-event, binary, Markov,
-  mixture and `[diffusion]` models. The fit can end at a different OFV. The output names the
-  optimizer that ran (#2482, #3025, #2786).
-- **Fits that run BOBYQA** (`optimizer = bobyqa`, or `auto` with `gradient = fd`) continue from
-  their first stop with tighter tolerances. They can reach a lower OFV and take more evaluations
-  (#1782).
+  mixture and `[diffusion]` models (not `[diffusion]` with a correlated residual), and for other
+  models that had no exact gradient before, such as a per-CMT `obs_scale` or a `weibull()`
+  absorption with a lag. The fit can end at a different OFV. The output names the optimizer that
+  ran (#2482, #3025, #2786).
+- **Fits that run BOBYQA** (`optimizer = bobyqa`, or `auto` where it still picks BOBYQA, as with
+  `gradient = fd`) continue from their first stop with tighter tolerances. They can reach a lower
+  OFV and take more evaluations (#1782).
 - **Linear `[odes]` models** are solved exactly by default, so the OFV shifts slightly.
   `ode_method = rk45`, or a stiff method for a stiff model, integrates again (#852).
 - **Standard errors with `covariance_method = s` or `rsr`** now use NONMEM's `MATRIX=S` score
   (#2974).
-- **`EVID=2` and `MDV=1` rows** now start a subject's clock, keep their place in the file at a
-  shared `TIME`, and run under their own occasion, as in NONMEM (#1809, #1810, #1876).
+- **`EVID=2` rows, and `EVID=0` rows with `MDV=1`,** now start a subject's clock, keep their place
+  in the file at a shared `TIME`, and run under their own occasion, as in NONMEM (#1809, #1810,
+  #1876).
 - **`TIME` in `[individual_parameters]`** is the `TIME` as written, also after a reset that
   restarts it (#1969).
 
