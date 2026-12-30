@@ -1592,9 +1592,8 @@ fn test_imp_accepts_block_sigma_cross_endpoint() {
     assert!(result.ofv.is_finite(), "IMP block_sigma OFV must be finite");
 }
 
-// Regression: the SAEM final OFV (computed via `2·pop_nll` with
-// `interaction = true`) must include the block_sigma cross-endpoint
-// covariance. The interaction Laplace accumulator builds R diagonally, so
+// Regression: the SAEM final OFV (computed via `2·pop_nll`) must include the
+// block_sigma cross-endpoint covariance. The interaction Laplace accumulator builds R diagonally, so
 // before #557 SAEM silently dropped the correlation and reported the
 // diagonal OFV (~4 units low here) instead of the FOCE/NONMEM value. At
 // fully-fixed parameters both estimators evaluate the same conditional
@@ -1604,7 +1603,8 @@ fn test_saem_block_sigma_ofv_matches_foce() {
     use crate::parser::model_parser::parse_model_string;
 
     // Single-endpoint combined error with a fixed correlated $SIGMA block —
-    // the docs validation model (NONMEM FOCE OFV 18.7158, ferx FOCE 18.7158).
+    // the docs validation model, on other data (on the docs data NONMEM FOCE and
+    // ferx FOCE both give 18.7158).
     let model = parse_model_string(crate::test_models::ONE_CPT_IV_1)
         .expect("fixed-param block_sigma combined model parses");
 

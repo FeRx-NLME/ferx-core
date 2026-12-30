@@ -1414,9 +1414,9 @@ theta/sigma M-step objective. With `saem_ofv = focei`, its reported OFV (the
 FOCE-approximation `2·pop_nll`) follows the `interaction` flag
 exactly like FOCE/FOCEI: with interaction on (the default) it reports the dense
 **interaction** marginal — ferx SAEM OFV 18.7221, matching ferx FOCEI and NONMEM
-`METHOD=1 INTER` — and with `interaction = false` it reports the non-interaction
-marginal (18.7158, matching ferx FOCE). Previously SAEM always fell back to the
-non-interaction marginal for correlated models regardless of the flag; the
+`METHOD=1 INTER` — and with `FitOptions::interaction = false` (API only) it reports
+the non-interaction marginal (18.7158, matching ferx FOCE). Previously SAEM
+always fell back to the non-interaction marginal for correlated models regardless of the flag; the
 correlation itself was, and is, carried in both cases. As a marginal-likelihood
 sanity check, NONMEM's importance-sampling −2LL at these reference parameters
 (`METHOD=IMP EONLY=1`, 30 000 samples) is 18.68; dropping the off-diagonal
