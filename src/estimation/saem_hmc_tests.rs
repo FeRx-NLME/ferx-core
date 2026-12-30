@@ -1407,3 +1407,198 @@ fn a_subject_without_a_curvature_keeps_the_random_walk() {
     assert_eq!(fit.saem_n_subjects_hmc, Some(4));
     assert!(fit.warnings.iter().any(|w| w.contains("2 of 6 subjects have no gradient")));
 }
+
+/// One η-less subject's compartment-free model with arms nested in studies.
+const NESTED_MODEL: &str = r"
+[parameters]
+  theta TVE(10.0, 0.1, 100.0)
+  theta ET(2.0, 0.1, 100.0)
+  level STUDY by STUDY in ID
+  level ARM by ARM in STUDY
+  kappa K_ST ~ 0.09 at STUDY
+  kappa K_ARM ~ 0.16 at ARM
+  sigma ADD ~ 2.0
+
+[individual_parameters]
+  E = TVE * exp(K_ST + K_ARM)
+
+[structural_model]
+  y = E * TIME / (TIME + ET)
+
+[error_model]
+  DV ~ additive(ADD)
+";
+
+/// One study of two arms, and a second study of one: three distinct κ draws in the first, two in
+/// the second.
+fn nested_population() -> (CompiledModel, Population) {
+    let mut csv = String::from("ID,STUDY,ARM,TIME,DV\n");
+    for (id, study, arm, dv) in [
+        (1, 1, 1, [4.0, 11.5]),
+        (1, 1, 2, [2.1, 6.0]),
+        (2, 1, 1, [5.5, 13.0]),
+        (2, 1, 2, [3.0, 7.0]),
+        (2, 2, 1, [1.5, 5.0]),
+    ] {
+        for (t, dv) in [1.0, 8.0].into_iter().zip(dv) {
+            csv.push_str(&format!("{id},{study},{arm},{t},{dv}\n"));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("nested.csv");
+    std::fs::write(&path, csv).unwrap();
+    let (model, pop, _) = crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
+        NESTED_MODEL,
+        path.to_str().unwrap(),
+        usize::MAX,
+    );
+    (model, pop)
+}
+
+/// The chain's `z` holds one block per group of each level, the state one κ per cell.
+#[test]
+fn a_nested_chain_holds_one_block_per_group() {
+    use crate::estimation::saem_levels as levels;
+    let (model, pop) = nested_population();
+    let s = &pop.subjects[1];
+    // Cells: (study 1, arm 1), (1, 2), (2, 1); z: study 1, study 2, the three arms.
+    let z = [0.1, 0.2, 1.0, 2.0, 3.0];
+    let cells = [0.1, 1.0, 0.1, 2.0, 0.2, 3.0];
+    assert_eq!(&levels::stacked(&model, s, &z)[..], &cells);
+    let kappas: Vec<Vec<f64>> = cells.chunks(2).map(<[f64]>::to_vec).collect();
+    assert_eq!(levels::chain_z(&model, s, &[], &kappas), z);
+    let mut state = vec![vec![0.0; 2]; 3];
+    levels::set_state(&model, s, &z, &mut [], &mut state);
+    assert_eq!(state, kappas);
+    let at: Vec<_> = levels::kappa_blocks(&model, s, z.len()).iter().map(|b| b.1).collect();
+    assert_eq!(at, [0, 1, 2, 3, 4]);
+
+    // The second moment counts each group once: study 1's κ is read by two cells.
+    let states = [vec![vec![0.5, 1.0], vec![0.5, 2.0]], kappas];
+    let got =
+        crate::estimation::saem::kappa_second_moment(&model, &pop, &[vec![], vec![]], &states);
+    let study = (0.25 + 0.01 + 0.04) / 3.0;
+    let arm = (1.0 + 4.0 + 1.0 + 4.0 + 9.0) / 5.0;
+    assert!((got[(0, 0)] - study).abs() < 1e-14 && (got[(1, 1)] - arm).abs() < 1e-14, "{got}");
+    assert_eq!((got[(0, 1)], got[(1, 0)]), (0.0, 0.0));
+}
+
+/// On the compact axes the value is the objective of the cells, its gradient the differences',
+/// and the joint Jacobian the one by differences.
+#[test]
+fn a_nested_target_is_differentiated_over_its_groups() {
+    use crate::estimation::saem_levels as levels;
+    let (model, pop) = nested_population();
+    let (s, p) = (&pop.subjects[1], &model.default_params);
+    let target = target(&model, s, p);
+    let z = vec![0.2, -0.1, 0.3, -0.2, 0.15];
+    let at = target.nll_gradient(&z, None).expect("served");
+    let cells = levels::stacked(&model, s, &z).into_owned();
+    let kappas: Vec<Vec<f64>> = cells.chunks(2).map(<[f64]>::to_vec).collect();
+    let nll = crate::stats::likelihood::individual_nll_iov(
+        &model,
+        s,
+        &p.theta,
+        &[],
+        &kappas,
+        &p.omega,
+        p.omega_iov.as_ref(),
+        &p.sigma.values,
+    );
+    assert!(nll.is_finite() && nll < 1e6);
+    assert!((at.nll - nll).abs() < 1e-10, "{} and {nll}", at.nll);
+    assert!((target.nll(&z) - nll).abs() < 1e-10);
+    let h = 1e-6;
+    let moved = |i: usize, d: f64| {
+        let mut x = z.clone();
+        x[i] += d;
+        x
+    };
+    for i in 0..z.len() {
+        let fd = (target.nll(&moved(i, h)) - target.nll(&moved(i, -h))) / (2.0 * h);
+        assert!((at.gradient[i] - fd).abs() < 1e-6, "∂/∂z{i}: {} by FD {fd}", at.gradient[i]);
+    }
+    let (rows, jac) =
+        crate::sens::ode_provider::adjoint::joint_jacobian(&model, s, &p.theta, &cells, &[0, 1])
+            .expect("one forward");
+    let f = |z: &[f64], theta: &[f64]| {
+        crate::sens::ode_provider::adjoint::exact_obs_grads_in(
+            &model,
+            s,
+            None,
+            theta,
+            None,
+            &levels::stacked(&model, s, z),
+        )
+        .expect("served")
+        .iter()
+        .map(|o| o.f)
+        .collect::<Vec<_>>()
+    };
+    let w = z.len() + 2;
+    assert_eq!(jac.len(), rows.len() * w);
+    for c in 0..w {
+        let at = |d: f64| match c.checked_sub(z.len()) {
+            None => f(&moved(c, d), &p.theta),
+            Some(t) => {
+                let mut theta = p.theta.clone();
+                theta[t] += d;
+                f(&z, &theta)
+            }
+        };
+        for (j, (up, down)) in at(h).iter().zip(at(-h)).enumerate() {
+            let fd = (up - down) / (2.0 * h);
+            assert!((jac[j * w + c] - fd).abs() < 1e-5, "row {j}, column {c}: {fd}");
+        }
+    }
+}
+
+/// One hmc transition, and the random walk's group step, leave a nested subject's posterior as it
+/// is: moments against quadrature over the study's κ and its two arms'.
+#[test]
+fn both_kernels_sample_a_nested_posterior() {
+    use crate::estimation::saem_levels as levels;
+    let (model, pop) = nested_population();
+    let (s, p) = (&pop.subjects[0], &model.default_params);
+    let target = target(&model, s, p);
+    let (mean, cov) = grid_moments(3, &[0.3, 0.4, 0.4], &mut |z| target.nll(z));
+    let at = Posterior::at(&model, s, p, None, None, &FitOptions::default()).expect("served");
+    assert_eq!(at.mode.len(), 3);
+    let mut rng = StdRng::seed_from_u64(1082);
+    let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+    let draws: Vec<Vec<f64>> = (0..40_000)
+        .map(|_| {
+            assert!(transition(&mut chain, &at.l, &target, &mut rng).is_some());
+            chain.z.clone()
+        })
+        .collect();
+    assert_moments("hmc", &draws, &mean, &cov);
+
+    let mut kappas = vec![vec![0.0; 2]; 2];
+    let mut nll = target.nll(&[0.0; 3]);
+    let mut pk = crate::pk::EventPkParams::default();
+    let iov = p.omega_iov.as_ref().expect("has one");
+    let draws: Vec<Vec<f64>> = (0..200_000)
+        .map(|_| {
+            let (_, n, new) = crate::estimation::saem::mh_kappa_steps(
+                &mut kappas,
+                nll,
+                s,
+                &model,
+                &p.theta,
+                &[],
+                &p.omega,
+                iov,
+                &p.sigma.values,
+                1.0,
+                &mut rng,
+                None,
+                &mut pk,
+            );
+            assert_eq!(n, 3, "a proposal per group, not per cell");
+            nll = new;
+            levels::chain_z(&model, s, &[], &kappas)
+        })
+        .collect();
+    assert_moments("rw", &draws, &mean, &cov);
+}

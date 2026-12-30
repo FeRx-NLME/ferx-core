@@ -43,6 +43,7 @@
 
 use crate::estimation::inner_optimizer::{self as inner, Keep, Solve};
 use crate::estimation::saem_imh::{gn_map_refine, IMH_GN_MAX_STEPS};
+use crate::estimation::saem_levels as levels;
 use crate::pk::event_driven::EventSchedule;
 use crate::pk::EventPkParams;
 use crate::stats::eta_density::{self, EtaDensity};
@@ -57,8 +58,10 @@ use ferx_model::internal::CompiledModelInternal as _;
 use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::{Rng, RngExt};
+use std::borrow::Cow;
 
-/// `N(mode, L·Lᵀ)`, the Laplace approximation of one subject's conditional of `z = [η, κ₁..κ_K]`.
+/// `N(mode, L·Lᵀ)`, the Laplace approximation of one subject's conditional of the chain's `z`
+/// ([`levels`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Posterior {
     pub(crate) mode: Vec<f64>,
@@ -78,15 +81,17 @@ impl Posterior {
         let curvature = |z: &[f64]| {
             if subject.observations.is_empty() && subject.obs_records.is_empty() {
                 // Nothing observed: the posterior is the prior.
-                return Some(prior_precision(model, params, z.len()));
+                return Some(prior_precision(model, params, subject, z.len()));
             }
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, z)
-                .filter(|h| h.nrows() == z.len())
+            let n = z.len();
+            let z = levels::stacked(model, subject, z);
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &z)
+                .filter(|h| h.nrows() == n)
         };
         let followed = warm.and_then(|warm| {
             let target = Target::at(model, subject, params, schedule, false);
             let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
-            let prior = prior_precision(model, params, warm.len());
+            let prior = prior_precision(model, params, subject, warm.len());
             gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)
         });
         let (mode, h) = match followed {
@@ -97,7 +102,8 @@ impl Posterior {
                 let ebe = match warm {
                     // Further than Gauss–Newton follows: the parameters jumped.
                     Some(_) => inner::find_ebe_cached(
-                        model, subject, params, iterations, tol, warm, None, 0, schedule,
+                        model, subject, params, iterations, tol,
+                        warm.map(|z| levels::stacked(model, subject, z)).as_deref(), None, 0, schedule,
                         inner::InnerSolvePolicy { init_is_warm: true, ..Default::default() },
                     ),
                     None => inner::find_ebe_for_stage(
@@ -107,6 +113,7 @@ impl Posterior {
                 };
                 let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
                 let mode: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
+                let mode = levels::compact(model, subject, mode);
                 if ebe.hard_reject || !mode.iter().all(|v| v.is_finite()) {
                     return None;
                 }
@@ -124,16 +131,17 @@ impl Posterior {
     }
 }
 
-/// The precision of the prior of `z = [η, κ₁..κ_K]`, `n` long.
+/// The precision of the prior of the chain's `z`, `n` long.
 pub(crate) fn prior_precision(
-    model: &CompiledModel, params: &ModelParameters, n: usize,
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, n: usize,
 ) -> DMatrix<f64> {
-    let (n_eta, n_kappa) = (model.n_eta, model.n_kappa.max(1));
+    let n_eta = model.n_eta;
     let mut inv = DMatrix::zeros(n, n);
     inv.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.inv);
-    for at in (n_eta..n).step_by(n_kappa) {
+    for (ks, at) in levels::kappa_blocks(model, subject, n) {
         let iov = params.omega_iov.as_ref().expect("occasion effects have an Ω");
-        inv.view_mut((at, at), (n_kappa, n_kappa)).copy_from(&iov.inv);
+        let block = levels::block_prior(iov, &ks);
+        inv.view_mut((at, at), (ks.len(), ks.len())).copy_from(&*block.inv);
     }
     inv
 }
@@ -210,6 +218,7 @@ impl<'a> Target<'a> {
 
     pub(crate) fn nll(&self, z: &[f64]) -> f64 {
         let Self { model, subject, theta, omega, omega_iov, sigma, schedule, .. } = *self;
+        let z = levels::stacked(model, self.subject, z);
         let (eta, kappas) = z.split_at(model.n_eta);
         let mut pk = EventPkParams::default();
         match omega_iov {
@@ -288,12 +297,8 @@ impl<'a> Target<'a> {
         match omega_iov {
             Some(iov) => {
                 let layout = StackedLayout::sens_of_cached(model, subject)?;
-                // Nested levels share occasion effects: their axes are not `z`'s.
-                if layout.nested().is_some() {
-                    return None;
-                }
                 inner::analytic_eta_nll_value_gradient_iov_frozen(
-                    model, subject, &layout, theta, z, omega, iov, sigma, mult.as_deref(), None,
+                    model, subject, &layout, theta, &levels::stacked(model, subject, z), omega, iov, sigma, mult.as_deref(), None,
                     &mut rows, model.residual_cov_theta(theta), Some(&mut extras),
                 )
             }
@@ -316,24 +321,35 @@ impl<'a> Target<'a> {
 
     /// `−log p(z)` and its gradient.
     pub(crate) fn prior(&self, z: &[f64]) -> (f64, Vec<f64>) {
-        let (n_eta, n_kappa) = (self.model.n_eta, self.model.n_kappa.max(1));
+        let n_eta = self.model.n_eta;
         let (mut value, mut gradient) = (0.0, vec![0.0; z.len()]);
-        let mut block = |at: std::ops::Range<usize>, o: &OmegaMatrix, densities: &[EtaDensity]| {
+        let mut block = |at: std::ops::Range<usize>,
+                         inv: &DMatrix<f64>,
+                         log_det: f64,
+                         densities: &[EtaDensity]| {
             let (x, g) = (&z[at.clone()], &mut gradient[at]);
             for (r, g) in g.iter_mut().enumerate() {
-                *g = x.iter().enumerate().map(|(c, x)| o.inv[(r, c)] * x).sum();
+                *g = x.iter().enumerate().map(|(c, x)| inv[(r, c)] * x).sum();
                 value += 0.5 * *g * x[r];
             }
-            value += 0.5 * o.log_det;
+            value += 0.5 * log_det;
             if !densities.is_empty() {
-                value += 0.5 * eta_density::correction(densities, x, &o.inv, self.theta);
-                eta_density::add_half_grad(densities, x, &o.inv, self.theta, g);
+                value += 0.5 * eta_density::correction(densities, x, inv, self.theta);
+                eta_density::add_half_grad(densities, x, inv, self.theta, g);
             }
         };
-        block(0..n_eta, self.omega, &self.model.eta_densities);
+        block(0..n_eta, &self.omega.inv, self.omega.log_det, &self.model.eta_densities);
         if let Some(iov) = self.omega_iov {
-            for at in (n_eta..z.len()).step_by(n_kappa) {
-                block(at..at + n_kappa, iov, &self.model.kappa_densities);
+            for (ks, at) in levels::kappa_blocks(self.model, self.subject, z.len()) {
+                let p = levels::block_prior(iov, &ks);
+                let densities = if ks.len() == self.model.n_kappa {
+                    Cow::Borrowed(&self.model.kappa_densities[..])
+                } else {
+                    // A density group lives wholly at one level.
+                    let mut all = eta_density::layout_groups(self.model, &[(ks.clone(), 0)]);
+                    Cow::Owned(all.split_off(self.model.eta_densities.len()))
+                };
+                block(at..at + ks.len(), &p.inv, p.log_det, &densities);
             }
         }
         (value, gradient)

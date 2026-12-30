@@ -565,7 +565,8 @@ pub(crate) fn eta_jacobian_and_preds(
         model, subject, None, theta, sigma, eta,
     )?;
     let (grads, var) = rows.split_at(rows.len().min(subject.observations.len()));
-    let n_eta = eta.len();
+    // Under nested levels the columns are the distinct effects, fewer than `eta` holds.
+    let n_eta = grads.first().map_or(eta.len(), |g| g.df_deta.len());
     let f: Vec<f64> = grads.iter().map(|o| o.f).collect();
     let p: Vec<f64> = var.iter().map(|o| o.f).collect();
     let h = DMatrix::from_row_iterator(

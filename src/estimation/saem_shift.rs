@@ -13,6 +13,7 @@
 use crate::estimation::inner_optimizer::Solve;
 use crate::estimation::saem_hmc::{prior_precision, Posterior, Target};
 use crate::estimation::saem_imh::eta_jacobian_and_preds;
+use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::sens::ode_provider::adjoint::{
@@ -42,6 +43,8 @@ impl Response {
         chain: &[f64],
     ) -> Option<(DMatrix<f64>, Vec<f64>)> {
         let (ne, nk, nt) = (eta.len(), cols.len(), theta.len());
+        // The engine reads one κ per cell and differentiates over `z`'s axes.
+        let eta = &*levels::stacked(model, subject, eta);
         if subject.observations.is_empty() {
             // No prediction rows: event records, whose curvature is exact, or nothing at all.
             return Some((DMatrix::zeros(0, ne + nk), Vec::new()));
@@ -94,7 +97,7 @@ impl Response {
         // One curvature over (η, κ): κ has no prior, so its block of Ω⁻¹ is zero.
         let mut wide: OmegaMatrix = params.omega.clone();
         wide.inv = DMatrix::zeros(ne + nk, ne + nk);
-        wide.inv.view_mut((0, 0), (ne, ne)).copy_from(&prior_precision(model, params, ne));
+        wide.inv.view_mut((0, 0), (ne, ne)).copy_from(&prior_precision(model, params, subject, ne));
         let mut at = eta.to_vec();
         at.resize(ne + nk, 0.0);
         let mut c = conditional_eta_precision(
@@ -272,7 +275,8 @@ impl ShiftStep<'_> {
                 Some(at) => at.solve.d_theta.clone(),
                 None => {
                     let sigma = &this.params.sigma.values;
-                    fixed_eta_data_score(model, target.subject, theta, sigma, &etas[i])?.1
+                    let z = levels::stacked(model, target.subject, &etas[i]);
+                    fixed_eta_data_score(model, target.subject, theta, sigma, &z)?.1
                 }
             };
             let mut s = DVector::from_fn(nk, |c, _| chain[c] * of_theta[cols[c]]);
