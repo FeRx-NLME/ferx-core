@@ -208,8 +208,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// - exactly **one recurrent stream per subject** — multiple RTTE CMTs, or an RTTE
 ///   cause mixed with a competing single-event TTE cause, are rejected (they would need
 ///   a shared-horizon multi-stream draw);
-/// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
-///   mid-stream.
+/// - an **EVID=3/4 reset that restarts `TIME`** is rejected: it starts a new risk window, and one
+///   stream is drawn per subject. Any other reset leaves the hazard alone (#3801).
 ///
 /// On a **single-event** endpoint a subject may have one record per CMT (#3797).
 ///
@@ -222,8 +222,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 /// sampling:
 /// - a **finite, positive horizon** is required — a drug-driven hazard can vanish
 ///   and never fire, so there is no implicit observation window to censor at;
-/// - **EVID-3/4 resets** and **left truncation** (`entry_time > 0`) on an ODE-TTE
-///   subject are unsupported (a full reset would zero the hazard accumulator
+/// - an **EVID=3/4 reset that restarts `TIME`** and **left truncation** (`entry_time > 0`) on an
+///   ODE-TTE subject are unsupported (such a reset starts the hazard accumulator again
 ///   mid-flight; there is no conditional sampling past entry for a drug-driven hazard).
 ///
 /// A genuinely divergent model (a diverged `[odes]` state, a negative / non-finite
@@ -259,9 +259,9 @@ pub(crate) fn validate_tte_simulatable(
     // An interval across a restart of `TIME` is no interval: its two ends, and its `TENTRY` with
     // the left one, are on two clocks. It is refused as in `fit()` (#3803).
     let one_record_per_subject = || {
-        use crate::model_checks::{restart_inside_interval, single_event_records};
+        use crate::model_checks::{restart_inside_record, single_event_records};
         for (subject, cmt, spans) in single_event_records(model, population) {
-            if let Some(what) = restart_inside_interval(subject, cmt) {
+            if let Some(what) = restart_inside_record(subject, cmt, false) {
                 return Err(tte_not_simulatable(format!(
                     "Subject '{}': single-event endpoint CMT={cmt} has {what}",
                     subject.id
@@ -360,11 +360,11 @@ pub(crate) fn validate_tte_simulatable(
                     subject.id
                 )));
             }
-            if !subject.reset_times.is_empty() {
+            if !subject.restart_times.is_empty() {
                 return Err(tte_not_simulatable(format!(
-                    "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-                     hazard clock mid-stream); subject \
-                     '{}' has resets",
+                    "RTTE simulation does not support an EVID=3/4 reset that restarts TIME (it \
+                     starts a new risk window, and one stream is drawn per subject); subject \
+                     '{}' has one",
                     subject.id
                 )));
             }
@@ -409,10 +409,10 @@ pub(crate) fn validate_tte_simulatable(
         {
             continue;
         }
-        if !subject.reset_times.is_empty() {
+        if !subject.restart_times.is_empty() {
             return Err(tte_not_simulatable(format!(
-                "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full reset \
-                 zeros the cumulative hazard mid-flight); subject '{}' has resets",
+                "ODE-accumulated TTE simulation does not support an EVID=3/4 reset that restarts \
+                 TIME (it starts the cumulative hazard again); subject '{}' has one",
                 subject.id
             )));
         }

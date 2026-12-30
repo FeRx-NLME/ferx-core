@@ -370,8 +370,8 @@ mod npde_tte_fit {
 
     /// A reference simulation the simulator refuses is the same single warning, quoting
     /// the simulator's own message, with no claim that the model kind is unsupported
-    /// (review r1 #5). The fit accepts an `EVID` 3 reset on a subject of a drug-driven
-    /// hazard; the event-time simulator does not.
+    /// (review r1 #5). The fit accepts an `EVID` 3 reset that restarts `TIME` on a
+    /// subject of a drug-driven hazard; the event-time simulator does not.
     ///
     /// Dies on: a simulator `Err` propagated out of the fit; its message replaced by a
     /// refusal's.
@@ -409,6 +409,7 @@ mod npde_tte_fit {
             subjects,
         };
         pop.subjects[3].reset_times = vec![7.0];
+        pop.subjects[3].restart_times = vec![7.0];
         let result = fit(&model, &pop, &model.default_params, &options(200)).expect("fit");
         assert!(tte_scores(&result).iter().flatten().all(|v| v.is_nan()));
         let warnings = skipped(&result);
@@ -416,8 +417,8 @@ mod npde_tte_fit {
         assert_eq!(
             *warnings[0],
             format!(
-                "{SKIPPED}ODE-accumulated TTE simulation does not support EVID=3/4 resets (a \
-                 full reset zeros the cumulative hazard mid-flight); subject '4' has resets"
+                "{SKIPPED}ODE-accumulated TTE simulation does not support an EVID=3/4 reset \
+                 that restarts TIME (it starts the cumulative hazard again); subject '4' has one"
             )
         );
         assert!(!warnings[0].contains("not supported yet"));

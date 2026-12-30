@@ -292,6 +292,7 @@ fn tte_simulation_refusals_carry_their_codes() {
     };
     let with_reset = |mut s: Subject| {
         s.reset_times = vec![5.0];
+        s.restart_times = vec![5.0];
         s.reset_covariates = vec![Default::default()];
         s.reset_occasions = vec![1];
         s
@@ -350,13 +351,12 @@ fn tte_simulation_refusals_carry_their_codes() {
              single-event TTE cause on subject '4'; simulate them separately",
         ),
         row(
-            "RTTE with a reset",
+            "RTTE with a restart of TIME",
             sim(&rtte, one(with_reset(tte_subject(vec![event(2, 0.0)]))), Some(20.0)),
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
-            "RTTE simulation does not support EVID=3/4 resets (a reset would disturb the \
-             hazard clock mid-stream); \
-             subject '4' has resets",
+            "RTTE simulation does not support an EVID=3/4 reset that restarts TIME (it starts a \
+             new risk window, and one stream is drawn per subject); subject '4' has one",
         ),
         row(
             "ODE-accumulated TTE without a horizon",
@@ -369,12 +369,12 @@ fn tte_simulation_refusals_carry_their_codes() {
              implicit observation window.",
         ),
         row(
-            "ODE-accumulated TTE with a reset",
+            "ODE-accumulated TTE with a restart of TIME",
             sim(&ode_tte, one(with_reset(tte_subject(vec![event(3, 0.0)]))), Some(20.0)),
             "E_TTE_NOT_SIMULATABLE",
             Some("event_model"),
-            "ODE-accumulated TTE simulation does not support EVID=3/4 resets (a full \
-             reset zeros the cumulative hazard mid-flight); subject '4' has resets",
+            "ODE-accumulated TTE simulation does not support an EVID=3/4 reset that restarts \
+             TIME (it starts the cumulative hazard again); subject '4' has one",
         ),
         row(
             "ODE-accumulated TTE, left truncated",

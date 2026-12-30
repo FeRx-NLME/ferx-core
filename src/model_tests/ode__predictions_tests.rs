@@ -10255,65 +10255,97 @@ fn a_joint_linear_model_takes_the_exact_ss_solve() {
     );
 }
 
-/// A reset **is** a reset: `EVID=3` zeroes the accumulator like every other state, and an
-/// `EVID=4` row (reset + dose at the same time) does too, because the reset runs first and
-/// the SS equilibration then preserves what it finds — which is zero.
+/// `H` carries through an `EVID=3` reset, and through an `EVID=4` row with an `SS=1` dose (reset,
+/// then equilibration): the reset empties the compartments, not the hazard accumulator, since the
+/// subject stays at risk (#3801). Only a reset that restarts `TIME` starts `H` at 0 again.
 ///
-/// This pins the boundary of #1210's rule from the other side. "Preserve across an SS dose"
-/// and "zero on a reset" are two different statements about the same row, and the second is
-/// unchanged by the fix: before it, `EVID=3` already zeroed and `EVID=4` read `12.0` (the
-/// run-in, not the pre-reset hazard). Both now read `0`, so a later decision to change reset
-/// semantics for the hazard shows up here as a deliberate diff rather than as drift.
+/// On every value engine that applies a reset: the dense walk, the static and the event-driven
+/// walk, the adaptive driver on its constant and per-event paths, and its frozen replay. Each
+/// calls `reset_state` itself, so each is asserted by name. The accumulator is the observed
+/// compartment, so a prediction is `H`.
 #[cfg(feature = "survival")]
 #[test]
-fn a_reset_zeroes_the_accumulator_with_or_without_an_ss_dose_on_the_row() {
-    let ode = one_cpt_const_chz_spec();
+fn a_reset_keeps_the_accumulator_unless_it_restarts_time() {
+    let ode = OdeSpec { readout: crate::ode::OdeReadout::ObsCmt(1), ..one_cpt_const_chz_spec() };
     let pk = pk_one(1.0, 10.0);
     let times = [4.0, 5.9, 6.0, 12.0];
+    let decisions = [0.0, 12.0];
+    let bolus = |t: f64, ss: bool| DoseEvent::new(t, 100.0, 1, 0.0, ss, SS_CHZ_II);
 
     for (label, doses) in [
-        ("EVID=3 reset@6", vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, SS_CHZ_II)]),
-        (
-            "EVID=4 reset+SS@6",
-            vec![
-                DoseEvent::new(0.0, 100.0, 1, 0.0, true, SS_CHZ_II),
-                DoseEvent::new(6.0, 100.0, 1, 0.0, true, SS_CHZ_II),
-            ],
-        ),
+        ("EVID=3 reset@6", vec![bolus(0.0, false)]),
+        ("EVID=4 reset+dose@6", vec![bolus(0.0, false), bolus(6.0, false)]),
+        ("EVID=4 reset+SS@6", vec![bolus(0.0, true), bolus(6.0, true)]),
     ] {
-        let mut subject = make_subject(doses, vec![]);
-        subject.reset_times = vec![6.0];
-        subject.reset_covariates = vec![HashMap::new()];
-        let got = chz_at(&ode, &pk, &subject, &times);
-
-        // The hazard must be live going into the reset, or "zero" and "preserve" agree at
-        // t = 6 and the test cannot tell them apart.
-        assert!(
-            got[1] > 0.1,
-            "{label}: pre-reset hazard must be materially non-zero; H(5.9) = {}",
-            got[1]
-        );
-        for (&h, &t) in got.iter().zip(&times) {
-            assert!(h.is_finite(), "{label}: H({t}) = {h} is not finite");
+        for restart in [false, true] {
+            let mut subject = make_subject(doses.clone(), times.to_vec());
+            subject.reset_times = vec![6.0];
+            subject.reset_covariates = vec![HashMap::new()];
+            if restart {
+                subject.restart_times = vec![6.0];
+            }
+            let event_pk = crate::pk::EventPkParams {
+                dose: vec![pk; doses.len()],
+                obs: vec![pk; times.len()],
+                pk_only: Vec::new(),
+                reset: vec![pk],
+            };
+            let adaptive = ode_predictions_adaptive(
+                &ode,
+                &pk.values,
+                &[],
+                &[],
+                &subject,
+                &decisions,
+                &[],
+                &mut |_| vec![],
+                10,
+                None,
+            )
+            .expect("driver runs");
+            let engines = [
+                ("dense", chz_at(&ode, &pk, &subject, &times)),
+                ("static", ode_predictions(&ode, &pk.values, &[], &[], &subject)),
+                (
+                    "event-driven",
+                    ode_predictions_event_driven(
+                        &ode,
+                        &subject,
+                        &[],
+                        &[],
+                        &event_pk.dose,
+                        &event_pk.obs,
+                        &[],
+                        &event_pk.reset,
+                    ),
+                ),
+                ("adaptive", adaptive.predictions),
+                (
+                    "frozen replay",
+                    adaptive_frozen_replay_tv(
+                        &ode,
+                        &pk.values,
+                        &event_pk,
+                        None,
+                        None,
+                        &[],
+                        &[],
+                        &subject,
+                        &vec![1.0; doses.len()],
+                        &decisions,
+                    ),
+                ),
+            ];
+            for (engine, got) in engines {
+                assert_eq!(got.len(), times.len(), "{label} {engine}");
+                for (&h, &t) in got.iter().zip(&times) {
+                    let at_risk = if restart && t >= 6.0 { t - 6.0 } else { t };
+                    let err = (h - SS_CHZ_H0 * at_risk).abs();
+                    // A NaN `H` fails the bound too.
+                    assert!(err < 1e-9, "{label} {engine}, restart {restart}: H({t}) = {h}");
+                }
+            }
         }
-        // Before the reset the clock reads record time; after it, time since the reset.
-        assert!(
-            (got[0] - SS_CHZ_H0 * 4.0).abs() < 1e-9,
-            "{label}: H(4) = {}, expected {}",
-            got[0],
-            SS_CHZ_H0 * 4.0
-        );
-        assert!(
-            got[2].abs() < 1e-9,
-            "{label}: the reset did not zero the accumulator; H(6) = {}",
-            got[2]
-        );
-        assert!(
-            (got[3] - SS_CHZ_H0 * 6.0).abs() < 1e-9,
-            "{label}: H(12) = {}, expected {} (6 h after the reset)",
-            got[3],
-            SS_CHZ_H0 * 6.0
-        );
     }
 }
 

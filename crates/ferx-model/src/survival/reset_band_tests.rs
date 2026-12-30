@@ -300,22 +300,37 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 }
 
 /// T3: the static dual walk's exact η-gradient and θ-score match Richardson differences of the
-/// production objective, `η = 0.1`, and its value matches the closed form (the reset zeroes the
-/// cumulative hazard), so a walk that loses or misplaces a dose dies on the value, not only on
-/// parity:
+/// production objective, `η = 0.1`, and its value matches the closed form, so a walk that loses
+/// or misplaces a dose dies on the value, not only on parity:
 ///
 /// - G2 and G5 at `t = 20`, the event moved to `t + 1` so the objective reads the post-dose
-///   state: `−ln h(t+1) + ∫_t^{t+1} h`.
+///   state: `−ln h(t+1) + ∫_t^{t+1} h`, plus the `H(t)` before the reset, which carries through
+///   it (#3801). When the reset restarts `TIME` it does not (the `restart` arm).
 /// - G1 at `t = 6` (record and reset at `t⁻`, dose at `t`): A's record lookup in `integrate_g`'s
 ///   dedup, on the dual type. The event reads the reset, `h = H0` for every η, so the objective
-///   is `−ln H0` and its η-gradient is 0 (asserted, not live); the θ-score is live in `H0`
-///   (`−1/H0`), and its `BETA` component is 0 only if the dose is not seen.
+///   is `−ln H0` plus the carried `H(t)`; in the restart arm its η-gradient is 0 (asserted, not
+///   live), the θ-score is live in `H0` (`−1/H0`), and its `BETA` component is 0 only if the
+///   dose is not seen.
+///
+/// Both dual walks: the static one, and the event-driven one on the `TIME`-reading twin.
 #[test]
 fn the_dual_walk_is_exact_across_a_reset_band() {
-    let model = crate::parser::model_parser::parse_model_string(MODEL).unwrap();
+    for (src, static_walk) in [(MODEL.to_string(), true), (twin_model(), false)] {
+        for restart in [false, true] {
+            dual_walk_across_a_reset_band(&src, static_walk, restart);
+        }
+    }
+}
+
+fn dual_walk_across_a_reset_band(src: &str, static_walk: bool, restart: bool) {
+    let model = crate::parser::model_parser::parse_model_string(src).unwrap();
     let theta = model.default_params.theta.clone();
     let eta = [0.1];
     let mut rows = Vec::new();
+    let carried = |t: f64| match restart {
+        true => 0.0,
+        false => simpson(|x| h_closed(1.0, x, eta[0]), 0.0, t, 20_000),
+    };
     let t = 20.0;
     let base = load(&model, &tie_csv(t));
     for (name, doses, n) in [("G2", vec![t + 1e-13], 1.0), ("G5", vec![t + 1e-13, t + 5e-13], 2.0)]
@@ -327,16 +342,20 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
             }
         }
         let h = |x: f64| h_closed(n, x, eta[0]);
-        rows.push((name, s, -h(1.0).ln() + simpson(h, 0.0, 1.0, 2000), true));
+        rows.push((name, s, -h(1.0).ln() + simpson(h, 0.0, 1.0, 2000) + carried(t), true));
     }
     let t6 = 6.0f64;
     let tm = t6.next_down();
     let g1 = geometry(&load(&model, &tie_csv(t6)), Some(tm), tm, &[t6]);
-    rows.push(("G1 t=6", g1, -(0.05f64.ln()), false));
+    rows.push(("G1 t=6", g1, -(0.05f64.ln()) + carried(t6), !restart));
     let mut worst_v = 0.0f64;
     let mut worst_g = 0.0f64;
-    for (name, s, want, eta_live) in rows {
-        assert!(crate::sens::ode_provider::adjoint::static_hazard_walk(&model, &s));
+    for (name, mut s, want, eta_live) in rows {
+        if restart {
+            s.restart_times = s.reset_times.clone();
+        }
+        let walk = crate::sens::ode_provider::adjoint::static_hazard_walk(&model, &s);
+        assert_eq!(walk, static_walk, "{name}");
         let nll = |th: &[f64], e: &[f64]| {
             let mut acc = 0.0;
             crate::stats::likelihood::accumulate_non_gaussian_nll(
@@ -391,13 +410,13 @@ fn the_dual_walk_is_exact_across_a_reset_band() {
     assert!(worst_g < 1e-10, "gradient {worst_g:.2e}");
 }
 
-/// T4: the threshold walk behind `simulate()`'s event times, on G5 at `t = 6`. `simulate()`
-/// refuses an ODE-TTE subject with resets today (`validate_tte_simulatable`), so this guards the
-/// walk for when that refusal lifts; no user reaches it yet. The reset zeroes
-/// the cumulative hazard, then two doses, so with the threshold at the closed-form
-/// `∫_t^{t+3} h` (above the pre-reset `H(t)`, so the walk cannot cross earlier) it crosses at
-/// `t + 3`. Reverting C in `apply_segment_boundary` re-fires the reset at the doses' breaks and
-/// loses both, so `H` grows at `H0` and crosses far later.
+/// T4: the threshold walk behind `simulate()`'s event times, on G5 at `t = 6`: a reset, then two
+/// doses. `H` carries through the reset (#3801), so with the threshold at the closed-form
+/// `H(t) + ∫_t^{t+3} h` it crosses at `t + 3`. When the reset restarts `TIME`, `H` starts at 0
+/// there, and `∫_t^{t+3} h` alone (above `H(t)`, so the walk cannot cross earlier) is the
+/// threshold; `simulate()` refuses that subject (`validate_tte_simulatable`).
+/// Reverting C in `apply_segment_boundary` re-fires the reset at the doses' breaks and loses
+/// both, so `H` grows at `H0` and crosses far later.
 #[test]
 fn the_threshold_walk_keeps_the_doses_after_a_reset() {
     use crate::ode::ThresholdOutcome;
@@ -406,26 +425,32 @@ fn the_threshold_walk_keeps_the_doses_after_a_reset() {
     let theta = model.default_params.theta.clone();
     let t = 6.0;
     let base = load(&model, &tie_csv(t));
-    let s = geometry(&base, Some(t), t, &[t + 1e-13, t + 5e-13]);
-    let threshold = simpson(|x| h_closed(2.0, x, 0.0), 0.0, 3.0, 6000);
+    let mut s = geometry(&base, Some(t), t, &[t + 1e-13, t + 5e-13]);
+    let after = simpson(|x| h_closed(2.0, x, 0.0), 0.0, 3.0, 6000);
     let pre_reset = simpson(|x| 0.05 * (-0.1 * x).exp().exp(), 0.0, t, 12000);
-    assert!(threshold > pre_reset, "{threshold} must exceed H(t⁻) = {pre_reset}");
-    let pk = EndpointStatePk::new(&model, &s, &theta, &[0.0]);
-    let ode = model.ode_spec.as_ref().unwrap();
-    let got = crate::ode::predictions::ode_solve_until_chz_threshold(
-        ode,
-        pk.disposition(),
-        pk.init_reads(),
-        pk.dose_reads(),
-        &s,
-        chz,
-        threshold,
-        t + 30.0,
-    );
-    let ThresholdOutcome::Crossed(tc) = got else { panic!("no crossing: {got:?}") };
-    eprintln!("T4: crossing off by {:.2e}", tc - (t + 3.0));
-    // Measured 1.6e-7 (the root find's tolerance on top of the solve's, over 3 units).
-    assert!((tc - (t + 3.0)).abs() < 5e-7, "crossing at {tc}, closed form {}", t + 3.0);
+    assert!(after > pre_reset, "{after} must exceed H(t⁻) = {pre_reset}");
+    for restart in [false, true] {
+        let threshold = if restart { after } else { pre_reset + after };
+        if restart {
+            s.restart_times = s.reset_times.clone();
+        }
+        let pk = EndpointStatePk::new(&model, &s, &theta, &[0.0]);
+        let ode = model.ode_spec.as_ref().unwrap();
+        let got = crate::ode::predictions::ode_solve_until_chz_threshold(
+            ode,
+            pk.disposition(),
+            pk.init_reads(),
+            pk.dose_reads(),
+            &s,
+            chz,
+            threshold,
+            t + 30.0,
+        );
+        let ThresholdOutcome::Crossed(tc) = got else { panic!("no crossing: {got:?}") };
+        eprintln!("T4: crossing off by {:.2e}", tc - (t + 3.0));
+        // Measured 1.6e-7 (the root find's tolerance on top of the solve's, over 3 units).
+        assert!((tc - (t + 3.0)).abs() < 5e-7, "crossing at {tc}, closed form {}", t + 3.0);
+    }
 }
 
 /// T2: A's local dedup keeps a record's break beside a bit-distinct sub-1e-15 event, whichever

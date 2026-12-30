@@ -96,7 +96,9 @@ PK and the event model share the same random effects (a common frailty). Notes:
   later one — see
   [SS with an ODE-accumulated hazard](steady-state.qmd#ss-with-an-ode-accumulated-hazard).
 - `fit()`, `predict_survival()` and `simulate()` all work for a single-event endpoint.
-  `simulate()` refuses EVID=3/4 resets and left truncation with this hazard
+  An EVID=3/4 reset empties the compartments and leaves `H` alone
+  ([details](../estimation/tte.qmd#tte-reset)).
+  `simulate()` refuses a reset that restarts `TIME` and left truncation with this hazard
   (`E_TTE_NOT_SIMULATABLE`). Drug-driven event times are drawn
   by root-finding the augmented ODE for the first time the cumulative hazard reaches
   `-log U`, so `simulate()` needs a finite `horizon` — a drug-driven hazard can vanish, so
@@ -161,7 +163,7 @@ Notes:
   [Simulating repeated events](../estimation/tte.qmd#simulating-repeated-events) for the
   method and validation. A finite horizon is required. Left truncation is supported.
   Multiple RTTE causes, an RTTE cause mixed with a competing single-event cause, and
-  EVID=3/4 resets are refused (`E_TTE_NOT_SIMULATABLE`). The stream is **regenerated from
+  an EVID=3/4 reset that restarts `TIME` are refused (`E_TTE_NOT_SIMULATABLE`). The stream is **regenerated from
   `t = 0`**, so — unlike fitting — `simulate()` does not read the input event rows: the
   fit-boundary input-shape checks above (sort order, interval censoring, finite times) do
   not apply to it.
