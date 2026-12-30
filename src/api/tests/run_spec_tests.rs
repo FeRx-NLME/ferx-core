@@ -687,6 +687,50 @@ fn the_reference_arm_comes_from_one_place() {
     }
 }
 
+/// A static run on a dataset needs run options alone, and says which design keys it does not
+/// read; without a dataset the design is read.
+#[test]
+fn a_static_run_on_a_dataset_needs_no_design() {
+    let files = Files::new(MODEL);
+    let options = "[simulation]\n  seed = 7\n  n_sim = 3\n";
+    let run = load(&files, options).resolve_static(&RunArguments::default()).unwrap();
+    assert_eq!((run.options.seed, run.options.n_sim), (Some(7), Some(3)));
+    assert_eq!(run.warnings, Vec::<String>::new());
+    let design = "[simulation]\n  times = [1]\n";
+    let run = load(&files, design).resolve_static(&RunArguments::default()).unwrap();
+    assert!(run.warnings[0].contains("does not read `times`"), "{:?}", run.warnings);
+    let path = files.spec(&format!("[model]\n  path = ../models/m.ferx\n{design}"));
+    let run = RunSpec::load(path).unwrap().resolve_static(&RunArguments::default()).unwrap();
+    assert_eq!(run.warnings, Vec::<String>::new());
+    // The synthetic run needs the design, and says so.
+    let path = files.spec(&format!("{HEAD}{options}").replace("  n_sim = 3\n", ""));
+    let err = crate::run_model_simulate(path.to_str().unwrap()).err().unwrap();
+    assert!(err.to_string().contains("has no `times`"), "{err}");
+    // A design without `times` or `horizon` is still incomplete.
+    let path = files.spec(&format!("{HEAD}[simulation]\n  subjects = 3\n"));
+    let err = RunSpec::load(path).err().expect("no times");
+    assert!(err.to_string().contains("requires 'times"), "{err}");
+}
+
+/// A value no block can hold leaves the run without a resolved text, and says why; the run
+/// itself goes on.
+#[test]
+fn a_run_that_cannot_be_written_still_runs() {
+    let files = Files::new(MODEL);
+    let mut data = RunArguments::default();
+    data.data = Some(files.write("a#b.csv", DATA).display().to_string());
+    let mut labels = RunArguments::default();
+    labels.reference = Some(AdaptiveReference::default());
+    labels.reference.as_mut().unwrap().arm_labels = Some(("a \"b\"".into(), "c".into()));
+    for (args, why) in [(&data, "comment marker"), (&labels, "holds a quote")] {
+        let (run, result) = run(load(&files, POLICY), args);
+        assert_eq!(run.record.resolved_text, None);
+        let warnings = result.warnings.join("|");
+        assert!(warnings.contains("no resolved spec") && warnings.contains(why), "{warnings}");
+        assert!(!result.ledger.is_empty());
+    }
+}
+
 /// An adaptive run says which `[simulation]` keys it does not read.
 #[test]
 fn unread_design_keys_are_reported() {

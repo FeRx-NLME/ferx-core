@@ -766,6 +766,7 @@ pub fn run_model_simulate_with_overrides(
 
     // Simulate
     eprintln!("Simulating {} subjects (seed={seed})...", sim_spec.n_subjects);
+    // The simulation's only: the fit below arms the solver of its own options (#1212).
     let sim_solver = super::run_spec::solver_options(&sim_spec.run, &parsed.fit_options)?;
     parsed.model.sync_ode_solver_opts(&sim_solver);
     // Pass the administrative `horizon` through so TTE causes censor at the
@@ -800,7 +801,6 @@ pub fn run_model_simulate_with_overrides(
                 None => EngineError::uncoded(text),
             }
         })?;
-    parsed.model.sync_ode_solver_opts(&parsed.fit_options);
     sim_warnings.extend(super::run_spec::solver_conflicts(&sim_spec.run, &parsed.fit_options));
 
     // Group the simulation results by subject id once (they are emitted in

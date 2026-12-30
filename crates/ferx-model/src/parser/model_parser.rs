@@ -6776,15 +6776,24 @@ pub fn parse_full_model_with(
     // Parsed after the peek (and still before `[adaptive_dosing]`, so the existing
     // first-error ordering is unchanged) because `[simulation] covariate NAME = ...`
     // is validated against the declared names (#1083).
-    // Beside `[adaptive_dosing]` the block may state run options alone (#948).
-    let parse_simulation = if blocks.contains_key("adaptive_dosing") {
-        parse_simulation_lines
-    } else {
-        parse_simulation_block
+    // A run on a dataset takes no design from the block (#948): beside `[adaptive_dosing]`,
+    // or when the block states run options alone. `run_model_simulate` refuses the latter.
+    let design_optional = |lines: &Vec<String>| {
+        blocks.contains_key("adaptive_dosing")
+            || lines.iter().all(|l| {
+                l.split_once('=').is_some_and(|(key, _)| RunOptions::KEYS.contains(&key.trim()))
+            })
     };
     let simulation = blocks
         .get("simulation")
-        .map(|lines| parse_simulation(lines, &declared_covariate_names))
+        .map(|lines| {
+            let parse = if design_optional(lines) {
+                parse_simulation_lines
+            } else {
+                parse_simulation_block
+            };
+            parse(lines, &declared_covariate_names)
+        })
         .transpose()?;
     if let Some(key) =
         simulation.as_ref().filter(|_| !blocks.contains_key("adaptive_dosing")).and_then(|spec| {
@@ -12914,8 +12923,8 @@ pub fn parse_simulation_block(
 }
 
 /// The keys of a `[simulation]` block, without the design requirement of
-/// [`parse_simulation_block`]: beside an `[adaptive_dosing]` block, or in a run spec, the
-/// subjects come from a dataset and the block may state run options alone (#948).
+/// [`parse_simulation_block`]: the subjects of a run on a dataset come from there, and its
+/// block may state run options alone (#948).
 pub fn parse_simulation_lines(
     lines: &[String], declared_covariate_names: &[String],
 ) -> Result<SimulationSpec, String> {

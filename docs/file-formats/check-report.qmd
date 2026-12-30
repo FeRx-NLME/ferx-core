@@ -91,7 +91,7 @@ The file could not be read as a ferx model at all, or names a block ferx does no
 | `E_NN_FEATURE_DISABLED` | error | A `[covariate_nn]` block requires building with `--features nn`. |
 | `W_PARSE` | warning | A warning the parser recorded while building the model that has no dedicated code. `ferx check` reports it under `W_PARSE` with the parser's own message, which names the block involved. `fit()` reports the same text in `FitResult.warnings`. |
 | `E_RUN_SPEC` | error | A [run-spec file](../model-file/run-spec.qmd) (`.ferxsim`) that does not describe a run: no `[model]` block, a block that is also in the model file, `[fit_options]` or another block of the model file, an unknown block or `[model]` key, a block written twice, or a line outside any block. The message names the spec's path and line. A run also raises it for a file or an argument that does not fit the kind of simulation asked for ([#948](https://github.com/FeRx-NLME/ferx-core/issues/948)) |
-| `W_RUN_SPEC` | warning | A note on a run spec: a solver setting of `[simulation]` that wins over the model's, or a `[simulation]` key an adaptive run does not read ([#948](https://github.com/FeRx-NLME/ferx-core/issues/948)) |
+| `W_RUN_SPEC` | warning | A note on a run spec: a solver setting of `[simulation]` that wins over the model's, or a `[simulation]` key a run on a dataset does not read ([#948](https://github.com/FeRx-NLME/ferx-core/issues/948)) |
 | `W_DATA_PATH_OVERRIDE` | warning | A data path was passed explicitly (`--data`, or from R) and the model file's `[data]` block names a different file — compared as written, then as canonicalized paths. The explicit path is used. |
 
 ### Parameters and random effects {#codes-parameters-and-random-effects}

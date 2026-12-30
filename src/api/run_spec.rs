@@ -82,7 +82,7 @@ pub struct ResolvedRun {
     /// What the run's result keeps of it.
     pub record: RunRecord,
     /// Notes for the run's warnings: a solver setting that wins over the model's, a
-    /// `[simulation]` key an adaptive run does not read.
+    /// `[simulation]` key a run on a dataset does not read, a run that cannot be written out.
     pub warnings: Vec<String>,
 }
 
@@ -103,7 +103,8 @@ pub struct RunRecord {
     /// The file with every argument and default written in and its paths absolute: running it
     /// without arguments repeats the run bit for bit. It is a run spec when it has a
     /// `[model]` block and a model file otherwise. `None` when no file can state the run: one
-    /// at supplied η, under parameter uncertainty or at other parameters than the model's.
+    /// at supplied η, under parameter uncertainty or at other parameters than the model's, or
+    /// with a value the block syntax cannot hold.
     pub resolved_text: Option<String>,
 }
 
@@ -449,9 +450,6 @@ impl RunSpec {
             }
         }
         let mut warnings = solver_conflicts(&options, &self.parsed.fit_options);
-        if policy.is_some() {
-            warnings.extend(self.unused_design_keys()?);
-        }
 
         let defaults = AdaptiveSimulateOptions::default();
         options.seed.get_or_insert(RunOptions::DEFAULT_SEED);
@@ -484,7 +482,14 @@ impl RunSpec {
         let reference = args.reference.clone().or_else(|| policy.and_then(|p| p.reference.clone()));
 
         let new_data = new_data.map(String::as_str);
-        let resolved_text = self.resolved_text(&options, new_data, &reference, policy)?;
+        if data.is_some() || policy.is_some() {
+            warnings.extend(self.unused_design_keys()?);
+        }
+        // A value the block syntax cannot hold, such as a path with a `#`, does not stop the run.
+        let resolved_text = self
+            .resolved_text(&options, new_data, &reference, policy)
+            .map_err(|e| warnings.push(e.to_string()))
+            .ok();
         Ok(ResolvedRun {
             options,
             data,
@@ -495,14 +500,14 @@ impl RunSpec {
                 model_path: model_shown,
                 model_hash: self.model_hash.clone(),
                 verification,
-                resolved_text: Some(resolved_text),
+                resolved_text,
             },
             warnings,
         })
     }
 
-    /// The `[simulation]` keys that describe a synthetic design, which an adaptive run takes
-    /// from its dataset instead.
+    /// The `[simulation]` keys that describe a synthetic design, which a run on a dataset
+    /// does not read.
     fn unused_design_keys(&self) -> Result<Option<String>, EngineError> {
         let lines = edit(&self.text)?.block_lines("simulation");
         let unused: Vec<String> = lines
@@ -513,8 +518,7 @@ impl RunSpec {
             .collect();
         Ok((!unused.is_empty()).then(|| {
             format!(
-                "[simulation]: an adaptive run takes its subjects from the dataset and does not \
-                 read {}",
+                "[simulation]: a run on a dataset takes its subjects from there and does not read {}",
                 unused.join(", ")
             )
         }))
@@ -536,10 +540,7 @@ impl RunSpec {
         });
         let mut out = edit(spec.unwrap_or(&self.text))?;
         let mut set = |block: &str, key: &str, value: &str| {
-            out.set_option(block, key, value).map_err(|e| {
-                let message = format!("the resolved run cannot be written: {e}");
-                EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(None, message))
-            })
+            out.set_option(block, key, value).map_err(|e| unwritable(&e))
         };
         match spec {
             Some(_) => {
@@ -582,12 +583,20 @@ impl RunSpec {
             if let Some(reference) = reference {
                 set(block, "reference", "fixed")?;
                 if let Some(labels) = &reference.arm_labels {
+                    if labels.0.contains('"') || labels.1.contains('"') {
+                        return Err(unwritable("an arm label holds a quote"));
+                    }
                     set(block, "arm_labels", &arm_labels_text(labels))?;
                 }
             }
         }
         Ok(out.render())
     }
+}
+
+/// Why the resolved run cannot be written as a file.
+fn unwritable(why: &str) -> EngineError {
+    EngineError::uncoded(format!("this run has no resolved spec: {why}"))
 }
 
 fn arm_labels_text((adaptive, reference): &(String, String)) -> String {

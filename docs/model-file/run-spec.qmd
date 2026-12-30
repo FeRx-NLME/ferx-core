@@ -160,4 +160,5 @@ It is a run spec when it has a `[model]` block. When the model file holds a bloc
 had to write to, it is a complete model file instead: save it as `.ferx`.
 
 It is absent when no file can state the run: at supplied individual values, under parameter
-uncertainty, or at other parameters than the model file's.
+uncertainty, at other parameters than the model file's, or with a value the block syntax cannot
+hold, such as a path with a `#`. The run's warnings name the last case.
