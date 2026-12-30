@@ -786,6 +786,32 @@ pub fn ferx_core::estimation::mixture::class_params(params: &ferx_model::types::
 pub fn ferx_core::estimation::mixture::combine_subject(logp: &[f64], nll: &[f64]) -> (f64, alloc::vec::Vec<f64>, usize)
 pub fn ferx_core::estimation::mixture::mixture_gradient(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, options: &ferx_model::types::FitOptions, eval: &ferx_core::estimation::mixture::MixtureEval) -> core::option::Option<alloc::vec::Vec<f64>>
 pub fn ferx_core::estimation::mixture::mixture_ofv(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, options: &ferx_model::types::FitOptions, warm: core::option::Option<&[alloc::vec::Vec<nalgebra::base::alias::DVector<f64>>]>) -> ferx_core::estimation::mixture::MixtureEval
+pub mod ferx_core::estimation::nuts
+pub enum ferx_core::estimation::nuts::Metric
+pub ferx_core::estimation::nuts::Metric::Diagonal
+pub ferx_core::estimation::nuts::Metric::LowRank
+pub struct ferx_core::estimation::nuts::ChainOut
+pub ferx_core::estimation::nuts::ChainOut::divergent: u64
+pub ferx_core::estimation::nuts::ChainOut::draws: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_core::estimation::nuts::ChainOut::gradients: u64
+pub ferx_core::estimation::nuts::ChainOut::secs: f64
+pub struct ferx_core::estimation::nuts::Ebes
+pub ferx_core::estimation::nuts::Ebes::etas: alloc::vec::Vec<alloc::vec::Vec<f64>>
+pub ferx_core::estimation::nuts::Ebes::kappas: alloc::vec::Vec<alloc::vec::Vec<alloc::vec::Vec<f64>>>
+pub struct ferx_core::estimation::nuts::NutsOptions
+pub ferx_core::estimation::nuts::NutsOptions::chains: u64
+pub ferx_core::estimation::nuts::NutsOptions::draws: u64
+pub ferx_core::estimation::nuts::NutsOptions::metric: ferx_core::estimation::nuts::Metric
+pub ferx_core::estimation::nuts::NutsOptions::seed: u64
+pub ferx_core::estimation::nuts::NutsOptions::target_accept: f64
+pub ferx_core::estimation::nuts::NutsOptions::warmup: u64
+impl core::default::Default for ferx_core::estimation::nuts::NutsOptions
+pub fn ferx_core::estimation::nuts::NutsOptions::default() -> Self
+pub struct ferx_core::estimation::nuts::NutsResult
+pub ferx_core::estimation::nuts::NutsResult::chains: alloc::vec::Vec<ferx_core::estimation::nuts::ChainOut>
+pub ferx_core::estimation::nuts::NutsResult::names: alloc::vec::Vec<alloc::string::String>
+pub ferx_core::estimation::nuts::NutsResult::non_centred: alloc::vec::Vec<bool>
+pub fn ferx_core::estimation::nuts::run_nuts(model: &ferx_model::types::CompiledModel, pop: &ferx_model::types::Population, init: &ferx_model::types::ModelParameters, ebes: &ferx_core::estimation::nuts::Ebes, o: &ferx_core::estimation::nuts::NutsOptions) -> core::result::Result<ferx_core::estimation::nuts::NutsResult, alloc::string::String>
 pub mod ferx_core::estimation::outer_optimizer
 pub struct ferx_core::estimation::outer_optimizer::MixturePosteriors
 pub ferx_core::estimation::outer_optimizer::MixturePosteriors::mixest: alloc::vec::Vec<usize>

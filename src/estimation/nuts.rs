@@ -6,11 +6,11 @@
 //!
 //! `[free θ | free Ω blocks | free Ω_iov blocks | free ln σ | per subject (η, κ₁ … κ_K)]`
 //!
-//! - **θ**: a smooth map of its declared bounds onto ℝ ([`Map`]), so no draw is rejected at a bound
+//! - **θ**: a smooth map of its declared bounds onto ℝ (`Map`), so no draw is rejected at a bound
 //!   and an estimate that FOCEI left on one can still start a chain.
 //! - **Ω block**: `L = D·T`, `D = diag(exp d)`, `T` unit lower-triangular: `[d₁ | d₂ t₂₁ | d₃ …]`.
-//! - **random effects**, per block: *centred* `ψ = μ(θ) + η` (`μ` from [`MuDesign`], 0 for a κ) or
-//!   *non-centred* `z = L⁻¹η`, by the EBE shrinkage at the start ([`NC_SHRINKAGE`]).
+//! - **random effects**, per block: *centred* `ψ = μ(θ) + η` (`μ` from `MuDesign`, 0 for a κ) or
+//!   *non-centred* `z = L⁻¹η`, by the EBE shrinkage at the start (`NC_SHRINKAGE`).
 //!
 //! A FIXed parameter has no coordinate.
 #[allow(unused_imports)]
