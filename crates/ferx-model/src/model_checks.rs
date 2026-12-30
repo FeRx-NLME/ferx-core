@@ -1704,7 +1704,7 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
             let a = &spans[i - 1];
             if b.start < a.end {
                 // A pair that began before the reset cannot enter at it.
-                let between = |&&t: &&f64| a.end <= t && t < b.end && t <= b.enters_by;
+                let between = |&&t: &&f64| a.end <= t && t <= b.enters_by;
                 let reset = subject.reset_times.iter().find(between);
                 let at_reset = reset.map_or(String::new(), |&t| {
                     let t = at(t);
