@@ -90,8 +90,9 @@ pub struct ResolvedRun {
     /// Notes for the run's warnings: a solver setting that wins over the model's, a
     /// `[simulation]` key a run on a dataset does not read, a run that cannot be written out.
     pub warnings: Vec<String>,
-    /// A solver setting the file or an argument states; `options` holds the model's otherwise.
-    stated_solver_key: Option<&'static str>,
+    /// The solver settings the file or an argument states. `options` holds the model's for the
+    /// others, which stay the model's: a default the engine scales to the data is not pinned.
+    stated_solver: RunOptions,
 }
 
 /// The files a run was described by, its verification table and its resolved text.
@@ -495,7 +496,10 @@ impl RunSpec {
             }
         }
         let mut warnings = solver_conflicts(&options, &self.parsed.fit_options);
-        let stated_solver_key = SOLVER_KEYS.into_iter().find(|key| options.get(key).is_some());
+        let mut stated_solver = RunOptions::default();
+        stated_solver.ode_method = options.ode_method;
+        stated_solver.ode_reltol = options.ode_reltol;
+        stated_solver.ode_abstol = options.ode_abstol;
 
         let defaults = AdaptiveSimulateOptions::default();
         options.seed.get_or_insert(RunOptions::DEFAULT_SEED);
@@ -527,13 +531,14 @@ impl RunSpec {
             warnings.extend(self.unused_design_keys()?);
             warnings.extend(self.left_out.iter().cloned());
         }
-        // A value the block syntax cannot hold, such as a path with a `#`, does not stop the run.
+        // A value the block syntax cannot hold, such as a path with a `#`, does not stop the
+        // run. Only the user of a run spec is told: another run never asked for the text.
         let resolved_text = self
             .resolved_text(&options, new_data, &reference, policy)
-            .map_err(|e| warnings.push(e.to_string()))
+            .map_err(|e| warnings.extend(self.spec.is_some().then(|| e.to_string())))
             .ok();
         Ok(ResolvedRun {
-            stated_solver_key,
+            stated_solver,
             options,
             data,
             reference,
@@ -686,6 +691,7 @@ fn left_out_rules(model: &str, spec: &str, blocks: &[&str]) -> Result<Vec<String
 
 /// Why the resolved run cannot be written as a file.
 fn unwritable(why: &str) -> EngineError {
+    let why = why.trim_start_matches("ferx-core::edit: ");
     EngineError::uncoded(format!("this run has no resolved spec: {why}"))
 }
 
@@ -731,12 +737,13 @@ pub(super) fn solver_conflicts(run: &RunOptions, fit_options: &FitOptions) -> Ve
 }
 
 impl ResolvedRun {
-    /// Put the run's ODE solver settings on `model`. Binding a model to its data builds it
+    /// Put the ODE solver settings the run states on `model`, over those of `fit_options`,
+    /// the model's own ([`ParsedModel::fit_options`]). Binding a model to its data builds it
     /// anew, so call this after the last binding step and before the simulation.
     pub fn apply_solver(
         &self, model: &mut CompiledModel, fit_options: &FitOptions,
     ) -> Result<(), EngineError> {
-        model.sync_ode_solver_opts(&solver_options(&self.options, fit_options)?);
+        model.sync_ode_solver_opts(&solver_options(&self.stated_solver, fit_options)?);
         Ok(())
     }
 }
@@ -761,7 +768,8 @@ pub fn simulate_adaptive_run(
     let o = &run.options;
     let at_fit_settings = inputs.uncertainty.is_some()
         || inputs.etas.is_some_and(|etas| etas.fit_ode_settings().is_some());
-    if let Some(key) = run.stated_solver_key.filter(|_| at_fit_settings) {
+    let stated = SOLVER_KEYS.into_iter().find(|key| run.stated_solver.get(key).is_some());
+    if let Some(key) = stated.filter(|_| at_fit_settings) {
         return Err(EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(
             Some("simulation"),
             format!(

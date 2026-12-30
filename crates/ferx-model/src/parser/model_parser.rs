@@ -13377,8 +13377,8 @@ fn parse_arm_labels(val: &str) -> Result<(String, String), String> {
     });
     LABELS
         .captures(val)
-        .map(|c| (c[1].trim().to_string(), c[2].trim().to_string()))
-        .filter(|(a, r)| !a.is_empty() && !r.is_empty())
+        .map(|c| (c[1].to_string(), c[2].to_string()))
+        .filter(|(a, r)| !a.trim().is_empty() && !r.trim().is_empty())
         .ok_or_else(|| {
             format!(
                 "[adaptive_dosing]: arm_labels must be two quoted, non-empty labels, \

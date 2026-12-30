@@ -623,6 +623,28 @@ fn a_solver_setting_beside_a_fits_etas_is_refused() {
     run_with("  seed = 3\n", true).unwrap();
 }
 
+/// Only a setting the run states is marked as set. `ode_abstol` left to its default stays
+/// scalable: a simulation from a fit without a scoring record scales it to the fit's data.
+#[test]
+fn an_unstated_abstol_stays_scalable() {
+    let files = Files::new(MODEL);
+    let scaled = |options: &str| {
+        let mut spec = load(&files, &format!("{POLICY}[simulation]\n{options}"));
+        let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
+        run.apply_solver(&mut spec.parsed.model, &spec.parsed.fit_options).unwrap();
+        let population =
+            crate::read_nonmem_csv(Path::new(run.data.as_ref().unwrap()), None, None).unwrap();
+        crate::api::ode_abstol::scaled_ode_abstol(
+            &spec.parsed.model,
+            &population,
+            &spec.parsed.fit_options,
+        )
+    };
+    assert!(scaled("  seed = 3\n").is_some());
+    assert!(scaled("  ode_reltol = 1e-9\n").is_some());
+    assert_eq!(scaled("  ode_abstol = 1e-6\n"), None);
+}
+
 /// `[simulation]` and `[fit_options]` read a solver setting with one parser: both take the
 /// alias, and both refuse a bad value with the same words.
 #[test]
@@ -800,8 +822,9 @@ fn a_run_at_other_parameters_has_no_resolved_text() {
 #[test]
 fn the_reference_arm_comes_from_one_place() {
     let files = Files::new(MODEL);
-    let labels = Some(("titrated".to_string(), "flat".to_string()));
-    let arm = "  reference = fixed\n  arm_labels = [\"titrated\", \"flat\"]\n";
+    // The outer spaces are part of the label: the arms of a rerun have the same names.
+    let labels = Some((" titrated ".to_string(), "flat".to_string()));
+    let arm = "  reference = fixed\n  arm_labels = [\" titrated \", \"flat\"]\n";
     let with_arm = format!("{POLICY}{arm}");
     let run = load(&files, &with_arm).resolve_adaptive(&RunArguments::default()).unwrap();
     assert_eq!(run.reference.unwrap().arm_labels, labels);
@@ -873,8 +896,14 @@ fn a_run_that_cannot_be_written_still_runs() {
         assert_eq!(run.record.resolved_text, None);
         let warnings = result.warnings.join("|");
         assert!(warnings.contains("no resolved spec") && warnings.contains(why), "{warnings}");
+        assert!(!warnings.contains("ferx-core::edit"), "{warnings}");
         assert!(!result.ledger.is_empty());
     }
+    // A model file run by itself asked for no resolved spec, so it is not told of one.
+    let one = RunSpec::load(files.write("one.ferx", &format!("{MODEL}{POLICY}"))).unwrap();
+    let (run, result) = run(one, &data);
+    assert_eq!(run.record.resolved_text, None);
+    assert!(!result.warnings.join("|").contains("resolved spec"), "{:?}", result.warnings);
 }
 
 /// An adaptive run says which `[simulation]` keys it does not read.
