@@ -177,6 +177,7 @@ fn check_titration(file: &str) {
         let sig = d.observed_signals.first().map(|s| s.value).unwrap_or(f64::NAN);
         assert!(sig.is_finite(), "decision {i}: trough {sig}");
         let gap = (sig - trough_ref).abs();
+        assert!(gap.is_finite(), "decision {i}: gap {gap}");
         worst = worst.max(gap);
         assert!(
             gap < SIGNAL_TOL,

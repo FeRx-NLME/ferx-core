@@ -164,6 +164,7 @@ pub fn ferx_model::edit::ModelText::canonical_form(&self) -> alloc::string::Stri
 pub fn ferx_model::edit::ModelText::canonical_hash(&self) -> [u8; 32]
 pub fn ferx_model::edit::ModelText::parse(src: &str) -> core::result::Result<Self, alloc::string::String>
 pub fn ferx_model::edit::ModelText::render(&self) -> alloc::string::String
+pub fn ferx_model::edit::ModelText::set_option(&mut self, block: &str, key: &str, value: &str) -> core::result::Result<(), alloc::string::String>
 #[non_exhaustive] pub struct ferx_model::edit::NewParameter
 pub ferx_model::edit::NewParameter::fixed: bool
 pub ferx_model::edit::NewParameter::iiv: core::option::Option<(alloc::string::String, f64)>
@@ -1592,6 +1593,7 @@ pub ferx_model::sim::adaptive::AdaptiveDosingSpec::intervals: core::option::Opti
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::levels: core::option::Option<alloc::vec::Vec<ferx_model::sim::adaptive::DoseValue>>
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::observe: core::option::Option<alloc::string::String>
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::observe_declared_covariates: alloc::vec::Vec<alloc::string::String>
+pub ferx_model::sim::adaptive::AdaptiveDosingSpec::reference: core::option::Option<ferx_model::sim::adaptive::AdaptiveReference>
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::round_to: core::option::Option<f64>
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::route: ferx_model::sim::adaptive::AdaptiveRoute
 pub ferx_model::sim::adaptive::AdaptiveDosingSpec::rules: alloc::vec::Vec<ferx_model::sim::adaptive::AdaptiveRule>
@@ -1602,6 +1604,8 @@ pub ferx_model::sim::adaptive::AdaptiveDosingSpec::with_assay_error: bool
 impl ferx_model::sim::adaptive::AdaptiveDosingSpec
 pub fn ferx_model::sim::adaptive::AdaptiveDosingSpec::fixed_reference(&self) -> Self
 pub fn ferx_model::sim::adaptive::AdaptiveDosingSpec::validate(&self) -> core::result::Result<(), alloc::string::String>
+#[non_exhaustive] pub struct ferx_model::sim::adaptive::AdaptiveReference
+pub ferx_model::sim::adaptive::AdaptiveReference::arm_labels: core::option::Option<(alloc::string::String, alloc::string::String)>
 #[non_exhaustive] pub struct ferx_model::sim::adaptive::AdaptiveRule
 pub ferx_model::sim::adaptive::AdaptiveRule::action: ferx_model::sim::adaptive::AdaptiveAction
 pub ferx_model::sim::adaptive::AdaptiveRule::interval: core::option::Option<ferx_model::sim::adaptive::IntervalStep>
@@ -3310,6 +3314,21 @@ pub struct ferx_model::types::ResidualSerial
 pub ferx_model::types::ResidualSerial::by: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::ResidualSerial::kind: ferx_model::types::ResidualSerialKind
 pub ferx_model::types::ResidualSerial::rho_theta: usize
+#[non_exhaustive] pub struct ferx_model::types::RunOptions
+pub ferx_model::types::RunOptions::max_decisions: core::option::Option<usize>
+pub ferx_model::types::RunOptions::n_reps: core::option::Option<usize>
+pub ferx_model::types::RunOptions::n_sim: core::option::Option<usize>
+pub ferx_model::types::RunOptions::ode_abstol: core::option::Option<f64>
+pub ferx_model::types::RunOptions::ode_method: core::option::Option<ferx_model::ode::OdeMethod>
+pub ferx_model::types::RunOptions::ode_reltol: core::option::Option<f64>
+pub ferx_model::types::RunOptions::seed: core::option::Option<u64>
+pub ferx_model::types::RunOptions::verify: core::option::Option<bool>
+impl ferx_model::types::RunOptions
+pub const ferx_model::types::RunOptions::ADAPTIVE_KEYS: [&'static str; 3]
+pub const ferx_model::types::RunOptions::DEFAULT_SEED: u64
+pub const ferx_model::types::RunOptions::KEYS: [&'static str; 8]
+pub fn ferx_model::types::RunOptions::get(&self, key: &str) -> core::option::Option<alloc::string::String>
+pub fn ferx_model::types::RunOptions::set(&mut self, key: &str, value: &str) -> core::result::Result<(), alloc::string::String>
 #[non_exhaustive] pub struct ferx_model::types::RuvMagnitude
 pub ferx_model::types::RuvMagnitude::per_sigma: alloc::vec::Vec<core::option::Option<ferx_model::types::RuvMagFn>>
 pub ferx_model::types::RuvMagnitude::per_sigma_deriv: alloc::vec::Vec<core::option::Option<ferx_model::parser::model_parser::RuvMagDerivProgram>>
@@ -3338,7 +3357,7 @@ pub ferx_model::types::SimulationSpec::dose_cmt: usize
 pub ferx_model::types::SimulationSpec::horizon: core::option::Option<f64>
 pub ferx_model::types::SimulationSpec::n_subjects: usize
 pub ferx_model::types::SimulationSpec::obs_times: alloc::vec::Vec<f64>
-pub ferx_model::types::SimulationSpec::seed: u64
+pub ferx_model::types::SimulationSpec::run: ferx_model::types::RunOptions
 pub struct ferx_model::types::StartRecord
 pub ferx_model::types::StartRecord::converged: bool
 pub ferx_model::types::StartRecord::error: core::option::Option<alloc::string::String>
