@@ -477,6 +477,39 @@ fn a_model_without_the_runs_solver_settings_is_refused() {
     assert!(err.unwrap_err().to_string().contains("apply_solver"));
 }
 
+/// η from a fit bring the fit's solver settings, so a run that states its own is refused
+/// rather than integrated at the fit's. η from elsewhere bring none.
+#[test]
+fn a_solver_setting_beside_a_fits_etas_is_refused() {
+    let files = Files::new(MODEL);
+    let run_with = |options: &str, from_fit: bool| {
+        let mut spec = load(&files, &format!("{POLICY}[simulation]\n{options}"));
+        let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
+        run.apply_solver(&mut spec.parsed.model, &spec.parsed.fit_options).unwrap();
+        let data = run.data.as_ref().unwrap();
+        let population = crate::read_nonmem_csv(Path::new(data), None, None).unwrap();
+        let model = &spec.parsed.model;
+        let ids: Vec<String> = population.subjects.iter().map(|s| s.id.clone()).collect();
+        let rows = vec![vec![0.1; model.eta_names.len()]; ids.len()];
+        let mut etas =
+            crate::api::SuppliedEtas::from_table(ids, model.eta_names.clone(), rows).unwrap();
+        etas.fit_ode = from_fit.then_some(None);
+        let inputs = AdaptiveInputs::new(&model.default_params).with_etas(&etas);
+        let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
+        simulate_adaptive_run(&run, model, &population, &inputs, policy)
+    };
+    for line in
+        ["ode_method = auto", "ode_method = vern7", "ode_reltol = 3e-9", "ode_abstol = 5e-11"]
+    {
+        let err = run_with(&format!("  {line}\n"), true).unwrap_err();
+        assert_eq!(err.code(), Some("E_RUN_SPEC"), "{err}");
+        let key = line.split(' ').next().unwrap();
+        assert!(err.to_string().contains(&format!("`{key}` cannot be used here")), "{err}");
+        run_with(&format!("  {line}\n"), false).unwrap();
+    }
+    run_with("  seed = 3\n", true).unwrap();
+}
+
 /// `[simulation]` and `[fit_options]` read a solver setting with one parser: both take the
 /// alias, and both refuse a bad value with the same words.
 #[test]

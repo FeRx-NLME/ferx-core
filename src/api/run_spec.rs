@@ -84,6 +84,8 @@ pub struct ResolvedRun {
     /// Notes for the run's warnings: a solver setting that wins over the model's, a
     /// `[simulation]` key a run on a dataset does not read, a run that cannot be written out.
     pub warnings: Vec<String>,
+    /// A solver setting the file or an argument states; `options` holds the model's otherwise.
+    stated_solver_key: Option<&'static str>,
 }
 
 /// The files a run was described by, its verification table and its resolved text.
@@ -450,6 +452,7 @@ impl RunSpec {
             }
         }
         let mut warnings = solver_conflicts(&options, &self.parsed.fit_options);
+        let stated_solver_key = SOLVER_KEYS.into_iter().find(|key| options.get(key).is_some());
 
         let defaults = AdaptiveSimulateOptions::default();
         options.seed.get_or_insert(RunOptions::DEFAULT_SEED);
@@ -491,6 +494,7 @@ impl RunSpec {
             .map_err(|e| warnings.push(e.to_string()))
             .ok();
         Ok(ResolvedRun {
+            stated_solver_key,
             options,
             data,
             reference,
@@ -662,14 +666,26 @@ impl ResolvedRun {
 /// # Errors
 ///
 /// As the function above, and `E_RUN_SPEC` for a model without the run's solver settings
-/// ([`ResolvedRun::apply_solver`]).
+/// ([`ResolvedRun::apply_solver`]), or for a run that states solver settings while `inputs`
+/// take η or parameter draws from a fit, which simulates at the fit's settings (#3565).
 pub fn simulate_adaptive_run(
     run: &ResolvedRun, model: &CompiledModel, population: &Population, inputs: &AdaptiveInputs<'_>,
     policy: &AdaptiveDosingSpec,
 ) -> Result<AdaptiveSimulationResult, EngineError> {
     let o = &run.options;
+    let at_fit_settings = inputs.uncertainty.is_some()
+        || inputs.etas.is_some_and(|etas| etas.fit_ode_settings().is_some());
+    if let Some(key) = run.stated_solver_key.filter(|_| at_fit_settings) {
+        return Err(EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(
+            Some("simulation"),
+            format!(
+                "`{key}` cannot be used here: a run that takes η or parameter draws from a fit \
+                 simulates at the ODE solver settings of that fit"
+            ),
+        )));
+    }
     if let Some(ode) = &model.ode_spec {
-        let s = &ode.solver_opts;
+        let s = ode.requested_solver_opts();
         if o.ode_method.is_some_and(|v| v != s.method)
             || o.ode_reltol.is_some_and(|v| v != s.reltol)
             || o.ode_abstol.is_some_and(|v| v != s.abstol)

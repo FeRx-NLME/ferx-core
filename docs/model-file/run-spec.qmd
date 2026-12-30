@@ -67,7 +67,9 @@ These `[simulation]` keys work in a run spec and in a model file alike.
 | `ode_method`, `ode_reltol`, `ode_abstol` | the model's | ODE solver settings, with the values [`[fit_options]`](fit-options.qmd) accepts |
 
 A solver setting in `[simulation]` wins over the model's `[fit_options]`. When the model
-states another value, the run's warnings say so.
+states another value, the run's warnings say so. The setting is refused in a run that takes
+random effects or parameter draws from a fit, which simulates at the solver settings of that
+fit.
 
 An explicit argument (in R, or in the Rust `RunArguments`) wins over the file. Each value it
 replaces is a row of the [verification table](#verification-table). This holds for run

@@ -45,6 +45,7 @@ const CLASSIFIED: &[(&str, Route)] = &[
     ("simulate_with_uncertainty_diag", Via(&["simulate_with_uncertainty_impl"])),
     ("simulate_adaptive_with_inputs", Via(&["run_adaptive_population"])),
     ("simulate_adaptive_from_spec_with_inputs", Via(&["run_adaptive_population"])),
+    ("simulate_adaptive_run", Via(&["simulate_adaptive_from_spec_with_inputs"])),
     ("with_uncertainty", Inert("an `AdaptiveInputs` builder: stores the fit")),
     ("with_etas", Inert("an `AdaptiveInputs` builder: stores the η")),
     ("from_fit", Inert("builds `SuppliedEtas`, which carry the fit's settings to the run")),

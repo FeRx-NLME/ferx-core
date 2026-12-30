@@ -951,10 +951,14 @@ impl sealed::Sealed for OdeSolverStats {}
 
 pub trait OdeSpecInternal: sealed::Sealed + Sized {
     fn effective_solver_opts(&self) -> crate::ode::OdeSolverOptions;
+    fn requested_solver_opts(&self) -> crate::ode::OdeSolverOptions;
 }
 impl OdeSpecInternal for OdeSpec {
     fn effective_solver_opts(&self) -> crate::ode::OdeSolverOptions {
         OdeSpec::effective_solver_opts(self)
+    }
+    fn requested_solver_opts(&self) -> crate::ode::OdeSolverOptions {
+        OdeSpec::requested_solver_opts(self)
     }
 }
 impl sealed::Sealed for OdeSpec {}
