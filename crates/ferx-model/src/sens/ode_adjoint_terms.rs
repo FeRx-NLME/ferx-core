@@ -83,12 +83,41 @@ fn jets2(n: usize, lanes: &[f64]) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
 pub fn term_plans<S: crate::survival::SubjectTerm>(
     model: &CompiledModel, subject: &Subject, kind: TermKind, term: &S, theta: &[f64], eta: &[f64],
 ) -> Option<kj::Kernels> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if subject.obs_records.is_empty() {
-        return None;
+    term_plans_at(term_key(model, subject, kind, theta, eta)?, term, theta, eta)
+}
+
+/// The forward of the term `key` names at `layout`, from the first cached plan that serves the
+/// point: one run, its guard read off the same forward. Where none does the plans are looked at,
+/// and one is recorded if need be, as [`term_plans`] does.
+#[cfg(feature = "survival")]
+fn term_forward<S: crate::survival::SubjectTerm>(
+    key: kj::SubjectKey, term: &S, layout: Layout, theta: &[f64], eta: &[f64],
+) -> Option<(Arc<kj::Plan>, Vec<f64>, kj::Fwd)> {
+    if let kj::Lookup::Found(ks) = kj::lookup(&key) {
+        if let Some(r) = forward(&ks, layout, theta, eta) {
+            return Some(r);
+        }
     }
+    let plans = term_plans_at(key, term, theta, eta)?;
+    forward(&plans, layout, theta, eta)
+}
+
+/// The key of a subject term's plans, `None` for a subject without such records.
+#[cfg(feature = "survival")]
+fn term_key(
+    model: &CompiledModel, subject: &Subject, kind: TermKind, theta: &[f64], eta: &[f64],
+) -> Option<kj::SubjectKey> {
+    (!subject.obs_records.is_empty())
+        .then(|| kj::SubjectKey::new(model, subject, eta.len(), theta.len()).with_kind(kind.key()))
+}
+
+/// [`term_plans`] under the caller's own `key`.
+#[cfg(feature = "survival")]
+fn term_plans_at<S: crate::survival::SubjectTerm>(
+    key: kj::SubjectKey, term: &S, theta: &[f64], eta: &[f64],
+) -> Option<kj::Kernels> {
+    use std::sync::atomic::Ordering::Relaxed;
     let n = eta.len();
-    let key = kj::SubjectKey::new(model, subject, n, theta.len()).with_kind(kind.key());
     match kj::lookup(&key) {
         kj::Lookup::Bad => return None,
         kj::Lookup::Found(ks) => {
@@ -186,12 +215,12 @@ pub fn term_gradient_planned<S>(
     model: &CompiledModel, subject: &Subject, kind: TermKind, term: &S, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)>
 where
-    S: TermEval,
+    S: crate::survival::SubjectTerm,
 {
-    let plans = term.plans(model, subject, kind, theta, eta)?;
     let n = eta.len();
     let layout = if n == 0 { Layout::F64 } else { layout1(n) };
-    let (_, lanes, _) = forward(&plans, layout, theta, eta)?;
+    let key = term_key(model, subject, kind, theta, eta)?;
+    let (_, lanes, _) = term_forward(key, term, layout, theta, eta)?;
     Some((lanes[0], (0..n).map(|k| lanes[1 + k]).collect()))
 }
 
@@ -228,11 +257,8 @@ pub fn non_gaussian_jets2_planned(
 pub fn non_gaussian_gradient_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    let plans = non_gaussian_plans(model, subject, theta, eta)?;
-    let n = eta.len();
-    let layout = if n == 0 { Layout::F64 } else { layout1(n) };
-    let (_, lanes, _) = forward(&plans, layout, theta, eta)?;
-    Some((lanes[0], (0..n).map(|k| lanes[1 + k]).collect()))
+    let term = crate::survival::NonGaussianTerm::new(model, subject);
+    term_gradient_planned(model, subject, TermKind::NonGaussian, &term, theta, eta)
 }
 
 #[cfg(feature = "survival")]
@@ -347,11 +373,11 @@ pub(super) fn non_gaussian_theta_seeds_planned(
 pub(super) fn non_gaussian_theta_score_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    let plans = non_gaussian_plans(model, subject, theta, eta)?;
+    let term = crate::survival::NonGaussianTerm::new(model, subject);
+    let key = term_key(model, subject, TermKind::NonGaussian, theta, eta)?;
     let layout = Layout::F64;
-    let (plan, lanes, fw) = forward(&plans, layout, theta, eta)?;
-    let (u, p) = inputs(layout, theta, eta);
-    let (mut u_bar, mut p_bar) = (vec![0.0; u.len()], vec![0.0; p.len()]);
+    let (plan, lanes, fw) = term_forward(key, &term, layout, theta, eta)?;
+    let (mut u_bar, mut p_bar) = (vec![0.0; eta.len()], vec![0.0; theta.len()]);
     if !plan.reverse_from(&fw, layout, 1, &mut u_bar, &mut p_bar, &[1.0]) {
         return None;
     }
