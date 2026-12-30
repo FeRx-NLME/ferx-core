@@ -116,17 +116,31 @@ names the line.
   overlap, and `simulate()` takes one record per subject and `CMT`. The hazard was counted once
   for every record before. A `TENTRY` after a reset that restarts `TIME` is now read in its own
   period (#3797).
-- **FOCE fits without interaction (`method = foce`), with proportional or combined error:**
-  individual estimates now use the residual variance at f(η = 0), as NONMEM `METHOD=1` without
-  `INTER` does. The OFV, estimates and standard errors change (#1722).
+- **FOCE fits without interaction (`method = foce`), unless the error is additive (also on the
+  log scale):** individual estimates now use the residual variance at f(η = 0), as NONMEM
+  `METHOD=1` without `INTER` does. The OFV, estimates and standard errors change (#1722).
 - **The OFV of a SAEM fit** is now NONMEM's `SAEMOBJ`. It is not comparable with earlier
-  versions and has no AIC or BIC. `saem_ofv = focei` restores the old value (#2973).
+  versions and has no AIC or BIC. The estimates do not change because of this.
+  `saem_ofv = focei` reports the FOCE/FOCEI objective again, as before (#2973).
+- **SAEM fits with a theta that is not mu-referenced** can move by many OFV units, and **IMP and
+  IMPMAP fits** change too: the M-step now runs to its tolerance, by Newton steps where it can
+  (#3001, #2718).
 - **Every `[diffusion]` (SDE) fit:** the filter now corrects its state with each observation, so
   the OFV and estimates change (#1285).
-- **Fits that use BOBYQA,** also where `optimizer = auto` picks it, no longer stop early. They can
-  reach a lower OFV and take more evaluations (#1782).
+- **`optimizer = auto`** now picks L-BFGS instead of BOBYQA for time-to-event, binary, Markov,
+  mixture and `[diffusion]` models. The fit can end at a different OFV. The output names the
+  optimizer that ran (#2482, #3025, #2786).
+- **Fits that run BOBYQA** (`optimizer = bobyqa`, or `auto` with `gradient = fd`) continue from
+  their first stop with tighter tolerances. They can reach a lower OFV and take more evaluations
+  (#1782).
 - **Linear `[odes]` models** are solved exactly by default, so the OFV shifts slightly.
-  `ode_method = rk45` restores integration (#852).
+  `ode_method = rk45`, or a stiff method for a stiff model, integrates again (#852).
+- **Standard errors with `covariance_method = s` or `rsr`** now use NONMEM's `MATRIX=S` score
+  (#2974).
+- **`EVID=2` and `MDV=1` rows** now start a subject's clock, keep their place in the file at a
+  shared `TIME`, and run under their own occasion, as in NONMEM (#1809, #1810, #1876).
+- **`TIME` in `[individual_parameters]`** is the `TIME` as written, also after a reset that
+  restarts it (#1969).
 
 A model search started with another ferx version cannot be resumed: run it again without
 `--resume` (#3768).

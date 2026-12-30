@@ -1214,9 +1214,11 @@ next section recommends for SAEM in general.
 
 ### Comparing a SAEM fit to FOCEI: read the importance-sampled objective
 
-The `ofv` a SAEM fit reports is the FOCE approximation at the final estimates —
-SAEM has no objective of its own — and until 0.4.x (#1415) a method *chain*
-such as `method = [saem, imp]` computed it **without** the η–ε interaction,
+By default a SAEM fit reports NONMEM's SAEM objective as `ofv`
+([The reported OFV](#saem-reported-ofv)), which cannot be compared with a FOCEI OFV.
+The FOCE/Laplace value at the final estimates is what `saem_ofv = focei` reports,
+and until 0.4.x (#1415) a method *chain* such as `method = [saem, imp]` computed it
+**without** the η–ε interaction,
 while `method = saem` alone and every FOCEI fit computed it with. On the
 thiotepa model that is a 175-unit difference at the same estimates, and it was
 the bulk of the "SAEM is 341 units worse than FOCEI" that #1415 reported. A
@@ -2176,7 +2178,7 @@ Running covariance step...
 ```
 
 The `FOCE/Laplace OFV = ...` line is printed **before** the covariance step starts (#893). It is the diagnostic value; the reported OFV (NONMEM's SAEM objective by default, the importance-sampled `−2 log L` under `saem_ofv = imp`) follows in the final report. See [The reported OFV](#saem-reported-ofv).
-SAEM only learns its OFV at the very end (the final FOCE approximation), and the
+SAEM computes this value only at the very end, and the
 covariance matrix is often the most expensive part of the run — so seeing the OFV
 first lets you interrupt (Ctrl-C) when the OFV already rules the run out, instead of
 waiting for a covariance matrix you won't use.
