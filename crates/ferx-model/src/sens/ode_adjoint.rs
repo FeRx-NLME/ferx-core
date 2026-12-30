@@ -3877,14 +3877,6 @@ pub fn exact_obs_values_kept(
     Some(ObsPull { plan, fwd, frem })
 }
 
-/// The IOV FOCE-family marginal scores FREM rows by a sentinel, not the kernel's `l`, so the
-/// kernel's `H̃` and inner gradient are not that subject's (`exact_htilde` and
-/// `exact_inner_gradient_in` decline). The conditional objective the quadrature integrates
-/// scores them as the kernel does, so [`exact_inner_hessian`] serves them.
-pub fn iov_frem_mismatch(model: &CompiledModel, subject: &Subject) -> bool {
-    model.n_kappa > 0 && subject.fremtype.iter().any(|&ft| ft > 0)
-}
-
 /// Why [`exact_inner_hessian_or_decline`] has no Hessian at a point. Each is a *value*
 /// condition at that `(θ, η)` or a shape the caller never builds, none a scope exclusion of a
 /// parsed model: the objective the Hessian belongs to is itself repelled (or never asked) there,
@@ -4015,10 +4007,6 @@ pub fn exact_htilde(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
 ) -> Option<DMatrix<f64>> {
     let (model, w, eta, lay) = resolve(model, subject, &params.theta, eta, None)?;
-    // IOV scores FREM rows by a sentinel, not the kernel's `l`.
-    if iov_frem_mismatch(model, subject) {
-        return None;
-    }
     // A subject's non-Gaussian records add their term's exact η-Hessian, as FOCEI's own
     // objective adds it to `H̃` (`foce_subject_nll_cov_split`).
     let ng = if subject.obs_records.is_empty() {
@@ -4087,8 +4075,7 @@ pub fn exact_inner_gradient_in(
     eta: &[f64], frozen: Option<&[f64]>,
 ) -> Option<Vec<f64>> {
     let (model, w, eta, lay) = resolve(model, subject, &params.theta, eta, layout)?;
-    // IOV scores FREM rows by a sentinel, not the kernel's `l`.
-    if iov_frem_mismatch(model, subject) || !likelihood_supported(model, subject, params) {
+    if !likelihood_supported(model, subject, params) {
         return None;
     }
     let p = canonical_jets1(

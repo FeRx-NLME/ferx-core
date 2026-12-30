@@ -91,6 +91,21 @@ fn frem() -> (String, Subject) {
     (text, s)
 }
 
+/// [`frem`] with an occasion effect on clearance, and a subject of two occasions whose first row
+/// is the covariate's.
+fn frem_with_occasions() -> (String, Subject) {
+    let text = frem()
+        .0
+        .replace("  sigma PROP", "  kappa K_CL ~ 0.04\n  sigma PROP")
+        .replace("exp(ETA_CL)", "exp(ETA_CL + K_CL)");
+    let s = Subject {
+        observations: vec![75.0, 2.0, 4.6, 1.2],
+        fremtype: vec![100, 0, 0, 0],
+        ..two_occasions()
+    };
+    (text, s)
+}
+
 /// `−log p(y | z)` by the native objective: the joint value less the prior's.
 fn native(model: &CompiledModel, s: &Subject, p: &ModelParameters, z: &[f64]) -> f64 {
     let (eta, kappa) = z.split_at(model.n_eta);
@@ -157,6 +172,10 @@ fn two_calls(
 #[test]
 fn one_solve_gives_what_the_two_calls_give() {
     let (frem, frem_subject) = frem();
+    let (frem_iov, frem_iov_subject) = frem_with_occasions();
+    let frem_iov_ruv = frem_iov
+        .replace("  sigma PROP", "  omega ETA_R ~ 0.04\n  sigma PROP")
+        .replace("proportional(PROP)", "proportional(PROP)\n  iiv_on_ruv = ETA_R");
     let mut endpoints = subject();
     endpoints.obs_cmts = vec![1, 1, 2];
     let mut weighed = subject();
@@ -182,6 +201,8 @@ fn one_solve_gives_what_the_two_calls_give() {
         ("two σ", with(&[TWO_SIGMA, COMBINED]), subject()),
         ("occasions", iov(), two_occasions()),
         ("FREM", frem, frem_subject),
+        ("FREM with occasions", frem_iov, frem_iov_subject.clone()),
+        ("FREM with occasions and a residual η", frem_iov_ruv, frem_iov_subject),
         ("a residual η", with(&residual_eta), subject()),
         ("two endpoints", with(&by_cmt) + tight, amounts(endpoints)),
         ("a magnitude without θ", with(&weight) + se, weighed),
@@ -297,16 +318,6 @@ fn what_one_reverse_does_not_carry_is_declined() {
         let z = vec![0.1; model.n_eta];
         assert!(data_gradient(&model, &s, &model.default_params, &z).is_none(), "{label}");
     }
-    // FREM rows beside occasions; the same model serves a subject without them.
-    let (text, _) = frem();
-    let text = text
-        .replace("  sigma PROP", "  kappa K_CL ~ 0.04\n  sigma PROP")
-        .replace("exp(ETA_CL)", "exp(ETA_CL + K_CL)");
-    let model = parse_model_string(&text).expect("parses");
-    let z = vec![0.1; model.n_eta + 2];
-    let covariate = Subject { fremtype: vec![100, 0, 0, 0], ..two_occasions() };
-    assert!(data_gradient(&model, &covariate, &model.default_params, &z).is_none(), "FREM + IOV");
-    assert!(data_gradient(&model, &two_occasions(), &model.default_params, &z).is_some());
     // Served, but the value is not finite.
     let model = parse_model_string(MODEL).expect("parses");
     let s = Subject { observations: vec![4.1, f64::NAN, 1.6], ..subject() };
@@ -334,4 +345,65 @@ fn a_kept_solve_weighed_again_is_a_new_one() {
     let (again, new) = (pass(&other, Some(pass(&p.sigma.values, None))), pass(&other, None));
     assert_eq!((again.data, &again.d_z, &again.d_theta), (new.data, &new.d_z, &new.d_theta));
     assert_ne!(again.data, pass(&p.sigma.values, None).data, "premise: σ matters");
+}
+
+/// A covariate row beside occasions has the curvature, the search and the start of one without
+/// them:
+/// - the row adds `1/σ_cov²` at its own η to the Gauss–Newton curvature and nothing else;
+/// - the search runs on the exact gradient, from the row's own value, and ends where the native
+///   objective's differences are zero.
+#[test]
+fn a_covariate_row_beside_occasions_has_its_curvature_and_its_mode() {
+    use crate::estimation::inner_optimizer::{find_ebe_for_stage, iov_inner_subject_route};
+    use crate::sens::ode_provider::adjoint::exact_htilde;
+    use crate::types::{EstimationMethod, FitOptions};
+    let (text, s) = frem_with_occasions();
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let z = [0.21, -0.13, 4.7, 0.17, -0.11];
+    let h = exact_htilde(&model, &s, p, &z).expect("a curvature");
+    let mut rest = s.clone();
+    for rows in [&mut rest.obs_times, &mut rest.observations] {
+        rows.remove(0);
+    }
+    (rest.obs_cmts.remove(0), rest.occasions.remove(0), rest.cens.remove(0));
+    rest.fremtype = vec![0; 3];
+    let without = exact_htilde(&model, &rest, p, &z).expect("a curvature");
+    let own = 1.0 / p.sigma.values[1].powi(2);
+    for (at, (a, b)) in h.iter().zip(without.iter()).enumerate() {
+        let want = if at == 2 * 5 + 2 { own } else { 0.0 };
+        assert!((a - b - want).abs() < 1e-9 * (1.0 + a.abs()), "entry {at}: {a} beside {b}");
+    }
+
+    assert!(iov_inner_subject_route(&model, &s, &p.theta).is_some(), "the exact gradient");
+    // A covariate four standard deviations out: its row holds the η there from the start.
+    let s = Subject { observations: vec![110.0, 2.0, 4.6, 1.2], ..s };
+    let options = FitOptions { method: EstimationMethod::Saem, ..FitOptions::default() };
+    let (ebe, searches) = crate::estimation::inner_optimizer::record_inner_solves(|| {
+        find_ebe_for_stage(&model, &s, p, 200, 1e-8, None, None, 0, &options)
+    });
+    assert_eq!(searches.starts[0].psi, [0.0, 0.0, 40.0], "the start");
+    let mode: Vec<f64> =
+        ebe.eta.iter().chain(ebe.kappas.iter().flat_map(|k| k.iter())).copied().collect();
+    assert!(ebe.converged && !ebe.used_fallback, "the search settles on the gradient");
+    assert!((mode[2] - 40.0).abs() < 0.01, "the covariate's η is at its row: {}", mode[2]);
+    let joint = |z: &[f64]| {
+        let (eta, kappa) = z.split_at(model.n_eta);
+        let kappas: Vec<&[f64]> = kappa.chunks(model.n_kappa).collect();
+        let (iov, mut pk) = (p.omega_iov.as_ref(), EventPkParams::default());
+        #[rustfmt::skip]
+        let nll = individual_nll_iov_with_scratch_and_schedule(
+            &model, &s, &p.theta, eta, &kappas, &p.omega, iov, &p.sigma.values, &mut pk, None,
+        );
+        nll
+    };
+    for i in 0..mode.len() {
+        let at = |by: f64| {
+            let mut z = mode.clone();
+            z[i] += by;
+            joint(&z)
+        };
+        let slope = (at(1e-5) - at(-1e-5)) / 2e-5;
+        assert!(slope.abs() < 1e-4, "z {i}: the native objective's slope at the mode is {slope}");
+    }
 }

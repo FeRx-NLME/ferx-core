@@ -265,10 +265,6 @@ pub(crate) fn iov_fd_reason(model: &CompiledModel, subject: &Subject) -> &'stati
     if !crate::sens::ode_provider::adjoint::recorder_in_scope(model) {
         return "model outside IOV analytic scope";
     }
-    // `iov_inner_rule`'s FREM clause: the IOV marginal refuses the subject's FREM rows.
-    if crate::stats::likelihood::iov_refuses_frem(model, subject) {
-        return "FREM rows (the IOV marginal refuses them)";
-    }
     // A nested-level subject never given its cells has no compact axes (#1082): every
     // recording declines it (`StackedLayout::sens_of` is `None`), on every model class.
     if crate::stats::nested_levels::unprepared(model, subject) {
@@ -4359,6 +4355,11 @@ fn find_ebe_iov_seeded(
         None => eta_init,
     };
     let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
+    if warm.is_none() && model.frem_config.is_some() {
+        // A cold start has each FREM η at its covariate row's own value; see [`cold_eta_seed`].
+        let seed = cold_eta_seed(model, subject, params, n_eta);
+        x.iter_mut().zip(&seed).for_each(|(x, s)| *x += s);
+    }
     // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
     let joint = warm.is_some_and(|w| w.len() == n_flat);
@@ -5168,10 +5169,6 @@ fn iov_inner_rule(model: &CompiledModel, subject: &Subject, has_omega_iov: bool)
     // a TTE + IOV model would then report an analytic label and run FD. A subject with no
     // Gaussian rows needs no recorder at all.
     (crate::sens::ode_provider::adjoint::recorder_in_scope(model) || subject.obs_times.is_empty())
-        // The IOV marginal refuses a subject's FREM rows (its inner objective scores them
-        // by the covariate variance over the *PK* prediction, which is not the kernel's
-        // `θ_i + η_e` row), so no exact inner gradient is the gradient of what is solved.
-        && !crate::stats::likelihood::iov_refuses_frem(model, subject)
         && has_omega_iov
         && !analytic_inner_common_bail(model)
         && non_gaussian_eta_grad_served(model, subject)
@@ -6718,7 +6715,17 @@ fn iov_gradient_from_rows(
     let m3 = matches!(model.bloq_in_force(), crate::types::BloqMethod::M3);
     // #658: per-observation residual endpoint keys (covariate selector or CMT).
     let err_keys = model.error_spec.obs_keys(subject);
-    let coupled = residual_cov.is_dense() && iov_inner_residual_correlation(model, subject);
+    // A FREM covariate row has its own variance (`EPSCOV`), no slope of it in `f` and no
+    // `iiv_on_ruv` scale, as in the pass without occasions and in the objective
+    // (`individual_nll_iov_frozen_in`), which scores a subject with such rows row by row.
+    let frem_ov = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    );
+    let coupled = residual_cov.is_dense()
+        && iov_inner_residual_correlation(model, subject)
+        && !subject.fremtype.iter().any(|&ft| ft > 0);
     // Censored rows are scored one by one, beside the coupled ones.
     if coupled && model.bloq_in_force().has_censored_row(&subject.cens) {
         return None;
@@ -6761,6 +6768,12 @@ fn iov_gradient_from_rows(
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
     let mut w = solve.weights(if coupled { 0 } else { rows.len() });
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
+        if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
+            let e = subject.observations[j] - obs.f;
+            solve.weigh(&mut w, j, -e / v, obs, &mut grad);
+            data_rows.add(e, v);
+            continue;
+        }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
         // so the two cannot drift (Gaussian coef + `1 − ε²/v`, or the M3-censored `h·m`).

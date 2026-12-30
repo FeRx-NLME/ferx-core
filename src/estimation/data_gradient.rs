@@ -11,7 +11,6 @@ use crate::estimation::inner_optimizer::{
     analytic_eta_nll_value_gradient_iov_frozen, analytic_eta_nll_value_gradient_with_schedule,
     Keep, PassExtras,
 };
-use crate::stats::likelihood::iov_refuses_frem;
 use crate::stats::stacked_layout::StackedLayout;
 use crate::types::{BloqMethod, CompiledModel, ModelParameters, Subject};
 use ferx_model::internal::CompiledModelInternal as _;
@@ -29,7 +28,7 @@ pub(crate) struct DataGradient {
 
 /// The data term at `z` and its gradient. `None` where one reverse does not give all of it:
 /// censored rows under M3, correlated residuals, an SDE model, a residual magnitude that reads θ,
-/// a record without an exact gradient, nested levels, FREM rows beside occasions, anything the recorders do not serve, and a
+/// a record without an exact gradient, nested levels, anything the recorders do not serve, and a
 /// value or gradient that is not finite.
 pub(crate) fn data_gradient(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: &[f64],
@@ -48,12 +47,8 @@ pub(crate) fn data_gradient(
     let mut rows = Vec::new();
     if model.n_kappa > 0 {
         let layout = StackedLayout::sens_of_cached(model, subject)?;
-        // Nested levels share occasion effects: their axes are not `z`'s. The pass over occasions
-        // scores a FREM row as a measured one.
-        if layout.nested().is_some()
-            || layout.n_axes() != z.len()
-            || iov_refuses_frem(model, subject)
-        {
+        // Nested levels share occasion effects: their axes are not `z`'s.
+        if layout.nested().is_some() || layout.n_axes() != z.len() {
             return None;
         }
         #[rustfmt::skip]

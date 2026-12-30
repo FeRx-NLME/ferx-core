@@ -1,0 +1,1 @@
+- A FREM covariate row in a model with occasion effects (`kappa`) is scored at the covariate's own variance by the exact inner gradient too, as the objective always did: the conditional mode search of such a subject (SAEM, IMP, AGQ) and `vi` now run on that gradient instead of finite differences, and a cold search starts each covariate's eta at its row (#3784).
