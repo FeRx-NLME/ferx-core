@@ -3417,9 +3417,6 @@ pub(crate) fn check_absorption_closed_form_support(
 ///   * **an ODE-accumulated hazard with an EVID=3/4 reset in the risk window**: the reset
 ///     zeroes `H`, so a gap goes negative; with `clock = reset` the pairing itself (#3152).
 ///
-/// A reset that restarts `TIME` opens a new risk window for an analytic hazard, so the gap across
-/// it is not checked (#3803).
-///
 /// For **`clock = reset`** only:
 ///
 ///   * **mid-stream right-censoring**: a censoring does not reset the renewal clock, so a
@@ -3469,8 +3466,6 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
             // Reset only: whether a right-censored row has already been seen for this
             // subject+cmt — any record after it is a mid-stream censor (rejected below).
             let mut seen_censor = false;
-            // The restart period of the previous record on this CMT.
-            let mut period = None;
             for r in &subject.obs_records {
                 let ObsRecord::Event { time, cmt: c, event_type, entry_time, .. } = r else {
                     // Non-TTE records are handled by their own endpoint; skip them.
@@ -3508,13 +3503,6 @@ fn check_rtte_records(model: &CompiledModel, population: &Population) -> Option<
                         subject.id
                     ));
                 }
-                // A reset that restarts `TIME` opens a new risk window for an analytic hazard,
-                // which runs on the data's `TIME` (#3803).
-                let here = Some(subject.restart_times.partition_point(|r| r <= time));
-                if period != here && !ode_cmts.contains(&cmt) {
-                    prev = f64::NEG_INFINITY;
-                }
-                period = here;
                 // An ODE hazard's gaps are `H(tₖ) − H(tₖ₋₁)` on one solve from the first record's
                 // entry; an EVID=3/4 reset in that window zeroes `H`, so a gap would fold to the
                 // silent 1e20 sentinel. A reset at a window end counts (which side of it `H` is

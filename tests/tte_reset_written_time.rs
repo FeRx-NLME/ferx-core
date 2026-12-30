@@ -12,6 +12,7 @@ mod common;
 
 use ferx_core::api::read_population_for;
 use ferx_core::parser::model_parser::parse_model_string;
+use ferx_core::stats::npde::compute_tte_npde;
 use ferx_core::types::{SimOutcome, TteObsDiagnostic};
 use ferx_core::{
     check_model_data, fit, simulate_with_options, vpc_cif, vpc_kmmc, vpc_tte, CompiledModel,
@@ -123,6 +124,11 @@ fn two_periods_score_as_two_subjects() {
             let want = ofv(&m, first) + ofv(&m, second);
             // Measured: at most 3.6e-15.
             assert!((both - want).abs() < 1e-12, "{family} {recurrence}: {both} against {want}");
+            // The second period's first row is at 3, after its own TENTRY of 1.
+            let early = second.replace(",2,5\n", ",2,1\n");
+            let both = ofv(&m, &format!("{first}#,3,.,3,1,0\n{early}"));
+            let want = ofv(&m, first) + ofv(&m, &early);
+            assert!((both - want).abs() < 1e-12, "{family} {recurrence}: {both} against {want}");
         }
     }
 }
@@ -220,6 +226,10 @@ fn every_reader_of_the_records_is_on_the_written_time() {
                 .collect()
         });
         assert!(draws[0].iter().any(|d| !d.1) && draws[1].iter().any(|d| !d.1));
+        let (npde, _) = compute_tte_npde(&m, &pop, &m.default_params, 200, Some(3), None).unwrap();
+        for (score, subject) in npde.iter().zip(&scored.subjects) {
+            assert_eq!(score[0].time, subject.tte_rows[0].time);
+        }
         let vpc = VpcTteOptions { n_sim: 60, sim: sim(None), ..Default::default() };
         let mut kmmc = VpcKmmcOptions::new("WT");
         kmmc.vpc = vpc.clone();
