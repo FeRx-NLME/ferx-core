@@ -88,8 +88,7 @@ fn arm_a5(entry: f64) -> String {
 
 /// A6: A1 plus an `EVID=3` reset at 25, *after* the event, and optionally the `EVID=0,
 /// MDV=1` record at `t = 5`. The reset makes `try_joint_pktte_shared_solve` decline, so
-/// this arm runs the dedicated engine. Unlike A4's reset at 15, it cannot zero the hazard
-/// accumulated before the event, so the record's `[5, 10]` window reaches `H(20)`.
+/// this arm runs the dedicated engine. The record's `[5, 10]` window reaches `H(20)`.
 fn arm_a6(record: bool) -> String {
     let record_row = if record { "1,5,.,0,.,2,0,1,0,0,0\n" } else { "" };
     format!(
