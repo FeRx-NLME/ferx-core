@@ -256,8 +256,8 @@ pub(crate) fn validate_tte_simulatable(
     // `simulate_tte` draws one time per record, each a competing cause, so several records of
     // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
     // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
-    // An interval across a restart of `TIME` is no interval, and its `TENTRY` is on neither end's
-    // clock, so it is refused as in `fit()` (#3803).
+    // An interval across a restart of `TIME` is no interval: its two ends, and its `TENTRY` with
+    // the left one, are on two clocks. It is refused as in `fit()` (#3803).
     let one_record_per_subject = || {
         use crate::model_checks::{restart_inside_record, single_event_records};
         for (subject, cmt, spans) in single_event_records(model, population) {
