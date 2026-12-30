@@ -155,6 +155,8 @@ fn term_plans_at<S: crate::survival::SubjectTerm>(
 pub enum TermKind {
     /// Every non-Gaussian endpoint summed (`NonGaussianTerm`).
     NonGaussian,
+    /// Their sum differentiated in some θ too (`OverTheta`).
+    OverTheta,
     Tte,
     /// Read only by the `markov` endpoints.
     #[cfg(feature = "markov")]
@@ -169,6 +171,7 @@ impl TermKind {
     fn key(self) -> u8 {
         match self {
             TermKind::NonGaussian => 1,
+            TermKind::OverTheta => 6,
             TermKind::Tte => 2,
             #[cfg(feature = "markov")]
             TermKind::Ctmm => 3,
@@ -250,6 +253,49 @@ pub fn non_gaussian_jets2_planned(
     let n = eta.len();
     let (_, lanes, _) = forward(&plans, layout2(n), theta, eta)?;
     Some(jets2(n, &lanes))
+}
+
+/// The subject's non-Gaussian term as a function of `z = [η, θ_cols]`: the recording's
+/// differentiated inputs are then the random effects and those θ alike.
+#[cfg(feature = "survival")]
+struct OverTheta<'a> {
+    term: crate::survival::NonGaussianTerm<'a>,
+    cols: &'a [usize],
+}
+
+#[cfg(feature = "survival")]
+impl crate::survival::SubjectTerm for OverTheta<'_> {
+    fn eval<T: crate::sens::num::vm::VmNum>(&self, theta: &[T], z: &[T]) -> Option<T> {
+        let (eta, moved) = z.split_at(z.len() - self.cols.len());
+        let mut theta = theta.to_vec();
+        for (&c, &v) in self.cols.iter().zip(moved) {
+            theta[c] = v;
+        }
+        self.term.eval(&theta, eta)
+    }
+}
+
+/// The exact Hessian of the subject's non-Gaussian term in `[η, θ_cols]` jointly.
+#[cfg(feature = "survival")]
+pub fn non_gaussian_joint_hessian(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &[usize],
+) -> Option<Vec<Vec<f64>>> {
+    let z: Vec<f64> = eta.iter().copied().chain(cols.iter().map(|&c| theta[c])).collect();
+    let n = z.len();
+    let key = kj::SubjectKey::new(model, subject, n, theta.len())
+        .with_kind(TermKind::OverTheta.key())
+        .with_variant(kj::Desc::of_value(&cols));
+    let term = OverTheta { term: crate::survival::NonGaussianTerm::new(model, subject), cols };
+    let (_, lanes, _) = term_forward(key, &term, layout2(n), theta, &z)?;
+    let (q, _, h) = jets2(n, &lanes);
+    (q.is_finite() && h.iter().flatten().all(|v| v.is_finite())).then_some(h)
+}
+
+#[cfg(not(feature = "survival"))]
+pub fn non_gaussian_joint_hessian(
+    _: &CompiledModel, _: &Subject, _: &[f64], _: &[f64], _: &[usize],
+) -> Option<Vec<Vec<f64>>> {
+    None
 }
 
 #[cfg(feature = "survival")]
@@ -370,9 +416,9 @@ pub(super) fn non_gaussian_theta_seeds_planned(
 #[cfg(feature = "survival")]
 /// The term's value and θ-gradient at fixed `eta`, from the plan: the value-layout forward and
 /// its reverse seeded on the value ([`non_gaussian_theta_score`]'s quantity).
-pub(super) fn non_gaussian_theta_score_planned(
+pub(super) fn non_gaussian_score_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-) -> Option<(f64, Vec<f64>)> {
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
     let term = crate::survival::NonGaussianTerm::new(model, subject);
     let key = term_key(model, subject, TermKind::NonGaussian, theta, eta)?;
     let layout = Layout::F64;
@@ -381,6 +427,5 @@ pub(super) fn non_gaussian_theta_score_planned(
     if !plan.reverse_from(&fw, layout, 1, &mut u_bar, &mut p_bar, &[1.0]) {
         return None;
     }
-    let q = lanes[0];
-    (q.is_finite() && p_bar.iter().all(|v| v.is_finite())).then_some((q, p_bar))
+    Some((lanes[0], u_bar, p_bar))
 }
