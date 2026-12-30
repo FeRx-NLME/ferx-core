@@ -6110,11 +6110,11 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
     // The rows' weights in the gradient, the predictions' then the EKF variances'.
-    let mut w = vec![0.0; sens.len()];
+    let mut w = solve.weights(sens.len());
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
             let e = subject.observations[j] - obs.f;
-            w[j] = -e / v;
+            solve.weigh(&mut w, j, -e / v, obs, &mut grad);
             data_rows.add(e, v);
             continue;
         }
@@ -6134,9 +6134,9 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             p.map_or(0.0, |p| p.f),
             variances.at(err_keys[j]),
         )?;
-        w[j] = coef;
-        if p.is_some() {
-            w[f_rows.len() + j] = coef_p;
+        solve.weigh(&mut w, j, coef, obs, &mut grad);
+        if let Some(p) = p {
+            solve.weigh(&mut w, f_rows.len() + j, coef_p, p, &mut grad);
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
         if score_rows {
@@ -6146,7 +6146,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
-    let d_theta = solve.pull(&sens, f_rows.len(), &w, &mut grad)?;
+    let d_theta = solve.pull(&w, &mut grad)?;
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
     }
@@ -6232,8 +6232,8 @@ pub(crate) struct Solve {
 }
 
 thread_local! {
-    /// The row buffers of dropped [`Solve`]s, each row's `∂f/∂η` with it, for the next ones: a
-    /// transition makes and drops a solve per leapfrog step.
+    /// The row buffers of dropped [`Solve`]s, each row's `∂f/∂η` with it, for the next ones: an
+    /// estimator makes and drops a solve per gradient.
     static SPARE_ROWS: RefCell<Vec<Vec<crate::sens::provider::ObsGrad>>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -6241,6 +6241,9 @@ thread_local! {
 impl Drop for Solve {
     fn drop(&mut self) {
         let rows = std::mem::take(&mut self.rows);
+        if rows.is_empty() {
+            return;
+        }
         let _ = SPARE_ROWS.try_with(|s| {
             let mut s = s.borrow_mut();
             if s.len() < 8 {
@@ -6303,29 +6306,32 @@ impl Solve {
         self.keep != Keep::Nothing
     }
 
-    /// Add `Σ_j w_j ∂row_j/∂z` to `grad`, over the rows' own `∂f/∂η` or by one reverse, which
-    /// gives the same in θ.
-    fn pull(
-        &self, rows: &[crate::sens::provider::ObsGrad], n_obs: usize, w: &[f64], grad: &mut [f64],
-    ) -> Option<Vec<f64>> {
-        match &self.tape {
-            Some(_) if self.keep == Keep::Value => {}
-            Some(tape) => return tape.pull(w, grad),
-            None => {
-                let mut add = |j: usize| {
-                    let row = grad.iter_mut().zip(&rows[j].df_deta);
-                    row.for_each(|(g, d)| *g += w[j] * d);
-                };
-                for j in 0..n_obs {
-                    add(j);
-                    // An SDE subject's variance row beside its prediction's.
-                    if rows.len() > n_obs {
-                        add(n_obs + j);
-                    }
-                }
-            }
+    /// The weights on `rows` rows that [`Self::weigh`] collects: none without a tape.
+    fn weights(&self, rows: usize) -> Vec<f64> {
+        vec![0.0; if self.tape.is_some() { rows } else { 0 }]
+    }
+
+    /// Row `j`'s weight `w`: kept for the reverse ([`Self::pull`]), or, where the row has its own
+    /// `∂f/∂η`, `w` times that added to `grad` at once.
+    #[inline]
+    fn weigh(
+        &self, weights: &mut [f64], j: usize, w: f64, row: &crate::sens::provider::ObsGrad,
+        grad: &mut [f64],
+    ) {
+        if self.tape.is_some() {
+            weights[j] = w;
+        } else {
+            grad.iter_mut().zip(&row.df_deta).for_each(|(g, d)| *g += w * d);
         }
-        Some(Vec::new())
+    }
+
+    /// Add `Σ_j w_j ∂row_j/∂z` over the kept weights to `grad`, and give the same in θ, by one
+    /// reverse; nothing without a tape, or while the reverse is left for later.
+    fn pull(&self, weights: &[f64], grad: &mut [f64]) -> Option<Vec<f64>> {
+        match &self.tape {
+            Some(tape) if self.keep != Keep::Value => tape.pull(weights, grad),
+            _ => Some(Vec::new()),
+        }
     }
 
     /// End a kept pass: the data term's value (`rows`: the Gaussian rows' share) and derivatives
@@ -6471,7 +6477,7 @@ fn dense_residual_data_gradient(
     let mut grad: Vec<f64> = if solve.tape.is_some() {
         w.extend(w_p.iter().map(|w| 0.5 * w));
         let mut grad = vec![0.0; n];
-        *d_theta = solve.pull(sens, n_obs, &w, &mut grad)?;
+        *d_theta = solve.pull(&w, &mut grad)?;
         grad
     } else {
         (0..n)
@@ -6770,7 +6776,7 @@ fn iov_gradient_from_rows(
     let mut data_rows = crate::stats::residual_error::GaussianRows::default();
     let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
-    let mut w = vec![0.0; if coupled { 0 } else { rows.len() }];
+    let mut w = solve.weights(if coupled { 0 } else { rows.len() });
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
@@ -6791,9 +6797,9 @@ fn iov_gradient_from_rows(
             p.map_or(0.0, |p| p.f),
             variances.at(err_keys[j]),
         )?;
-        w[j] = coef;
-        if p.is_some() {
-            w[sens.len() + j] = coef_p;
+        solve.weigh(&mut w, j, coef, obs, &mut grad);
+        if let Some(p) = p {
+            solve.weigh(&mut w, sens.len() + j, coef_p, p, &mut grad);
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
         if value_ok || solve.kept() {
@@ -6803,7 +6809,7 @@ fn iov_gradient_from_rows(
         }
     }
     if !coupled {
-        data.d_theta = solve.pull(rows, rows.len(), &w, &mut grad)?;
+        data.d_theta = solve.pull(&w, &mut grad)?;
     }
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;

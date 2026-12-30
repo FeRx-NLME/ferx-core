@@ -1873,6 +1873,34 @@ fn a_newton_solve_that_loses_its_information_is_reported_by_the_fit() {
     assert!(!clean.iter().any(|w| w.contains("lost the expected information")), "{clean:?}");
 }
 
+/// A σ-only M-step (every θ pinned) is one numerical M-step to the fit's warning, however many
+/// solves it takes: counted when it converges, and with a prediction that is not finite reported
+/// once, with that cause and not a lost recording.
+#[test]
+fn a_sigma_only_mstep_is_counted_once_with_its_own_cause() {
+    use crate::estimation::mstep_newton::NewtonTally;
+    use crate::types::MstepOptimizer::Newton;
+    let model = no_eta_theta_model();
+    let population = no_eta_population(&model, &[1.3, 12.0, 2.6, 26.0]);
+    let mut p = packed_start();
+    p.theta_lower = p.log_theta.clone();
+    p.theta_upper = p.log_theta.clone();
+    let mut etas = eta_draws().swap_remove(0);
+    let tally = NewtonTally::default();
+    let run = |etas: &[Vec<f64>]| {
+        maximiser_tallied(&model, &population, &p, etas, &[], Newton, 10, false, Some(&tally))
+    };
+    let (_, sigma) = run(&etas);
+    assert!((sigma[0] - p.log_sigma[0]).abs() > 1e-3, "premise: the solve moves sigma");
+    assert!(tally.warning("SAEM").is_none(), "converged: nothing to say");
+    etas[2][0] = f64::NAN;
+    let _ = run(&etas);
+    let w = tally.warning("SAEM").expect("the second M-step had no finite start");
+    assert!(w.contains("handed 1 of 2 numerical M-steps"), "{w}");
+    assert!(w.contains("1 started where the objective is not finite"), "{w}");
+    assert!(!w.contains("lost the expected information"), "{w}");
+}
+
 /// An ODE one-compartment fixture the adjoint declines at run time (no compiled readout
 /// program), so the θ score of a fit on it is a forward difference. `v_expr` makes V either
 /// mu-referenced (`TVV * exp(ETA_V)`: every θ is the closed-form step's, a σ-only numerical

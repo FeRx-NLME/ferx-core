@@ -2763,6 +2763,9 @@ fn theta_sigma_mstep_light(
     let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
     let free: Vec<usize> =
         (0..n_sigma).filter(|&k| lower[n_theta + k] < upper[n_theta + k]).collect();
+    // The evaluations of a Newton solve on σ alone that ended without an answer: the general one
+    // below would repeat it, the objective being the same.
+    let mut spent = None;
     if mstep_optimizer == MstepOptimizer::Newton && !theta_free && !free.is_empty() {
         let theta = unpack_thetas(&x[..n_theta]);
         let rows = sigma_rows(
@@ -2792,15 +2795,21 @@ fn theta_sigma_mstep_light(
             budget,
             MSTEP_FTOL_REL,
             |s| finite_value(rows.score(&of(s), &free, false).val),
-            |s| Some(rows.score(&of(s), &free, true)).filter(|r| r.val.is_finite()),
+            |s| {
+                let mut r = rows.score(&of(s), &free, true);
+                finite_grad(&mut r.grad);
+                r.val = finite_value(r.val);
+                Some(r)
+            },
             tally,
         );
+        for (&k, s) in free.iter().zip(&s) {
+            x[n_theta + k] = *s;
+        }
+        spent = Some(solve.evals);
         if solve.converged {
             #[cfg(test)]
             note_mstep_route(2);
-            for (&k, s) in free.iter().zip(&s) {
-                x[n_theta + k] = *s;
-            }
             return (x[..n_theta].to_vec(), x[n_theta..].to_vec());
         }
     }
@@ -3079,22 +3088,29 @@ fn theta_sigma_mstep_light(
             mix_mstep.is_none(),
             "a mixture is outside `newton_scope_gap`: the fit resolves it to bobyqa"
         );
-        let mut xn = x.clone();
-        let solve = newton_solve(
-            &mut xn,
-            &lower,
-            &upper,
-            budget,
-            MSTEP_FTOL_REL,
-            |xv| obj(xv, None, &mut ()),
-            fused_mean,
-            tally,
-        );
-        if solve.converged {
-            #[cfg(test)]
-            note_mstep_route(2);
-            return (xn[..n_theta].to_vec(), xn[n_theta..].to_vec());
-        }
+        let spent = match spent {
+            Some(evals) => evals,
+            None => {
+                let mut xn = x.clone();
+                let solve = newton_solve(
+                    &mut xn,
+                    &lower,
+                    &upper,
+                    budget,
+                    MSTEP_FTOL_REL,
+                    |xv| obj(xv, None, &mut ()),
+                    fused_mean,
+                    tally,
+                );
+                if solve.converged {
+                    #[cfg(test)]
+                    note_mstep_route(2);
+                    return (xn[..n_theta].to_vec(), xn[n_theta..].to_vec());
+                }
+                x.copy_from_slice(&xn);
+                solve.evals
+            }
+        };
         // BOBYQA continues from where Newton stopped (its start when it took no step), with
         // what is left of the M-step's budget. It evaluates every point once, so a memo
         // that follows θ is retired, and one that holds a pinned θ is re-keyed on the
@@ -3102,8 +3118,7 @@ fn theta_sigma_mstep_light(
         if let Some(m) = pred_memo.as_ref() {
             m.continue_with_bobyqa();
         }
-        x.copy_from_slice(&xn);
-        remaining = budget.saturating_sub(solve.evals);
+        remaining = budget.saturating_sub(spent);
         if remaining == 0 {
             #[cfg(test)]
             note_mstep_route(0);

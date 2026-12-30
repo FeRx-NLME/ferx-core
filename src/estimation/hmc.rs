@@ -125,10 +125,6 @@ pub fn hmc_step(
 
     let n_eta = eta.len();
 
-    // `last_nll` carries NLL(η_proposal) out of the leapfrog without a second
-    // evaluation. NLL is computed by the same `individual_nll` the caller used for
-    // `nll_current`, so the Metropolis ratio is exact.
-    let last_nll = Cell::new(nll_current);
     // The model-level scope probe above only settles `eta`; a leapfrog step can
     // still reach a point the provider can't differentiate (e.g. a residual
     // variance `v <= 0`). If that happens mid-trajectory, a zero gradient would
@@ -137,7 +133,6 @@ pub fn hmc_step(
     // failed/divergent move (reject, stay put) rather than silently biasing.
     let grad_failed = Cell::new(false);
     let grad_fn = |q: &[f64]| -> Vec<f64> {
-        last_nll.set(individual_nll(model, subject, theta, q, omega, sigma_values));
         match analytic_eta_nll_gradient(model, subject, theta, q, omega, sigma_values) {
             Some(g) => g,
             None => {
@@ -153,7 +148,9 @@ pub fn hmc_step(
         // Trajectory left the differentiable region — reject and flag divergent.
         return Some((eta.to_vec(), nll_current, false, true));
     }
-    let nll_prop = last_nll.get();
+    // The value at the end alone, by the same `individual_nll` the caller used for `nll_current`,
+    // so the Metropolis ratio is exact.
+    let nll_prop = individual_nll(model, subject, theta, &eta_prop, omega, sigma_values);
 
     // Metropolis accept/reject on ΔH = H_curr − H_prop.
     // H = NLL(η) + ½‖p‖²  (identity mass matrix).

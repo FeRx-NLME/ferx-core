@@ -9,6 +9,7 @@ pub(crate) mod clean_scan;
 pub(crate) mod cov_diagnostics;
 pub(crate) mod covariance;
 pub(crate) mod covariate_mu_ref;
+pub(crate) mod data_gradient;
 pub(crate) mod eta_density_mstep;
 pub(crate) mod fd_resolution;
 pub(crate) mod fit_inputs;

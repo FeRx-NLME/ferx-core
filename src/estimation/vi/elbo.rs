@@ -41,6 +41,7 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 
+use crate::estimation::data_gradient::data_gradient;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_grad, obs_nll_subject_grad_iov, obs_nll_subject_into_iov,
 };
@@ -49,7 +50,7 @@ use crate::estimation::inner_optimizer::{
 };
 use crate::estimation::parameterization::{lower_tri_iter, theta_packs_log, unpack_params};
 use crate::pk::EventPkParams;
-use crate::stats::likelihood::obs_nll_subject_into;
+use crate::stats::likelihood::{iov_refuses_frem, obs_nll_subject_into};
 use crate::types::{
     BloqMethod, CompiledModel, ErrorModel, ErrorSpec, ModelParameters, OmegaMatrix, Population,
     Subject,
@@ -420,7 +421,10 @@ fn eta_data_grad(
         // the `½ zᵀ Σ_b⁻¹ z` prior. Under the analytic KL that prior is accounted for
         // exactly, so subtract it here or every `μ` is pulled toward zero twice. The
         // subtraction uses the *stacked* prior, which is `Ω` itself without IOV.
-        let joint = if iov {
+        let joint = if iov && iov_refuses_frem(model, subject) {
+            // That pass scores a FREM row as a measured one.
+            None
+        } else if iov {
             analytic_eta_nll_gradient_iov(
                 model,
                 subject,
@@ -690,56 +694,65 @@ fn subject_terms(
         let z = family.sample(phi, &eps);
         let (eta, kappas) = split_stacked(&z, n_eta, n_kappa, k_occasions);
 
-        // Data term value and its ∂/∂(θ, σ) at this draw.
-        let (nll, g_ts) = if iov {
-            obs_nll_subject_grad_iov(
-                model,
-                subject,
-                &params.theta,
-                &params.sigma.values,
-                eta,
-                &kappas,
-                log_mask,
-                lower,
-                upper,
-                n_theta,
-                n_sigma,
-                scratch,
-            )
-        } else {
-            obs_nll_subject_grad(
-                model,
-                subject,
-                &params.theta,
-                &params.sigma.values,
-                eta,
-                log_mask,
-                lower,
-                upper,
-                n_theta,
-                n_sigma,
-                scratch,
-            )
+        // The data term, its ∂/∂(θ, σ) and its ∂/∂η at this draw: from one solve, or, where that
+        // does not serve, one call for each half.
+        let one = match cfg.eta_grad {
+            EtaGradMode::Fd => None,
+            _ => data_gradient(model, subject, params, &z),
+        };
+        let (nll, g_ts, g_eta, fd) = match one {
+            Some(d) => (d.nll, d.packed(&params.theta, log_mask, lower, upper), d.d_z, false),
+            None => {
+                let (nll, g_ts) = if iov {
+                    obs_nll_subject_grad_iov(
+                        model,
+                        subject,
+                        &params.theta,
+                        &params.sigma.values,
+                        eta,
+                        &kappas,
+                        log_mask,
+                        lower,
+                        upper,
+                        n_theta,
+                        n_sigma,
+                        scratch,
+                    )
+                } else {
+                    obs_nll_subject_grad(
+                        model,
+                        subject,
+                        &params.theta,
+                        &params.sigma.values,
+                        eta,
+                        log_mask,
+                        lower,
+                        upper,
+                        n_theta,
+                        n_sigma,
+                        scratch,
+                    )
+                };
+                let (g_eta, fd) = eta_data_grad(
+                    model,
+                    subject,
+                    &params.theta,
+                    params,
+                    &prior,
+                    &params.sigma.values,
+                    &z,
+                    &kappas,
+                    k_occasions,
+                    cfg.eta_grad,
+                    scratch,
+                );
+                (nll, g_ts, g_eta, fd)
+            }
         };
         data_nll += inv_s * nll;
         for (acc, gi) in grad_theta_sigma.iter_mut().zip(g_ts.iter()) {
             *acc += inv_s * gi;
         }
-
-        // Data term's ∂/∂η, pushed through the reparameterization path to φ.
-        let (g_eta, fd) = eta_data_grad(
-            model,
-            subject,
-            &params.theta,
-            params,
-            &prior,
-            &params.sigma.values,
-            &z,
-            &kappas,
-            k_occasions,
-            cfg.eta_grad,
-            scratch,
-        );
         if fd {
             if cfg.eta_grad == EtaGradMode::Analytic {
                 return Err(format!(
