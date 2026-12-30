@@ -300,8 +300,8 @@ fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
 }
 
 /// T3: the static dual walk's exact η-gradient and θ-score match Richardson differences of the
-/// production objective, `η = 0.1`, and its value matches the closed form, so a walk that loses or misplaces a dose dies on the value, not only on
-/// parity:
+/// production objective, `η = 0.1`, and its value matches the closed form, so a walk that loses
+/// or misplaces a dose dies on the value, not only on parity:
 ///
 /// - G2 and G5 at `t = 20`, the event moved to `t + 1` so the objective reads the post-dose
 ///   state: `−ln h(t+1) + ∫_t^{t+1} h`, plus the `H(t)` before the reset, which carries through
@@ -414,8 +414,9 @@ fn dual_walk_across_a_reset_band(src: &str, static_walk: bool, restart: bool) {
 /// doses. `H` carries through the reset (#3801), so with the threshold at the closed-form
 /// `H(t) + ∫_t^{t+3} h` it crosses at `t + 3`. When the reset restarts `TIME`, `H` starts at 0
 /// there, and `∫_t^{t+3} h` alone (above `H(t)`, so the walk cannot cross earlier) is the
-/// threshold; `simulate()` refuses that subject (`validate_tte_simulatable`). Reverting C in `apply_segment_boundary` re-fires the reset at the doses' breaks and
-/// loses both, so `H` grows at `H0` and crosses far later.
+/// threshold; `simulate()` refuses that subject (`validate_tte_simulatable`).
+/// Reverting C in `apply_segment_boundary` re-fires the reset at the doses' breaks and loses
+/// both, so `H` grows at `H0` and crosses far later.
 #[test]
 fn the_threshold_walk_keeps_the_doses_after_a_reset() {
     use crate::ode::ThresholdOutcome;

@@ -107,9 +107,10 @@ pub(crate) fn checked_record(
 }
 
 /// Each subject's one record on the single-event endpoint `cmt` as `(time, is an
-/// event)`, on the `TIME` of the data as `simulate()` returns it (#3803), in population order; `None` for a subject with none. Refuses a duplicated
-/// subject id, a record [`checked_record`] refuses, more than one record on `cmt` for a
-/// subject, and a population with no record on `cmt` at all.
+/// event)`, on the `TIME` of the data as `simulate()` returns it (#3803), in population order;
+/// `None` for a subject with none. Refuses a duplicated subject id, a record
+/// [`checked_record`] refuses, more than one record on `cmt` for a subject, and a population
+/// with no record on `cmt` at all.
 pub(crate) fn single_event_records(
     who: Entry, population: &Population, cmt: usize,
 ) -> Result<Vec<Option<(f64, bool)>>, EngineError> {

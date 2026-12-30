@@ -100,6 +100,21 @@ fn a_constant_hazard_does_not_see_a_reset() {
     }
 }
 
+/// The gap clock `TSLE` runs through a reset as well: a hazard that reads it scores as the
+/// built-in Weibull under `clock = reset`, with a reset inside a gap and without.
+#[test]
+fn the_gap_clock_runs_through_a_reset() {
+    let (_, before, after) = KINDS[3];
+    let gap = model("hazard = (1.5 / 20) * (TSLE / 20)^0.5", RESET);
+    let family = model("family = weibull\n  scale = 20\n  shape = 1.5", RESET);
+    let want = ofv(&family, &format!("{before}{after}"));
+    for reset in ["", RESET_ROWS[0], RESET_ROWS[1]] {
+        let got = ofv(&gap, &format!("{before}{reset}{after}"));
+        // Measured: 2.6e-8 at worst, also without a reset.
+        assert!((got - want).abs() < 1e-7, "{reset}: {got} against {want}");
+    }
+}
+
 /// NONMEM 7.6.0 with the hazard before each reset added back
 /// (`nonmem_anchor/hazard_through_reset.ctl`): one event, an interval-censored event, repeated
 /// events, and a censored subject with two resets.
@@ -126,7 +141,8 @@ fn nonmem_carries_the_hazard_through_a_reset() {
         let m = model(DRUG, if i == 2 { FORWARD } else { "" });
         let got = ofv(&m, &rows);
         println!("ID {id}: ferx {got}, NONMEM {want}, gap {:e}", got - want);
-        assert!((got - want).abs() < 1e-7, "ID {id}: ferx {got}, NONMEM {want}");
+        // Measured: 8.5e-10 at worst.
+        assert!((got - want).abs() < 1e-8, "ID {id}: ferx {got}, NONMEM {want}");
     }
 }
 

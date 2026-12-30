@@ -212,7 +212,9 @@ it with `E_TTE_RECORDS`, because the hazard does not exist there.
 A subject may have one record, or one event, in each such period. A repeated-event endpoint with a
 built-in family starts a new risk window there; one with a drug-driven `hazard =` is
 [refused](#rtte-resets-truncation). A censoring interval cannot run across the restart, because its
-two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS`.
+two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS` and `simulate()` with
+`E_TTE_NOT_SIMULATABLE`. `simulate()` draws one follow-up per subject, so give each period its
+own `ID` there.
 
 ferx agrees with NONMEM 7.6.0 on these data to 4e-15 in the objective of each subject, for every
 family, with one event, an interval-censored event and repeated events under either `clock`
@@ -618,9 +620,9 @@ inverse-CDF — localizing the crossing inside the solver step. Because a drug-d
 hazard can vanish (the drug clears, the hazard falls toward baseline, and an event may
 never fire), an ODE-TTE simulation **requires a finite `[simulation] horizon`**; a
 subject that has not crossed by the horizon is right-censored there. The hazard goes on through
-an EVID=3/4 reset. A reset that restarts `TIME`,
-left-truncated entry (`entry_time > 0`) and a repeated-events (`type = rtte`) endpoint are
-refused for ODE-TTE simulation with `E_TTE_NOT_SIMULATABLE` (repeated events: #3224). A negative or non-finite hazard fails loudly
+an EVID=3/4 reset. A reset that restarts `TIME` and left-truncated entry (`entry_time > 0`) are
+refused for ODE-TTE simulation with `E_TTE_NOT_SIMULATABLE`; repeated events are
+[simulated too](#simulating-repeated-events). A negative or non-finite hazard fails loudly
 during sampling — it is never silently treated as a censor.
 
 ::: {.callout-note}

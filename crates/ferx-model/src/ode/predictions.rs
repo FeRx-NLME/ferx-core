@@ -10565,9 +10565,9 @@ pub(crate) fn ode_walk_chz_thresholds(
         }
 
         // Same per-segment boundary handling as the fit-path dense solve — shared so
-        // a simulated event time is consistent with the fitted hazard. (A full EVID-3
-        // reset would zero CHZ; the `simulate` layer asserts ODE-TTE subjects carry
-        // none — selective per-state reset is Phase 3, §8.8.6.)
+        // a simulated event time is consistent with the fitted hazard. (A reset
+        // keeps CHZ unless it restarts `TIME`; the `simulate` layer refuses ODE-TTE
+        // subjects with such a restart, #3801.)
         let forcings = apply_segment_boundary(
             ode,
             subject,

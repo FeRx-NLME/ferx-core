@@ -83,14 +83,15 @@ pub fn tte_data_term(
 
 /// The analytic-family TTE data term over any [`PkNum`]; a dual instance seeded on the
 /// parameters gives their exact derivatives (#2437).
+#[cfg(any(test, feature = "test-support"))]
 pub fn analytic_tte_nll_g<T: PkNum>(
     records: &[ObsRecord], family: HazardFamily, recurrence: TteRecurrence, params: &[T],
 ) -> T {
     analytic_tte_nll_visit_g(records, family, recurrence, params, &mut |_| {})
 }
 
-/// [`analytic_tte_nll_g`] that also hands each scored record's [`RecordTerm`] to `visit`
-/// (#901): the loop that scores the likelihood is the loop that reports its terms.
+/// The analytic-family TTE term over any [`PkNum`], handing each scored record's [`RecordTerm`]
+/// to `visit` (#901): the loop that scores the likelihood is the loop that reports its terms.
 pub fn analytic_tte_nll_visit_g<T: PkNum>(
     records: &[ObsRecord], family: HazardFamily, recurrence: TteRecurrence, params: &[T],
     visit: &mut impl FnMut(RecordTerm<T>),

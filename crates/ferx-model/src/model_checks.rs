@@ -1588,7 +1588,10 @@ pub fn first_param_reaching_slice<'m>(
 #[derive(Clone, Copy)]
 pub struct AtRisk {
     start: f64,
-    end: f64,
+    /// The record's time, on the engine clock.
+    pub end: f64,
+    /// The latest its `TENTRY` can be: its time, or the start of its censoring interval.
+    enters_by: f64,
     /// Where the record's `H` starts, on the clock of its `TIME`: for messages.
     written_start: f64,
     /// The record ends in the event (exact or interval-censored), not in a censoring.
@@ -1626,6 +1629,10 @@ pub fn single_event_records<'a>(
                         Some(AtRisk {
                             start: restarts.copied().fold(*entry_time, f64::max),
                             end: *time,
+                            enters_by: match event_type {
+                                EventType::IntervalCensored { left, .. } => *left,
+                                _ => *time,
+                            },
                             // 0 is "no delayed entry"; any other start is on the record's clock.
                             written_start: if *entry_time == 0.0 {
                                 0.0
@@ -1696,7 +1703,9 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
             // Sorted by start, so if any two overlap, two neighbours do.
             let a = &spans[i - 1];
             if b.start < a.end {
-                let reset = subject.reset_times.iter().find(|&&t| a.end <= t && t < b.end);
+                // A pair that began before the reset cannot enter at it.
+                let between = |&&t: &&f64| a.end <= t && t < b.end && t <= b.enters_by;
+                let reset = subject.reset_times.iter().find(between);
                 let at_reset = reset.map_or(String::new(), |&t| {
                     let t = at(t);
                     format!(
@@ -1751,7 +1760,7 @@ fn has_ode_hazard(model: &CompiledModel, cmt: usize) -> bool {
 /// ODE-accumulated hazard (`ode`), a `TENTRY` before the first row of its period, where that
 /// period's `H` does not exist. A built-in family's `H` is a function of `TIME` and does.
 #[cfg(feature = "survival")]
-fn restart_inside_record(subject: &Subject, cmt: usize, ode: bool) -> Option<String> {
+pub fn restart_inside_record(subject: &Subject, cmt: usize, ode: bool) -> Option<String> {
     let written = |t: f64| shown(subject.param_time_at(t));
     subject.obs_records.iter().find_map(|r| {
         let ObsRecord::Event { time, entry_time, cmt: c, event_type } = r else {

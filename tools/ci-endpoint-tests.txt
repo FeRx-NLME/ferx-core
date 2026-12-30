@@ -30,6 +30,7 @@ discrete_tad
 dose_compartment_routing
 dtmm_nonmem_anchor
 endpoint_lead_clock_nonmem_anchor
+hazard_through_reset
 kappa_correlation_auto_lbfgs_fits
 kmmc_survfit_reference
 lagged_zero_order_break_times
@@ -71,7 +72,6 @@ tte_inner_fd_warning
 tte_ode_solve_failed
 tte_records_per_subject
 tte_reset_written_time
-hazard_through_reset
 tte_residuals_nonmem_anchor
 tte_smoke
 vi_dcm_omega_recovery
