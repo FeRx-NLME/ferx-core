@@ -2136,7 +2136,7 @@ fn fit_inner(
     // Inner-gradient FD-fallback notice for the gradient-driven methods: if some
     // (but not all) subjects fall outside the analytic (adjoint) scope, surface
     // it through warnings (not just the startup banner) per the AGENTS.md rule.
-    if chain.iter().any(|m| {
+    let inner_gradient_methods = chain.iter().any(|m| {
         matches!(
             m,
             EstimationMethod::Foce
@@ -2147,7 +2147,8 @@ fn fit_inner(
                 | EstimationMethod::Impmap
                 | EstimationMethod::Laplace
         )
-    }) {
+    });
+    if inner_gradient_methods {
         if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning_skipping(
             model,
             population,
@@ -2162,6 +2163,14 @@ fn fit_inner(
         ) {
             accumulated_warnings.push(w);
         }
+        // Whether `inner_kick = auto` kicks this model's inner solves, said once (#3814): on a
+        // flagged model they can make each outer evaluation several times costlier.
+        accumulated_warnings.extend(crate::estimation::inner_optimizer::inner_kick_auto_note(
+            model,
+            population,
+            options.inner_kick,
+            &init_params.theta,
+        ));
     }
 
     // The outer-gradient FD-fallback notice (#1154) is *not* emitted here. It reports

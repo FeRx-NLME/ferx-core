@@ -504,7 +504,7 @@ outer (population) one.
 | `gradient_fallback` | Info | A gradient / sampler fallback was taken. | None; note the slower path. |
 | `gradient_fallback` (`W_PLAN_FD_FALLBACK`) | Warning | Some subjects' compiled per-subject plan failed at run time, so those subjects took finite-difference derivatives for the quantity at hand. The message counts them (`k of N subjects`) and quotes the first failure's reason; `details` carries `n_subjects`, `n_total` and `reason`. It should never appear: results are correct but slower. | Report it as a bug with the model and data. |
 | `mu_referencing` | Warning / Info | Missing or partial mu-referencing. | Prefer `CL = TVCL * exp(ETA_CL)` forms for SAEM/Bayes. |
-| `optimizer_config` | Warning / Info | `global_search` config note or failure. | Check the global-search setup if disabled unexpectedly. |
+| `optimizer_config` | Warning / Info | `global_search` config note or failure. **Info** `W_INNER_KICK_AUTO`: `inner_kick = auto` runs kick restarts in the inner EBE solves of the subjects it counts, because the model's prediction has a kink ([details](estimation/foce.qmd#inner-loop-kinks), #3814). | Check the global-search setup if disabled unexpectedly. For `W_INNER_KICK_AUTO`, none needed; if the fit is slow, compare against `inner_kick = false`. |
 | `multi_start` | Info | Multi-start notes: how the starts compare (on every multi-start fit), and which starts failed. | Check whether the converged starts agree; see [What the starts did](model-file/fit-options.qmd#multi-start-spread). |
 | `cancelled` | Info | Run cancelled by the user. | None. |
 | `threads` | Info | Thread-count efficiency note. | Optionally tune `threads`. |

@@ -196,6 +196,37 @@ fn resolve_gradient_method_for_reporting(
     }
 }
 
+/// The `W_INNER_KICK_AUTO` note (#3814): under `inner_kick = auto`, how many subjects' inner
+/// solves run [`kink::kick_restarts`], said once per fit so that a slow fit can be traced to
+/// them. Each subject is counted by the gate both solve sites read ([`kink::kicks_allowed`]),
+/// on the route the gradient report resolves for it at `theta`. `None` under `true` or `false`
+/// (the user chose) and where no subject kicks: an unflagged model, or no subject on an
+/// analytic inner gradient.
+pub(crate) fn inner_kick_auto_note(
+    model: &CompiledModel, population: &Population, kick: InnerKick, theta: &[f64],
+) -> Option<String> {
+    if kick != InnerKick::Auto || !model.prediction_has_kink {
+        return None;
+    }
+    let subjects = &population.subjects;
+    let kicked = crate::par::map(subjects.len(), |i| {
+        let route = resolve_gradient_method_for_reporting(model, &subjects[i], theta);
+        kink::kicks_allowed(model, route == InnerGradientMethod::Analytic, kick, false)
+    });
+    let n = kicked.into_iter().filter(|&k| k).count();
+    (n > 0).then(|| {
+        format!(
+            "W_INNER_KICK_AUTO: `inner_kick = auto` runs kick restarts in the inner EBE solves \
+             of {n} of {} subjects, because the model's prediction has a kink (an `if`, `min`, \
+             `max`, `clamp`, `abs`, `floor`, `ceil` or `round` that reads a random effect or a \
+             state). A kicked solve adds up to two short descents for each of up to 16 random \
+             effects, which can make a fit several times slower. The kicks find a second EBE \
+             mode that a clipped prediction can make; `inner_kick = false` turns them off.",
+            subjects.len()
+        )
+    })
+}
+
 pub(crate) fn iov_inner_subject_route(
     model: &CompiledModel, subject: &Subject, theta: &[f64],
 ) -> Option<Vec<crate::sens::provider::ObsGrad>> {
