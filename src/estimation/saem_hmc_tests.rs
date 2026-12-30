@@ -278,7 +278,7 @@ fn a_misjudged_scale_changes_neither_the_target_nor_the_reach() {
         let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
         let (mut square, mut moved) = ([0.0; 2], 0);
         for _ in 0..n {
-            moved += usize::from(transition(&mut chain, &l, &target, &mut rng));
+            moved += usize::from(transition(&mut chain, &l, &target, &mut rng) == Some(true));
             for d in 0..2 {
                 square[d] += chain.z[d].powi(2) / n as f64;
             }
@@ -471,7 +471,7 @@ fn a_trajectory_no_halving_tames_is_refused() {
         let finest = from.leapfrog(1.0, &l, &target, step / 16.0, 16 * steps, f64::INFINITY);
         lower += usize::from(finest.expect("defined").energy() < from.energy());
         let mut chain = Chain { nll: from.at.nll, z: far.as_slice().to_vec(), at: None };
-        assert!(!transition(&mut chain, &l, &target, &mut rng));
+        assert_eq!(transition(&mut chain, &l, &target, &mut rng), Some(false));
         assert_eq!(chain.z, far.as_slice());
     }
     assert!(lower > 100, "{lower} of 200 finest trajectories end lower");
@@ -543,6 +543,7 @@ fn one_transition_leaves_draws_from_a_narrow_tail_alone() {
     let (low, width, cells) = (-1.0, 0.005, 1000);
     let mid = |k: usize| low + (k as f64 + 0.5) * width;
     let profile: Vec<f64> = (0..cells).map(|k| target.nll(&[volume(mid(k)), mid(k)])).collect();
+    assert!(profile.iter().all(|f| f.is_finite()));
     let least = profile.iter().copied().fold(f64::INFINITY, f64::min);
     let mut total = 0.0;
     let cumulative: Vec<f64> = (profile.iter())
@@ -575,7 +576,7 @@ fn one_transition_leaves_draws_from_a_narrow_tail_alone() {
         let fifth = from.leapfrog(1.0, &at.l, &target, step / 5.0, 5 * steps, tolerance());
         halved += usize::from(fifth.is_none());
         let mut chain = Chain { nll, z: z.clone(), at: None };
-        moved += usize::from(transition(&mut chain, &at.l, &target, &mut rng));
+        moved += usize::from(transition(&mut chain, &at.l, &target, &mut rng) == Some(true));
         let of = |z: &[f64], nll: f64| {
             let tail = |high: bool| f64::from(u8::from(high));
             [nll, z[1], z[1] * z[1], z[0], z[0] * z[1], tail(z[1] > 1.0), tail(z[1] < 0.25)]
@@ -1019,7 +1020,7 @@ fn the_curvature_scales_unequally_informed_effects() {
     let moves = |l: &DMatrix<f64>| {
         let mut rng = StdRng::seed_from_u64(1);
         let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
-        (0..500).filter(|_| transition(&mut chain, l, &target, &mut rng)).count()
+        (0..500).filter(|_| transition(&mut chain, l, &target, &mut rng) == Some(true)).count()
     };
     let (ours, prior) = (moves(&at.l), moves(&p.omega.chol));
     assert!(ours > 250 && prior < 25, "of 500 transitions {ours} moved, in Ω's scale {prior}");
@@ -1167,6 +1168,84 @@ fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
     assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
     assert!(warns(&fit, "1 of 30 subjects have no gradient"), "{:?}", fit.warnings);
     assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);
+}
+
+/// [`EXPONENT_MODEL`](crate::estimation::saem_shift::tests::EXPONENT_MODEL) with an occasion
+/// effect, and subject 4 called `id`.
+fn occasions_with(id: &str) -> (CompiledModel, Vec<Subject>) {
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("  sigma PROP", "  kappa KAPPA_V ~ 0.001\n  sigma PROP")
+        .replace("exp(ETA_V)", "exp(ETA_V + KAPPA_V)");
+    let mut subjects = population.subjects;
+    for s in &mut subjects {
+        s.occasions = vec![1; 4];
+        s.dose_occasions = vec![1];
+    }
+    subjects[4].id = id.into();
+    (parse_model_string(&text).expect("parses"), subjects)
+}
+
+/// A subject that loses its gradient after the burn-in keeps its posterior, and from then on the
+/// random walk serves it:
+/// - its chain goes on moving, and the fit does not count it among those that stood still;
+/// - the walk's acceptance is measured, on that subject alone;
+/// - the others still bring the θ without a random effect to its value.
+#[test]
+fn a_subject_that_loses_its_gradient_walks() {
+    let (model, subjects) = occasions_with("no gradient after 400 in a fit");
+    let fit = fit_hmc(&model, subjects, &["WT"]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(30));
+    assert!(!warns(&fit, "did not move"), "{:?}", fit.warnings);
+    let tail = fit.saem_mh_accept_tail.expect("the walk of one subject is measured");
+    assert!(tail > 0.0 && tail < 1.0, "the walk's acceptance is {tail}");
+    assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
+}
+
+/// The scales of the random walk answer to the walk alone: at the end of a fit they are those of
+/// its start (block, occasions, each η's own) for every subject hmc served throughout, and
+/// adapted for the one that lost its gradient on the way. Under either rule of adaptation.
+#[test]
+fn hmc_leaves_the_scales_of_the_walk_alone() {
+    for (rule, name) in [(ScaleAdaptation::Interval, "a"), (ScaleAdaptation::RobbinsMonro, "b")] {
+        let id = format!("no gradient after 400 for the scales {name}");
+        let (model, subjects) = occasions_with(&id);
+        let population = Population {
+            subjects,
+            covariate_names: vec!["WT".into()],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_scale_adaptation: rule,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        crate::estimation::saem::run_saem(&model, &population, &model.default_params, &options)
+            .expect("fits");
+        let scales = crate::estimation::saem::LAST_WALK_SCALES.with(|c| c.borrow().clone());
+        assert_eq!(scales.len(), 30);
+        for (i, scale) in scales.iter().enumerate() {
+            let first = scale == &[0.3, 0.3, 1.0, 1.0];
+            assert_eq!(first, i != 4, "{rule:?}, subject {i}: {scale:?}");
+        }
+    }
+}
+
+/// Where a subject has no score in θ the joint step cannot be taken. The fit then says so, and
+/// says as well what it says of a θ that only the plain M-step moves.
+#[test]
+fn a_fit_whose_joint_step_stops_says_so() {
+    let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    population.subjects[4].id = "no score after 100 in a fit".into();
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    assert!(warns(&fit, "of 400 iterations a subject had no score"), "{:?}", fit.warnings);
+    assert!(warns(&fit, "estimated parameter(s) [BWT]"), "{:?}", fit.warnings);
 }
 
 /// In a mixture every chain moves with the response of the class it was drawn into: clearances four

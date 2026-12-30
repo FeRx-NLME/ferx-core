@@ -236,6 +236,10 @@ impl<'a> Target<'a> {
     /// the same predictions no new one: its rows are weighed again, or, at the σ it was last
     /// weighed with, only the prior is new. `None` where the engine has no gradient.
     pub(crate) fn nll_gradient(&self, z: &[f64], kept: Option<Solve>) -> Option<Eval> {
+        #[cfg(test)]
+        if withheld("no gradient", &self.subject.id) {
+            return None;
+        }
         // In a test build every fit checks every solve it uses again.
         #[cfg(test)]
         if let Some(kept) = &kept {
@@ -341,6 +345,22 @@ pub(crate) struct Eval {
     pub(crate) nll: f64,
     pub(crate) gradient: Vec<f64>,
     pub(crate) solve: Solve,
+}
+
+/// Test hook: a subject called `<what> after <n> ..` is refused `what` from its `n`-th request
+/// on, for the fits that have to do without it there. The rest of the name tells the tests apart.
+#[cfg(test)]
+pub(crate) fn withheld(what: &str, id: &str) -> bool {
+    static REQUESTS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let Some(n) = id.strip_prefix(what).and_then(|rest| rest.strip_prefix(" after ")) else {
+        return false;
+    };
+    let n: usize = n.split(' ').next().and_then(|n| n.parse().ok()).expect("a number");
+    let mut requests = REQUESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let made = requests.entry(id.to_string()).or_default();
+    *made += 1;
+    *made > n
 }
 
 /// The mean step and the number of steps of a quarter turn on a unit normal of `d` dimensions.
@@ -466,15 +486,17 @@ fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
 }
 
 /// One transition; whether it moved. A trajectory whose acceptance is very low, so where the step
-/// is far too long, is tried again with steps as small as the energy asks for.
+/// is far too long, is tried again with steps as small as the energy asks for. `None`, with the
+/// chain as it was and nothing drawn, where the engine has no gradient at its state: another
+/// kernel has to serve it there.
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
-) -> bool {
+) -> Option<bool> {
     let d = chain.z.len();
     let at = match chain.at.take() {
         Some((gradient, solve)) => Eval { nll: chain.nll, gradient, solve },
         None => {
-            let Some(at) = target.nll_gradient(&chain.z, None) else { return false };
+            let at = target.nll_gradient(&chain.z, None)?;
             chain.nll = at.nll;
             at
         }
@@ -506,7 +528,7 @@ pub(crate) fn transition(
     let moved = end.is_some();
     let Point { z, at, .. } = end.unwrap_or(start);
     *chain = Chain { z: z.as_slice().to_vec(), nll: at.nll, at: Some((at.gradient, at.solve)) };
-    moved
+    Some(moved)
 }
 
 #[cfg(test)]

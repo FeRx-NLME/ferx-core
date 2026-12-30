@@ -1,6 +1,6 @@
 //! The mode-response step: the marginal it must leave alone, and where it takes a θ.
 
-use super::{fixed_eta_theta_adjoint_cols, joint_jacobian, Response, ShiftStep};
+use super::{fixed_eta_theta_adjoint_cols, joint_jacobian, NoStep, Response, ShiftStep};
 use crate::estimation::saem_hmc::Posterior;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -256,6 +256,51 @@ fn a_step_does_not_raise_the_complete_data_objective() {
         }
     }
     assert!(damped, "premise: no start needs a shorter step");
+}
+
+/// A chain without a gradient at its draw keeps its η, and the step is taken with the others.
+/// Without a score in θ there is no step, and the reason comes back.
+#[test]
+fn a_chain_without_a_gradient_keeps_its_eta() {
+    for (what, taken) in [("no gradient", true), ("no score", false)] {
+        let (model, mut population) = exponent_fixture();
+        population.subjects[4].id = format!("{what} after 0 in a step");
+        let n = population.subjects.len();
+        let mut params = model.default_params.clone();
+        params.theta[2] = 0.4;
+        let log = |v: &[f64]| v.iter().map(|v| v.ln()).collect::<Vec<f64>>();
+        let (lower, upper) = (log(&params.theta_lower), log(&params.theta_upper));
+        let mut x = log(&params.theta);
+        let mut etas: Vec<Vec<f64>> = (population.subjects.iter())
+            .map(|s| vec![0.7 * (s.covariates["WT"] / 70.0).ln(), 0.0])
+            .collect();
+        let step = ShiftStep {
+            model: &model,
+            population: &population,
+            schedules: &vec![None; n],
+            params: &params,
+            classes: None,
+            cols: &vec![2],
+            packs_log: &[true; 3],
+            lower: &lower,
+            upper: &upper,
+            gamma: 1.0,
+        };
+        let mut modes = at_modes(&vec![vec![0.0; 2]; n]);
+        let mut at: Vec<Option<&mut Posterior>> = modes.iter_mut().map(Some).collect();
+        let mut kept: Vec<_> = etas.iter().map(|_| None).collect();
+        let before = (x.clone(), etas.clone());
+        let owned = step.run(&mut x, &mut etas, &mut at, &mut kept, &mut 0.0);
+        let moved: Vec<usize> = (0..n).filter(|&i| etas[i] != before.1[i]).collect();
+        if taken {
+            assert_eq!(owned, Ok(vec![2]));
+            assert!((x[2] - before.0[2]).abs() > 0.1, "the exponent moved to {}", x[2].exp());
+            assert_eq!(moved, (0..n).filter(|&i| i != 4).collect::<Vec<_>>());
+        } else {
+            assert_eq!(owned, Err(NoStep::NoScore));
+            assert!(x == before.0 && moved.is_empty());
+        }
+    }
 }
 
 /// [`EXPONENT_MODEL`] in two classes with a clearance each.

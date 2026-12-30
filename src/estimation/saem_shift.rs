@@ -156,6 +156,16 @@ pub(crate) struct ShiftStep<'a> {
 }
 
 /// Marquardt's (1963) first damping, relative to the gain's diagonal, and its factor.
+/// Why [`ShiftStep::run`] moved nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoStep {
+    /// No subject has a response, or the gain is none to step with: nothing to report, the
+    /// caller's own M-step moves the θ.
+    NoResponse,
+    /// A chain has no finite score in θ at its draw, so the sum over the chains has none.
+    NoScore,
+}
+
 const MARQUARDT_START: f64 = 1e-3;
 const MARQUARDT_FACTOR: f64 = 10.0;
 
@@ -211,19 +221,20 @@ impl ShiftStep<'_> {
     /// one after another, `at` each subject's posterior, whose mode follows its response. A subject
     /// without a mode or a response keeps its η, `A_i = 0`: the step is EM on the same likelihood
     /// for any `A_i`, only slower.
+    /// A chain without a gradient at its draw keeps its η too.
     /// Returns the θ it owns: those with a gain, the predictions' curvature in them. The others
     /// (one read by the residual error alone) stay where they are, for the caller to move.
-    /// `None`: no subject has a response, nothing was moved. `kept`: the solve at each of the first
+    /// Nothing was moved where it returns a [`NoStep`]. `kept`: the solve at each of the first
     /// chains, before and after.
     pub fn run(
         &self, x: &mut [f64], etas: &mut [Vec<f64>], at: &mut [Option<&mut Posterior>],
         kept: &mut [Option<Solve>], damping: &mut f64,
-    ) -> Option<Vec<usize>> {
+    ) -> Result<Vec<usize>, NoStep> {
         let ns = self.population.subjects.len();
         let (model, params, cols) = (self.model, self.params, self.cols);
         // Residual errors `conditional_eta_precision` does not score.
         if model.residual_is_dense() || model.log_transform {
-            return None;
+            return Err(NoStep::NoResponse);
         }
         let theta = &params.theta;
         let nk = cols.len();
@@ -241,7 +252,7 @@ impl ShiftStep<'_> {
             Response::at(model, &self.population.subjects[i], this.params, mode, cols, &chain)
         });
         if base.iter().all(Option::is_none) {
-            return None;
+            return Err(NoStep::NoResponse);
         }
         let nb = base.len();
         // At each draw the objective and its shifted score `∂_κ + Aᵀ∂_z`, both from the solve the
@@ -253,6 +264,10 @@ impl ShiftStep<'_> {
             let target = this.target(i % ns, theta);
             let solve = take(i).filter(|s| !s.d_theta.is_empty());
             let at = target.nll_gradient(&etas[i], solve);
+            #[cfg(test)]
+            if crate::estimation::saem_hmc::withheld("no score", &target.subject.id) {
+                return None;
+            }
             let of_theta = match at.as_ref().filter(|_| !direct) {
                 Some(at) => at.solve.d_theta.clone(),
                 None => {
@@ -265,19 +280,24 @@ impl ShiftStep<'_> {
                 Some(at) => (at.nll, Some(at.gradient), Some(at.solve)),
                 None => (target.nll(&etas[i]), None, None),
             };
-            if let Some(r) = &base[i % nb] {
-                s += r.a.tr_mul(&DVector::from_vec(gradient?));
-            }
-            s.iter().all(|v| v.is_finite()).then_some((nll, s, solve))
+            // Without a gradient the chain keeps its η, `A_i = 0`: in the score, the gain and
+            // the move.
+            let follows = base[i % nb].as_ref().zip(gradient).map(|(r, gradient)| {
+                s += r.a.tr_mul(&DVector::from_vec(gradient));
+            });
+            s.iter().all(|v| v.is_finite()).then_some((nll, s, solve, follows.is_some()))
         });
-        let per = per.into_iter().collect::<Option<Vec<_>>>()?;
-        let chains = (etas.len() / nb) as f64;
+        let per = per.into_iter().collect::<Option<Vec<_>>>().ok_or(NoStep::NoScore)?;
+        let follows = |i: usize| per[i].3;
         let mut gain = DMatrix::zeros(nk, nk);
         let mut score = DVector::zeros(nk);
-        for r in base.iter().flatten() {
-            gain += &r.gain * chains;
+        for (b, r) in base.iter().enumerate() {
+            let chains = (b..etas.len()).step_by(nb).filter(|&i| follows(i)).count();
+            if let Some(r) = r.as_ref().filter(|_| chains > 0) {
+                gain += &r.gain * chains as f64;
+            }
         }
-        for (_, s, _) in &per {
+        for (_, s, _, _) in &per {
             score += s;
         }
         let owned: Vec<usize> = (0..nk).filter(|&c| gain[(c, c)] > 0.0).map(|c| cols[c]).collect();
@@ -319,7 +339,7 @@ impl ShiftStep<'_> {
             let e: Vec<Vec<f64>> = etas
                 .iter()
                 .enumerate()
-                .map(|(i, e)| match &base[i % nb] {
+                .map(|(i, e)| match base[i % nb].as_ref().filter(|_| follows(i)) {
                     Some(r) => e.iter().zip((&r.a * &dk).iter()).map(|(a, b)| a + b).collect(),
                     None => e.clone(),
                 })
@@ -341,7 +361,7 @@ impl ShiftStep<'_> {
         // same for every positive definite gain.
         let before: f64 = per.iter().map(|p| p.0).sum();
         let (y, e, solves) = loop {
-            let d = direction(*damping)?;
+            let d = direction(*damping).ok_or(NoStep::NoResponse)?;
             let (y, e) = moved(&d);
             let there = trial(&y, &e);
             if there.iter().map(|t| t.0).sum::<f64>() <= before {
@@ -353,10 +373,10 @@ impl ShiftStep<'_> {
             if *damping > f64::EPSILON.recip() {
                 // Nothing left to gain at this draw.
                 *damping = 0.0;
-                for (k, (_, _, solve)) in kept.iter_mut().zip(per) {
+                for (k, (_, _, solve, _)) in kept.iter_mut().zip(per) {
                     *k = solve;
                 }
-                return Some(owned);
+                return Ok(owned);
             }
         };
         // Each mode follows its own response, so the next search starts at the mode to first order.
@@ -374,7 +394,7 @@ impl ShiftStep<'_> {
         for (old, new) in etas.iter_mut().zip(e) {
             *old = new;
         }
-        Some(owned)
+        Ok(owned)
     }
 }
 

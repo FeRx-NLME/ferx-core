@@ -260,6 +260,10 @@ thread_local! {
     pub(crate) static LAST_IMH_SNAPSHOT:
         std::cell::Cell<Option<crate::estimation::saem_imh::ImhSnapshot>> =
         const { std::cell::Cell::new(None) };
+    /// Every scale of the random walk at the end of the last [`run_saem`] on this thread: per
+    /// subject the block scale, the occasion scale and each η's componentwise scale.
+    pub(crate) static LAST_WALK_SCALES: std::cell::RefCell<Vec<Vec<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The block random walk's per-subject step scales at the end of the last
     /// [`run_saem`] on this thread, so a test can see which iterations steered them.
     pub(crate) static LAST_BLOCK_STEP_SCALES: std::cell::RefCell<Vec<f64>> =
@@ -4549,7 +4553,9 @@ struct Hmc {
     /// The mode-response step's damping, and whether the step ever moved a θ.
     damping: f64,
     joint: bool,
-    /// Each chain's moves in the averaging phase.
+    /// The M-steps in which that step was not taken because a chain had no score in θ.
+    unscored: usize,
+    /// Each chain's moves in the averaging phase, by this kernel or the random walk.
     moves: Vec<usize>,
 }
 
@@ -4720,8 +4726,13 @@ fn mode_response_mstep(
     let mut slots: Vec<Option<&mut Posterior>> = hmc.at.iter_mut().map(Option::as_mut).collect();
     let mut at: Vec<Option<&mut Posterior>> =
         (0..n).map(|i| slots[class(i) * n + i].take()).collect();
-    let moved = step.run(log_theta, &mut z, &mut at, &mut solves, &mut hmc.damping);
-    let Some(moved) = moved else { return };
+    let moved = match step.run(log_theta, &mut z, &mut at, &mut solves, &mut hmc.damping) {
+        Ok(moved) => moved,
+        Err(why) => {
+            hmc.unscored += usize::from(why == crate::estimation::saem_shift::NoStep::NoScore);
+            return;
+        }
+    };
     for (k, solve) in hmc.kept.iter_mut().zip(solves) {
         // The gradient at the new state is the rescoring's.
         *k = solve.map(|s| (Vec::new(), s)).into();
@@ -5897,8 +5908,9 @@ pub fn run_saem(
     // Per-subject flag: did this subject successfully use HMC at least once?
     // Only meaningful when `using_hmc = true`; stays all-false otherwise.
     let mut hmc_subjects = vec![false; n_subjects];
-    // Whether this iteration's transition moved the occasion effects too.
-    let mut moved_kappa = vec![false; n_subjects];
+    // Whether `saem_kernel = hmc` made this iteration's transition of the subject, occasion
+    // effects and all; where it did not, the random walk did.
+    let mut served = vec![false; n_subjects];
 
     // Run-cumulative combined (block + componentwise) MH accept / proposal counts
     // over the post-burn-in iterations, for the end-of-run "sampler not mixing"
@@ -5965,6 +5977,8 @@ pub fn run_saem(
         // tallies — the honest E-step mixing rate reported to the trace (#895).
         let mut iter_acc: usize = 0;
         let mut iter_prop: usize = 0;
+        // The hmc transitions of this iteration that moved, and their number.
+        let mut iter_hmc = (0_usize, 0_usize);
         // `Σ_k n_proposals_k · target_k` over the kernels that ran this
         // iteration, so the diagnostic can quote a proposal-weighted target
         // instead of the primary kernel's alone (#1451 review).
@@ -6207,7 +6221,7 @@ pub fn run_saem(
                 bool,
                 usize,
                 crate::estimation::saem_imh::ImhSlot,
-                Option<(Vec<f64>, Option<(Vec<f64>, Solve)>)>,
+                Option<(Vec<f64>, Option<(Vec<f64>, Solve)>, bool)>,
             )> = state
                 .etas
                 .par_iter()
@@ -6325,13 +6339,16 @@ pub fn run_saem(
                                 nll,
                                 at: hmc_ref.take(i, log_theta_ref, &state.etas),
                             };
-                            let moved = transition(&mut chain, &p.l, &target, &mut rng);
-                            let kappas = chain.z.split_off(n_eta);
-                            #[rustfmt::skip]
-                            return (
-                                chain.z, chain.nll, usize::from(moved), 1, vec![0; n_eta], 0, true,
-                                mix_class, imh_slot, Some((kappas, chain.at)),
-                            );
+                            // Where it has no gradient the random walk below serves the
+                            // subject in this iteration, from the same state.
+                            if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
+                                let kappas = chain.z.split_off(n_eta);
+                                #[rustfmt::skip]
+                                return (
+                                    chain.z, chain.nll, 0, 0, vec![0; n_eta], 0, true,
+                                    mix_class, imh_slot, Some((kappas, chain.at, moved)),
+                                );
+                            }
                         }
 
                         // ---- Kernel 1: primary block move ----
@@ -6500,21 +6517,26 @@ pub fn run_saem(
                     used_hmc,
                     mix_class,
                     imh_slot,
-                    kappas,
+                    by_hmc,
                 ),
             ) in results.into_iter().enumerate()
             {
-                moved_kappa[i] = kappas.is_some();
-                let (kappas, at) = kappas.unzip();
-                if let Some(at) = at {
+                // What `saem_kernel = hmc` did for this subject in this iteration. The random
+                // walk's counters, scales and diagnostics below see only what the walk did: a
+                // subject hmc served comes back with no proposal of the walk's and takes no
+                // componentwise sweep nor occasion step.
+                served[i] = by_hmc.is_some();
+                let mut moved = n_acc + per_eta_acc_cw.iter().sum::<usize>();
+                if let Some((kappas, at, hmc_moved)) = by_hmc {
                     hmc.kept[i] = at.into();
+                    for (kap, v) in state.kappas[i].iter_mut().zip(kappas.chunks(n_kappa.max(1))) {
+                        kap.copy_from_slice(v);
+                    }
+                    moved += usize::from(hmc_moved);
+                    iter_hmc.0 += usize::from(hmc_moved);
+                    iter_hmc.1 += 1;
                 }
-                for (kap, v) in state.kappas[i]
-                    .iter_mut()
-                    .zip(kappas.iter().flat_map(|v| v.chunks(n_kappa.max(1))))
-                {
-                    kap.copy_from_slice(v);
-                }
+                let n_cw_sweeps = if served[i] { 0 } else { n_cw_sweeps };
                 // A proposal came back <=> the IMH kernel served this subject's
                 // primary move this iteration.
                 let used_imh = imh_slot.prop.is_some();
@@ -6545,8 +6567,8 @@ pub fn run_saem(
                     state.cw_proposal_counts[i][j] += n_cw_sweeps;
                 }
                 hmc_subjects[i] |= used_hmc;
-                if hmc.on && used_hmc && k > k1 {
-                    hmc.moves[i] += n_acc;
+                if hmc.on && k > k1 {
+                    hmc.moves[i] += moved;
                 }
                 // ---- Robbins-Monro step-scale adaptation (#1444, opt-in) ----
                 // Stepped every iteration from *this* iteration's own rate, so
@@ -6636,7 +6658,7 @@ pub fn run_saem(
 
         // Fold this iteration's combined tallies into the post-burn-in totals
         // that back the end-of-run mixing warning (#895), which is about the random walk's scale.
-        if k > omega_burnin && !hmc.on {
+        if k > omega_burnin {
             cum_mh_acc += iter_acc as u64;
             cum_mh_prop += iter_prop as u64;
             // Keep the per-iteration pair too, so the diagnostic can look at the
@@ -6682,7 +6704,7 @@ pub fn run_saem(
                 let updates: Vec<(Vec<Vec<f64>>, f64, usize, usize)> =
                     crate::par::map(n_subjects, |i| {
                         let mut kappas_i = st.kappas[i].clone();
-                        if moved_kappa[i] {
+                        if served[i] {
                             // Its transition moved κ with η.
                             return (kappas_i, st.nll_cache[i], 0, 0);
                         }
@@ -7862,8 +7884,11 @@ pub fn run_saem(
                 // to the random walk the moment a refresh declines. So adapt only
                 // on evidence there; `imh_mode` is false by default, which keeps
                 // the default path's arithmetic untouched.
-                let rw_evidence = !imh_mode || state.proposal_counts[i] > 0;
-                if !rm_scale_adaptation && rw_evidence {
+                //
+                // The same holds for every scale of the walk under `saem_kernel = hmc`:
+                // an interval in which hmc served the subject says nothing about it.
+                let walked = |proposals: usize| !(imh_mode || hmc.on) || proposals > 0;
+                if !rm_scale_adaptation && walked(state.proposal_counts[i]) {
                     first_scale_adapt.get_or_insert(k);
                     state.step_scales[i] = interval_scale_update(
                         state.step_scales[i],
@@ -7888,7 +7913,7 @@ pub fn run_saem(
                         let cw_total = state.cw_proposal_counts[i][j].max(1);
                         let cw_rate = state.cw_accept_counts[i][j] as f64 / cw_total as f64;
                         // Same split as the block scale above.
-                        if !rm_scale_adaptation {
+                        if !rm_scale_adaptation && walked(state.cw_proposal_counts[i][j]) {
                             state.cw_step_scales[i][j] = interval_scale_update(
                                 state.cw_step_scales[i][j],
                                 cw_rate,
@@ -7902,7 +7927,7 @@ pub fn run_saem(
                     }
                 }
                 // Adapt kappa step sizes (target 40% for MH on kappas).
-                if n_kappa > 0 {
+                if n_kappa > 0 && walked(state.kappa_proposal_counts[i]) {
                     let kappa_total = state.kappa_proposal_counts[i].max(1);
                     let kappa_rate = state.kappa_accept_counts[i] as f64 / kappa_total as f64;
                     if kappa_rate > 0.40 {
@@ -7926,7 +7951,9 @@ pub fn run_saem(
             // Ω — the near-deterministic covariate ETAs reject every joint move —
             // even though the componentwise sweep is mixing the chain fine. The
             // combined rate is the honest E-step mixing diagnostic.
-            let mh_accept_rate: f64 = iter_acc as f64 / iter_prop.max(1) as f64;
+            // An hmc transition is one proposal here, as it is nowhere in the walk's own tallies.
+            let mh_accept_rate: f64 =
+                (iter_acc + iter_hmc.0) as f64 / (iter_prop + iter_hmc.1).max(1) as f64;
 
             if verbose && (k == 1 || k % 50 == 0 || k == n_iter) {
                 eprintln!(
@@ -8063,6 +8090,14 @@ pub fn run_saem(
     LAST_IMH_SNAPSHOT.with(|c| c.set(Some(imh_counters.snapshot())));
     #[cfg(test)]
     LAST_BLOCK_STEP_SCALES.with(|c| c.replace(state.step_scales.clone()));
+    #[cfg(test)]
+    LAST_WALK_SCALES.with(|c| {
+        let of = |i: usize| {
+            let own = [state.step_scales[i], state.kappa_step_scales[i]];
+            own.into_iter().chain(state.cw_step_scales[i].iter().copied()).collect()
+        };
+        c.replace((0..n_subjects).map(of).collect())
+    });
     #[cfg(test)]
     LAST_RW_BLOCK_CALLS.with(|c| c.set(rw_block_calls.into_inner()));
     #[cfg(test)]
@@ -8258,7 +8293,15 @@ pub fn run_saem(
 
     if hmc.on {
         // The mode-response step moves them with every η; it says so where it could not.
-        if !hmc.joint {
+        if hmc.unscored > 0 {
+            warnings.push(format!(
+                "SAEM: in {} of {n_iter} iterations a subject had no score in theta at its draw, \
+                 so the theta without a random effect did not move together with every eta there \
+                 and were left to the plain M-step",
+                hmc.unscored
+            ));
+        }
+        if !hmc.joint || hmc.unscored > 0 {
             warnings.extend(unanchored);
         } else if options.saem_mstep_damping.is_some() && numerically_estimated_theta {
             warnings.push(
