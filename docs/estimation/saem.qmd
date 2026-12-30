@@ -593,13 +593,10 @@ When `mu_referencing = false`, the full NLopt M-step runs for all thetas as befo
 The numerical θ/σ M-step minimises a sum of per-observation Gaussian negative
 log-likelihoods at the iteration's frozen η (SAEM) or at importance-weighted samples
 (IMP, IMPMAP). `mstep_optimizer = auto`, the default, runs `newton` wherever its scope
-(below) holds and `bobyqa` elsewhere — and, in SAEM, `bobyqa` too when no θ is left to the
-numerical solve (every θ is owned by a closed-form step: a σ-only solve), where BOBYQA's
-evaluations are all served by the prediction memo (below) and Newton's fused pass is extra
-work for no fewer evaluations. IMP and IMPMAP keep `newton` for a σ-only solve: their
-BOBYQA keeps no memo, so there Newton's is the gain. It is a rule, not a request the model
+(below) holds and `bobyqa` elsewhere. With no θ left to the numerical solve (every θ is owned by
+a closed-form step) its steps are arithmetic on one set of predictions. It is a rule, not a request the model
 can fail, so it is silent; the fit file records the result (`mstep_optimizer: newton` under `model`)
-and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: where the [scalar residual-error update](#scalar-residual-error-update) moves the only σ and every free θ is owned by a closed-form step. A model with a [covariate mu-reference](#saem-mstep-covariate-mu-ref) does not qualify for that update; when every other free θ is owned by a closed-form step (a single-anchor shift or a covariate group's step, the group's own θ included) the solve is σ-only and `auto` records `bobyqa`, and with another free θ, one with no η, it records `newton` where `newton` is in scope. When `mstep_solver = score_sa` runs, nothing is recorded. [#3321](https://github.com/FeRx-NLME/ferx-core/issues/3321)). BOBYQA reads only objective *values*: it
+and `FitResult::mstep_optimizer_used` carries it (both are absent where SAEM runs no numerical solve at all: where the [scalar residual-error update](#scalar-residual-error-update) moves the only σ and every free θ is owned by a closed-form step. A model with a [covariate mu-reference](#saem-mstep-covariate-mu-ref) does not qualify for that update; when every other free θ is owned by a closed-form step (a single-anchor shift or a covariate group's step, the group's own θ included) the solve is σ-only. `auto` records `newton` where `newton` is in scope, with or without a free θ. When `mstep_solver = score_sa` runs, nothing is recorded. [#3321](https://github.com/FeRx-NLME/ferx-core/issues/3321)). BOBYQA reads only objective *values*: it
 spends `2n + 1` of them on its first interpolation model and several more per step. The
 same fit can instead read the exact derivatives, which the adjoint produces from one
 recording of the predictions:
@@ -722,11 +719,8 @@ compared once per evaluation and a subject's samples share one buffer that a hit
 It returns the predictions the solve's own predictor returned the first time,
 so the fit file and the sdtab of all 90 fits (6 sets, 3 optimizers, 5 seeds) are
 byte-identical to the memo-free run, and BOBYQA alone takes 1.3 to 2.0 times fewer
-instructions. What is left of the M-step is one prediction pass plus residual arithmetic,
-and there the optimizers are within 1 to 4 percent of each other (Newton slightly
-behind). `newton` and `lbfgs` are therefore alternatives, not an optimization: reach for
-`newton` where evaluations stay expensive (a free θ that moves every trial), not for speed
-in a σ-only solve.
+instructions. What is left of a σ-only M-step is that pass plus residual arithmetic, and Newton
+does the arithmetic on rows prepared once, in 3 to 4 passes against BOBYQA's 8 to 15.
 
 Same-seed estimates agree with BOBYQA's to well inside one standard error on every
 parameter of `pk1`, `pk1_ode` and `wiov` (largest median difference 0.21 SE, largest single
@@ -760,19 +754,14 @@ estimates, so a negative difference is a better fit.
 | `pk1_nomu` (5 seeds) | 5 | 0.68 | −1.5 to +2.9 |
 | `imp_non_mu_ref` (IMP) | 14 θ | 0.23 | −1.5, −2.6 |
 | IMPMAP, σ only (3 models) | 1 | 0.39 to 0.54 | 0.000 |
-| SAEM, σ only (14 models) | 0 to 1 | 1.00 (`auto` is `bobyqa` there: the BOBYQA fit) | 0.000 |
+| SAEM, σ only, `rw` (8 models, 20 seeds) | 1 to 2 | 0.97 to 1.00 | none beyond the noise |
 | SAEM, 2 θ on an ODE model (`frac_ode`) | 3 | 1.14 | within ±1.3 |
 
 The gain on the multi-θ models is mostly BOBYQA's old budget, not Newton: BOBYQA spends
 `2n + 1` evaluations on its first design, so on nine numerical θ nearly every M-step stopped
 on the budget far from the maximiser. Run to its tolerance (explicit `bobyqa` now) it
-reaches the same −2 log L (−3501 against Newton's −3502 on a nine-θ model); Newton gets there in 0.5 to 0.7 times the instructions. Where
-the M-step is σ only, BOBYQA's solve is already served by the prediction memo and Newton's
-fused value-score-information pass is the extra work (0 to 7 percent more instructions on 14
-SAEM models, two seeds each), so SAEM's `auto` keeps `bobyqa` there and the fit is the
-BOBYQA fit: identical estimates and instructions to `mstep_optimizer = bobyqa`. IMP and
-IMPMAP keep `newton` for σ-only solves, where BOBYQA has no memo and Newton's is the gain
-(0.39 to 0.54 times). A model with a numerical θ stays on `newton`: `frac_ode`, an ODE model
+reaches the same −2 log L (−3501 against Newton's −3502 on a nine-θ model); Newton gets there in 0.5 to 0.7 times the instructions. IMP and
+IMPMAP gain most on σ-only solves, where BOBYQA has no memo (0.39 to 0.54 times). A model with a numerical θ stays on `newton`: `frac_ode`, an ODE model
 with two θ that have no η, costs 1.14 times BOBYQA's instructions there.
 
 Newton's M-step is as exact as BOBYQA's at the same tolerance. On `pk1_nomu`, `pk2_big`,

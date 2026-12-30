@@ -1442,7 +1442,7 @@ fn lbfgs_mstep_at_the_production_budget_captures_the_converged_gain() {
 fn the_lbfgs_advisory_names_its_cause() {
     use crate::types::MstepOptimizer::{Bobyqa, Lbfgs};
     let advisory =
-        |o, sa, exact, label| resolve_mstep_optimizer_for(o, sa, exact, None, true, false, label).1;
+        |o, sa, exact, label| resolve_mstep_optimizer_for(o, sa, exact, None, true, label).1;
     assert!(advisory(Bobyqa, false, false, "SAEM").is_none());
     assert!(advisory(Bobyqa, true, false, "SAEM").is_none());
     assert!(advisory(Lbfgs, false, true, "SAEM").is_none());
@@ -1453,7 +1453,7 @@ fn the_lbfgs_advisory_names_its_cause() {
     assert!(fd.contains("forward difference") && !fd.contains("score_sa"), "{fd}");
     // The production wrapper reads the adjoint's scope: an analytic two-compartment model is in it.
     let model = no_eta_theta_model();
-    let prod = |sa| resolve_mstep_optimizer(&model, Lbfgs, sa, false, true, false, "SAEM");
+    let prod = |sa| resolve_mstep_optimizer(&model, Lbfgs, sa, false, true, "SAEM");
     assert_eq!(prod(false), (Lbfgs, None));
     assert!(prod(true).1.is_some());
 }
@@ -1606,8 +1606,7 @@ fn the_newton_scope_is_one_decision_with_a_named_reason() {
     ] {
         let gap = newton_scope_gap(model, mixture).unwrap_or_else(|| panic!("{label}: no gap"));
         assert!(gap.contains(reasons[want]), "{label}: {gap}");
-        let (opt, warning) =
-            resolve_mstep_optimizer(model, Newton, false, mixture, true, false, "IMP");
+        let (opt, warning) = resolve_mstep_optimizer(model, Newton, false, mixture, true, "IMP");
         let w = warning.unwrap_or_else(|| panic!("{label}: silent"));
         assert_eq!(opt, Bobyqa, "{label}");
         assert!(w.starts_with("IMP:") && w.contains("runs `bobyqa`"), "{label}: {w}");
@@ -1624,15 +1623,12 @@ fn the_newton_scope_is_one_decision_with_a_named_reason() {
     }
     // Inside it — a closed form, IOV (the adjoint records the stacked `[η | κ]`), FREM — newton
     // is the optimizer, with no warning.
-    assert_eq!(
-        resolve_mstep_optimizer(&plain, Newton, false, false, true, false, "SAEM"),
-        (Newton, None)
-    );
+    assert_eq!(resolve_mstep_optimizer(&plain, Newton, false, false, true, "SAEM"), (Newton, None));
     assert_eq!(newton_scope_gap(&iov_model(), false), None);
     assert_eq!(newton_scope_gap(&frem_model(), false), None);
     // `score_sa` replaces the numerical solve: the option has nothing to act on, and says that
     // (not a scope reason).
-    let (opt, w) = resolve_mstep_optimizer(&plain, Newton, true, false, true, false, "SAEM");
+    let (opt, w) = resolve_mstep_optimizer(&plain, Newton, true, false, true, "SAEM");
     let w = w.expect("score_sa");
     assert!(
         opt == Bobyqa
@@ -1642,10 +1638,7 @@ fn the_newton_scope_is_one_decision_with_a_named_reason() {
         "{w}"
     );
     // Bobyqa and lbfgs are not Newton's to change.
-    assert_eq!(
-        resolve_mstep_optimizer(&m3, Bobyqa, false, true, true, false, "SAEM"),
-        (Bobyqa, None)
-    );
+    assert_eq!(resolve_mstep_optimizer(&m3, Bobyqa, false, true, true, "SAEM"), (Bobyqa, None));
     assert_eq!(
         resolve_mstep_optimizer(
             &plain,
@@ -1653,7 +1646,6 @@ fn the_newton_scope_is_one_decision_with_a_named_reason() {
             false,
             true,
             true,
-            false,
             "SAEM"
         )
         .0,
@@ -1686,7 +1678,7 @@ fn auto_is_newton_inside_the_scope_and_silent_bobyqa_outside() {
         ("score_sa", &plain, true, false, Bobyqa),
     ] {
         assert_eq!(
-            resolve_mstep_optimizer(model, Auto, sa, mixture, true, false, "SAEM"),
+            resolve_mstep_optimizer(model, Auto, sa, mixture, true, "SAEM"),
             (want, None),
             "{label}"
         );
@@ -1697,7 +1689,7 @@ fn auto_is_newton_inside_the_scope_and_silent_bobyqa_outside() {
         );
     }
     // The explicit request out of scope still says why.
-    assert!(resolve_mstep_optimizer(&m3, Newton, false, false, true, false, "SAEM").1.is_some());
+    assert!(resolve_mstep_optimizer(&m3, Newton, false, false, true, "SAEM").1.is_some());
     assert_eq!(Auto.as_str(), "auto");
 }
 
@@ -1982,7 +1974,7 @@ fn the_lbfgs_advisory_needs_a_theta_for_the_solve_to_differentiate() {
 fn the_lbfgs_advisory_gate_and_the_free_theta_predicate() {
     use crate::types::MstepOptimizer::Lbfgs;
     let advisory =
-        |exact, free| resolve_mstep_optimizer_for(Lbfgs, false, exact, None, free, false, "IMP").1;
+        |exact, free| resolve_mstep_optimizer_for(Lbfgs, false, exact, None, free, "IMP").1;
     assert!(advisory(false, true).is_some());
     assert!(advisory(false, false).is_none(), "no θ free: nothing differenced");
     assert!(advisory(true, true).is_none());
@@ -2104,36 +2096,17 @@ fn a_stalled_newton_mstep_keeps_a_pinned_theta_memo_and_retires_a_tracking_one()
     }
 }
 
-/// `auto` keeps BOBYQA for a SAEM solve with no free θ and Newton for one with — where Newton
-/// is in scope at all — and keeps Newton for IMP/IMPMAP either way (`sigma_only_bobyqa`): the
-/// rule is structural (free θ × who owns the memo), never a size. An explicit `newton` is the
-/// user's, σ-only included, in both. And the fits report it: a SAEM fit with every θ
-/// mu-referenced runs `bobyqa`, an IMP fit of the same model `newton`.
+/// `auto` is Newton wherever it is in scope, with a free θ or σ alone, in SAEM and IMP/IMPMAP, and
+/// the fits report it.
 #[test]
-fn auto_is_bobyqa_for_a_sigma_only_saem_solve_and_newton_for_imp() {
+fn auto_is_newton_for_a_sigma_only_solve() {
     use crate::types::MstepOptimizer::{Auto, Bobyqa, Newton};
     let plain = no_eta_theta_model();
-    for (theta_free, sigma_only_bobyqa, want) in
-        [(true, true, Newton), (true, false, Newton), (false, true, Bobyqa), (false, false, Newton)]
-    {
-        assert_eq!(
-            resolve_mstep_optimizer(&plain, Auto, false, false, theta_free, sigma_only_bobyqa, "X"),
-            (want, None),
-            "θ free {theta_free}, σ-only bobyqa {sigma_only_bobyqa}"
-        );
-        assert_eq!(
-            resolve_mstep_optimizer(
-                &plain,
-                Newton,
-                false,
-                false,
-                theta_free,
-                sigma_only_bobyqa,
-                "X"
-            ),
-            (Newton, None),
-            "an explicit newton is the request"
-        );
+    for theta_free in [true, false] {
+        for asked in [Auto, Newton] {
+            let got = resolve_mstep_optimizer(&plain, asked, false, false, theta_free, "X");
+            assert_eq!(got, (Newton, None), "{asked:?}, θ free {theta_free}");
+        }
     }
     use crate::types::EstimationMethod::{Imp, Saem};
     let pop = declined_ode_population(8);
@@ -2176,10 +2149,10 @@ fn auto_is_bobyqa_for_a_sigma_only_saem_solve_and_newton_for_imp() {
     }
     // IMP/IMPMAP have no closed-form σ: the same model runs the numerical solve.
     assert_eq!(used(&closed, Imp, Auto).as_deref(), Some("newton"));
-    // Two σ (combined): SAEM's σ-only numerical solve *does* run — `auto` keeps BOBYQA for it
-    // (its evaluations are memo-served), an explicit `newton` is run as asked.
+    // Two σ (combined): SAEM's σ-only numerical solve *does* run.
     let numerical = model("DV ~ combined(EPS, ADD)", "  sigma ADD ~ 0.1\n");
-    assert_eq!(used(&numerical, Saem, Auto).as_deref(), Some("bobyqa"));
+    assert_eq!(used(&numerical, Saem, Auto).as_deref(), Some("newton"));
+    assert_eq!(used(&numerical, Saem, Bobyqa).as_deref(), Some("bobyqa"));
     assert_eq!(used(&numerical, Saem, Newton).as_deref(), Some("newton"));
     assert_eq!(used(&numerical, Imp, Auto).as_deref(), Some("newton"));
 }
@@ -2254,4 +2227,148 @@ fn a_bobyqa_mstep_with_a_zero_residual_optimum_stops_on_the_absolute_floor() {
         evals < 60,
         "{evals} evaluations: the absolute floor ends the solve, not the budget {budget}"
     );
+}
+
+/// The rows of a σ-only M-step give the general score's value, gradient and information: for one
+/// and two σ, a magnitude per row, a residual η, covariate rows and occasions, over two draws.
+#[test]
+fn the_sigma_rows_are_the_general_score() {
+    use crate::estimation::fixed_eta_gradient::{obs_nll_subject_score, obs_nll_subject_score_iov};
+    let base = "[parameters]\n  theta TVCL(1.0, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+                omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  sigma EPS ~ 0.04\nEXTRA\
+                [individual_parameters]\n  CL = TVCL * exp(ETA_CLKAP)\n  V = TVV * exp(ETA_V)\n\
+                [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  ERROR\nMORE";
+    let text = |error: &str, extra: &str, kappa: &str, more: &str| {
+        base.replace("ERROR", error)
+            .replace("EXTRA", extra)
+            .replace("KAP", kappa)
+            .replace("MORE", more)
+    };
+    let add = "  sigma ADD ~ 0.1\n";
+    let frem = "[fit_options]\n  frem_predictions = TV_WT/ETA_WT:100\n  frem_sigma = ADD\n";
+    let (ruv, residual) = ("iiv_on_ruv = ETA_R", format!("  omega ETA_R ~ 0.09\n{add}"));
+    let frem_par = "  theta TV_WT(70.0, 1.0, 200.0)\n  omega ETA_WT ~ 100\n  sigma ADD ~ 0.1\n";
+    let cases = [
+        ("one σ", text("DV ~ proportional(EPS)", "", "", "")),
+        ("two σ", text("DV ~ combined(EPS, ADD)", add, "", "")),
+        (
+            "occasions",
+            text("DV ~ combined(EPS, ADD)", &format!("  kappa K ~ 0.01\n{add}"), " + K", ""),
+        ),
+        ("covariate rows", text("DV ~ proportional(EPS)", frem_par, "", frem)),
+        ("a residual η", text(&format!("DV ~ combined(EPS, ADD)\n  {ruv}"), &residual, "", "")),
+        (
+            "a residual η beside covariate rows",
+            text(
+                &format!("DV ~ proportional(EPS)\n  {ruv}"),
+                &format!("{frem_par}  omega ETA_R ~ 0.09\n"),
+                "",
+                frem,
+            ),
+        ),
+        (
+            "a magnitude per row",
+            text("DV ~ combined(EPS, ADD) weight = SE", add, "", "[covariates]\n  SE continuous\n"),
+        ),
+    ];
+    for (label, text) in cases {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let mut population = declined_ode_population(5);
+        for s in &mut population.subjects {
+            let n = s.observations.len();
+            if model.n_kappa > 0 {
+                s.occasions = (0..n).map(|j| 1 + (j >= n / 2) as u32).collect();
+                s.dose_occasions = vec![1; s.doses.len()];
+            }
+            if label == "a magnitude per row" {
+                let at =
+                    |j: usize| [("SE".to_string(), 0.6 + 0.3 * j as f64)].into_iter().collect();
+                s.covariates = at(0);
+                s.obs_covariates = (0..n).map(at).collect();
+            }
+            if model.frem_config.is_some() {
+                s.fremtype = (0..n).map(|j| if j == 0 { 100 } else { 0 }).collect();
+                s.observations[0] = 71.0;
+            }
+        }
+        let p = &model.default_params;
+        let (nt, ns) = (p.theta.len(), p.sigma.values.len());
+        let sigma: Vec<f64> = p.sigma.values.iter().map(|s| 1.3 * s).collect();
+        let etas: Vec<Vec<f64>> = (0..10)
+            .map(|i| (0..model.n_eta).map(|d| 0.3 * ((i * 3 + d) as f64).sin()).collect())
+            .collect();
+        let kappas = vec![vec![0.05], vec![-0.1]];
+        let zero = vec![0.0; nt + ns];
+        let free_all: Vec<f64> = (0..nt + ns).map(|i| f64::from(i >= nt)).collect();
+        let mut scratch = crate::pk::EventPkParams::default();
+        let mask = vec![true; nt];
+        let mut want = (0.0, vec![0.0; ns], vec![0.0; ns * ns]);
+        for (i, eta) in etas.iter().enumerate() {
+            let s = &population.subjects[i % 5];
+            #[rustfmt::skip]
+            let (v, g, info) = if model.n_kappa > 0 {
+                obs_nll_subject_score_iov(
+                    &model, s, &p.theta, &sigma, eta, &kappas, &mask, &zero, &free_all, nt, ns,
+                    &mut scratch, true, None, None,
+                )
+            } else {
+                obs_nll_subject_score(
+                    &model, s, &p.theta, &sigma, eta, &mask, &zero, &free_all, nt, ns, &mut scratch,
+                    true, None, None,
+                )
+            };
+            let info = info.expect("in scope");
+            want.0 += v;
+            for a in 0..ns {
+                want.1[a] += g[nt + a];
+                for b in 0..ns {
+                    want.2[a * ns + b] += info[(nt + a) * (nt + ns) + nt + b];
+                }
+            }
+        }
+        // The current draw and one before it.
+        let extra = [etas[5..].to_vec()];
+        let kappas = vec![kappas.clone(); 5];
+        let kappas = (model.n_kappa > 0).then_some(kappas.as_slice());
+        let rows = sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[]);
+        let free: Vec<usize> = (0..ns).collect();
+        let got = rows.score(&sigma, &free, true);
+        assert_eq!(rows.score(&sigma, &free, false).val, got.val);
+        let all = |v: &(f64, Vec<f64>, Vec<f64>)| [vec![v.0], v.1.clone(), v.2.clone()].concat();
+        let got = all(&(got.val, got.grad, got.info));
+        for (k, (a, b)) in got.iter().zip(all(&want)).enumerate() {
+            assert!((a - b).abs() < 1e-11 * (1.0 + b.abs()), "{label}, {k}: {a}, general {b}");
+        }
+        // The two share the rows' variances: the value also against the E-step's own scorer, and
+        // the score against differences of the value.
+        if model.n_kappa == 0 {
+            let native: f64 = etas
+                .iter()
+                .enumerate()
+                .map(|(i, eta)| {
+                    let s = &population.subjects[i % 5];
+                    crate::stats::likelihood::obs_nll_subject_into(
+                        &model,
+                        s,
+                        &p.theta,
+                        &sigma,
+                        model.residual_cov_theta(&p.theta),
+                        eta,
+                        &mut scratch,
+                    )
+                })
+                .sum();
+            assert!((got[0] - native).abs() < 1e-11 * native.abs(), "{label}: {} {native}", got[0]);
+        }
+        for a in 0..ns {
+            let at = |by: f64| {
+                let mut sigma = sigma.clone();
+                sigma[a] *= by.exp();
+                rows.score(&sigma, &free, false).val
+            };
+            let fd = (at(1e-5) - at(-1e-5)) / 2e-5;
+            assert!((got[1 + a] - fd).abs() < 1e-6 * (1.0 + fd.abs()), "{label}, σ{a}: {fd}");
+        }
+        assert!(want.1.iter().all(|g| g.abs() > 1e-3), "premise: {label} has a σ without a score");
+    }
 }
