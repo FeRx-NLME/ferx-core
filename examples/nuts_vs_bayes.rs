@@ -2,7 +2,7 @@
 //! both started from a FOCEI fit. `RAYON_NUM_THREADS=1` makes the times single-core.
 //!
 //! ```text
-//! cargo run --release --example nuts_vs_bayes -- MODEL DATA bayes|diag|lowrank SEED [occ=COL] [acc=P]
+//! cargo run -p ferx-core --release --example nuts_vs_bayes -- MODEL DATA bayes|diag|lowrank SEED [occ=COL] [acc=P]
 //! ```
 use ferx_core::estimation::{bayes, nuts};
 use ferx_core::{parser::model_parser::parse_model_file, read_nonmem_csv, types::*};

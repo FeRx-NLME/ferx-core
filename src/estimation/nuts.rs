@@ -201,13 +201,10 @@ impl<'a> Target<'a> {
     fn new(
         model: &'a CompiledModel, pop: &'a Population, init: &'a ModelParameters,
     ) -> Result<Self, String> {
-        if model.mixture.is_some()
-            || model.has_densities()
-            || !init.residual_correlations.is_empty()
-        {
+        if model.mixture.is_some() || model.has_densities() || model.residual_is_dense() {
             return Err(
-                "method = nuts: mixtures, non-Gaussian random effects and block_sigma are \
-                        not supported"
+                "method = nuts: mixtures, non-Gaussian random effects and correlated residuals \
+                        are not supported"
                     .into(),
             );
         }
@@ -895,5 +892,22 @@ mod tests {
         let why = blocks(o, &[true, false, false], false).err().expect("refused");
         assert!(why.contains("partly FIXed"), "{why}");
         assert_eq!(blocks(o, &[true, true, false], false).expect("whole").len(), 2);
+    }
+
+    #[test]
+    fn correlated_residuals_are_refused() {
+        let src = std::fs::read_to_string("examples/warfarin.ferx").expect("reads");
+        let serial = src
+            .replacen("[parameters]", "[parameters]\n  theta RHO(0.3, 0.0, 0.95)", 1)
+            .replacen("[error_model]", "[error_model]\n  correlation car1(RHO) by ID", 1);
+        let block =
+            std::fs::read_to_string("examples/correlated_residual_combined.ferx").expect("reads");
+        let pop = crate::read_nonmem_csv(Path::new("data/warfarin.csv"), None, None).expect("data");
+        for src in [serial, block] {
+            let m = crate::parser::model_parser::parse_full_model(&src).expect("parses").model;
+            assert!(m.residual_is_dense());
+            let why = Target::new(&m, &pop, &m.default_params).err().expect("refused");
+            assert!(why.contains("correlated residuals"), "{why}");
+        }
     }
 }
