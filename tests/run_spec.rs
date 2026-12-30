@@ -209,7 +209,9 @@ fn a_synthetic_design_runs_the_same_when_split() {
 /// from any directory (#948).
 #[test]
 fn a_relative_prior_bundle_is_written_in_full() {
-    let dir = tempfile::tempdir().unwrap();
+    // Below the working directory, so the model can also be given by a relative path.
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir_in(&cwd).unwrap();
     let source = SIMULATED.split("[simulation]").next().unwrap();
     let one = dir.path().join("parent.ferx");
     std::fs::write(&one, SIMULATED).unwrap();
@@ -224,12 +226,16 @@ fn a_relative_prior_bundle_is_written_in_full() {
     let child = dir.path().join("child.ferx");
     let priors = "[priors]\n  from_fit = \"parent.fitrx\"\n";
     std::fs::write(&child, format!("{SIMULATED}\n{priors}")).unwrap();
-    let mut spec = RunSpec::load(&child).unwrap_or_else(|e| panic!("{e}"));
-    assert!(!spec.parsed.model.priors.is_empty());
-    let run = spec.resolve_static(&RunArguments::default()).unwrap();
-    std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
     let again = dir.path().join("elsewhere/again.ferx");
-    std::fs::write(&again, run.record.resolved_text.unwrap()).unwrap();
-    let again = RunSpec::load(&again).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(again.parsed.model.priors.len(), spec.parsed.model.priors.len());
+    std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    let relative = child.strip_prefix(&cwd).unwrap();
+    assert!(relative.is_relative());
+    for path in [child.as_path(), relative] {
+        let mut spec = RunSpec::load(path).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!spec.parsed.model.priors.is_empty());
+        let run = spec.resolve_static(&RunArguments::default()).unwrap();
+        std::fs::write(&again, run.record.resolved_text.unwrap()).unwrap();
+        let again = RunSpec::load(&again).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert_eq!(again.parsed.model.priors.len(), spec.parsed.model.priors.len());
+    }
 }
