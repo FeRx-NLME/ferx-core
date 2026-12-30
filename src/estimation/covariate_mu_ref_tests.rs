@@ -1691,3 +1691,31 @@ fn a_design_gives_the_mu_of_the_expression() {
         }));
     }
 }
+
+/// Where a condition reads a θ or η of the group, or a dose attribute does, the step moves the
+/// predictions: no solve made before it holds. The step itself does not look there. A covariate
+/// that picks a branch moves nothing.
+#[test]
+fn a_condition_or_a_dose_attribute_on_the_group_moves_the_predictions() {
+    let branch = |c: &str| format!("if ({c}) {{\n    S = 1.0\n  }} else {{\n    S = 2.0\n  }}");
+    for (extra, keeps) in [
+        (branch("WT > 70"), true),
+        (branch("TH_X > 0.02"), false),
+        (branch("ETA_CL > 0"), false),
+        ("S = 1.0\n  LAGTIME = 0.5 + TH_X".to_string(), false),
+    ] {
+        let m = model(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TH_X(0.01, -1.0, 1.0)\n  \
+             omega ETA_CL ~ 0.15\n  sigma EPS ~ 0.04 FIX\n[individual_parameters]\n  \
+             CL = (TVCL + (CRCL - 90.0) * TH_X) * exp(ETA_CL)\n  {extra}\n  V = 40.0 * S\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+             DV ~ proportional(EPS)\n"
+        ));
+        let pop = pop_with_wt_crcl(&wt_crcl_grid());
+        let (groups, notes) =
+            resolve_covariate_mu_groups(&m, &pop, &[], &[false; 2], &diag_omega(&[0.15]));
+        assert_eq!(groups.len(), 1, "{extra}: {notes:?}");
+        let got = (groups[0].needs_data_term, groups[0].keeps_predictions);
+        assert_eq!(got, (false, keeps), "{extra}: {notes:?}");
+    }
+}

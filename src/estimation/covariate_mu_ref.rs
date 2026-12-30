@@ -250,6 +250,10 @@ pub(crate) struct CovariateMuGroup<'m> {
     ///   (`CovariateMuRef::eta_shared`), so the per-subject re-centring that
     ///   holds this `φ_i` fixed moves that other parameter's prediction.
     pub needs_data_term: bool,
+    /// Whether the step leaves every prediction as it is, so that a solve made before it still
+    /// holds. Stricter than `!needs_data_term`: a condition on a θ or η of the group counts, and
+    /// so does a dose attribute that reads one.
+    pub keeps_predictions: bool,
 }
 
 /// What the estimator hands a group step: the current point, its bounds, the
@@ -649,6 +653,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
             ));
         }
         let eta_shared = members.iter().any(|m| m.spec.eta_shared());
+        let needs_data_term = time_varying || !outside.is_empty() || dropped_reader || eta_shared;
         groups.push(CovariateMuGroup {
             members: members
                 .iter()
@@ -660,7 +665,9 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                 })
                 .collect(),
             theta_idx,
-            needs_data_term: time_varying || !outside.is_empty() || dropped_reader || eta_shared,
+            needs_data_term,
+            keeps_predictions: !needs_data_term
+                && !members.iter().any(|m| m.spec.moves_predictions()),
         });
     }
     (groups, notes)

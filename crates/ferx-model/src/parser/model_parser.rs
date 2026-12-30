@@ -664,16 +664,23 @@ impl MuRefScan<'_> {
             return Some((eta_idx, mu_ref));
         }
         let theta = std::slice::from_ref(&mu_ref.theta_name);
-        let exclusive =
-            thetas_read_outside_the_group(stmts, theta_names, self.outside_idents, &[s], theta)
-                .is_empty()
-                && !eta_read_outside_the_group(
-                    stmts,
-                    OwnerOf::Statement(s),
-                    eta_idx,
-                    eta_names,
-                    self.outside_idents,
-                );
+        let exclusive = thetas_read_outside_the_group(
+            stmts,
+            theta_names,
+            self.outside_idents,
+            &[s],
+            theta,
+            Conditions::Ignored,
+        )
+        .is_empty()
+            && !eta_read_outside_the_group(
+                stmts,
+                OwnerOf::Statement(s),
+                eta_idx,
+                eta_names,
+                self.outside_idents,
+                Conditions::Ignored,
+            );
         exclusive.then_some((eta_idx, mu_ref))
     }
 }
@@ -1816,6 +1823,7 @@ pub fn detect_covariate_mu_refs(
         .copied()
         .chain(anchors.iter().map(|(_, owner, _)| recording(owner)))
         .collect();
+    let likelihood = likelihood_names(stmts, outside_idents);
     let fill = |owner: &str, eta_idx: usize, entry: &mut CovariateMuRef| {
         entry.shared_thetas = thetas_read_outside_the_group(
             stmts,
@@ -1823,6 +1831,7 @@ pub fn detect_covariate_mu_refs(
             outside_idents,
             &[recording(owner)],
             &entry.theta_names,
+            Conditions::Ignored,
         );
         entry.read_outside_groups = thetas_read_outside_the_group(
             stmts,
@@ -1830,6 +1839,7 @@ pub fn detect_covariate_mu_refs(
             outside_idents,
             &all_owners,
             &entry.theta_names,
+            Conditions::Ignored,
         );
         entry.read_outside_groups_and_anchors = thetas_read_outside_the_group(
             stmts,
@@ -1837,6 +1847,7 @@ pub fn detect_covariate_mu_refs(
             outside_idents,
             &owners_and_anchors,
             &entry.theta_names,
+            Conditions::Ignored,
         );
         entry.eta_shared = eta_read_outside_the_group(
             stmts,
@@ -1844,7 +1855,21 @@ pub fn detect_covariate_mu_refs(
             eta_idx,
             eta_names,
             outside_idents,
+            Conditions::Ignored,
         );
+        let (name, thetas) = (OwnerOf::Name(owner), &entry.theta_names);
+        let read = Conditions::Read;
+        entry.moves_predictions =
+            eta_read_outside_the_group(stmts, name, eta_idx, eta_names, &likelihood, read)
+                || !thetas_read_outside_the_group(
+                    stmts,
+                    theta_names,
+                    &likelihood,
+                    &owners_and_anchors,
+                    thetas,
+                    read,
+                )
+                .is_empty();
     };
     let anchors: Vec<CovariateMuRef> = anchors
         .into_iter()
@@ -1955,7 +1980,7 @@ pub fn retire_superseded_groups_in<T>(found: &mut Vec<(usize, String, T)>, stmts
 /// wrongly called exclusive returns wrong estimates.
 pub fn thetas_read_outside_the_group(
     stmts: &[Statement], theta_names: &[String], outside_idents: &HashSet<String>,
-    owners: &[&Statement], group_thetas: &[String],
+    owners: &[&Statement], group_thetas: &[String], conditions: Conditions,
 ) -> Vec<String> {
     group_thetas
         .iter()
@@ -1967,7 +1992,7 @@ pub fn thetas_read_outside_the_group(
                 return false;
             };
             let mut tainted: HashSet<String> = HashSet::new();
-            spread_theta_taint(stmts, theta_idx, owners, &mut tainted);
+            spread_theta_taint(stmts, theta_idx, owners, conditions, &mut tainted);
             tainted.iter().any(|n| outside_idents.contains(n))
         })
         .cloned()
@@ -2085,7 +2110,7 @@ pub fn mu_fold_spec(
     let lines_of: Vec<Vec<usize>> = (0..theta_names.len())
         .map(|i| {
             let mut reach = HashSet::new();
-            spread_theta_taint(stmts, i, &[], &mut reach);
+            spread_theta_taint(stmts, i, &[], Conditions::Ignored, &mut reach);
             owners
                 .iter()
                 .enumerate()
@@ -2114,6 +2139,7 @@ pub fn mu_fold_spec(
                     &outside,
                     &owners,
                     std::slice::from_ref(t),
+                    Conditions::Ignored,
                 )
                 .is_empty()
         })
@@ -2150,8 +2176,9 @@ fn exclusive_etas(
         let line = stmts.iter().rfind(|s| matches!(s, Statement::Assign(n, _) if n == owner))?;
         let theta = std::slice::from_ref(&mu_ref.theta_name);
         let line_of = OwnerOf::Statement(line);
-        (!eta_read_outside_the_group(stmts, line_of, e, eta_names, &outside)
-            && thetas_read_outside_the_group(stmts, theta_names, &outside, &[line], theta)
+        let read = Conditions::Read;
+        (!eta_read_outside_the_group(stmts, line_of, e, eta_names, &outside, read)
+            && thetas_read_outside_the_group(stmts, theta_names, &outside, &[line], theta, read)
                 .is_empty())
         .then_some(e)
     };
@@ -2206,7 +2233,7 @@ pub fn eta_named_by_another_block(eta_name: &str, outside_idents: &HashSet<Strin
 /// group exclusive.
 pub fn eta_read_outside_the_group(
     stmts: &[Statement], owner: OwnerOf, eta_idx: usize, eta_names: &[String],
-    outside_idents: &HashSet<String>,
+    outside_idents: &HashSet<String>, conditions: Conditions,
 ) -> bool {
     if eta_names.get(eta_idx).is_some_and(|n| eta_named_by_another_block(n, outside_idents)) {
         return true;
@@ -2222,13 +2249,13 @@ pub fn eta_read_outside_the_group(
                 return false;
             }
         }
-        eta_read_by(s, skip, eta_idx)
+        eta_read_by(s, skip, eta_idx, conditions)
     })
 }
 
 /// Whether `s` reads `eta_idx`, `skip` being the assignments that do not count
 /// ([`eta_read_outside_the_group`]).
-pub fn eta_read_by(s: &Statement, skip: OwnerOf, eta_idx: usize) -> bool {
+pub fn eta_read_by(s: &Statement, skip: OwnerOf, eta_idx: usize, conditions: Conditions) -> bool {
     let reads = |expr: &Expression| {
         let mut reads = false;
         visit_expr_nodes(expr, &mut |n| {
@@ -2247,16 +2274,37 @@ pub fn eta_read_by(s: &Statement, skip: OwnerOf, eta_idx: usize) -> bool {
             !skipped && reads(expr)
         }
         Statement::If { branches, else_body } => {
-            let any = |body: &[Statement]| body.iter().any(|b| eta_read_by(b, skip, eta_idx));
-            let mut picks = false;
-            for (c, _) in branches {
-                for_each_condition_operand(c, &mut |e| picks |= reads(e));
-            }
+            let any =
+                |body: &[Statement]| body.iter().any(|b| eta_read_by(b, skip, eta_idx, conditions));
+            let picks = conditions.any(branches, reads);
             picks
                 || branches.iter().any(|(_, body)| any(body))
                 || else_body.as_deref().is_some_and(any)
         }
         _ => false,
+    }
+}
+
+/// Whether a θ or η that only picks the branch of an `if` counts as read there.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Conditions {
+    /// No: the closed-form M-steps. One that keeps the data term for such a θ is exact, but moves
+    /// it slowly: on two test models the fits took 2 to 10 times the work and ended no better.
+    Ignored,
+    /// Yes: where it matters that no prediction moves.
+    Read,
+}
+
+impl Conditions {
+    /// Whether a condition of `branches` that counts `reads`.
+    fn any(
+        self, branches: &[(Condition, Vec<Statement>)], reads: impl Fn(&Expression) -> bool,
+    ) -> bool {
+        let mut any = false;
+        for (c, _) in branches.iter().filter(|_| self == Self::Read) {
+            for_each_condition_operand(c, &mut |e| any |= reads(e));
+        }
+        any
     }
 }
 
@@ -2272,7 +2320,8 @@ pub enum OwnerOf<'a> {
 /// address), which also clears the name it assigns. See
 /// [`thetas_read_outside_the_group`] for why the taint stops there.
 pub fn spread_theta_taint(
-    stmts: &[Statement], theta_idx: usize, owners: &[&Statement], tainted: &mut HashSet<String>,
+    stmts: &[Statement], theta_idx: usize, owners: &[&Statement], conditions: Conditions,
+    tainted: &mut HashSet<String>,
 ) {
     let reads_theta = |expr: &Expression, tainted: &HashSet<String>| {
         let mut reads = false;
@@ -2298,20 +2347,16 @@ pub fn spread_theta_taint(
             }
             Statement::If { branches, else_body } => {
                 // The θ picks the branch: every name one assigns depends on it.
-                let mut picks = false;
-                for (c, _) in branches {
-                    for_each_condition_operand(c, &mut |e| picks |= reads_theta(e, tainted));
-                }
-                if picks {
+                if conditions.any(branches, |e| reads_theta(e, tainted)) {
                     let mut names = HashMap::new();
                     count_all_assignments(std::slice::from_ref(s), &mut names);
                     tainted.extend(names.into_keys().map(str::to_ascii_uppercase));
                 }
                 for (_, body) in branches {
-                    spread_theta_taint(body, theta_idx, owners, tainted);
+                    spread_theta_taint(body, theta_idx, owners, conditions, tainted);
                 }
                 if let Some(eb) = else_body {
-                    spread_theta_taint(eb, theta_idx, owners, tainted);
+                    spread_theta_taint(eb, theta_idx, owners, conditions, tainted);
                 }
             }
             _ => {}
@@ -2388,6 +2433,7 @@ pub fn classify_typical_value<'a, V: RhsView<'a>>(
             shared_thetas: Vec::new(),
             read_outside_groups: Vec::new(),
             eta_shared: false,
+            moves_predictions: false,
             read_outside_groups_and_anchors: Vec::new(),
             colliding_anchors: Vec::new(),
             typical: typical.build(),

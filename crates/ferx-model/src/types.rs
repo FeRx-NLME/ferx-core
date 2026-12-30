@@ -4928,6 +4928,10 @@ pub struct CovariateMuRef {
     /// the group — it forces the prior-plus-data engine, which evaluates the
     /// observation term with the shift applied.
     pub(crate) eta_shared: bool,
+    /// Whether a θ of this typical value or its η reaches the predictions by a route that a step
+    /// holding the `φ_i` of the groups and single anchors does not hold, conditions and dose
+    /// attributes counted.
+    pub(crate) moves_predictions: bool,
     /// [`Self::read_outside_groups`] with the taint also stopped at every
     /// recorded **single-anchor** statement (`V2 = TVV2 * exp(ETA_V2)`, see
     /// [`Self::colliding_anchors`]).

@@ -153,7 +153,7 @@ Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc
 
 **Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. With a correlated (`block_sigma`) or log-transformed residual a θ without a random effect keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
-**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two, three to five where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The random walk scores 6 to 20 values.
+**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two, three to five where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
 
 Gap in −2 log L to the best value over all fits of a model (median over 20 to 40 seeds, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
 
@@ -593,6 +593,8 @@ $$
 with $A_i$ the eta-free typical value at subject $i$'s covariates and $g$ the link (`log` or the logit-scale identity). The data term drops out — and the step is an exact nonlinear least-squares fit (Gauss–Newton) — when three things hold: every covariate the value reads is **constant within each subject**, no estimated theta of the group is read **anywhere else in the model**, and no *other* individual parameter reads the group's **eta**. Otherwise the term stays live and the sum is minimised numerically (BOBYQA), still in the $\phi$-frozen coordinates. A covariate that **varies within a subject** leaves a $\theta$-dependence through the within-subject ratio $A_i(t)/A_i(t_0)$; a theta the model reuses — `CL = (TVCL + TH_X*WT) * exp(ETA_CL)` alongside `V = TVV + TH_X` — leaves one through that other parameter, since preserving $\phi_{CL}$ pins `CL` but not `V`; an eta the model reuses — the same `CL` alongside `V = TVV * exp(0.5*ETA_CL)` — leaves one through the re-centring, which holds $\phi_{CL}$ fixed but moves `V`. ferx detects both kinds of reuse and says so in a fit warning naming the theta or the eta. The new estimate is blended with the same SA step $\gamma_k$ as the single-anchor shift, and each η is re-centred by the change in its own mu so $\phi_i$ is unchanged. This is NONMEM's `MU_1 = LOG(THETA(1) + (CRCL-90)*THETA(2))` — a MU that is nonlinear in THETA — done automatically.
 
 Where $g(A_i(\theta))$ is $c_i + \sum_j (a_{ij}\ln\theta_j + b_{ij}\theta_j)$ — any product of scales, covariate powers and exponentials, `TVCL * (WT/70)^TH_WT * exp(TH_SEX * SEX)` — the coefficients are read off the expression once per subject, and the fit evaluates that row instead of the expression.
+
+**A condition that reads a mu-referenced θ or its η.** The statement `if (THETA_WT > 0.7)` or `if (ETA_CL > 0)` beside such a group is not seen as another reader: the step is taken as if the condition kept its value. The fit is fast, and with a condition on the θ it ends at the right point within a branch. With a condition on the η it can end slightly beside the maximum. A step that takes the condition into account moves very slowly, so it is not used. Prefer a condition on a covariate, or on the individual parameter itself (`if (CL > 5)`), which the step does keep.
 
 ##### Typical values that share a theta
 
@@ -1262,9 +1264,11 @@ next section recommends for SAEM in general.
 
 ### Comparing a SAEM fit to FOCEI: read the importance-sampled objective
 
-The `ofv` a SAEM fit reports is the FOCE approximation at the final estimates —
-SAEM has no objective of its own — and until 0.4.x (#1415) a method *chain*
-such as `method = [saem, imp]` computed it **without** the η–ε interaction,
+By default a SAEM fit reports NONMEM's SAEM objective as `ofv`
+([The reported OFV](#saem-reported-ofv)), which cannot be compared with a FOCEI OFV.
+The FOCE/Laplace value at the final estimates is what `saem_ofv = focei` reports,
+and until 0.4.x (#1415) a method *chain* such as `method = [saem, imp]` computed it
+**without** the η–ε interaction,
 while `method = saem` alone and every FOCEI fit computed it with. On the
 thiotepa model that is a 175-unit difference at the same estimates, and it was
 the bulk of the "SAEM is 341 units worse than FOCEI" that #1415 reported. A
@@ -2224,7 +2228,7 @@ Running covariance step...
 ```
 
 The `FOCE/Laplace OFV = ...` line is printed **before** the covariance step starts (#893). It is the diagnostic value; the reported OFV (NONMEM's SAEM objective by default, the importance-sampled `−2 log L` under `saem_ofv = imp`) follows in the final report. See [The reported OFV](#saem-reported-ofv).
-SAEM only learns its OFV at the very end (the final FOCE approximation), and the
+SAEM computes this value only at the very end, and the
 covariance matrix is often the most expensive part of the run — so seeing the OFV
 first lets you interrupt (Ctrl-C) when the OFV already rules the run out, instead of
 waiting for a covariance matrix you won't use.

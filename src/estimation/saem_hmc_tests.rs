@@ -629,6 +629,65 @@ fn a_shared_random_effect_is_not_kept() {
     assert!(fit.sigma[0] < 0.04, "σ {}", fit.sigma[0]);
 }
 
+/// A covariate group whose θ or η a condition or a dose attribute reads too: its step moves the
+/// predictions, and the fit uses no solve made before it (a test build checks every one it uses).
+#[test]
+fn a_group_read_elsewhere_keeps_no_solve() {
+    let group = MODEL
+        .replace("  omega ETA_CL", "  theta TH_WT(0.55, 0.05, 2.0)\n  omega ETA_CL")
+        .replace("TVCL * exp", "TVCL * (WT/70)^TH_WT * exp");
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let with = |line: &str| group.replace("exp(ETA_V)", &format!("exp(ETA_V)\n  {line}"));
+    let branch = |c: &str| {
+        with(&format!("S = 1\n  if ({c}) {{\n    S = 3\n  }}\n  LAGT = 0.1 * S"))
+            .replace("v=V)", "v=V, lagtime=LAGT)")
+    };
+    // (By name, so for an ODE model.)
+    let dose = with("ALAG1 = 0.5 * TH_WT").replace(
+        "pk one_cpt_iv(cl=CL, v=V)",
+        "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
+         [scaling]\n  obs_scale = V",
+    );
+    for text in [branch("TH_WT > 0.6"), branch("ETA_CL > 0"), dose] {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        assert_eq!(model.covariate_mu_refs.len(), 1, "{text}");
+        let fit = fit_hmc(&model, population.subjects.clone(), &["WT"]);
+        assert!(fit.theta.iter().all(|t| t.is_finite()), "{text}: {:?}", fit.theta);
+    }
+}
+
+/// A reader that the static reading does not know: what it found is taken out of the model. The
+/// first step that signs is checked against new solves, and the fit then uses none across an
+/// M-step (a test build checks every one it uses). For a mu shift and for a covariate group.
+#[test]
+fn an_unknown_reader_is_found_at_the_first_signed_step() {
+    use ferx_model::internal::CovariateMuRefFields;
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let subjects = || population.subjects.clone();
+    let mut shift = parse_model_string(&MODEL.replace("exp(ETA_V)", "exp(ETA_V + 0.5 * ETA_CL)"))
+        .expect("parses");
+    assert_eq!(shift.indiv_param_partials.exclusive_etas(), [1]);
+    let known = fit_hmc(&shift, subjects(), &["WT"]);
+    *shift.indiv_param_partials.exclusive_etas_mut() = vec![0, 1];
+    let found = fit_hmc(&shift, subjects(), &["WT"]);
+    for (a, b) in known.theta.iter().zip(&found.theta) {
+        assert!((a / b - 1.0).abs() < 1e-6, "{:?}, {:?}", known.theta, found.theta);
+    }
+    let text = MODEL
+        .replace("  omega ETA_CL", "  theta TH_WT(0.55, 0.05, 2.0)\n  omega ETA_CL")
+        .replace("TVCL * exp", "TVCL * (WT/70)^TH_WT * exp")
+        .replace("exp(ETA_V)", "exp(ETA_V)\n  ALAG1 = 0.5 * TH_WT")
+        .replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
+             [scaling]\n  obs_scale = V",
+        );
+    let mut group = parse_model_string(&text).expect("parses");
+    assert!(group.covariate_mu_refs[0].moves_predictions());
+    *group.covariate_mu_refs[0].moves_predictions_mut() = false;
+    fit_hmc(&group, subjects(), &["WT"]);
+}
+
 /// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
 /// two η, and jointly over an η and two occasions' κ.
 #[test]
