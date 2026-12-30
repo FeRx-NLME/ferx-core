@@ -1703,8 +1703,9 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
             // Sorted by start, so if any two overlap, two neighbours do.
             let a = &spans[i - 1];
             if b.start < a.end {
-                // A pair that began before the reset cannot enter at it.
-                let between = |&&t: &&f64| a.end <= t && t <= b.enters_by;
+                // A pair that began before the reset cannot enter at it, and a record that entered
+                // at its own time would have no time at risk.
+                let between = |&&t: &&f64| a.end <= t && t < b.end && t <= b.enters_by;
                 let reset = subject.reset_times.iter().find(between);
                 let at_reset = reset.map_or(String::new(), |&t| {
                     let t = at(t);

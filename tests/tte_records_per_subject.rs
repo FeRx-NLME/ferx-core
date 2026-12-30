@@ -4,8 +4,8 @@
 //! time for each record, so records that overlap in time at risk count the hazard more than
 //! once. Where records are scored that is `E_TTE_RECORDS`; records that do not overlap are scored
 //! correctly. The same code refuses a record after the event, and a reset that restarts `TIME`
-//! inside a censoring interval or a drug-driven delayed entry's time at risk. `simulate()` takes one record
-//! per subject and CMT (`E_TTE_NOT_SIMULATABLE`).
+//! inside a censoring interval or a drug-driven delayed entry's time at risk. `simulate()`
+//! takes one record per subject and CMT (`E_TTE_NOT_SIMULATABLE`).
 //!
 //! The expected objectives are computed here from the closed-form Weibull `H(t) = (t/20)^1.5`,
 //! the hand calculation of the issue.
@@ -345,6 +345,20 @@ fn only_a_restart_separates_the_records() {
         // A pair that began after it can.
         let rows = format!("{first}1,24,.,4,50,1\n1,30,0,0,.,2\n1,40,2,0,.,2\n");
         assert!(codes(m, &rows).expect("overlap").contains(advice));
+        // Which reset it names: the first of several, one at the end of the earlier record, one at
+        // the start of a pair; not one at the later record's own time, which leaves no time at risk.
+        for (rows, named) in [
+            ("1,20,0,0,.,2\n1,24,.,4,50,1\n1,30,.,4,50,1\n1,40,1,0,.,2\n", Some(24)),
+            ("1,20,0,0,.,2\n1,20,.,4,50,1\n1,40,1,0,.,2\n", Some(20)),
+            ("1,20,0,0,.,2\n1,24,.,4,50,1\n1,24,0,0,.,2\n1,40,2,0,.,2\n", Some(24)),
+            ("1,20,0,0,.,2\n1,40,.,4,50,1\n1,40,1,0,.,2\n", None),
+        ] {
+            let msg = codes(m, &format!("1,0,.,1,100,1\n{rows}")).expect("overlap");
+            match named {
+                Some(t) => assert!(msg.contains(&format!("set its TENTRY to {t}.")), "{msg}"),
+                None => assert!(!msg.contains("reset at TIME"), "{msg}"),
+            }
+        }
     }
     let entry = "1,0,.,1,100,1,0\n1,20,0,0,.,2,0\n1,24,.,4,50,1,0\n1,30,1,0,.,2,24\n";
     assert_eq!(joint_refusal(entry), None);

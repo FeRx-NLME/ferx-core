@@ -249,10 +249,8 @@ fn mdv_one_row_before_the_first_dose_starts_the_clock() {
 /// would leave this engine's start unchecked. The closed form is unchanged: `h = H0` on
 /// `[5, 10]`, ΔOFV = 0.2.
 ///
-/// A4 cannot carry this check, and a first version of this test tried: its reset at 15
-/// zeroes every state, the `__chz` accumulator included, so the `[5, 10]` window is wiped
-/// before the event at 20. ΔOFV there is 0 by construction (measured −4.0e-10), which is
-/// the old behaviour's answer too.
+/// A4's reset at 15 keeps the hazard of `[5, 10]` (#3801), so its ΔOFV is 0.2 as well. While a
+/// reset zeroed the accumulator it was 0, the answer of a clock that starts too late.
 #[test]
 fn mdv_one_row_before_the_first_dose_starts_the_dedicated_engine_clock() {
     let (with_row, without) = (ofv(&arm_a6(true)), ofv(&arm_a6(false)));
