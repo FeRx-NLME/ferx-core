@@ -4732,15 +4732,25 @@ const DECREMENT_ODE_MAX_STEPS_FACTOR: usize = 100;
 
 /// The warning for a stagnation latch that overrode the #1934 veto: a Newton step from
 /// the best point still predicted `gain`, but a full re-armed window did not realise any
-/// of it.
+/// of it. The fit carrying it is reported `converged = false` (#3813).
 fn veto_override_warning(gain: Option<f64>) -> String {
     format!(
         "Stagnation guard stopped the outer optimizer although a Newton step from the best \
          point was still predicted to lower the objective by {:.4} (BHHH Newton decrement, \
-         max {LATCH_MAX_PREDICTED_GAIN}); a full further window did not realise it. The \
-         estimates may not be at a minimum — check the final gradient.",
+         max {LATCH_MAX_PREDICTED_GAIN}); a full further window did not realise it, so the \
+         fit is not reported converged. The estimates may not be at a minimum — check the \
+         final gradient, or refit from another start.",
         gain.unwrap_or(f64::NAN)
     )
+}
+
+/// A stagnation latch that overrode the #1934 veto: the best point still predicted a Newton
+/// gain above [`LATCH_MAX_PREDICTED_GAIN`], so it is not shown to be a minimum and is not
+/// reported as one (#3813). Cyclophosphamide (FOCEI, rk45) stopped this way at 3247.47 with
+/// 10.05 predicted and `converged: true`; the same build reaches 3233.43 from another start.
+fn demote_veto_override(converged: &mut bool, warnings: &mut Vec<String>, gain: Option<f64>) {
+    *converged = false;
+    warnings.push(veto_override_warning(gain));
 }
 
 /// Is a predicted remaining gain small enough for the guard to latch? `None` — no
@@ -9411,7 +9421,7 @@ fn optimize_nlopt_attempt_probed(
     }
     warnings.extend(ebe_not_stationary_warning(&kink_stall_ids));
     if latch_overrode_veto.load(Ordering::Relaxed) {
-        warnings.push(veto_override_warning(*last_veto_gain.lock().unwrap()));
+        demote_veto_override(&mut converged, &mut warnings, *last_veto_gain.lock().unwrap());
     }
 
     // Why `optimize_nlopt` would restart this leg from its own best point.
