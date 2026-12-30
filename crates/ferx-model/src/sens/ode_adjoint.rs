@@ -2808,7 +2808,11 @@ pub fn kjit_run(
     if plan.n_out() != n_obs {
         return None;
     }
-    let mut out = PredLanes::new(vec![0.0; n_obs * (1 + eta.len())], eta.len(), false);
+    // From this thread's pool: the consumers hand `du` back (`scratch::give`), so a steady
+    // state allocates nothing per gradient (#2986).
+    let mut du: Vec<f64> = crate::scratch::take();
+    du.resize(n_obs * (1 + eta.len()), 0.0);
+    let mut out = PredLanes::new(du, eta.len(), false);
     if !plan.run(theta, eta, &mut out.du) {
         return None;
     }
@@ -3803,6 +3807,76 @@ pub fn exact_obs_grads_into(
     true
 }
 
+/// A subject's predictions with the forward that made them, whose reverse takes weights on them
+/// back to the effects and to θ at once: the gradient of a function of the predictions at the
+/// cost of one reverse, whatever the number of either ([`exact_obs_values_kept`]).
+pub struct ObsPull {
+    plan: PlanArc,
+    fwd: kj_fwd::Fwd,
+    /// Per row the `(θ, effect)` whose sum a FREM covariate pseudo-observation predicts.
+    frem: Vec<Option<(usize, usize)>>,
+}
+
+impl ObsPull {
+    /// Add `Σ_j w_j ∂f_j/∂η` to `g` and give `Σ_j w_j ∂f_j/∂θ`; `None` on a non-finite adjoint.
+    /// `w` has one weight per row [`exact_obs_values_kept`] filled.
+    pub fn pull(&self, w: &[f64], g: &mut [f64]) -> Option<Vec<f64>> {
+        let mut du_bar = w.to_vec();
+        for (d, _) in du_bar.iter_mut().zip(&self.frem).filter(|(_, e)| e.is_some()) {
+            *d = 0.0;
+        }
+        let (mut u, mut p) = (vec![0.0; self.plan.n_eta()], vec![0.0; self.plan.n_theta()]);
+        let l = crate::sens::num::vm::Layout::F64;
+        if u.len() != g.len()
+            || !self.plan.reverse_from(&self.fwd, l, 1, &mut u, &mut p, &du_bar)
+            || !u.iter().chain(&p).all(|v| v.is_finite())
+        {
+            return None;
+        }
+        for (g, u) in g.iter_mut().zip(&u) {
+            *g += u;
+        }
+        for (at, w) in self.frem.iter().zip(w) {
+            let Some((t, e)) = *at else { continue };
+            *g.get_mut(e)? += w;
+            *p.get_mut(t)? += w;
+        }
+        Some(p)
+    }
+}
+
+/// [`exact_obs_grads_into`]'s values alone (`df_deta` left empty) and what pulls weights on
+/// them back ([`ObsPull`]). `None` where that has no gradient.
+pub fn exact_obs_values_kept(
+    model: &CompiledModel, subject: &Subject,
+    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
+    rows: &mut Vec<crate::sens::provider::ObsGrad>,
+) -> Option<ObsPull> {
+    let (eff, _, eta_p, lay) = resolve(model, subject, theta, eta, layout)?;
+    let l = crate::sens::num::vm::Layout::F64;
+    let (plan, vals, fwd) = plan_forward_in(eff, subject, lay.as_deref(), theta, None, &eta_p, l)?;
+    crate::scratch::give(eta_p);
+    rows.resize_with(vals.len(), || crate::sens::provider::ObsGrad { f: 0.0, df_deta: Vec::new() });
+    let fc = eff.frem_config.as_ref();
+    let mut frem = Vec::new();
+    for (j, (row, &f)) in rows.iter_mut().zip(&vals).enumerate() {
+        row.df_deta.clear();
+        row.f = f;
+        if let Some(fc) = fc {
+            let at = subject.fremtype.get(j).filter(|&&ft| ft != 0);
+            let at = at.and_then(|ft| fc.fremtype_to_indices.get(ft)).copied();
+            if let Some((t, e)) = at {
+                row.f = theta.get(t).copied().unwrap_or(0.0) + eta.get(e).copied().unwrap_or(0.0);
+            }
+            frem.push(at);
+        }
+        if !row.f.is_finite() {
+            return None;
+        }
+    }
+    Some(ObsPull { plan, fwd, frem })
+}
+
 /// The IOV FOCE-family marginal scores FREM rows by a sentinel, not the kernel's `l`, so the
 /// kernel's `H̃` and inner gradient are not that subject's (`exact_htilde` and
 /// `exact_inner_gradient_in` decline). The conditional objective the quadrature integrates
@@ -4424,29 +4498,34 @@ pub fn ng_theta_adjoint(
     None
 }
 
-/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its
-/// exact θ-gradient at fixed `eta` (the BSV η): one scalar-tape recording with θ as inputs and
-/// one reverse sweep. `(0, 0)` for a subject with no non-Gaussian records; `None` when a record
-/// has no exact channel or on a non-finite result. Overwrites the scalar tape.
-#[cfg(feature = "survival")]
+/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its exact
+/// gradients in the BSV η and in θ: one forward of the term's plan and one reverse. Zeros for a
+/// subject with no non-Gaussian records; `None` when a record has no exact channel or on a
+/// non-finite result.
+#[cfg_attr(not(feature = "survival"), allow(unused_variables))]
+pub fn non_gaussian_score(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    if subject.obs_records.is_empty() {
+        return Some((0.0, vec![0.0; eta.len()], vec![0.0; theta.len()]));
+    }
+    #[cfg(feature = "survival")]
+    {
+        terms::non_gaussian_score_planned(model, subject, theta, eta).filter(|(q, u, p)| {
+            q.is_finite()
+                && *q < crate::survival::REPEL_SENTINEL_FLOOR
+                && u.iter().chain(p).all(|v| v.is_finite())
+        })
+    }
+    #[cfg(not(feature = "survival"))]
+    None
+}
+
+/// [`non_gaussian_score`]'s value and θ-gradient.
 pub fn non_gaussian_theta_score(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    if subject.obs_records.is_empty() {
-        return Some((0.0, vec![0.0; theta.len()]));
-    }
-    let (q, out) = terms::non_gaussian_theta_score_planned(model, subject, theta, eta)?;
-    (q.is_finite()
-        && q < crate::survival::REPEL_SENTINEL_FLOOR
-        && out.iter().all(|v| v.is_finite()))
-    .then_some((q, out))
-}
-
-#[cfg(not(feature = "survival"))]
-pub fn non_gaussian_theta_score(
-    _: &CompiledModel, subject: &Subject, theta: &[f64], _: &[f64],
-) -> Option<(f64, Vec<f64>)> {
-    subject.obs_records.is_empty().then(|| (0.0, vec![0.0; theta.len()]))
+    non_gaussian_score(model, subject, theta, eta).map(|(q, _, p)| (q, p))
 }
 
 #[allow(clippy::too_many_arguments)]

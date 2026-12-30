@@ -370,9 +370,9 @@ pub(super) fn non_gaussian_theta_seeds_planned(
 #[cfg(feature = "survival")]
 /// The term's value and θ-gradient at fixed `eta`, from the plan: the value-layout forward and
 /// its reverse seeded on the value ([`non_gaussian_theta_score`]'s quantity).
-pub(super) fn non_gaussian_theta_score_planned(
+pub(super) fn non_gaussian_score_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-) -> Option<(f64, Vec<f64>)> {
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
     let term = crate::survival::NonGaussianTerm::new(model, subject);
     let key = term_key(model, subject, TermKind::NonGaussian, theta, eta)?;
     let layout = Layout::F64;
@@ -381,6 +381,5 @@ pub(super) fn non_gaussian_theta_score_planned(
     if !plan.reverse_from(&fw, layout, 1, &mut u_bar, &mut p_bar, &[1.0]) {
         return None;
     }
-    let q = lanes[0];
-    (q.is_finite() && p_bar.iter().all(|v| v.is_finite())).then_some((q, p_bar))
+    Some((lanes[0], u_bar, p_bar))
 }
