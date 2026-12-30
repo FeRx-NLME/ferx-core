@@ -203,6 +203,7 @@ fn bare_model_readings_keep_their_bits() {
         levels: None,
         target_window: None,
         auc_target: None,
+        reference: None,
         rules: vec![crate::sim::adaptive::AdaptiveRule {
             op: crate::sim::adaptive::Comparison::Lt,
             threshold: 50.0,

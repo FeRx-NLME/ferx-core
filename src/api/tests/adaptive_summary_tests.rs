@@ -77,6 +77,7 @@ fn result_of(
             seed: Some(946),
             point_parameters: model("omega ETA_CL ~ 0.09").default_params,
             decision_times: vec![0.0, 24.0, 48.0],
+            run: None,
         },
         warnings: vec![],
     }

@@ -261,6 +261,9 @@ pub struct AdaptiveRunManifest {
     /// The decision grid the controller was consulted on, which keys the κ occasions and
     /// the assay draws.
     pub decision_times: Vec<f64>,
+    /// The files and options the run was described by, with its verification table (#948):
+    /// set by [`super::simulate_adaptive_run`], `None` on a run given a model directly.
+    pub run: Option<super::RunRecord>,
 }
 
 /// One parameter draw of an adaptive run with parameter uncertainty (#946): see
@@ -1769,6 +1772,7 @@ where
         seed: opts.seed,
         point_parameters: params.clone(),
         decision_times: decision_times.to_vec(),
+        run: None,
     };
     Ok(AdaptiveSimulationResult {
         trajectories,

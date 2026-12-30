@@ -21007,7 +21007,7 @@ fn simulation_long_form_keys_apply() {
     assert_eq!(spec.n_subjects, 7);
     assert_eq!(spec.dose_amt, 50.0);
     assert_eq!(spec.dose_cmt, 2);
-    assert_eq!(spec.seed, 99);
+    assert_eq!(spec.run.seed, Some(99));
     assert_eq!(spec.obs_times, vec![0.5, 1.0, 2.0]);
 }
 
@@ -21022,7 +21022,7 @@ fn simulation_short_form_aliases_apply() {
     assert_eq!(spec.n_subjects, 3);
     assert_eq!(spec.dose_amt, 25.0);
     assert_eq!(spec.dose_cmt, 4);
-    assert_eq!(spec.seed, 42, "untouched seed keeps its default");
+    assert_eq!(spec.run.seed, None, "an unstated seed is not the default stated by name");
 }
 
 #[test]

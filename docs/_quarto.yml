@@ -96,6 +96,7 @@ website:
           - model-file/output.qmd
           - model-file/fit-options.qmd
           - model-file/simulation.qmd
+          - model-file/run-spec.qmd
           - model-file/adaptive-dosing.qmd
           - model-file/event-model.qmd
           - model-file/categorical.qmd

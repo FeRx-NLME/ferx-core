@@ -78,6 +78,7 @@ pub(super) fn result_of(
             seed: Some(946),
             point_parameters: template,
             decision_times: DECISIONS.to_vec(),
+            run: None,
         },
         warnings: vec![],
     }

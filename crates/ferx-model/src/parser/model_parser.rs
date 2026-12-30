@@ -7,8 +7,8 @@ use crate::parser::covariate_model::CovariateStatBindings;
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
     round_to_message, validate_increasing_finite, AdaptiveAction, AdaptiveDosingSpec,
-    AdaptiveRoute, AdaptiveRule, Comparison, DecisionCovariates, DoseKnowledge, DoseStep,
-    DoseValue, IntervalStep,
+    AdaptiveReference, AdaptiveRoute, AdaptiveRule, Comparison, DecisionCovariates, DoseKnowledge,
+    DoseStep, DoseValue, IntervalStep,
 };
 use crate::stats::residual_error::FOp;
 use crate::types::*;
@@ -3640,6 +3640,8 @@ pub const NON_PARAM_CONSUMER_BLOCKS: &[&str] = &[
     "data",
     "data_selection",
     "fit_options",
+    // A run spec's (#948), never in a model file.
+    RUN_SPEC_MODEL_BLOCK,
 ];
 
 /// Blocks whose text can carry a θ, an η, or an `[individual_parameters]` name into the
@@ -3694,6 +3696,8 @@ pub const NON_OUTSIDE_READER_BLOCKS: &[&str] = &[
     "data",
     "data_selection",
     "fit_options",
+    // A run spec's (#948), never in a model file.
+    RUN_SPEC_MODEL_BLOCK,
 ];
 
 /// Every block body, unnamed and named (`[event_model death]`), as `(block type,
@@ -4629,6 +4633,12 @@ pub fn parse_full_model_with(
 ) -> Result<ParsedModel, String> {
     let level_bindings = &bindings.levels;
     let mut extracted = extract_blocks(content)?;
+    if let Some(line) = extracted.block_lines.get(RUN_SPEC_MODEL_BLOCK) {
+        return Err(format!(
+            "`[{RUN_SPEC_MODEL_BLOCK}]` (line {line}) names the model of a run spec \
+             (`.ferxsim`); a model file cannot hold it."
+        ));
+    }
     // A deprecated block (`[initial_values]`) is a warning, not an error (#2913):
     // taken out here so it seeds `parse_warnings` when the model is built.
     let mut deprecated_block_warnings = std::mem::take(&mut extracted.warnings);
@@ -6766,10 +6776,26 @@ pub fn parse_full_model_with(
     // Parsed after the peek (and still before `[adaptive_dosing]`, so the existing
     // first-error ordering is unchanged) because `[simulation] covariate NAME = ...`
     // is validated against the declared names (#1083).
+    // Beside `[adaptive_dosing]` the block may state run options alone (#948).
+    let parse_simulation = if blocks.contains_key("adaptive_dosing") {
+        parse_simulation_lines
+    } else {
+        parse_simulation_block
+    };
     let simulation = blocks
         .get("simulation")
-        .map(|lines| parse_simulation_block(lines, &declared_covariate_names))
+        .map(|lines| parse_simulation(lines, &declared_covariate_names))
         .transpose()?;
+    if let Some(key) =
+        simulation.as_ref().filter(|_| !blocks.contains_key("adaptive_dosing")).and_then(|spec| {
+            RunOptions::ADAPTIVE_KEYS.into_iter().find(|key| spec.run.get(key).is_some())
+        })
+    {
+        return Err(format!(
+            "[simulation]: `{key}` steers an adaptive run only, and there is no \
+             [adaptive_dosing] block"
+        ));
+    }
     // Declarative reactive-dosing controller (#391 S2). Parsed and validated here;
     // compiled to a controller and run by the adaptive simulate path (`simulate_adaptive_from_spec`).
     let adaptive_dosing = blocks
@@ -6800,26 +6826,7 @@ pub fn parse_full_model_with(
     // it up to its `]` first. A line that is still not `key = value` is an error,
     // never skipped: a skipped wrapped line once kept its subjects in the fit.
     if let Some(lines) = blocks.get("data_selection") {
-        for line in join_wrapped_subject_lists(lines)? {
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(format!(
-                    "[data_selection]: `{}` is not a `key = value` line — valid keys are \
-                     ignore, accept, ignore_subjects",
-                    line.trim()
-                ));
-            };
-            let (key, value) = (key.trim(), value.trim());
-            if key != "ignore" && key != "accept" && key != "ignore_subjects" {
-                return Err(format!(
-                    "[data_selection]: unknown key `{key}` — valid keys are \
-                     ignore, accept, ignore_subjects"
-                ));
-            }
-            match apply_fit_option(&mut fit_options, key, value) {
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        apply_data_selection_block(lines, &mut fit_options)?;
     }
 
     // The file's `bloq_method` is also the model's own (#1824): a caller that parses this file
@@ -12887,14 +12894,36 @@ fn prescan_ode_hazard_decls(
 
 // ── [simulation] block parser ───────────────────────────────────────────────
 
+/// Parse a `[simulation]` block that states a synthetic design: `times` or `horizon` is
+/// required.
 pub fn parse_simulation_block(
+    lines: &[String], declared_covariate_names: &[String],
+) -> Result<SimulationSpec, String> {
+    let spec = parse_simulation_lines(lines, declared_covariate_names)?;
+    // A synthetic design needs *something* to observe: continuous `times` for a
+    // Gaussian model, or a `horizon` for a TTE model (#522). Require at least one;
+    // the model-vs-spec check (e.g. "TTE endpoint needs a horizon") happens once
+    // the endpoints are known, in `api::run_model_simulate`.
+    if spec.obs_times.is_empty() && spec.horizon.is_none() {
+        return Err(
+            "[simulation] block requires 'times = [...]' (Gaussian) or 'horizon = <t>' (TTE)"
+                .to_string(),
+        );
+    }
+    Ok(spec)
+}
+
+/// The keys of a `[simulation]` block, without the design requirement of
+/// [`parse_simulation_block`]: beside an `[adaptive_dosing]` block, or in a run spec, the
+/// subjects come from a dataset and the block may state run options alone (#948).
+pub fn parse_simulation_lines(
     lines: &[String], declared_covariate_names: &[String],
 ) -> Result<SimulationSpec, String> {
     let mut n_subjects = 10;
     let mut dose_amt = 100.0;
     let mut dose_cmt = 1;
     let mut obs_times = Vec::new();
-    let mut seed = 42u64;
+    let mut run = RunOptions::default();
     let mut horizon: Option<f64> = None;
     // `covariate NAME = ...` statements, in declaration order (#1083). Collected
     // raw and validated after the loop, so the block's keys stay order-independent
@@ -12935,10 +12964,8 @@ pub fn parse_simulation_block(
                     .parse()
                     .map_err(|_| format!("[simulation]: bad {}: {}", parts[0], line))?
             }
-            "seed" => {
-                seed = parts[1]
-                    .parse()
-                    .map_err(|_| format!("[simulation]: bad {}: {}", parts[0], line))?
+            key if RunOptions::KEYS.contains(&key) => {
+                run.set(key, parts[1]).map_err(|e| format!("[simulation]: {e}"))?
             }
             "times" => {
                 obs_times = parse_float_array(parts[1])
@@ -13041,18 +13068,8 @@ pub fn parse_simulation_block(
             }
         }
     }
-    // A synthetic design needs *something* to observe: continuous `times` for a
-    // Gaussian model, or a `horizon` for a TTE model (#522). Require at least one;
-    // the model-vs-spec check (e.g. "TTE endpoint needs a horizon") happens once
-    // the endpoints are known, in `api::run_model_simulate`.
-    if obs_times.is_empty() && horizon.is_none() {
-        return Err(
-            "[simulation] block requires 'times = [...]' (Gaussian) or 'horizon = <t>' (TTE)"
-                .to_string(),
-        );
-    }
 
-    Ok(SimulationSpec { n_subjects, dose_amt, dose_cmt, obs_times, seed, horizon, covariates })
+    Ok(SimulationSpec { n_subjects, dose_amt, dose_cmt, obs_times, run, horizon, covariates })
 }
 
 // ── [adaptive_dosing] block parser (#391 S2.1) ──────────────────────────────
@@ -13089,6 +13106,8 @@ pub fn parse_adaptive_dosing_block(
     let mut target_window: Option<(f64, f64)> = None;
     let mut auc_target: Option<(f64, f64)> = None;
     let mut rules: Vec<AdaptiveRule> = Vec::new();
+    let mut reference = false;
+    let mut arm_labels: Option<(String, String)> = None;
 
     for line in lines {
         let line = line.trim();
@@ -13279,6 +13298,16 @@ pub fn parse_adaptive_dosing_block(
                 }
                 auc_target = Some((lo, hi));
             }
+            "reference" => {
+                if val != "fixed" {
+                    return Err(format!(
+                        "[adaptive_dosing]: reference must be `fixed` (the start dose at every \
+                         due point), got `{val}`"
+                    ));
+                }
+                reference = true;
+            }
+            "arm_labels" => arm_labels = Some(parse_arm_labels(val)?),
             other => return Err(format!("[adaptive_dosing]: unknown key `{other}`")),
         }
     }
@@ -13291,6 +13320,12 @@ pub fn parse_adaptive_dosing_block(
     let start_dose = start_dose.ok_or("[adaptive_dosing]: missing required `start_dose`")?;
     let route = route.ok_or("[adaptive_dosing]: missing required `route`")?;
     let dose_bounds = dose_bounds.ok_or("[adaptive_dosing]: missing required `dose_bounds`")?;
+    if arm_labels.is_some() && !reference {
+        return Err("[adaptive_dosing]: arm_labels names the arms of a contrast, so it needs \
+                    `reference = fixed`"
+            .to_string());
+    }
+    let reference = reference.then_some(AdaptiveReference { arm_labels });
     // Assemble the spec, then enforce every cross-field invariant in one place
     // (`AdaptiveDosingSpec::validate`). The same validator runs again in
     // `compile_adaptive`, so a programmatically-built spec can never reach the
@@ -13314,6 +13349,7 @@ pub fn parse_adaptive_dosing_block(
         target_window,
         auc_target,
         rules,
+        reference,
     };
     if spec.rules.is_empty() {
         return Err(crate::sim::adaptive::NO_RULES.to_string());
@@ -13323,6 +13359,23 @@ pub fn parse_adaptive_dosing_block(
         check_intervals_on_every_grid(ladder, step)?;
     }
     Ok(spec)
+}
+
+/// `arm_labels = ["<adaptive arm>", "<reference arm>"]`: two quoted, non-empty labels.
+fn parse_arm_labels(val: &str) -> Result<(String, String), String> {
+    static LABELS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r#"^\[\s*"([^"]*)"\s*,\s*"([^"]*)"\s*\]$"#).expect("a valid pattern")
+    });
+    LABELS
+        .captures(val)
+        .map(|c| (c[1].trim().to_string(), c[2].trim().to_string()))
+        .filter(|(a, r)| !a.is_empty() && !r.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "[adaptive_dosing]: arm_labels must be two quoted, non-empty labels, \
+                 `[\"adaptive arm\", \"reference arm\"]`: {val}"
+            )
+        })
 }
 
 /// One `[adaptive_dosing]` dose value (#944): a number stays a
@@ -14997,6 +15050,29 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
     }
     opts.user_set_keys.push(key.to_string());
     Ok(true)
+}
+
+/// Read the lines of a `[data_selection]` block into `opts`, where the read-time
+/// filtering code looks for them.
+pub fn apply_data_selection_block(lines: &[String], opts: &mut FitOptions) -> Result<(), String> {
+    for line in join_wrapped_subject_lists(lines)? {
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "[data_selection]: `{}` is not a `key = value` line — valid keys are \
+                 ignore, accept, ignore_subjects",
+                line.trim()
+            ));
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key != "ignore" && key != "accept" && key != "ignore_subjects" {
+            return Err(format!(
+                "[data_selection]: unknown key `{key}` — valid keys are \
+                 ignore, accept, ignore_subjects"
+            ));
+        }
+        apply_fit_option(opts, key, value)?;
+    }
+    Ok(())
 }
 
 /// Join an `ignore_subjects = [` list wrapped over several `[data_selection]`
@@ -20008,6 +20084,9 @@ pub const BLOCK_REGISTRY: &[(&str, BlockForm, Option<&str>)] = &[
     ("initial_conditions", BlockForm::Unnamed, None),
     ("markov_model", BlockForm::Either, Some("markov")),
     ("mixture", BlockForm::Unnamed, None),
+    // Names the model of a run spec (`.ferxsim`, #948); `parse_full_model_with` refuses it
+    // in a model file, and `known_block_names` does not list it.
+    (RUN_SPEC_MODEL_BLOCK, BlockForm::Unnamed, None),
     ("odes", BlockForm::Unnamed, None),
     ("output", BlockForm::Unnamed, None),
     ("parameters", BlockForm::Unnamed, None),
@@ -20016,6 +20095,9 @@ pub const BLOCK_REGISTRY: &[(&str, BlockForm, Option<&str>)] = &[
     ("simulation", BlockForm::Unnamed, None),
     ("structural_model", BlockForm::Unnamed, None),
 ];
+
+/// The block that names a run spec's model (#948). Valid in a `.ferxsim` only.
+pub const RUN_SPEC_MODEL_BLOCK: &str = "model";
 
 /// Blocks that *were* ferx syntax and are no longer read, with the remediation
 /// to print. Kept separate from [`BLOCK_REGISTRY`] because they are neither
@@ -20070,6 +20152,7 @@ pub fn known_block_names() -> Vec<&'static str> {
         .iter()
         .filter(|(_, _, feature)| feature.is_none_or(block_feature_enabled))
         .map(|(n, _, _)| *n)
+        .filter(|n| *n != RUN_SPEC_MODEL_BLOCK)
         .collect()
 }
 
@@ -20119,6 +20202,7 @@ pub fn nearest_block_name(name: &str) -> Option<&'static str> {
     BLOCK_REGISTRY
         .iter()
         .map(|(n, _, _)| *n)
+        .filter(|n| *n != RUN_SPEC_MODEL_BLOCK)
         .filter(|n| n.starts_with(name) || name.starts_with(*n) || edit_distance(name, n) <= 2)
         .min_by_key(|n| edit_distance(name, n))
 }
@@ -29328,6 +29412,8 @@ pub const WORD_VALUED_KEYS: &[(&str, &str, WordValue)] = &[
     // `parse_adaptive_route`: `bolus(cmt = N)` or `infuse(cmt = N, over = T)`.
     ("adaptive_dosing", "route", WordValue::Words(&["bolus", "infuse", "cmt", "over"])),
     ("adaptive_dosing", "with_assay_error", WordValue::Words(&["true", "false"])),
+    ("adaptive_dosing", "reference", WordValue::Words(&["fixed"])),
+    ("adaptive_dosing", "arm_labels", WordValue::Labels),
     // `parse_covariate_nn_block`'s `parse_activation`, for both layers.
     ("covariate_nn", "activation", WordValue::Words(ACTIVATION_WORDS)),
     ("covariate_nn", "output", WordValue::Words(ACTIVATION_WORDS)),

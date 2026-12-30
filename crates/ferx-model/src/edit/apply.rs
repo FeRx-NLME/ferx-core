@@ -101,7 +101,9 @@ pub fn apply(text: &mut ModelText, edit: ModelEdit<'_>) -> Result<(), String> {
         ModelEdit::SplitKappaBlock(names) => split_block(text, &names, RandomEffectKind::Kappa),
         ModelEdit::SetErrorModel(spec) => set_error_model(text, &spec),
         ModelEdit::SeedInits(fit) => seed_inits(text, fit),
-        ModelEdit::SetFitOption { key, value } => set_fit_option(text, &key, &value),
+        ModelEdit::SetFitOption { key, value } => {
+            set_block_option(text, "fit_options", &key, &value)
+        }
     }
 }
 
@@ -1557,15 +1559,19 @@ fn clamp_into_stated(estimate: f64, lower: &str, upper: &str) -> f64 {
     }
 }
 
-// ── [fit_options] ───────────────────────────────────────────────────────────
+// ── `key = value` blocks ────────────────────────────────────────────────────
 
-fn set_fit_option(text: &mut ModelText, key: &str, value: &str) -> Result<(), String> {
+/// Set `key` in `[block]`, on the line the parser reads it from: the last one that states
+/// it, since a later value of a key wins. Without one, a line is appended.
+pub fn set_block_option(
+    text: &mut ModelText, block: &str, key: &str, value: &str,
+) -> Result<(), String> {
     if key.trim().is_empty() {
-        return Err("ferx-core::edit: SetFitOption needs a key".to_string());
+        return Err(format!("ferx-core::edit: setting a `[{block}]` option needs a key"));
     }
     if value.contains('\n') || key.contains('\n') {
         return Err(format!(
-            "ferx-core::edit: `{key} = {value}` spans a line break; a fit option is one line"
+            "ferx-core::edit: `{key} = {value}` spans a line break; an option is one line"
         ));
     }
     // `code_of` strips `#` and `//` before the parser ever sees the line, so a
@@ -1576,25 +1582,20 @@ fn set_fit_option(text: &mut ModelText, key: &str, value: &str) -> Result<(), St
              is stripped when the line is read back — the option would be truncated"
         ));
     }
-    match find_line(text, "fit_options", |c| {
-        c.split_once('=').is_some_and(|(k, _)| k.trim() == key)
-    }) {
+    let states_key = |c: &str| c.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+    match text.body_indices(block).into_iter().rev().find(|i| states_key(text.code(*i))) {
         Some(i) => {
             // Keep the author's column alignment: only the value is replaced.
             let code = text.code(i).to_string();
             let (lhs, _) = code.split_once('=').expect("matched on the `=`");
             text.set_code(i, &format!("{lhs}= {}", value.trim()));
         }
-        None => text.append_to_block("fit_options", &format!("{key} = {}", value.trim())),
+        None => text.append_to_block(block, &format!("{key} = {}", value.trim())),
     }
     Ok(())
 }
 
 // ── Shared lookups ──────────────────────────────────────────────────────────
-
-fn find_line(text: &ModelText, block: &str, pred: impl Fn(&str) -> bool) -> Option<usize> {
-    text.body_indices(block).into_iter().find(|i| pred(text.code(*i)))
-}
 
 /// The first declaration of `block` whose *logical* text satisfies `pred` —
 /// the span it occupies and that text.

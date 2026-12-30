@@ -1,0 +1,163 @@
+---
+pagetitle: "Run-spec files (.ferxsim)"
+---
+
+# Run-Spec Files (`.ferxsim`)
+
+> **Maturity: beta** — see [Feature Maturity](../maturity.qmd) for what this means.
+
+A run spec says **what to simulate** and names the model to simulate it with. The
+model file then holds the model alone, so one fitted model can serve several dosing
+policies and scenarios without being copied or edited.
+
+## Format
+
+A `.ferxsim` file is written in the block syntax of a model file:
+
+```
+[model]
+  path = vanco_tdm.ferx
+
+[data]
+  path = patients.csv
+
+[simulation]
+  seed  = 1
+  n_sim = 200
+
+[adaptive_dosing]
+  observe     = CENT / V
+  at          = every 24 from 0 to 312
+  start_dose  = 500
+  route       = infuse(cmt=1, over=1)
+  dose_bounds = [250, 4000]
+  when signal < 10 : increase 25%
+  when signal > 15 : decrease 25%
+```
+
+| Block | Holds |
+|---|---|
+| `[model]` | `path`: the model file. Required |
+| [`[data]`](data.qmd) | `path`: the dataset, and column renames |
+| [`[data_selection]`](data-selection.qmd) | the records to keep |
+| [`[simulation]`](simulation.qmd) | the [run options](#run-options), and a synthetic design |
+| [`[adaptive_dosing]`](adaptive-dosing.qmd) | the dosing policy, and its [reference arm](#reference-arm) |
+
+Paths are relative to the run spec's own directory. The blocks mean what they mean in a
+model file, and a policy can read any covariate the model declares. A model and a run spec
+give the same result, to the bit, as one file holding all the blocks.
+
+An IOV model reads its occasions from the column its `[fit_options] iov_column` names. When
+the run's dataset calls that column something else, rename it in `[data]`.
+
+The examples `vanco_tdm.ferxsim` and `platelet_ladder.ferxsim` are the split forms of
+`adaptive_vanco_auc.ferx` and `adaptive_platelet_ladder.ferx`.
+
+## Run options
+
+These `[simulation]` keys work in a run spec and in a model file alike.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `seed` | `42` | random seed |
+| `n_sim` | `1` | replicates of the whole population |
+| `n_reps` | `1` | assay replicates per subject run; adaptive runs only |
+| `verify` | `true` | replay the frozen schedule and audit the decisions; adaptive runs only |
+| `max_decisions` | `10000` | cap on the decisions of one run; adaptive runs only |
+| `ode_method`, `ode_reltol`, `ode_abstol` | the model's | ODE solver settings, with the values [`[fit_options]`](fit-options.qmd) accepts |
+
+A solver setting in `[simulation]` wins over the model's `[fit_options]`. When the model
+states another value, the run's warnings say so.
+
+An explicit argument (in R, or in the Rust `RunArguments`) wins over the file. Each value it
+replaces is a row of the [verification table](#verification-table). This holds for run
+options and the dataset only. The dosing policy has one source, so a policy setting given
+both ways is refused (`E_ADAPTIVE_OPTIONS`).
+
+### Reference arm
+
+An adaptive policy can be compared with a fixed regimen on the same subjects and random
+numbers. In `[adaptive_dosing]`:
+
+```
+  reference  = fixed
+  arm_labels = ["titrated", "flat"]
+```
+
+`fixed` gives the start dose at every due decision. `arm_labels` names the adaptive and the
+reference arm, in that order, and is optional. In Rust, the caller runs the second arm with
+the policy's `fixed_reference()`; see
+[the contrast](adaptive-dosing.qmd#controller-effect-a-contrast-against-a-reference-regimen).
+
+## Running a spec
+
+```rust
+use ferx_core::{simulate_adaptive_run, AdaptiveInputs, RunArguments, RunSpec};
+
+let mut spec = RunSpec::load("vanco_tdm.ferxsim")?;
+let run = spec.resolve_adaptive(&RunArguments::default())?;
+// Read run.data with the settings of spec.parsed, and bind the model to it with
+// spec.text. Then put the run's solver settings on the model:
+run.apply_solver(&mut spec.parsed.model, &spec.parsed.fit_options)?;
+
+let model = &spec.parsed.model;
+let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
+let inputs = AdaptiveInputs::new(&model.default_params);
+let result = simulate_adaptive_run(&run, model, &population, &inputs, policy)?;
+```
+
+`RunSpec::load` also takes a model file that holds the run's blocks itself.
+
+`run_model_simulate` takes a run spec whose `[simulation]` block describes a synthetic
+design. The solver settings of the block apply to the simulation, and the fit that follows
+runs at the model's `[fit_options]`. It simulates one dataset, so `n_sim` above 1 is
+refused.
+
+`ferx check run.ferxsim` reports every refusal a run would raise before it simulates. Add
+`--data` to check against another dataset; without any dataset, the checks that need the
+subjects are left out. The checks of a fit belong to the model file:
+run `ferx check` on that.
+
+## What is refused
+
+A run spec that does not describe a run is refused with `E_RUN_SPEC`, naming the spec's path
+and line:
+
+| Cause | Remedy |
+|---|---|
+| no `[model]` block, or one without `path` | name the model |
+| a block that is also in the model file | keep it in one of the two files; the message names both |
+| `[fit_options]` | leave it in the model; solver settings go in `[simulation]` |
+| another block of a model file, or an unknown block | the message says which it is |
+| a block written twice, or a line before the first block | write each block once |
+| an adaptive run with no `[adaptive_dosing]` block in either file | add the policy |
+| a static run of a spec that has a policy | run it as an adaptive simulation |
+
+A model file that cannot be read is `E_MODEL_READ`. An error inside a block of the spec has
+the code it has in a model file, with the spec's path and line.
+
+## Verification table
+
+A run started from a file keeps a table of what it ran, in `manifest.run.verification`.
+
+| `check` | Row | `expected` | `found` |
+|---|---|---|---|
+| `spec_hash` | the run-spec file; absent when a model file held the run's blocks | | its SHA-256 |
+| `model_hash` | the model file | | its SHA-256 |
+| `override:<key>` | one per value an argument replaced | the replaced value; empty when the file states none | the argument |
+
+Every row also has `component`, `source_file`, `variable`, `n_compared`, `worst_abs`,
+`worst_rel`, `worst_at`, `bound` and `passed`. Those columns are for checks that compare
+numbers. The rows above record a value and compare nothing, so they leave them empty.
+
+## Resolved spec
+
+`manifest.run.resolved_text` is the file with every argument and default written in and its
+paths absolute. Save it and run it without arguments, and the run repeats to the bit, as
+long as the files it names have not changed.
+
+It is a run spec when it has a `[model]` block. When the model file holds a block the run
+had to write to, it is a complete model file instead: save it as `.ferx`.
+
+It is absent when no file can state the run: at supplied individual values, under parameter
+uncertainty, or at other parameters than the model file's.

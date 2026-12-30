@@ -28,6 +28,7 @@ Notes for language models and coding agents:
 - [K-PD models](https://ferx-nlme.org/ferx-core/model-file/kpd.html): response-time models without concentrations (virtual compartment), EDK50 vs A50
 - [Error model](https://ferx-nlme.org/ferx-core/model-file/error-model.html): additive, proportional and combined residual error
 - [Covariates](https://ferx-nlme.org/ferx-core/model-file/covariates.html): reading covariates from the data
+- [Run-spec files](https://ferx-nlme.org/ferx-core/model-file/run-spec.html): `.ferxsim`, a simulation or adaptive-dosing run that names its model, with the verification table and the resolved spec
 - [Fit options](https://ferx-nlme.org/ferx-core/model-file/fit-options.html): every `[fit_options]` key, including `method`
 - [Data format](https://ferx-nlme.org/ferx-core/data-format.html): the NONMEM-format CSV columns
 

@@ -9144,6 +9144,10 @@ pub fn validate_model_file_with(
 ) -> CheckReport {
     use crate::io::model_source::ModelSource;
 
+    if super::run_spec::is_run_spec_path(Path::new(model_path)) {
+        return validate_run_spec(model_path, data_path, overrides);
+    }
+
     // 1. Read and parse, once (#1752): the binding step below takes its text from
     //    this read, so nothing reads the file a second time. A failure is terminal —
     //    without an AST there is nothing further to validate, so return a report
@@ -9450,6 +9454,109 @@ pub fn validate_model_file_with(
         }
     }
     report
+}
+
+/// [`validate_model_file_with`] on a run spec (`.ferxsim`, #948): every refusal a run raises
+/// before it simulates. The checks only a fit runs are the model file's own, reported by a
+/// check of that file.
+fn validate_run_spec(
+    path: &str, data_path: Option<&str>, overrides: &[(String, String)],
+) -> CheckReport {
+    let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("run").to_string();
+    let explicit = data_path.map(str::to_string);
+    use crate::diagnostics::EngineError;
+    let refused = |e: EngineError| {
+        e.diagnostic().cloned().unwrap_or_else(|| Diagnostic::error("E_PARSE", e.to_string()))
+    };
+    if !overrides.is_empty() {
+        let d = Diagnostic::error(
+            "E_FIT_OPTION",
+            "fit option overrides do not apply to a run spec, which runs no fit",
+        );
+        return CheckReport::new(stem, explicit, vec![d]);
+    }
+    let mut spec = match super::RunSpec::load(path) {
+        Ok(spec) => spec,
+        Err(e) => return CheckReport::new(stem, explicit, vec![refused(e)]),
+    };
+    super::run::set_model_name(&mut spec.parsed.model, &spec.model_path.to_string_lossy());
+    let name = spec.parsed.model.name.clone();
+
+    let args = super::RunArguments::default();
+    let resolved = match spec.parsed.adaptive_dosing {
+        Some(_) => spec.resolve_adaptive(&args),
+        None => spec.resolve_static(&args),
+    };
+    let mut diags: Vec<Diagnostic> = Vec::new();
+    let mut run_options = super::AdaptiveSimulateOptions::default();
+    match resolved {
+        Ok(run) => {
+            run_options = super::run_spec::adaptive_options(&run.options);
+            diags.extend(run.warnings.into_iter().map(|w| Diagnostic::warning("W_RUN_SPEC", w)))
+        }
+        Err(e) => diags.push(refused(e)),
+    }
+    diags.extend(spec.parsed.model.parse_warnings.iter().map(|w| parse_warning_to_diagnostic(w)));
+
+    let data = match resolve_data_path(spec.parsed.data_path.as_deref(), data_path) {
+        Ok((data, warning)) => {
+            diags.extend(warning.map(|w| Diagnostic::warning("W_DATA_PATH_OVERRIDE", w)));
+            Some(data)
+        }
+        Err(_) => None,
+    };
+    let population = data.as_deref().and_then(|data| {
+        let parsed = &mut spec.parsed;
+        let read = check_selection_filter(&parsed.fit_options).and_then(|filter| {
+            super::run::read_population_for_simulation(
+                &parsed.model,
+                &parsed.covariate_decls,
+                data,
+                None,
+                parsed.fit_options.iov_column.as_deref(),
+                filter.as_ref(),
+                &parsed.column_map,
+            )
+            .map_err(|e| covariate_read_diagnostic(&e, data))
+        });
+        let bound = read.and_then(|(mut population, _)| {
+            for w in reported_reader_warnings(&parsed.model, &parsed.fit_options, &population) {
+                diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
+            }
+            bind_for_check(parsed, &spec.text, &mut population)?;
+            Ok(population)
+        });
+        bound.map_err(|d| diags.push(d)).ok()
+    });
+
+    let model = &spec.parsed.model;
+    if let Some(policy) = &spec.parsed.adaptive_dosing {
+        let checked = match &population {
+            // The run itself with no replicate: it raises every refusal it has before the
+            // first subject, and simulates nothing.
+            Some(population) => super::simulate_adaptive_from_spec(
+                model,
+                population,
+                &model.default_params,
+                0,
+                policy,
+                &run_options,
+            )
+            .map(drop),
+            None => crate::sim::adaptive_control::compile_adaptive(model, policy)
+                .map(drop)
+                .map_err(EngineError::from_diagnostic),
+        };
+        diags.extend(checked.err().map(refused));
+    } else if let Some(population) = &population {
+        diags.extend(check_simulation_data(model, population));
+    }
+    for d in &mut diags {
+        if let (None, Some(block)) = (d.line, &d.block) {
+            d.line = spec.parsed.block_lines.get(block).copied();
+        }
+    }
+    CheckReport::new(name, data, diags)
 }
 
 /// Apply `overrides` onto `parsed.fit_options` in order, with the parser's own

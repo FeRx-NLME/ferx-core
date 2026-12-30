@@ -52,7 +52,7 @@ pub(crate) fn log_transform_observations(pop: &mut Population) -> usize {
 /// the same file can differ textually (`./warfarin.csv` vs `warfarin.csv`).
 /// Falls back to plain string equality when either path doesn't resolve on
 /// disk (e.g. fixture names in unit tests).
-fn paths_equivalent(a: &str, b: &str) -> bool {
+pub(super) fn paths_equivalent(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
@@ -481,6 +481,11 @@ pub(crate) fn simulation_design_covariates(
     Ok((names, per_subject))
 }
 
+/// Simulate the synthetic design of a `[simulation]` block and fit the simulated data.
+///
+/// `model_path` is a model file, or a run spec (`.ferxsim`, #948) whose model or itself holds
+/// the block. The block's ODE solver settings apply to the simulation; the fit runs at the
+/// model's `[fit_options]`. One dataset is simulated, so `n_sim` above 1 is refused.
 pub fn run_model_simulate(model_path: &str) -> Result<(FitResult, Population), EngineError> {
     run_model_simulate_with_overrides(model_path, &RunOverrides::default())
 }
@@ -495,11 +500,18 @@ pub fn run_model_simulate_with_overrides(
     use std::collections::HashMap;
 
     // One read of the model file (#1752), as in `prepare_run_with_inits`.
-    let crate::io::model_source::ModelSource {
-        text: model_text, hash: model_hash, mut parsed, ..
-    } = read_model_source(model_path)?;
+    let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } =
+        super::RunSpec::load(model_path)?;
+    let model_path = &*model_path.to_string_lossy();
     let sim_spec =
         parsed.simulation.clone().ok_or_else(crate::entry_refusals::simulation_block_missing)?;
+    if sim_spec.run.n_sim.is_some_and(|n| n > 1) {
+        return Err(crate::entry_refusals::simulation_design(
+            "[simulation]: `n_sim` above 1 asks for several datasets, and this run simulates \
+             one and fits it — drop `n_sim`, or simulate on a dataset",
+        ));
+    }
+    let seed = sim_spec.run.seed.unwrap_or(RunOptions::DEFAULT_SEED);
     set_model_name(&mut parsed.model, model_path);
 
     eprintln!("Model: {}", parsed.model.name);
@@ -721,10 +733,10 @@ pub fn run_model_simulate_with_overrides(
     // declaration's broadcast init, since the DSL has no way to state per-level
     // simulation values; a design that needs distinct ones should use the
     // explicit `theta NAME[N]` form and its own index column.
-    crate::api::bind_theta_levels(&mut parsed, &model_text, &mut template)?;
+    crate::api::bind_theta_levels(&mut parsed, &text, &mut template)?;
     // #1111: the simulation design is the dataset here, so a symbolic
     // covariate statistic resolves against the simulated covariates.
-    crate::api::bind_covariate_stats(&mut parsed, &model_text, &template)?;
+    crate::api::bind_covariate_stats(&mut parsed, &text, &template)?;
     let template = template;
 
     // #2005: the template has no occasion labels, so without a model-side rule `fit()`
@@ -753,19 +765,21 @@ pub fn run_model_simulate_with_overrides(
     }
 
     // Simulate
-    eprintln!("Simulating {} subjects (seed={})...", sim_spec.n_subjects, sim_spec.seed);
+    eprintln!("Simulating {} subjects (seed={seed})...", sim_spec.n_subjects);
+    let sim_solver = super::run_spec::solver_options(&sim_spec.run, &parsed.fit_options)?;
+    parsed.model.sync_ode_solver_opts(&sim_solver);
     // Pass the administrative `horizon` through so TTE causes censor at the
     // planned study end (#522). `match_method = None` makes this identical to
     // `simulate_with_seed` for the Gaussian path (same seeded RNG, no matching),
     // and the `None`-matching branch cannot error.
-    let SimulationOutput { results: sim_results, warnings: sim_warnings, .. } =
+    let SimulationOutput { results: sim_results, warnings: mut sim_warnings, .. } =
         simulate_with_options_diag(
             &parsed.model,
             &template,
             &parsed.model.default_params,
             1,
             &SimulateOptions {
-                seed: Some(sim_spec.seed),
+                seed: Some(seed),
                 match_method: None,
                 horizon: sim_spec.horizon,
                 // The template subjects carry no occasion labels, so a derived rule is the
@@ -786,6 +800,8 @@ pub fn run_model_simulate_with_overrides(
                 None => EngineError::uncoded(text),
             }
         })?;
+    parsed.model.sync_ode_solver_opts(&parsed.fit_options);
+    sim_warnings.extend(super::run_spec::solver_conflicts(&sim_spec.run, &parsed.fit_options));
 
     // Group the simulation results by subject id once (they are emitted in
     // subject order, but a map keeps the write-back independent of that), then

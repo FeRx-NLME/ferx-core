@@ -1,0 +1,26 @@
+# Vancomycin AUC-guided TDM titration as a run spec (epic #391)
+#
+# A run spec: which model, which data, which policy, which run options. It gives the
+# same run as adaptive_vanco_auc.ferx, which holds the model and the policy in one file.
+# Paths are relative to this file. See docs/model-file/run-spec.qmd.
+
+[model]
+  path = vanco_tdm.ferx
+
+[data]
+  path = ../tests/reference/vanco_mrgsolve/vanco_subject.csv
+
+[simulation]
+  seed  = 1
+  n_sim = 1
+
+[adaptive_dosing]
+  observe       = CENT / V               # titrate on the latent trough concentration
+  at            = every 24 from 0 to 312 # a decision at the start of each day
+  start_dose    = 500                    # empiric start (mg/day): subtherapeutic -> climbs
+  route         = infuse(cmt=1, over=1)  # 1-h IV infusion into the drug compartment
+  dose_bounds   = [250, 4000]            # mg/day
+  target_window = [10, 15]               # report % of days with trough in [10, 15] mg/L
+  auc_target    = [400, 600]             # report % of days with AUC24 in [400, 600] mg·h/L
+  when signal < 10 : increase 25%        # subtherapeutic trough -> raise the dose
+  when signal > 15 : decrease 25%        # supratherapeutic trough -> lower the dose

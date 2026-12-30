@@ -11,10 +11,10 @@ pub mod adaptive {
     #[allow(unused_imports)]
     pub(crate) use ferx_model::sim::adaptive::*;
     pub use ferx_model::sim::adaptive::{
-        AdaptiveAction, AdaptiveDosingSpec, AdaptiveRoute, AdaptiveRule, AdaptiveRun,
-        AdaptiveSubjectMetrics, Comparison, ControllerCtx, DecisionCovariates, DecisionLogEntry,
-        DecisionOutcome, DoseAction, DoseKnowledge, DoseLedgerEntry, DoseStep, DoseValue,
-        IntervalStep, MonitorSpec, ObserveMode, ObservedSignal,
+        AdaptiveAction, AdaptiveDosingSpec, AdaptiveReference, AdaptiveRoute, AdaptiveRule,
+        AdaptiveRun, AdaptiveSubjectMetrics, Comparison, ControllerCtx, DecisionCovariates,
+        DecisionLogEntry, DecisionOutcome, DoseAction, DoseKnowledge, DoseLedgerEntry, DoseStep,
+        DoseValue, IntervalStep, MonitorSpec, ObserveMode, ObservedSignal,
     };
 
     /// The baseline `pk` each `((draw, sim, rep), subject id)` handed the reactive driver

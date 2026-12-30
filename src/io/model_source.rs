@@ -106,6 +106,14 @@ impl ModelSource {
         let bytes = std::fs::read(path).map_err(|e| {
             ModelSourceError::Read(format!("cannot read the model file {shown}: {e}.{because}"))
         })?;
+        Self::from_bytes(path, bytes, expected_hash, because)
+    }
+
+    /// [`ModelSource::load`] on the bytes already read from `path`.
+    pub(crate) fn from_bytes(
+        path: &Path, bytes: Vec<u8>, expected_hash: Option<&str>, because: &str,
+    ) -> Result<Self, ModelSourceError> {
+        let shown = path.display();
         let hash = sha256_bytes(&bytes);
         if let Some(expected) = expected_hash {
             if hash != expected {

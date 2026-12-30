@@ -2719,3 +2719,18 @@ fn seed_inits_carries_an_auto_declared_shape_theta() {
     let k = m.theta_names.iter().position(|n| n == "LAMBDA_ETA_CL").unwrap();
     assert_eq!(m.default_params.theta[k], -0.42);
 }
+
+/// `set_option` writes the line the parser reads: the last one that states the key, with its
+/// comment kept. A missing key or block is added, and a value that would be cut is refused.
+#[test]
+fn set_option_edits_the_line_the_parser_reads() {
+    let mut text = ModelText::parse("[simulation]\n  seed = 1\n  seed = 2  # last wins\n").unwrap();
+    text.set_option("simulation", "seed", "9").unwrap();
+    text.set_option("simulation", "n_sim", "3").unwrap();
+    text.set_option("data", "path", "a b.csv").unwrap();
+    assert_eq!(
+        text.render(),
+        "[simulation]\n  seed = 1\n  seed = 9  # last wins\n  n_sim = 3\n\n[data]\n  path = a b.csv\n"
+    );
+    assert!(text.set_option("data", "path", "a#b.csv").unwrap_err().contains("comment marker"));
+}

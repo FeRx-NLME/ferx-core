@@ -1,0 +1,35 @@
+# Vancomycin, 1-compartment IV: the model alone.
+#
+# The same model as adaptive_vanco_auc.ferx without its [adaptive_dosing] block. The dosing
+# policy and the run options are in vanco_tdm.ferxsim, which names this file, so one
+# fitted model can serve several dosing policies.
+
+[parameters]
+  theta TVCL(4.0,  0.1,  50.0)   # vancomycin clearance (L/h)
+  theta TVV(80.0,  5.0, 300.0)   # central volume (L); CENT/V is the concentration
+
+  # Negligible IIV: the engine requires at least one omega, so CL carries a
+  # vanishing variance (SD ~ 1e-5). The patient is effectively typical-value, the
+  # controller titrates on the latent trough, and the ladder is reproducible /
+  # bit-comparable to the typical-value mrgsolve run.
+  omega ETA_CL ~ 1e-10
+
+  sigma ADD ~ 1.0                # nominal additive error (concentration); the latent
+                                 # `observe` signal is un-noised, so it never enters
+                                 # the dose decisions.
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  ode(states=[CENT])
+
+[odes]
+  d/dt(CENT) = -(CL / V) * CENT  # 1-cpt IV; infusions enter CENT via the route
+
+[scaling]
+  y = CENT / V                   # observed/predicted endpoint: concentration (mg/L)
+
+[error_model]
+  DV ~ additive(ADD)

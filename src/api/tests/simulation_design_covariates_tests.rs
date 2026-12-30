@@ -29,7 +29,7 @@ fn spec(n_subjects: usize, covariates: Vec<(String, Vec<f64>)>) -> SimulationSpe
         dose_amt: 100.0,
         dose_cmt: 1,
         obs_times: vec![1.0, 2.0],
-        seed: 7,
+        run: Default::default(),
         horizon: None,
         covariates,
     }

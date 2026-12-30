@@ -41,7 +41,7 @@
 //! `adaptive_window_auc_*` in `src/ode/predictions_tests.rs`.
 
 use ferx_core::parser::model_parser::parse_full_model_file;
-use ferx_core::{read_nonmem_csv, AdaptiveSimulationResult};
+use ferx_core::{read_nonmem_csv, AdaptiveSimulationResult, RunSpec};
 use std::path::Path;
 
 mod common;
@@ -147,9 +147,22 @@ fn vanco_example_parses_and_pins_the_scenario() {
     assert_eq!(spec.rules.len(), 2, "increase / decrease rungs");
 }
 
+/// The scenario in one file, and as a run spec beside its model (#948).
+const ONE_FILE: &str = "examples/adaptive_vanco_auc.ferx";
+const SPLIT: &str = "examples/vanco_tdm.ferxsim";
+
 #[test]
 fn vanco_titration_matches_mrgsolve() {
-    let res = run(None);
+    check_titration(ONE_FILE);
+}
+
+#[test]
+fn vanco_titration_from_a_run_spec_matches_mrgsolve() {
+    check_titration(SPLIT);
+}
+
+fn check_titration(file: &str) {
+    let res = run(file, None);
 
     // Every decision dosed (no hold/stop here), so the ledger is 14 long.
     assert_eq!(res.decisions.len(), 14, "one decision per day");
@@ -236,9 +249,8 @@ fn vanco_titration_matches_mrgsolve() {
 }
 
 /// Run the vanco scenario at η = 0, with `auc_target` replaced by `band` when given.
-fn run(band: Option<(f64, f64)>) -> AdaptiveSimulationResult {
-    let parsed = parse_full_model_file(Path::new("examples/adaptive_vanco_auc.ferx"))
-        .expect("vanco model must parse");
+fn run(file: &str, band: Option<(f64, f64)>) -> AdaptiveSimulationResult {
+    let parsed = RunSpec::load(file).expect("the vanco scenario must load").parsed;
     let mut spec = parsed.adaptive_dosing.clone().expect("[adaptive_dosing] present");
     if let Some(band) = band {
         spec.auc_target = Some(band);
@@ -253,7 +265,7 @@ fn run(band: Option<(f64, f64)>) -> AdaptiveSimulationResult {
 /// daily windows whose AUC24 lies in it — the only view of the window AUCs the public
 /// API gives.
 fn windows_in(band: (f64, f64)) -> usize {
-    let res = run(Some(band));
+    let res = run(ONE_FILE, Some(band));
     let attain = res.metrics[0].auc_target_attainment.expect("auc_target declared");
     let n = attain * REF_AUC_WINDOWS as f64;
     assert!((n - n.round()).abs() < 1e-9, "attainment {attain} is k/13");

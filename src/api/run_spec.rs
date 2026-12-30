@@ -1,0 +1,712 @@
+//! The run-spec file (`.ferxsim`, #948): what to simulate, apart from the model.
+//!
+//! A run spec names its model in `[model] path = …` and holds the blocks that describe a run:
+//! `[data]`, `[data_selection]`, `[simulation]` and `[adaptive_dosing]`. Its blocks are read
+//! by the model parser itself, on the model's text followed by the spec's, so a model and a
+//! spec give the run one file holding both would give.
+
+use std::path::{Path, PathBuf};
+
+use super::{AdaptiveInputs, AdaptiveSimulateOptions, AdaptiveSimulationResult};
+use super::{VerificationCheck, VerificationRow};
+use crate::diagnostics::{Diagnostic, EngineError};
+use crate::edit::ModelText;
+use crate::io::hash::sha256_bytes;
+use crate::io::model_source::{ModelSource, ModelSourceError};
+use crate::parser::model_parser::{
+    apply_fit_option, block_header, known_block_names, parse_data_block, parse_full_model_source,
+    parse_priors_block, resolve_against, strip_line_comment, RUN_SPEC_MODEL_BLOCK,
+};
+use crate::sim::adaptive::{
+    AdaptiveDosingSpec, AdaptiveReference, DecisionCovariates, DoseKnowledge,
+};
+use crate::types::{
+    CompiledModel, FitOptions, ModelParameters, ParsedModel, Population, RunOptions,
+};
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
+/// The blocks of a run spec besides `[model]`.
+const RUN_BLOCKS: [&str; 4] = ["data", "data_selection", "simulation", "adaptive_dosing"];
+
+/// The `[simulation]` keys that set the ODE solver.
+const SOLVER_KEYS: [&str; 3] = ["ode_method", "ode_reltol", "ode_abstol"];
+
+/// A run as a file describes it: a `.ferxsim` run spec with the model it names, or a model
+/// file that holds the run's blocks itself. [`resolve_adaptive`](Self::resolve_adaptive) and
+/// [`resolve_static`](Self::resolve_static) turn it into a run.
+#[non_exhaustive]
+pub struct RunSpec {
+    /// The file [`load`](Self::load) was given.
+    pub path: PathBuf,
+    /// The model file; `path` itself when that holds the run's blocks.
+    pub model_path: PathBuf,
+    /// The model file's own text, for a result that stores it.
+    pub model_text: String,
+    /// The SHA-256 of the model file's bytes.
+    pub model_hash: String,
+    /// The model and the run's blocks as one parse. `data_path` is relative to the file that
+    /// states it, and a `block_lines` entry is a line of the file that holds the block.
+    pub parsed: ParsedModel,
+    /// The text `parsed` is the parse of: the model's, then the spec's. Hand this one to
+    /// [`bind_theta_levels`](crate::bind_theta_levels) and `bind_covariate_stats`.
+    pub text: String,
+    /// The run-spec file's own text and hash; `None` when a model file was loaded.
+    spec: Option<(String, String)>,
+}
+
+/// What a caller passes beside a run spec. A value given here wins over the spec's and is a
+/// row of the verification table.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct RunArguments {
+    /// The run options named by the caller.
+    pub options: RunOptions,
+    /// The dataset.
+    pub data: Option<String>,
+    /// The reference arm. It is part of the policy, so it is refused
+    /// (`E_ADAPTIVE_OPTIONS`) when the `[adaptive_dosing]` block has one.
+    pub reference: Option<AdaptiveReference>,
+}
+
+/// A run spec with its arguments and defaults filled in: everything that steers the run.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ResolvedRun {
+    /// Every option, stated.
+    pub options: RunOptions,
+    /// The dataset, when an argument or a `[data]` block names one.
+    pub data: Option<String>,
+    /// The reference arm, if the run has one.
+    pub reference: Option<AdaptiveReference>,
+    /// What the run's result keeps of it.
+    pub record: RunRecord,
+    /// Notes for the run's warnings: a solver setting that wins over the model's, a
+    /// `[simulation]` key an adaptive run does not read.
+    pub warnings: Vec<String>,
+}
+
+/// The files a run was described by, its verification table and its resolved text.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct RunRecord {
+    /// The run-spec file; `None` when a model file held the run's blocks.
+    pub spec_path: Option<String>,
+    /// Its SHA-256.
+    pub spec_hash: Option<String>,
+    /// The model file.
+    pub model_path: String,
+    /// Its SHA-256.
+    pub model_hash: String,
+    /// The verification table.
+    pub verification: Vec<VerificationRow>,
+    /// The file with every argument and default written in and its paths absolute: running it
+    /// without arguments repeats the run bit for bit. It is a run spec when it has a
+    /// `[model]` block and a model file otherwise. `None` when no file can state the run: one
+    /// at supplied η, under parameter uncertainty or at other parameters than the model's.
+    pub resolved_text: Option<String>,
+}
+
+/// Whether `path` is named as a run spec.
+pub(crate) fn is_run_spec_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ferxsim"))
+}
+
+/// The absolute form of `path`, without touching the file system beyond the working directory.
+fn absolute(path: &str) -> String {
+    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into())
+}
+
+/// `[block]` headers of `text`: name, instance and 1-based line.
+fn headers(text: &str) -> Vec<(String, Option<String>, usize)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            block_header(strip_line_comment(l).trim()).map(|(name, inst)| (name, inst, i + 1))
+        })
+        .collect()
+}
+
+/// A refusal of the spec file at `line`: the diagnostic carries the block and line, the
+/// message also names the file.
+fn refuse(path: &Path, line: Option<usize>, mut d: Diagnostic) -> EngineError {
+    d.line = line;
+    let at = line.map(|l| format!(":{l}")).unwrap_or_default();
+    let text = format!("{}{at}: {}", path.display(), d.message);
+    EngineError::from_diagnostic_keeping_text(d, text)
+}
+
+/// Read the spec's own structure: every block one of a run spec's, once, with nothing before
+/// the first. Returns the `[model] path` with its line, and the text with the `[model]`
+/// block blanked, so its line numbers stay the file's.
+fn read_structure(path: &Path, text: &str) -> Result<(String, usize, String), EngineError> {
+    let refuse_at = |line: usize, block: Option<&str>, message: String| {
+        refuse(path, Some(line), crate::entry_refusals::run_spec_diag(block, message))
+    };
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for (name, instance, line) in headers(text) {
+        let is_run_block = name == RUN_SPEC_MODEL_BLOCK || RUN_BLOCKS.contains(&name.as_str());
+        if !is_run_block {
+            let message = if name == "fit_options" {
+                "a run spec cannot hold `[fit_options]`: they belong to the model file. The ODE \
+                 solver settings of a run are the `[simulation]` keys `ode_method`, \
+                 `ode_reltol` and `ode_abstol`"
+                    .to_string()
+            } else if known_block_names().contains(&name.as_str()) {
+                format!("`[{name}]` belongs to the model file, not to a run spec")
+            } else {
+                format!(
+                    "unknown block `[{name}]`: a run spec holds `[model]`, `[data]`, \
+                     `[data_selection]`, `[simulation]` and `[adaptive_dosing]`"
+                )
+            };
+            return Err(refuse_at(line, Some(&name), message));
+        }
+        if let Some(instance) = instance {
+            let message =
+                format!("`[{name} {instance}]` does not take an instance name: write `[{name}]`");
+            return Err(refuse_at(line, Some(&name), message));
+        }
+        if let Some((_, first)) = seen.iter().find(|(n, _)| *n == name) {
+            let message = format!("`[{name}]` is already on line {first}: write it once");
+            return Err(refuse_at(line, Some(&name), message));
+        }
+        seen.push((name, line));
+    }
+
+    let mut model: Option<(String, usize)> = None;
+    let mut block: Option<String> = None;
+    let mut rest = String::with_capacity(text.len());
+    for (i, line) in text.lines().enumerate() {
+        let code = strip_line_comment(line).trim();
+        let header = block_header(code).map(|(name, _)| name);
+        let is_header = header.is_some();
+        block = header.or(block);
+        let in_model = block.as_deref() == Some(RUN_SPEC_MODEL_BLOCK);
+        if !in_model {
+            rest.push_str(line);
+        }
+        rest.push('\n');
+        if is_header || code.is_empty() {
+            continue;
+        }
+        if block.is_none() {
+            return Err(refuse_at(i + 1, None, format!("`{code}` is outside any block")));
+        }
+        if !in_model {
+            continue;
+        }
+        let refuse_model = |message| Err(refuse_at(i + 1, Some(RUN_SPEC_MODEL_BLOCK), message));
+        match code.split_once('=').map(|(k, v)| (k.trim(), v.trim())) {
+            Some(("path", value)) => {
+                let value = value.trim_matches(|c| c == '"' || c == '\'');
+                if value.is_empty() || model.is_some() {
+                    return refuse_model("`[model]` takes one `path = <model>.ferx`".to_string());
+                }
+                model = Some((value.to_string(), i + 1));
+            }
+            Some((key, _)) => {
+                return refuse_model(format!("unknown `[model]` key `{key}`: it takes `path`"))
+            }
+            None => return refuse_model(format!("`{code}` is not a `key = value` line")),
+        }
+    }
+    let Some((model, line)) = model else {
+        let line = seen.iter().find(|(n, _)| n == RUN_SPEC_MODEL_BLOCK).map(|(_, l)| *l);
+        let message = "a run spec names its model: add `[model]` with `path = <model>.ferx`";
+        return Err(refuse(
+            path,
+            line,
+            crate::entry_refusals::run_spec_diag(Some(RUN_SPEC_MODEL_BLOCK), message),
+        ));
+    };
+    Ok((model, line, rest))
+}
+
+/// The block and line of the spec a parse error of its text is about: the first `[block]` the
+/// message names, and in it the line the message quotes, else the one whose key it names,
+/// else the header.
+fn locate_in_spec(spec: &str, message: &str) -> (Option<String>, Option<usize>) {
+    let Some((_, name, header)) = headers(spec)
+        .into_iter()
+        .filter_map(|(name, _, line)| Some((message.find(&format!("[{name}]"))?, name, line)))
+        .min()
+    else {
+        return (None, None);
+    };
+    let words: Vec<&str> =
+        message.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).collect();
+    let body: Vec<(usize, &str)> = spec
+        .lines()
+        .enumerate()
+        .skip(header)
+        .map(|(i, l)| (i + 1, strip_line_comment(l).trim()))
+        .take_while(|(_, code)| block_header(code).is_none())
+        .filter(|(_, code)| !code.is_empty())
+        .collect();
+    let line = body
+        .iter()
+        .find(|(_, code)| message.contains(code))
+        .or_else(|| {
+            body.iter().find(|(_, code)| {
+                code.split_once('=').is_some_and(|(key, _)| words.contains(&key.trim()))
+            })
+        })
+        .map_or(header, |(line, _)| *line);
+    (Some(name), Some(line))
+}
+
+impl RunSpec {
+    /// Read a run spec and its model, or a model file that holds the run's blocks itself. A
+    /// file is a run spec when it is named `.ferxsim` or has a `[model]` block.
+    ///
+    /// # Errors
+    ///
+    /// `E_RUN_SPEC` for a spec that does not describe a run: no `[model]`, a block that is
+    /// also in the model file, `[fit_options]` or another block of the model file, an unknown
+    /// block or `[model]` key, a block written twice, a line outside any block. A file that
+    /// cannot be read is `E_MODEL_READ`; one that does not parse has the parse's code. A
+    /// refusal of the spec names the spec's path and line.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, EngineError> {
+        let path = path.as_ref();
+        let model_refusal = crate::api::model_source_refusal;
+        let bytes = std::fs::read(path).map_err(|e| {
+            let shown = path.display();
+            let what = if is_run_spec_path(path) { "run spec" } else { "model file" };
+            model_refusal(ModelSourceError::Read(format!("cannot read the {what} {shown}: {e}.")))
+        })?;
+        let is_spec = is_run_spec_path(path)
+            || std::str::from_utf8(&bytes)
+                .is_ok_and(|t| headers(t).iter().any(|(n, ..)| n == RUN_SPEC_MODEL_BLOCK));
+        if !is_spec {
+            let source = ModelSource::from_bytes(path, bytes, None, "").map_err(model_refusal)?;
+            return Ok(Self {
+                path: path.to_path_buf(),
+                model_path: source.path,
+                model_text: source.text.clone(),
+                model_hash: source.hash,
+                parsed: source.parsed,
+                text: source.text,
+                spec: None,
+            });
+        }
+
+        let hash = sha256_bytes(&bytes);
+        let spec_text = String::from_utf8(bytes).map_err(|e| {
+            let message = format!("the run spec {} is not UTF-8: {e}", path.display());
+            model_refusal(ModelSourceError::Read(message))
+        })?;
+        let (named, named_line, blocks) = read_structure(path, &spec_text)?;
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        let model_path = PathBuf::from(resolve_against(&named, dir));
+        let model = ModelSource::load(&model_path, None, "").map_err(|e| match e {
+            ModelSourceError::Read(m) => refuse(
+                path,
+                Some(named_line),
+                Diagnostic::error("E_MODEL_READ", m).with_block(RUN_SPEC_MODEL_BLOCK),
+            ),
+            e => model_refusal(e),
+        })?;
+
+        let spec_headers = headers(&blocks);
+        for (name, _, line) in &spec_headers {
+            if let Some((_, _, in_model)) = headers(&model.text).iter().find(|(n, ..)| n == name) {
+                let message = format!(
+                    "`[{name}]` is also in the model file {} (line {in_model}): keep it in one \
+                     of the two files",
+                    model_path.display()
+                );
+                let d = crate::entry_refusals::run_spec_diag(Some(name), message);
+                return Err(refuse(path, Some(*line), d));
+            }
+        }
+
+        // One text, so the split run is the run of one file. The model parsed alone, so what
+        // fails now is the spec's.
+        let mut text = model.text.clone();
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let model_lines = text.lines().count();
+        text.push_str(&blocks);
+        let mut parsed = parse_full_model_source(&text, &model_path).map_err(|e| {
+            let (block, line) = locate_in_spec(&blocks, &e);
+            let mut d = super::validation::parse_error_to_diagnostic(&e);
+            d.block = block.or(d.block);
+            refuse(path, line, d)
+        })?;
+        for (name, _, line) in &spec_headers {
+            debug_assert_eq!(parsed.block_lines.get(name), Some(&(line + model_lines)));
+            parsed.block_lines.insert(name.clone(), *line);
+        }
+        if spec_headers.iter().any(|(n, ..)| n == "data") {
+            let lines = edit(&blocks)?.block_lines("data");
+            let (data, _) = parse_data_block(&lines).map_err(EngineError::uncoded)?;
+            parsed.data_path = data.map(|d| resolve_against(&d, dir));
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            model_path,
+            model_text: model.text,
+            model_hash: model.hash,
+            parsed,
+            text,
+            spec: Some((spec_text, hash)),
+        })
+    }
+
+    /// The run as an adaptive simulation of its `[adaptive_dosing]` policy.
+    ///
+    /// # Errors
+    ///
+    /// `E_RUN_SPEC` when neither file has an `[adaptive_dosing]` block, or for an argument the
+    /// option does not accept; `E_ADAPTIVE_OPTIONS` for a reference arm given twice.
+    pub fn resolve_adaptive(&self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
+        let Some(policy) = &self.parsed.adaptive_dosing else {
+            return Err(self.missing_policy());
+        };
+        if policy.reference.is_some() && args.reference.is_some() {
+            return Err(crate::entry_refusals::adaptive_options(
+                "the [adaptive_dosing] block has a reference arm (`reference = fixed`); leave \
+                 the `reference` and `arm_labels` arguments empty",
+            ));
+        }
+        self.resolve(args, Some(policy))
+    }
+
+    /// The run as a simulation of the dataset's own doses.
+    ///
+    /// # Errors
+    ///
+    /// `E_RUN_SPEC` when the run has an `[adaptive_dosing]` policy, which a static simulation
+    /// would leave out in silence, or for an argument only an adaptive run reads.
+    pub fn resolve_static(&self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
+        let refuse_run = |message: String| {
+            let d = crate::entry_refusals::run_spec_diag(None, message);
+            Err(refuse(&self.path, None, d))
+        };
+        if self.parsed.adaptive_dosing.is_some() {
+            return refuse_run(
+                "the run has an `[adaptive_dosing]` policy: run it as an adaptive simulation"
+                    .to_string(),
+            );
+        }
+        let adaptive_only = RunOptions::ADAPTIVE_KEYS
+            .into_iter()
+            .find(|key| args.options.get(key).is_some())
+            .or(args.reference.is_some().then_some("reference"));
+        if let Some(key) = adaptive_only {
+            return refuse_run(format!("the argument `{key}` steers an adaptive run only"));
+        }
+        self.resolve(args, None)
+    }
+
+    fn missing_policy(&self) -> EngineError {
+        let mut message = "an adaptive run needs an `[adaptive_dosing]` block, and ".to_string();
+        message += &match &self.spec {
+            Some(_) => format!(
+                "neither the run spec nor its model file {} has one",
+                self.model_path.display()
+            ),
+            None => "the model file has none".to_string(),
+        };
+        refuse(&self.path, None, crate::entry_refusals::run_spec_diag(None, message))
+    }
+
+    fn resolve(
+        &self, args: &RunArguments, policy: Option<&AdaptiveDosingSpec>,
+    ) -> Result<ResolvedRun, EngineError> {
+        let shown = self.path.display().to_string();
+        let model_shown = self.model_path.display().to_string();
+        let mut verification = Vec::new();
+        if let Some((_, hash)) = &self.spec {
+            let check = VerificationCheck::SpecHash;
+            verification.push(VerificationRow::recorded("spec", &shown, check, None, hash.clone()));
+        }
+        verification.push(VerificationRow::recorded(
+            "model",
+            &model_shown,
+            VerificationCheck::ModelHash,
+            None,
+            self.model_hash.clone(),
+        ));
+        let mut overrides = |key: &str, from: Option<String>, to: String| {
+            let check = VerificationCheck::Override(key.to_string());
+            verification.push(VerificationRow::recorded("run", &shown, check, from, to));
+        };
+
+        let mut options =
+            self.parsed.simulation.as_ref().map(|s| s.run.clone()).unwrap_or_default();
+        for key in RunOptions::KEYS {
+            let Some(value) = args.options.get(key) else { continue };
+            let stated = options.get(key);
+            options.set(key, &value).map_err(|e| {
+                let message = format!("argument `{key}`: {e}");
+                EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(None, message))
+            })?;
+            if stated.as_ref() != Some(&value) {
+                overrides(key, stated, value);
+            }
+        }
+        let mut warnings = solver_conflicts(&options, &self.parsed.fit_options);
+        if policy.is_some() {
+            warnings.extend(self.unused_design_keys()?);
+        }
+
+        let defaults = AdaptiveSimulateOptions::default();
+        options.seed.get_or_insert(RunOptions::DEFAULT_SEED);
+        options.n_sim.get_or_insert(1);
+        if policy.is_some() {
+            options.n_reps.get_or_insert(defaults.n_reps);
+            options.verify.get_or_insert(defaults.verify);
+            options.max_decisions.get_or_insert(defaults.max_decisions);
+        }
+        let fit_options = &self.parsed.fit_options;
+        options.ode_method.get_or_insert(fit_options.ode_method);
+        options.ode_reltol.get_or_insert(fit_options.ode_reltol);
+        options.ode_abstol.get_or_insert(fit_options.ode_abstol);
+
+        let stated = self.parsed.data_path.clone();
+        let data = args.data.clone().or_else(|| stated.clone());
+        let new_data = args
+            .data
+            .as_ref()
+            .filter(|d| !stated.as_ref().is_some_and(|s| super::run::paths_equivalent(s, d)));
+        if let Some(new) = new_data {
+            overrides("data", stated, new.clone());
+        }
+        if let Some(reference) = &args.reference {
+            overrides("reference", None, "fixed".to_string());
+            if let Some(labels) = &reference.arm_labels {
+                overrides("arm_labels", None, arm_labels_text(labels));
+            }
+        }
+        let reference = args.reference.clone().or_else(|| policy.and_then(|p| p.reference.clone()));
+
+        let new_data = new_data.map(String::as_str);
+        let resolved_text = self.resolved_text(&options, new_data, &reference, policy)?;
+        Ok(ResolvedRun {
+            options,
+            data,
+            reference,
+            record: RunRecord {
+                spec_path: self.spec.is_some().then_some(shown),
+                spec_hash: self.spec.as_ref().map(|(_, h)| h.clone()),
+                model_path: model_shown,
+                model_hash: self.model_hash.clone(),
+                verification,
+                resolved_text: Some(resolved_text),
+            },
+            warnings,
+        })
+    }
+
+    /// The `[simulation]` keys that describe a synthetic design, which an adaptive run takes
+    /// from its dataset instead.
+    fn unused_design_keys(&self) -> Result<Option<String>, EngineError> {
+        let lines = edit(&self.text)?.block_lines("simulation");
+        let unused: Vec<String> = lines
+            .iter()
+            .filter_map(|l| Some(l.split_once('=')?.0.trim()))
+            .filter(|key| !RunOptions::KEYS.contains(key))
+            .map(|key| format!("`{key}`"))
+            .collect();
+        Ok((!unused.is_empty()).then(|| {
+            format!(
+                "[simulation]: an adaptive run takes its subjects from the dataset and does not \
+                 read {}",
+                unused.join(", ")
+            )
+        }))
+    }
+
+    /// The file with everything written in (see [`RunRecord::resolved_text`]). It is the run
+    /// spec, unless a block to write sits in the model file: then it is the model's text with
+    /// the run's blocks.
+    fn resolved_text(
+        &self, options: &RunOptions, new_data: Option<&str>, reference: &Option<AdaptiveReference>,
+        policy: Option<&AdaptiveDosingSpec>,
+    ) -> Result<String, EngineError> {
+        let model_headers = headers(&self.model_text);
+        let in_model = |block: &str| model_headers.iter().any(|(n, ..)| n == block);
+        let spec = self.spec.as_ref().map(|(text, _)| text).filter(|_| {
+            !in_model("simulation")
+                && !(policy.is_some() && in_model("adaptive_dosing"))
+                && !(new_data.is_some() && in_model("data"))
+        });
+        let mut out = edit(spec.unwrap_or(&self.text))?;
+        let mut set = |block: &str, key: &str, value: &str| {
+            out.set_option(block, key, value).map_err(|e| {
+                let message = format!("the resolved run cannot be written: {e}");
+                EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(None, message))
+            })
+        };
+        match spec {
+            Some(_) => {
+                let model = absolute(&self.model_path.to_string_lossy());
+                set(RUN_SPEC_MODEL_BLOCK, "path", &model)?;
+            }
+            None => {
+                let priors = edit(&self.text)?.block_lines("priors");
+                if !priors.is_empty() {
+                    let from = parse_priors_block(&priors).map_err(EngineError::uncoded)?;
+                    let from = resolve_against(&from, self.model_path.parent());
+                    set("priors", "from_fit", &format!("\"{}\"", absolute(&from)))?;
+                }
+            }
+        }
+        // A `[data]` block of the model file resolves on its own beside a run spec.
+        let data = new_data.or(self.parsed.data_path.as_deref());
+        if let Some(data) = data.filter(|_| spec.is_none() || !in_model("data")) {
+            set("data", "path", &absolute(data))?;
+        }
+        for key in RunOptions::KEYS {
+            if let Some(value) = options.get(key) {
+                set("simulation", key, &value)?;
+            }
+        }
+        if let Some(policy) = policy {
+            let block = "adaptive_dosing";
+            set(block, "with_assay_error", &policy.with_assay_error.to_string())?;
+            set(block, "confirm", &policy.confirm.to_string())?;
+            let knowledge = match policy.dose_knowledge {
+                DoseKnowledge::Oracle => "oracle",
+                _ => "known",
+            };
+            set(block, "dose_knowledge", knowledge)?;
+            let covariates = match policy.decision_covariates {
+                DecisionCovariates::Nocb => "nocb",
+                _ => "locf",
+            };
+            set(block, "decision_covariates", covariates)?;
+            if let Some(reference) = reference {
+                set(block, "reference", "fixed")?;
+                if let Some(labels) = &reference.arm_labels {
+                    set(block, "arm_labels", &arm_labels_text(labels))?;
+                }
+            }
+        }
+        Ok(out.render())
+    }
+}
+
+fn arm_labels_text((adaptive, reference): &(String, String)) -> String {
+    format!("[\"{adaptive}\", \"{reference}\"]")
+}
+
+/// `text` for reading or editing block by block. It parsed, so it has a block.
+fn edit(text: &str) -> Result<ModelText, EngineError> {
+    ModelText::parse(text).map_err(EngineError::uncoded)
+}
+
+/// `fit_options` with the solver settings `run` states, read by `[fit_options]`' own parser.
+pub(super) fn solver_options(
+    run: &RunOptions, fit_options: &FitOptions,
+) -> Result<FitOptions, EngineError> {
+    let mut opts = fit_options.clone();
+    for key in SOLVER_KEYS {
+        if let Some(value) = run.get(key) {
+            apply_fit_option(&mut opts, key, &value).map_err(EngineError::uncoded)?;
+        }
+    }
+    Ok(opts)
+}
+
+/// One note per solver setting the run states that wins over another value the model's
+/// `[fit_options]` states.
+pub(super) fn solver_conflicts(run: &RunOptions, fit_options: &FitOptions) -> Vec<String> {
+    let mut model = RunOptions::default();
+    model.ode_method = Some(fit_options.ode_method);
+    model.ode_reltol = Some(fit_options.ode_reltol);
+    model.ode_abstol = Some(fit_options.ode_abstol);
+    SOLVER_KEYS
+        .into_iter()
+        .filter(|key| fit_options.user_set_keys.iter().any(|k| k == key))
+        .filter_map(|key| {
+            let (run, model) = (run.get(key)?, model.get(key)?);
+            (run != model).then(|| {
+                format!("the run's `{key} = {run}` is used instead of the model's `[fit_options] {key} = {model}`")
+            })
+        })
+        .collect()
+}
+
+impl ResolvedRun {
+    /// Put the run's ODE solver settings on `model`. Binding a model to its data builds it
+    /// anew, so call this after the last binding step and before the simulation.
+    pub fn apply_solver(
+        &self, model: &mut CompiledModel, fit_options: &FitOptions,
+    ) -> Result<(), EngineError> {
+        model.sync_ode_solver_opts(&solver_options(&self.options, fit_options)?);
+        Ok(())
+    }
+}
+
+/// Simulate one arm of an adaptive run described by a [`RunSpec`]:
+/// [`simulate_adaptive_from_spec_with_inputs`](super::simulate_adaptive_from_spec_with_inputs)
+/// with the options of `run`, whose record the result keeps in
+/// [`AdaptiveRunManifest::run`](super::AdaptiveRunManifest::run).
+///
+/// `policy` is the block's own spec, or its
+/// [`fixed_reference`](AdaptiveDosingSpec::fixed_reference) for the second arm.
+///
+/// # Errors
+///
+/// As the function above, and `E_RUN_SPEC` for a model without the run's solver settings
+/// ([`ResolvedRun::apply_solver`]).
+pub fn simulate_adaptive_run(
+    run: &ResolvedRun, model: &CompiledModel, population: &Population, inputs: &AdaptiveInputs<'_>,
+    policy: &AdaptiveDosingSpec,
+) -> Result<AdaptiveSimulationResult, EngineError> {
+    let o = &run.options;
+    if let Some(ode) = &model.ode_spec {
+        let s = &ode.solver_opts;
+        if o.ode_method.is_some_and(|v| v != s.method)
+            || o.ode_reltol.is_some_and(|v| v != s.reltol)
+            || o.ode_abstol.is_some_and(|v| v != s.abstol)
+        {
+            return Err(EngineError::from_diagnostic(crate::entry_refusals::run_spec_diag(
+                None,
+                "the model does not have the run's ODE solver settings: call \
+                 `ResolvedRun::apply_solver` on it after binding it to the data",
+            )));
+        }
+    }
+    let mut result = super::simulate_adaptive_from_spec_with_inputs(
+        model,
+        population,
+        inputs,
+        o.n_sim.unwrap_or(1),
+        policy,
+        &adaptive_options(o),
+    )?;
+    let mut record = run.record.clone();
+    if inputs.etas.is_some()
+        || inputs.uncertainty.is_some()
+        || !same_parameters(inputs.params, &model.default_params)
+    {
+        record.resolved_text = None;
+    }
+    result.manifest.run = Some(record);
+    result.warnings.extend(run.warnings.iter().cloned());
+    Ok(result)
+}
+
+/// The options of an adaptive run at `run`.
+pub(super) fn adaptive_options(run: &RunOptions) -> AdaptiveSimulateOptions {
+    let mut opts = AdaptiveSimulateOptions { seed: run.seed, ..Default::default() };
+    opts.n_reps = run.n_reps.unwrap_or(opts.n_reps);
+    opts.verify = run.verify.unwrap_or(opts.verify);
+    opts.max_decisions = run.max_decisions.unwrap_or(opts.max_decisions);
+    opts
+}
+
+/// Whether two parameter sets are equal to the bit. `Debug` prints every field, a float in
+/// the shortest form that reads back to it.
+fn same_parameters(a: &ModelParameters, b: &ModelParameters) -> bool {
+    format!("{a:?}") == format!("{b:?}")
+}
+
+#[cfg(test)]
+#[path = "tests/run_spec_tests.rs"]
+mod tests;
