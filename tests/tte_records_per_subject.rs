@@ -283,7 +283,7 @@ fn repeated_events_stay_accepted() {
 /// period does not count it twice: two periods score as two subjects with one period each. An
 /// analytic `H(t)` runs through the reset, so there the same records overlap.
 #[test]
-fn a_reset_separates_the_records_of_a_drug_driven_hazard_only() {
+fn a_reset_separates_the_records_of_a_drug_driven_hazard() {
     const HEADER: &str = "ID,TIME,DV,EVID,AMT,CMT";
     let m = model(JOINT);
     let ofv = |rows: &str| at_initial(&m, &read(&m, HEADER, rows)).ofv;
@@ -317,8 +317,12 @@ fn a_reset_separates_the_records_of_a_drug_driven_hazard_only() {
     assert!(msg.as_deref().is_some_and(|m| m.contains(": (0, 10] and (0, 30].")), "{msg:?}");
     let analytic = JOINT
         .replace("hazard = H0 * exp(BETA * (central / V))", "family = exponential\n  scale = TVH0");
-    let msg = codes(&model(&analytic), &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n"));
+    let analytic = model(&analytic);
+    // A reset does not zero an analytic hazard, but one that restarts `TIME` starts its clock
+    // again (#3803).
+    let msg = codes(&analytic, &format!("{first}1,24,.,4,50,1\n1,30,1,0,.,2\n"));
     assert!(msg.is_some(), "an analytic hazard is not reset");
+    assert_eq!(codes(&analytic, &format!("{first}1,0,.,4,50,1\n1,30,1,0,.,2\n")), None);
 }
 
 /// The refusal text for joint-model rows `ID,TIME,DV,EVID,AMT,CMT,TENTRY`, or `None`.
@@ -496,7 +500,7 @@ fn refusals_in_a_later_period_print_the_file_times() {
 }
 
 /// `simulate()` names what stands in the way: the number of records when the subject itself
-/// enters at 0, and the written `TENTRY` when the horizon is below a moved entry.
+/// enters at 0, and the `TENTRY` when the horizon is below it.
 #[test]
 fn simulate_names_the_real_obstacle() {
     let run = |m: &CompiledModel, pop: &Population| {
@@ -525,11 +529,6 @@ fn simulate_names_the_real_obstacle() {
     assert!(entry.contains("does not support left truncation (entry_time=5"), "{entry}");
 
     let w = model(WEIBULL);
-    let mut pop = events(&w, "7,131,1,0,2,106\n");
-    pop.subjects[0].reset_period_times = vec![(101.0, 0.0), (131.0, 30.0)];
-    let below = run(&w, &pop);
-    assert!(below.contains("(106, which is TENTRY=5 after a reset that restarts TIME"), "{below}");
-    pop.subjects[0].reset_period_times.clear();
-    let below = run(&w, &pop);
-    assert!(below.contains("entry_time (106); the") && !below.contains("TENTRY"), "{below}");
+    let below = run(&w, &events(&w, "7,131,1,0,2,106\n"));
+    assert!(below.contains("entry_time (106); the"), "{below}");
 }

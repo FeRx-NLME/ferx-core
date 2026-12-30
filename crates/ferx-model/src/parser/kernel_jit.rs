@@ -2924,6 +2924,7 @@ pub fn subject_desc(s: &crate::types::Subject) -> Desc {
         f(h, &s.pk_only_times);
         f(h, &s.pk_only_raw_times);
         f(h, &s.reset_times);
+        f(h, &s.restart_times);
         s.obs_cmts.hash(h);
         s.cens.hash(h);
         s.occasions.hash(h);

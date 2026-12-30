@@ -265,3 +265,72 @@ fn a_reset_re_seeds_from_its_own_row() {
         assert!((st[0] - w).abs() / w < 1e-12, "central {} vs {w}", st[0]);
     }
 }
+
+/// A built-in family runs on the data's `TIME` across a reset that restarts it (#3803): the exact
+/// η-derivatives of a restarted subject against central differences of the production value,
+/// for every family and recurrence, and the restart is part of the plan's key.
+#[test]
+fn a_restarted_subject_has_the_gradient_of_its_written_records() {
+    let families = [
+        "family = exponential\n  scale = 0.05 * exp(E)",
+        "family = weibull\n  scale = 20.0 * exp(E)\n  shape = 1.5",
+        "family = gompertz\n  alpha = 0.02 * exp(E)\n  gamma = 0.05",
+    ];
+    let single = "1,10,0,0,2,0\n1,0,.,3,1,0\n1,20,1,0,2,5\n";
+    let interval = "1,10,0,0,2,0\n1,0,.,3,1,0\n1,15,0,0,2,5\n1,20,2,0,2,5\n";
+    let stream = "1,4,1,0,2,0\n1,0,.,3,1,0\n1,6,1,0,2,5\n1,13,1,0,2,0\n1,20,0,0,2,0\n";
+    let shapes = [
+        ("", single),
+        ("", interval),
+        ("  type = rtte\n  clock = forward\n", stream),
+        ("  type = rtte\n  clock = reset\n", stream),
+    ];
+    let (mut worst_g, mut worst_h) = (0.0f64, 0.0f64);
+    for family in families {
+        for (recurrence, rows) in shapes {
+            let src = format!(
+                "[parameters]\n  theta D(1.0, FIX)\n  omega E ~ 0.09\n\
+                 [event_model]\n  cmt = 2\n{recurrence}  {family}\n"
+            );
+            let model = crate::parser::model_parser::parse_model_string(&src).unwrap();
+            let s = load(&model, &format!("ID,TIME,DV,EVID,CMT,TENTRY\n{rows}"));
+            assert_eq!(s.restart_times.len(), 1);
+            let value = |s: &Subject, e: f64| {
+                let mut acc = 0.0;
+                crate::stats::likelihood::accumulate_non_gaussian_nll(
+                    &model,
+                    s,
+                    &[1.0],
+                    &[e],
+                    None,
+                    1.0,
+                    &mut acc,
+                );
+                acc
+            };
+            let (q, g, h) = non_gaussian_eta_jets2(&model, &s, &[1.0], &[0.2]).expect("exact");
+            assert!((q - value(&s, 0.2)).abs() < 1e-12, "{src}: {q}");
+            let d = 1e-3;
+            let at = |k: f64| value(&s, 0.2 + k * d);
+            let fd = (8.0 * (at(1.0) - at(-1.0)) - (at(2.0) - at(-2.0))) / (12.0 * d);
+            let fd2 = (16.0 * (at(1.0) + at(-1.0)) - at(2.0) - at(-2.0) - 30.0 * at(0.0))
+                / (12.0 * d * d);
+            assert!(fd.is_finite() && fd2.is_finite());
+            worst_g = worst_g.max((g[0] - fd).abs());
+            worst_h = worst_h.max((h[(0, 0)] - fd2).abs());
+
+            let mut engine_clock = s.clone();
+            engine_clock.restart_times.clear();
+            let (other, ..) =
+                non_gaussian_eta_jets2(&model, &engine_clock, &[1.0], &[0.2]).expect("exact");
+            assert!((other - value(&engine_clock, 0.2)).abs() < 1e-12, "{src}: plan of {q}");
+            // A constant hazard over a delayed entry has no clock.
+            assert!(
+                family.contains("exponential") || (other - q).abs() > 0.01,
+                "{src}: the clock must matter, {other} and {q}"
+            );
+        }
+    }
+    println!("restarted analytic: gradient {worst_g:.2e}, curvature {worst_h:.2e}");
+    assert!(worst_g < 1e-9 && worst_h < 1e-6, "gradient {worst_g:.2e}, curvature {worst_h:.2e}");
+}

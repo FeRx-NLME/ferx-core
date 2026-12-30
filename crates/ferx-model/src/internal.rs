@@ -211,6 +211,8 @@ pub trait SubjectInternal: sealed::Sealed + Sized {
     fn param_time_obs(&self, j: usize) -> f64;
     fn param_time_pk_only(&self, m: usize) -> f64;
     fn param_time_at(&self, engine_t: f64) -> f64;
+    #[cfg(feature = "survival")]
+    fn written_event(&self, r: &crate::types::ObsRecord) -> crate::types::ObsRecord;
     fn dose_param_time(&self, k: usize) -> f64;
     fn implied_dose_parent(&self, k: usize) -> Option<usize>;
     fn same_instant(&self, j: usize, k: usize) -> bool;
@@ -262,6 +264,10 @@ impl SubjectInternal for Subject {
     }
     fn param_time_at(&self, engine_t: f64) -> f64 {
         Subject::param_time_at(self, engine_t)
+    }
+    #[cfg(feature = "survival")]
+    fn written_event(&self, r: &crate::types::ObsRecord) -> crate::types::ObsRecord {
+        Subject::written_event(self, r)
     }
     fn dose_param_time(&self, k: usize) -> f64 {
         Subject::dose_param_time(self, k)

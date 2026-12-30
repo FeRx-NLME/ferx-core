@@ -102,6 +102,40 @@ pub fn analytic_tte_nll_visit_g<T: PkNum>(
     curves_nll_visit_g(records, recurrence, cumhaz_at, hazard_at, MonoTol::analytic(), visit)
 }
 
+/// [`analytic_tte_nll_visit_g`] over one subject's `records` on an endpoint, on the `TIME` of the
+/// data (#3803). Each period a reset opens by restarting `TIME` is a follow-up of its own: a
+/// repeated-event stream starts a new risk window there, at that period's own `TENTRY`.
+pub fn analytic_tte_subject_nll_visit_g<T: PkNum>(
+    subject: &Subject, records: &[ObsRecord], family: HazardFamily, recurrence: TteRecurrence,
+    params: &[T], visit: &mut impl FnMut(RecordTerm<T>),
+) -> T {
+    if subject.restart_times.is_empty() {
+        return analytic_tte_nll_visit_g(records, family, recurrence, params, visit);
+    }
+    let same_period = |a: &ObsRecord, b: &ObsRecord| {
+        subject.period_bounds(a.cmt_and_time().1) == subject.period_bounds(b.cmt_and_time().1)
+    };
+    let mut nll = T::from_f64(0.0);
+    let mut first = 0;
+    for period in records.chunk_by(same_period) {
+        let written: Vec<ObsRecord> = period.iter().map(|r| subject.written_event(r)).collect();
+        let part = analytic_tte_nll_visit_g(&written, family, recurrence, params, &mut |term| {
+            visit(match term {
+                RecordTerm::Point { index, dh, log_h } => {
+                    RecordTerm::Point { index: first + index, dh, log_h }
+                }
+                interval => interval,
+            })
+        });
+        if !part.br_cmp_c(crate::sens::num::BranchCmp::Lt, REPEL_SENTINEL_FLOOR) {
+            return T::from_f64(SUBJECT_SENTINEL_NLL);
+        }
+        nll = nll + part;
+        first += period.len();
+    }
+    nll
+}
+
 /// `records` scored off their `H` / `h` curves under `recurrence`, each record's term handed to
 /// `visit`: per-record terms (`Single`), one cumulative hazard across the risk window, so the
 /// records couple (clock-forward RTTE, Andersen–Gill), or each gap on its own duration
@@ -339,7 +373,14 @@ impl<'a> TteTerm<'a> {
                 + match ep.hazard {
                     HazardSpec::Analytic { family, .. } => {
                         let params = ep.program?.eval_g(theta, eta, &self.subject.covariates)?;
-                        analytic_tte_nll_g(&ep.records, *family, ep.recurrence, &params)
+                        analytic_tte_subject_nll_visit_g(
+                            self.subject,
+                            &ep.records,
+                            *family,
+                            ep.recurrence,
+                            &params,
+                            &mut |_| {},
+                        )
                     }
                     HazardSpec::OdeAccumulated { chz_state } => {
                         let (times, solved) = shared?;
@@ -1408,6 +1449,9 @@ fn simulate_ode_rtte_stream<R: rand::Rng>(
 ///   event, the others are censored at that time. The shared window is `+∞` if any
 ///   record is an event, else the common censoring window. One row per cause CMT.
 ///
+/// Windows, delayed entries, `horizon` and the returned times are on the `TIME` of the data
+/// ([`Subject::written_event`], #3803).
+///
 /// `horizon` (`[simulation] horizon`, #522) overrides every per-record window, so a
 /// competing-risks VPC censors at the planned study end. It never changes the number of
 /// uniforms drawn. A degenerate analytic draw (#763) gives one `W_TTE_DEGENERATE_HAZARD`
@@ -1480,24 +1524,25 @@ pub fn simulate_tte_reporting<R: rand::Rng>(
 
     let mut causes: Vec<(usize, f64, CauseKind)> = Vec::new(); // (cmt, window, kind)
     for record in &subject.obs_records {
-        let ObsRecord::Event { cmt, entry_time, time, event_type } = record else {
+        let ObsRecord::Event { cmt, entry_time, time, event_type } = subject.written_event(record)
+        else {
             // Non-TTE records don't contribute a competing-risk cause; skip them.
             continue;
         };
-        let Some(EndpointLikelihood::Tte { hazard, .. }) = model.endpoints.get(cmt) else {
+        let Some(EndpointLikelihood::Tte { hazard, .. }) = model.endpoints.get(&cmt) else {
             continue;
         };
         // `horizon` overrides every window (#522); see `observation_window` otherwise.
-        let window = horizon.unwrap_or_else(|| observation_window(event_type, *time));
+        let window = horizon.unwrap_or_else(|| observation_window(&event_type, time));
         let kind = match hazard {
             HazardSpec::Analytic { family, param_fn, .. } => CauseKind::Analytic {
                 family: *family,
                 params: param_fn(theta, eta, &subject.covariates),
-                entry_time: *entry_time,
+                entry_time,
             },
             HazardSpec::OdeAccumulated { chz_state } => CauseKind::Ode { chz_state: *chz_state },
         };
-        causes.push((*cmt, window, kind));
+        causes.push((cmt, window, kind));
     }
 
     let push = |cmt: usize, time: f64, observed: bool, results: &mut Vec<_>| {

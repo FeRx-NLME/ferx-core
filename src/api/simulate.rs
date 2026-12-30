@@ -175,22 +175,12 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
             let crate::types::ObsRecord::Event { entry_time, time, .. } = record else {
                 continue;
             };
-            if *entry_time > h {
-                // After a reset that restarts `TIME` the entry is not the number in the file.
-                let written = crate::model_checks::written_entry(subject, *entry_time, *time);
-                let moved = (written - entry_time).abs() > 1e-6;
-                let entry_time = if moved { *entry_time } else { written };
-                let clock = if moved {
-                    format!(
-                        ", which is TENTRY={written} after a reset that restarts TIME: the \
-                         horizon counts from the subject's first period"
-                    )
-                } else {
-                    String::new()
-                };
+            // The horizon is on the clock of the data's `TIME`, as the draws are (#3803).
+            let entry_time = crate::model_checks::written_entry(subject, *entry_time, *time);
+            if entry_time > h {
                 return Err(crate::entry_refusals::simulate_horizon(format!(
                     "{option_name} ({h}) is below subject '{}' entry_time \
-                     ({entry_time}{clock}); the administrative horizon must be ≥ every \
+                     ({entry_time}); the administrative horizon must be ≥ every \
                      subject's entry time",
                     subject.id
                 )));

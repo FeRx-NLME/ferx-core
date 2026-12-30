@@ -32,6 +32,9 @@
 //! **Pointwise bands do not add up.** At every time the observed `F_1 + … + F_K + S = 1`,
 //! but the band medians (or limits) of the causes and of `S` need not sum to 1.
 
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
 use super::simulate::simulate_with_options_impl;
 use super::vpc_tte::{
     build_strata, check_band_options, checked_record, duplicate_id, empty_stratum_warning,
@@ -166,13 +169,14 @@ fn observed_cause_rows(
         // Per cause: the (time, is an event) of each of its records.
         let mut per_cause: Vec<Vec<(f64, bool)>> = vec![Vec::new(); cmts.len()];
         for r in &s.obs_records {
-            let ObsRecord::Event { time, event_type, entry_time, cmt } = r else {
+            // On the `TIME` of the data, as `simulate()` returns it (#3803).
+            let ObsRecord::Event { time, event_type, entry_time, cmt } = s.written_event(r) else {
                 continue;
             };
-            let Some(k) = cmts.iter().position(|c| c == cmt) else {
+            let Some(k) = cmts.iter().position(|&c| c == cmt) else {
                 continue;
             };
-            per_cause[k].push(checked_record(WHO, &s.id, *cmt, *time, *entry_time, event_type)?);
+            per_cause[k].push(checked_record(WHO, &s.id, cmt, time, entry_time, &event_type)?);
         }
         if per_cause.iter().all(Vec::is_empty) {
             continue;

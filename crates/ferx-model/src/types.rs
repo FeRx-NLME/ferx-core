@@ -1974,6 +1974,30 @@ impl Subject {
         after.checked_sub(1).map_or(0.0, |i| table[i].0 - table[i].1)
     }
 
+    /// Event record `r` on the `TIME` of the data, where a built-in hazard family's `H(t)` runs
+    /// and `simulate()` draws (#3803): after a reset that restarts `TIME`, the engine clock is
+    /// the subject's whole follow-up. `TENTRY` takes the offset of its own row, as the reader
+    /// moved it (#3797), so it converts right also when it lies before the period's first row.
+    /// 0 stays 0: no delayed entry. Unchanged, bit for bit, for a subject with no restart.
+    #[cfg(feature = "survival")]
+    pub(crate) fn written_event(&self, r: &ObsRecord) -> ObsRecord {
+        let mut r = r.clone();
+        if self.restart_times.is_empty() {
+            return r;
+        }
+        if let ObsRecord::Event { time, event_type, entry_time, .. } = &mut r {
+            let written = self.param_time_at(*time);
+            if *entry_time > 0.0 {
+                *entry_time -= *time - written;
+            }
+            if let EventType::IntervalCensored { left, right } = event_type {
+                (*left, *right) = (self.param_time_at(*left), self.param_time_at(*right));
+            }
+            *time = written;
+        }
+        r
+    }
+
     /// The restart period holding `t`: `[latest restart ≤ t, next restart)`, `(−∞, +∞)` for a
     /// subject with none (#3612). A reset that restarts `TIME` starts a new dose history for
     /// `TAFD` and `TAD`, so both read only the doses of this period. A restart row belongs to

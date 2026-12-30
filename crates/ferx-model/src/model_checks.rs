@@ -1589,6 +1589,8 @@ pub fn first_param_reaching_slice<'m>(
 pub struct AtRisk {
     start: f64,
     end: f64,
+    /// Where the record's `H` starts, on the clock of its `TIME`: for messages.
+    written_start: f64,
     /// The record ends in the event (exact or interval-censored), not in a censoring.
     event: bool,
 }
@@ -1599,7 +1601,8 @@ pub struct AtRisk {
 ///
 /// A record is at risk from its entry time. An EVID=3/4 reset zeroes the cumulative-hazard
 /// state of an ODE-accumulated hazard, so there it starts no earlier than the latest reset at or
-/// before the record; an analytic `H(t)` runs from the time origin whatever the resets.
+/// before the record. An analytic `H(t)` is a function of the data's `TIME`, so only a reset that
+/// restarts `TIME` starts it again (#3803).
 #[cfg(feature = "survival")]
 pub fn single_event_records<'a>(
     model: &'a CompiledModel, population: &'a Population,
@@ -1621,10 +1624,20 @@ pub fn single_event_records<'a>(
                 .iter()
                 .filter_map(|r| match r {
                     ObsRecord::Event { time, entry_time, cmt: c, event_type } if *c == cmt => {
-                        let resets = subject.reset_times.iter().filter(|&t| ode && t <= time);
+                        let resets = period_resets(subject, ode).iter().filter(|&t| t <= time);
+                        let start = resets.copied().fold(*entry_time, f64::max);
+                        // An analytic `H` starts at the written `TENTRY`, else at `TIME` 0,
+                        // also when that lies before the period's first row.
+                        let from = if ode { start } else { *entry_time };
                         Some(AtRisk {
-                            start: resets.copied().fold(*entry_time, f64::max),
+                            start,
                             end: *time,
+                            // 0 is "no delayed entry"; any other start is on the record's clock.
+                            written_start: if from == 0.0 {
+                                0.0
+                            } else {
+                                written_entry(subject, from, *time)
+                            },
                             event: !matches!(event_type, EventType::RightCensored),
                         })
                     }
@@ -1662,21 +1675,15 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
     for (subject, cmt, spans) in single_event_records(model, population) {
         let who = format!("Subject '{}': single-event endpoint CMT={cmt} has", subject.id);
         let at = |t: f64| shown(subject.param_time_at(t));
-        // 0 is "no delayed entry"; any other start is on the clock of the record's `TIME`.
-        let span = |s: &AtRisk| {
-            let start = if s.start == 0.0 { 0.0 } else { written_entry(subject, s.start, s.end) };
-            format!("({start}, {}]", at(s.end))
-        };
+        let span = |s: &AtRisk| format!("({}, {}]", s.written_start, at(s.end));
         let ode = has_ode_hazard(model, cmt);
-        let per_period = if ode && !subject.reset_times.is_empty() {
-            " and period between EVID=3/4 resets"
-        } else {
-            ""
+        let resets = period_resets(subject, ode);
+        let per_period = match (resets.is_empty(), ode) {
+            (true, _) => "",
+            (false, true) => " and period between EVID=3/4 resets",
+            (false, false) => " and period between EVID=3/4 resets that restart TIME",
         };
-        // Only an ODE-accumulated `H` starts again at a reset.
-        let new_period = |a: &AtRisk, b: &AtRisk| {
-            ode && subject.reset_times.iter().any(|&t| a.end <= t && t <= b.end)
-        };
+        let new_period = |a: &AtRisk, b: &AtRisk| resets.iter().any(|&t| a.end <= t && t <= b.end);
         for (i, b) in spans.iter().enumerate().skip(1) {
             // At risk after an event, or a second event from it on. A censored record that ends
             // with the event adds nothing after it.
@@ -1708,10 +1715,9 @@ pub fn check_tte_records(model: &CompiledModel, population: &Population) -> Vec<
                 ));
             }
         }
-        if ode {
-            if let Some(message) = reset_inside_record(subject, cmt) {
-                return refuse(format!("{who} {message}"));
-            }
+        let across = if ode { reset_inside_record } else { restart_inside_interval };
+        if let Some(message) = across(subject, cmt) {
+            return refuse(format!("{who} {message}"));
         }
     }
     Vec::new()
@@ -1738,6 +1744,40 @@ fn has_ode_hazard(model: &CompiledModel, cmt: usize) -> bool {
         model.endpoints.get(&cmt),
         Some(EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
     )
+}
+
+/// The resets that start a new follow-up of `subject` on a single-event endpoint: each one for an
+/// ODE-accumulated hazard, whose `H` it zeroes, and one that restarts `TIME` for an analytic one.
+#[cfg(feature = "survival")]
+fn period_resets(subject: &Subject, ode: bool) -> &[f64] {
+    if ode {
+        &subject.reset_times
+    } else {
+        &subject.restart_times
+    }
+}
+
+/// What to say of the first interval-censored record of `subject` on the analytic endpoint `cmt`
+/// whose two ends lie on either side of a reset that restarts `TIME`: they are times on two
+/// clocks, so no interval (#3803).
+#[cfg(feature = "survival")]
+fn restart_inside_interval(subject: &Subject, cmt: usize) -> Option<String> {
+    subject.obs_records.iter().find_map(|r| match r {
+        ObsRecord::Event {
+            cmt: c,
+            event_type: EventType::IntervalCensored { left, right },
+            ..
+        } if *c == cmt && subject.period_bounds(*left) != subject.period_bounds(*right) => {
+            Some(format!(
+                "an interval-censored event from TIME={} to TIME={}, and an EVID=3/4 reset that \
+                 restarts TIME between them. The two times are on different clocks, so the \
+                 interval cannot be scored. Give the `DV=0`, `DV=2` pair within one period.",
+                shown(subject.param_time_at(*left)),
+                shown(subject.param_time_at(*right)),
+            ))
+        }
+        _ => None,
+    })
 }
 
 /// What to say of the first record of `subject` on the ODE-accumulated endpoint `cmt` that reads

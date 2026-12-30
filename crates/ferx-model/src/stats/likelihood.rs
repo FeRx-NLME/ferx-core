@@ -382,7 +382,9 @@ pub fn tte_endpoint_nll_visit(
     match hazard {
         HazardSpec::Analytic { family, param_fn } => {
             let params = param_fn(theta, eta, &subject.covariates);
-            crate::survival::analytic_tte_nll_visit_g(records, *family, recurrence, &params, visit)
+            crate::survival::analytic_tte_subject_nll_visit_g(
+                subject, records, *family, recurrence, &params, visit,
+            )
         }
         HazardSpec::OdeAccumulated { chz_state } => {
             // A subject in the walk's scope is scored off the walk, whose exact derivatives
