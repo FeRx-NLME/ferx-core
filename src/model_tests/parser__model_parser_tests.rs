@@ -31121,6 +31121,18 @@ fn word_valued_keys_reject_an_identifier_value() {
         adaptive("[24, 48]", route, "V"),
         "with_assay_error must be `true` or `false`, got `V`",
     ));
+    cases.push((
+        "adaptive_dosing",
+        "reference",
+        adaptive("[24, 48]", route, "false\n  reference = V"),
+        "reference must be `fixed`",
+    ));
+    cases.push((
+        "adaptive_dosing",
+        "arm_labels",
+        adaptive("[24, 48]", route, "false\n  reference = fixed\n  arm_labels = V"),
+        "arm_labels must be two quoted, non-empty labels",
+    ));
     #[cfg(feature = "nn")]
     {
         let nn = |act: &str, out: &str| {
