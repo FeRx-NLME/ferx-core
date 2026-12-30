@@ -6785,3 +6785,70 @@ fn iov_scan_that_moves_only_eta_is_not_a_kappa_move() {
     }
     assert!(!on.iov_scan_moved, "an η-only move is not a κ move (#3386)");
 }
+
+/// SAEM's M-step data term of a `block_sigma` subject with occasions is the dense one, by hand
+/// over the total/unbound pairs, and its θ/σ score is that term's derivative.
+#[test]
+fn block_sigma_iov_mstep_scores_the_pairs() {
+    use crate::estimation::fixed_eta_gradient::{
+        obs_nll_subject_grad_iov, obs_nll_subject_into_iov,
+    };
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = block_sigma_iov_subject(&m, true);
+    let p = &m.default_params;
+    let (theta, sigma, rho) = (&p.theta, &p.sigma.values, p.residual_correlations[0].rho);
+    let (eta, kappas) = ([0.08, -0.03], vec![vec![0.06], vec![-0.07], vec![0.02]]);
+    let mut pk = crate::pk::EventPkParams::default();
+    let mut nll = |theta: &[f64], sigma: &[f64]| {
+        obs_nll_subject_into_iov(&m, &s, theta, sigma, &eta, &kappas, &mut pk)
+    };
+
+    let preds = crate::pk::predict_iov(&m, &s, theta, &eta, &kappas);
+    let by_hand: f64 = preds
+        .chunks(2)
+        .zip(s.observations.chunks(2))
+        .map(|(f, y)| {
+            let (a, b) = (f[0] * sigma[0], f[1] * sigma[1]);
+            let (u, v) = ((y[0] - f[0]) / a, (y[1] - f[1]) / b);
+            let det = 1.0 - rho * rho;
+            0.5 * ((a * a * b * b * det).ln() + (u * u - 2.0 * rho * u * v + v * v) / det)
+        })
+        .sum();
+    let value = nll(theta, sigma);
+    assert!((value - by_hand).abs() < 1e-9 * by_hand.abs(), "{value} vs {by_hand}");
+
+    let (n_theta, n_sigma) = (theta.len(), sigma.len());
+    let n = n_theta + n_sigma;
+    let logs = vec![false; n_theta];
+    let (lower, upper) = (vec![-1e9; n], vec![1e9; n]);
+    let mut scratch = crate::pk::EventPkParams::default();
+    let (_, grad) = obs_nll_subject_grad_iov(
+        &m,
+        &s,
+        theta,
+        sigma,
+        &eta,
+        &kappas,
+        &logs,
+        &lower,
+        &upper,
+        n_theta,
+        n_sigma,
+        &mut scratch,
+    );
+    for i in 0..n {
+        let h = 1e-6;
+        let at = |d: f64| {
+            let (mut t, mut sg) = (theta.clone(), sigma.clone());
+            // θ on its own scale, σ on the log scale, as the score has them.
+            match i.checked_sub(n_theta) {
+                None => t[i] += d,
+                Some(k) => sg[k] *= d.exp(),
+            }
+            (t, sg)
+        };
+        let ((tp, sp), (tm, sm)) = (at(h), at(-h));
+        let fd = (nll(&tp, &sp) - nll(&tm, &sm)) / (2.0 * h);
+        assert!(fd.is_finite() && (grad[i] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "{i}: {fd}");
+    }
+}
