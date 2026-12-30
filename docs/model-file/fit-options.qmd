@@ -1280,8 +1280,12 @@ that is still going somewhere:
   long valley gains less than 1e-3 per window and still has a lot left: one SLSQP fit was
   stopped 228 OFV units short of its optimum, and reported converged, before this check.
   The veto is not repeatable at a point that does not move: if a re-armed window ends
-  with the best point unchanged, the guard stops anyway and adds a warning with the
-  predicted gain that was not realised.
+  with the best point unchanged, the guard stops anyway, adds a warning with the
+  predicted gain that was not realised, and reports `converged: false` (#3813): a point
+  still predicted to gain more than 0.1 is not shown to be a minimum. On a multimodal
+  model it is often a ridge between basins — one cyclophosphamide FOCEI fit stopped this
+  way at OFV 3247.47 with 10.05 still predicted, and reached 3233.43 from another start.
+  Refit from other starting values.
   It runs on FOCE/FOCEI models in the analytic-gradient scope, without a mixture;
   Laplace/AGQ, mixture and `gradient = fd` fits stop on the OFV window alone.
   ODE models are included (#2001). One that `auto` solves exactly by matrix

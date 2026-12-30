@@ -9290,6 +9290,17 @@ fn veto_override_warning_reports_the_predicted_gain() {
     let w = veto_override_warning(Some(14.83));
     assert!(w.contains("14.8300"), "{w}");
     assert!(w.contains("check the final gradient"), "{w}");
+    assert!(w.contains("not reported converged"), "{w}");
+}
+
+/// #3813: a latch that overrode the veto demotes the verdict, and says so.
+#[test]
+fn veto_override_demotes_a_converged_verdict() {
+    let mut converged = true;
+    let mut warnings = Vec::new();
+    demote_veto_override(&mut converged, &mut warnings, Some(10.0488));
+    assert!(!converged, "a veto-override latch must not be reported converged");
+    assert_eq!(warnings, vec![veto_override_warning(Some(10.0488))]);
 }
 
 /// The #1934 fixture: `data/two_cpt_iv.csv`, 2-cpt IV, BLOCK(2) η on CL/V1, additive
