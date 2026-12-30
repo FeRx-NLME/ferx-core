@@ -74,6 +74,8 @@ enum MuRow<'m> {
     /// A covariate mu-reference member: `μ = g(A_i(θ))`, with the indices of
     /// the thetas its typical value reads.
     Member(GroupMember<'m>, Vec<usize>),
+    /// No usable mu-reference ([`MuDesign::build_partial`] only): `μ = 0`.
+    Uncovered,
 }
 
 impl MuRow<'_> {
@@ -88,6 +90,7 @@ impl MuRow<'_> {
                 }
             }
             MuRow::Member(m, _) => m.mu(theta, subject),
+            MuRow::Uncovered => 0.0,
         }
     }
 }
@@ -122,7 +125,7 @@ pub(crate) struct MuDesign<'m> {
     rows: Vec<MuRow<'m>>,
     pub coords: Vec<BetaCoord>,
     /// `x[i]` is `n_eta × coords.len()`.
-    x: Vec<DMatrix<f64>>,
+    pub(crate) x: Vec<DMatrix<f64>>,
 }
 
 /// What [`MuDesign::draw`] did.
@@ -150,6 +153,21 @@ impl<'m> MuDesign<'m> {
     pub(crate) fn build(
         model: &'m CompiledModel, population: &Population, params: &ModelParameters,
         allow_groups: bool,
+    ) -> Option<Self> {
+        Self::build_with(model, population, params, allow_groups, false)
+    }
+
+    /// [`Self::build`] for a sampler that only *centres* on the typical values: an η without a
+    /// free mu-reference gets `μ = 0` instead of refusing the whole design.
+    pub(crate) fn build_partial(
+        model: &'m CompiledModel, population: &Population, params: &ModelParameters,
+    ) -> Option<Self> {
+        Self::build_with(model, population, params, true, true)
+    }
+
+    fn build_with(
+        model: &'m CompiledModel, population: &Population, params: &ModelParameters,
+        allow_groups: bool, partial: bool,
     ) -> Option<Self> {
         let n_eta = model.n_eta;
         if n_eta == 0 || population.subjects.is_empty() {
@@ -229,13 +247,17 @@ impl<'m> MuDesign<'m> {
             }
         }
 
-        let rows: Vec<MuRow<'m>> = rows.into_iter().collect::<Option<Vec<_>>>()?;
+        let rows: Vec<MuRow<'m>> = rows
+            .into_iter()
+            .map(|r| r.or(partial.then_some(MuRow::Uncovered)))
+            .collect::<Option<Vec<_>>>()?;
         // Drop anchor coordinates no row reads any more (an anchor superseded
         // by its eta's group, whose theta the group did not keep).
         let mut design = MuDesign { rows, coords, x: Vec::new() };
         design.coords.retain(|c| design_reads(&design.rows, c.theta_idx));
         if design.coords.is_empty() {
-            return None;
+            design.x = population.subjects.iter().map(|_| DMatrix::zeros(n_eta, 0)).collect();
+            return partial.then_some(design);
         }
         let x = design.design_matrices(&params.theta, population)?;
         // Keep only coordinates the data can identify through the φ_i; the
@@ -464,6 +486,7 @@ fn design_reads(rows: &[MuRow<'_>], t: usize) -> bool {
     rows.iter().any(|r| match r {
         MuRow::Anchor { theta_idx } => *theta_idx == t,
         MuRow::Member(_, ts) => ts.contains(&t),
+        MuRow::Uncovered => false,
     })
 }
 

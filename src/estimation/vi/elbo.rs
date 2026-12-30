@@ -409,7 +409,7 @@ fn fd_eta_data_grad(
 /// the analytic KL that term is accounted for exactly, and counting it twice
 /// would pull every `μᵢ` toward zero.
 #[allow(clippy::too_many_arguments)]
-fn eta_data_grad(
+pub(crate) fn eta_data_grad(
     model: &CompiledModel, subject: &Subject, theta: &[f64], params: &ModelParameters,
     stacked_prior: &OmegaMatrix, sigma: &[f64], z: &[f64], kappas: &[Vec<f64>], k_occasions: usize,
     mode: EtaGradMode, scratch: &mut EventPkParams,
@@ -620,7 +620,7 @@ pub(crate) fn subject_k_occasions(model: &CompiledModel, subject: &Subject) -> u
 /// Split a stacked draw `z = [η, κ₁ … κ_K]` into its BSV head and per-occasion blocks.
 ///
 /// Returns an empty `kappas` for a non-IOV model, so callers can branch on that alone.
-fn split_stacked(
+pub(crate) fn split_stacked(
     z: &[f64], n_eta: usize, n_kappa: usize, k_occasions: usize,
 ) -> (&[f64], Vec<Vec<f64>>) {
     if n_kappa == 0 || k_occasions == 0 {
