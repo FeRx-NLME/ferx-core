@@ -5931,11 +5931,17 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     if !non_gaussian_eta_grad_served(model, subject) {
         return None;
     }
+    // The recorder fills the caller's buffer in place (one per subject, reused across
+    // iterations), handed back below on every exit.
+    let _ = cached_schedule;
+    let recycle = obs_grad_recycle;
+    let mut solve =
+        Solve::open(model, subject, None, theta, sigma, eta, extras.as_deref_mut(), recycle)?;
     // CTMM (#759): exact, via `∂Q/∂(θ,η)` over `Dual2` chained through the Van Loan Fréchet
     // derivative of `expm`. The objective's `2×` on the data term and the outer `½` cancel,
     // so this enters at 1× — the same scale `ctmm_subject_eta_grad` returns.
     #[cfg(feature = "markov")]
-    let ctmm_grad: Option<Vec<f64>> = if model.has_ctmm() {
+    let ctmm_grad: Option<Vec<f64>> = if solve.events.is_none() && model.has_ctmm() {
         Some(crate::markov::endpoint::ctmm_subject_eta_grad(model, subject, theta, eta)?.1)
     } else {
         None
@@ -5943,7 +5949,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // Binary (#2024): exact, via `∂lp/∂(θ,η)` over `Dual2` times the closed-form Bernoulli
     // score `(p − y)`; the same 1× scale as the CTMM block.
     #[cfg(feature = "survival")]
-    let discrete_grad: Option<Vec<f64>> = if model.has_discrete() {
+    let discrete_grad: Option<Vec<f64>> = if solve.events.is_none() && model.has_discrete() {
         Some(crate::categorical::discrete_subject_eta_grad(model, subject, theta, eta)?.1)
     } else {
         None
@@ -5951,12 +5957,13 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // TTE: exact, the analytic hazard's parameters over a first-order η-dual through the
     // survival curves; the same 1× scale.
     #[cfg(feature = "survival")]
-    let tte_grad: Option<Vec<f64>> =
-        if subject.obs_records.iter().any(|r| matches!(r, crate::types::ObsRecord::Event { .. })) {
-            Some(crate::survival::tte_subject_eta_grad(model, subject, theta, eta)?.1)
-        } else {
-            None
-        };
+    let tte_grad: Option<Vec<f64>> = if solve.events.is_none()
+        && subject.obs_records.iter().any(|r| matches!(r, crate::types::ObsRecord::Event { .. }))
+    {
+        Some(crate::survival::tte_subject_eta_grad(model, subject, theta, eta)?.1)
+    } else {
+        None
+    };
     #[cfg(feature = "survival")]
     let fold_nongaussian = |grad: &mut [f64]| {
         if let Some(g) = &tte_grad {
@@ -5977,6 +5984,10 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         }
     };
 
+    if solve.kept() && subject.obs_times.is_empty() {
+        solve.close(extras?, vec![0.0; model.n_eta], Vec::new(), Some(0.0), sigma, theta.len());
+        return Some(Vec::new());
+    }
     // No Gaussian observations ⇒ no Gaussian data term and (for an endpoint-only fit) no PK
     // model for the provider to evaluate. The gradient is prior + non-Gaussian; return it
     // directly rather than asking a provider that has nothing to compute.
@@ -5999,25 +6010,8 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         return Some(grad);
     }
 
-    // First-order recorder (value + ∂f/∂η only); the inner gradient never
-    // needs second-order or θ blocks.
-    // The recorder fills the caller's buffer in place (one per subject, reused across
-    // iterations), handed back below on every exit.
-    let _ = cached_schedule;
-    let mut sens = std::mem::take(obs_grad_recycle);
     // An SDE subject's EKF variance rows follow its predictions (`p_rows` below).
-    if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
-        model,
-        subject,
-        None,
-        theta,
-        model.is_sde().then_some(sigma),
-        eta,
-        &mut sens,
-    ) {
-        *obs_grad_recycle = sens;
-        return None;
-    }
+    let sens = std::mem::take(&mut solve.rows);
     let (f_rows, p_rows) = sens.split_at(subject.observations.len());
     // Fold the non-Gaussian block into whichever Gaussian branch runs below.
     #[cfg(feature = "survival")]
@@ -6031,16 +6025,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // assumes a diagonal R. Route the dense-R generalisation here — it serves both the
     // analytical and the ODE (`Dual2`) inner path, since `sens` carries `∂f/∂η` for both.
     if residual_cov.is_dense() {
-        eta_work.as_mut_slice().copy_from_slice(eta);
-        prior_work.gemv(1.0, &omega.inv, eta_work, 0.0);
-        let prior = prior_work.as_mut_slice();
-        crate::stats::eta_density::add_half_grad(
-            &model.eta_densities,
-            eta,
-            &omega.inv,
-            theta,
-            prior,
-        );
+        let mut d_theta = Vec::new();
         let result = dense_residual_data_gradient(
             model,
             subject,
@@ -6049,17 +6034,36 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             residual_cov,
             f_rows,
             p_rows,
+            (&solve, &mut d_theta),
             mult,
             err_keys,
             model.n_eta,
             frozen_var_preds,
-            extras.map(|e| &mut e.dense_m),
+            extras.as_deref_mut().map(|e| &mut e.dense_m),
         )
         .map(|mut g| {
-            g.iter_mut().zip(&*prior).for_each(|(g, p)| *g += p);
-            add_nongaussian(g)
+            if !solve.kept() {
+                eta_work.as_mut_slice().copy_from_slice(eta);
+                prior_work.gemv(1.0, &omega.inv, eta_work, 0.0);
+                let prior = prior_work.as_mut_slice();
+                crate::stats::eta_density::add_half_grad(
+                    &model.eta_densities,
+                    eta,
+                    &omega.inv,
+                    theta,
+                    prior,
+                );
+                g.iter_mut().zip(&*prior).for_each(|(g, p)| *g += p);
+                g = add_nongaussian(g);
+            }
+            g
         });
-        *obs_grad_recycle = sens;
+        if solve.kept() {
+            solve.rows = sens;
+            solve.close(extras?, result?, d_theta, None, sigma, theta.len());
+            return Some(Vec::new());
+        }
+        *recycle = sens;
         return result;
     }
     let n_eta = model.n_eta;
@@ -6101,15 +6105,17 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     {
         value_ok &= model.endpoints.is_empty();
     }
+    let score_rows = value_ok || solve.kept();
     let mut data_rows = crate::stats::residual_error::GaussianRows::default();
     let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
+    // The rows' weights in the gradient, the predictions' then the EKF variances'.
+    let mut w = vec![0.0; sens.len()];
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
-            let coef = -(subject.observations[j] - obs.f) / v;
-            for k in 0..n_eta {
-                grad[k] += coef * obs.df_deta[k];
-            }
+            let e = subject.observations[j] - obs.f;
+            w[j] = -e / v;
+            data_rows.add(e, v);
             continue;
         }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
@@ -6128,22 +6134,27 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             p.map_or(0.0, |p| p.f),
             variances.at(err_keys[j]),
         )?;
-        grad.iter_mut().zip(&obs.df_deta).for_each(|(g, d)| *g += coef * d);
-        if let Some(p) = p {
-            for k in 0..n_eta {
-                grad[k] += coef_p * p.df_deta[k];
-            }
+        w[j] = coef;
+        if p.is_some() {
+            w[f_rows.len() + j] = coef_p;
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
-        if value_ok {
+        if score_rows {
             // The objective's own row term (`individual_nll_into_prepared_with_schedule_frozen`):
             // the same variance (a subject with correlated rows is not scored here), the same
             // expression.
             data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
+    let d_theta = solve.pull(&sens, f_rows.len(), &w, &mut grad)?;
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
+    }
+    if solve.kept() {
+        solve.rows = sens;
+        let value = (!m3).then(|| 0.5 * data_rows.total());
+        solve.close(extras?, grad, d_theta, value, sigma, theta.len());
+        return Some(Vec::new());
     }
     // Prior: ∂/∂η ½ η'Ω⁻¹η = Ω⁻¹η, plus a density group's ½∇c (#1716).
     eta_work.as_mut_slice().copy_from_slice(eta);
@@ -6159,7 +6170,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     for (k, g) in grad.iter_mut().enumerate() {
         *g += prior_work[k];
     }
-    if let Some(out) = extras {
+    if let Some(out) = extras.as_deref_mut() {
         if value_ok {
             let density =
                 crate::stats::eta_density::correction(&model.eta_densities, eta, &omega.inv, theta);
@@ -6168,7 +6179,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         }
     }
     let result = Some(add_nongaussian(grad));
-    *obs_grad_recycle = sens;
+    *recycle = sens;
     result
 }
 
@@ -6180,6 +6191,175 @@ pub(crate) struct PassExtras {
     /// Under a cross-row residual covariance, the data part of the structured metric's `M`
     /// ([`super::inner_metric`]), column-major.
     pub(super) dense_m: Vec<f64>,
+    /// Whether the pass leaves its [`Solve`] in `solve`, and how it takes derivatives.
+    pub(crate) keep: Keep,
+    /// The solve to weigh instead of making one, and the one kept.
+    pub(crate) solve: Option<Solve>,
+}
+
+/// What a pass keeps of its solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Keep {
+    #[default]
+    Nothing,
+    /// The predictions with their `∂f/∂η`, one forward direction per effect.
+    Rows,
+    /// The predictions with the forward itself: one reverse gives the derivatives in every effect
+    /// and every θ.
+    Tape,
+    /// [`Keep::Tape`] whose reverse is left for later: the value alone.
+    Value,
+}
+
+/// A subject's predictions at one `(θ, z)`, with what takes weights on them back to both, and the
+/// data term there: `−log p(y | θ, z)` and its derivatives at the residual error it was last
+/// weighed with. The predictions do not depend on Ω and σ, nor on a move of a mu-referenced θ
+/// that its η undoes.
+pub(crate) struct Solve {
+    keep: Keep,
+    rows: Vec<crate::sens::provider::ObsGrad>,
+    tape: Option<Box<crate::sens::ode_provider::adjoint::ObsPull>>,
+    /// The non-Gaussian records' term and its gradients in the η and in θ.
+    events: Option<(f64, Vec<f64>, Vec<f64>)>,
+    /// The σ of the derivatives; `None` while they are left for later.
+    pub(crate) weighed: Option<Vec<f64>>,
+    /// `None` where the pass does not score the rows (censored or correlated ones).
+    pub(crate) data: Option<f64>,
+    pub(crate) d_z: Vec<f64>,
+    /// In raw θ, through the predictions and the events; empty for [`Keep::Rows`]. After a move of
+    /// a mu-referenced θ still that in every other one.
+    pub(crate) d_theta: Vec<f64>,
+}
+
+thread_local! {
+    /// The row buffers of dropped [`Solve`]s, each row's `∂f/∂η` with it, for the next ones: a
+    /// transition makes and drops a solve per leapfrog step.
+    static SPARE_ROWS: RefCell<Vec<Vec<crate::sens::provider::ObsGrad>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+impl Drop for Solve {
+    fn drop(&mut self) {
+        let rows = std::mem::take(&mut self.rows);
+        let _ = SPARE_ROWS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() < 8 {
+                s.push(rows);
+            }
+        });
+    }
+}
+
+impl Solve {
+    /// The solve a pass works on: the one handed in, or a new one with its rows in `recycle`.
+    /// `None` where the engine serves no gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        model: &CompiledModel, subject: &Subject,
+        layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], sigma: &[f64],
+        eta: &[f64], extras: Option<&mut PassExtras>,
+        recycle: &mut Vec<crate::sens::provider::ObsGrad>,
+    ) -> Option<Self> {
+        use crate::sens::ode_provider::adjoint as adj;
+        let mut keep = Keep::Nothing;
+        if let Some(e) = extras {
+            keep = e.keep;
+            if let Some(mut kept) = e.solve.take() {
+                kept.keep = keep;
+                return Some(kept);
+            }
+        }
+        let events = (keep != Keep::Nothing && !subject.obs_records.is_empty())
+            .then(|| adj::non_gaussian_score(model, subject, theta, &eta[..model.n_eta]));
+        let events = match events {
+            Some(e) => Some(e?),
+            None => None,
+        };
+        let mut rows = match keep {
+            Keep::Nothing => std::mem::take(recycle),
+            _ => SPARE_ROWS.with(|s| s.borrow_mut().pop()).unwrap_or_default(),
+        };
+        let sde = model.is_sde().then_some(sigma);
+        let mut tape = None;
+        let served = if subject.obs_times.is_empty() {
+            rows.clear();
+            true
+        } else if matches!(keep, Keep::Tape | Keep::Value) {
+            tape = adj::exact_obs_values_kept(model, subject, layout, theta, eta, &mut rows)
+                .map(Box::new);
+            tape.is_some()
+        } else {
+            adj::exact_obs_grads_into(model, subject, layout, theta, sde, eta, &mut rows)
+        };
+        if !served {
+            *recycle = rows;
+            return None;
+        }
+        let (d_z, d_theta) = (Vec::new(), Vec::new());
+        Some(Self { keep, rows, tape, events, weighed: None, data: None, d_z, d_theta })
+    }
+
+    fn kept(&self) -> bool {
+        self.keep != Keep::Nothing
+    }
+
+    /// Add `Σ_j w_j ∂row_j/∂z` to `grad`, over the rows' own `∂f/∂η` or by one reverse, which
+    /// gives the same in θ.
+    fn pull(
+        &self, rows: &[crate::sens::provider::ObsGrad], n_obs: usize, w: &[f64], grad: &mut [f64],
+    ) -> Option<Vec<f64>> {
+        match &self.tape {
+            Some(_) if self.keep == Keep::Value => {}
+            Some(tape) => return tape.pull(w, grad),
+            None => {
+                let mut add = |j: usize| {
+                    let row = grad.iter_mut().zip(&rows[j].df_deta);
+                    row.for_each(|(g, d)| *g += w[j] * d);
+                };
+                for j in 0..n_obs {
+                    add(j);
+                    // An SDE subject's variance row beside its prediction's.
+                    if rows.len() > n_obs {
+                        add(n_obs + j);
+                    }
+                }
+            }
+        }
+        Some(Vec::new())
+    }
+
+    /// End a kept pass: the data term's value (`rows`: the Gaussian rows' share) and derivatives
+    /// (`d_z`, `d_theta`: likewise) with the events' added, and the solve into `extras`.
+    fn close(
+        mut self, extras: &mut PassExtras, mut d_z: Vec<f64>, mut d_theta: Vec<f64>,
+        rows: Option<f64>, sigma: &[f64], n_theta: usize,
+    ) {
+        self.data = rows.map(|v| v + self.events.as_ref().map_or(0.0, |e| e.0));
+        if self.keep != Keep::Value {
+            if self.rows.is_empty() && self.keep == Keep::Tape {
+                // Nothing predicted, so nothing taped.
+                d_theta = vec![0.0; n_theta];
+            }
+            if let Some((_, d_eta, d_th)) = &self.events {
+                d_z.iter_mut().zip(d_eta).for_each(|(a, b)| *a += b);
+                d_theta.iter_mut().zip(d_th).for_each(|(a, b)| *a += b);
+            }
+            (self.d_z, self.d_theta) = (d_z, d_theta);
+            self.weighed = Some(sigma.to_vec());
+        }
+        extras.solve = Some(self);
+    }
+
+    /// The value of the non-Gaussian records' term.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> Option<f64> {
+        self.events.as_ref().map(|e| e.0)
+    }
+
+    /// The predictions.
+    pub(crate) fn preds(&self) -> Vec<f64> {
+        self.rows.iter().map(|r| r.f).collect()
+    }
 }
 
 /// The data term's η-gradient under a cross-row residual covariance `R` (`block_sigma` #627, a
@@ -6201,8 +6381,8 @@ fn dense_residual_data_gradient(
     model: &CompiledModel, subject: &Subject, eta: &[f64], sigma: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     sens: &[crate::sens::provider::ObsGrad], p_rows: &[crate::sens::provider::ObsGrad],
-    mult: Option<&[Vec<f64>]>, err_keys: &[usize], n: usize, frozen_var_preds: Option<&[f64]>,
-    m_out: Option<&mut Vec<f64>>,
+    (solve, d_theta): (&Solve, &mut Vec<f64>), mult: Option<&[Vec<f64>]>, err_keys: &[usize],
+    n: usize, frozen_var_preds: Option<&[f64]>, m_out: Option<&mut Vec<f64>>,
 ) -> Option<Vec<f64>> {
     use crate::stats::residual_error::{
         compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
@@ -6289,20 +6469,27 @@ fn dense_residual_data_gradient(
     }
     // The EKF variances' term `½(tr(R⁻¹∂P) − sᵀ∂P s)`, moved by η under a frozen variance too.
     let w_p: Vec<f64> = (0..p_rows.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
-    let mut grad: Vec<f64> = (0..n)
-        .map(|k| {
-            let f_part: f64 = sens.iter().zip(&w).map(|(o, w)| w * o.df_deta[k]).sum();
-            let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.df_deta[k]).sum();
-            f_part + 0.5 * p_part
-        })
-        .collect();
+    let mut grad: Vec<f64> = if solve.tape.is_some() {
+        w.extend(w_p.iter().map(|w| 0.5 * w));
+        let mut grad = vec![0.0; n];
+        *d_theta = solve.pull(sens, n_obs, &w, &mut grad)?;
+        grad
+    } else {
+        (0..n)
+            .map(|k| {
+                let f_part: f64 = sens.iter().zip(&w).map(|(o, w)| w * o.df_deta[k]).sum();
+                let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.df_deta[k]).sum();
+                f_part + 0.5 * p_part
+            })
+            .collect()
+    };
     // `η_r` moves no prediction and enters `R` directly: `R'_r = 2(R − P)`, so its traces are
     // `2n_obs − 2tr(R⁻¹P)` and `2rᵀs − 2sᵀPs` (#2656).
     if let Some(k) = ruv_idx {
         let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.f).sum();
         grad[k] += n_obs as f64 - residuals.dot(&s) - p_part;
     }
-    let Some(m_out) = m_out else { return Some(grad) };
+    let Some(m_out) = m_out.filter(|_| !solve.kept()) else { return Some(grad) };
     let g = DMatrix::from_fn(n_obs, n, |m, k| sens[m].df_deta[k]);
     let mut m = g.tr_mul(&(&r_inv * &g));
     if let Some((v, b)) = vb {
@@ -6424,7 +6611,7 @@ pub(crate) fn analytic_eta_nll_gradient_iov_frozen(
 /// finite value; `None` otherwise (the caller takes the native objective there). Under
 /// `frozen_var_preds` each row's variance is taken at `f₀[j]`, as the native objective does.
 #[allow(clippy::too_many_arguments)]
-fn analytic_eta_nll_value_gradient_iov_frozen(
+pub(crate) fn analytic_eta_nll_value_gradient_iov_frozen(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
     theta: &[f64], stacked_true: &[f64], omega_bsv: &crate::types::OmegaMatrix,
     omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
@@ -6455,26 +6642,24 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
     // No Gaussian rows ⇒ no Gaussian data term and nothing to record (an endpoint-only
     // subject: its inner gradient is the prior plus the non-Gaussian terms below).
     // Otherwise the recording fills the caller's buffer in place, handed back on every exit.
-    let mut rows = std::mem::take(obs_grad_recycle);
-    if subject.obs_times.is_empty() {
-        rows.clear();
-    } else if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
+    let mut solve = Solve::open(
         model,
         subject,
         Some(layout),
         theta,
-        model.is_sde().then_some(sigma),
+        sigma,
         stacked_true,
-        &mut rows,
-    ) {
-        *obs_grad_recycle = rows;
-        return None;
-    }
+        extras.as_deref_mut(),
+        obs_grad_recycle,
+    )?;
+    let rows = std::mem::take(&mut solve.rows);
+    let mut data = DataTerm::default();
     let grad = iov_gradient_from_rows(
         model,
         subject,
         layout,
         &rows,
+        (&solve, &mut data),
         theta,
         stacked_true,
         &axes,
@@ -6484,10 +6669,23 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
         mult,
         frozen_var_preds,
         residual_cov,
-        extras,
+        extras.as_deref_mut(),
     );
-    *obs_grad_recycle = rows;
+    if solve.kept() && grad.is_some() {
+        solve.rows = rows;
+        solve.close(extras?, data.d_z, data.d_theta, data.value, sigma, theta.len());
+    } else {
+        *obs_grad_recycle = rows;
+    }
     grad
+}
+
+/// The Gaussian rows' share of a [`Solve`]'s data term.
+#[derive(Default)]
+struct DataTerm {
+    value: Option<f64>,
+    d_z: Vec<f64>,
+    d_theta: Vec<f64>,
 }
 
 /// The body of [`analytic_eta_nll_gradient_iov_frozen`] over the recorded rows `sens`
@@ -6498,15 +6696,15 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
 #[allow(clippy::too_many_arguments)]
 fn iov_gradient_from_rows(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
-    sens: &[crate::sens::provider::ObsGrad], theta: &[f64], stacked_true: &[f64], axes: &[f64],
-    omega_bsv: &crate::types::OmegaMatrix, omega_iov: &crate::types::OmegaMatrix, sigma: &[f64],
-    mult: Option<&[Vec<f64>]>, frozen_var_preds: Option<&[f64]>,
-    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    rows: &[crate::sens::provider::ObsGrad], (solve, data): (&Solve, &mut DataTerm), theta: &[f64],
+    stacked_true: &[f64], axes: &[f64], omega_bsv: &crate::types::OmegaMatrix,
+    omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
+    frozen_var_preds: Option<&[f64]>, residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     mut extras: Option<&mut PassExtras>,
 ) -> Option<Vec<f64>> {
     let n_eta = layout.n_eta();
     // An SDE subject's EKF variance rows (BSV-only filter: their κ columns are zero).
-    let (sens, p_rows) = sens.split_at(sens.len().min(subject.observations.len()));
+    let (sens, p_rows) = rows.split_at(rows.len().min(subject.observations.len()));
     let n_stacked = layout.n_axes();
     // IIV on residual error (`iiv_on_ruv`, #474) for IOV models: every residual variance
     // scales by `s = exp(2·η_ruv)` (η_ruv lives in the BSV block of the stacked vector),
@@ -6546,6 +6744,7 @@ fn iov_gradient_from_rows(
             residual_cov,
             sens,
             p_rows,
+            (solve, &mut data.d_theta),
             mult,
             err_keys.as_ref(),
             n_stacked,
@@ -6572,6 +6771,7 @@ fn iov_gradient_from_rows(
     let mut data_rows = crate::stats::residual_error::GaussianRows::default();
     let plain = mult.is_none() && !model.residual_is_dense();
     let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
+    let mut w = vec![0.0; if coupled { 0 } else { rows.len() }];
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
@@ -6592,18 +6792,27 @@ fn iov_gradient_from_rows(
             p.map_or(0.0, |p| p.f),
             variances.at(err_keys[j]),
         )?;
-        for (k, g) in grad.iter_mut().enumerate() {
-            *g += coef * obs.df_deta[k] + p.map_or(0.0, |p| coef_p * p.df_deta[k]);
+        w[j] = coef;
+        if p.is_some() {
+            w[sens.len() + j] = coef_p;
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
-        if value_ok {
+        if value_ok || solve.kept() {
             // `individual_nll_iov_frozen_in`'s row term, the same expression: the variance at
             // `f₀[j]` under a frozen variance (where `ruv_scale` is 1, as there).
             data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
+    if !coupled {
+        data.d_theta = solve.pull(rows, rows.len(), &w, &mut grad)?;
+    }
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
+    }
+    if solve.kept() {
+        data.d_z = grad;
+        data.value = (!coupled && !m3).then(|| 0.5 * data_rows.total());
+        return Some(Vec::new());
     }
     // The non-Gaussian data terms (TTE, binary, CTMM), at 1× as in the objective. Their
     // expressions read only the BSV η (a κ is rejected in an endpoint at parse), which
