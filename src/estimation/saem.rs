@@ -4540,12 +4540,28 @@ struct Hmc {
     /// predictions as they are says so ([`Self::unchanged`]); after any other move the solves are
     /// not used.
     holds: (Vec<f64>, Vec<Vec<f64>>),
+    /// The kinds of step that said so and those checked since ([`Self::audit`]), a bit each, and
+    /// whether one was wrong: then no solve is used after an M-step.
+    signed: u8,
+    audited: u8,
+    distrust: bool,
     renewal: Renewal,
     /// The mode-response step's damping, and whether the step ever moved a θ.
     damping: f64,
     joint: bool,
     /// Each chain's moves in the averaging phase.
     moves: Vec<usize>,
+}
+
+/// What says that it left the predictions as they are.
+#[derive(Clone, Copy)]
+enum Signer {
+    ResidualEta = 1,
+    Density = 2,
+    Shift = 4,
+    Group = 8,
+    /// The joint step, which returns the solves of the point it ends at.
+    Joint = 16,
 }
 
 impl Hmc {
@@ -4593,12 +4609,42 @@ impl Hmc {
     }
 
     /// Moving the θ `t` and the η `e` to where they are now left every prediction as it was.
-    fn unchanged(&mut self, t: &[usize], e: &[usize], log_theta: &[f64], etas: &[Vec<f64>]) {
-        if self.on {
+    fn unchanged(
+        &mut self, by: Signer, t: &[usize], e: &[usize], log_theta: &[f64], etas: &[Vec<f64>],
+    ) {
+        if self.on && !self.distrust {
+            if !(t.is_empty() && e.is_empty()) {
+                self.signed |= by as u8;
+            }
             t.iter().for_each(|&t| self.holds.0[t] = log_theta[t]);
             for (held, eta) in self.holds.1.iter_mut().zip(etas) {
                 e.iter().for_each(|&e| held[e] = eta[e]);
             }
+        }
+    }
+
+    /// Whether a kind of step has signed that was not checked yet.
+    fn unchecked(&self) -> bool {
+        self.signed & !self.audited != 0 && !self.distrust
+    }
+
+    /// The first time each kind of step has signed, the solves it signed for are compared with
+    /// new ones: about five per chain and fit at most. What the model's text does not show, a
+    /// reader nobody thought of, shows here.
+    fn audit(
+        &mut self, log_theta: &[f64], etas: &[Vec<f64>],
+        same: impl Fn(usize, &Solve) -> bool + Sync,
+    ) {
+        let holds: Vec<Option<bool>> = crate::par::map(self.kept.len(), |i| {
+            let kept = self.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.as_ref().filter(|_| self.here(i, log_theta, etas)).map(|k| same(i, &k.1))
+        });
+        if holds.iter().any(Option::is_some) {
+            self.audited |= self.signed;
+        }
+        if holds.contains(&Some(false)) {
+            self.distrust = true;
+            self.forget();
         }
     }
 
@@ -4692,6 +4738,10 @@ fn mode_response_mstep(
         *e = v;
     }
     hmc.solved(log_theta, &state.etas);
+    hmc.signed |= Signer::Joint as u8;
+    if hmc.distrust {
+        hmc.forget();
+    }
     hmc.joint |= !moved.is_empty();
     for t in moved {
         (pins.0[t], pins.1[t]) = (log_theta[t], log_theta[t]);
@@ -6730,7 +6780,7 @@ pub fn run_saem(
                 &ruv_sigma_absorb,
             );
             // (Validation refuses this η in a parameter.)
-            hmc.unchanged(&[], &[kr], &log_theta, &state.etas);
+            hmc.unchanged(Signer::ResidualEta, &[], &[kr], &log_theta, &state.etas);
         }
 
         // Mixture with `omega(k)` overrides (#987 review): the base Ω statistic
@@ -7024,7 +7074,7 @@ pub fn run_saem(
                 log_theta[t] = pack_theta(t, theta_nat[t]);
             }
             // No prediction reads them.
-            hmc.unchanged(&density_owned_thetas, &[], &log_theta, &state.etas);
+            hmc.unchanged(Signer::Density, &density_owned_thetas, &[], &log_theta, &state.etas);
         }
 
         // ---- Step 4: M-step theta, sigma (lightweight NLopt, warm-started) ----
@@ -7050,8 +7100,32 @@ pub fn run_saem(
                 bounds, pins, &theta_packs_log_mask, gamma,
             );
         };
+        let audit = |state: &SaemState,
+                     mix: Option<&crate::estimation::saem_mixture::SaemMixture>,
+                     hmc: &mut Hmc,
+                     log_theta: &[f64]| {
+            if !hmc.unchecked() {
+                return;
+            }
+            let mut params = saem_state_to_params(state, init_params, n_kappa);
+            params.theta = (0..n_theta).map(|t| unpack_theta(t, log_theta[t])).collect();
+            hmc.audit(log_theta, &state.etas, |i, kept| {
+                let _class = mix.map(|m| {
+                    crate::parser::model_parser::MixtureClassGuard::enter(m.classes[i] + 1)
+                });
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                let z = stacked(&state.etas[i], &state.kappas[i]);
+                Target::at(model, subject, &params, schedule, false).holds(&z, kept)
+            });
+            if verbose && hmc.distrust {
+                eprintln!(
+                    "SAEM: iteration {k}: a closed-form step moved predictions; no solve is kept"
+                );
+            }
+        };
         if run_mstep {
             hmc.check(&log_theta, &state.etas);
+            audit(&state, saem_mix.as_ref(), &mut hmc, &log_theta);
             // #1445 / #1464: the σ half of the joint θ/σ maximiser takes its
             // own Robbins-Monro step, per component. The exploration cap stays
             // on a component the frozen-η objective identifies only weakly, and
@@ -7153,7 +7227,13 @@ pub fn run_saem(
                         eta_idx,
                     );
                     if exclusive_etas.contains(&eta_idx) {
-                        hmc.unchanged(&[theta_idx], &[eta_idx], &log_theta, &state.etas);
+                        hmc.unchanged(
+                            Signer::Shift,
+                            &[theta_idx],
+                            &[eta_idx],
+                            &log_theta,
+                            &state.etas,
+                        );
                     }
                     // Pin so NLopt leaves the closed-form value unchanged.
                     temp_theta_lower[theta_idx] = log_theta[theta_idx];
@@ -7263,11 +7343,18 @@ pub fn run_saem(
                         let all = deltas.iter().flatten().all(|d| d.is_finite());
                         if all && group.keeps_predictions {
                             let e: Vec<usize> = group.members.iter().map(|m| m.eta_idx).collect();
-                            hmc.unchanged(&group.theta_idx, &e, &log_theta, &state.etas);
+                            hmc.unchanged(
+                                Signer::Group,
+                                &group.theta_idx,
+                                &e,
+                                &log_theta,
+                                &state.etas,
+                            );
                         }
                     }
                 }
                 hmc.put_modes(extra_eta_draws.pop());
+                audit(&state, None, &mut hmc, &log_theta);
                 // Each pinned mu-ref dim avoids 2 obs_nll_sum calls per NLopt
                 // gradient request, capped at `mstep_maxiter` requests. FIXed
                 // thetas are not pinned by the closed form (NLopt sees them as
@@ -7315,6 +7402,7 @@ pub fn run_saem(
                                 (&mut log_theta, &log_sigma),
                                 (&mut temp_theta_lower, &mut temp_theta_upper),
                             );
+                            audit(&state, None, &mut hmc, &log_theta);
                         }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,
@@ -7507,6 +7595,7 @@ pub fn run_saem(
                                 (&mut log_theta, &log_sigma),
                                 (&mut temp_theta_lower, &mut temp_theta_upper),
                             );
+                            audit(&state, None, &mut hmc, &log_theta);
                         }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,

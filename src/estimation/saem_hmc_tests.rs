@@ -656,6 +656,38 @@ fn a_group_read_elsewhere_keeps_no_solve() {
     }
 }
 
+/// A reader that the static reading does not know: what it found is taken out of the model. The
+/// first step that signs is checked against new solves, and the fit then uses none across an
+/// M-step (a test build checks every one it uses). For a mu shift and for a covariate group.
+#[test]
+fn an_unknown_reader_is_found_at_the_first_signed_step() {
+    use ferx_model::internal::CovariateMuRefFields;
+    let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let subjects = || population.subjects.clone();
+    let mut shift = parse_model_string(&MODEL.replace("exp(ETA_V)", "exp(ETA_V + 0.5 * ETA_CL)"))
+        .expect("parses");
+    assert_eq!(shift.indiv_param_partials.exclusive_etas(), [1]);
+    let known = fit_hmc(&shift, subjects(), &["WT"]);
+    *shift.indiv_param_partials.exclusive_etas_mut() = vec![0, 1];
+    let found = fit_hmc(&shift, subjects(), &["WT"]);
+    for (a, b) in known.theta.iter().zip(&found.theta) {
+        assert!((a / b - 1.0).abs() < 1e-6, "{:?}, {:?}", known.theta, found.theta);
+    }
+    let text = MODEL
+        .replace("  omega ETA_CL", "  theta TH_WT(0.55, 0.05, 2.0)\n  omega ETA_CL")
+        .replace("TVCL * exp", "TVCL * (WT/70)^TH_WT * exp")
+        .replace("exp(ETA_V)", "exp(ETA_V)\n  ALAG1 = 0.5 * TH_WT")
+        .replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
+             [scaling]\n  obs_scale = V",
+        );
+    let mut group = parse_model_string(&text).expect("parses");
+    assert!(group.covariate_mu_refs[0].moves_predictions());
+    *group.covariate_mu_refs[0].moves_predictions_mut() = false;
+    fit_hmc(&group, subjects(), &["WT"]);
+}
+
 /// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
 /// two η, and jointly over an η and two occasions' κ.
 #[test]
