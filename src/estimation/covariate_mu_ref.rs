@@ -104,6 +104,53 @@ pub(crate) struct GroupMember<'m> {
     pub eta_idx: usize,
     pub transform: MuTransform,
     spec: &'m CovariateMuRef,
+    design: Option<Design>,
+}
+
+/// A member's mu over the population where it is `c_i + Σ_j x_ij f_j(θ)`, `f_j` a θ or its
+/// logarithm ([`TypicalProgram::log_linear`](crate::parser::model_parser::TypicalProgram)): the
+/// covariates fix the row of each subject for the whole fit, and a mu at any θ is a few products
+/// instead of powers and a logarithm.
+struct Design {
+    /// Each column's θ, and whether it is its logarithm.
+    columns: Vec<(usize, bool)>,
+    /// Per subject `c_i`, then its `x_i`.
+    rows: Vec<f64>,
+}
+
+impl Design {
+    fn of(spec: &CovariateMuRef, n_theta: usize, population: &Population) -> Option<Self> {
+        let log = spec.transform == MuTransform::Log;
+        let forms: Vec<_> = population
+            .subjects
+            .iter()
+            .map(|s| spec.typical().log_linear(n_theta, &s.covariates, log))
+            .collect::<Option<_>>()?;
+        let columns: Vec<(usize, bool)> = (0..n_theta)
+            .flat_map(|t| [(t, true), (t, false)])
+            .filter(|&(t, log)| forms.iter().any(|f| if log { &f.log } else { &f.lin }[t] != 0.0))
+            .collect();
+        let rows = forms.iter().flat_map(|f| {
+            let x = columns.iter().map(|&(t, log)| if log { f.log[t] } else { f.lin[t] });
+            std::iter::once(f.c).chain(x)
+        });
+        Some(Self { rows: rows.collect(), columns })
+    }
+
+    /// Every subject's mu; `None` where a θ has no logarithm (a product of two negative ones may
+    /// still have).
+    fn mus(&self, theta: &[f64]) -> Option<Vec<f64>> {
+        let f: Vec<f64> = self
+            .columns
+            .iter()
+            .map(|&(t, log)| match (log, theta[t]) {
+                (true, v) => (v > 0.0).then(|| v.pln()),
+                (false, v) => Some(v),
+            })
+            .collect::<Option<_>>()?;
+        let mu = |r: &[f64]| r[0] + r[1..].iter().zip(&f).map(|(x, f)| x * f).sum::<f64>();
+        Some(self.rows.chunks_exact(1 + f.len()).map(mu).collect())
+    }
 }
 
 impl GroupMember<'_> {
@@ -155,7 +202,18 @@ impl GroupMember<'_> {
 
     /// [`Self::mu`] over the population.
     pub fn mus(&self, theta: &[f64], population: &Population) -> Vec<f64> {
-        population.subjects.iter().map(|s| self.mu(theta, s)).collect()
+        self.design
+            .as_ref()
+            .and_then(|d| d.mus(theta))
+            .unwrap_or_else(|| population.subjects.iter().map(|s| self.mu(theta, s)).collect())
+    }
+
+    /// [`Self::mus`], over [`Self::snapshots`] where there is no design.
+    fn mus_at(&self, theta: &[f64], snapshots: &[CovariateSnapshot<'_>]) -> Vec<f64> {
+        self.design
+            .as_ref()
+            .and_then(|d| d.mus(theta))
+            .unwrap_or_else(|| snapshots.iter().map(|s| self.mu_snapshot(theta, s)).collect())
     }
 }
 
@@ -598,6 +656,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                     eta_idx: m.eta_idx,
                     transform: m.spec.transform,
                     spec: m.spec,
+                    design: Design::of(m.spec, model.theta_names.len(), population),
                 })
                 .collect(),
             theta_idx,
@@ -935,25 +994,23 @@ impl CovariateMuGroup<'_> {
         let snaps: Vec<Vec<CovariateSnapshot<'_>>> =
             self.members.iter().zip(&names).map(|(m, n)| m.snapshots(n, population)).collect();
         let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
+            let mus: Vec<Vec<f64>> =
+                self.members.iter().zip(&snaps).map(|(m, s)| m.mus_at(theta, s)).collect();
+            if mus.iter().flatten().any(|m| !m.is_finite()) {
+                return None;
+            }
             let mut r = Vec::with_capacity(population.subjects.len() * q);
             let mut ss = 0.0;
-            for i in 0..population.subjects.len() {
-                let mut e = DVector::<f64>::zeros(q);
-                for (l, v) in input.etas[i].iter().take(q).enumerate() {
-                    e[l] = *v;
+            let mut e = vec![0.0; q];
+            for (i, eta) in input.etas.iter().enumerate() {
+                e.copy_from_slice(&eta[..q]);
+                for (m, member) in self.members.iter().enumerate().filter(|m| m.1.eta_idx < q) {
+                    e[member.eta_idx] += mu_old[m][i] - mus[m][i];
                 }
-                for (m, member) in self.members.iter().enumerate() {
-                    let mu = member.mu_snapshot(theta, &snaps[m][i]);
-                    if !mu.is_finite() {
-                        return None;
-                    }
-                    if member.eta_idx < q {
-                        e[member.eta_idx] += mu_old[m][i] - mu;
-                    }
-                }
-                for v in (&lt * e).iter() {
+                for row in 0..q {
+                    let v: f64 = (row..q).map(|c| lt[(row, c)] * e[c]).sum();
                     ss += v * v;
-                    r.push(*v);
+                    r.push(v);
                 }
             }
             Some((r, ss))
@@ -1114,16 +1171,14 @@ fn solve_exact_single(
     let names = member.spec.typical().covariate_names();
     let snaps = member.snapshots(&names, population);
     let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
-        let mut r = Vec::with_capacity(n);
+        let mut r = member.mus_at(theta, &snaps);
         let mut ss = 0.0;
-        for i in 0..n {
-            let m = member.mu_snapshot(theta, &snaps[i]);
+        for (m, t) in r.iter_mut().zip(&target) {
             if !m.is_finite() {
                 return None;
             }
-            let ri = target[i] - m;
-            ss += ri * ri;
-            r.push(ri);
+            *m = t - *m;
+            ss += *m * *m;
         }
         Some((r, ss))
     };
