@@ -6351,7 +6351,6 @@ impl Solve {
     }
 
     /// The value of the non-Gaussian records' term.
-    #[cfg(test)]
     pub(crate) fn events(&self) -> Option<f64> {
         self.events.as_ref().map(|e| e.0)
     }

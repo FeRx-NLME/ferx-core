@@ -232,12 +232,7 @@ impl<'a> Target<'a> {
         // In a test build every fit checks every solve it uses again.
         #[cfg(test)]
         if let Some(kept) = &kept {
-            let new = self.pass(z, Keep::Value, None).expect("a solve");
-            let all = |s: &Solve| s.preds().into_iter().chain(s.events()).collect::<Vec<_>>();
-            for (a, b) in all(kept).into_iter().zip(all(&new)) {
-                let near = (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
-                assert!(near, "a kept solve is not the one at the chain's state: {a}, {b}");
-            }
+            assert!(self.holds(z, kept), "a kept solve is not the one at the chain's state");
         }
         let magnitude = self.model.has_custom_ruv_magnitude();
         let at_sigma = |s: &Solve| !magnitude && s.weighed.as_deref() == Some(self.sigma);
@@ -252,6 +247,14 @@ impl<'a> Target<'a> {
         gradient.iter_mut().zip(&solve.d_z).for_each(|(g, d)| *g += d);
         let nll = solve.data? + prior;
         gradient.iter().all(|v| v.is_finite()).then_some(Eval { nll, gradient, solve })
+    }
+
+    /// Whether `kept` has the predictions of a new solve at `z`.
+    pub(crate) fn holds(&self, z: &[f64], kept: &Solve) -> bool {
+        let all = |s: &Solve| s.preds().into_iter().chain(s.events()).collect::<Vec<_>>();
+        let near = |(a, b): (f64, f64)| (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
+        self.pass(z, Keep::Value, None)
+            .is_some_and(|new| all(kept).into_iter().zip(all(&new)).all(near))
     }
 
     /// The value at `z`, its solve kept for [`Self::nll_gradient`]. Without one where the engine
