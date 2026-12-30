@@ -1401,7 +1401,7 @@ Validation: `examples/correlated_residual_combined.ferx` and
 `nonmem_anchor/correlated_residual_combined.ctl` run the same fixed-parameter
 one-compartment IV model with `$SIGMA BLOCK(2) FIX`. On
 `data/correlated_residual_combined.csv`, NONMEM 7.5.1 (`METHOD=1 MAXEVAL=0`)
-reports OFV 18.715849 and ferx FOCE reports OFV 18.727365 (difference 0.0115).
+reports OFV 18.715849, and ferx FOCE reports the same 18.715849.
 Adding `INTER` to that control file (`METHOD=1 INTER MAXEVAL=0`) reports OFV
 18.722087, and ferx `method = focei` reports OFV 18.722087 — agreement to
 better than 1e-5, since the FOCEI Laplace marginal evaluates `R` at the
@@ -1410,12 +1410,12 @@ linearization point to disagree on).
 
 The SAEM path reuses the same dense residual-covariance likelihood
 (`dense_residual_data_term`) for its E-step Metropolis acceptance and its
-theta/sigma M-step objective. Its reported OFV (the FOCE-approximation
-`2·pop_nll` used for AIC/BIC comparability) now follows the `interaction` flag
+theta/sigma M-step objective. With `saem_ofv = focei`, its reported OFV (the
+FOCE-approximation `2·pop_nll`) follows the `interaction` flag
 exactly like FOCE/FOCEI: with interaction on (the default) it reports the dense
 **interaction** marginal — ferx SAEM OFV 18.7221, matching ferx FOCEI and NONMEM
 `METHOD=1 INTER` — and with `interaction = false` it reports the non-interaction
-marginal (18.7274, matching ferx FOCE). Previously SAEM always fell back to the
+marginal (18.7158, matching ferx FOCE). Previously SAEM always fell back to the
 non-interaction marginal for correlated models regardless of the flag; the
 correlation itself was, and is, carried in both cases. As a marginal-likelihood
 sanity check, NONMEM's importance-sampling −2LL at these reference parameters

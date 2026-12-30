@@ -116,6 +116,17 @@ names the line.
   overlap, and `simulate()` takes one record per subject and `CMT`. The hazard was counted once
   for every record before. A `TENTRY` after a reset that restarts `TIME` is now read in its own
   period (#3797).
+- **FOCE fits without interaction (`method = foce`), with proportional or combined error:**
+  individual estimates now use the residual variance at f(η = 0), as NONMEM `METHOD=1` without
+  `INTER` does. The OFV, estimates and standard errors change (#1722).
+- **The OFV of a SAEM fit** is now NONMEM's `SAEMOBJ`. It is not comparable with earlier
+  versions and has no AIC or BIC. `saem_ofv = focei` restores the old value (#2973).
+- **Every `[diffusion]` (SDE) fit:** the filter now corrects its state with each observation, so
+  the OFV and estimates change (#1285).
+- **Fits that use BOBYQA,** also where `optimizer = auto` picks it, no longer stop early. They can
+  reach a lower OFV and take more evaluations (#1782).
+- **Linear `[odes]` models** are solved exactly by default, so the OFV shifts slightly.
+  `ode_method = rk45` restores integration (#852).
 
 A model search started with another ferx version cannot be resumed: run it again without
 `--resume` (#3768).
