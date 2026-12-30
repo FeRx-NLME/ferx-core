@@ -247,6 +247,17 @@ fn a_check_of_a_synthetic_design_reports_what_its_run_refuses() {
         let found = check(&split(dir.path(), text, "simulation"), data);
         assert!(found.is_empty(), "{found:?}");
     }
+    // A policy runs on a dataset, so its spec has no design to check.
+    let policy =
+        "\n[adaptive_dosing]\n  observe = central / V\n  at = [24]\n  start_dose = 500\n  \
+                  route = bolus(cmt=1)\n  dose_bounds = [250, 4000]\n  \
+                  when signal < 10 : increase 25%\n";
+    let ode = several.replace("pk one_cpt_iv(cl=CL, v=V)", "ode(states=[central])").replace(
+        "[error_model]",
+        "[odes]\n  d/dt(central) = -(CL / V) * central\n\n[scaling]\n  y = central / V\n\n[error_model]",
+    );
+    let found = check(&split(dir.path(), &format!("{ode}{policy}"), "simulation"), None);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// The resolved spec of a model with `[priors] from_fit` names the bundle in full, so it loads
