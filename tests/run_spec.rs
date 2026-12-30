@@ -163,8 +163,73 @@ fn a_synthetic_design_runs_the_same_when_split() {
     let note = |fit: &ferx_core::FitResult| fit.warnings.join("|").contains("is used instead of");
     assert!(note(&coarse_fit) && !note(&fine_fit), "{:?}", coarse_fit.warnings);
 
+    // Also a setting the model leaves at its default, from a spec and from one file: the fit is
+    // the model's own on the simulated data.
+    let default = ode.replace("  ode_method = rk45\n  ode_reltol = 1e-10", "");
+    let stated = default
+        .replace("  seed ", "  ode_method = rk45\n  ode_reltol = 1e-1\n  ode_abstol = 10\n  seed ");
+    let one = dir.path().join("coarse.ferx");
+    std::fs::write(&one, &stated).unwrap();
+    for path in [split(dir.path(), &stated, "simulation"), one] {
+        let (fit, population) = run_model_simulate(path.to_str().unwrap()).unwrap();
+        let own = |text: &str| {
+            let parsed = ferx_core::parser::model_parser::parse_full_model(text).unwrap();
+            let model = &parsed.model;
+            let start = &model.default_params;
+            ferx_core::fit(model, &population, start, &parsed.fit_options).unwrap().ofv
+        };
+        assert_eq!(fit.ofv.to_bits(), own(&default).to_bits(), "{}", path.display());
+        let solver = "  maxiter = 0\n  ode_method = rk45\n  ode_reltol = 1e-1\n  ode_abstol = 10";
+        assert_ne!(fit.ofv, own(&default.replace("  maxiter = 0", solver)), "the settings matter");
+    }
+
+    // A policy is never left out in silence: a run spec has no other use for it.
+    let policy = "\n[adaptive_dosing]\n  observe = CENT / V\n  at = [24]\n  start_dose = 500\n  \
+                  route = bolus(cmt=1)\n  dose_bounds = [250, 4000]\n  \
+                  when signal < 10 : increase 25%\n";
+    let with_policy = format!("{default}{policy}");
+    let path = split(dir.path(), &with_policy, "simulation");
+    let err = run_model_simulate(path.to_str().unwrap()).err().expect("a policy");
+    assert_eq!(err.code(), Some("E_RUN_SPEC"), "{err}");
+    assert!(err.to_string().contains("run it as an adaptive simulation"), "{err}");
+    let one = dir.path().join("policy.ferx");
+    std::fs::write(&one, with_policy).unwrap();
+    let (fit, _) = run_model_simulate(one.to_str().unwrap()).unwrap();
+    let note =
+        |fit: &ferx_core::FitResult| fit.warnings.join("|").contains("policy is not applied");
+    assert!(note(&fit) && !note(&fine_fit), "{:?}", fit.warnings);
+
     let several = SIMULATED.replace("  seed ", "  n_sim = 2\n  seed ");
     let err = run_model_simulate(split(dir.path(), &several, "simulation").to_str().unwrap());
     let err = err.err().expect("several datasets").to_string();
     assert!(err.contains("`n_sim` above 1"), "{err}");
+}
+
+/// The resolved spec of a model with `[priors] from_fit` names the bundle in full, so it loads
+/// from any directory (#948).
+#[test]
+fn a_relative_prior_bundle_is_written_in_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = SIMULATED.split("[simulation]").next().unwrap();
+    let one = dir.path().join("parent.ferx");
+    std::fs::write(&one, SIMULATED).unwrap();
+    let (mut fit, population) = run_model_simulate(one.to_str().unwrap()).unwrap();
+    // An import refuses an estimate without a standard error.
+    fit.se_theta = Some(fit.theta.iter().map(|t| 0.01 * t).collect());
+    fit.se_omega = Some(vec![1e-3; 1]);
+    fit.se_sigma = Some(vec![1e-3; 1]);
+    let bundle = dir.path().join("parent.fitrx");
+    ferx_core::io::fitrx::save_fit(&fit, &population, source, &bundle, Default::default()).unwrap();
+
+    let child = dir.path().join("child.ferx");
+    let priors = "[priors]\n  from_fit = \"parent.fitrx\"\n";
+    std::fs::write(&child, format!("{SIMULATED}\n{priors}")).unwrap();
+    let mut spec = RunSpec::load(&child).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!spec.parsed.model.priors.is_empty());
+    let run = spec.resolve_static(&RunArguments::default()).unwrap();
+    std::fs::create_dir(dir.path().join("elsewhere")).unwrap();
+    let again = dir.path().join("elsewhere/again.ferx");
+    std::fs::write(&again, run.record.resolved_text.unwrap()).unwrap();
+    let again = RunSpec::load(&again).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(again.parsed.model.priors.len(), spec.parsed.model.priors.len());
 }

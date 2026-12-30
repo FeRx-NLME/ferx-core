@@ -130,7 +130,9 @@ design. The solver settings of the block apply to the simulation, and the fit th
 runs at the model's `[fit_options]`. It simulates one dataset, so `n_sim` above 1 is
 refused.
 
-`ferx check run.ferxsim` reports every refusal a run would raise before it simulates. Add
+`ferx check run.ferxsim` reports every refusal a run on a dataset would raise before it
+simulates. It does not check the synthetic design of a `[simulation]` block, such as missing
+`times`: the run does. Add
 `--data` to check against another dataset; without any dataset, the checks that need the
 subjects are left out. The checks of a fit belong to the model file:
 run `ferx check` on that.
@@ -148,7 +150,7 @@ and line:
 | another block of a model file, or an unknown block | the message says which it is |
 | a block written twice, or a line before the first block | write each block once |
 | an adaptive run with no `[adaptive_dosing]` block in either file | add the policy |
-| a static run of a spec that has a policy | run it as an adaptive simulation |
+| a static run of a spec that has a policy, `run_model_simulate` included | run it as an adaptive simulation |
 
 A model file that cannot be read is `E_MODEL_READ`. An error inside a block of the spec has
 the code it has in a model file, with the spec's path and line.
@@ -178,4 +180,4 @@ had to write to, it is a complete model file instead: save it as `.ferx`.
 
 It is absent when no file can state the run: at supplied individual values, under parameter
 uncertainty, at other parameters than the model file's, or with a value the block syntax cannot
-hold, such as a path with a `#`. The warnings of a run from a run spec name the last case.
+hold, such as a path with a `#` or one that ends in a quote. The warnings of a run from a run spec name the last case.

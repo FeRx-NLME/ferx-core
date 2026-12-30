@@ -239,6 +239,15 @@ fn each_refusal_names_the_spec_its_line_and_its_cause() {
             &["[adaptive_dosing]", "start_dose"],
             &["m.ferx"],
         ),
+        // The message has the word "at", which is also a key, on line 5.
+        (
+            MODEL,
+            format!("{head}{POLICY}  reference = other\n"),
+            "E_PARSE",
+            Some(10),
+            &["reference must be `fixed`", "at every due point"],
+            &["m.ferx"],
+        ),
         (
             MODEL,
             format!("{head}[data_selection]\n  ignore = WT ~~ 3\n"),
@@ -298,9 +307,74 @@ fn a_valid_spec_loads_and_checks_clean() {
     assert_eq!(spec.model_hash, sha256_bytes(MODEL.as_bytes()));
     assert_eq!(spec.parsed.block_lines["adaptive_dosing"], 5, "the spec's line");
     assert_eq!(spec.parsed.block_lines["odes"], 17, "the model's line");
-    let report = validate_model_file(spec.path.to_str().unwrap(), None);
-    let errors: Vec<_> = report.diagnostics.iter().filter(|d| d.is_error()).collect();
-    assert!(errors.is_empty(), "{errors:?}");
+    let codes = |blocks: &str| -> Vec<String> {
+        let path = files.spec(&format!("{HEAD}{blocks}"));
+        let report = validate_model_file(path.to_str().unwrap(), None);
+        report.diagnostics.into_iter().map(|d| d.code).collect()
+    };
+    // The policy gives the doses, so a dataset without any is no finding; a static run on it is.
+    assert_eq!(codes(POLICY), Vec::<String>::new());
+    assert_eq!(codes("[simulation]\n  seed = 1\n"), ["W_NO_DOSES"]);
+}
+
+/// A fault in the model file is reported as that file's, by a run and by `ferx check`.
+#[test]
+fn a_fault_of_the_model_file_names_that_file() {
+    let files = Files::new(&MODEL.replace("[scaling]", "[scalling]"));
+    let path = files.spec(&format!("{HEAD}{POLICY}"));
+    let err = RunSpec::load(&path).err().unwrap();
+    assert_eq!(err.code(), Some("E_UNKNOWN_BLOCK"), "{err}");
+    let report = validate_model_file(path.to_str().unwrap(), None);
+    for message in [err.to_string(), report.diagnostics[0].message.clone()] {
+        assert_eq!(message.matches("m.ferx").count(), 1, "{message}");
+        assert!(message.contains("[scalling]"), "{message}");
+    }
+}
+
+/// Each `resolve_*` starts from the files, whatever an earlier one was given.
+#[test]
+fn resolving_again_starts_from_the_files() {
+    let own =
+        "\n[data]\n  path = ../runs/d.csv\n  WT = KG\n[data_selection]\n  ignore = TIME == 12\n";
+    let files = Files::new(&format!("{MODEL}{own}"));
+    let mut other = RunArguments::default();
+    other.data = Some(files.write("one.csv", DATA).display().to_string());
+    let mut same = RunArguments::default();
+    same.data = Some(files.0.path().join("runs/d.csv").display().to_string());
+    let none = RunArguments::default();
+    let path = files.spec(&format!("[model]\n  path = ../models/m.ferx\n{POLICY}"));
+    let mut spec = RunSpec::load(path).unwrap();
+    for (args, rules, rows) in
+        [(&none, 1, 0), (&other, 0, 1), (&same, 1, 0), (&other, 0, 1), (&none, 1, 0)]
+    {
+        let run = spec.resolve_adaptive(args).unwrap();
+        let reader = ReaderSettings::from_parsed(&spec.parsed);
+        assert_eq!((reader.column_map.len(), reader.ignore_exprs.len()), (rules, rules));
+        assert_eq!(overrides(&run).len(), rows);
+        assert!(run.data.is_some());
+    }
+}
+
+/// A `[data]` block of the spec that names no dataset still replaces the model's, and says so
+/// unless an argument names one.
+#[test]
+fn a_data_block_without_a_path_is_reported() {
+    let files = Files::new(&format!("{MODEL}\n[data]\n  path = ../runs/d.csv\n"));
+    let path =
+        files.spec(&format!("[model]\n  path = ../models/m.ferx\n[data]\n  WT = KG\n{POLICY}"));
+    let mut args = RunArguments::default();
+    let run = RunSpec::load(&path).unwrap().resolve_adaptive(&args).unwrap();
+    assert_eq!(run.data, None);
+    assert!(run.warnings.join("|").contains("the run has no dataset"), "{:?}", run.warnings);
+    args.data = Some(files.write("one.csv", DATA).display().to_string());
+    let run = RunSpec::load(&path).unwrap().resolve_adaptive(&args).unwrap();
+    assert!(!run.warnings.join("|").contains("no dataset"), "{:?}", run.warnings);
+    // Without a dataset in the model file nothing is replaced.
+    let files = Files::new(MODEL);
+    let path =
+        files.spec(&format!("[model]\n  path = ../models/m.ferx\n[data]\n  WT = KG\n{POLICY}"));
+    let run = RunSpec::load(path).unwrap().resolve_adaptive(&RunArguments::default()).unwrap();
+    assert!(!run.warnings.join("|").contains("no dataset"), "{:?}", run.warnings);
 }
 
 /// The spec's `[data]` renames and `[data_selection]` reach the data read.
@@ -453,6 +527,16 @@ fn a_check_reports_the_refusals_of_a_run() {
         let errors: Vec<_> = report.diagnostics.iter().filter(|d| d.is_error()).collect();
         assert_eq!(errors.len(), want, "{errors:?}");
     }
+
+    // A static run: the checks of its data.
+    let covariate = MODEL.replace("V  = TVV", "V  = TVV * AGE");
+    let covariate = covariate.replace("  WT continuous", "  WT continuous\n  AGE continuous");
+    let static_run = Files::new(&covariate);
+    let path = static_run.spec(HEAD);
+    let report = validate_model_file(path.to_str().unwrap(), None);
+    let codes: Vec<_> =
+        report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["E_MISSING_COVARIATE"]);
 
     // A note of the run is a warning of the check.
     let path = files.spec(&format!("{HEAD}{POLICY}[simulation]\n  times = [1]\n"));
@@ -620,7 +704,36 @@ fn a_solver_setting_beside_a_fits_etas_is_refused() {
         assert!(err.to_string().contains(&format!("`{key}` cannot be used here")), "{err}");
         run_with(&format!("  {line}\n"), false).unwrap();
     }
-    run_with("  seed = 3\n", true).unwrap();
+    // Without one it runs, and no file can state it.
+    for from_fit in [true, false] {
+        let result = run_with("  seed = 3\n", from_fit).unwrap();
+        assert_eq!(result.manifest.run.unwrap().resolved_text, None);
+    }
+}
+
+/// The same for parameter draws from a fit.
+#[test]
+fn a_solver_setting_beside_a_fits_draws_is_refused() {
+    let files = Files::new(MODEL);
+    let run_with = |options: &str| {
+        let mut spec = load(&files, &format!("{POLICY}[simulation]\n{options}"));
+        let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
+        assert!(run.record.resolved_text.is_some());
+        run.apply_solver(&mut spec.parsed.model, &spec.parsed.fit_options).unwrap();
+        let data = run.data.as_ref().unwrap();
+        let population = crate::read_nonmem_csv(Path::new(data), None, None).unwrap();
+        let model = &spec.parsed.model;
+        let fit = crate::api::simulate_with_uncertainty_tests::synthetic_fit(&model.default_params);
+        let draws =
+            crate::UncertaintySpec { method: crate::UncertaintyMethod::Asymptotic, n_draws: 2 };
+        let inputs = AdaptiveInputs::new(&model.default_params).with_uncertainty(&fit, draws);
+        let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
+        simulate_adaptive_run(&run, model, &population, &inputs, policy)
+    };
+    let err = run_with("  ode_reltol = 3e-9\n").unwrap_err();
+    assert!(err.to_string().contains("`ode_reltol` cannot be used here"), "{err}");
+    let result = run_with("  seed = 3\n").unwrap();
+    assert_eq!(result.manifest.run.unwrap().resolved_text, None);
 }
 
 /// Only a setting the run states is marked as set. `ode_abstol` left to its default stays
@@ -763,6 +876,10 @@ fn the_resolved_text_repeats_the_run_without_arguments() {
         let text = result.manifest.run.as_ref().unwrap().resolved_text.clone().unwrap();
         let is_spec = text.contains("[model]");
         assert_eq!(is_spec, matches!(case, "spec" | "data in the model"), "{case}");
+        // The policy's defaults are written out: a later default does not change the rerun.
+        for line in ["with_assay_error = false", "confirm = 1"] {
+            assert!(text.contains(line), "{case}: no `{line}` in\n{text}");
+        }
         let ext = if is_spec { "ferxsim" } else { "ferx" };
         let again = RunSpec::load(files.write(&format!("elsewhere/r.{ext}"), &text));
         let (second, rerun) = run(again.unwrap(), &RunArguments::default());
@@ -891,7 +1008,14 @@ fn a_run_that_cannot_be_written_still_runs() {
     let mut labels = RunArguments::default();
     labels.reference = Some(AdaptiveReference::default());
     labels.reference.as_mut().unwrap().arm_labels = Some(("a \"b\"".into(), "c".into()));
-    for (args, why) in [(&data, "comment marker"), (&labels, "holds a quote")] {
+    // `d.csv` exists, and is what the path would read back as.
+    let mut quoted = RunArguments::default();
+    quoted.data = Some(files.write("runs/d.csv'", DATA).display().to_string());
+    for (args, why) in [
+        (&data, "comment marker"),
+        (&labels, "holds a quote"),
+        (&quoted, "ends in a quote or a space"),
+    ] {
         let (run, result) = run(load(&files, POLICY), args);
         assert_eq!(run.record.resolved_text, None);
         let warnings = result.warnings.join("|");

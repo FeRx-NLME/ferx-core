@@ -500,8 +500,9 @@ pub fn run_model_simulate_with_overrides(
     use std::collections::HashMap;
 
     // One read of the model file (#1752), as in `prepare_run_with_inits`.
-    let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } =
-        super::RunSpec::load(model_path)?;
+    let spec = super::RunSpec::load(model_path)?;
+    let unused_policy = spec.unused_policy()?;
+    let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } = spec;
     let model_path = &*model_path.to_string_lossy();
     let sim_spec =
         parsed.simulation.clone().ok_or_else(crate::entry_refusals::simulation_block_missing)?;
@@ -766,7 +767,8 @@ pub fn run_model_simulate_with_overrides(
 
     // Simulate
     eprintln!("Simulating {} subjects (seed={seed})...", sim_spec.n_subjects);
-    // The simulation's only: the fit below arms the solver of its own options (#1212).
+    // The simulation's only: the model gets its own back before the fit below, which reads a
+    // setting of its options that is at the default as "keep the model's" (#1212).
     let sim_solver = super::run_spec::solver_options(&sim_spec.run, &parsed.fit_options)?;
     parsed.model.sync_ode_solver_opts(&sim_solver);
     // Pass the administrative `horizon` through so TTE causes censor at the
@@ -801,7 +803,9 @@ pub fn run_model_simulate_with_overrides(
                 None => EngineError::uncoded(text),
             }
         })?;
+    parsed.model.sync_ode_solver_opts(&parsed.fit_options);
     sim_warnings.extend(super::run_spec::solver_conflicts(&sim_spec.run, &parsed.fit_options));
+    sim_warnings.extend(unused_policy);
 
     // Group the simulation results by subject id once (they are emitted in
     // subject order, but a map keeps the write-back independent of that), then

@@ -9523,7 +9523,10 @@ fn validate_run_spec(
         });
         let bound = read.and_then(|(mut population, _)| {
             for w in reported_reader_warnings(&parsed.model, &parsed.fit_options, &population) {
-                diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
+                // The policy gives the doses (#1645), as `non_fit_diagnostics` has it.
+                if parsed.adaptive_dosing.is_none() || !w.starts_with("W_NO_DOSES") {
+                    diags.push(Diagnostic::warning(reader_warning_code(&w), w.clone()));
+                }
             }
             bind_for_check(parsed, &spec.text, &mut population)?;
             Ok(population)

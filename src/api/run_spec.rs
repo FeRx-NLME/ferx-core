@@ -57,6 +57,10 @@ pub struct RunSpec {
     pub text: String,
     /// The run-spec file's own text and hash; `None` when a model file was loaded.
     spec: Option<(String, String)>,
+    /// The dataset the files name.
+    stated_data: Option<String>,
+    /// The model's dataset blocks that `parsed` was read without.
+    without: &'static [&'static str],
     /// The rules of the model's dataset blocks the run does not use, for its warnings.
     left_out: Vec<String>,
 }
@@ -257,10 +261,16 @@ fn locate_in_spec(spec: &str, message: &str) -> (Option<String>, Option<usize>) 
     let line = body
         .iter()
         .find(|(_, code)| message.contains(code))
+        // The key mentioned first: a later word can be a key by chance, such as `at`.
         .or_else(|| {
-            body.iter().find(|(_, code)| {
-                code.split_once('=').is_some_and(|(key, _)| words.contains(&key.trim()))
-            })
+            let mention = |code: &str| {
+                let (key, _) = code.split_once('=')?;
+                words.iter().position(|word| *word == key.trim())
+            };
+            body.iter()
+                .filter_map(|line| Some((mention(line.1)?, line)))
+                .min_by_key(|(at, _)| *at)
+                .map(|(_, line)| line)
         })
         .map_or(header, |(line, _)| *line);
     (Some(name), Some(line))
@@ -291,6 +301,7 @@ impl RunSpec {
         if !is_spec {
             let source = ModelSource::from_bytes(path, bytes, None, "").map_err(model_refusal)?;
             return Ok(Self {
+                stated_data: source.parsed.data_path.clone(),
                 path: path.to_path_buf(),
                 model_path: source.path,
                 model_text: source.text.clone(),
@@ -298,6 +309,7 @@ impl RunSpec {
                 parsed: source.parsed,
                 text: source.text,
                 spec: None,
+                without: &[],
                 left_out: Vec::new(),
             });
         }
@@ -316,7 +328,18 @@ impl RunSpec {
                 Some(named_line),
                 Diagnostic::error("E_MODEL_READ", m).with_block(RUN_SPEC_MODEL_BLOCK),
             ),
-            e => model_refusal(e),
+            // The refusal is the model file's, and so is its line: name that file.
+            e => {
+                let e = model_refusal(e);
+                let shown = model_path.display().to_string();
+                match e.diagnostic().cloned() {
+                    Some(mut d) if !d.message.contains(&shown) => {
+                        d.message = format!("in the model file {shown}: {}", d.message);
+                        EngineError::from_diagnostic(d)
+                    }
+                    _ => e,
+                }
+            }
         })?;
 
         let spec_headers = headers(&blocks);
@@ -343,22 +366,29 @@ impl RunSpec {
             parsed: model.parsed,
             text: String::new(),
             spec: Some((spec_text, hash)),
+            stated_data: None,
+            without: &[],
             left_out: Vec::new(),
         };
-        // The spec's dataset brings its own selection; a selection alone replaces the model's.
-        let has = |block: &str| spec_headers.iter().any(|(n, ..)| n == block);
-        run.merge(match (has("data"), has("data_selection")) {
-            (true, _) => &DATASET_BLOCKS,
-            (false, true) => &["data_selection"],
-            (false, false) => &[],
-        })?;
+        run.merge(run.replaced_blocks())?;
+        run.stated_data = run.parsed.data_path.clone();
         Ok(run)
+    }
+
+    /// The model's dataset blocks the spec's own replace: its dataset brings its own
+    /// selection, a selection alone replaces the model's.
+    fn replaced_blocks(&self) -> &'static [&'static str] {
+        match (self.spec_has("data"), self.spec_has("data_selection")) {
+            (true, _) => &DATASET_BLOCKS,
+            (false, true) => &DATASET_BLOCKS[1..],
+            (false, false) => &[],
+        }
     }
 
     /// Parse the model without its `leave_out` blocks, followed by the spec's blocks, as one
     /// text: the split run is the run of one file. The model parsed alone, so what fails here
     /// is the spec's.
-    fn merge(&mut self, leave_out: &[&str]) -> Result<(), EngineError> {
+    fn merge(&mut self, leave_out: &'static [&'static str]) -> Result<(), EngineError> {
         let Some((spec_text, _)) = &self.spec else { return Ok(()) };
         let path = self.path.as_path();
         let (_, _, blocks) = read_structure(path, spec_text)?;
@@ -385,6 +415,7 @@ impl RunSpec {
         self.left_out = left_out_rules(&self.model_text, spec_text, leave_out)?;
         self.parsed = parsed;
         self.text = text;
+        self.without = leave_out;
         Ok(())
     }
 
@@ -419,24 +450,39 @@ impl RunSpec {
     /// `E_RUN_SPEC` when the run has an `[adaptive_dosing]` policy, which a static simulation
     /// would leave out in silence, or for an argument only an adaptive run reads.
     pub fn resolve_static(&mut self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
-        let refuse_run = |message: String| {
-            let d = crate::entry_refusals::run_spec_diag(None, message);
-            Err(refuse(&self.path, None, d))
-        };
-        if self.parsed.adaptive_dosing.is_some() {
-            return refuse_run(
-                "the run has an `[adaptive_dosing]` policy: run it as an adaptive simulation"
-                    .to_string(),
-            );
-        }
+        self.refuse_policy()?;
         let adaptive_only = RunOptions::ADAPTIVE_KEYS
             .into_iter()
             .find(|key| args.options.get(key).is_some())
             .or(args.reference.is_some().then_some("reference"));
         if let Some(key) = adaptive_only {
-            return refuse_run(format!("the argument `{key}` steers an adaptive run only"));
+            let message = format!("the argument `{key}` steers an adaptive run only");
+            let d = crate::entry_refusals::run_spec_diag(None, message);
+            return Err(refuse(&self.path, None, d));
         }
         self.resolve(args, None)
+    }
+
+    /// `E_RUN_SPEC` when the run has a policy, which a static simulation would leave out.
+    fn refuse_policy(&self) -> Result<(), EngineError> {
+        if self.parsed.adaptive_dosing.is_none() {
+            return Ok(());
+        }
+        let message = "the run has an `[adaptive_dosing]` policy: run it as an adaptive simulation";
+        Err(refuse(&self.path, None, crate::entry_refusals::run_spec_diag(None, message)))
+    }
+
+    /// The policy a run of the `[simulation]` design does not apply: refused in a run spec,
+    /// which has no other use for it, a note for a model file.
+    pub(super) fn unused_policy(&self) -> Result<Option<String>, EngineError> {
+        if self.spec.is_some() {
+            self.refuse_policy()?;
+        }
+        Ok(self.parsed.adaptive_dosing.is_some().then(|| {
+            "[simulation]: the simulated design gets the block's own dose; the model file's \
+             `[adaptive_dosing]` policy is not applied"
+                .to_string()
+        }))
     }
 
     fn missing_policy(&self) -> EngineError {
@@ -454,13 +500,15 @@ impl RunSpec {
     fn resolve(
         &mut self, args: &RunArguments, policy: Option<&AdaptiveDosingSpec>,
     ) -> Result<ResolvedRun, EngineError> {
-        let stated = self.parsed.data_path.clone();
+        let stated = self.stated_data.clone();
         let new_data = args
             .data
             .as_ref()
             .filter(|d| !stated.as_ref().is_some_and(|s| super::run::paths_equivalent(s, d)));
-        if new_data.is_some() && !self.spec_has("data") {
-            self.merge(&DATASET_BLOCKS)?;
+        // From the files, not from what an earlier call left in `parsed`.
+        let without = if new_data.is_some() { &DATASET_BLOCKS[..] } else { self.replaced_blocks() };
+        if self.spec.is_some() && without != self.without {
+            self.merge(without)?;
         }
 
         let shown = self.path.display().to_string();
@@ -531,6 +579,13 @@ impl RunSpec {
             warnings.extend(self.unused_design_keys()?);
             warnings.extend(self.left_out.iter().cloned());
         }
+        if data.is_none() && self.spec_has("data") && self.model_names_data()? {
+            warnings.push(
+                "the run spec's `[data]` has no `path`, and it replaces the model file's \
+                 `[data]`: the run has no dataset"
+                    .to_string(),
+            );
+        }
         // A value the block syntax cannot hold, such as a path with a `#`, does not stop the
         // run. Only the user of a run spec is told: another run never asked for the text.
         let resolved_text = self
@@ -557,6 +612,11 @@ impl RunSpec {
     /// Whether the run was loaded from a run spec that holds `block`.
     fn spec_has(&self, block: &str) -> bool {
         self.spec.as_ref().is_some_and(|(text, _)| headers(text).iter().any(|(n, ..)| n == block))
+    }
+
+    fn model_names_data(&self) -> Result<bool, EngineError> {
+        let lines = edit(&self.model_text)?.block_lines("data");
+        Ok(parse_data_block(&lines).map_err(EngineError::uncoded)?.0.is_some())
     }
 
     /// The `[simulation]` keys that describe a synthetic design, which a run on a dataset
@@ -593,9 +653,17 @@ impl RunSpec {
         let mut set = |block: &str, key: &str, value: &str| {
             out.set_option(block, key, value).map_err(|e| unwritable(&e))
         };
+        // Reading a path drops its outer quotes and spaces.
+        let absolute = |path: &str| {
+            let path = absolute(path);
+            let read = path.trim().trim_matches(|c| c == '"' || c == '\'').len();
+            (read == path.len())
+                .then_some(path)
+                .ok_or_else(|| unwritable("a path ends in a quote or a space"))
+        };
         match spec {
             Some(_) => {
-                let model = absolute(&self.model_path.to_string_lossy());
+                let model = absolute(&self.model_path.to_string_lossy())?;
                 set(RUN_SPEC_MODEL_BLOCK, "path", &model)?;
             }
             None => {
@@ -603,16 +671,16 @@ impl RunSpec {
                 if !priors.is_empty() {
                     let from = parse_priors_block(&priors).map_err(EngineError::uncoded)?;
                     let from = resolve_against(&from, self.model_path.parent());
-                    set("priors", "from_fit", &format!("\"{}\"", absolute(&from)))?;
+                    set("priors", "from_fit", &format!("\"{}\"", absolute(&from)?))?;
                 }
             }
         }
         // A run spec on the model's own data leaves the dataset to the model file: a `[data]`
         // block in the spec would leave the model's selection out.
-        let data = new_data.or(self.parsed.data_path.as_deref());
+        let data = new_data.or(self.stated_data.as_deref());
         let keep_models = spec.is_some() && new_data.is_none() && !self.spec_has("data");
         if let Some(data) = data.filter(|_| !keep_models) {
-            set("data", "path", &absolute(data))?;
+            set("data", "path", &absolute(data)?)?;
         }
         for key in RunOptions::KEYS {
             if let Some(value) = options.get(key) {
