@@ -248,7 +248,7 @@ fn saem_recovers_the_allometric_exponent() {
 /// also excludes the numerical channel's 0.040, so a fixture that silently
 /// fell back to it fails here as well as on the group-count assertion.
 ///
-/// The median of 9 seeds since #3784: TVV has sd 0.055 over 200 seeds, so one seed in 20 misses
+/// The median of 9 seeds since #3822: TVV has sd 0.055 over 200 seeds, so one seed in 20 misses
 /// its bound; the worst median of 9 consecutive ones is 0.068 off.
 #[test]
 #[cfg_attr(
@@ -881,7 +881,7 @@ const SAEM_SEEDS: std::ops::RangeInclusive<u64> = 1..=9;
 /// is `THETA_WT_V1` 0.0226 (bound 0.05) and typical V1 0.529 (bound 1.2), and it stays at
 /// least 0.167 / 1.93 clear of the pre-#1630 values (margins 0.15 / 1.5). 0.55 s a fit.
 ///
-/// 61 since the σ-only M-step runs Newton (#3784): over seeds 1..=200 the distribution is the same
+/// 61 since the σ-only M-step runs Newton (#3822): over seeds 1..=200 the distribution is the same
 /// (median `THETA_WT_V1` 0.5922 before and after, mean paired difference 0.0006 with a 95 %
 /// interval of ±0.012), but 8 of its 176 windows of 25 miss the 0.05 bound, 1..=25 among them.
 /// Of 61 none does: worst 0.027 and 0.70.
