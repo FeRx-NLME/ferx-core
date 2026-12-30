@@ -15,7 +15,7 @@ define $z = \hat z + Lx$. The posterior of $x$ is close to a unit normal, on whi
 | Part | Source |
 |---|---|
 | Leapfrog HMC with a Metropolis test | Neal 2011 (*Handbook of MCMC*, ch. 5) |
-| Mode and Gauss-Newton curvature of each subject | f-SAEM's proposal: Karimi, Lavielle and Moulines 2020, eq. 17, $J^\top J/\sigma^2+\Omega^{-1}$, here with FOCEI's term for a variance that depends on η. As an HMC metric: Neal 2011, §4.1 |
+| Mode and Gauss-Newton curvature of each subject | f-SAEM's proposal: Karimi, Lavielle and Moulines 2020, eq. 17, $J^\top J/\sigma^2+\Omega^{-1}$, here with FOCEI's term for a variance that depends on η. As an HMC metric: Neal 2011, §4.1. In SAEM, a gradient-based proposal shaped per subject by a covariance that depends on the current state and parameters, never on the chain's past: the anisotropic MALA of Allassonnière and Kuhn 2015 (*Comput. Stat. Data Anal.* 91:4–19) |
 | Start at the mode | Karimi et al. start their MALA comparison there, and use mode-centred kernels in the first 20 SAEM iterations only. The multi-start, and starting again at each renewal of the burn-in, are our choice: without the second, 1 fit in 60 of a turnover model left a chain stranded and ended 43 above the optimum |
 | Quarter turn | $n a = \pi/2$ gives $\varepsilon = 2\sin(\pi/4n)$ |
 | $n \ge 0.826\,d^{1/4}$ | The energy error is $\varepsilon^2(\lVert x'\rVert^2-\lVert x\rVert^2)/8$ and the acceptance about $2\Phi(-\sqrt d\,\varepsilon^2/8)$. The optimum 0.651 and the $d^{1/4}$ law: Beskos et al., arXiv 1001.4460, Theorem 4.1 (for large $d$) |

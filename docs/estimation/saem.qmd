@@ -1113,7 +1113,9 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 `θ ← θ + γ_θ·(θ* − θ)` during exploration, with `γ_θ` capped at the value
 you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
-with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below:
+with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below.
+Under [`saem_kernel = hmc`](#saem-hmc) neither the option nor that default
+reaches θ, only σ: a θ without an ETA moves together with the ETAs there.
 
 ```
 [fit_options]

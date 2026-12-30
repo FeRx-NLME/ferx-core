@@ -562,6 +562,16 @@ fn the_etas_of_a_shift_that_keeps_the_predictions() {
         ("each its own", MODEL.to_string(), vec![0, 1]),
         ("η shared", MODEL.replace(v, "TVV * exp(ETA_V + 0.5 * ETA_CL)"), vec![1]),
         ("θ shared", MODEL.replace(v, "TVV * TVCL * exp(ETA_V)"), vec![]),
+        (
+            "its parameter assigned again",
+            MODEL.replace(v, &format!("{v}\n  CL = CL * exp(0.5 * ETA_CL)")),
+            vec![1],
+        ),
+        (
+            "assigned again in a branch",
+            MODEL.replace(v, &format!("{v}\n  if (WT > 70) {{\n    CL = CL * exp(0.5 * ETA_CL)\n  }}")),
+            vec![1],
+        ),
         ("a dose attribute", MODEL.replace(v, &format!("{v}\n  LAGTIME = TVCL / 100")), vec![1]),
         (
             "a θ that picks a branch",
@@ -819,6 +829,27 @@ fn a_frem_fit_keeps_its_pk_variability() {
     for (d, want) in [(0, 0.083), (1, 0.041)] {
         let got = fit.omega[(d, d)];
         assert!((got / want - 1.0).abs() < 0.3, "Ω[{d}] {got}, data {want}");
+    }
+}
+
+/// `mstep_damping` does not reach the joint step of θ and η, and a fit that sets it says so.
+#[test]
+fn damping_that_does_not_reach_theta_is_named() {
+    let (model, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    for damping in [Some(0.03), None] {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_mstep_damping: damping,
+            saem_n_exploration: 5,
+            saem_n_convergence: 2,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        let named = warns(&fit, "`mstep_damping` damps only sigma");
+        assert_eq!(named, damping.is_some(), "{:?}", fit.warnings);
     }
 }
 

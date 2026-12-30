@@ -2132,15 +2132,21 @@ fn likelihood_names(stmts: &[Statement], outside_idents: &HashSet<String>) -> Ha
 }
 
 /// The η of the mu-references whose θ and η reach the likelihood through that one line alone: the
-/// θ moves no prediction when the η undoes its move. `owners`: the name each line assigns.
+/// θ moves no prediction when the η undoes its move. `owners`: the name each line assigns. A name
+/// assigned twice has none: the readers below exempt every line of the owner's name.
 fn exclusive_etas(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String],
     outside_idents: &HashSet<String>, mu_refs: &HashMap<String, MuRef>,
     owners: &std::collections::BTreeMap<String, String>,
 ) -> Vec<usize> {
     let outside = likelihood_names(stmts, outside_idents);
+    let mut assigned = HashMap::new();
+    count_all_assignments(stmts, &mut assigned);
     let exclusive = |e: usize| {
         let (mu_ref, owner) = (mu_refs.get(&eta_names[e])?, owners.get(&eta_names[e])?);
+        if assigned.get(owner.as_str()) != Some(&1) {
+            return None;
+        }
         let line = stmts.iter().rfind(|s| matches!(s, Statement::Assign(n, _) if n == owner))?;
         let theta = std::slice::from_ref(&mu_ref.theta_name);
         let line_of = OwnerOf::Statement(line);

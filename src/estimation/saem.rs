@@ -8156,6 +8156,13 @@ pub fn run_saem(
         // The mode-response step moves them with every η; it says so where it could not.
         if !hmc.joint {
             warnings.extend(unanchored);
+        } else if options.saem_mstep_damping.is_some() && numerically_estimated_theta {
+            warnings.push(
+                "SAEM: `mstep_damping` damps only sigma under saem_kernel = hmc: a theta without a \
+                 random effect moves together with every eta, in a step of its own that the option \
+                 does not reach."
+                    .to_string(),
+            );
         }
         let count = |f: &dyn Fn(usize) -> bool| (0..n_subjects).filter(|&i| f(i)).count();
         let without = count(&|i| !hmc_subjects[i]);
