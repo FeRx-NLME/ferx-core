@@ -130,10 +130,16 @@ fn without_iov_the_kicks_reach_a_second_mode() {
 /// Measured (Linux, the same on macOS) under `false`: the worst of 1, 2, 14 and 17 is 7.6e-6
 /// (14), bound 1e-4; with the flag forced off 14 and 17 end 5.4e-2 and 2.6e-2 away. Subject 20
 /// is 7.8e-3 away under `false`. Mutations: `false` also switching the escape off (14 and 17
-/// fail); the IOV site's `auto` arm false (the default's subject 20 fails).
+/// fail); the IOV site's `auto` arm false (the default's subject 20 fails). The default's fit
+/// says once that it kicked (`W_INNER_KICK_AUTO`, #3814); `false` and `true`, chosen, do not.
 #[test]
 fn the_stall_escape_and_the_kicks_are_on_by_default_for_a_kinked_model() {
-    let unkicked = distances(&fit_with("bfgs", "  inner_kick = false\n"));
+    let kick_notes = |fit: &ferx_core::FitResult| {
+        fit.warnings.iter().filter(|w| w.starts_with("W_INNER_KICK_AUTO: ")).count()
+    };
+    let unkicked_fit = fit_with("bfgs", "  inner_kick = false\n");
+    assert_eq!(kick_notes(&unkicked_fit), 0, "`false` noted kicks: {:?}", unkicked_fit.warnings);
+    let unkicked = distances(&unkicked_fit);
     for &(id, d) in &unkicked {
         if id != "20" && id != "27" {
             assert!(d < 1e-4, "bfgs, subject {id}: `false` left its stall ({d:.1e} off)");
@@ -142,7 +148,10 @@ fn the_stall_escape_and_the_kicks_are_on_by_default_for_a_kinked_model() {
     let d20 = unkicked.iter().find(|&&(id, _)| id == "20").unwrap().1;
     assert!(d20 > 5e-3, "premise: `false` kicked, subject 20 is {d20:.1e} from its minimum");
     for extra in ["", "  inner_kick = true\n"] {
-        let kicked = distances(&fit_with("bfgs", extra));
+        let fit = fit_with("bfgs", extra);
+        let notes = usize::from(extra.is_empty());
+        assert_eq!(kick_notes(&fit), notes, "{extra:?}: {:?}", fit.warnings);
+        let kicked = distances(&fit);
         let d20 = kicked.iter().find(|&&(id, _)| id == "20").unwrap().1;
         assert!(d20 < 5e-3, "{extra:?}: subject 20 is {d20:.1e} from its minimum");
     }

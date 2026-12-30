@@ -8710,6 +8710,11 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // #2786: a compiled plan failed and its subjects took finite differences. Token arm
         // ahead of the prose ones: the message quotes the plan layer's own failure reason.
         (WarningSeverity::Warning, WarningCode::GradientFallback)
+    } else if lower.starts_with("w_inner_kick_auto") {
+        // #3814: `inner_kick = auto` kicks the model's inner solves. Informational, a choice
+        // the default made, and a token arm ahead of the prose ones: the message says
+        // "inner EBE solves" and "slower", which an estimation arm could claim.
+        (WarningSeverity::Info, WarningCode::OptimizerConfig)
     } else if lower.starts_with("w_ode_rhs_") {
         // #2681: which engine runs the `[odes]` RHS. Informational, and a token arm ahead of
         // the prose ones: the message names the construct, and "interpreter" or a function
@@ -10617,7 +10622,8 @@ pub struct FitOptions {
     ///   ([`CompiledModel::prediction_has_kink`], #3210) when the inner gradient is analytic,
     ///   except in the OFV settlement check's re-score passes (#2994). On every other model
     ///   it is `false`, bit for bit. On a flagged model the reported EBE can be the lower mode,
-    ///   so the OFV can move against `false`.
+    ///   so the OFV can move against `false`. The fit says once, in an informational
+    ///   `W_INNER_KICK_AUTO`, how many subjects' solves kick (#3814).
     /// - `true` kicks in every solve that reads `inner_kick`, on every model (measured 2-20×
     ///   on four fast ODE examples without a kink), and turns the stall escape on for every
     ///   model. Solves that do not read it yet: #3395.

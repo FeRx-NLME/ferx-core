@@ -563,3 +563,76 @@ fn a_mode_on_a_kink_is_converged_with_an_occasion_effect() {
     eprintln!("{modes:?}");
     assert_on_kinks(&modes, &[]);
 }
+
+/// #3814: `W_INNER_KICK_AUTO` counts the subjects whose solves kick, by the gate the solves
+/// read. On the clipped fixture, with IOV (`find_ebe_iov_seeded`) and without
+/// (`find_ebe_solve`), on the analytic inner gradient and under `gradient = fd`, the count the
+/// note prints equals the subjects a recorded final solve kicked (one thread, so every solve is
+/// recorded), and the analytic side kicks every subject (the discriminator: under FD none does,
+/// and the note is absent). Under `true` and `false` the user chose, so no note; an unflagged
+/// model kicks nothing under `auto`, so no note. Mutations: the route dropped from the count
+/// (`kicks_allowed(.., true, ..)`) → the FD side prints a note; the `Auto` guard dropped →
+/// `true` prints one.
+#[test]
+fn the_auto_kick_note_counts_the_subjects_that_kick() {
+    use crate::estimation::inner_optimizer::test_helpers::{
+        clipped_fixture, on_one_thread, warfarin_iov_ode_fixture,
+    };
+    use crate::estimation::inner_optimizer::{inner_kick_auto_note, record_inner_solves};
+    use crate::types::GradientMethod;
+    for iov in [true, false] {
+        for fd in [false, true] {
+            let (mut model, pop, opts) = clipped_fixture(iov);
+            if fd {
+                model.gradient_method = GradientMethod::Fd;
+            }
+            let theta = &model.default_params.theta;
+            let note = inner_kick_auto_note(&model, &pop, InnerKick::Auto, theta);
+            let opts = crate::types::FitOptions { inner_kick: InnerKick::Auto, ..opts };
+            let mu_k = crate::estimation::parameterization::compute_mu_k(
+                &model,
+                theta,
+                opts.mu_referencing,
+            );
+            let mut kicked = on_one_thread(|| {
+                record_inner_solves(|| {
+                    crate::estimation::outer_optimizer::final_inner_solve(
+                        &model,
+                        &pop,
+                        &model.default_params,
+                        &mu_k,
+                        None,
+                        &opts,
+                    )
+                })
+                .1
+                .kicked
+            });
+            kicked.sort();
+            kicked.dedup();
+            let n = pop.subjects.len();
+            assert_eq!(kicked.len(), if fd { 0 } else { n }, "iov {iov} fd {fd}: premise");
+            match note {
+                None => assert!(kicked.is_empty(), "iov {iov} fd {fd}: kicks with no note"),
+                Some(msg) => {
+                    let counted = format!("solves of {} of {n} subjects", kicked.len());
+                    assert!(msg.starts_with("W_INNER_KICK_AUTO: "), "{msg}");
+                    assert!(msg.contains(&counted), "iov {iov} fd {fd}: {msg}");
+                    assert!(msg.contains("`inner_kick = false`"), "{msg}");
+                    // Informational, under its own token arm: the prose ("slower", "solves")
+                    // must not reach an estimation arm at warning severity.
+                    let e = crate::types::classify_warning(&msg);
+                    assert_eq!(e.severity, crate::types::WarningSeverity::Info, "{msg}");
+                    assert_eq!(e.category, crate::types::WarningCode::OptimizerConfig, "{msg}");
+                }
+            }
+            for chosen in [InnerKick::Always, InnerKick::Never] {
+                assert_eq!(inner_kick_auto_note(&model, &pop, chosen, theta), None, "{chosen:?}");
+            }
+        }
+    }
+    let (model, pop, _) = warfarin_iov_ode_fixture();
+    assert!(!model.prediction_has_kink, "premise: no flagged kink");
+    let note = inner_kick_auto_note(&model, &pop, InnerKick::Auto, &model.default_params.theta);
+    assert_eq!(note, None, "an unflagged model");
+}
