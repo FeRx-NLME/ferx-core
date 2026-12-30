@@ -50,7 +50,7 @@ use crate::estimation::inner_optimizer::{
 };
 use crate::estimation::parameterization::{lower_tri_iter, theta_packs_log, unpack_params};
 use crate::pk::EventPkParams;
-use crate::stats::likelihood::obs_nll_subject_into;
+use crate::stats::likelihood::{iov_refuses_frem, obs_nll_subject_into};
 use crate::types::{
     BloqMethod, CompiledModel, ErrorModel, ErrorSpec, ModelParameters, OmegaMatrix, Population,
     Subject,
@@ -421,7 +421,10 @@ fn eta_data_grad(
         // the `½ zᵀ Σ_b⁻¹ z` prior. Under the analytic KL that prior is accounted for
         // exactly, so subtract it here or every `μ` is pulled toward zero twice. The
         // subtraction uses the *stacked* prior, which is `Ω` itself without IOV.
-        let joint = if iov {
+        let joint = if iov && iov_refuses_frem(model, subject) {
+            // That pass scores a FREM row as a measured one.
+            None
+        } else if iov {
             analytic_eta_nll_gradient_iov(
                 model,
                 subject,

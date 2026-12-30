@@ -297,6 +297,16 @@ fn what_one_reverse_does_not_carry_is_declined() {
         let z = vec![0.1; model.n_eta];
         assert!(data_gradient(&model, &s, &model.default_params, &z).is_none(), "{label}");
     }
+    // FREM rows beside occasions; the same model serves a subject without them.
+    let (text, _) = frem();
+    let text = text
+        .replace("  sigma PROP", "  kappa K_CL ~ 0.04\n  sigma PROP")
+        .replace("exp(ETA_CL)", "exp(ETA_CL + K_CL)");
+    let model = parse_model_string(&text).expect("parses");
+    let z = vec![0.1; model.n_eta + 2];
+    let covariate = Subject { fremtype: vec![100, 0, 0, 0], ..two_occasions() };
+    assert!(data_gradient(&model, &covariate, &model.default_params, &z).is_none(), "FREM + IOV");
+    assert!(data_gradient(&model, &two_occasions(), &model.default_params, &z).is_some());
     // Served, but the value is not finite.
     let model = parse_model_string(MODEL).expect("parses");
     let s = Subject { observations: vec![4.1, f64::NAN, 1.6], ..subject() };
