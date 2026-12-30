@@ -265,6 +265,24 @@ fn vpc_cif_is_on_the_written_time() {
     assert!(short == none && long == none);
 }
 
+/// Each record's residuals over two periods are those of the periods as two subjects: a term is
+/// handed to its own record, counted over the periods.
+#[test]
+fn the_residuals_of_two_periods_are_those_of_two_subjects() {
+    let first = "#,4,1,0,2,0\n#,9,1,0,2,0\n";
+    let second = "#,6,1,0,2,5\n#,20,0,0,2,0\n";
+    for recurrence in [FORWARD, RESET] {
+        let m = model(FAMILIES[1], recurrence);
+        let residuals = |rows: &str| -> Vec<(f64, f64)> {
+            let scored = score(&m, &read(&m, HEADER, &rows.replace('#', "1")), 0);
+            scored.subjects[0].tte_rows.iter().map(|r| (r.time, r.coxsnell)).collect()
+        };
+        let want = [residuals(first), residuals(second)].concat();
+        assert!(want.len() == 4 && want.iter().all(|r| r.1 > 0.0), "{want:?}");
+        assert_eq!(residuals(&format!("{first}#,0,.,3,1,0\n{second}")), want, "{recurrence}");
+    }
+}
+
 /// `horizon` is compared with the `TENTRY` in the file, and a draw is conditioned on it.
 #[test]
 fn a_delayed_entry_after_a_restart_simulates_from_its_own_tentry() {
@@ -304,9 +322,10 @@ fn nonmem_scores_the_written_time() {
         let recurrence = ["", "", FORWARD, RESET][cols[1] - 1];
         let m = model(FAMILIES[cols[0] - 1], recurrence);
         let got = score(&m, &read(&m, header, &mine.join("\n")), 0).ofv;
-        assert!(got.is_finite());
-        worst = worst.max((got - want["OBJ"]).abs());
-        assert!((got - want["OBJ"]).abs() < 1e-10, "ID {id}: {got} against {}", want["OBJ"]);
+        let err = (got - want["OBJ"]).abs();
+        assert!(err.is_finite());
+        worst = worst.max(err);
+        assert!(err < 1e-10, "ID {id}: {got} against {}", want["OBJ"]);
     }
     println!("worst against NONMEM: {worst:.2e}");
 }

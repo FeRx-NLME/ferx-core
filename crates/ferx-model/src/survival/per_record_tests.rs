@@ -315,9 +315,10 @@ fn a_restarted_subject_has_the_gradient_of_its_written_records() {
             let fd = (8.0 * (at(1.0) - at(-1.0)) - (at(2.0) - at(-2.0))) / (12.0 * d);
             let fd2 = (16.0 * (at(1.0) + at(-1.0)) - at(2.0) - at(-2.0) - 30.0 * at(0.0))
                 / (12.0 * d * d);
-            assert!(fd.is_finite() && fd2.is_finite());
-            worst_g = worst_g.max((g[0] - fd).abs());
-            worst_h = worst_h.max((h[(0, 0)] - fd2).abs());
+            let (err_g, err_h) = ((g[0] - fd).abs(), (h[(0, 0)] - fd2).abs());
+            assert!(err_g.is_finite() && err_h.is_finite());
+            worst_g = worst_g.max(err_g);
+            worst_h = worst_h.max(err_h);
 
             let mut engine_clock = s.clone();
             engine_clock.restart_times.clear();

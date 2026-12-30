@@ -127,9 +127,6 @@ pub fn analytic_tte_subject_nll_visit_g<T: PkNum>(
                 interval => interval,
             })
         });
-        if !part.br_cmp_c(crate::sens::num::BranchCmp::Lt, REPEL_SENTINEL_FLOOR) {
-            return T::from_f64(SUBJECT_SENTINEL_NLL);
-        }
         nll = nll + part;
         first += period.len();
     }
