@@ -537,8 +537,8 @@ pub ferx_core::api::RunSpec::path: std::path::PathBuf
 pub ferx_core::api::RunSpec::text: alloc::string::String
 impl ferx_core::RunSpec
 pub fn ferx_core::RunSpec::load(path: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<Self, ferx_model::diagnostics::EngineError>
-pub fn ferx_core::RunSpec::resolve_adaptive(&self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
-pub fn ferx_core::RunSpec::resolve_static(&self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_adaptive(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_static(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
 pub struct ferx_core::api::SimulateOptions
 pub ferx_core::api::SimulateOptions::horizon: core::option::Option<f64>
 pub ferx_core::api::SimulateOptions::iov_occasion: core::option::Option<ferx_model::types::IovOccasionRule>
@@ -2366,8 +2366,8 @@ pub ferx_core::RunSpec::path: std::path::PathBuf
 pub ferx_core::RunSpec::text: alloc::string::String
 impl ferx_core::RunSpec
 pub fn ferx_core::RunSpec::load(path: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<Self, ferx_model::diagnostics::EngineError>
-pub fn ferx_core::RunSpec::resolve_adaptive(&self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
-pub fn ferx_core::RunSpec::resolve_static(&self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_adaptive(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_static(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
 pub struct ferx_core::SimulateOptions
 pub ferx_core::SimulateOptions::horizon: core::option::Option<f64>
 pub ferx_core::SimulateOptions::iov_occasion: core::option::Option<ferx_model::types::IovOccasionRule>
