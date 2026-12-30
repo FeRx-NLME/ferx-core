@@ -1162,7 +1162,7 @@ fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
         s.occasions = vec![1; 4];
         s.dose_occasions = vec![1];
     }
-    subjects[4].fremtype = vec![0, 0, 0, 1];
+    subjects[4].id = "no gradient after 0 beside the joint step".into();
     let fit = fit_hmc(&model, subjects, &["WT"]);
     assert_eq!(fit.saem_n_subjects_hmc, Some(29));
     assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
@@ -1388,18 +1388,14 @@ fn hmc_refuses_the_averaged_score() {
     assert!(e.to_string().contains("mstep_solver = score_sa"), "{e}");
 }
 
-/// A subject the engine has no curvature for keeps the random walk, and the fit says so: here
-/// two with FREM rows in a model with occasions.
+/// A subject the engine has no gradient for keeps the random walk, and the fit says so.
 #[test]
 fn a_subject_without_a_curvature_keeps_the_random_walk() {
     let model = parse_model_string(IOV_MODEL).expect("parses");
     let subjects = (0..6)
         .map(|i| {
             let mut s = iov_subject();
-            s.id = format!("{i}");
-            if i < 2 {
-                s.fremtype = vec![0, 0, 0, 1];
-            }
+            s.id = if i < 2 { format!("no gradient after 0 at all {i}") } else { format!("{i}") };
             s
         })
         .collect();

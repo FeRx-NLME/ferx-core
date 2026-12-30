@@ -3255,13 +3255,10 @@ fn frem_with_kappa_on_an_ode_is_served_exactly() {
     }
 }
 
-/// The route the inner-solve report gives an IOV + FREM subject is what the search runs. The
-/// IOV marginal refuses a FREM subject's rows, so its search takes finite differences
-/// (`analytic_iov_inner_supported`); the report (`iov_inner_subject_route`) must say so rather
-/// than call it analytic. The control, the same subject without FREM rows, is analytic on
-/// both. Mutation: drop `!iov_refuses_frem` from `iov_inner_rule` -> the refused subject's
-/// route and search both read analytic and the `is_none` assertion dies; read the route
-/// without the shared rule -> the two disagree on the refused subject.
+/// The route the inner-solve report gives an IOV + FREM subject is what the search runs: the
+/// exact gradient, with the FREM rows at their own variance, as for the same subject without
+/// them. Mutation: put `!iov_refuses_frem` back into `iov_inner_rule` -> both read finite
+/// differences for the subject with the row.
 #[test]
 fn an_iov_frem_subject_is_reported_the_route_its_search_runs() {
     use crate::estimation::inner_optimizer::{
@@ -3269,39 +3266,11 @@ fn an_iov_frem_subject_is_reported_the_route_its_search_runs() {
     };
     let model = frem_iov_ode();
     let params = &model.default_params;
-    let mut plain = iov_subject(&model);
-    plain.fremtype = vec![0; plain.observations.len()];
-    let mut refused = plain.clone();
-    let last = refused.observations.len() - 1;
-    refused.fremtype[last] = 100;
-    assert!(crate::stats::likelihood::iov_refuses_frem(&model, &refused));
-    assert!(!crate::stats::likelihood::iov_refuses_frem(&model, &plain));
-    for (name, s, analytic) in [("plain", &plain, true), ("refused", &refused, false)] {
-        assert_eq!(analytic_iov_inner_supported(&model, s, params), analytic, "{name}: the search");
-        assert_eq!(
-            iov_inner_subject_route(&model, s, &params.theta).is_some(),
-            analytic,
-            "{name}: the route report"
-        );
+    let (plain, covariate) = frem_iov_pair(&model);
+    for (name, s) in [("plain", &plain), ("a covariate row", &covariate)] {
+        assert!(analytic_iov_inner_supported(&model, s, params), "{name}: the search");
+        assert!(iov_inner_subject_route(&model, s, &params.theta).is_some(), "{name}: the report");
     }
-}
-
-/// The FD reason an IOV + FREM subject is reported under is the FREM refusal, and the
-/// non-Gaussian cause is named for what it covers. Discriminator and negatives: the refused
-/// subject reads the FREM reason and neither the generic scope reason nor the non-Gaussian
-/// one. Mutation: drop the FREM clause from `iov_fd_reason` -> the refused subject reads
-/// "subject outside IOV analytic scope" and the equality dies.
-#[test]
-fn an_iov_frem_subject_is_reported_its_true_fd_reason() {
-    use crate::estimation::inner_optimizer::iov_fd_reason;
-    let model = frem_iov_ode();
-    let (_, refused) = frem_iov_pair(&model);
-    let reason = iov_fd_reason(&model, &refused);
-    assert_eq!(reason, "FREM rows (the IOV marginal refuses them)");
-    assert!(
-        !reason.contains("outside IOV analytic scope") && !reason.contains("non-Gaussian"),
-        "{reason}"
-    );
 }
 
 /// The `frem_iov_ode` subject pair: an ordinary IOV subject and the same one with its last
