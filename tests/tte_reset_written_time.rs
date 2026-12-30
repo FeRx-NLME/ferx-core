@@ -147,6 +147,12 @@ fn a_reset_that_keeps_the_clock_changes_nothing() {
     }
 }
 
+const ACROSS: &str =
+    "Subject '1': single-event endpoint CMT=2 has an interval-censored event from \
+    TIME=10 to TIME=20, and an EVID=3/4 reset that restarts TIME between them. The two times are \
+    on different clocks, so the interval cannot be scored. Give the `DV=0`, `DV=2` pair within \
+    one period.";
+
 /// What a restart allows, and what it does not, on each kind of endpoint.
 #[test]
 fn the_restart_exemptions_stop_at_the_restart() {
@@ -164,11 +170,7 @@ fn the_restart_exemptions_stop_at_the_restart() {
     );
     // The two ends of a censoring interval on two clocks are no interval.
     let across = refusal(&single, "#,10,0,0,2,0\n#,0,.,3,1,0\n#,20,2,0,2,0\n").expect("across");
-    assert_eq!(across.0, "E_TTE_RECORDS");
-    assert!(
-        across.1.contains("from TIME=10 to TIME=20") && across.1.contains("restarts TIME between"),
-        "{across:?}"
-    );
+    assert_eq!(across, ("E_TTE_RECORDS".to_string(), ACROSS.to_string()));
     assert_eq!(refusal(&single, "#,10,0,0,2,0\n#,12,.,3,1,0\n#,20,2,0,2,0\n"), None);
 
     // Repeated events: the second period may start before the first ended. A censoring before
@@ -310,6 +312,39 @@ fn a_delayed_entry_after_a_restart_simulates_from_its_own_tentry() {
         assert_eq!(draws(resets, 25.0).as_ref(), Ok(&none));
         let below = draws(resets, 4.0).expect_err("below the entry");
         assert!(below.contains("entry_time (5);"), "{below}");
+    }
+}
+
+/// `simulate()` draws one follow-up per subject. It refuses an interval across a restart as `fit()`
+/// does (its `TENTRY` was ignored), and for records in two periods, which `fit()` accepts, it does
+/// not advise one record "from its first TENTRY to its last TIME": those are on two clocks.
+#[test]
+fn simulate_refuses_records_on_both_sides_of_a_restart() {
+    let m = model(FAMILIES[1], "");
+    let refusal = |rows: &str| {
+        let opts = SimulateOptions { horizon: Some(30.0), seed: Some(9), ..Default::default() };
+        let pop = read(&m, HEADER, rows);
+        let e = simulate_with_options(&m, &pop, &m.default_params, 1, &opts).err()?;
+        assert_eq!(e.code(), Some("E_TTE_NOT_SIMULATABLE"), "{e}");
+        Some(e.message().to_string())
+    };
+    let across = "1,10,0,0,2,8\n1,0,.,3,1,0\n1,20,2,0,2,8\n";
+    assert_eq!(refusal(across).as_deref(), Some(ACROSS));
+    let two = refusal("1,10,1,0,2,0\n1,0,.,3,1,0\n1,20,1,0,2,0\n").expect("two periods");
+    let head = "simulation draws one event time per record, but subject '1' has 2 records on \
+                single-event endpoint CMT=2, so its event times would be wrong. ";
+    let periods = "They lie in periods that an EVID=3/4 reset starts by restarting TIME, and \
+                   simulation draws one follow-up per subject. Give each period its own ID, with \
+                   one record on this CMT";
+    assert_eq!(two, format!("{head}{periods}"));
+    // Two records within the second period: one follow-up, so the advice is one record.
+    let within = refusal("1,10,.,2,1,0\n1,0,.,3,1,0\n1,5,0,0,2,0\n1,20,1,0,2,5\n");
+    assert!(within.is_some_and(|m| m.contains("from its first TENTRY to its last TIME")));
+    // The advice works, and so does an interval within a period.
+    for ok in
+        ["1,10,1,0,2,0\n2,20,1,0,2,0\n", "1,10,.,2,1,0\n1,0,.,3,1,0\n1,10,0,0,2,8\n1,20,2,0,2,8\n"]
+    {
+        assert_eq!(refusal(ok), None, "{ok}");
     }
 }
 

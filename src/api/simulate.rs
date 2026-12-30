@@ -256,19 +256,38 @@ pub(crate) fn validate_tte_simulatable(
     // `simulate_tte` draws one time per record, each a competing cause, so several records of
     // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
     // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
+    // An interval across a restart of `TIME` is no interval, and its `TENTRY` is on neither end's
+    // clock, so it is refused as in `fit()` (#3803).
     let one_record_per_subject = || {
-        let mut records = crate::model_checks::single_event_records(model, population);
-        match records.find(|(_, _, spans)| spans.len() > 1) {
-            None => Ok(()),
-            Some((subject, cmt, spans)) => Err(tte_not_simulatable(format!(
+        use crate::model_checks::{restart_inside_interval, single_event_records};
+        for (subject, cmt, spans) in single_event_records(model, population) {
+            if let Some(what) = restart_inside_interval(subject, cmt) {
+                return Err(tte_not_simulatable(format!(
+                    "Subject '{}': single-event endpoint CMT={cmt} has {what}",
+                    subject.id
+                )));
+            }
+            if spans.len() < 2 {
+                continue;
+            }
+            let split =
+                |&t: &f64| spans.iter().any(|s| s.end < t) && spans.iter().any(|s| s.end >= t);
+            let remedy = if subject.restart_times.iter().any(split) {
+                "They lie in periods that an EVID=3/4 reset starts by restarting TIME, and \
+                 simulation draws one follow-up per subject. Give each period its own ID, with one \
+                 record on this CMT"
+            } else {
+                "Give the subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its \
+                 first TENTRY to its last TIME"
+            };
+            return Err(tte_not_simulatable(format!(
                 "simulation draws one event time per record, but subject '{}' has {} records on \
-                 single-event endpoint CMT={cmt}, so its event times would be wrong. Give the \
-                 subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first \
-                 TENTRY to its last TIME",
+                 single-event endpoint CMT={cmt}, so its event times would be wrong. {remedy}",
                 subject.id,
                 spans.len()
-            ))),
+            )));
         }
+        Ok(())
     };
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators

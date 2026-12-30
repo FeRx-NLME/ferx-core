@@ -478,16 +478,20 @@ fn refusals_in_a_later_period_print_the_file_times() {
     let m = model(WEIBULL);
     let mut pop = events(&m, "7,20,0,0,2,0\n7,61,1,0,2,26\n7,62,0,0,2,26\n");
     pop.subjects[0].reset_times = vec![31.0];
+    pop.subjects[0].restart_times = vec![31.0];
     pop.subjects[0].reset_period_times = vec![(31.0, 10.0), (61.0, 40.0), (62.0, 41.0)];
     let diags = check_model_data(&m, &pop);
     let text = &diags.iter().find(|d| d.code == "E_TTE_RECORDS").expect("refused").message;
     assert!(text.contains("at risk (5, 41]"), "{text}");
-    // No TENTRY there: H runs from the first period, printed as 0 and not on period 2's clock.
-    let mut pop = events(&m, "7,20,0,0,2,0\n7,61,1,0,2,0\n");
-    pop.subjects[0].reset_period_times = vec![(31.0, 10.0), (61.0, 40.0)];
+    // No TENTRY there: H runs from TIME 0, not from the period's first row at 10.
+    for record in pop.subjects[0].obs_records.iter_mut() {
+        if let ObsRecord::Event { entry_time, .. } = record {
+            *entry_time = 0.0;
+        }
+    }
     let diags = check_model_data(&m, &pop);
     let text = &diags.iter().find(|d| d.code == "E_TTE_RECORDS").expect("refused").message;
-    assert!(text.contains("(0, 20] and (0, 40]"), "{text}");
+    assert!(text.contains("at risk (0, 41]"), "{text}");
     // A decimal TIME keeps no residue of the offset.
     let rows = format!("{first}7,0,.,4,50,1,0\n7,10.1,0,0,.,2,0\n7,30,1,0,.,2,0\n");
     let text = joint_refusal(&rows).expect("overlap in period 2");

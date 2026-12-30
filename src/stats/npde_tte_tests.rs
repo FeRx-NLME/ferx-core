@@ -773,20 +773,29 @@ fn tte_row_without_npde_deserialises_to_nan() {
 
 /// `TteNpde::time` is the data TIME as written, not the engine clock (review r1 #3).
 /// The second subject's record lies in a reset period that restarts `TIME`: engine
-/// time 14, written 4. No other fixture has a reset period, so everywhere else the two
-/// clocks are equal and a score reporting the engine time passes.
+/// time 14, written 4, and scored at 4 (#3803). The third has a reset tied with an earlier
+/// record: the reader moves it a hair, here 1/1024, without restarting `TIME`, so its record is
+/// scored on the engine clock and only reported as written. No other fixture has a reset period,
+/// so everywhere else the two clocks are equal and a score reporting the engine time passes.
 ///
-/// Dies on: `param_time_at` dropped (14, not 4).
+/// Dies on: `param_time_at` dropped, or applied twice, for either subject.
 #[test]
 fn reported_time_is_the_written_time() {
     let m = model(EXP_FIXED);
-    let mut p = pop(vec![event(3.0), event(14.0)]);
+    let hair = 1.0 / 1024.0;
+    let mut p = pop(vec![event(3.0), event(14.0), event(14.0 + hair)]);
+    p.subjects[1].reset_times = vec![10.0];
+    p.subjects[1].restart_times = vec![10.0];
     p.subjects[1].reset_period_times = vec![(10.0, 0.0)];
+    p.subjects[2].reset_times = vec![10.0 + hair];
+    p.subjects[2].reset_period_times = vec![(10.0 + hair, 10.0)];
     let out = scores(&m, &p, 100, 1);
     assert_eq!(out[0][0].time, 3.0);
     assert_eq!(out[1][0].time, 4.0);
-    // The score itself is on the engine clock: F(14), not F(4).
-    assert!(out[1][0].pd > 0.6, "{}", out[1][0].pd);
+    assert_eq!(out[2][0].time, 14.0);
+    // F(4) = 0.33 and F(14) = 0.75.
+    assert!((0.15..0.5).contains(&out[1][0].pd), "{}", out[1][0].pd);
+    assert!(out[2][0].pd > 0.6, "{}", out[2][0].pd);
 }
 
 /// Records that are not on the scored endpoint are skipped, not scored and not

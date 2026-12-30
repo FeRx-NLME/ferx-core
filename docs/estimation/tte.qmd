@@ -200,7 +200,9 @@ running does not change a built-in hazard.
 
 A subject may have one record, or one event, in each such period. A repeated-event endpoint
 starts a new risk window there. A censoring interval cannot run across the restart, because its
-two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS`.
+two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS` and `simulate()` with
+`E_TTE_NOT_SIMULATABLE`. `simulate()` draws one follow-up per subject, so give each period its
+own `ID` there.
 
 ferx agrees with NONMEM 7.6.0 on these data to 4e-15 in the objective of each subject, for every
 family, with one event, an interval-censored event and repeated events under either `clock`

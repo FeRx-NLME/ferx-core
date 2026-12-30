@@ -1588,7 +1588,8 @@ pub fn first_param_reaching_slice<'m>(
 #[derive(Clone, Copy)]
 pub struct AtRisk {
     start: f64,
-    end: f64,
+    /// The record's time, on the engine clock.
+    pub end: f64,
     /// Where the record's `H` starts, on the clock of its `TIME`: for messages.
     written_start: f64,
     /// The record ends in the event (exact or interval-censored), not in a censoring.
@@ -1761,7 +1762,7 @@ fn period_resets(subject: &Subject, ode: bool) -> &[f64] {
 /// whose two ends lie on either side of a reset that restarts `TIME`: they are times on two
 /// clocks, so no interval (#3803).
 #[cfg(feature = "survival")]
-fn restart_inside_interval(subject: &Subject, cmt: usize) -> Option<String> {
+pub fn restart_inside_interval(subject: &Subject, cmt: usize) -> Option<String> {
     subject.obs_records.iter().find_map(|r| match r {
         ObsRecord::Event {
             cmt: c,
