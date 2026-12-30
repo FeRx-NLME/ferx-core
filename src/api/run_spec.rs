@@ -619,16 +619,20 @@ impl RunSpec {
         Ok(parse_data_block(&lines).map_err(EngineError::uncoded)?.0.is_some())
     }
 
-    /// The `[simulation]` keys that describe a synthetic design, which a run on a dataset
-    /// does not read.
-    fn unused_design_keys(&self) -> Result<Option<String>, EngineError> {
+    /// The `[simulation]` keys that describe a synthetic design.
+    pub(super) fn design_keys(&self) -> Result<Vec<String>, EngineError> {
         let lines = edit(&self.text)?.block_lines("simulation");
-        let unused: Vec<String> = lines
+        Ok(lines
             .iter()
             .filter_map(|l| Some(l.split_once('=')?.0.trim()))
             .filter(|key| !RunOptions::KEYS.contains(key))
             .map(|key| format!("`{key}`"))
-            .collect();
+            .collect())
+    }
+
+    /// The design keys, which a run on a dataset does not read.
+    fn unused_design_keys(&self) -> Result<Option<String>, EngineError> {
+        let unused = self.design_keys()?;
         Ok((!unused.is_empty()).then(|| {
             format!(
                 "[simulation]: a run on a dataset takes its subjects from there and does not read {}",

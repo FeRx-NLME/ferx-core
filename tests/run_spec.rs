@@ -205,6 +205,50 @@ fn a_synthetic_design_runs_the_same_when_split() {
     assert!(err.contains("`n_sim` above 1"), "{err}");
 }
 
+/// `ferx check` of a spec with a synthetic design finds what the run refuses, in the same words.
+#[test]
+fn a_check_of_a_synthetic_design_reports_what_its_run_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |path: &Path, data: Option<&str>| {
+        let report = ferx_core::validate_model_file(path.to_str().unwrap(), data);
+        report.diagnostics.into_iter().filter(|d| d.is_error()).collect::<Vec<_>>()
+    };
+    let weight = SIMULATED.replace("V  = TVV", "V  = TVV * WT / 70");
+    let occasions = SIMULATED
+        .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.01\n  sigma PROP")
+        .replace("ETA_CL)\n  V", "ETA_CL + KAPPA_CL)\n  V");
+    let edited = |from: &str, to: &str| {
+        assert!(SIMULATED.contains(from));
+        SIMULATED.replace(from, to)
+    };
+    for (text, word) in [
+        (edited("  seed ", "  n_sim = 3\n  seed "), "`n_sim` above 1"),
+        (edited("  times    = [1, 6, 24]\n", "  horizon = 24\n"), "has no `times`"),
+        (edited("  seed ", "  cmt = 9\n  seed "), "9"),
+        (weight, "covariate WT"),
+        (occasions, "occasion"),
+    ] {
+        let path = split(dir.path(), &text, "simulation");
+        let run = run_model_simulate(path.to_str().unwrap()).err().expect(word);
+        assert!(run.to_string().contains(word), "{run}");
+        let refused = run.diagnostic().expect("a coded refusal");
+        let found = check(&path, None);
+        let found: Vec<_> = found.iter().map(|d| (&d.code, &d.message)).collect();
+        assert_eq!(found, [(&refused.code, &refused.message)], "{word}");
+    }
+
+    // A sound design, run options without a design, and a design beside a dataset, which such a
+    // run does not read.
+    let options = SIMULATED.split("  subjects").next().unwrap().to_string() + "  n_sim = 3\n";
+    let data = dir.path().join("d.csv");
+    std::fs::write(&data, "ID,TIME,DV,AMT,EVID\n1,0,.,100,1\n1,2,1,.,0\n").unwrap();
+    let several = edited("  seed ", "  n_sim = 3\n  seed ");
+    for (text, data) in [(SIMULATED, None), (&options, None), (&several, data.to_str())] {
+        let found = check(&split(dir.path(), text, "simulation"), data);
+        assert!(found.is_empty(), "{found:?}");
+    }
+}
+
 /// The resolved spec of a model with `[priors] from_fit` names the bundle in full, so it loads
 /// from any directory (#948).
 #[test]

@@ -9534,6 +9534,15 @@ fn validate_run_spec(
         bound.map_err(|d| diags.push(d)).ok()
     });
 
+    // Without a dataset, a block with design keys is a run of that design.
+    let design = data.is_none()
+        && spec.parsed.adaptive_dosing.is_none()
+        && spec.design_keys().is_ok_and(|keys| !keys.is_empty());
+    if design {
+        let checked = super::run::check_simulation_design(&mut spec.parsed, &spec.text);
+        diags.extend(checked.err().map(refused));
+    }
+
     let model = &spec.parsed.model;
     if let Some(policy) = &spec.parsed.adaptive_dosing {
         let checked = match &population {

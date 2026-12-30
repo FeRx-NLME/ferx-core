@@ -130,11 +130,10 @@ design. The solver settings of the block apply to the simulation, and the fit th
 runs at the model's `[fit_options]`. It simulates one dataset, so `n_sim` above 1 is
 refused.
 
-`ferx check run.ferxsim` reports every refusal a run on a dataset would raise before it
-simulates. It does not check the synthetic design of a `[simulation]` block, such as missing
-`times`: the run does. Add
-`--data` to check against another dataset; without any dataset, the checks that need the
-subjects are left out. The checks of a fit belong to the model file:
+`ferx check run.ferxsim` reports every refusal a run would raise before it simulates. Add
+`--data` to check against another dataset. Without any dataset, a `[simulation]` block that
+describes a synthetic design is checked as that design, the way `run_model_simulate` runs it;
+otherwise the checks that need the subjects are left out. The checks of a fit belong to the model file:
 run `ferx check` on that.
 
 ## What is refused

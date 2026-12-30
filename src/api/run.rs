@@ -481,41 +481,19 @@ pub(crate) fn simulation_design_covariates(
     Ok((names, per_subject))
 }
 
-/// Simulate the synthetic design of a `[simulation]` block and fit the simulated data.
-///
-/// `model_path` is a model file, or a run spec (`.ferxsim`, #948) whose model or itself holds
-/// the block. The block's ODE solver settings apply to the simulation; the fit runs at the
-/// model's `[fit_options]`. One dataset is simulated, so `n_sim` above 1 is refused.
-pub fn run_model_simulate(model_path: &str) -> Result<(FitResult, Population), EngineError> {
-    run_model_simulate_with_overrides(model_path, &RunOverrides::default())
-}
-
-/// [`run_model_simulate`] with the front-end overrides of [`RunOverrides`], so
-/// `ferx model.ferx --simulate --threads 1` is not vetoed by the model file's
-/// `[fit_options] threads` either (#1416). `inits_from_nca` is inert here — a
-/// simulated design has no observed data to run NCA on.
-pub fn run_model_simulate_with_overrides(
-    model_path: &str, overrides: &RunOverrides,
-) -> Result<(FitResult, Population), EngineError> {
+/// The population the `[simulation]` block describes, before anything is simulated on it, with
+/// the model bound to it; or the refusal of a design the model cannot be simulated on.
+fn simulation_design(
+    parsed: &mut ParsedModel, sim_spec: &SimulationSpec, text: &str,
+) -> Result<Population, EngineError> {
     use std::collections::HashMap;
 
-    // One read of the model file (#1752), as in `prepare_run_with_inits`.
-    let spec = super::RunSpec::load(model_path)?;
-    let unused_policy = spec.unused_policy()?;
-    let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } = spec;
-    let model_path = &*model_path.to_string_lossy();
-    let sim_spec =
-        parsed.simulation.clone().ok_or_else(crate::entry_refusals::simulation_block_missing)?;
     if sim_spec.run.n_sim.is_some_and(|n| n > 1) {
         return Err(crate::entry_refusals::simulation_design(
             "[simulation]: `n_sim` above 1 asks for several datasets, and this run simulates \
              one and fits it — drop `n_sim`, or simulate on a dataset",
         ));
     }
-    let seed = sim_spec.run.seed.unwrap_or(RunOptions::DEFAULT_SEED);
-    set_model_name(&mut parsed.model, model_path);
-
-    eprintln!("Model: {}", parsed.model.name);
 
     // TTE endpoints (survival only): a synthetic subject must carry one
     // right-censored template row per cause CMT — otherwise `--simulate` emits
@@ -626,7 +604,7 @@ pub fn run_model_simulate_with_overrides(
     let n_gauss = if model_has_continuous { sim_spec.obs_times.len() } else { 0 };
     // Per-subject covariate values from `[simulation] covariate NAME = ...` (#1083).
     let (sim_covariate_names, sim_subject_covariates) =
-        simulation_design_covariates(&sim_spec, &parsed.model)
+        simulation_design_covariates(sim_spec, &parsed.model)
             .map_err(crate::entry_refusals::simulation_covariate_missing)?;
     let subject_covariates = |i: usize| -> HashMap<String, f64> {
         sim_subject_covariates.get(i - 1).cloned().unwrap_or_default()
@@ -734,11 +712,10 @@ pub fn run_model_simulate_with_overrides(
     // declaration's broadcast init, since the DSL has no way to state per-level
     // simulation values; a design that needs distinct ones should use the
     // explicit `theta NAME[N]` form and its own index column.
-    crate::api::bind_theta_levels(&mut parsed, &text, &mut template)?;
+    crate::api::bind_theta_levels(parsed, text, &mut template)?;
     // #1111: the simulation design is the dataset here, so a symbolic
     // covariate statistic resolves against the simulated covariates.
-    crate::api::bind_covariate_stats(&mut parsed, &text, &template)?;
-    let template = template;
+    crate::api::bind_covariate_stats(parsed, text, &template)?;
 
     // #2005: the template has no occasion labels, so without a model-side rule `fit()`
     // would refuse it with `E_IOV_MISSING_OCC` — after simulating, and with the dataset
@@ -764,9 +741,13 @@ pub fn run_model_simulate_with_overrides(
     ) {
         return Err(EngineError::from_diagnostic(d));
     }
+    Ok(template)
+}
 
-    // Simulate
-    eprintln!("Simulating {} subjects (seed={seed})...", sim_spec.n_subjects);
+/// Simulate `n_sim` replicates of the population [`simulation_design`] built.
+fn simulate_design(
+    parsed: &mut ParsedModel, sim_spec: &SimulationSpec, template: &Population, n_sim: usize,
+) -> Result<SimulationOutput, EngineError> {
     // The simulation's only: the model gets its own back before the fit below, which reads a
     // setting of its options that is at the default as "keep the model's" (#1212).
     let sim_solver = super::run_spec::solver_options(&sim_spec.run, &parsed.fit_options)?;
@@ -775,35 +756,84 @@ pub fn run_model_simulate_with_overrides(
     // planned study end (#522). `match_method = None` makes this identical to
     // `simulate_with_seed` for the Gaussian path (same seeded RNG, no matching),
     // and the `None`-matching branch cannot error.
-    let SimulationOutput { results: sim_results, warnings: mut sim_warnings, .. } =
-        simulate_with_options_diag(
-            &parsed.model,
-            &template,
-            &parsed.model.default_params,
-            1,
-            &SimulateOptions {
-                seed: Some(seed),
-                match_method: None,
-                horizon: sim_spec.horizon,
-                // The template subjects carry no occasion labels, so a derived rule is the
-                // only way an IOV model's κ is drawn here (#1955). Without one,
-                // `check_simulation_iov_occasions` above has already refused the template
-                // with `E_IOV_MISSING_OCC` (#2005), so `W_IOV_NO_OCCASIONS` never reaches here.
-                iov_occasion: Some(parsed.fit_options.iov_occasion.clone()),
-            },
-        )
-        // The step's prefix goes into the message, `"simulation failed: {e}"` byte for byte,
-        // with the simulation's diagnostic kept for `code()` / `block()`. Not `in_context`:
-        // `context()` names an entry point, and it would overwrite an inner one (#2062 review
-        // 2, F4).
-        .map_err(|e| {
-            let text = format!("simulation failed: {e}");
-            match e.diagnostic() {
-                Some(d) => EngineError::from_diagnostic_keeping_text(d.clone(), text),
-                None => EngineError::uncoded(text),
-            }
-        })?;
+    let output = simulate_with_options_diag(
+        &parsed.model,
+        template,
+        &parsed.model.default_params,
+        n_sim,
+        &SimulateOptions {
+            seed: Some(sim_spec.run.seed.unwrap_or(RunOptions::DEFAULT_SEED)),
+            match_method: None,
+            horizon: sim_spec.horizon,
+            // The template subjects carry no occasion labels, so a derived rule is the
+            // only way an IOV model's κ is drawn here (#1955). Without one,
+            // `check_simulation_iov_occasions` above has already refused the template
+            // with `E_IOV_MISSING_OCC` (#2005), so `W_IOV_NO_OCCASIONS` never reaches here.
+            iov_occasion: Some(parsed.fit_options.iov_occasion.clone()),
+        },
+    )
+    // The step's prefix goes into the message, `"simulation failed: {e}"` byte for byte,
+    // with the simulation's diagnostic kept for `code()` / `block()`. Not `in_context`:
+    // `context()` names an entry point, and it would overwrite an inner one (#2062 review
+    // 2, F4).
+    .map_err(|e| {
+        let text = format!("simulation failed: {e}");
+        match e.diagnostic() {
+            Some(d) => EngineError::from_diagnostic_keeping_text(d.clone(), text),
+            None => EngineError::uncoded(text),
+        }
+    })?;
     parsed.model.sync_ode_solver_opts(&parsed.fit_options);
+    Ok(output)
+}
+
+/// Every refusal a run of the `[simulation]` design raises up to its simulation: the run's own
+/// steps, with no replicate.
+pub(super) fn check_simulation_design(
+    parsed: &mut ParsedModel, text: &str,
+) -> Result<(), EngineError> {
+    let sim_spec =
+        parsed.simulation.clone().ok_or_else(crate::entry_refusals::simulation_block_missing)?;
+    let template = simulation_design(parsed, &sim_spec, text)?;
+    simulate_design(parsed, &sim_spec, &template, 0).map(drop)
+}
+
+/// Simulate the synthetic design of a `[simulation]` block and fit the simulated data.
+///
+/// `model_path` is a model file, or a run spec (`.ferxsim`, #948) whose model or itself holds
+/// the block. The block's ODE solver settings apply to the simulation; the fit runs at the
+/// model's `[fit_options]`. One dataset is simulated, so `n_sim` above 1 is refused.
+pub fn run_model_simulate(model_path: &str) -> Result<(FitResult, Population), EngineError> {
+    run_model_simulate_with_overrides(model_path, &RunOverrides::default())
+}
+
+/// [`run_model_simulate`] with the front-end overrides of [`RunOverrides`], so
+/// `ferx model.ferx --simulate --threads 1` is not vetoed by the model file's
+/// `[fit_options] threads` either (#1416). `inits_from_nca` is inert here — a
+/// simulated design has no observed data to run NCA on.
+pub fn run_model_simulate_with_overrides(
+    model_path: &str, overrides: &RunOverrides,
+) -> Result<(FitResult, Population), EngineError> {
+    use std::collections::HashMap;
+
+    // One read of the model file (#1752), as in `prepare_run_with_inits`.
+    let spec = super::RunSpec::load(model_path)?;
+    let unused_policy = spec.unused_policy()?;
+    let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } = spec;
+    let model_path = &*model_path.to_string_lossy();
+    let sim_spec =
+        parsed.simulation.clone().ok_or_else(crate::entry_refusals::simulation_block_missing)?;
+    let seed = sim_spec.run.seed.unwrap_or(RunOptions::DEFAULT_SEED);
+    set_model_name(&mut parsed.model, model_path);
+
+    eprintln!("Model: {}", parsed.model.name);
+
+    let template = simulation_design(&mut parsed, &sim_spec, &text)?;
+
+    // Simulate
+    eprintln!("Simulating {} subjects (seed={seed})...", sim_spec.n_subjects);
+    let SimulationOutput { results: sim_results, warnings: mut sim_warnings, .. } =
+        simulate_design(&mut parsed, &sim_spec, &template, 1)?;
     sim_warnings.extend(super::run_spec::solver_conflicts(&sim_spec.run, &parsed.fit_options));
     sim_warnings.extend(unused_policy);
 
@@ -816,6 +846,10 @@ pub fn run_model_simulate_with_overrides(
         sims_by_id.entry(s.id.as_str()).or_default().push(s);
     }
 
+    #[cfg(feature = "survival")]
+    let binary_cmts: Vec<usize> = parsed.model.binary_cmts();
+    #[cfg(feature = "survival")]
+    let count_cmts: Vec<usize> = parsed.model.count_cmts();
     let mut population = template;
     // A subject that produced *zero* simulated rows (a binary-only design whose
     // linear predictor is NaN for every record — see the binary write-back below)
