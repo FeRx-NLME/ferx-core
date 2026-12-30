@@ -530,13 +530,18 @@ fn a_check_reports_the_refusals_of_a_run() {
 
     // A static run: the checks of its data.
     let covariate = MODEL.replace("V  = TVV", "V  = TVV * AGE");
-    let covariate = covariate.replace("  WT continuous", "  WT continuous\n  AGE continuous");
-    let static_run = Files::new(&covariate);
-    let path = static_run.spec(HEAD);
-    let report = validate_model_file(path.to_str().unwrap(), None);
-    let codes: Vec<_> =
-        report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
-    assert_eq!(codes, ["E_MISSING_COVARIATE"]);
+    // Declared, the reader refuses the missing column; undeclared, only those checks see it.
+    let declared = covariate.replace("  WT continuous", "  WT continuous\n  AGE continuous");
+    let undeclared = covariate.replace("[covariates]\n  WT continuous\n", "");
+    assert!(!undeclared.contains("[covariates]"));
+    for model in [declared, undeclared] {
+        let static_run = Files::new(&model);
+        let path = static_run.spec(HEAD);
+        let report = validate_model_file(path.to_str().unwrap(), None);
+        let codes: Vec<_> =
+            report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, ["E_MISSING_COVARIATE"]);
+    }
 
     // A note of the run is a warning of the check.
     let path = files.spec(&format!("{HEAD}{POLICY}[simulation]\n  times = [1]\n"));
