@@ -17,7 +17,9 @@ fn dataset(dir: &Path, covariates: &[String], loading: bool) -> PathBuf {
         if loading {
             row(0.0, 1000.0, 1);
         }
-        [1.0, 30.0, 100.0].map(|t| row(t, 0.0, 0));
+        for t in [1.0, 30.0, 100.0] {
+            row(t, 0.0, 0);
+        }
     }
     let path = dir.join("d.csv");
     std::fs::write(&path, csv.replace(",\n", "\n")).unwrap();
