@@ -1602,3 +1602,72 @@ fn both_kernels_sample_a_nested_posterior() {
         .collect();
     assert_moments("rw", &draws, &mean, &cov);
 }
+
+/// SAEM fits a nested model with either kernel. The model is linear in its random effects with
+/// additive error, so FOCEI's marginal is exact: it is the reference and the score. `ET` has no
+/// random effect, so hmc moves it together with every draw.
+#[test]
+fn saem_reaches_the_exact_nested_marginal() {
+    let text = NESTED_MODEL
+        .replace("  level STUDY", "  omega ETA ~ 4.0\n  level STUDY")
+        .replace("kappa K_ST ~ 0.09", "kappa K_ST ~ 2.0")
+        .replace("kappa K_ARM ~ 0.16", "kappa K_ARM ~ 2.0")
+        .replace("E = TVE * exp(K_ST + K_ARM)", "E = TVE + ETA + K_ST + K_ARM");
+    let mut rng = StdRng::seed_from_u64(60);
+    let mut draw = |sd: f64| sd * rng.sample::<f64, _>(StandardNormal);
+    let mut csv = String::from("ID,STUDY,ARM,TIME,DV\n");
+    for id in 1..=20 {
+        let eta = draw(3.0);
+        for study in 1..=2 {
+            let ks = draw(2.0);
+            for arm in 1..=2 {
+                let e = 20.0 + eta + ks + draw(2.5);
+                for t in [1.0, 2.0, 8.0, 24.0] {
+                    let dv = e * t / (t + 3.0) + draw(1.0);
+                    csv.push_str(&format!("{id},{study},{arm},{t},{dv:.4}\n"));
+                }
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("nested.csv");
+    std::fs::write(&path, csv).unwrap();
+    let (model, pop, _) = crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
+        &text,
+        path.to_str().unwrap(),
+        usize::MAX,
+    );
+    let fit = |params: &ModelParameters, options: FitOptions| {
+        let options = FitOptions { run_covariance_step: false, verbose: false, ..options };
+        crate::fit(&model, &pop, params, &options).expect("fits")
+    };
+    let focei = FitOptions { method: EstimationMethod::FoceI, ..FitOptions::default() };
+    let best = fit(&model.default_params, focei.clone());
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+        let got = fit(
+            &model.default_params,
+            FitOptions {
+                method: EstimationMethod::Saem,
+                saem_kernel: kernel,
+                saem_seed: Some(1),
+                ..FitOptions::default()
+            },
+        );
+        assert!(
+            !got.warnings.iter().any(|w| w.contains("saem_kernel = hmc")),
+            "{kernel:?}: {:?}",
+            got.warnings
+        );
+        let mut p = model.default_params.clone();
+        p.theta = got.theta.clone();
+        p.omega = OmegaMatrix::from_matrix(got.omega.clone(), p.omega.eta_names.clone(), true);
+        let names = p.omega_iov.as_ref().expect("has one").eta_names.clone();
+        let diag = got.omega_iov.as_ref().expect("fitted").diagonal();
+        p.omega_iov = Some(OmegaMatrix::from_diagonal(diag.as_slice(), names));
+        p.sigma.values = got.sigma.clone();
+        let at = fit(&p, FitOptions { outer_maxiter: 0, ..focei.clone() });
+        let excess = at.ofv - best.ofv;
+        println!("{kernel:?}: {excess:.3} above the exact optimum {:.3}", best.ofv);
+        assert!(excess > -1e-3 && excess < 8.0, "{kernel:?}: {excess}");
+    }
+}
