@@ -63,7 +63,7 @@ $$
 p(\eta_i | y_i, \theta, \Omega, \sigma)
 $$
 
-Three samplers are available:
+Four samplers are available:
 
 #### Metropolis-Hastings (default, `n_leapfrog = 0`)
 
@@ -138,6 +138,60 @@ CPU is the SAEM stage's user+sys, 3 seeds on an uncontended lane at `--threads 2
 Busulfan's 7 is quoted as a bracket because the count it resolves to sits between
 two measured cells (6 → 4.40 s and 8 → 4.23 s, against 7.10 s at 20) whose costs
 differ by less than the run-to-run spread.
+
+#### HMC at the posterior's own scale (`saem_kernel = hmc`) {#saem-hmc}
+
+`saem_kernel = hmc` replaces the random walk by one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
+
+- **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
+- **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
+- **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a trajectory rejected with acceptance $\alpha$ is, with probability $1-\alpha$, tried again with a fifth of the step and five times the steps.
+- **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
+- **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change.
+
+Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
+
+**Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. With a correlated (`block_sigma`) or log-transformed residual a θ without a random effect keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
+
+**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two, three to five where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The random walk scores 6 to 20 values.
+
+Gap in −2 log L to the best value over all fits of a model (median over 20 to 40 seeds, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
+
+| model | gap `rw` | gap `hmc` | within 0.5, `rw` / `hmc` | 10⁹ instructions, `rw` / `hmc` |
+|---|---|---|---|---|
+| warfarin, closed form / ODE | 0.01 / 0.01 | 0.00 / 0.00 | 40 / 40 of 40 | 0.8 / 0.5, 1.4 / 0.6 |
+| FREM, two covariates | 0.01 | 0.00 | 20 / 20 of 20 | 2.9 / 0.9 |
+| occasion effects | 0.66 | 0.09 | 17 / 39 of 40 | 3.2 / 0.9 |
+| two compartments, covariates | 0.55 | 0.06 | 19 / 39 of 40 | 3.3 / 2.3 |
+| power covariate effect | 0.42 | 0.01 | 21 / 40 of 40 | 5.5 / 2.7 |
+| `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 5.1 |
+| `emax_pkpd` | 62 | 0.02 | 1 / 20 of 20 | 4.5 / 0.7 |
+| fixed assay error 0.3 % | 0.25 | 0.13 | 14 / 16 of 20 | 1.4 / 1.5 |
+| fixed assay error 0.03 % | 4.6 | 0.18 | 1 / 18 of 20 | 1.4 / 1.6 |
+| sparse, 3 η | 2.5 | 1.9 | 0 / 0 of 20 | 15.7 / 9.3 |
+| 11-state ODE, 12 η | 3.7 | 2.6 | 0 / 0 of 20 | 47.8 / 12.6 |
+| `tte_gompertz`, events alone | 0.75 | 0.28 | 7 / 16 of 20 | 0.95 / 1.3 |
+| `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.8 |
+| `pktte_joint`, PK and an event | 0.21 | 0.01 | 16 / 20 of 20 | 23.1 / 5.0 |
+| `count_nb`, counts | 0.48 | 0.01 | 10 / 20 of 20 | 13.3 / 3.8 |
+
+On 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6. On 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
+
+##### Longer runs with `hmc` {#saem-hmc-run-length}
+
+The defaults are 150 + 250 iterations. Median gap in −2 log L to the best fit found, by `n_exploration` + `n_convergence`, over 6 seeds each, so small differences are within the noise:
+
+| model | 150 + 250 | 150 + 1000 | 400 + 1000 | 1000 + 250 | 1000 + 1000 |
+|---|---|---|---|---|---|
+| two compartments, covariates | 0.06 | 0.007 | 0.02 | 0.05 | 0.03 |
+| occasions | 0.09 | 0.03 | 0.03 | 0.10 | 0.02 |
+| sparse | 1.39 | 0.76 | 0.29 | 0.52 | 0.28 |
+| 11-state ODE, 12 subjects, 12 effects | 1.49 | 0.75 | 1.93 | 2.34 | 2.00 |
+
+- **For a final fit, lengthen `n_convergence` first.** 150 + 1000 is better on all four models, for 2.1 to 2.6 times the work.
+- **With sparse data, lengthen `n_exploration` as well.**
+- **With few subjects and many random effects, do not.** On the 11-state model small variances shrank towards zero in fits with a long exploration phase. The likely reason is that its step is 1, so nothing is averaged there; that is inferred from the phase in which it happens, not proven.
+- **`saem_step_exponent = 1`** (equal weights) came closer to the best on three simple covariate models at 2000 + 1000 iterations (mean gap 0.001 to 0.009 against 0.004 to 0.031, 8 seeds), but was worse than the default 0.6 on three of the four models above at 1000 + 1000.
 
 #### HMC (Hamiltonian Monte Carlo, `n_leapfrog > 0`)
 
@@ -757,6 +811,7 @@ estimates, so a negative difference is a better fit.
 | `imp_non_mu_ref` (IMP) | 14 θ | 0.23 | −1.5, −2.6 |
 | IMPMAP, σ only (3 models) | 1 | 0.39 to 0.54 | 0.000 |
 | SAEM, σ only, `rw` (8 models, 20 seeds) | 1 to 2 | 0.97 to 1.00 | none beyond the noise |
+| SAEM, σ only, `hmc` (13 models, 20 seeds) | 1 to 2 | 0.67 to 0.93 | within ±0.05 |
 | SAEM, 2 θ on an ODE model (`frac_ode`) | 3 | 1.14 | within ±1.3 |
 
 The gain on the multi-θ models is mostly BOBYQA's old budget, not Newton: BOBYQA spends
@@ -1060,7 +1115,9 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 `θ ← θ + γ_θ·(θ* − θ)` during exploration, with `γ_θ` capped at the value
 you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
-with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below:
+with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below.
+Under [`saem_kernel = hmc`](#saem-hmc) neither the option nor that default
+reaches θ, only σ: a θ without an ETA moves together with the ETAs there.
 
 ```
 [fit_options]
