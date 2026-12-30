@@ -25,9 +25,16 @@
 //!
 //! Away from the mode the posterior can be far narrower than there, in a curved tail say, and
 //! there the step is unstable: a chain that gets in would stay for hundreds of iterations. So a
-//! trajectory rejected with acceptance `α` is, with probability `1 − α`, tried again from the same
-//! start with a fifth of the step and five times the steps: delayed rejection (Modi, Barnett &
-//! Carpenter, arXiv 2110.00610, §3 and eq. 30–31). Where the first step fits it hardly ever runs.
+//! rejected trajectory is tried again from the same start with a fifth of the step and five times
+//! the steps: delayed rejection (Modi, Barnett & Carpenter, arXiv 2110.00610, §3 and eq. 30–31).
+//! Two things about it are our own choice:
+//! - It runs only after an acceptance below 1/6. With the first try from its end it takes the
+//!   gradients of six first tries, so it pays only where a new first try is accepted less than
+//!   once in six; after an ordinary rejection it hardly ever succeeds.
+//! - It is one macro step of Tran, Kleppe & Bou-Rabee (arXiv 2610.16506, Algorithm 1): its steps
+//!   are halved, to a sixteenth at most, until the energy ranges over no more than ln 6 along the
+//!   trajectory, the error at which a trajectory is accepted once in six. A fifth of the step is
+//!   still too long where the curvature is 200 times the mode's.
 //!
 //! The parameters at an iteration fix `L` and `ε`, never the chain's state or its past, so each
 //! transition leaves that iteration's posterior invariant.
@@ -376,21 +383,57 @@ impl Point {
     }
 
     /// The end of `steps` leapfrog steps, the momentum first multiplied by `flip`. `None` where a
-    /// gradient fails on the way.
+    /// gradient fails on the way, or once the energy has ranged over more than `within` among the
+    /// points so far, the start included.
     fn leapfrog(
         &self, flip: f64, l: &DMatrix<f64>, target: &Target<'_>, step: f64, steps: usize,
+        within: f64,
     ) -> Option<Point> {
         let pull = |g: &[f64]| l.tr_mul(&DVector::from_column_slice(g)) * (0.5 * step);
         let (mut z, mut p) = (self.z.clone(), &self.p * flip);
+        let (mut low, mut high) = (self.energy(), self.energy());
         let mut end = None;
         for _ in 0..steps {
             p -= pull(end.as_ref().map_or(&self.at.gradient, |e: &Eval| &e.gradient));
             z += l * &p * step;
-            end = Some(target.nll_gradient(z.as_slice(), None)?);
-            p -= pull(&end.as_ref()?.gradient);
+            let at = target.nll_gradient(z.as_slice(), None)?;
+            p -= pull(&at.gradient);
+            let energy = at.nll + 0.5 * p.norm_squared();
+            // Written so that a NaN is out of range.
+            if !(energy - low <= within && high - energy <= within) {
+                return None;
+            }
+            (low, high) = (low.min(energy), high.max(energy));
+            end = Some(at);
         }
         Some(Point { z, p, at: end? })
     }
+
+    /// The second try's trajectory, a macro step of Tran, Kleppe & Bou-Rabee (arXiv 2610.16506,
+    /// Algorithm 1): the first of `steps` leapfrog steps of `step`, each halved 0 to [`HALVINGS`]
+    /// times, on which the energy stays within [`tolerance`]. `None`, so no move, where none does,
+    /// and where fewer halvings would do from the end with the momentum reversed: the trajectory
+    /// back would then be another one. What is left is its own inverse and preserves volume.
+    fn refined(
+        &self, l: &DMatrix<f64>, target: &Target<'_>, step: f64, steps: usize,
+    ) -> Option<Point> {
+        let halved = |from: &Point, flip: f64, halvings: u32| {
+            let fine = 1_usize << halvings;
+            from.leapfrog(flip, l, target, step / fine as f64, steps * fine, tolerance())
+        };
+        let (halvings, end) = (0..=HALVINGS).find_map(|h| Some((h, halved(self, 1.0, h)?)))?;
+        (0..halvings).all(|h| halved(&end, -1.0, h).is_none()).then_some(end)
+    }
+}
+
+/// How often a step of the second try can be halved: to a sixteenth. Our choice: that step is
+/// stable up to 30,000 times the mode's curvature, and 340 times is the most we have seen.
+const HALVINGS: u32 = 4;
+
+/// The range of the energy a second try refines its steps to: that of a trajectory accepted once
+/// in `RETRY + 1`, the acceptance below which it runs ([`tried_again`]).
+fn tolerance() -> f64 {
+    ((RETRY + 1) as f64).pln()
 }
 
 /// The Metropolis probability of moving from energy `from` to `to`; an undefined end is refused.
@@ -403,16 +446,27 @@ fn metropolis(from: f64, to: Option<&Point>) -> f64 {
     }
 }
 
-/// The probability of accepting a second try from energy `from` to `to`, `accept` the acceptance
-/// of the first try and `back` that of the first try from the other end: each end is left with
-/// `1 − α` for the rejection times `1 − α` for trying again (Modi et al., eq. 30).
-fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
-    let odds = (1.0 - back) / (1.0 - accept);
-    (from - to).pexp() * odds * odds
+/// Whether a rejected trajectory of acceptance `accept` is tried again. A second try takes the
+/// gradients of `RETRY + 1` first ones, the look back included, so it pays only where a new first
+/// try is accepted less than once in as many. (After an ordinary rejection it hardly ever succeeds.)
+fn tried_again(accept: f64) -> bool {
+    accept < 1.0 / (RETRY + 1) as f64
 }
 
-/// One transition; whether it moved. A rejected trajectory is tried again with a smaller step, with
-/// probability `1 − α` of the first try's acceptance `α`.
+/// The probability of accepting a second try from energy `from` to `to`, `accept` the acceptance
+/// of the first try and `back` that of the first try from the other end: each end is left with
+/// `1 − α` for the rejection, and nothing where it is not tried again (delayed rejection with a
+/// second stage that depends on the start alone: Tierney & Mira 1999, Green & Mira 2001).
+fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
+    if tried_again(back) {
+        (from - to).pexp() * (1.0 - back) / (1.0 - accept)
+    } else {
+        0.0
+    }
+}
+
+/// One transition; whether it moved. A trajectory whose acceptance is very low, so where the step
+/// is far too long, is tried again with steps as small as the energy asks for.
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
 ) -> bool {
@@ -432,20 +486,19 @@ pub(crate) fn transition(
         p: DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal)),
         at,
     };
-    let first = start.leapfrog(1.0, l, target, step, steps);
+    let first = start.leapfrog(1.0, l, target, step, steps, f64::INFINITY);
     let accept = metropolis(start.energy(), first.as_ref());
     let mut end = first.filter(|_| rng.random::<f64>() < accept);
-    if end.is_none() && rng.random::<f64>() < 1.0 - accept {
-        let (step2, steps2) = (step / RETRY as f64, RETRY * steps);
-        end = start.leapfrog(1.0, l, target, step2, steps2).filter(|second| {
-            let u = rng.random::<f64>();
+    if end.is_none() && tried_again(accept) {
+        let u = rng.random::<f64>();
+        end = start.refined(l, target, step / RETRY as f64, RETRY * steps).filter(|second| {
             let (from, to) = (start.energy(), second.energy());
             // A NaN is no `<`, so it rejects.
             let passes = |back: f64| u < second_try(from, to, accept, back);
             // What the first try from there, with the momentum reversed, would have done; not
             // needed where the test fails whatever that is.
             passes(0.0) && {
-                let back = second.leapfrog(-1.0, l, target, step, steps);
+                let back = second.leapfrog(-1.0, l, target, step, steps, f64::INFINITY);
                 passes(metropolis(to, back.as_ref()))
             }
         });

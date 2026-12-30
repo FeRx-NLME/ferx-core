@@ -145,7 +145,7 @@ differ by less than the run-to-run spread.
 
 - **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
 - **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
-- **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a trajectory rejected with acceptance $\alpha$ is, with probability $1-\alpha$, tried again with a fifth of the step and five times the steps.
+- **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a rejected trajectory whose acceptance was below 1/6 is tried again with a fifth of the step and five times the steps, each halved further, to a sixteenth at most, until the energy stays within ln 6 along the way.
 - **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
 - **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change.
 
@@ -153,29 +153,29 @@ Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc
 
 **Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. With a correlated (`block_sigma`) or log-transformed residual a θ without a random effect keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
-**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two, three to five where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
+**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
 
-Gap in −2 log L to the best value over all fits of a model (median over 20 to 40 seeds, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
+Gap in −2 log L to the best value over all fits of a model (median over 20 seeds for `hmc` and 20 to 40 for `rw`, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
 
 | model | gap `rw` | gap `hmc` | within 0.5, `rw` / `hmc` | 10⁹ instructions, `rw` / `hmc` |
 |---|---|---|---|---|
-| warfarin, closed form / ODE | 0.01 / 0.01 | 0.00 / 0.00 | 40 / 40 of 40 | 0.8 / 0.5, 1.4 / 0.6 |
-| FREM, two covariates | 0.01 | 0.00 | 20 / 20 of 20 | 2.9 / 0.9 |
-| occasion effects | 0.66 | 0.09 | 17 / 39 of 40 | 3.2 / 0.9 |
-| two compartments, covariates | 0.55 | 0.06 | 19 / 39 of 40 | 3.3 / 2.3 |
-| power covariate effect | 0.42 | 0.01 | 21 / 40 of 40 | 5.5 / 2.7 |
-| `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 5.1 |
+| warfarin, closed form / ODE | 0.01 / 0.01 | 0.00 / 0.00 | 40 of 40 / 20 of 20 | 0.8 / 0.4, 1.4 / 0.6 |
+| FREM, two covariates | 0.01 | 0.00 | 20 / 20 of 20 | 2.9 / 0.8 |
+| occasion effects | 0.66 | 0.10 | 17 of 40 / 20 of 20 | 3.2 / 0.8 |
+| two compartments, covariates | 0.55 | 0.05 | 19 of 40 / 19 of 20 | 3.3 / 2.1 |
+| power covariate effect | 0.42 | 0.01 | 21 of 40 / 20 of 20 | 5.5 / 2.6 |
+| `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 4.8 |
 | `emax_pkpd` | 62 | 0.02 | 1 / 20 of 20 | 4.5 / 0.7 |
-| fixed assay error 0.3 % | 0.25 | 0.13 | 14 / 16 of 20 | 1.4 / 1.5 |
-| fixed assay error 0.03 % | 4.6 | 0.18 | 1 / 18 of 20 | 1.4 / 1.6 |
-| sparse, 3 η | 2.5 | 1.9 | 0 / 0 of 20 | 15.7 / 9.3 |
-| 11-state ODE, 12 η | 3.7 | 2.6 | 0 / 0 of 20 | 47.8 / 12.6 |
-| `tte_gompertz`, events alone | 0.75 | 0.28 | 7 / 16 of 20 | 0.95 / 1.3 |
-| `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.8 |
-| `pktte_joint`, PK and an event | 0.21 | 0.01 | 16 / 20 of 20 | 23.1 / 5.0 |
+| fixed assay error 0.3 % | 0.25 | 0.19 | 14 / 17 of 20 | 1.4 / 1.4 |
+| fixed assay error 0.03 % | 4.6 | 0.14 | 1 / 17 of 20 | 1.4 / 1.6 |
+| sparse, 3 η | 2.5 | 1.8 | 0 / 0 of 20 | 15.7 / 8.4 |
+| 11-state ODE, 12 η | 3.7 | 2.2 | 0 / 0 of 20 | 47.8 / 10.6 |
+| `tte_gompertz`, events alone | 0.75 | 0.27 | 7 / 16 of 20 | 0.95 / 1.3 |
+| `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.6 |
+| `pktte_joint`, PK and an event | 0.21 | 0.01 | 16 / 20 of 20 | 23.1 / 4.9 |
 | `count_nb`, counts | 0.48 | 0.01 | 10 / 20 of 20 | 13.3 / 3.8 |
 
-On 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6. On 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
+With a 0.3 % assay error 49 of 60 fits came within 0.5. Measured before the second try took its present form, which changed the fits of neither model beyond the noise: on 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6, and on 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
 
 ##### Longer runs with `hmc` {#saem-hmc-run-length}
 

@@ -22,12 +22,14 @@ define $z = \hat z + Lx$. The posterior of $x$ is close to a unit normal, on whi
 | $n \ge 2$ | Our choice: room to the stability limit |
 | Step within ±20 % | Neal 2011, §3.2 (against periodicity) and the interval of his §3.3 |
 | Second try with a smaller step | Delayed rejection: Modi, Barnett and Carpenter 2021 (arXiv 2110.00610), §3, with the probability of their eq. 31. The factor 5 is from their grid of 2, 5 and 10 |
+| Second try only after an acceptance below 1/6 | Our choice, derived [below](#saem-hmc-second-try). That a second stage may depend on the first is Tierney and Mira 1999 and Green and Mira 2001 |
+| Second try's steps halved where the energy asks for it | The macro step of Tran, Kleppe and Bou-Rabee 2026 (arXiv 2610.16506, Algorithm 1), which is the step within an orbit of WALNUTS (Bou-Rabee, Carpenter, Kleppe and Liu, arXiv 2506.18746). Its use as the second stage of a delayed rejection, the tolerance ln 6 and the limit of four halvings are our choice |
 | Renewal of mode and curvature | Our choice: when the Robbins-Monro steps of σ since the last one sum to one |
 | θ without a random effect | Conditional augmentation: van Dyk and Meng 2001, §2, after Meng and van Dyk 1997. Its use for a θ without a random effect in SAEM is ours |
 
 ## Alternatives measured {#saem-hmc-alternatives}
 
-Where a standard method exists it was run against ours in the same kernel (20 paired seeds on 9 to 16 models, up to 280 on the closest). A standard method that was as good, within the noise and 0.1 in −2 log L, at no more than 10 % extra work was taken:
+Where a standard method exists it was run against ours in the same kernel (20 paired seeds on 9 to 16 models, up to 280 on the closest). A standard method that was as good, within the noise and 0.1 in −2 log L, at no more than 10 % extra work was taken. These rows were measured with a plain second try after every rejection; what the second try is now, and what that changed, is in [the next section](#saem-hmc-second-try).
 
 | Question | Standard method | Result | Used |
 |---|---|---|---|
@@ -40,11 +42,46 @@ Where a standard method exists it was run against ours in the same kernel (20 pa
 | Renewal | every iteration (f-SAEM) | 1.5 to 3.6 times the work; 0.13 [0.02, 0.25] better with a 0.3 % assay error, no better on eight other models | our rule |
 | | every fifth iteration throughout | 5 to 25 % more work, no difference beyond the noise | our rule |
 
+## The second try {#saem-hmc-second-try}
+
+Delayed rejection tries a rejected trajectory again from the same start $x$ with a fifth of the step and five times the steps, and accepts its end $y$ with probability
+$$\min\Big(1,\; e^{H(x)-H(y)}\,\frac{1-\alpha(y^-)}{1-\alpha(x)}\Big),$$
+where $\alpha(x)$ is the acceptance of the first try from $x$ and $y^-$ is $y$ with its momentum reversed (Modi et al., eq. 31). Two things are added to it. Both leave the transition exact.
+
+**It runs only where the step is far too long.** Let the second try run only after a first try with $\alpha(x) < c$. Its end is then accepted with the probability above if $\alpha(y^-) < c$ too, and never otherwise: the flow from $x$ to $y$, $e^{-H(x)}\,\mathbf 1[\alpha(x)<c]\,(1-\alpha(x))$ times that acceptance, is then the same as the flow back. The threshold follows from the cost. A second try takes five times the steps of a first one, and one more first try from its end: the gradients of six first tries. In their place the chain could have made six new first tries, so the second try pays only where a first try is accepted less than once in six, $c = 1/6$. After an ordinary rejection, where the acceptance is 0.85 to 0.9 on average, it hardly ever succeeded and always cost.
+
+**Its steps are halved where the energy asks for it.** A fifth of the step is stable up to about 150 times the curvature at the mode, and far out in the tail of an absorption rate we measured 200 to 340. So the second try is one macro step of Tran, Kleppe and Bou-Rabee: each of its steps is halved 0, 1, 2, 3 or 4 times, and the fewest halvings are taken with which the energy ranges over no more than $\delta$ along the whole trajectory, the start included. Where no number of halvings does, there is no second try. There is none either where fewer halvings would do from $y^-$: the trajectory back would then be a different one. What is left maps $x$ to $y$ and $y^-$ back to $x$ with its momentum reversed, and preserves volume, which is all the acceptance above asks of a trajectory.
+
+**What is from the literature and what is ours.** The macro step, the refusal that makes it reversible and the proof are Tran, Kleppe and Bou-Rabee's, who use it as the whole transition; WALNUTS uses it within a no-U-turn orbit. Ours are:
+
+- its place, as the second stage of a delayed rejection, so that a posterior the first step fits never pays for it;
+- the tolerance $\delta = \ln 6$, the energy error at which a trajectory is accepted once in six: the steps are halved where the plain second try would itself have been one to try again;
+- the limit of four halvings, a sixteenth of the fifth, which is stable up to 30,000 times the mode's curvature;
+- the threshold 1/6 and the second try's length, the quarter turn of the first.
+
+**What it changed** (20 paired seeds on 17 models at 150 + 250 iterations, 60 seeds with a 0.3 % assay error, and the 0.03 % assay at 1000 + 1000; against the plain second try after every rejection):
+
+| | work | fits | chains in one place for more than 100 iterations, 0.03 % assay, 1000 + 1000 |
+|---|---|---|---|
+| plain second try after every rejection | 1 | reference | 10 of 480, the longest 848 |
+| only after an acceptance below 1/6 | 0.94 (0.84 to 0.99) | none worse by 0.1; sparse data 0.08 [0.01, 0.15] | 8 of 480, the longest 803 |
+| and its steps halved | 0.95 (0.84 to 1.08) | the same on 13 models, to the last digit: no step is ever halved there. 0.3 % assay 0.04 [−0.02, 0.10], 0.03 % 0.00 [−0.08, 0.09] and −0.02 [−0.16, 0.13] in long runs | none, the longest 9 |
+
+The known cost: with a 0.03 % assay error the halved steps take 5 % more work than the threshold alone at 150 + 250 iterations and 14 % more at 1000 + 1000, where 4.4 % of the transitions halve their steps, at about 24 gradients each. On three models made afterwards to test it (assay errors of 0.1 % and 1 %, and two compartments with a fixed 0.3 %) it was no worse than the plain second try: −0.10 [−0.37, 0.08], 0.03 [−0.14, 0.20] and 0.00 [−0.01, 0.00], at 0.93 to 0.96 of the work.
+
+## Other samplers {#saem-hmc-samplers}
+
+Run in the same engine at the same mode and curvature, 20 paired seeds on 16 to 18 models, against the kernel with the plain second try:
+
+- **MALA** (one step of $1.65\,d^{-1/6}$, Roberts and Rosenthal 1998): 0.76 times the work (0.56 to 0.92), but worse on 5 of 16 models (occasion effects 0.13 [0.08, 0.19], the 0.3 % and 0.03 % assay 0.34 and 0.56, the 11-state ODE 0.74 [0.22, 1.24]), and 34 chains stayed in one place for more than 100 iterations against 1.
+- **NUTS** (Stan's, the step from dual averaging and then frozen): 1.28 times the work (1.04 to 1.50), better on three models (sparse data 0.65) and worse on four (0.03 % assay 0.31 [0.14, 0.47]). A tree takes at least three gradients, and on a unit normal its draws of $x^2$ stay correlated at about 0.45, where the quarter turn's are independent.
+- **WALNUTS** (`nuts-rs` 0.19.1, macro step 0.765, tolerance 0.5): 1.63 times the work (1.12 to 2.51) at 3.5 to 14.6 gradients per transition, for the same fits (311 against 312 of 360 within 0.5); it leaves no chain in one place. The macro step alone as the whole transition, without the tree, took 0.93 times the work but was worse with a 0.3 % assay error (0.10 [0.03, 0.17], 60 seeds): a refused refinement is a certain rejection, a third of the refined turns there.
+
 ## Long runs {#saem-hmc-long-runs}
 
 On `covmuref_shared_saem` at 1000 + 1000 iterations a single subject's chain could enter the long narrow tail of its posterior, where volume and absorption fall together, and stay there for hundreds of iterations. The curvature there is 30 times that at the mode and 1 % of the first steps were accepted. The θ followed that chain: 3 of 80 fits ended 0.5 to 1.8 above the best. With the second try none of 80 did (largest gap 0.2). With a fixed assay error of 0.03 % the chains never reached the tail of the absorption rate without it, at any run length, and ω² of KA came out at 0.22 instead of 0.26.
 
-The second try does not free every chain. With a fixed assay error of 0.03 % at 1000 + 1000 iterations 16 of 960 chains stayed in one place for more than 100 iterations, the longest for 848. Far out in the tail of the absorption rate the curvature is 200 to 340 times the mode's, and a fifth of the step is still too long. The fits ended no worse for it (median gap 0.15, against 0.10 with an adapted step; paired difference 0.05 [−0.04, 0.13]).
+A plain second try does not free every chain. With a fixed assay error of 0.03 % at 1000 + 1000 iterations 10 of 480 chains stayed in one place for more than 100 iterations, the longest for 848: far out in the tail of the absorption rate the curvature is 200 to 340 times the mode's, and a fifth of the step is still too long. With its steps halved where the energy asks for it ([above](#saem-hmc-second-try)) no chain stays for more than 9. The fits end the same (paired difference −0.02 [−0.16, 0.13]).
 
 While a step adapts it depends on the chain's past, and the draws are not exactly from the posterior. SAEM estimates from them, so the adaptation has to end early: run through a long exploration phase, dual averaging without the second try was 3.2 worse on sparse data; frozen after 150 transitions it is not worse there, with the second try or without. With one event per subject it is worse in short runs (150 + 250, 20 seeds): 0.41 [0.13, 0.69] on `tte_gompertz` and 0.58 [0.46, 0.70] on `tte_weibull`. While the step adapts the draws spread too little (on a unit normal with one effect their variance is 0.90), and where the data say little about an effect ω² follows them. Learned from 20 transitions the loss is 0.12 [−0.03, 0.34] and 0.16 [0.01, 0.31]. The fixed step is exact from the first iteration.
 
