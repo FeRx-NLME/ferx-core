@@ -1604,7 +1604,7 @@ fn test_saem_block_sigma_ofv_matches_foce() {
     use crate::parser::model_parser::parse_model_string;
 
     // Single-endpoint combined error with a fixed correlated $SIGMA block —
-    // the docs validation model (NONMEM FOCE OFV 18.7158, ferx FOCE 18.7274).
+    // the docs validation model (NONMEM FOCE OFV 18.7158, ferx FOCE 18.7158).
     let model = parse_model_string(crate::test_models::ONE_CPT_IV_1)
         .expect("fixed-param block_sigma combined model parses");
 
