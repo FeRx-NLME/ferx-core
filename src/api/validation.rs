@@ -9569,6 +9569,10 @@ fn validate_run_spec(
         if let (None, Some(block)) = (d.line, &d.block) {
             d.line = spec.parsed.block_lines.get(block).copied();
         }
+        // The report is on the spec: a line of the other file says so.
+        if d.line.is_some() && d.block.as_ref().is_some_and(|block| !spec.spec_has(block)) {
+            super::run_spec::name_model_file(&spec.model_path, d);
+        }
     }
     CheckReport::new(name, data, diags)
 }

@@ -141,6 +141,11 @@ fn headers(text: &str) -> Vec<(String, Option<String>, usize)> {
         .collect()
 }
 
+/// Say in the message of `d` that its line is one of the model file.
+pub(super) fn name_model_file(path: &Path, d: &mut Diagnostic) {
+    d.message = format!("in the model file {}: {}", path.display(), d.message);
+}
+
 /// A refusal of the spec file at `line`: the diagnostic carries the block and line, the
 /// message also names the file.
 fn refuse(path: &Path, line: Option<usize>, mut d: Diagnostic) -> EngineError {
@@ -328,16 +333,16 @@ impl RunSpec {
                 Some(named_line),
                 Diagnostic::error("E_MODEL_READ", m).with_block(RUN_SPEC_MODEL_BLOCK),
             ),
-            // The refusal is the model file's, and so is its line: name that file.
+            // The refusal's own text names the model file and the line; its diagnostic, which
+            // `ferx check` prints beside the spec's name, does not name the file.
             e => {
                 let e = model_refusal(e);
-                let shown = model_path.display().to_string();
                 match e.diagnostic().cloned() {
-                    Some(mut d) if !d.message.contains(&shown) => {
-                        d.message = format!("in the model file {shown}: {}", d.message);
-                        EngineError::from_diagnostic(d)
+                    Some(mut d) => {
+                        name_model_file(&model_path, &mut d);
+                        EngineError::from_diagnostic_keeping_text(d, e.to_string())
                     }
-                    _ => e,
+                    None => e,
                 }
             }
         })?;
@@ -610,7 +615,7 @@ impl RunSpec {
     }
 
     /// Whether the run was loaded from a run spec that holds `block`.
-    fn spec_has(&self, block: &str) -> bool {
+    pub(super) fn spec_has(&self, block: &str) -> bool {
         self.spec.as_ref().is_some_and(|(text, _)| headers(text).iter().any(|(n, ..)| n == block))
     }
 

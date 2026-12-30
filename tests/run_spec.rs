@@ -217,6 +217,14 @@ fn a_check_of_a_synthetic_design_reports_what_its_run_refuses() {
     let occasions = SIMULATED
         .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.01\n  sigma PROP")
         .replace("ETA_CL)\n  V", "ETA_CL + KAPPA_CL)\n  V");
+    let ode_cmt = SIMULATED
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "ode(states=[CENT])")
+        .replace(
+            "[error_model]",
+            "[odes]\n  d/dt(CENT) = -(CL / V) * CENT\n\n[scaling]\n  y = CENT / V\n\n[error_model]",
+        )
+        .replace("  seed ", "  cmt = 9\n  seed ");
+    let mut of_models_line = Vec::new();
     let edited = |from: &str, to: &str| {
         assert!(SIMULATED.contains(from));
         SIMULATED.replace(from, to)
@@ -226,16 +234,29 @@ fn a_check_of_a_synthetic_design_reports_what_its_run_refuses() {
         (edited("  times    = [1, 6, 24]\n", "  horizon = 24\n"), "has no `times`"),
         (edited("  seed ", "  cmt = 9\n  seed "), "9"),
         (weight, "covariate WT"),
+        // The refusal is about `[fit_options]`, which no file has here: there is no line.
+        (occasions.replace("[fit_options]\n  maxiter = 0\n  covariance = false\n", ""), "occasion"),
         (occasions, "occasion"),
+        (ode_cmt, "dose into compartment 9"),
     ] {
         let path = split(dir.path(), &text, "simulation");
         let run = run_model_simulate(path.to_str().unwrap()).err().expect(word);
         assert!(run.to_string().contains(word), "{run}");
         let refused = run.diagnostic().expect("a coded refusal");
         let found = check(&path, None);
-        let found: Vec<_> = found.iter().map(|d| (&d.code, &d.message)).collect();
-        assert_eq!(found, [(&refused.code, &refused.message)], "{word}");
+        let [found] = &found[..] else { panic!("{word}: {found:?}") };
+        assert_eq!(found.code, refused.code, "{word}");
+        // A line of the model file is not one of the spec, so the message says which file.
+        let blocks = std::fs::read_to_string(&path).unwrap();
+        let in_spec = |block: &String| blocks.contains(&format!("[{block}]"));
+        let of_model = found.line.is_some() && !found.block.as_ref().is_some_and(in_spec);
+        let named =
+            format!("in the model file {}: ", dir.path().join("runs/../model.ferx").display());
+        let expected = if of_model { named + &refused.message } else { refused.message.clone() };
+        assert_eq!(found.message, expected, "{word}");
+        of_models_line.push(of_model);
     }
+    assert!(of_models_line.contains(&true) && of_models_line.contains(&false));
 
     // A sound design, run options without a design, and a design beside a dataset, which such a
     // run does not read.

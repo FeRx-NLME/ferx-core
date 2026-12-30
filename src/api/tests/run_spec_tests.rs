@@ -325,6 +325,10 @@ fn a_fault_of_the_model_file_names_that_file() {
     let err = RunSpec::load(&path).err().unwrap();
     assert_eq!(err.code(), Some("E_UNKNOWN_BLOCK"), "{err}");
     let report = validate_model_file(path.to_str().unwrap(), None);
+    // The check prints the line beside the message; the run's message holds it.
+    let line = 1 + MODEL.lines().position(|l| l == "[scaling]").unwrap();
+    assert_eq!(report.diagnostics[0].line, Some(line));
+    assert!(err.to_string().contains(&format!("(line {line})")), "{err}");
     for message in [err.to_string(), report.diagnostics[0].message.clone()] {
         assert_eq!(message.matches("m.ferx").count(), 1, "{message}");
         assert!(message.contains("[scalling]"), "{message}");
