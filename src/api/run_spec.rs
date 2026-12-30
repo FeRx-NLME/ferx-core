@@ -29,6 +29,10 @@ use ferx_model::internal::*;
 /// The blocks of a run spec besides `[model]`.
 const RUN_BLOCKS: [&str; 4] = ["data", "data_selection", "simulation", "adaptive_dosing"];
 
+/// The blocks that describe one dataset. A model file states them for the data it was fitted
+/// to, so they do not follow the model to another dataset.
+const DATASET_BLOCKS: [&str; 2] = ["data", "data_selection"];
+
 /// The `[simulation]` keys that set the ODE solver.
 const SOLVER_KEYS: [&str; 3] = ["ode_method", "ode_reltol", "ode_abstol"];
 
@@ -53,6 +57,8 @@ pub struct RunSpec {
     pub text: String,
     /// The run-spec file's own text and hash; `None` when a model file was loaded.
     spec: Option<(String, String)>,
+    /// The rules of the model's dataset blocks the run does not use, for its warnings.
+    left_out: Vec<String>,
 }
 
 /// What a caller passes beside a run spec. A value given here wins over the spec's and is a
@@ -265,8 +271,8 @@ impl RunSpec {
     ///
     /// # Errors
     ///
-    /// `E_RUN_SPEC` for a spec that does not describe a run: no `[model]`, a block that is
-    /// also in the model file, `[fit_options]` or another block of the model file, an unknown
+    /// `E_RUN_SPEC` for a spec that does not describe a run: no `[model]`, a `[simulation]` or
+    /// `[adaptive_dosing]` block that is also in the model file, `[fit_options]` or another block of the model file, an unknown
     /// block or `[model]` key, a block written twice, a line outside any block. A file that
     /// cannot be read is `E_MODEL_READ`; one that does not parse has the parse's code. A
     /// refusal of the spec names the spec's path and line.
@@ -291,6 +297,7 @@ impl RunSpec {
                 parsed: source.parsed,
                 text: source.text,
                 spec: None,
+                left_out: Vec::new(),
             });
         }
 
@@ -313,6 +320,9 @@ impl RunSpec {
 
         let spec_headers = headers(&blocks);
         for (name, _, line) in &spec_headers {
+            if DATASET_BLOCKS.contains(&name.as_str()) {
+                continue;
+            }
             if let Some((_, _, in_model)) = headers(&model.text).iter().find(|(n, ..)| n == name) {
                 let message = format!(
                     "`[{name}]` is also in the model file {} (line {in_model}): keep it in one \
@@ -324,15 +334,38 @@ impl RunSpec {
             }
         }
 
-        // One text, so the split run is the run of one file. The model parsed alone, so what
-        // fails now is the spec's.
-        let mut text = model.text.clone();
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
+        let mut run = Self {
+            path: path.to_path_buf(),
+            model_path,
+            model_text: model.text,
+            model_hash: model.hash,
+            parsed: model.parsed,
+            text: String::new(),
+            spec: Some((spec_text, hash)),
+            left_out: Vec::new(),
+        };
+        // The spec's dataset brings its own selection; a selection alone replaces the model's.
+        let has = |block: &str| spec_headers.iter().any(|(n, ..)| n == block);
+        run.merge(match (has("data"), has("data_selection")) {
+            (true, _) => &DATASET_BLOCKS,
+            (false, true) => &["data_selection"],
+            (false, false) => &[],
+        })?;
+        Ok(run)
+    }
+
+    /// Parse the model without its `leave_out` blocks, followed by the spec's blocks, as one
+    /// text: the split run is the run of one file. The model parsed alone, so what fails here
+    /// is the spec's.
+    fn merge(&mut self, leave_out: &[&str]) -> Result<(), EngineError> {
+        let Some((spec_text, _)) = &self.spec else { return Ok(()) };
+        let path = self.path.as_path();
+        let (_, _, blocks) = read_structure(path, spec_text)?;
+        let spec_headers = headers(&blocks);
+        let mut text = without_blocks(&self.model_text, leave_out);
         let model_lines = text.lines().count();
         text.push_str(&blocks);
-        let mut parsed = parse_full_model_source(&text, &model_path).map_err(|e| {
+        let mut parsed = parse_full_model_source(&text, &self.model_path).map_err(|e| {
             let (block, line) = locate_in_spec(&blocks, &e);
             let mut d = super::validation::parse_error_to_diagnostic(&e);
             d.block = block.or(d.block);
@@ -345,27 +378,27 @@ impl RunSpec {
         if spec_headers.iter().any(|(n, ..)| n == "data") {
             let lines = edit(&blocks)?.block_lines("data");
             let (data, _) = parse_data_block(&lines).map_err(EngineError::uncoded)?;
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
             parsed.data_path = data.map(|d| resolve_against(&d, dir));
         }
-        Ok(Self {
-            path: path.to_path_buf(),
-            model_path,
-            model_text: model.text,
-            model_hash: model.hash,
-            parsed,
-            text,
-            spec: Some((spec_text, hash)),
-        })
+        self.left_out = left_out_rules(&self.model_text, spec_text, leave_out)?;
+        self.parsed = parsed;
+        self.text = text;
+        Ok(())
     }
 
     /// The run as an adaptive simulation of its `[adaptive_dosing]` policy.
+    ///
+    /// Resolve before reading the data: when `args` give a run spec without a `[data]` block
+    /// another dataset than the model's, [`parsed`](Self::parsed) and [`text`](Self::text)
+    /// lose the model's `[data]` and `[data_selection]`, which describe the model's data.
     ///
     /// # Errors
     ///
     /// `E_RUN_SPEC` when neither file has an `[adaptive_dosing]` block, or for an argument the
     /// option does not accept; `E_ADAPTIVE_OPTIONS` for a reference arm given twice.
-    pub fn resolve_adaptive(&self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
-        let Some(policy) = &self.parsed.adaptive_dosing else {
+    pub fn resolve_adaptive(&mut self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
+        let Some(policy) = self.parsed.adaptive_dosing.clone() else {
             return Err(self.missing_policy());
         };
         if policy.reference.is_some() && args.reference.is_some() {
@@ -374,16 +407,17 @@ impl RunSpec {
                  the `reference` and `arm_labels` arguments empty",
             ));
         }
-        self.resolve(args, Some(policy))
+        self.resolve(args, Some(&policy))
     }
 
-    /// The run as a simulation of the dataset's own doses.
+    /// The run as a simulation of the dataset's own doses. As
+    /// [`resolve_adaptive`](Self::resolve_adaptive), call it before reading the data.
     ///
     /// # Errors
     ///
     /// `E_RUN_SPEC` when the run has an `[adaptive_dosing]` policy, which a static simulation
     /// would leave out in silence, or for an argument only an adaptive run reads.
-    pub fn resolve_static(&self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
+    pub fn resolve_static(&mut self, args: &RunArguments) -> Result<ResolvedRun, EngineError> {
         let refuse_run = |message: String| {
             let d = crate::entry_refusals::run_spec_diag(None, message);
             Err(refuse(&self.path, None, d))
@@ -417,8 +451,17 @@ impl RunSpec {
     }
 
     fn resolve(
-        &self, args: &RunArguments, policy: Option<&AdaptiveDosingSpec>,
+        &mut self, args: &RunArguments, policy: Option<&AdaptiveDosingSpec>,
     ) -> Result<ResolvedRun, EngineError> {
+        let stated = self.parsed.data_path.clone();
+        let new_data = args
+            .data
+            .as_ref()
+            .filter(|d| !stated.as_ref().is_some_and(|s| super::run::paths_equivalent(s, d)));
+        if new_data.is_some() && !self.spec_has("data") {
+            self.merge(&DATASET_BLOCKS)?;
+        }
+
         let shown = self.path.display().to_string();
         let model_shown = self.model_path.display().to_string();
         let mut verification = Vec::new();
@@ -467,12 +510,7 @@ impl RunSpec {
         options.ode_reltol.get_or_insert(fit_options.ode_reltol);
         options.ode_abstol.get_or_insert(fit_options.ode_abstol);
 
-        let stated = self.parsed.data_path.clone();
         let data = args.data.clone().or_else(|| stated.clone());
-        let new_data = args
-            .data
-            .as_ref()
-            .filter(|d| !stated.as_ref().is_some_and(|s| super::run::paths_equivalent(s, d)));
         if let Some(new) = new_data {
             overrides("data", stated, new.clone());
         }
@@ -487,6 +525,7 @@ impl RunSpec {
         let new_data = new_data.map(String::as_str);
         if data.is_some() || policy.is_some() {
             warnings.extend(self.unused_design_keys()?);
+            warnings.extend(self.left_out.iter().cloned());
         }
         // A value the block syntax cannot hold, such as a path with a `#`, does not stop the run.
         let resolved_text = self
@@ -508,6 +547,11 @@ impl RunSpec {
             },
             warnings,
         })
+    }
+
+    /// Whether the run was loaded from a run spec that holds `block`.
+    fn spec_has(&self, block: &str) -> bool {
+        self.spec.as_ref().is_some_and(|(text, _)| headers(text).iter().any(|(n, ..)| n == block))
     }
 
     /// The `[simulation]` keys that describe a synthetic design, which a run on a dataset
@@ -538,9 +582,7 @@ impl RunSpec {
         let model_headers = headers(&self.model_text);
         let in_model = |block: &str| model_headers.iter().any(|(n, ..)| n == block);
         let spec = self.spec.as_ref().map(|(text, _)| text).filter(|_| {
-            !in_model("simulation")
-                && !(policy.is_some() && in_model("adaptive_dosing"))
-                && !(new_data.is_some() && in_model("data"))
+            !in_model("simulation") && !(policy.is_some() && in_model("adaptive_dosing"))
         });
         let mut out = edit(spec.unwrap_or(&self.text))?;
         let mut set = |block: &str, key: &str, value: &str| {
@@ -560,9 +602,11 @@ impl RunSpec {
                 }
             }
         }
-        // A `[data]` block of the model file resolves on its own beside a run spec.
+        // A run spec on the model's own data leaves the dataset to the model file: a `[data]`
+        // block in the spec would leave the model's selection out.
         let data = new_data.or(self.parsed.data_path.as_deref());
-        if let Some(data) = data.filter(|_| spec.is_none() || !in_model("data")) {
+        let keep_models = spec.is_some() && new_data.is_none() && !self.spec_has("data");
+        if let Some(data) = data.filter(|_| !keep_models) {
             set("data", "path", &absolute(data))?;
         }
         for key in RunOptions::KEYS {
@@ -596,6 +640,48 @@ impl RunSpec {
         }
         Ok(out.render())
     }
+}
+
+/// `text` with the lines of `blocks` emptied, so the others keep their line numbers.
+fn without_blocks(text: &str, blocks: &[&str]) -> String {
+    let mut inside = false;
+    let mut out = String::with_capacity(text.len() + 1);
+    for line in text.lines() {
+        if let Some((name, _)) = block_header(strip_line_comment(line).trim()) {
+            inside = blocks.contains(&name.as_str());
+        }
+        if !inside {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// One note per block of `blocks` with a rule the model file states and the run spec does not
+/// repeat. The dataset's path is no rule: another one replaces it by design.
+fn left_out_rules(model: &str, spec: &str, blocks: &[&str]) -> Result<Vec<String>, EngineError> {
+    let (model, spec) = (edit(model)?, edit(spec)?);
+    let squeezed = |line: &str| line.split_whitespace().collect::<String>();
+    let mut notes = Vec::new();
+    for block in blocks {
+        let repeated: Vec<String> = spec.block_lines(block).iter().map(|l| squeezed(l)).collect();
+        let rules: Vec<String> = model
+            .block_lines(block)
+            .into_iter()
+            .filter(|l| *block != "data" || l.split('=').next().map(str::trim) != Some("path"))
+            .filter(|l| !repeated.contains(&squeezed(l)))
+            .map(|l| format!("`{l}`"))
+            .collect();
+        if !rules.is_empty() {
+            notes.push(format!(
+                "the run does not use the model file's `[{block}]`, which describes the model's \
+                 own data: {}. To keep a line, repeat it in the run spec's `[{block}]`",
+                rules.join(", ")
+            ));
+        }
+    }
+    Ok(notes)
 }
 
 /// Why the resolved run cannot be written as a file.

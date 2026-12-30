@@ -9479,10 +9479,10 @@ fn validate_run_spec(
         Ok(spec) => spec,
         Err(e) => return CheckReport::new(stem, explicit, vec![refused(e)]),
     };
-    super::run::set_model_name(&mut spec.parsed.model, &spec.model_path.to_string_lossy());
-    let name = spec.parsed.model.name.clone();
 
-    let args = super::RunArguments::default();
+    let stated_data = spec.parsed.data_path.clone();
+    let mut args = super::RunArguments::default();
+    args.data = explicit.clone();
     let resolved = match spec.parsed.adaptive_dosing {
         Some(_) => spec.resolve_adaptive(&args),
         None => spec.resolve_static(&args),
@@ -9496,9 +9496,11 @@ fn validate_run_spec(
         }
         Err(e) => diags.push(refused(e)),
     }
+    super::run::set_model_name(&mut spec.parsed.model, &spec.model_path.to_string_lossy());
+    let name = spec.parsed.model.name.clone();
     diags.extend(spec.parsed.model.parse_warnings.iter().map(|w| parse_warning_to_diagnostic(w)));
 
-    let data = match resolve_data_path(spec.parsed.data_path.as_deref(), data_path) {
+    let data = match resolve_data_path(stated_data.as_deref(), data_path) {
         Ok((data, warning)) => {
             diags.extend(warning.map(|w| Diagnostic::warning("W_DATA_PATH_OVERRIDE", w)));
             Some(data)

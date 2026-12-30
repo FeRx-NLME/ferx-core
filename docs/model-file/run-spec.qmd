@@ -50,6 +50,21 @@ give the same result, to the bit, as one file holding all the blocks.
 An IOV model reads its occasions from the column its `[fit_options] iov_column` names. When
 the run's dataset calls that column something else, rename it in `[data]`.
 
+### Which data rules apply
+
+Column renames and record selection belong to one dataset. A model file states them for the
+data the model was fitted to, so they do not follow the model to another dataset:
+
+| Dataset of the run | Renames and selection used |
+|---|---|
+| the run spec's `[data]` | the run spec's |
+| an argument, other than the model's own dataset | the run spec's |
+| the model's own `[data]` | the model's; a `[data_selection]` in the run spec replaces the model's |
+
+A rule of the model file that is not used is named in the run's warnings. To keep one, such as
+`ignore = EVID == 2`, repeat it in the run spec. A model file that holds the run's blocks
+itself keeps its rules on any dataset.
+
 The examples `vanco_tdm.ferxsim` and `platelet_ladder.ferxsim` are the split forms of
 `adaptive_vanco_auc.ferx` and `adaptive_platelet_ladder.ferx`.
 
@@ -128,7 +143,7 @@ and line:
 | Cause | Remedy |
 |---|---|
 | no `[model]` block, or one without `path` | name the model |
-| a block that is also in the model file | keep it in one of the two files; the message names both |
+| a `[simulation]` or `[adaptive_dosing]` block that is also in the model file | keep it in one of the two files; the message names both |
 | `[fit_options]` | leave it in the model; solver settings go in `[simulation]` |
 | another block of a model file, or an unknown block | the message says which it is |
 | a block written twice, or a line before the first block | write each block once |

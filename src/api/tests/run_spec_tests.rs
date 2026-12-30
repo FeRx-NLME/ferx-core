@@ -82,7 +82,7 @@ fn load(files: &Files, blocks: &str) -> RunSpec {
 }
 
 /// Read, bind and simulate `spec` as its caller does.
-fn run(spec: RunSpec, args: &RunArguments) -> (ResolvedRun, AdaptiveSimulationResult) {
+fn run(mut spec: RunSpec, args: &RunArguments) -> (ResolvedRun, AdaptiveSimulationResult) {
     let run = spec.resolve_adaptive(args).unwrap_or_else(|e| panic!("{e}"));
     let result = simulate(spec, &run).unwrap_or_else(|e| panic!("{e}"));
     (run, result)
@@ -313,6 +313,119 @@ fn the_specs_data_blocks_reach_the_reader() {
     assert_eq!(reader.ignore_exprs, ["WT > 70"]);
 }
 
+/// A dataset's renames and selection belong to that dataset: the model's reach the read only
+/// when the run is on the model's own data, and each rule left out is reported.
+#[test]
+fn a_models_data_rules_stay_with_the_models_data() {
+    let own =
+        "\n[data]\n  path = ../runs/d.csv\n  WT = KG\n[data_selection]\n  ignore = TIME == 12\n";
+    let model = format!("{MODEL}{own}");
+    let files = Files::new(&model);
+    files.write("runs/d.csv", &DATA.replace("WT", "KG"));
+    let one = DATA.lines().take(4).collect::<Vec<_>>().join("\n");
+    let one = files.write("runs/one.csv", &one).display().to_string();
+    let same = files.0.path().join("runs/d.csv").display().to_string();
+    let named = "[data]\n  path = one.csv\n";
+    let rule = "[data_selection]\n  ignore = TIME == 90\n";
+    let copied = "[data_selection]\n  ignore=TIME==12\n";
+    let twelve: &[&str] = &["TIME == 12"];
+    // (case, spec blocks, `data` argument, renamed, rules read, rules reported)
+    type Row<'a> = (&'a str, String, Option<&'a String>, bool, &'a [&'a str], &'a [&'a str]);
+    let table: Vec<Row> = vec![
+        ("the model's data", String::new(), None, true, twelve, &[]),
+        ("the model's data as an argument", String::new(), Some(&same), true, twelve, &[]),
+        ("the spec's data", named.into(), None, false, &[], &["[data]", "[data_selection]"]),
+        (
+            "an argument's data",
+            String::new(),
+            Some(&one),
+            false,
+            &[],
+            &["[data]", "[data_selection]"],
+        ),
+        (
+            "the spec's data and rule",
+            format!("{named}{rule}"),
+            None,
+            false,
+            &["TIME == 90"],
+            &["[data]", "[data_selection]"],
+        ),
+        ("the spec's rule", rule.into(), None, true, &["TIME == 90"], &["[data_selection]"]),
+        (
+            "the spec's rule, an argument's data",
+            rule.into(),
+            Some(&one),
+            false,
+            &["TIME == 90"],
+            &["[data]", "[data_selection]"],
+        ),
+        (
+            "the model's rule repeated",
+            format!("{named}{copied}"),
+            None,
+            false,
+            &["TIME==12"],
+            &["[data]"],
+        ),
+    ];
+    for (case, blocks, data, renamed, rules, reported) in table {
+        let text = format!("[model]\n  path = ../models/m.ferx\n{blocks}{POLICY}");
+        let mut args = RunArguments::default();
+        args.data = data.cloned();
+        let mut spec = RunSpec::load(files.spec(&text)).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let run = spec.resolve_adaptive(&args).unwrap();
+        let reader = ReaderSettings::from_parsed(&spec.parsed);
+        assert_eq!(!reader.column_map.is_empty(), renamed, "{case}");
+        let read: Vec<String> = reader.ignore_exprs.iter().map(|e| e.replace(' ', "")).collect();
+        let want: Vec<String> = rules.iter().map(|e| e.replace(' ', "")).collect();
+        assert_eq!(read, want, "{case}");
+        let notes: Vec<&String> =
+            run.warnings.iter().filter(|w| w.contains("does not use the model file's")).collect();
+        assert_eq!(notes.len(), reported.len(), "{case}: {notes:?}");
+        for (note, block) in notes.iter().zip(reported) {
+            let rule = if *block == "[data]" { "`WT = KG`" } else { "`ignore = TIME == 12`" };
+            assert!(note.contains(&format!("model file's `{block}`")), "{case}: {note}");
+            assert!(note.contains(rule) && !note.contains("d.csv"), "{case}: {note}");
+            assert!(note.contains(&format!("run spec's `{block}`")), "{case}: {note}");
+        }
+        // The resolved text reads the same records.
+        let text = run.record.resolved_text.clone().unwrap();
+        let mut again = RunSpec::load(files.write("elsewhere/r.ferxsim", &text)).unwrap();
+        let rerun = again.resolve_adaptive(&RunArguments::default()).unwrap();
+        assert!(overrides(&rerun).is_empty(), "{case}");
+        let same_file = |d: &Option<String>| std::fs::canonicalize(d.as_ref().unwrap()).unwrap();
+        assert_eq!(same_file(&rerun.data), same_file(&run.data), "{case}");
+        let read = ReaderSettings::from_parsed(&again.parsed);
+        assert_eq!(read.column_map, reader.column_map, "{case}");
+        assert_eq!(read.ignore_exprs, reader.ignore_exprs, "{case}");
+    }
+
+    // With the policy in the model file the resolved text is a model file, which keeps none of
+    // the rules left out.
+    let files = Files::new(&format!("{model}{POLICY}"));
+    files.write("runs/one.csv", &std::fs::read_to_string(&one).unwrap());
+    let path = files.spec(&format!("[model]\n  path = ../models/m.ferx\n{named}"));
+    let run = RunSpec::load(&path).unwrap().resolve_adaptive(&RunArguments::default()).unwrap();
+    let text = run.record.resolved_text.unwrap();
+    assert!(!text.contains("[model]") && !text.contains("TIME == 12") && !text.contains("KG"));
+
+    // A model file run on its own keeps its rules on any dataset (ferx-r#905).
+    let mut alone = RunSpec::load(files.0.path().join("models/m.ferx")).unwrap();
+    let mut args = RunArguments::default();
+    args.data = Some(one.clone());
+    let run = alone.resolve_adaptive(&args).unwrap();
+    assert_eq!(ReaderSettings::from_parsed(&alone.parsed).ignore_exprs, ["TIME == 12"]);
+    assert!(run.warnings.is_empty(), "{:?}", run.warnings);
+
+    // `ferx check --data` checks the run on that dataset: `one.csv` has no `KG`.
+    let path = files.spec("[model]\n  path = ../models/m.ferx\n");
+    let report = validate_model_file(path.to_str().unwrap(), Some(&one));
+    let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(!report.diagnostics.iter().any(|d| d.is_error()), "{:?}", report.diagnostics);
+    assert!(codes.contains(&"W_DATA_PATH_OVERRIDE") && codes.contains(&"W_RUN_SPEC"), "{codes:?}");
+}
+
 /// `ferx check` reports what needs the model or the data, at the spec's line.
 #[test]
 fn a_check_reports_the_refusals_of_a_run() {
@@ -372,7 +485,7 @@ fn a_run_without_a_policy_names_both_files() {
     let shown = err.to_string();
     assert_eq!(err.code(), Some("E_RUN_SPEC"));
     assert!(shown.contains("s.ferxsim") && shown.contains("m.ferx"), "{shown}");
-    let alone = RunSpec::load(files.0.path().join("models/m.ferx")).unwrap();
+    let mut alone = RunSpec::load(files.0.path().join("models/m.ferx")).unwrap();
     let shown = alone.resolve_adaptive(&RunArguments::default()).unwrap_err().to_string();
     assert!(shown.contains("the model file has none") && !shown.contains("spec"), "{shown}");
     // A static run of the same spec has all it needs; one with a policy would drop it.
@@ -422,7 +535,7 @@ fn the_specs_n_reps_reaches_the_run() {
 fn the_specs_verify_reaches_the_run() {
     let files = Files::new(MODEL);
     for (line, want) in [("verify = false", false), ("verify = true", true), ("seed = 1", true)] {
-        let spec = load(&files, &format!("{POLICY}[simulation]\n  {line}\n"));
+        let mut spec = load(&files, &format!("{POLICY}[simulation]\n  {line}\n"));
         let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
         assert_eq!(adaptive_options(&run.options).verify, want, "{line}");
     }
@@ -431,7 +544,7 @@ fn the_specs_verify_reaches_the_run() {
 #[test]
 fn the_specs_max_decisions_reaches_the_run() {
     let files = Files::new(MODEL);
-    let spec = load(&files, &format!("{POLICY}[simulation]\n  max_decisions = 3\n"));
+    let mut spec = load(&files, &format!("{POLICY}[simulation]\n  max_decisions = 3\n"));
     let resolved = spec.resolve_adaptive(&RunArguments::default()).unwrap();
     let err = simulate(spec, &resolved).unwrap_err();
     assert_eq!(err.code(), Some("E_ADAPTIVE_OPTIONS"), "{err}");
@@ -467,7 +580,7 @@ fn the_specs_ode_abstol_reaches_the_solver() {
 #[test]
 fn a_model_without_the_runs_solver_settings_is_refused() {
     let files = Files::new(MODEL);
-    let spec = load(&files, &format!("{POLICY}[simulation]\n  ode_reltol = 3e-9\n"));
+    let mut spec = load(&files, &format!("{POLICY}[simulation]\n  ode_reltol = 3e-9\n"));
     let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
     let population = crate::read_nonmem_csv(Path::new(run.data.as_ref().unwrap()), None, None);
     let model = &spec.parsed.model;
@@ -665,7 +778,7 @@ fn the_resolved_text_holds_the_dataset_of_an_argument() {
 #[test]
 fn a_run_at_other_parameters_has_no_resolved_text() {
     let files = Files::new(MODEL);
-    let spec = load(&files, POLICY);
+    let mut spec = load(&files, POLICY);
     let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
     let data = run.data.as_ref().unwrap();
     let population = crate::read_nonmem_csv(Path::new(data), None, None).unwrap();
@@ -702,7 +815,7 @@ fn the_reference_arm_comes_from_one_place() {
     let keys: Vec<_> = overrides(&run).into_iter().map(|r| r.0).collect();
     assert_eq!(keys, ["override:reference", "override:arm_labels"]);
     let text = run.record.resolved_text.unwrap();
-    let again = RunSpec::load(files.write("r.ferxsim", &text)).unwrap();
+    let mut again = RunSpec::load(files.write("r.ferxsim", &text)).unwrap();
     let again = again.resolve_adaptive(&RunArguments::default()).unwrap();
     assert_eq!(again.reference.unwrap().arm_labels, labels);
 
