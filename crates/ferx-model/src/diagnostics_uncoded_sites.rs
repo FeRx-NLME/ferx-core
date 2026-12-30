@@ -30,6 +30,12 @@ const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/api/run_spec.rs",
+        "model_names_data",
+        1,
+        "internal only: `ModelSource::load` has read the model's `[data]` block",
+    ),
+    (
+        "src/api/run_spec.rs",
         "resolved_text",
         1,
         "internal only: `RunSpec::load` has read the same `[priors]` block",
