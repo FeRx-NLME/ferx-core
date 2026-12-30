@@ -1030,7 +1030,7 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
         return Some("the model uses M3 censoring");
     }
     if model.residual_is_dense() {
-        return Some("the model has a correlated residual (`block_sigma`)");
+        return Some("the model has a correlated residual (`block_sigma` or `correlation`)");
     }
     #[cfg(feature = "survival")]
     if !model.endpoints.is_empty() {
@@ -8335,34 +8335,26 @@ pub fn run_saem(
     // ---- Post-fit conditional-distribution pass (opt-in, #257) ----
     // Characterise each subject's p(η_i | y_i; θ̂) by MCMC at the fixed
     // population parameters, warm-started from the EBE mode (`eta_hats`).
-    // The conditional-distribution pass samples p(η_i | y_i) at fixed θ̂ with a
-    // single-population target; it is not class-aware, so skip it for a mixture
-    // (#985) rather than characterise the posterior under the wrong class.
-    if options.saem_conddist && final_params.mixture.is_some() {
-        warnings.push(
-            "SAEM conditional-distribution pass (conddist) is not yet mixture-aware; skipping \
-             it for this mixture fit (#985)."
-                .to_string(),
-        );
-    }
-    let cond_dist = if options.saem_conddist && final_params.mixture.is_none() {
+    // A mixture's subject is sampled in its MIXEST class, the class of its reported mode.
+    let cond_dist = options.saem_conddist.then(|| {
         if verbose {
             eprintln!(
                 "Running SAEM conditional-distribution pass ({} samples/subject, {} burn-in)...",
                 options.saem_conddist_nsamp, options.saem_conddist_burnin
             );
         }
-        Some(crate::estimation::saem_conddist::run_conditional_distribution(
+        let (cond_dist, pass_warnings) = crate::estimation::saem_conddist::conditional_distribution(
             model,
             population,
             &final_params,
+            mixture_posteriors.as_ref().map(|m| m.mixest.as_slice()),
             &eta_hats,
             &final_kappas,
             options,
-        ))
-    } else {
-        None
-    };
+        );
+        warnings.extend(pass_warnings);
+        cond_dist
+    });
 
     // A finite-but-enormous OFV is the bounded blowup of a runaway, not a
     // converged fit — guard against it the same way IMP/IMPMAP does, since

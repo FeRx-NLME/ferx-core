@@ -1,0 +1,1 @@
+- SAEM's conditional-distribution pass (`conddist`) now serves mixture models, sampling each subject in its most likely class, and warns when subjects have fewer than 400 effective draws (#3784).

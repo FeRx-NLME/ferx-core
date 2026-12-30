@@ -1842,10 +1842,12 @@ already sampling each subject's full **conditional distribution**
 \\( p(\eta_i \mid y_i; \hat\theta) \\); the mode discards everything but its peak.
 
 Set `conddist = true` to run an opt-in post-fit pass that characterises that
-distribution. With the population parameters fixed at their converged values, the
-same MH kernels (block, componentwise, and the per-occasion kappa kernel for IOV)
-are re-run per subject — warm-started at the EBE mode — and the draws are
-*accumulated* rather than discarded. The pass reports, per subject:
+distribution. With the population parameters fixed at their converged values, one
+chain per subject is started at the EBE mode, sampled with the fit's kernel, and
+its draws are *accumulated* rather than discarded. In a mixture model a subject
+is sampled in its most likely class (MIXEST), the class of its reported mode, so
+its SD does not include the uncertainty about the class. The pass reports, per
+subject:
 
 - the **conditional mean** \\( \mathbb{E}[\eta_i \mid y_i] \\),
 - the **conditional SD** \\( \mathrm{sd}(\eta_i \mid y_i) \\),
@@ -1864,6 +1866,46 @@ conditional distribution are not shrinkage-biased.
 Results are exposed on `FitResult.cond_dist` and written by the CLI to
 `{model}-conddist.csv` (`ID, ETA, COND_MEAN, COND_SD, COND_MODE`), with the raw
 draws in `{model}-conddist-samples.csv` when retained.
+
+### Which kernel, and what the numbers mean {#conddist-kernel}
+
+`COND_MEAN` and `COND_SD` are Monte-Carlo estimates over `conddist_nsamp` draws
+of one chain. Their error falls as `SD / √ESS`, where ESS, the effective number
+of draws, is below `conddist_nsamp` when successive draws are correlated. The
+pass estimates each subject's bulk ESS (rank-normalised, chain split in two,
+Geyer's initial sequence; the smallest over the η, never above
+`conddist_nsamp`) and warns with the number of subjects below 400, the level of
+Vehtari et al. (2021). The default 200 draws cannot reach it: raise
+`conddist_nsamp` (2,000 or more) where single subjects matter. For R-hat or the
+ESS of the SD, keep the draws (`conddist_keep_samples = true`).
+
+- **`saem_kernel = rw` (default) and `imh`**: the random-walk kernels of the
+  E-step (block, componentwise, and per occasion), their step sizes adapted during
+  the burn-in.
+- **`saem_kernel = hmc`**: the Hamiltonian transition of the [hmc kernel](#saem-hmc),
+  scaled by the curvature at the subject's mode. Nothing is adapted, and the
+  draws are close to independent. A subject the kernel has no gradient for
+  gets the random walk.
+
+Use `hmc` when the mean or SD of single subjects matter, above all with precise
+assays or occasion effects, where the walk can stay far from the posterior.
+Measured against quadrature with 4,000 draws: the root-mean-square error of the
+conditional mean, in posterior SDs, and the sum over subjects of the smallest
+ESS over η per 10⁹ instructions of the pass.
+
+| Data | error, `rw` | error, `hmc` | ESS / 10⁹, `rw` | ESS / 10⁹, `hmc` |
+|---|---|---|---|---|
+| warfarin | 0.028 | 0.014 | 1,200 | 15,000 |
+| 2 samples per subject | 0.024 | 0.016 | 6,100 | 15,000 |
+| warfarin, 0.03 % assay error | 0.58 | 0.08 | 9 | 4,400 |
+| 2 occasions | 0.082 | 0.016 | 320 | 10,000 |
+
+One long tail stays hard. With the 0.03 % assay, subjects whose absorption rate
+is hardly determined have a thin, curved posterior; their ESS fell to 40 of 4,000
+under `hmc` (SD up to 33 % too small), and 100,000 draws brought the largest
+error down to 0.1 SD for the mean and 17 % for the SD. A low ESS on a subject is
+the sign to raise `conddist_nsamp`. Neither kernel crosses between well separated
+modes reliably.
 
 ### Validation against saemix and NONMEM
 
