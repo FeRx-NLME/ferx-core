@@ -497,3 +497,346 @@ fn an_event_response_is_the_derivative_of_the_mode() {
         }
     }
 }
+
+/// One subject with one dose into compartment 1 and `values` at `times`.
+fn one_subject(times: &[f64], values: &[f64]) -> Subject {
+    Subject {
+        id: "1".into(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_cmts: vec![1; times.len()],
+        cens: vec![0; times.len()],
+        obs_times: times.to_vec(),
+        obs_raw_times: times.to_vec(),
+        observations: values.to_vec(),
+        ..Default::default()
+    }
+}
+
+/// The two claims the step's fixed point rests on, for one subject of a model and the θ `moved`,
+/// each along `(η + A·dx, x + dx)` with the step's own `A`: the score it sums at a draw is the
+/// slope of the complete-data objective there, and by quadrature the posterior mean of that score
+/// is the slope of `−ln p(y)`, so that a zero of the step is a maximum of the likelihood. And `A`
+/// is the response: it takes most of the score's variance away.
+#[track_caller]
+fn check_the_score(what: &str, text: &str, subject: Subject, moved: &[&str]) {
+    check_the_score_removing(what, text, subject, moved, 0.5);
+}
+
+/// `left`: the most of the plain score's variance that may stay.
+#[track_caller]
+fn check_the_score_removing(what: &str, text: &str, subject: Subject, moved: &[&str], most: f64) {
+    let model = parse_model_string(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let params = model.default_params.clone();
+    let population = Population {
+        subjects: vec![subject],
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let subject = &population.subjects[0];
+    let cols: Vec<usize> =
+        moved.iter().map(|m| model.theta_names.iter().position(|t| t == m).expect("a θ")).collect();
+    let packs_log: Vec<bool> = params.theta_lower.iter().map(|&l| l > 0.0).collect();
+    let chain: Vec<f64> =
+        cols.iter().map(|&t| if packs_log[t] { params.theta[t] } else { 1.0 }).collect();
+    let bounds = vec![0.0; params.theta.len()];
+    let step = ShiftStep {
+        model: &model,
+        population: &population,
+        schedules: &[None],
+        params: &params,
+        classes: None,
+        cols: &cols,
+        packs_log: &packs_log,
+        lower: &bounds,
+        upper: &bounds,
+        gamma: 1.0,
+    };
+    let at = Posterior::at(&model, subject, &params, None, None, &FitOptions::default())
+        .unwrap_or_else(|| panic!("{what}: no posterior"));
+    let r = Response::at(&model, subject, &params, &at.mode, &cols, &chain)
+        .unwrap_or_else(|| panic!("{what}: no response"));
+    let n = at.mode.len();
+    let theta_at = |k: usize, dx: f64| {
+        let mut theta = params.theta.clone();
+        let t = cols[k];
+        theta[t] = if packs_log[t] { theta[t] * dx.exp() } else { theta[t] + dx };
+        theta
+    };
+    // −ln p(y, z + A·dx; x + dx).
+    let shifted = |a: &DMatrix<f64>, k: usize, dx: f64, z: &[f64]| {
+        let z: Vec<f64> = z.iter().enumerate().map(|(i, v)| v + a[(i, k)] * dx).collect();
+        step.target(0, &theta_at(k, dx)).nll(&z)
+    };
+    let score = |z: &[f64], a: &Response| {
+        let target = step.target(0, &params.theta);
+        step.score(&target, z, None, Some(a), &chain).expect("a score").1
+    };
+    let point = |u: &[f64]| -> Vec<f64> {
+        let z = &at.l * nalgebra::DVector::from_column_slice(u);
+        at.mode.iter().zip(z.iter()).map(|(m, d)| m + d).collect()
+    };
+    let draw = point(&[0.8, -0.6, 0.4, -0.3][..n]);
+    let s = score(&draw, &r);
+    for k in 0..cols.len() {
+        let h = 1e-5;
+        let fd = (shifted(&r.a, k, h, &draw) - shifted(&r.a, k, -h, &draw)) / (2.0 * h);
+        assert!(
+            (s[k] - fd).abs() < 1e-5 * (1.0 + fd.abs()),
+            "{what}, {}: score {} at a draw, FD {fd}",
+            moved[k],
+            s[k]
+        );
+    }
+    let points: usize = [321, 101, 31][n - 1];
+    let none = Response { a: DMatrix::zeros(n, cols.len()), gain: r.gain.clone() };
+    let h = 1e-4;
+    let here = step.target(0, &params.theta).nll(&at.mode);
+    let (mut mass, mut up, mut down) = (0.0, vec![0.0; cols.len()], vec![0.0; cols.len()]);
+    let mut moments = vec![[0.0; 4]; cols.len()];
+    for i in 0..points.pow(n as u32) {
+        let u: Vec<f64> = (0..n)
+            .map(|d| {
+                let at = (i / points.pow(d as u32)) % points;
+                10.0 * (2.0 * at as f64 / (points - 1) as f64 - 1.0)
+            })
+            .collect();
+        let z = point(&u);
+        let w = (here - step.target(0, &params.theta).nll(&z)).exp();
+        // A point without mass: the hazard there may have no finite value.
+        if !(w > 1e-30) {
+            continue;
+        }
+        mass += w;
+        let (with, without) = (score(&z, &r), score(&z, &none));
+        for k in 0..cols.len() {
+            // The plain augmentation's marginal at x ± h, on the same grid.
+            up[k] += (here - shifted(&none.a, k, h, &z)).exp();
+            down[k] += (here - shifted(&none.a, k, -h, &z)).exp();
+            let m = &mut moments[k];
+            m[0] += w * with[k];
+            m[1] += w * with[k] * with[k];
+            m[2] += w * without[k];
+            m[3] += w * without[k] * without[k];
+        }
+    }
+    assert!(mass.is_finite() && mass > 0.0, "{what}: mass {mass}");
+    for k in 0..cols.len() {
+        let slope = -(up[k].ln() - down[k].ln()) / (2.0 * h);
+        let [mean, square, plain_mean, plain_square] = moments[k].map(|m| m / mass);
+        let (left, plain) = (square - mean * mean, plain_square - plain_mean * plain_mean);
+        println!(
+            "{what}, {}: mean score {mean}, marginal slope {slope}, variance {left:.3e} of {plain:.3e}",
+            moved[k]
+        );
+        assert!(
+            (mean - slope).abs() < 2e-4 * (1.0 + slope.abs()),
+            "{what}, {}: mean score {mean}, marginal slope {slope}",
+            moved[k]
+        );
+        assert!(slope.abs() > 1e-2, "{what}, {}: premise: at its optimum", moved[k]);
+        assert!(
+            left <= most * plain + 1e-12,
+            "{what}, {}: variance {left}, plain {plain}",
+            moved[k]
+        );
+    }
+    // And the step takes them.
+    let (lower, upper) = (vec![-20.0; params.theta.len()], vec![20.0; params.theta.len()]);
+    let taken = ShiftStep { lower: &lower, upper: &upper, ..step };
+    let mut x: Vec<f64> = params
+        .theta
+        .iter()
+        .zip(&packs_log)
+        .map(|(&v, &log)| if log { v.ln() } else { v })
+        .collect();
+    let mut etas = vec![draw];
+    let mut at = at.clone();
+    let owned = taken.run(&mut x, &mut etas, &mut [Some(&mut at)], &mut [None], &mut 0.0);
+    // One subject's one event leaves the exact curvature in (α, γ) indefinite: the plain
+    // M-step's.
+    if what == "an event" {
+        assert_eq!(owned, Err(NoStep::NoResponse), "{what}");
+    } else {
+        assert_eq!(owned, Ok(cols.clone()), "{what}");
+    }
+}
+
+/// [`EXPONENT_MODEL`]'s structure with one random effect, so that quadrature is cheap. `V` and the
+/// exponent have none.
+const ONE_ETA: &str = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  theta BWT(0.4, 0.01, 3.0)
+  omega ETA_CL ~ 0.09
+  sigma PROP ~ 0.01
+
+[covariates]
+  WT continuous
+
+[individual_parameters]
+  CL = TVCL * (WT / 70.0) ^ BWT * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+fn heavy(subject: Subject) -> Subject {
+    Subject { covariates: [("WT".to_string(), 95.0)].into_iter().collect(), ..subject }
+}
+
+/// Every residual model the step serves: see [`check_the_score`].
+#[test]
+fn the_score_holds_under_every_residual_model() {
+    let times = [1.0, 2.0, 4.0, 8.0, 16.0];
+    let plain = || heavy(one_subject(&times, &[4.3, 3.6, 2.6, 1.5, 0.45]));
+    let moved = ["TVV", "BWT"];
+    let text = |error: &str| ONE_ETA.replace("  DV ~ proportional(PROP)", error);
+    let two = |m: String| m.replace("sigma PROP ~ 0.01", "sigma PROP ~ 0.01\n  sigma ADD ~ 0.04");
+    check_the_score("proportional", ONE_ETA, plain(), &moved);
+    let block =
+        ONE_ETA.replace("sigma PROP ~ 0.01", "block_sigma (PROP, ADD) = [0.01, 0.012, 0.04]");
+    let block = block.replace("proportional(PROP)", "combined(PROP, ADD)");
+    check_the_score("block_sigma", &block, plain(), &moved);
+    // Replicate samples, whose σ the block couples across rows: the dense residual.
+    let replicates = heavy(one_subject(&[1.0, 1.0, 4.0, 4.0, 16.0], &[4.3, 4.0, 2.6, 2.9, 0.45]));
+    check_the_score("block_sigma across rows", &block, replicates, &moved);
+    let logged = text("  log(DV) ~ additive(PROP)").replace("PROP ~ 0.01", "PROP ~ 0.04");
+    let logged_subject = {
+        let s = plain();
+        Subject { observations: s.observations.iter().map(|v| v.ln()).collect(), ..s }
+    };
+    check_the_score("log-transformed", &logged, logged_subject, &moved);
+    let m3 = format!("{ONE_ETA}\n[fit_options]\n  bloq_method = m3\n");
+    let censored = Subject { cens: vec![0, 0, 0, 1, 1], ..plain() };
+    // Behind censored rows the posterior is skew: the mode's response (within 1 % of the mode's
+    // derivative here) is then not the matrix that leaves the score least variance (2.0 times the
+    // plain one's for `TVV`, measured). The mean is what the fixed point rests on.
+    check_the_score_removing("M3", &m3, censored, &moved, 3.0);
+    // A magnitude that reads the θ the predictions read too.
+    let magnitude = text("  DV ~ proportional(PROP * (TVV / 20.0))");
+    check_the_score("a magnitude of θ", &magnitude, plain(), &moved);
+    let power = two(text("  DV ~ combined(PROP, ADD)"));
+    check_the_score("combined", &power, plain(), &moved);
+}
+
+/// An effect on the residual error beside one on a PK parameter, a density, and occasion effects.
+#[test]
+fn the_score_holds_under_other_random_effects() {
+    let times = [1.0, 2.0, 4.0, 8.0, 16.0];
+    let plain = || heavy(one_subject(&times, &[4.3, 3.6, 2.6, 1.5, 0.45]));
+    let moved = ["TVV", "BWT"];
+    let ruv = ONE_ETA
+        .replace("  sigma PROP", "  omega ETA_RUV ~ 0.1\n  sigma PROP")
+        .replace("  DV ~ proportional(PROP)", "  DV ~ proportional(PROP)\n  iiv_on_ruv = ETA_RUV");
+    check_the_score("iiv_on_ruv", &ruv, plain(), &moved);
+    let density = ONE_ETA.replace("ETA_CL ~ 0.09", "ETA_CL ~ 0.09 density t(NU)");
+    let density = density.replace("  omega", "  theta NU(4.0, 2.5, 100.0) FIX\n  omega");
+    check_the_score("a t density", &density, plain(), &moved);
+    let iov = ONE_ETA
+        .replace("  sigma PROP", "  kappa KAPPA_CL ~ 0.04\n  sigma PROP")
+        .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)");
+    let occasions = Subject { occasions: vec![1, 1, 1, 2, 2], dose_occasions: vec![1], ..plain() };
+    check_the_score("occasion effects", &iov, occasions, &moved);
+}
+
+/// A FREM covariate row reads its mean θ beside no prediction.
+#[test]
+fn the_score_holds_for_a_frem_covariate_mean() {
+    let text = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  theta TV_WT(70.0, 1.0, 200.0)
+  block_omega (ETA_CL, ETA_WT_FREM) = [0.09, 1.5, 100.0]
+  sigma PROP ~ 0.01
+  sigma EPSCOV ~ 1.0 FIX
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  frem_predictions = TV_WT/ETA_WT_FREM:100
+  frem_sigma = EPSCOV
+";
+    let subject = Subject {
+        fremtype: vec![100, 0, 0, 0],
+        ..one_subject(&[0.0, 1.0, 4.0, 12.0], &[92.0, 4.3, 2.6, 0.8])
+    };
+    check_the_score("FREM", text, subject, &["TVV", "TV_WT"]);
+}
+
+/// Events, counts and Markov states: the θ is read by the record's own term.
+#[test]
+#[cfg(all(feature = "survival", feature = "markov"))]
+fn the_score_holds_for_records_without_a_residual() {
+    let records = |obs_records| Subject { id: "1".into(), obs_records, ..Default::default() };
+    let event = records(vec![ObsRecord::Event {
+        time: 61.0,
+        event_type: EventType::Exact,
+        entry_time: 0.0,
+        cmt: 2,
+    }]);
+    let tte = std::fs::read_to_string("examples/tte_gompertz.ferx").expect("reads");
+    let tte = tte.replace("ETA_GAMMA ~ 0.04", "ETA_GAMMA ~ 0.5");
+    check_the_score_removing("an event", &tte, event.clone(), &["TVALPHA", "TVGAMMA"], 1.0);
+    check_the_score_removing("an event's scale", &tte, event, &["TVALPHA"], 1.0);
+    let count = r"
+[parameters]
+  theta BASE(3.0, 0.1, 30.0)
+  theta BETA(0.4, -3.0, 3.0)
+  omega ETA_C ~ 0.25
+
+[covariates]
+  WT continuous
+
+[count_model]
+  cmt        = 4
+  type       = poisson
+  log_lambda = log(BASE) + BETA * (WT / 70 - 1) + ETA_C
+";
+    let counts = records(
+        [7, 9, 4, 8]
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| ObsRecord::Count {
+                time: i as f64,
+                raw_time: i as f64,
+                count,
+                cmt: 4,
+            })
+            .collect(),
+    );
+    check_the_score("counts", count, heavy(counts), &["BASE", "BETA"]);
+    let dtmm = std::fs::read_to_string("examples/dtmm_2state.ferx").expect("reads");
+    let dtmm = dtmm.replace("  omega ETA_SA ~ 0.3\n", "").replace(" + ETA_SA)", ")");
+    let states = records(
+        [0, 0, 1, 1, 1, 0, 1, 1, 0, 0]
+            .iter()
+            .enumerate()
+            .map(|(i, &state)| ObsRecord::DiscreteState {
+                time: i as f64,
+                raw_time: i as f64,
+                state,
+                cmt: 5,
+            })
+            .collect(),
+    );
+    let states =
+        Subject { covariates: [("DOSE".to_string(), 1.0)].into_iter().collect(), ..states };
+    check_the_score_removing("Markov", &dtmm, states, &["A_AS", "B_DOSE", "A_SA"], 1.01);
+}

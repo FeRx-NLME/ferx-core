@@ -1324,12 +1324,14 @@ fn chains_that_do_not_move_are_counted() {
     }
 }
 
-/// Where the joint step is not available the fit says which θ move the slow way.
+/// A θ the joint step has no curvature for, here one that only the residual's magnitude reads,
+/// is left to the plain M-step, and the fit says so.
 #[test]
 fn a_fit_without_the_joint_step_says_so() {
     let (_, population) = crate::estimation::saem_shift::tests::exponent_fixture();
     let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
-        .replace("  DV ~ proportional(PROP)", "  log(DV) ~ additive(PROP)");
+        .replace("  DV ~ proportional(PROP)", "  DV ~ proportional(PROP * BWT)")
+        .replace(" * WTN ^ BWT", "");
     let model = parse_model_string(&text).expect("parses");
     let fit = fit_hmc(&model, population.subjects, &["WT"]);
     assert!(warns(&fit, "estimated parameter(s) [BWT]"), "{:?}", fit.warnings);
