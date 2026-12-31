@@ -7022,15 +7022,14 @@ pub fn run_saem(
         let mut gains = [n_eta, n_kappa].map(|n| DMatrix::from_element(n, n, gamma_omega));
         if hmc.on && k > omega_burnin {
             let free = [Some(&init_params.omega), init_params.omega_iov.as_ref()];
-            for (level, omega) in free.into_iter().enumerate() {
-                let Some(omega) = omega else { continue };
-                gains[level] = newton.gains(level, &omega.free_mask, gamma_omega, k > k1);
+            let of =
+                newton.gains_before(free.map(|o| Some(&o?.free_mask)), gamma_omega, k > k1, |i| {
+                    let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                    levels::chain_z(model, &population.subjects[i], eta, kappas)
+                });
+            for (gain, of) in gains.iter_mut().zip(of) {
+                *gain = of.unwrap_or_else(|| gain.clone());
             }
-            // After it: a gain that knows the draw it multiplies would be biased.
-            newton.measure(|i| {
-                let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
-                levels::chain_z(model, &population.subjects[i], eta, kappas)
-            });
         }
         let average = |mean: &mut DMatrix<f64>, new: &DMatrix<f64>, gain: &DMatrix<f64>| {
             mean.zip_zip_apply(new, gain, |s, new, g| *s = (1.0 - g) * *s + g * new);
@@ -7084,7 +7083,7 @@ pub fn run_saem(
         // single-iteration class mean. `omega_stat_active` is what gates whether
         // `sync_base` *applies* it, mirroring the base Ω's burn-in gate below.
         if let Some(mix) = saem_mix.as_mut() {
-            mix.mstep_omega_overrides(&state.etas, |i, j| newton.product(i, (j, j)), gamma_omega);
+            mix.mstep_omega_overrides(&state.etas, |i, j| newton.square(i, j), gamma_omega);
             mix.omega_stat_active = k > omega_burnin;
         }
 

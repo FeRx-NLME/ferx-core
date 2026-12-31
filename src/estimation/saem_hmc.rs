@@ -65,7 +65,8 @@ use std::borrow::Cow;
 #[derive(Clone, Debug)]
 pub(crate) struct Posterior {
     pub(crate) mode: Vec<f64>,
-    /// Lower Cholesky factor of `H⁻¹`.
+    /// The curvature `H` there, and the lower Cholesky factor `l` of `H⁻¹`.
+    pub(crate) h: DMatrix<f64>,
     pub(crate) l: DMatrix<f64>,
     /// `false` where no mode was found ([`Self::around`]): `mode` is then where the chain stood
     /// at a renewal of the exploration, not a point of zero gradient, and `l` the curvature's
@@ -134,9 +135,9 @@ impl Posterior {
                 }
             }
         };
-        let l = h.cholesky()?.inverse().cholesky()?.l();
+        let l = h.clone().cholesky()?.inverse().cholesky()?.l();
         let prior = prior_precision(model, params, subject, mode.len());
-        Some(Self { mode, l, laplace: true, prior })
+        Some(Self { mode, h, l, laplace: true, prior })
     }
 
     /// The scale of the curvature at the chain's state `z`, where [`Self::at`] finds no mode: the
@@ -148,7 +149,8 @@ impl Posterior {
     ) -> Option<Self> {
         let h = Self::curvature(model, subject, params, &z)?;
         let prior = prior_precision(model, params, subject, z.len());
-        Some(Self { l: h.cholesky()?.inverse().cholesky()?.l(), mode: z, laplace: false, prior })
+        let l = h.clone().cholesky()?.inverse().cholesky()?.l();
+        Some(Self { mode: z, h, l, laplace: false, prior })
     }
 
     fn curvature(
@@ -210,9 +212,9 @@ pub(crate) fn likeliest_class(log_p: &[f64], at: &[Option<(Posterior, f64)>]) ->
 /// When mode and curvature are taken again: once Ω and σ, which with the data set the curvature,
 /// can have moved the whole way to their targets, at the share `gamma` of it per iteration that θ
 /// and the plain draws have. In between the control variate's curvature follows Ω
-/// ([`crate::estimation::saem_newton`]), which can move faster; the kernel's scale does not have to,
-/// a transition is exact for any. Our own rule; f-SAEM renews at every iteration, for 1.5 to 3.6 times the work of a fit
-/// and hardly better estimates.
+/// ([`crate::estimation::saem_newton`]), which can move faster; the kernel's scale does not have
+/// to, a transition is exact for any. Our own rule; f-SAEM renews at every iteration, for 1.5 to
+/// 3.6 times the work of a fit and hardly better estimates.
 #[derive(Default)]
 pub(crate) struct Renewal {
     moved: f64,

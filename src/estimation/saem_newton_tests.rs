@@ -223,7 +223,8 @@ fn a_moved_eta_moves_its_corrections() {
         let moved = |v: &[f64; 2]| vec![v[0], (v[1] - shift) * a];
         let scale = DMatrix::from_diagonal(&DVector::from_vec(vec![1.0, a]));
         let prior = DMatrix::zeros(2, 2);
-        let at = Posterior { mode: moved(&mode), l: &scale * &l, laplace: true, prior };
+        let (l, h) = (&scale * &l, prior.clone());
+        let at = Posterior { mode: moved(&mode), h, l, laplace: true, prior };
         let g = DVector::from_vec(vec![g[0], g[1] / a]);
         Correction::of(&metric(&at, None), moved(&z), &g, 0.6, 0.6, &[])
     };
@@ -424,8 +425,9 @@ fn steady(gain: f64, n_eta: usize, n_kappa: usize) -> [DMatrix<f64>; 2] {
 
 /// One subject with a posterior of width `sd` about `mode`.
 fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
-    let (l, prior) = (DMatrix::from_element(1, 1, sd), DMatrix::zeros(1, 1));
-    let at = [Some(Posterior { mode: vec![mode], l, laplace: true, prior })];
+    let of = |v: f64| DMatrix::from_element(1, 1, v);
+    let (h, l, prior) = (of(sd.powi(-2)), of(sd), of(0.0));
+    let at = [Some(Posterior { mode: vec![mode], h, l, laplace: true, prior })];
     let newton = Newton {
         smooth: vec![true],
         steep: vec![(0.0, 0.0)],
@@ -517,6 +519,7 @@ fn the_averaged_second_moment_is_corrected_where_omega_stays_a_covariance() {
             mean: DVector::zeros(3),
             outer,
             sigma: vec![],
+            to_c: 1.0,
             virial: DVector::zeros(3),
         })
     };
@@ -868,7 +871,7 @@ fn the_gain_follows_the_noise_that_is_left() {
             let outer = DMatrix::from_diagonal(&DVector::from_vec(c.map(|c| c * up).to_vec()));
             let zero = DVector::zeros(2);
             let (mean, virial) = (zero.clone(), zero);
-            newton.draws = vec![Some(Correction { mean, outer, sigma: vec![], virial })];
+            newton.draws = vec![Some(Correction { mean, outer, sigma: vec![], virial, to_c: 1.0 })];
             newton.measure(|_| vec![(1.0 + up).sqrt(); 2]);
         }
         let gains = newton.gains(0, &DMatrix::from_fn(2, 2, |a, b| block || a == b), 0.1, false);
@@ -907,7 +910,8 @@ fn the_averaging_goes_on_from_the_exploration() {
 }
 
 /// Where the data say little the posterior is nearly the prior, and the corrections take off nearly
-/// all of the noise: from the third draw on ω² takes whole steps, though no strength is learned yet.
+/// all of the noise: from the third draw on ω² takes whole steps, though no strength is learned
+/// yet.
 #[test]
 fn a_small_omega_takes_whole_steps_at_once() {
     let sd = 0.1;
@@ -920,6 +924,63 @@ fn a_small_omega_takes_whole_steps_at_once() {
     }
     let gain = newton.gains(0, &DMatrix::from_element(1, 1, true), 0.1, false)[(0, 0)];
     assert_eq!(gain, 1.0);
+}
+
+/// One draw of `one` with the square `s` and, where it has one, the correction `c`.
+fn drawn(newton: &mut Newton, s: f64, c: Option<f64>) -> impl Fn(usize) -> Vec<f64> {
+    let zero = DVector::zeros(1);
+    newton.draws = vec![c.map(|c| Correction {
+        mean: zero.clone(),
+        outer: DMatrix::from_element(1, 1, c),
+        sigma: vec![],
+        virial: zero,
+        to_c: 0.5,
+    })];
+    move |_| vec![s.sqrt()]
+}
+
+/// A gain does not know the draw it is for.
+#[test]
+fn a_gain_is_made_before_its_draw_is_measured() {
+    let (mut newton, _) = one(1.0, 0.0);
+    let free = DMatrix::from_element(1, 1, true);
+    let mut gain = |s: f64, c: f64| {
+        let z = drawn(&mut newton, s, Some(c));
+        newton.gains_before([Some(&free), None], 0.1, false, z)[0].take().expect("η's")[(0, 0)]
+    };
+    assert_eq!([gain(1.0, 0.0), gain(2.0, -0.5)], [0.1, 0.1], "no change before them");
+    let of_one = gain(9.0, 7.0);
+    assert!((of_one - 0.2).abs() < 1e-12, "half of the one change before it is left: {of_one}");
+    assert!(gain(9.0, 7.0) < 0.11, "the next one knows it");
+}
+
+/// Between a plain draw and a corrected one all of the correction would count as a change. With no
+/// other change nothing is measured, and the averaging starts from one, as with plain statistics.
+#[test]
+fn a_first_correction_is_no_change() {
+    let (mut newton, _) = one(1.0, 0.0);
+    let free = DMatrix::from_element(1, 1, true);
+    for (s, c) in [(1.0, None), (4.0, None), (1.0, Some(-0.8)), (9.0, None)] {
+        let z = drawn(&mut newton, s, c);
+        newton.measure(z);
+    }
+    assert_eq!(newton.changes[0], [[9.0, 0.0, 0.0]]);
+    assert_eq!(newton.gains(0, &free, 0.1, false)[(0, 0)], 0.1);
+    assert_eq!([1.0, 0.5].map(|g| newton.gains(0, &free, g, true)[(0, 0)]), [1.0, 0.5]);
+}
+
+/// A block of Ω goes on with the smallest gain that was measured in it, and an average without a
+/// share takes the correction with the subject's own strength.
+#[test]
+fn a_block_goes_on_with_what_was_measured_in_it() {
+    let (mut newton, _) = one(1.0, 0.0);
+    newton.changes = [vec![[4.0, -2.0, 4.0], [1.0, 0.0, 0.0]], vec![]];
+    let free = DMatrix::from_element(2, 2, true);
+    assert_eq!(newton.gains(0, &free, 0.1, false), DMatrix::from_element(2, 2, 0.1));
+    let after = newton.gains(0, &free, 1.0, true);
+    assert!((after - DMatrix::from_element(2, 2, 0.1 / 0.75_f64.sqrt())).amax() < 1e-12);
+    drawn(&mut newton, 1.0, Some(-0.4));
+    assert_eq!((newton.square(0, 0), newton.product(0, (0, 0))), (-0.2, -0.4));
 }
 
 /// ω² falls twentyfold while the changes are summed, and the posterior is not renewed. The data say
@@ -957,14 +1018,15 @@ fn the_metric_follows_omega() {
     let (then, now) = (prior(5.0, 9.0), prior(60.0, 4.0));
     let (mode, m) = posterior(&then);
     let l = m.cholesky().expect("a covariance").l();
-    let at = Posterior { mode: mode.data.into(), l, laplace: true, prior: then };
+    let h = &data + &then;
+    let at = Posterior { mode: mode.data.into(), h, l, laplace: true, prior: then };
     let (mode, m) = metric(&at, Some(now.clone()));
     let want = posterior(&now);
     assert!((mode - want.0).amax() < 1e-12 && (m - want.1).amax() < 1e-12);
 }
 
-/// From a start twenty times too small ω² reaches, on data that say little about it, what it is from
-/// the right one.
+/// From a start twenty times too small ω² reaches, on data that say little about it, what it is
+/// from the right one.
 #[test]
 fn a_low_start_reaches_omega() {
     let one = MODEL

@@ -116,11 +116,24 @@ with which one draw moves ω² no further than a plain one, and the penalty is $
 - **ρ is measured** from how the squares $S$ and their corrections $C$ change from a draw to the next, over all subjects and all earlier draws. The present one is left out, since a step that knows the draw it multiplies is biased.
 - **How much of a correction is used.** Far from the solution it can add noise. It is taken with the regression's share $-\mathrm{Cov}(S,C)/\mathrm{Var}(C)$, between 0 and 1, from the same changes. Then $\rho \le 1$ and the step is never below 0.1. This is the best share for a single draw, which is what counts while draws are forgotten. The averaging needs the best one for the mean of many draws, which is 1 on a normal posterior, and uses the corrections in full. The strength $c$ per subject is not applied to $zz^\top$ here: learned from few draws it would leave noise that the share, learned over all subjects, does not.
 - **A block of Ω** has one share and one step, the smallest of its effects', so that it stays a covariance.
-- **The averaging goes on from there:** its step for ω² is the smaller of the exploration's last one and $k^{-\alpha}$. To start again from 1 would replace Ω by a single draw. On `tte_gompertz` that took ω² from 0.13 to 0.05 in one step, and the falling steps after it left no time to come back.
+- **The averaging goes on from there:** its step for ω² is the smaller of the exploration's last one and $k^{-\alpha}$. Where no correction has been measured, with an exploration too short for it or in effects whose statistics stay plain, it starts from 1 as under every other kernel. To do so with a correction would replace Ω by a single draw. On `tte_gompertz` that took ω² from 0.13 to 0.05 in one step, and the falling steps after it left no time to come back.
 - **The mode and the curvature follow Ω** between their renewals. With $D$ the change of $\Omega^{-1}$ since the last one, they become $\hat z - (H+D)^{-1}D\hat z$ and $H + D$: exact for the prior's part, without a solve. With the old ones a falling ω² steepens the gradient, the correction overshoots, and ω² falls further; that took one variance of the 11-state model to zero. Only where every random effect is normal.
-- **An `omega(k)` of a mixture's class** keeps the plain step and the whole correction. ρ and the share are those of the effect over all subjects, whatever their class.
+- **An `omega(k)` of a mixture's class and `saem_px`** keep the plain step, and take each correction with its subject's strength $c$. ρ and the share are those of the effect over all subjects, whatever their class.
 
 **What it does not cure.** A typical value with a random effect moves by the mean of its η, which is in proportion to ω². With few subjects the best ω² can be close to zero, and an ω² that gets there sooner stops the typical value sooner. That is EM's own slowness, whatever the step for ω². From a start of ω² ten times too low, 900 + 250 iterations on 5 and 8 subjects end 0.4 and 0.8 above the best on average, against 1.2 and 1.7 without corrections in the exploration. A step that is held at 0.1 ends closer there (0.1 and 0.6).
+
+ρ is measured from one draw to the next, so a slow chain looks quieter than it is, and the square root only softens that.
+
+An exploration of a few iterations measures ρ badly. With 25 iterations, of which 20 are the burn-in, 12 subjects from a start ten times too high end 0.08 further from the best than with plain draws in the exploration.
+
+### A chain in a flat tail {#saem-hmc-flat-tail}
+
+The posterior of a subject can have a long flat tail, which a chain takes some 100 transitions to leave. While it is there, ω² comes out too large. No correction sees this, and the random walk has it too.
+
+- **How to recognise it.** The ω² of two parameters rise together late in the averaging, and another seed ends at a lower −2LL.
+- **What to do.** Fit with another seed, or with a longer averaging phase (`n_convergence`), which helps in proportion.
+
+In `examples/two_cpt_oral_cov.ferx` three of 30 subjects were caught there, with the volume and the absorption rate falling together. Their tails hold 2 to 20 % of the probability. With all parameters held, 1 to 4 % of the chains of such a subject spend more than half of 250 iterations in it. Two of 60 default fits ended 0.7 and 1.5 above the best for this reason. Longer trajectories and an added independence draw did not cure it.
 
 ### Which models {#saem-hmc-statistics-scope}
 

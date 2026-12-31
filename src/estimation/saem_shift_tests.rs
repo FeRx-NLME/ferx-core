@@ -11,6 +11,7 @@ fn at_modes(modes: &[Vec<f64>]) -> Vec<Posterior> {
     let l = DMatrix::identity(2, 2);
     let of = |m: &Vec<f64>| Posterior {
         mode: m.clone(),
+        h: l.clone(),
         l: l.clone(),
         laplace: true,
         prior: DMatrix::zeros(2, 2),
