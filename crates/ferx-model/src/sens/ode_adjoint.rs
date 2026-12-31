@@ -3322,7 +3322,12 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
     // gate here could never change the answer).
     ode.indiv_param_program.is_some()
         && ode.input_rate.iter().all(|f| f.kind.supported_over_dual())
-        && (static_hazard_walk(model, subject) || event_walk_subject_supported(model, subject))
+        && (static_hazard_walk(model, subject)
+            || event_walk_subject_supported(model, subject)
+            // A gap clock needs the walk's segments whatever the subject's records are.
+            || (model.n_kappa == 0
+                && model.ode_spec.as_ref().is_some_and(|ode| !ode.gap_clocks().is_empty())
+                && crate::sens::ode_provider::ode_walk_model_scope(model)))
 }
 
 /// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
@@ -3336,6 +3341,7 @@ pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
         && model.n_kappa == 0
         && !subject.has_tv_covariates()
         && !crate::pk::subject_needs_per_event_pk(model, subject)
+        && model.ode_spec.as_ref().is_none_or(|ode| ode.gap_clocks().is_empty())
         && crate::sens::ode_provider::plain_walk_subject_supported(model, subject)
 }
 
@@ -3357,12 +3363,20 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
     let (mut vars, mut stack) = (Vec::new(), Vec::new());
     let mut cum = Vec::with_capacity(times.len());
     let mut haz = Vec::with_capacity(times.len());
+    let mut ps = Vec::new();
     for (st, &t) in solved.states.iter().zip(times) {
         cum.push(st[chz_state]);
+        ps.clear();
+        ps.extend_from_slice(solved.params_at(t));
+        // A point read is on the clock of the gap ending at `t`, as `rhs_ext_params_at`.
+        for gc in ode.gap_clocks() {
+            ps[gc.slot] =
+                T::from_f64(crate::ode::predictions::gap_clock_anchor(subject, gc.cmt, t, false));
+        }
         super::eval_rhs_anchored::<T>(
             program,
             st,
-            solved.params_at(t),
+            &ps,
             T::from_f64(t),
             subject.segment_tafd_anchor(t),
             subject.segment_time_offset(t),

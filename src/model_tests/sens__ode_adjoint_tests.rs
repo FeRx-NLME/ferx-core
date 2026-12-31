@@ -18425,3 +18425,137 @@ fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
         }
     }
 }
+
+/// A clock-reset repeated event with a drug-driven hazard on the gap clock `TSLE` (#3507):
+/// an estimated lag, events around the second arrival, a record both concentration and
+/// event read (IOV is refused for a drug-driven hazard). The walk's `(H, h)` against the
+/// production dense solve, the event term's η-gradient and θ-score against Richardson of it,
+/// and the FOCEI / FOCE / Laplace gradients against the re-solved EBE.
+#[cfg(feature = "survival")]
+#[test]
+fn a_gap_clock_ode_hazard_is_exact() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(1.0, 0.1, 10.0)
+  theta TVV(10.0, 1.0, 100.0)
+  theta TVKA(1.0, 0.1, 10.0)
+  theta TVLAG(0.5, 0.05, 2.0)
+  theta TVS(8.0, 1.0, 100.0)
+  theta SHAPE(1.5, 0.5, 4.0)
+  theta BETA(0.15, -2.0, 2.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_LAG ~ 0.04
+  omega ETA_S ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL * exp(ETA_CL)
+  V     = TVV
+  KA    = TVKA
+  ALAG1 = TVLAG * exp(ETA_LAG)
+  S     = TVS * exp(ETA_S)
+  K     = SHAPE
+  B     = BETA
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) = KA * depot - (CL/V) * central
+[scaling]
+  obs_scale = V
+[event_model]
+  cmt    = 3
+  type   = rtte
+  clock  = reset
+  hazard = (K / S) * (TSLE / S)^(K - 1) * exp(B * central / V)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+    let data = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n\
+        1,0.5,1,0,.,3,0,0\n\
+        1,1,.,1,100,1,0,1\n\
+        1,2,6,0,.,2,0,0\n\
+        1,5,1,0,.,3,0,0\n\
+        1,8,4,0,.,2,0,0\n\
+        1,12,.,1,100,1,0,1\n\
+        1,12.3,1,0,.,3,0,0\n\
+        1,14,9,0,.,2,0,0\n\
+        1,14,1,0,.,3,0,0\n\
+        1,24,.,1,100,1,0,1\n\
+        1,26,7,0,.,2,0,0\n\
+        1,30,0,0,.,3,0,0\n";
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(data.as_bytes()).unwrap();
+    // Without the lag nothing but the clock asks for the event walk.
+    let unlagged = src.replace("ALAG1 = TVLAG", "QLAG  = TVLAG");
+    for src in [src.to_string(), unlagged] {
+        let mut model = parse_model_string(&src).unwrap();
+        let ode = model.ode_spec.as_mut().unwrap();
+        ode.solver_opts.reltol = 1e-12;
+        ode.solver_opts.abstol = 1e-14;
+        let model = &model;
+        assert!(outer_model_in_scope(model), "the outer route is analytic");
+        let (pop, _) = crate::api::read_population_for(
+            model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let s = &pop.subjects[0];
+        let theta = moved_params(model).theta;
+        let chz = 2;
+        let eta = [0.1, -0.2, 0.15];
+        let times = [0.5, 5.0, 12.3, 14.0, 30.0];
+        let walk = ode_states_at_g::<f64>(model, s, &theta, &eta, &times).expect("served");
+        let (cum, haz) = cumhaz_hazard_from_states(model, s, chz, &times, &walk).unwrap();
+        let (cum_d, haz_d) =
+            ferx_model::survival::ode_cumhaz_hazard(model, s, chz, &theta, &eta, &times);
+        let mut worst = 0.0f64;
+        for (a, b) in cum.iter().chain(&haz).zip(cum_d.iter().chain(&haz_d)) {
+            assert!(a.is_finite() && b.is_finite() && *b >= 0.0, "{a} vs {b}");
+            worst = worst.max((a - b).abs() / b.max(1e-3)); // nan-ok: asserted finite above
+        }
+        eprintln!("gap clock: walk vs dense solve {worst:.2e}");
+        assert!(worst < 1e-8, "walk vs dense {worst:.2e}");
+        let nll = |th: &[f64], e: &[f64]| {
+            let mut acc = 0.0;
+            crate::stats::likelihood::accumulate_non_gaussian_nll(
+                model, s, th, e, None, 1.0, &mut acc,
+            );
+            acc
+        };
+        let rich = |f: &dyn Fn(f64) -> f64, x: f64| {
+            let h = 1e-3 * x.abs().max(1e-1);
+            let d = |h: f64| (f(x + h) - f(x - h)) / (2.0 * h);
+            (4.0 * d(h / 2.0) - d(h)) / 3.0
+        };
+        let (_, ge) =
+            ferx_model::survival::tte_subject_eta_grad(model, s, &theta, &eta).expect("exact");
+        let (_, gt) = non_gaussian_theta_score(model, s, &theta, &eta).expect("exact");
+        let mut worst = 0.0f64;
+        let x: Vec<f64> = eta.iter().chain(&theta).copied().collect();
+        for (k, &g) in ge.iter().chain(&gt).enumerate() {
+            let at = |v: f64| {
+                let mut y = x.clone();
+                y[k] = v;
+                nll(&y[3..], &y[..3])
+            };
+            let fd = rich(&at, x[k]);
+            assert!(g.is_finite() && fd.is_finite(), "{k}: {g} vs {fd}");
+            worst = worst.max((g - fd).abs() / (1.0 + fd.abs())); // nan-ok: asserted finite
+        }
+        eprintln!("gap clock: event-term gradients {worst:.2e}");
+        assert!(worst < 1e-6, "event-term gradients {worst:.2e}");
+        for interaction in [true, false] {
+            let w = fd_oracle(model, s, interaction);
+            eprintln!("interaction={interaction}: worst {w:.2e}");
+            assert!(w < 1e-6, "interaction={interaction}: {w:.2e}");
+        }
+        let w = fd_oracle_agq(model, s, 1, true);
+        assert!(w < 1e-6, "Laplace: {w:.2e}");
+    }
+}
