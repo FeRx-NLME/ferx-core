@@ -829,7 +829,8 @@ the log scale.
 
 Under LTBS, **everything is reported on the log scale**, matching NONMEM:
 `IPRED`/`PRED`, `IWRES`/`CWRES`, and simulated `DV` are all on the log scale.
-Back-transform with `exp()` if you need natural-scale values.
+Back-transform with `exp()` if you need natural-scale values. The covariate rows of a
+FREM model (`FREMTYPE > 0`) are not transformed: they keep the covariate's own scale.
 
 The likelihood term is the additive form on the log scale:
 

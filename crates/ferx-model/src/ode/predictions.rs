@@ -3598,7 +3598,7 @@ pub fn rhs_ext_params_at(
 
 /// The times of `subject`'s records on `cmt`, where a gap clock restarts (#3507). None without
 /// `survival`, which is the only build whose parser makes a gap clock.
-fn gap_clock_records(subject: &Subject, cmt: usize) -> impl Iterator<Item = f64> + '_ {
+pub(crate) fn gap_clock_records(subject: &Subject, cmt: usize) -> impl Iterator<Item = f64> + '_ {
     #[cfg(feature = "survival")]
     let times = subject.obs_records.iter().filter_map(move |r| match r {
         crate::types::ObsRecord::Event { time, cmt: c, .. } if *c == cmt => Some(*time),

@@ -443,9 +443,15 @@ pub(crate) fn refresh_proposal(
     // the residual variance, so the curvature is the interaction form.
     let curvature_at = |eta: &[f64]| -> Option<DMatrix<f64>> {
         let t0 = std::time::Instant::now();
-        let sigma = model.is_sde().then_some(sigma_values);
-        let out =
-            eta_jacobian_and_preds(model, subject, theta, sigma, eta).and_then(|(h, f, p)| {
+        // SAEM holds `block_sigma`'s ρ at the declaration.
+        let sigma = model.is_sde().then(|| {
+            crate::sens::ode_provider::adjoint::filter_sigma(
+                sigma_values,
+                &model.residual_correlations,
+            )
+        });
+        let out = eta_jacobian_and_preds(model, subject, theta, sigma.as_deref(), eta).and_then(
+            |(h, f, p)| {
                 conditional_eta_precision(
                     model,
                     subject,
@@ -458,7 +464,8 @@ pub(crate) fn refresh_proposal(
                     sigma_values,
                     true,
                 )
-            });
+            },
+        );
         bump(&counters.map_jac_ns, t0.elapsed().as_nanos() as u64);
         bump(&counters.map_jac_evals, 1);
         out
