@@ -1053,7 +1053,7 @@ pub(crate) fn fitted_population<'a>(
         crate::stats::residual_error::assign_residual_groups(model, p);
     }
     if needs_dv_log {
-        let n_nonpos = log_transform_observations(p);
+        let n_nonpos = log_transform_observations(p, model.frem_config.is_some());
         if n_nonpos > 0 {
             warnings.push(format!(
                 "LTBS (log(DV) ~ ...): {n_nonpos} observation(s) had DV ≤ 0, which \

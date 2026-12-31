@@ -161,7 +161,7 @@ fn ltbs_log_transform_does_not_launder_a_nan_placeholder() {
     let (mut pop, _) =
         read_population_for_simulation(&model, &None, path, None, None, None, &[]).unwrap();
 
-    let n_nonpos = log_transform_observations(&mut pop);
+    let n_nonpos = log_transform_observations(&mut pop, false);
     assert_eq!(n_nonpos, 0, "a NaN is not a non-positive DV");
     assert!(
         pop.subjects[0].observations.iter().all(|v| v.is_nan()),
@@ -172,7 +172,7 @@ fn ltbs_log_transform_does_not_launder_a_nan_placeholder() {
     // Real values still transform, and the non-positive count is unchanged.
     let mut real = pop.clone();
     real.subjects[0].observations = vec![1.0_f64.exp(), -1.0, f64::NAN];
-    assert_eq!(log_transform_observations(&mut real), 1);
+    assert_eq!(log_transform_observations(&mut real, false), 1);
     let obs = &real.subjects[0].observations;
     assert!((obs[0] - 1.0).abs() < 1e-12, "{obs:?}");
     assert!(obs[1].is_finite(), "a non-positive DV is still floored: {obs:?}");
