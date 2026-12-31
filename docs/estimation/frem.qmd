@@ -46,6 +46,8 @@ only in case. The parser already refuses such a model
 1. **Data augmentation**: For each subject, pseudo-observation rows are added
    with `DV` set to the subject's covariate value and a `FREMTYPE` column
    distinguishing covariate rows from PK observations.
+   With a `log(DV)` error model only the PK rows are log-transformed. A
+   `FREMTYPE` that `frem_predictions` does not name is refused.
 
 2. **Model extension**: The base omega is expanded to a full block covering
    both PK random effects and covariate random effects. Covariate thetas are

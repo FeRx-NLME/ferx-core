@@ -1436,13 +1436,7 @@ pub fn ekf_rows(
     // Single-pass EKF with a constant PK vector, so `TIME` resolves at t=0, as in the
     // single-pass ODE prediction path (#610). ODE-RHS `TIME` still uses the solver clock.
     let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    // An SDE model is always `ErrorSpec::Single` (Form C, needed for per-CMT errors, is
-    // rejected on SDE), so the observation key does not select an endpoint here; it is
-    // still read per row so the call is the scoring's own.
-    debug_assert!(
-        matches!(model.error_spec, ErrorSpec::Single(_)),
-        "EKF path reached with a non-Single error spec (per-CMT + SDE should be unreachable)"
-    );
+    // Each row's `R` takes its endpoint's error model (`CMT=n:` lines), by the key scoring uses.
     let ruv_scale = model.residual_var_scale(eta);
     let keys = model.error_spec.obs_keys(subject);
 
@@ -1825,7 +1819,7 @@ pub fn foce_subject_nll_cov_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs,
-            None,
+            frem_r_override.as_deref(),
             tte_nll_at_mode,
             tte_h,
             // `interaction` alone selects FOCE/FOCEI; M3 no longer promotes (#367/#591). Known
@@ -2728,17 +2722,14 @@ pub fn conditional_obs_neg2ll_terms(
         (Vec::new(), Vec::new())
     };
     let ipreds = if model.is_sde() { &ekf_ipreds[..] } else { ipreds };
-    // The joint TTE path scores its Gaussian rows with no FREM override and the
-    // legacy (uncorrelated) variance; mirror it so a joint subject's terms are its own.
+    // The joint TTE path scores its Gaussian rows with the legacy (uncorrelated) variance;
+    // mirror it so a joint subject's terms are its own.
     #[cfg(feature = "survival")]
     let joint_tte = !subject.obs_records.is_empty();
     #[cfg(not(feature = "survival"))]
     let joint_tte = false;
-    let frem_r_override = if joint_tte {
-        None
-    } else {
-        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values)
-    };
+    let frem_r_override =
+        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
     let correlations = (!joint_tte).then_some(residual_cov.pairs);
     let mut terms = vec![f64::NAN; n_obs];
     let _ = gaussian_foce_accum(

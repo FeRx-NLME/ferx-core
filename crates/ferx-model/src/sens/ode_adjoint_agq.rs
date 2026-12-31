@@ -398,7 +398,8 @@ pub(super) fn agq_planned(
     // An SDE subject's rows are its filter's (the kernel's rows `0..2n`, #1285): one plan
     // over θ then σ, at η̂ and at every node, in place of the predictions'.
     let sde = var_fwd.is_some();
-    let sigma = params.sigma.values.as_slice();
+    let filter = filter_sigma(&params.sigma.values, &params.residual_correlations);
+    let sigma: &[f64] = &filter;
     let n_rows = p1.rows();
     let n_th = theta.len();
     let n_cols = n_th + if sde { sigma.len() } else { 0 };

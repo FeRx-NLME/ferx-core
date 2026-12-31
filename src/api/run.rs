@@ -24,10 +24,16 @@ pub use ferx_model::types::ReaderSettings;
 /// DV values, which are floored to [`crate::pk::LTBS_FLOOR`] before the log so the
 /// result stays finite. Case 1 (`DV ~ log_additive`, `dv_pre_logged`) must NOT
 /// call this — the DV is already on the log scale.
-pub(crate) fn log_transform_observations(pop: &mut Population) -> usize {
+///
+/// Under `frem`, a covariate row (`fremtype > 0`) keeps its DV: its prediction is
+/// `θ + η` on the covariate's own scale.
+pub(crate) fn log_transform_observations(pop: &mut Population, frem: bool) -> usize {
     let mut n_nonpos = 0usize;
     for subject in &mut pop.subjects {
-        for v in &mut subject.observations {
+        for (j, v) in subject.observations.iter_mut().enumerate() {
+            if frem && subject.fremtype.get(j).is_some_and(|&ft| ft > 0) {
+                continue;
+            }
             // A non-finite DV is left alone. `f64::max` returns the *non-NaN*
             // operand, so `NaN.max(LTBS_FLOOR).ln()` would quietly turn a NaN
             // design placeholder (#957) into a finite, extreme "observation" and

@@ -1180,6 +1180,11 @@ impl<'a> CovPlan<'a> {
         }
     }
 
+    /// The σ and ρ slots of an SDE subject's filter plan.
+    pub(super) fn filter_sigma(&self) -> std::borrow::Cow<'_, [f64]> {
+        super::filter_sigma(&self.sc.params.sigma.values, &self.sc.params.residual_correlations)
+    }
+
     /// Run an SDE subject's filter plan (its predictions then its variances, `record_sde_rows`,
     /// #1285; parameter slots a prediction plan's — θ, and under the reduced basis the network
     /// outputs — then σ) at `(θ, σ, eta)` along `eta_t`; σ's tangent along a direction moving
@@ -1201,7 +1206,8 @@ impl<'a> CovPlan<'a> {
             }
         }
         let layout = Layout { tan: kt as u8, ..base };
-        let sigma = self.sc.params.sigma.values.as_slice();
+        let filter = self.filter_sigma();
+        let sigma: &[f64] = &filter;
         let mut params = self.pred_values();
         params.extend_from_slice(sigma);
         let p_t = |i: usize, a: usize| self.param_t(lanes, i, a);
@@ -1284,7 +1290,7 @@ impl<'a> CovPlan<'a> {
         // its variances, from one plan (#1285).
         let base = Layout { n: pn as u16, m: nq as u16, th: false, wide: false, tan: 0 };
         let n_par = self.th.len() + self.nz;
-        let n_sig = self.sc.params.sigma.values.len();
+        let n_sig = self.filter_sigma().len();
         let pred = if n_obs > 0 && !model.is_sde() {
             Some(self.plan_run(
                 PlanKey::Pred,
@@ -1911,8 +1917,7 @@ impl<'a> CovPlan<'a> {
             return None;
         }
         let n_th = self.th.len();
-        let s0 = packed_segments(self.template).sigma_start();
-        let sigma = self.sc.params.sigma.values.as_slice();
+        let slot = |k| super::filter_sigma_chain(self.template, &self.sc.params, k);
         if tangent {
             // Per direction `a`: θ's value adjoint's tangent `a` through dθ/dx, and (on the
             // axis `a` moves) its value adjoint through d²θ/dx² — the reverse over forward's
@@ -1928,10 +1933,10 @@ impl<'a> CovPlan<'a> {
                     } else if i - n_th < self.nz {
                         row[self.nx + (i - n_th)] += pa;
                     } else {
-                        let k = i - n_th - self.nz;
-                        row[s0 + k] += pa * sigma[k];
-                        if r.dir_x[a] == Some(s0 + k) {
-                            row[s0 + k] += pv * sigma[k];
+                        let (x, d1, d2) = slot(i - n_th - self.nz);
+                        row[x] += pa * d1;
+                        if r.dir_x[a] == Some(x) {
+                            row[x] += pv * d2;
                         }
                     }
                 }
@@ -1963,12 +1968,12 @@ impl<'a> CovPlan<'a> {
                     // A network output under the reduced basis.
                     row[self.nx + (i - n_th)] += pv;
                 } else {
-                    // An SDE variance plan's σ = exp(x), after the outputs: dσ/dx = d²σ/dx² = σ.
-                    let k = i - n_th - self.nz;
-                    row[s0 + k] += pv * sigma[k];
+                    // An SDE variance plan's σ and ρ, after the outputs ([`filter_sigma`]).
+                    let (x, d1, d2) = slot(i - n_th - self.nz);
+                    row[x] += pv * d1;
                     for t in 0..kt {
-                        if r.dir_x[t] == Some(s0 + k) {
-                            row[s0 + k] += pb[i * l + lb + t] * sigma[k];
+                        if r.dir_x[t] == Some(x) {
+                            row[x] += pb[i * l + lb + t] * d2;
                         }
                     }
                 }

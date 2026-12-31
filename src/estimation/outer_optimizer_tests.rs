@@ -14458,22 +14458,11 @@ fn a_verification_leg_replaces_only_a_fixed_ebe_gradient() {
     };
     let closed_form = read("one_cpt_infusion");
     let iov = read("warfarin_iov");
-    // `block_sigma` × SDE is outside the adjoint's scope (#3126), so it takes the fixed-EBE
-    // gradient without `gradient = fd`; the same SDE with a diagonal Σ is inside it.
     let sde = read("warfarin_sde");
-    let sde_dense = sde
-        .replace(
-            "  sigma PROP_ERR ~ 0.01 (sd)\n",
-            "  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.004, 0.04]\n",
-        )
-        .replace("proportional(PROP_ERR)", "combined(PROP_ERR, ADD_ERR)");
-    assert_ne!(sde, sde_dense, "fixture moved");
     for user in [0, 10] {
         assert_eq!(interval(&closed_form, true, user), (0, true), "gradient = fd");
-        assert_eq!(interval(&sde_dense, false, user), (1, false), "outside the adjoint");
-        assert_eq!(interval(&sde_dense, true, user), (1, false), "outside it, and fd");
         assert_eq!(interval(&closed_form, false, user), (user, false), "exact");
-        assert_eq!(interval(&sde, false, user), (user, false), "SDE inside the adjoint");
+        assert_eq!(interval(&sde, false, user), (user, false), "SDE");
         assert_eq!(interval(&iov, true, user), (user, false), "IOV");
         #[cfg(feature = "survival")]
         assert_eq!(interval(&read("tte_exponential"), true, user), (user, false), "TTE");
