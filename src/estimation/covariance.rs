@@ -6,6 +6,7 @@
 //! `pop_nll`/`pop_nll_opts` (imported below).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::cov_diagnostics::{
@@ -1505,7 +1506,7 @@ pub(crate) fn subject_cov_block(
         objective,
         axes,
         &FitOptions { inner_tol: tol, inner_restarts: 0, ..options.clone() },
-        noise.cbrt(),
+        noise.pcbrt(),
     )
 }
 

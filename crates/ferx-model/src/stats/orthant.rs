@@ -1163,7 +1163,7 @@ fn common<T: PkNum>(
         let w = [g[0] / l00, (g[1] - l10 * g[0] / l00) / l11];
         let step = [factor[0][0] * w[0] + factor[0][1] * w[1], factor[1][1] * w[1]];
         // Newton's next error is of the order of this step's square: the grid needs no more.
-        if w[0].hypot(w[1]) < 1e-5 {
+        if w[0].phypot(w[1]) < 1e-5 {
             break;
         }
         let mut t = 1.0;
