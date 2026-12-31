@@ -335,8 +335,8 @@ fn imp_minus2_ll_is_in_loose_neighbourhood_of_focei_ofv() {
 /// EBE search leaves three of the six subjects in a mode with one or two lags on the wrong side
 /// of a record. The pilots must leave it. Two quadratures of the marginal, cut at the arrivals
 /// and outside ferx, give 361.80 and 361.796. A proposal that stayed at the EBE read 386.8 with
-/// these draws and this seed. In a copy of the sampler outside ferx no subject was off by more
-/// than 0.19 over 20 seeds at K = 3000; the bound is on the sum of six.
+/// these draws and this seed. Realised error +0.39 (MC SE 0.17; seeds 1 to 3: −0.34, −0.08,
+/// −0.06); the bound is twice that.
 #[test]
 fn pilots_leave_a_mode_on_the_wrong_side_of_a_jump() {
     let model = parse_model_file(Path::new("tests/data/bolus_kappa_lag.ferx")).expect("parses");

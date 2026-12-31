@@ -7243,7 +7243,8 @@ mod tests {
     /// quadratures outside ferx. The EBE search leaves three of the six subjects with a lag on
     /// the wrong side of a record, and iterations that returned to its mode stayed between 401
     /// and 499 over 12 iterations. The trail is read, not the final marginal: that one has
-    /// pilots of its own.
+    /// pilots of its own. Realised error of the eighth iteration −0.70 (seeds 1 to 3: −0.12,
+    /// 1.93, 0.64: the iterations sample around the mode without pilots); the bound is 2.
     #[test]
     fn impmap_leaves_a_mode_that_its_draws_beat() {
         let text: String = include_str!("../../tests/data/bolus_kappa_lag.ferx")
@@ -7272,7 +7273,7 @@ mod tests {
         let trail = run.expect("runs").mcem_objective_trail.expect("a trail").objectives;
         println!("{trail:?}");
         let last = trail.last().expect("iterations") - 361.80;
-        assert!(last.is_finite() && last.abs() < 3.0, "off by {last}: {trail:?}");
+        assert!(last.is_finite() && last.abs() < 2.0, "off by {last}: {trail:?}");
     }
 
     /// A draw set carrying only the given stacked second moment (the Ω_iov
