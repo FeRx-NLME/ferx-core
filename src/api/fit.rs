@@ -3079,7 +3079,10 @@ fn fit_inner(
     // curvature the kind does not have. IMP reports its importance-sampling marginal
     // instead, which scores the prior itself; no number is reported where none is valid.
     let mut ofv_is_importance_sampling = false;
-    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+    // A SAEM run on the twin scored its objectives on a normal prior.
+    let saem_on_twin = twin_run.is_some() && chain.last() == Some(&EstimationMethod::Saem);
+    let kink = crate::stats::eta_density::kink_kind(model, &stage_params);
+    if let Some((k, eta)) = kink.filter(|_| !saem_on_twin) {
         // The last estimating stage, or the evaluator of an evaluation-only run.
         let last = chain
             .iter()

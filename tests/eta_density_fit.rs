@@ -95,7 +95,7 @@ fn foce_refuses_a_pgg_shape_that_can_go_below_two() {
         .replace("density t(NU)", "density pgg(NU)");
     let model = parse_full_model(&text).unwrap().model;
     let result =
-        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::FoceI, true));
+        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::Foce, true));
     let error = result.err().expect("the free shape can reach a singular curvature").to_string();
     assert!(error.contains("density pgeneralizedgaussian"), "{error}");
 }
@@ -643,10 +643,10 @@ fn agq_integrates_a_kink_kind_to_the_is_marginal() {
         is.minus2_log_likelihood, is.mc_standard_error
     );
     assert!(gap < 4.0 * is.mc_standard_error, "gap {gap:.5}, SE {:.5}", is.mc_standard_error);
-    // One node is Laplace, which reads the curvature: refused.
+    // One node is Laplace, which reads the curvature: on the normal score.
     let o = FitOptions { n_agq: 1, ..o };
-    let e = ferx_core::fit(m, &pop, &m.default_params, &o).expect_err("Laplace refused");
-    assert!(e.to_string().contains("follows `density laplace`"), "{e}");
+    let r = ferx_core::fit(m, &pop, &m.default_params, &o).expect("Laplace runs a kink kind");
+    assert!((r.ofv - is.minus2_log_likelihood).abs() < 3.0, "{}", r.ofv);
 }
 
 /// VI's density M-step writes only its own slots (#2669 review, finding 8): a FIXed θ keeps
