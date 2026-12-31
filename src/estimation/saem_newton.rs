@@ -45,7 +45,7 @@
 //! `H + ΔΩ⁻¹` and `ẑ − (H + ΔΩ⁻¹)⁻¹ΔΩ⁻¹ẑ`. With the old ones a falling ω² steepens `g`, the
 //! correction overshoots, and ω² falls further.
 
-use crate::estimation::saem_balanced::Balanced;
+use crate::estimation::saem_balanced::{Balanced, Line};
 use crate::estimation::saem_hmc::{Posterior, Target};
 use crate::estimation::saem_levels as levels;
 use crate::pk::event_driven::EventSchedule;
@@ -180,6 +180,9 @@ pub(crate) struct Newton {
     gain: [DMatrix<f64>; 2],
     /// Per posterior its balanced coordinates where the likelihood jumps, since it was last renewed.
     balanced: Vec<Option<Option<Balanced>>>,
+    /// The tables they are made of, and the iteration of its phase these are from.
+    lines: Vec<Option<Option<Vec<Line>>>>,
+    lines_from: usize,
     /// Per subject the move its chain is to make within its orbit, a coordinate and its change, and
     /// how many it has had.
     moves: Vec<(Option<(usize, f64)>, usize)>,
@@ -219,6 +222,8 @@ impl Newton {
             used: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
             gain: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
             balanced: Vec::new(),
+            lines: Vec::new(),
+            lines_from: 0,
             moves: vec![(None, 0); subjects.len()],
         }
     }
@@ -306,10 +311,16 @@ impl Newton {
         entries(gains)
     }
 
-    /// At new modes and curvatures.
-    pub(crate) fn renew(&mut self) {
+    /// At new modes and curvatures, in iteration `k` of a phase. The tables across the jumps are
+    /// exact at any age and only have to fit. What is left of the parameters' way falls at least
+    /// like the number of iterations behind them, so they are made anew each time it has doubled.
+    pub(crate) fn renew(&mut self, k: usize) {
         self.curves.clear();
         self.balanced.clear();
+        if k < self.lines_from || k >= 2 * self.lines_from {
+            self.lines.clear();
+            self.lines_from = k;
+        }
     }
 
     /// The draws `z` with the gradients at them, both at the parameters they were made with;
@@ -322,22 +333,31 @@ impl Newton {
         curves: impl Fn(usize, &Posterior) -> Option<Vec<Curve>> + Sync,
         prior: impl Fn(usize, usize) -> Option<DMatrix<f64>> + Sync,
         draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync, (on, free): At<'_>,
+        own: impl Fn(usize, &Target, &[f64], &[usize]) -> (f64, Vec<f64>) + Sync,
         uniform: impl Fn(usize) -> f64 + Sync,
     ) {
         self.curves.resize_with(at.len(), || None);
         self.balanced.resize_with(at.len(), || None);
+        self.lines.resize_with(at.len(), || None);
         // A subject with a jump: its tables.
         let made = crate::par::map(self.smooth.len(), |i| {
             let wanted = self.smooth[i] && !self.jumps[i].is_empty();
             let p = at[slot(i)].as_ref().filter(|_| wanted)?;
             self.balanced[slot(i)].is_none().then(|| {
-                let mut made = None;
-                on(i, &mut |target| made = Balanced::new(p, &self.jumps[i], target));
-                made
+                let mut lines = None;
+                if self.lines[slot(i)].is_none() {
+                    on(i, &mut |target| lines = Some(Line::all(p, &self.jumps[i], target)));
+                }
+                let of = lines.as_ref().or(self.lines[slot(i)].as_ref());
+                (of.and_then(Option::as_ref).and_then(|of| Balanced::new(p, of)), lines)
             })
         });
-        for (i, made) in made.into_iter().enumerate().filter(|(_, made)| made.is_some()) {
-            self.balanced[slot(i)] = made;
+        for (i, made) in made.into_iter().enumerate() {
+            let Some((balanced, lines)) = made else { continue };
+            self.balanced[slot(i)] = Some(balanced);
+            if lines.is_some() {
+                self.lines[slot(i)] = lines;
+            }
         }
         let new = crate::par::map(self.smooth.len(), |i| {
             let wanted = averaging && self.smooth[i] && self.jumps[i].is_empty();
@@ -359,7 +379,11 @@ impl Newton {
                 let balanced = self.balanced[slot(i)].as_ref()?.as_ref()?;
                 let free = if averaging { free } else { &[] };
                 let mut score = None;
-                on(i, &mut |target| score = balanced.score(p, &z, &g, target, free));
+                let lines = self.lines[slot(i)].as_ref()?.as_ref()?;
+                on(i, &mut |target| {
+                    let here = own(i, target, &z, free);
+                    score = balanced.score(lines, &z, &g, here, target, free);
+                });
                 let Some(score) = score else { return Some(None) };
                 let centre = balanced.metric(p, prior(i, p.mode.len()));
                 let steep = score.steep(&centre.1);

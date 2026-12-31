@@ -11,7 +11,7 @@
 //! `1/v` that of `Hⱼⱼ`, `v` the variance of the line: without a jump both are the gradient and the
 //! curvature. σ takes the average of its score alone, `E[S | orbit]`.
 //!
-//! The cost per jumping coordinate is three solves a draw and 48 a renewal.
+//! The cost per jumping coordinate is three solves a draw and 48 a table.
 //!
 //! **The move.** A trajectory does not see the step: it is accepted across it as often as the step's
 //! height allows, and a chain can stay on one side for hundreds of iterations. The same orbit moves
@@ -27,14 +27,18 @@
 //! 3. So with respect to `du` the density of `p` is `w`, and the flow from `z` to `gz`,
 //!    `w(z)·w(gz)/Σ`, is the flow back: detailed balance.
 //!
-//! This is a generalised Gibbs step on a finite group (Liu & Sabatti 2000); its use here is our own.
-//! What it needs, and where that is seen to: the table comes from the mode, not from the draw; `q`
-//! is continuous and positive between the first node and the last (its floor), and a draw outside
-//! them stays; all weights are of the full posterior at the parameters the draw was made with; the
-//! choice has a random number of its own. Of several jumping coordinates one moves per iteration, in
-//! a fixed rotation. The statistics are taken before the move: they are the orbit's average, given
-//! the draw it starts from.
+//! This is orbital MCMC on a periodic orbit (Neklyudov & Welling, arXiv 2010.08047, algorithm 2 and
+//! equation 16), which draws one point and keeps all with these weights; for a group, the generalised
+//! Gibbs step of Liu & Sabatti (2000). Our own is the orbit, by the quantiles of a tabulated `q`.
+//! What it needs, and where that is seen to: a table is made before the draws it serves, at the
+//! mode, and may be old; `q` is continuous and positive between the first node and the last (its
+//! floor), and a draw outside them stays; all weights are of the full posterior at the parameters the
+//! draw was made with; the choice has a random number of its own. Of several jumping coordinates one
+//! moves per iteration, in a fixed rotation. The statistics are taken before the move: they are the
+//! orbit's average, given the draw it starts from. A subject without a mode has its table made at the
+//! chain's state, in the exploration only, whose iterations are then not exact.
 
+use crate::estimation::inner_optimizer::Solve;
 use crate::estimation::saem_hmc::{possible, Posterior, Target};
 use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_newton::Correction;
@@ -46,8 +50,15 @@ const NODES: usize = 24;
 
 /// `U` of the subject at `z`, infinite where it has no value, and the scores of the `free` σ there,
 /// `∂/∂σ²` of its data term.
-fn value(target: &Target, z: &[f64], free: &[usize]) -> (f64, Vec<f64>) {
+pub(super) fn value(target: &Target, z: &[f64], free: &[usize]) -> (f64, Vec<f64>) {
     let (u, solve) = target.nll_kept(z);
+    kept_value(target, z, free, (u, solve.as_ref()))
+}
+
+/// [`value`] where `U` and its solve are at hand.
+pub(super) fn kept_value(
+    target: &Target, z: &[f64], free: &[usize], (u, solve): (f64, Option<&Solve>),
+) -> (f64, Vec<f64>) {
     let u = if possible(u) { u } else { f64::INFINITY };
     if free.is_empty() || !u.is_finite() {
         return (u, Vec::new());
@@ -67,7 +78,7 @@ fn value(target: &Target, z: &[f64], free: &[usize]) -> (f64, Vec<f64>) {
     (u, s.grad.iter().zip(free).map(|(g, &k)| g / (2.0 * sigma[k] * sigma[k])).collect())
 }
 
-/// `U` along one coordinate, the others at the mode.
+/// `U` along one coordinate at fixed others.
 #[derive(Clone)]
 pub(super) struct Table {
     x: Vec<f64>,
@@ -134,7 +145,7 @@ impl Density<'_> {
         self.x.partition_point(|&x| x <= s).saturating_sub(1).min(self.x.len() - 2)
     }
 
-    fn at(&self, s: f64) -> f64 {
+    pub(super) fn at(&self, s: f64) -> f64 {
         let a = self.cell(s);
         self.d[a] + (s - self.x[a]) / (self.x[a + 1] - self.x[a]) * (self.d[a + 1] - self.d[a])
     }
@@ -170,17 +181,52 @@ impl Density<'_> {
     }
 }
 
-/// A posterior's balanced coordinates, from the lines through its mode at a renewal.
-#[derive(Clone)]
+/// The table of the jumping coordinate `j`, made on the line through `mode`, and the curvature's
+/// row there: any `q` that does not hang on the draw is exact, so it serves on at later modes.
+pub(super) struct Line {
+    j: usize,
+    table: Table,
+    mode: Vec<f64>,
+    h: Vec<f64>,
+}
+
+impl Line {
+    /// One per coordinate that `jumps`. `None` where a line has no value.
+    pub(super) fn all(at: &Posterior, jumps: &[bool], target: &Target) -> Option<Vec<Self>> {
+        let n = at.mode.len();
+        let line = |j: usize| {
+            let mut unit = vec![0.0; n];
+            unit[j] = 1.0;
+            // The prior's precision of `j`: only the nodes' spread hangs on it.
+            let precision = target.prior(&unit).1[j];
+            let prior = if precision > 0.0 { precision.sqrt().recip() } else { 1.0 };
+            let table = Table::new(at.mode[j], prior, at.h[(j, j)], |x| {
+                let mut z = at.mode.clone();
+                z[j] = x;
+                value(target, &z, &[]).0
+            })?;
+            let h = at.h.row(j).iter().copied().collect();
+            Some(Self { j, table, mode: at.mode.clone(), h })
+        };
+        (0..n).filter(|&j| jumps[j]).map(line).collect()
+    }
+
+    /// `q` on the line through `z`.
+    pub(super) fn density(&self, z: &[f64]) -> Density<'_> {
+        let others = (0..z.len()).filter(|&l| l != self.j);
+        self.table.tilted(others.map(|l| self.h[l] * (z[l] - self.mode[l])).sum())
+    }
+}
+
+/// A posterior's balanced coordinates at a renewal.
 pub(super) struct Balanced {
-    h: DMatrix<f64>,
     /// `H*`: `H` with `Hⱼⱼ` replaced by `1/v` on each jumping `j`; and its inverse.
     star: DMatrix<f64>,
     m: DMatrix<f64>,
     /// The mode, on a jumping coordinate the mean of its line.
     centre: DVector<f64>,
-    /// Per jumping coordinate: it, `v` and its table.
-    axes: Vec<(usize, f64, Table)>,
+    /// Per jumping coordinate its `v`.
+    variances: Vec<f64>,
 }
 
 /// One draw's balanced score.
@@ -217,52 +263,41 @@ impl Score {
 }
 
 impl Balanced {
-    /// `jumps` flags the jumping coordinates of the draw.
-    pub(super) fn new(at: &Posterior, jumps: &[bool], target: &Target) -> Option<Self> {
-        let n = at.mode.len();
-        let h = at.h.clone();
-        let mut star = h.clone();
+    /// At a posterior, with the tables of its jumping coordinates.
+    pub(super) fn new(at: &Posterior, lines: &[Line]) -> Option<Self> {
+        let mut star = at.h.clone();
         let mut centre = DVector::from_column_slice(&at.mode);
-        let mut axes = Vec::new();
-        for j in (0..n).filter(|&j| jumps[j]) {
-            let mut unit = vec![0.0; n];
-            unit[j] = 1.0;
-            // The prior's precision of `j`: only the nodes' spread hangs on it.
-            let precision = target.prior(&unit).1[j];
-            let prior = if precision > 0.0 { precision.sqrt().recip() } else { 1.0 };
-            let table = Table::new(at.mode[j], prior, h[(j, j)], |x| {
-                let mut z = at.mode.clone();
-                z[j] = x;
-                value(target, &z, &[]).0
-            })?;
-            let (mean, variance) = table.tilted(0.0).moments();
-            let v = variance.min(1.0 / h[(j, j)]);
+        let mut variances = Vec::new();
+        for line in lines {
+            let j = line.j;
+            let (mean, variance) = line.density(&at.mode).moments();
+            let v = variance.min(1.0 / at.h[(j, j)]);
             if !(v > 0.0 && mean.is_finite()) {
                 return None;
             }
             star[(j, j)] = 1.0 / v;
             centre[j] = mean;
-            axes.push((j, v, table));
+            variances.push(v);
         }
-        Some(Self { m: star.clone().cholesky()?.inverse(), star, h, centre, axes })
+        Some(Self { m: star.clone().cholesky()?.inverse(), star, centre, variances })
     }
 
-    /// At the draw `z` with `g = ∇U`. `None` where the draw itself has no value.
+    /// At the draw `z` with `g = ∇U` and its own [`value`]. `None` where it has none.
     pub(super) fn score(
-        &self, at: &Posterior, z: &[f64], g: &[f64], target: &Target, free: &[usize],
+        &self, lines: &[Line], z: &[f64], g: &[f64], (here, own): (f64, Vec<f64>), target: &Target,
+        free: &[usize],
     ) -> Option<Score> {
-        let (here, own) = value(target, z, free);
         if !here.is_finite() {
             return None;
         }
         let mut star = DVector::from_column_slice(g);
-        let mut diagonal = Vec::with_capacity(self.axes.len());
+        let mut diagonal = Vec::with_capacity(lines.len());
         let mut sigma = vec![0.0; free.len()];
-        let mut orbit = Vec::with_capacity(self.axes.len());
-        for (j, v, table) in &self.axes {
-            let (j, v) = (*j, *v);
+        let mut orbit = Vec::with_capacity(lines.len());
+        for (line, &v) in lines.iter().zip(&self.variances) {
+            let j = line.j;
             // The line's density with the others at the draw.
-            let q = table.tilted(self.tilt(at, z, j));
+            let q = line.density(z);
             let s = z[j];
             // C[s], C[s²] and per σ C[S]. A draw outside the nodes has none, whichever of its
             // orbit it is: the points stay inside them.
@@ -299,7 +334,7 @@ impl Balanced {
             let c = c.map(|v| v / mass);
             star[j] = -c[0] / v;
             diagonal.push((j, 1.0 - c[1] / v - (s + c[0]) * star[j]));
-            let share = self.axes.len() as f64 * mass;
+            let share = lines.len() as f64 * mass;
             sigma.iter_mut().zip(score).for_each(|(a, b)| *a += b / share);
         }
         let finite = star.iter().chain(diagonal.iter().map(|(_, w)| w)).chain(&sigma);
@@ -309,18 +344,6 @@ impl Balanced {
             sigma,
             orbit,
         })
-    }
-
-    /// `q` along the jumping coordinate number `axis`, at the draw `z`.
-    #[cfg(test)]
-    pub(super) fn q(&self, at: &Posterior, z: &[f64], axis: usize) -> f64 {
-        let (j, _, table) = &self.axes[axis];
-        table.tilted(self.tilt(at, z, *j)).at(z[*j])
-    }
-
-    /// The slope the other coordinates give the line of `j`.
-    fn tilt(&self, at: &Posterior, z: &[f64], j: usize) -> f64 {
-        (0..z.len()).filter(|&l| l != j).map(|l| self.h[(j, l)] * (z[l] - at.mode[l])).sum()
     }
 
     /// The centre and `H*⁻¹`, following the `prior`'s present precision.

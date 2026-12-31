@@ -1,6 +1,7 @@
 //! The corrected statistics keep the posterior means of the plain ones, and vary less.
 
 use super::*;
+use crate::estimation::saem_balanced::{value, Balanced, Line, Score};
 use crate::estimation::saem_hmc::Target;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::{DoseEvent, EstimationMethod, FitOptions, Population, SaemKernel};
@@ -39,6 +40,19 @@ fn subject() -> Subject {
         cens: vec![0; 2],
         ..Default::default()
     }
+}
+
+/// The coordinates of `at` with their tables, and the score at a draw.
+fn balanced(at: &Posterior, jumps: &[bool], target: &Target) -> (Balanced, Vec<Line>) {
+    let lines = Line::all(at, jumps, target).expect("the lines have values");
+    (Balanced::new(at, &lines).expect("balanced"), lines)
+}
+
+fn score_at(
+    (b, lines): &(Balanced, Vec<Line>), z: &[f64], target: &Target, free: &[usize],
+) -> Score {
+    let g = target.nll_gradient(z, None).expect("a gradient").gradient;
+    b.score(lines, z, &g, value(target, z, free), target, free).expect("a score")
 }
 
 /// By quadrature over a posterior that is not normal, for a coefficient that is not one: the
@@ -87,7 +101,6 @@ fn the_corrected_statistics_keep_their_means() {
 /// zero, the plain gradient has not.
 #[test]
 fn the_orbit_keeps_every_mean_across_a_jump() {
-    use crate::estimation::saem_balanced::Balanced;
     let text = MODEL
         .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
         .replace(
@@ -109,7 +122,7 @@ fn the_orbit_keeps_every_mean_across_a_jump() {
     let target = Target::at(&model, &s, p, None, false);
     let jumps = jumping_axes(&model, &s);
     assert_eq!(jumps, [false, true]);
-    let balanced = Balanced::new(&at, &jumps, &target).expect("balanced");
+    let balanced = balanced(&at, &jumps, &target);
     let lowest = target.nll(&at.mode);
     let (mut mass, mut mean) = (0.0, [0.0; 9]);
     const N: usize = 120;
@@ -124,8 +137,8 @@ fn the_orbit_keeps_every_mean_across_a_jump() {
                 continue;
             }
             let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
-            let score = balanced.score(&at, &z, &g, &target, &[0]).expect("a score");
-            let c = Balanced::correct(&balanced.metric(&at, None), z, score, 0.7, 0.7);
+            let score = score_at(&balanced, &z, &target, &[0]);
+            let c = Balanced::correct(&balanced.0.metric(&at, None), z, score, 0.7, 0.7);
             let (e, o, v) = (&c.mean, &c.outer, &c.virial);
             let all = [e[0], e[1], o[(0, 0)], o[(0, 1)], o[(1, 1)], v[0], v[1], c.sigma[0], g[1]];
             mass += w;
@@ -171,20 +184,18 @@ fn two_jumps() -> (CompiledModel, Subject) {
 /// their sum, which would have the same mean and more noise.
 #[test]
 fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
-    use crate::estimation::saem_balanced::Balanced;
     let (model, s) = two_jumps();
     let p = &model.default_params;
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     let target = Target::at(&model, &s, p, None, false);
     let jumps = jumping_axes(&model, &s);
     assert_eq!(jumps, [false, true, true]);
-    let both = Balanced::new(&at, &jumps, &target).expect("balanced");
-    let one = [[false, true, false], [false, false, true]]
-        .map(|j| Balanced::new(&at, &j, &target).expect("balanced"));
+    let both = balanced(&at, &jumps, &target);
+    let one = [[false, true, false], [false, false, true]].map(|j| balanced(&at, &j, &target));
     let lowest = target.nll(&at.mode);
-    let correct = |b: &Balanced, z: &[f64], g: &[f64]| {
-        let score = b.score(&at, z, g, &target, &[0]).expect("a score");
-        Balanced::correct(&b.metric(&at, None), z.to_vec(), score, 0.7, 0.7)
+    let correct = |b: &(Balanced, Vec<Line>), z: &[f64]| {
+        let score = score_at(b, z, &target, &[0]);
+        Balanced::correct(&b.0.metric(&at, None), z.to_vec(), score, 0.7, 0.7)
     };
     let (mut mass, mut mean, mut plain) = (0.0, [0.0; 13], 0.0);
     for i in 0..1 << 16 {
@@ -199,10 +210,9 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
         if !(w > 1e-12) {
             continue;
         }
-        let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
-        let c = correct(&both, &z, &g);
+        let c = correct(&both, &z);
         if i % 997 == 0 {
-            let each = one.each_ref().map(|b| correct(b, &z, &g).sigma[0]);
+            let each = one.each_ref().map(|b| correct(b, &z).sigma[0]);
             let off = (c.sigma[0] - (each[0] + each[1]) / 2.0).abs();
             assert!(off.is_finite() && off < 1e-9, "sigma is not the average: off by {off}");
             plain += (each[0] - each[1]).abs();
@@ -234,20 +244,22 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
 
 /// The move within the orbit is in detailed balance with the posterior: with respect to `du = q ds`
 /// the flow from a point to another of its orbit is the flow back, exactly, for each of two jumping
-/// effects under a correlated Ω. The choice takes each point as often as its weight says.
+/// effects under a correlated Ω, with tables from other parameters, as between two of their
+/// renewals. The choice takes each point as often as its weight says.
 #[test]
 fn the_move_across_a_jump_is_in_detailed_balance() {
-    use crate::estimation::saem_balanced::Balanced;
     let (model, s) = two_jumps();
     let p = &model.default_params;
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     let target = Target::at(&model, &s, p, None, false);
-    let balanced = Balanced::new(&at, &jumping_axes(&model, &s), &target).expect("balanced");
+    let mut before = p.clone();
+    before.theta.iter_mut().for_each(|t| *t *= 1.1);
+    let then = Posterior::at(&model, &s, &before, None, None, &FitOptions::default());
+    let (then, by) = (then.expect("served"), Target::at(&model, &s, &before, None, false));
+    let lines = Line::all(&then, &jumping_axes(&model, &s), &by).expect("the lines have values");
+    let balanced = (Balanced::new(&at, &lines).expect("balanced"), lines);
     let lowest = target.nll(&at.mode);
-    let orbits = |z: &[f64]| {
-        let g = target.nll_gradient(z, None).expect("a gradient").gradient;
-        balanced.score(&at, z, &g, &target, &[]).expect("a score").orbit
-    };
+    let orbits = |z: &[f64]| score_at(&balanced, z, &target, &[]).orbit;
     let (mut flows, mut crossings) = (0, 0);
     for i in 0..300 {
         let z: Vec<f64> = (0..3)
@@ -266,7 +278,9 @@ fn the_move_across_a_jump_is_in_detailed_balance() {
                 let home =
                     back.iter().skip(1).find(near).expect("the draw is in its point's orbit");
                 let share = home.1 / back.iter().map(|p| p.1).sum::<f64>();
-                let density = |z: &[f64]| (lowest - target.nll(z)).exp() / balanced.q(&at, z, turn);
+                let density = |z: &[f64]| {
+                    (lowest - target.nll(z)).exp() / balanced.1[turn].density(z).at(z[turn + 1])
+                };
                 let (out, back) = (density(&z) * weight / total, density(&there) * share);
                 assert!((out - back).abs() < 1e-9 * out.max(back), "{z:?} {j}: {out} and {back}");
                 flows += 1;
@@ -277,8 +291,7 @@ fn the_move_across_a_jump_is_in_detailed_balance() {
     assert!(flows > 1500 && crossings > 300, "{flows} flows, {crossings} over a step");
 
     let z = at.mode.clone();
-    let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
-    let score = balanced.score(&at, &z, &g, &target, &[]).expect("a score");
+    let score = score_at(&balanced, &z, &target, &[]);
     for (turn, (j, points)) in score.orbit.iter().enumerate() {
         let total: f64 = points.iter().map(|p| p.1).sum();
         for (by, weight) in points {
@@ -293,7 +306,6 @@ fn the_move_across_a_jump_is_in_detailed_balance() {
 /// changes the piece far more often.
 #[test]
 fn a_chain_that_moves_across_a_jump_samples_the_exact_posterior() {
-    use crate::estimation::saem_balanced::Balanced;
     use crate::estimation::saem_hmc::{transition, Chain};
     use rand::{RngExt, SeedableRng};
     let text = MODEL.replace(
@@ -305,7 +317,7 @@ fn a_chain_that_moves_across_a_jump_samples_the_exact_posterior() {
     let p = &model.default_params;
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     let target = Target::at(&model, &s, p, None, false);
-    let balanced = Balanced::new(&at, &jumping_axes(&model, &s), &target).expect("balanced");
+    let balanced = balanced(&at, &jumping_axes(&model, &s), &target);
     let of = |z: &[f64]| {
         let above = f64::from(u8::from(z[0] > 0.0));
         [z[0], z[1], z[0] * z[0], z[0] * z[1], z[1] * z[1], above]
@@ -330,8 +342,7 @@ fn a_chain_that_moves_across_a_jump_samples_the_exact_posterior() {
             transition(&mut chain, &at.l, &target, &mut rng).expect("a gradient");
             batches[k / 400].iter_mut().zip(of(&chain.z)).for_each(|(b, f)| *b += f / 400.0);
             if with {
-                let g = chain.at.as_ref().expect("a gradient").0.clone();
-                let score = balanced.score(&at, &chain.z, &g, &target, &[]).expect("a score");
+                let score = score_at(&balanced, &chain.z, &target, &[]);
                 let (j, by) = score.choose(k, rng.random());
                 let mut z = chain.z.clone();
                 z[j] += by;
@@ -353,6 +364,66 @@ fn a_chain_that_moves_across_a_jump_samples_the_exact_posterior() {
     let alone = run(false).1;
     println!("MOVE crossings {crossed}, {alone} without");
     assert!(crossed > 2 * alone, "{crossed} crossings with the move, {alone} without");
+}
+
+/// The tables across the jumps are made anew when the iterations of the phase have doubled.
+#[test]
+fn the_tables_are_renewed_at_doubling_iterations() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let mut newton = Newton::new(&model, &[subject()]);
+    let exploration = (1..=150).filter(|k| k % 5 == 0).map(|k| (k, k));
+    let averaging = [1, 14, 28, 42, 56, 70, 112, 168, 224].map(|k| (150 + k, k));
+    let made = exploration.chain(averaging).filter(|&(_, k)| {
+        newton.lines = vec![Some(None)];
+        newton.renew(k);
+        newton.lines.is_empty()
+    });
+    let made: Vec<usize> = made.map(|m| m.0).collect();
+    assert_eq!(made, [5, 10, 20, 40, 80, 151, 164, 178, 206, 262, 374]);
+}
+
+/// A whole fit of twenty copies of a subject whose posterior is in two halves, with ω² at the
+/// maximum known by quadrature. Without the move no chain changes sides, and in twenty fits ω² ended
+/// 69 % too high and 73 % too low; with it the root mean square is 18 % here, against 73 %.
+#[test]
+fn a_fit_across_a_jump_ends_near_the_exact_omega() {
+    let text = MODEL
+        .replace("TVCL(3.0, 0.5, 30.0)", "TVCL(4.5, 0.5, 30.0) FIX")
+        .replace("TVV(20.0, 2.0, 200.0)", "TVV(10.0, 1.0, 200.0) FIX")
+        .replace("ETA_CL ~ 0.09", "ETA_CL ~ 0.1")
+        .replace("ETA_V ~ 0.05", "ETA_V ~ 0.3")
+        .replace("PROP ~ 0.04", "PROP ~ 0.04 FIX")
+        .replace("ADD ~ 0.02", "ADD ~ 0.02 FIX")
+        .replace(
+            "  pk one_cpt_iv(cl=CL, v=V)",
+            "  pk one_cpt_iv(cl=CL, v=V)\n[scaling]\n  obs_scale = if (ETA_CL > 0) 0.5 else 1.0",
+        );
+    let model = parse_model_string(&text).expect("parses");
+    let one = |i: usize| Subject { id: format!("{i}"), observations: vec![6.0, 1.5], ..subject() };
+    let population = Population {
+        subjects: (1..=20).map(one).collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let off = (1..=4).flat_map(|seed| {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_seed: Some(seed),
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let r = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        [r.omega[(0, 0)] / 0.17291 - 1.0, r.omega[(1, 1)] / 0.45237 - 1.0]
+    });
+    let off: Vec<f64> = off.collect();
+    let rms = (off.iter().map(|x| x * x).sum::<f64>() / off.len() as f64).sqrt();
+    println!("ACROSS {rms} {off:?}");
+    assert!(rms < 0.3, "{off:?}");
 }
 
 /// A move of an occasion's effect leaves θ and η as they are, from which a kept solve is known to
@@ -683,6 +754,7 @@ fn a_subject_that_lost_its_gradient_stays_plain() {
             |_, _| None,
             |_| made.clone(),
             (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
             |_| 0.0,
         );
         newton.means(&[vec![0.0]])[0][0]
@@ -770,6 +842,8 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
         used: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
         gain: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
         balanced: vec![],
+        lines: vec![],
+        lines_from: 0,
         moves: vec![(None, 0)],
         blocks: vec![vec![]],
     };
@@ -790,6 +864,7 @@ fn a_draw_is_not_in_its_own_coefficient() {
             |_, _| None,
             |_| Some((vec![0.0], vec![g])),
             (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
             |_| 0.0,
         );
         newton.means(&[vec![0.0]])[0][0]
@@ -808,6 +883,7 @@ fn a_draw_is_not_in_its_own_coefficient() {
             |_, _| None,
             |_| Some((vec![0.0], vec![g])),
             (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
             |_| 0.0,
         );
     }
@@ -832,6 +908,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |_, _| None,
             |_| Some((vec![mode + sd * white], vec![white / sd])),
             (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
             |_| 0.0,
         );
     }
@@ -847,6 +924,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |_, _| None,
             |_| Some((vec![0.75 * side], vec![10.0 * side / sd])),
             (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
             |_| 0.0,
         );
         newton.average(
@@ -1004,6 +1082,7 @@ fn the_orbit_takes_out_noise_beside_a_jump_without_a_shift() {
                 |_, _| None,
                 |_| Some((z.clone(), g.clone())),
                 (&|_, f: &mut dyn FnMut(&Target)| f(&target), &[]),
+                |_, target, z, free| value(target, z, free),
                 |_| 0.0,
             );
             let Some(c) = newton.draws[0].as_ref() else { continue };
@@ -1329,7 +1408,17 @@ fn a_small_omega_takes_whole_steps_at_once() {
     for white in [1.9, -0.3, 1.1] {
         let slope = white / sd * (1.0 + 0.02 * white);
         let draw = |_| Some((vec![sd * white], vec![slope]));
-        newton.draw(&at, false, |i| i, |_, _| None, |_, _| None, draw, (&no_target, &[]), |_| 0.0);
+        newton.draw(
+            &at,
+            false,
+            |i| i,
+            |_, _| None,
+            |_, _| None,
+            draw,
+            (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
+            |_| 0.0,
+        );
         newton.measure(|_| vec![sd * white]);
     }
     let gain = newton.gains(0, &DMatrix::from_element(1, 1, true), 0.1, false)[(0, 0)];
@@ -1409,7 +1498,17 @@ fn a_falling_omega_does_not_hide_what_the_correction_takes_off() {
         let z = z.sqrt() * [1.0, -1.0][k as usize % 2];
         let prior = |_, _| Some(DMatrix::from_element(1, 1, 1.0 / omega));
         let draw = |_| Some((vec![z], vec![z / omega]));
-        newton.draw(&at, false, |i| i, |_, _| None, prior, draw, (&no_target, &[]), |_| 0.0);
+        newton.draw(
+            &at,
+            false,
+            |i| i,
+            |_, _| None,
+            prior,
+            draw,
+            (&no_target, &[]),
+            |_, _, _, _| unreachable!("no jump"),
+            |_| 0.0,
+        );
         newton.measure(|_| vec![z]);
     }
     let gain = newton.gains(0, &free, 0.1, false)[(0, 0)];

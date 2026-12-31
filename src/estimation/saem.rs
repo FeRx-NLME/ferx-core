@@ -27,6 +27,7 @@ use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
+use crate::estimation::saem_balanced::kept_value;
 use crate::estimation::saem_hmc::{
     likeliest_class, possible, prior_precision, restart, transition, Chain, Chains, Posterior,
     Renewal, Target,
@@ -6272,7 +6273,7 @@ pub fn run_saem(
                 hmc.moves = vec![0; n_subjects];
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
-            newton.renew();
+            newton.renew(if k > k1 { k - k1 } else { k });
         }
 
         // No transition starts where the density is zero.
@@ -7002,7 +7003,13 @@ pub fn run_saem(
                 StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream)).random::<f64>()
             };
             let at = (&target as _, &sigma_steps[..]);
-            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, at, uniform);
+            // The transition's own value and solve at the draw.
+            let own = |i: usize, target: &Target, z: &[f64], free: &[usize]| {
+                let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let solve = kept.as_ref().map(|k| &k.1);
+                kept_value(target, z, free, (state.nll_cache[i], solve))
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, at, own, uniform);
         }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
