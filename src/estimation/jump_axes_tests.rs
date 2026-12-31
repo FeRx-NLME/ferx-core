@@ -304,6 +304,9 @@ fn event_count_binary_and_markov_blocks() {
         ("markov", "[markov_model]\n  type = ctmm\n  cmt = 2\n  states = [a=0, b=1]\n  transition a -> b = if (ETA > 0) exp(ETB) else 1.0\n  transition b -> a = 1.0"),
         ("markov smooth", "[markov_model]\n  type = ctmm\n  cmt = 2\n  states = [a=0, b=1]\n  transition a -> b = exp(ETB + ETA)\n  transition b -> a = 1.0"),
     ] {
+        if label.starts_with("markov") && !cfg!(feature = "markov") {
+            continue;
+        }
         let model = parse_model_string(&text(block)).unwrap_or_else(|e| panic!("{label}: {e}"));
         let want = if label == "markov smooth" { NONE } else { E };
         assert_eq!(model.jump_axes(&event), want, "{label}");
