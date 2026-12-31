@@ -17447,7 +17447,9 @@ fn dm_reference(e: &Expression, vars: &[Dm], covs: &[f64], time: f64) -> Dm {
                 BinOp::Mul => a * b,
                 BinOp::Div if b.value.abs() < 1e-30 => Dm::constant(0.0),
                 BinOp::Div => a / b,
-                BinOp::Mod | BinOp::Shape(..) => unreachable!("not used by these fixtures"),
+                BinOp::Mod | BinOp::Shape(..) | BinOp::Args => {
+                    unreachable!("not used by these fixtures")
+                }
             }
         }
         Expression::UnaryFn(name, arg) if name == "exp" => {

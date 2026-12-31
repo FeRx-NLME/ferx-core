@@ -1323,36 +1323,8 @@ fn run_sir_in_box(
         (0..n_resamples).map(|_| weighted_dist.sample(&mut rng)).collect();
 
     // Step 4: Unpack resampled parameter vectors and compute CIs
-    let n_theta = params.theta.len();
-    let n_eta = params.omega.dim();
-    let n_sigma = params.sigma.values.len();
-    let n_kappa = params.omega_iov.as_ref().map_or(0, |m| m.dim());
-
-    let mut theta_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_theta];
-    let mut omega_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_eta];
-    let mut sigma_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_sigma];
-    let mut kappa_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_kappa];
-
-    for &idx in &resampled_indices {
-        let p = unpack_params(&samples[idx], params);
-        for (j, &th) in p.theta.iter().enumerate() {
-            theta_samples[j].push(th);
-        }
-        for j in 0..n_eta {
-            omega_samples[j].push(p.omega.matrix[(j, j)]);
-        }
-        for (j, &s) in p.sigma.values.iter().enumerate() {
-            sigma_samples[j].push(s);
-        }
-        for (ks, v) in kappa_samples.iter_mut().zip(kappa_variances(&p)) {
-            ks.push(v);
-        }
-    }
-
-    let ci_theta: Vec<(f64, f64)> = theta_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_omega: Vec<(f64, f64)> = omega_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
+    let [ci_theta, ci_omega, ci_sigma, ci_kappa] =
+        intervals(resampled_indices.iter().map(|&idx| &samples[idx][..]), params);
 
     let diagnostics = options.sir_keep_diagnostics.then(|| SirDiagnostics {
         ofv_hat,
@@ -1385,6 +1357,41 @@ fn run_sir_in_box(
         settings,
         diagnostics,
     })
+}
+
+/// The 95% intervals of θ, Ω's diagonal, σ and the κ variances over packed `draws`
+/// ([`SirResult::ci_theta`]).
+pub(crate) fn intervals<'a>(
+    draws: impl Iterator<Item = &'a [f64]>, params: &ModelParameters,
+) -> [Vec<(f64, f64)>; 4] {
+    let n_theta = params.theta.len();
+    let n_eta = params.omega.dim();
+    let n_sigma = params.sigma.values.len();
+    let n_kappa = params.omega_iov.as_ref().map_or(0, |m| m.dim());
+
+    let mut theta_samples: Vec<Vec<f64>> = vec![Vec::new(); n_theta];
+    let mut omega_samples: Vec<Vec<f64>> = vec![Vec::new(); n_eta];
+    let mut sigma_samples: Vec<Vec<f64>> = vec![Vec::new(); n_sigma];
+    let mut kappa_samples: Vec<Vec<f64>> = vec![Vec::new(); n_kappa];
+
+    for x in draws {
+        let p = unpack_params(x, params);
+        for (j, &th) in p.theta.iter().enumerate() {
+            theta_samples[j].push(th);
+        }
+        for j in 0..n_eta {
+            omega_samples[j].push(p.omega.matrix[(j, j)]);
+        }
+        for (j, &s) in p.sigma.values.iter().enumerate() {
+            sigma_samples[j].push(s);
+        }
+        for (ks, v) in kappa_samples.iter_mut().zip(kappa_variances(&p)) {
+            ks.push(v);
+        }
+    }
+
+    [theta_samples, omega_samples, sigma_samples, kappa_samples]
+        .map(|samples| samples.iter().map(|s| percentile_ci(s)).collect())
 }
 
 /// One draw's terms of its importance weight, as the weight loop scored them

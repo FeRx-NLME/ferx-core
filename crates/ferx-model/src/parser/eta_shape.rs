@@ -8,11 +8,12 @@
 //! is the value every evaluator computes, and the recording type (#2786) compiles
 //! the same source into the per-subject plans that give the exact `∂/∂η`, `∂/∂shape`.
 //! There is no second copy of any formula — the symbolic partials (`ShapeOut::DEta`
-//! / `ShapeOut::DShape`) are the same kernel over `Dual2`. The kernel reads no
+//! / `ShapeOut::DShape`) are the same kernel over a dual. The kernel reads no
 //! value: John-Draper's sign is a selection the recorded plan re-makes.
 
-use crate::sens::dual2::Dual2;
+use crate::sens::jet::DualT;
 use crate::sens::num::{BranchCmp, PkNum};
+use crate::stats::eta_density::quantile::Quantile;
 
 /// Which shape transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +25,15 @@ pub(crate) enum ShapeKind {
     TDist,
     /// `sign(η)·((|η| + 1)^λ − 1)/λ`; λ = 1 is the identity.
     JohnDraper,
+    /// The random effect of a density at a normal score (`eta_density::quantile`): written by
+    /// the parser alone, its arguments past the score a [`BinOp::Args`] list on the right.
+    ///
+    /// [`BinOp::Args`]: crate::parser::model_parser::BinOp::Args
+    Quantile(Quantile),
 }
 
 impl ShapeKind {
-    /// Every kind, for name lookup and tests.
+    /// Every kind a model file can name, for lookup and tests.
     pub(crate) const ALL: [ShapeKind; 3] =
         [ShapeKind::BoxCox, ShapeKind::TDist, ShapeKind::JohnDraper];
 
@@ -37,6 +43,15 @@ impl ShapeKind {
             ShapeKind::BoxCox => "boxcox",
             ShapeKind::TDist => "tdist",
             ShapeKind::JohnDraper => "johndraper",
+            ShapeKind::Quantile(q) => q.kind.name(),
+        }
+    }
+
+    /// The operands its bytecode op pops.
+    pub(crate) fn arity(self) -> usize {
+        match self {
+            ShapeKind::Quantile(q) => q.arity(),
+            _ => 2,
         }
     }
 
@@ -55,6 +70,7 @@ impl ShapeKind {
             ShapeKind::BoxCox => (0.01, -3.0, 3.0),
             ShapeKind::TDist => (80.0, 3.0, 100.0),
             ShapeKind::JohnDraper => (1.0, -3.0, 3.0),
+            ShapeKind::Quantile(_) => unreachable!("no model file names it"),
         }
     }
 
@@ -75,6 +91,8 @@ pub(crate) enum ShapeOut {
     DEta,
     /// `∂h/∂shape`.
     DShape,
+    /// A quantile's partial in its argument `k`.
+    DArg(u8),
 }
 
 /// `expm1(λ·u)/λ = u·exprel(λu)`: exact through λ = 0, where it is `u` bit for bit, and
@@ -85,10 +103,12 @@ fn expm1_over<T: PkNum>(u: T, lambda: T) -> T {
     u * (lambda * u).exprel(4)
 }
 
-/// The transform `h(η; s)` of kind `kind`.
-pub(crate) fn shape_g<T: PkNum>(kind: ShapeKind, eta: T, s: T) -> T {
+/// The transform `h(η; s)` of kind `kind` at `args = [η, s]` (a quantile's arguments).
+pub(crate) fn shape_g<T: PkNum>(kind: ShapeKind, args: &[T]) -> T {
     let c = |v: f64| T::from_f64(v);
+    let (eta, s) = (args[0], args[1]);
     match kind {
+        ShapeKind::Quantile(q) => q.value(args),
         ShapeKind::BoxCox => expm1_over(eta, s),
         // η·(1 + (η²+1)/(4ν) + (5η⁴+16η²+3)/(96ν²) + (3η⁶+19η⁴+17η²−15)/(384ν³)).
         ShapeKind::TDist => {
@@ -118,14 +138,16 @@ pub(crate) fn shape_g<T: PkNum>(kind: ShapeKind, eta: T, s: T) -> T {
 
 /// The value of a shape node over `f64`: the transform, or one of its first
 /// partials, which are the same kernel over a dual.
-pub(crate) fn shape_f64(kind: ShapeKind, out: ShapeOut, eta: f64, s: f64) -> f64 {
-    match out {
-        ShapeOut::Value => shape_g(kind, eta, s),
-        ShapeOut::DEta | ShapeOut::DShape => {
-            let d = shape_g(kind, Dual2::<2>::var(eta, 0), Dual2::<2>::var(s, 1));
-            d.grad[if out == ShapeOut::DEta { 0 } else { 1 }]
-        }
-    }
+pub(crate) fn shape_f64(kind: ShapeKind, out: ShapeOut, args: &[f64]) -> f64 {
+    let k = match out {
+        ShapeOut::Value => return shape_g(kind, args),
+        ShapeOut::DEta => 0,
+        ShapeOut::DShape => 1,
+        ShapeOut::DArg(k) => k as usize,
+    };
+    let at: Vec<DualT<1, f64>> =
+        (0..args.len()).map(|i| DualT { v: args[i], g: [f64::from(u8::from(i == k))] }).collect();
+    shape_g(kind, &at).g[0]
 }
 
 // ── The `[eta_shape]` block ─────────────────────────────────────────────────

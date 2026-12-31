@@ -65,17 +65,21 @@ pub enum HostFn {
     /// The shape `m` of the scaled chi (Nakagami) with mean 1 and variance `ω` (#1716), as
     /// [`Self::WeibullShape`].
     NakagamiShape,
+    /// The quantile of a random-effect density (`eta_density::quantile`), refined as
+    /// [`Self::WeibullShape`].
+    DensityQuantile,
 }
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 6] = [
+    pub(crate) const ALL: [HostFn; 7] = [
         HostFn::Spectral,
         HostFn::LuFactor,
         HostFn::RemEuclid,
         HostFn::WeibullShape,
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
+        HostFn::DensityQuantile,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
@@ -87,6 +91,7 @@ impl HostFn {
             HostFn::WeibullShape => 3,
             HostFn::FrechetShape => 4,
             HostFn::NakagamiShape => 5,
+            HostFn::DensityQuantile => 6,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
@@ -152,6 +157,10 @@ impl HostFn {
             HostFn::WeibullShape | HostFn::FrechetShape | HostFn::NakagamiShape => {
                 out.clear();
                 out.push(crate::stats::eta_density::implied_shape_root(self, args[0]));
+            }
+            HostFn::DensityQuantile => {
+                out.clear();
+                out.push(crate::stats::eta_density::quantile::quantile_root(args));
             }
         }
     }

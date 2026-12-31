@@ -28,6 +28,7 @@ pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;
 pub(crate) mod mstep_newton;
 pub(crate) mod nn_reg;
+pub(crate) mod normal_scores;
 pub(crate) use ferx_model::estimation::nn_theta_gradient;
 pub(crate) mod ode_tolerance_check;
 pub mod outer_optimizer;

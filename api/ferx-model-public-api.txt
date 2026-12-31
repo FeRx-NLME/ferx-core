@@ -949,6 +949,7 @@ pub struct ferx_model::parser::model_parser::ParseBindings
 pub ferx_model::parser::model_parser::ParseBindings::covariate_stats: ferx_model::parser::covariate_model::CovariateStatBindings
 pub ferx_model::parser::model_parser::ParseBindings::levels: ferx_model::parser::model_parser::LevelBindings
 pub ferx_model::parser::model_parser::ParseBindings::model_dir: core::option::Option<std::path::PathBuf>
+pub ferx_model::parser::model_parser::ParseBindings::normal_scores: bool
 pub struct ferx_model::parser::model_parser::RuvMagDerivProgram
 pub struct ferx_model::parser::model_parser::ScaleDerivProgram
 pub struct ferx_model::parser::model_parser::ThetaBlocks
@@ -1288,6 +1289,7 @@ pub ferx_model::sens::num::BranchCmp::Ne
 impl ferx_model::sens::num::BranchCmp
 pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
+pub ferx_model::sens::num::HostFn::DensityQuantile
 pub ferx_model::sens::num::HostFn::FrechetShape
 pub ferx_model::sens::num::HostFn::LuFactor
 pub ferx_model::sens::num::HostFn::NakagamiShape
@@ -2506,6 +2508,7 @@ pub ferx_model::types::CompiledModel::n_eta: usize
 pub ferx_model::types::CompiledModel::n_kappa: usize
 pub ferx_model::types::CompiledModel::n_theta: usize
 pub ferx_model::types::CompiledModel::name: alloc::string::String
+pub ferx_model::types::CompiledModel::normal_scores: core::option::Option<core::result::Result<alloc::boxed::Box<ferx_model::stats::normal_scores::NormalScores>, alloc::string::String>>
 pub ferx_model::types::CompiledModel::ode_spec: core::option::Option<ferx_model::ode::OdeSpec>
 pub ferx_model::types::CompiledModel::omega_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_model::types::CompiledModel::output_columns: alloc::vec::Vec<alloc::string::String>
@@ -2575,6 +2578,7 @@ pub fn ferx_model::types::CompiledModel::tte_cmts(&self) -> alloc::vec::Vec<usiz
 pub fn ferx_model::types::CompiledModel::uses_closed_form_ltbs_inner(&self) -> bool
 impl ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::jump_axes(&self, subject: &ferx_model::types::Subject) -> alloc::vec::Vec<bool>
+pub fn ferx_model::types::CompiledModel::not_smooth(&self, subjects: &[ferx_model::types::Subject]) -> core::option::Option<ferx_model::parser::jump_sources::NotSmooth>
 impl core::fmt::Debug for ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct ferx_model::types::CondDist
