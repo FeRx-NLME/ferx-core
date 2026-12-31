@@ -68,6 +68,8 @@ pub(crate) struct SaemMixture {
     /// Per-class per-eta SA sufficient statistic for the Ω-override diagonals,
     /// `s2_diag[class][eta]`.
     pub s2_diag: Vec<Vec<f64>>,
+    /// The averages `s2_diag` is the sum of: the draws' squares and their corrections.
+    pub s2_parts: Vec<Vec<(f64, f64)>>,
     /// The ETAs a density group covers (#1716), whose class overrides take the density
     /// M-step instead of the Gaussian statistic.
     pub density_etas: Vec<usize>,
@@ -158,6 +160,7 @@ impl SaemMixture {
             mp,
             classes: vec![0usize; n_subjects],
             rbar,
+            s2_parts: s2_diag.iter().map(|c| c.iter().map(|&v| (v, 0.0)).collect()).collect(),
             s2_diag,
             density_etas: model
                 .eta_densities
@@ -230,7 +233,9 @@ impl SaemMixture {
 
     /// M-step for the Ω-override diagonals: SA-update each override entry from
     /// the class-`c` subjects' `mean η_j²`. `gamma` is the SA step size.
-    pub(crate) fn mstep_omega_overrides(&mut self, etas: &[Vec<f64>], gamma: f64) {
+    pub(crate) fn mstep_omega_overrides(
+        &mut self, etas: &[Vec<f64>], added: impl Fn(usize, usize) -> f64, gamma: f64,
+    ) {
         let addrs = self.mp.omega_override_addr.clone();
         let fixed = self.mp.omega_override_fixed.clone();
         for (idx, &(c, j)) in addrs.iter().enumerate() {
@@ -239,23 +244,27 @@ impl SaemMixture {
             if fixed[idx] || self.density_etas.contains(&j) {
                 continue;
             }
-            let mut sum = 0.0;
+            let (mut sum, mut more) = (0.0, 0.0);
             let mut n = 0usize;
             for (i, cls) in self.classes.iter().enumerate() {
                 if *cls == c {
                     sum += etas[i][j] * etas[i][j];
+                    more += added(i, j);
                     n += 1;
                 }
             }
             if n > 0 {
-                let m = sum / n as f64;
-                self.s2_diag[c][j] = (1.0 - gamma) * self.s2_diag[c][j] + gamma * m;
+                let (plain, corr) = self.s2_parts[c][j];
+                let mean = |old: f64, sum: f64| (1.0 - gamma) * old + gamma * (sum / n as f64);
+                let (plain, corr) = (mean(plain, sum), mean(corr, more));
+                self.s2_parts[c][j] = (plain, corr);
+                self.s2_diag[c][j] = if plain + corr > 0.0 { plain + corr } else { plain };
             }
         }
     }
 
     /// True when class `c` carries an Ω override on eta coordinate `j`.
-    fn overrides_eta(&self, c: usize, j: usize) -> bool {
+    pub(crate) fn overrides_eta(&self, c: usize, j: usize) -> bool {
         self.mp.omega_override_addr.contains(&(c, j))
     }
 
@@ -889,8 +898,26 @@ mod tests {
         let before = mix.s2_diag.clone();
         // No omega(k) overrides declared ⇒ the SA update touches nothing.
         mix.classes = vec![0, 1];
-        mix.mstep_omega_overrides(&[vec![0.5], vec![-0.5]], 1.0);
+        mix.mstep_omega_overrides(&[vec![0.5], vec![-0.5]], |_, _| 0.0, 1.0);
         assert_eq!(mix.s2_diag, before);
+    }
+
+    /// A class's own ω² is the average of its draws' squares and of their corrections, and of the
+    /// squares alone while the sum is not positive.
+    #[test]
+    fn a_class_omega_is_corrected_while_it_stays_positive() {
+        let model = parse_model_string(OVERRIDE_MODEL).unwrap();
+        let pop = read_pop(&iv_csv(2));
+        let mut mix = SaemMixture::build(&model, &model.default_params, &pop);
+        mix.classes = vec![1, 0, 1, 0];
+        let etas = vec![vec![2.0, 0.0]; 4];
+        let added = |by: f64| move |i: usize, _: usize| if i % 2 == 0 { by } else { 99.0 };
+        mix.mstep_omega_overrides(&etas, added(-1.0), 1.0);
+        assert!((mix.s2_diag[1][0] - 3.0).abs() < 1e-12);
+        mix.mstep_omega_overrides(&etas, added(-9.0), 1.0);
+        assert!((mix.s2_diag[1][0] - 4.0).abs() < 1e-12);
+        mix.mstep_omega_overrides(&etas, added(1.0), 0.75);
+        assert!((mix.s2_diag[1][0] - (4.0 - 9.0 / 4.0 + 0.75)).abs() < 1e-12);
     }
 
     #[test]
@@ -1067,6 +1094,7 @@ mod tests {
         mix.classes = vec![1, 1, 1, 1];
         mix.mstep_omega_overrides(
             &[vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0]],
+            |_, _| 0.0,
             1.0,
         );
         assert!((mix.s2_diag[1][0] - 4.0).abs() < 1e-12);
@@ -1101,6 +1129,7 @@ mod tests {
         mix.classes = vec![1, 1, 1, 1];
         mix.mstep_omega_overrides(
             &[vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0]],
+            |_, _| 0.0,
             1.0,
         );
         let theta = model.default_params.theta.clone();
