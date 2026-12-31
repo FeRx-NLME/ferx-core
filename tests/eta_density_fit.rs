@@ -313,6 +313,32 @@ fn omega_line_forms() -> [(&'static str, ferx_core::types::CompiledModel); 4] {
 
 /// An IOV `kappa` with a density: FOCEI and SAEM fit it on warfarin's occasions, and SAEM's
 /// κ density M-step moves its ω.
+/// `truncated(normal, LO, HI)` was read as the default Gaussian and fitted without its bounds.
+/// At the same parameters, bounds far out change nothing and bounds that cut change the
+/// objective.
+#[test]
+fn a_truncated_normal_keeps_its_bounds() {
+    let (_, pop) = model_and_data();
+    let once = FitOptions { outer_maxiter: 0, ..short(EstimationMethod::FoceI, true) };
+    let ofv = |density: &str| {
+        let model = variant(
+            &format!(
+                "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.04\n  omega ETA_KA ~ 0.30 {density}\n"
+            ),
+            "  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n  KA = TVKA * exp(ETA_KA)\n",
+            "",
+        );
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &once).expect("fits");
+        assert!(r.ofv.is_finite(), "{density}: {}", r.ofv);
+        r.ofv
+    };
+    let plain = ofv("");
+    let wide = ofv("density truncated(normal, -9, 9)");
+    let cut = ofv("density truncated(normal, -0.3, 0.3)");
+    assert!((wide - plain).abs() < 1e-3, "{wide} against {plain}");
+    assert!((cut - plain).abs() > 1.0, "{cut} against {plain}");
+}
+
 #[test]
 fn a_kappa_density_fits() {
     let src = DENSITY_WARFARIN
