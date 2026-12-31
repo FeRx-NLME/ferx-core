@@ -72,6 +72,43 @@ The outer loop optimizer is selected independently of the method. See **[Outer O
 
 **Add SIR** (`sir = true`) when the covariance step fails or when you want non-parametric uncertainty intervals.
 
+## Methods and model classes
+
+`focei` and `laplace` (at any `n_agq`) fit every class below. `foce` is FOCE
+without interaction. A refusal comes before the fit, with a code that
+[the check report](../file-formats/check-report.qmd) explains.
+
+| Model | `foce` | `focei` | `laplace` | `saem` | `imp` | `impmap` | `vi` | `bayes` | `gn` |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| M3 censored records | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Occasions (`kappa`) | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Nested levels | yes | yes | yes | yes | no | no | no | no | no |
+| FREM | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Mixture | yes | yes | yes | yes | yes | yes | no | yes | no |
+| SDE | yes | yes | yes | no | no | no | no | yes | no |
+| Binary or event endpoint | yes | yes | yes | yes | yes | yes | no | yes | no |
+| Density without an edge or kink | yes | yes | yes | yes | yes | yes | yes | yes | yes |
+| Density with an edge or a kink | no | yes | yes | yes | yes | yes | yes | yes | no |
+| `block_sigma` | yes | yes | yes | yes | yes | no | yes | no | no |
+| `block_sigma` with occasions | yes | yes | yes | yes | no | no | no | no | no |
+| `block_sigma` with FREM | no | yes | yes | no | no | no | no | no | no |
+| `block_sigma` with events | no | yes | yes | no | no | no | no | no | no |
+| `block_sigma` with M3 | no | yes | yes | no | no | no | no | no | no |
+| `correlation` line | yes | yes | yes | yes | no | no | no | no | no |
+| `correlation` line with occasions or nested levels | yes | yes | yes | yes | no | no | no | no | no |
+| `correlation` line with FREM | no | yes | yes | no | no | no | no | no | no |
+| `correlation` line with a mixture | no | yes | yes | no | no | no | no | no | no |
+| `correlation` line with an SDE | no | yes | yes | no | no | no | no | no | no |
+| `correlation` line with events | no | yes | yes | no | no | no | no | no | no |
+| `correlation` line with M3 | no | yes | yes | no | no | no | no | no | no |
+| Nested levels with FREM | no | yes | yes | no | no | no | no | no | no |
+| Nested levels with a mixture | no | yes | yes | no | no | no | no | no | no |
+
+Two narrow cases stay refused under `focei` and `laplace`
+(`E_CENSORED_CORRELATION`): more than three censored records of a subject with a
+`cs` correlation that may fall below 0, or with a `block_sigma` over more than
+three endpoints. An SDE model takes no `kappa`, FREM or M3 under any method.
+
 ## Method chaining
 
 Methods can be chained so that each stage warm-starts from the previous result:

@@ -357,7 +357,7 @@ A **steady-state dose into a `zero_order` window** and a **steady-state dose com
 absorption lagtime** are not on this list because they are not served at all: both are rejected
 upstream with a clear error rather than silently falling back.
 
-An `input_rate` forcing combined with an SDE `[diffusion]` block is not a fallback: it is rejected (`E_ABSORPTION_DIFFUSION`). A `[mixture]` under Laplace or AGQ is rejected too (`E_MIXTURE_METHOD`). IIV-on-residual-error combined with **M3 BLOQ** is analytic on both loops on ODE models too (`ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic`).
+An `input_rate` forcing combined with an SDE `[diffusion]` block is not a fallback: it is rejected (`E_ABSORPTION_DIFFUSION`). IIV-on-residual-error combined with **M3 BLOQ** is analytic on both loops on ODE models too (`ode_iiv_on_ruv_with_m3_and_closed_form_ss_with_lag_are_analytic`).
 
 ### The FD Jacobian of an integrated model {#fd-jacobian-tolerance}
 

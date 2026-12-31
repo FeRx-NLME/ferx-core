@@ -537,15 +537,39 @@ eta_effect_quantiles, eta_effects}` give the rest.
 
 Seven kinds have a kink or a hard edge where their density is still positive:
 `laplace` and `symtriangular` (the peak), `uniform`, `arcsine`, `loguniform`
-and `pareto` (the edges), and `gpd` (its upper edge for ω < 1). A method whose
-reported objective reads the prior's curvature at the EBE cannot use them as
-written, so FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
-`saem_ofv = focei` under `saem_kernel = hmc` read them
-[on their normal score](#normal-scores). FOCE, the Gauss–Newton pair and
-`saem_ofv = focei` under the random walk refuse them with `E_DENSITY_UNSUPPORTED`, as does any method
-for the rare model that has no score form (the message says why). They also run
-under:
+and `pareto` (the edges), and `gpd` (its upper edge for ω < 1). So has `pgg`
+with a shape below 2, and a copula with such a margin. A method whose reported
+objective reads the prior's curvature at the EBE cannot use them as written, so
+FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's `saem_ofv = focei`
+under `saem_kernel = hmc` read them [on their normal score](#normal-scores).
+FOCE, the Gauss–Newton pair and `saem_ofv = focei` under the random walk refuse
+them with `E_DENSITY_UNSUPPORTED`, as does any method for the rare model that
+has no score form (the message says why).
 
+- FOCEI and Laplace approximate the marginal likelihood, and with few records
+  per subject the approximation is coarser for these kinds. The error in
+  `−2 log L` of one subject, against the integral over its density (one effect
+  on CL, additive error):
+
+  | density | records | FOCEI | Laplace | quadrature, 21 nodes |
+  |---|---|---|---|---|
+  | `uniform` | 1 | 0.017 | 0.11 | < 0.001 |
+  | `uniform` | 4 | 0.15 | 0.16 | < 0.001 |
+  | `symtriangular` | 1 | −0.040 | −0.039 | < 0.001 |
+  | `symtriangular` | 4 | −0.029 | −0.030 | < 0.001 |
+  | `laplace` | 1 | −0.095 | −0.18 | < 0.001 |
+  | `laplace` | 4 | −0.22 | −0.27 | < 0.001 |
+
+  With few random effects, `method = laplace` with `n_agq` of 15 or more is the
+  better choice.
+- The kinds with a kink at the peak (`laplace`, `symtriangular`, `pgg` below 2)
+  give the FOCEI and Laplace objectives a kink too: their log-determinant changes
+  slope where a subject's mode crosses the peak, and the optimum can come to sit
+  there. The likelihood itself is smooth. In a test with 12 subjects and one
+  such mode, the standard error of clearance was 0.67 (FOCEI) and 0.60 (Laplace)
+  against 0.40 with 21-node quadrature; the other standard errors agreed within
+  6 %. ferx warns with `W_DENSITY_KINK_COVARIANCE`; set `n_agq` for standard
+  errors of the integrated likelihood.
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`
   (`ofv_type: importance_sampling` in the YAML), not the final Laplace pass an
   IMP fit otherwise reports. If the marginal cannot be evaluated, `ofv` is NaN
@@ -555,9 +579,8 @@ under:
   omitted.
 - **Bayes**, whose posterior intervals need no curvature.
 
-The covariance step (and SIR, whose proposal is that step's matrix)
-differentiates the FOCE/Laplace objective, so it is skipped for these kinds
-with `W_DENSITY_NO_COVARIANCE`; fit with `method = bayes` for intervals.
+The covariance step and SIR run after a FOCEI or Laplace stage. After any other
+method they are skipped for these kinds with `W_DENSITY_NO_COVARIANCE`.
 
 ## Validation
 
