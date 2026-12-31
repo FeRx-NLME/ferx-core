@@ -3874,7 +3874,8 @@ pub fn has_iov_group_record(subject: &Subject) -> bool {
 }
 
 /// Whether any scored observation can read each [`iov_occasion_groups`] entry's κ
-/// (#1911). A group owning an observation is informed. Otherwise, with
+/// (#1911). A group owning an observation is informed; a FREM covariate row (`fremtype > 0`)
+/// is not one, as no κ reaches its prediction. Otherwise, with
 /// `carries_state = false` (`$PRED`-style) it never is; else it is informed when some
 /// observation sits at or after its first record (a tie counts — conservative). A
 /// reset row counts only when `reset_reseeds` (its κ reaches predictions only through
@@ -3897,10 +3898,11 @@ pub fn iov_group_informed(
                 .zip(&subject.reset_occasions)
                 .filter(|_| reset_reseeds),
         );
+    let reads_kappa = |j: usize| subject.fremtype.get(j).is_none_or(|&ft| ft == 0);
     iov_occasion_groups(subject)
         .into_iter()
         .map(|(occ, obs_idx)| {
-            if !obs_idx.is_empty() {
+            if obs_idx.iter().any(|&j| reads_kappa(j)) {
                 return true;
             }
             if !carries_state {
@@ -3914,7 +3916,8 @@ pub fn iov_group_informed(
             };
             let first = times.fold(t0, f64::min);
             // A non-finite time: keep it, the historical behaviour.
-            !first.is_finite() || subject.obs_times.iter().any(|&t| t >= first)
+            !first.is_finite()
+                || subject.obs_times.iter().enumerate().any(|(j, &t)| t >= first && reads_kappa(j))
         })
         .collect()
 }
