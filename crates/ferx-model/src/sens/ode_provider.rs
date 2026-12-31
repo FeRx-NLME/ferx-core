@@ -17,8 +17,8 @@
 //! has a derivative.
 //!
 //! **Not supported** (the subject's gradient falls back to finite differences): an expression
-//! `obs_scale` combined with LTBS, steady state combined with a time-dependent (`TIME`/`TAD`) RHS,
-//! and IOV combined with FREM. Steady state into a `zero_order` window, or with an absorption
+//! `obs_scale` combined with LTBS, and steady state combined with a time-dependent (`TIME`/`TAD`)
+//! RHS. Steady state into a `zero_order` window, or with an absorption
 //! lagtime, is rejected upstream.
 //!
 //! **Historical names.** Before #2093 these walks also fed a forward sensitivity provider

@@ -209,20 +209,6 @@ fn cov_hessian(
     model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     objective: Objective, sel: HessianSel<'_>,
 ) -> Option<HessianOut> {
-    if super::marginal_refused(model, subject, objective) {
-        // The refusal sentinel is constant: its Hessian is the zero matrix.
-        let n = pt.x.len();
-        return match sel {
-            HessianSel::Full => Some(HessianOut::Full(DMatrix::zeros(n, n), Some(vec![0.0; n]))),
-            HessianSel::Diag(axes) => {
-                Some(HessianOut::Diag(vec![0.0; axes.len()], Some(vec![0.0; axes.len()])))
-            }
-            HessianSel::Block(axes) => Some(HessianOut::Block(
-                vec![0.0; axes.len()],
-                DMatrix::zeros(axes.len(), axes.len()),
-            )),
-        };
-    }
     let sc = super::scope(model, subject, pt, eta_hat)?;
     hessian_with(&sc, subject, pt.template, pt.x, objective, sel)
 }

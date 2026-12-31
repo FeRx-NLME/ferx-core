@@ -752,13 +752,6 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     // carries the same `exp(2·η_ruv)` scale over the stacked `[η_bsv, κ]` layout.
     // Mirrors the non-IOV `iiv_on_ruv` path (#474). (Before #2093 ODE IOV +
     // `iiv_on_ruv` stayed FD via the since-retired `ode_iov_supported`.)
-    // FREM + IOV: the analytic IOV inner gradient uses the ordinary residual variance for
-    // every observation row, never the FREM covariate pseudo-obs variance the objective
-    // (`individual_nll_iov`) uses for those rows; and the IOV objective returns a `1e18`
-    // sentinel for FREM+IOV anyway. Route to FD. (#466 review round 2.)
-    if model.frem_config.is_some() {
-        return false;
-    }
     // The four closed-form absorption models ride the same stacked-κ walk through
     // `absorption_walk::closed_form_sens_walk_g` (#1560) — but only with an ODE twin, which
     // is what serves an IG subject whose (interval, open dose) pairs leave the tilting domain

@@ -1053,7 +1053,7 @@ pub(crate) fn fitted_population<'a>(
         crate::stats::residual_error::assign_residual_groups(model, p);
     }
     if needs_dv_log {
-        let n_nonpos = log_transform_observations(p);
+        let n_nonpos = log_transform_observations(p, model.frem_config.is_some());
         if n_nonpos > 0 {
             warnings.push(format!(
                 "LTBS (log(DV) ~ ...): {n_nonpos} observation(s) had DV ≤ 0, which \
@@ -1191,6 +1191,8 @@ fn fit_unstamped(
     // Monte-Carlo method at every stage. `E_IIV_ON_RUV_SHARED_ETA` /
     // `E_IIV_ON_RUV_METHOD` (#1788).
     first_error(&crate::api::validation::check_iiv_on_ruv(model, options))?;
+    // FREM beside kappa without interaction: `E_IOV_FREM_METHOD`.
+    first_error(&crate::api::validation::check_iov_frem(model, options))?;
     // Data-dependent fatal checks (covariates present, per-CMT scaling and
     // per-CMT error-model coverage). These can't run in the parser — it doesn't
     // see the data. `ferx check` runs the same `check_model_data` to report
@@ -2148,17 +2150,10 @@ fn fit_inner(
                 | EstimationMethod::Laplace
         )
     }) {
-        if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning_skipping(
+        if let Some(w) = crate::estimation::inner_optimizer::fd_fallback_warning(
             model,
             population,
             &init_params.theta,
-            // Every stage skips a refused subject's EBE search (`InnerSolvePolicy::skip_refused`).
-            chain.iter().all(|&m| {
-                crate::estimation::inner_optimizer::skips_refused_subjects(&FitOptions {
-                    method: m,
-                    ..options.clone()
-                })
-            }),
         ) {
             accumulated_warnings.push(w);
         }

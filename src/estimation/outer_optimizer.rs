@@ -2542,9 +2542,7 @@ pub(crate) const NONFINITE_OBJECTIVE_TOKEN: &str = "W_NONFINITE_OBJECTIVE";
 ///
 /// The line is drawn on the population total, so it is a reading, not a proof,
 /// in both directions: an unclamped subject can reach `1e20` on its own (the same
-/// zero prediction against a DV of 12000 scores `1.44e20`), and the IOV + FREM
-/// refusal in `crate::stats::likelihood` returns `1e18`, so a subject refused
-/// there reads as too large rather than as clamped. The estimators only have the
+/// zero prediction against a DV of 12000 scores `1.44e20`). The estimators only have the
 /// total; `fit()` has the subjects, and rereads the label from them where it can
 /// (`api::postfit::name_nonfinite_subjects`, #2265).
 pub(crate) fn nonfinite_objective_reason(ofv: f64) -> &'static str {

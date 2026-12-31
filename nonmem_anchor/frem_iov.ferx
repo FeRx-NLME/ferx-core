@@ -1,0 +1,30 @@
+# FREM with inter-occasion variability; NONMEM twin: frem_iov.ctl, data: frem_iov_gen.py
+[parameters]
+  theta TVCL(0.15, 0.001, 10.0)
+  theta TVV(7.0, 0.1, 500.0)
+  theta TVKA(1.2, 0.01, 50.0)
+  theta TV_WT(70.0) FIX
+  theta TV_AGE(40.0) FIX
+  block_omega (ETA_CL, ETA_V, ETA_KA, ETA_WT_FREM, ETA_AGE_FREM) = [
+    0.09,
+    0.01, 0.09,
+    0.01, 0.01, 0.30,
+    0.1, 0.1, 0.0, 140.0,
+    0.0, 0.0, 0.0, 1.0, 100.0
+  ]
+  kappa KAPPA_CL ~ 0.02
+  sigma PROP_ERR ~ 0.15 (sd)
+  sigma EPSCOV ~ 0.0001 FIX
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + KAPPA_CL)
+  V  = TVV  * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+[fit_options]
+  method           = focei
+  iov_column       = OCC
+  frem_predictions = TV_WT/ETA_WT_FREM:100, TV_AGE/ETA_AGE_FREM:200
+  frem_sigma       = EPSCOV

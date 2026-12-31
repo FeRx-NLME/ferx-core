@@ -1894,8 +1894,7 @@ const ODE_IOV_ONE_KAPPA: &str = r#"
 
 /// Worst gap between the adjoint's IOV AGQ gradient and a Richardson difference of
 /// production's population AGQ objective (`agq_population_nll`, which stacks `[η, κ]` per
-/// occasion) with the stacked EBE re-solved at every point. `tests::fd_oracle_agq` cannot
-/// serve IOV: its production objective is the non-IOV `agq_subject_objective_anchored`.
+/// occasion) with the stacked EBE re-solved at every point.
 pub(super) fn fd_oracle_agq_iov(m: &CompiledModel, s: &Subject, n_agq: usize, exact: bool) -> f64 {
     use crate::types::{HessianAnchor, Population};
     let pop = Population {

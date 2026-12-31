@@ -1892,6 +1892,28 @@ pub fn check_model_data(model: &CompiledModel, population: &Population) -> Vec<D
     check_model_data_rule(model, population, &IovOccasionRule::Column)
 }
 
+/// A `FREMTYPE` that `frem_predictions` does not name would be scored as a PK
+/// observation.
+fn check_frem_types(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let frem = model.frem_config.as_ref()?;
+    let unnamed: std::collections::BTreeSet<u16> = population
+        .subjects
+        .iter()
+        .flat_map(|s| s.fremtype.iter().copied())
+        .filter(|t| *t > 0 && !frem.fremtype_to_indices.contains_key(t))
+        .collect();
+    (!unnamed.is_empty()).then(|| {
+        Diagnostic::error(
+            "E_FREM_UNNAMED_FREMTYPE",
+            format!(
+                "the data has FREMTYPE value(s) {unnamed:?} that `frem_predictions` does not \
+                 name; add them there or remove the rows."
+            ),
+        )
+        .with_block("fit_options")
+    })
+}
+
 /// [`check_model_data`] variant aware of the model-side IOV occasion rule, so the
 /// `E_IOV_MISSING_OCC` check can be skipped when `iov_occasion` will derive the
 /// labels at fit time. Used by `fit()` and the `ferx check` path.
@@ -1940,6 +1962,7 @@ fn model_data_errors(
     diags.extend(check_per_cmt_scaling(model, population));
     diags.extend(check_per_cmt_error_model(model, population));
     diags.extend(check_residual_magnitude(model, population));
+    diags.extend(check_frem_types(model, population));
     diags.extend(check_residual_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
@@ -3764,6 +3787,31 @@ pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> V
     diags
 }
 
+/// FREM covariate rows beside occasion effects (`kappa`) are scored under interaction only:
+/// `E_IOV_FREM_METHOD` (block `fit_options`) on a stage without interaction. `laplace` has its
+/// own quadrature objective and no interaction form to lose.
+pub(crate) fn check_iov_frem(model: &CompiledModel, options: &FitOptions) -> Vec<Diagnostic> {
+    if model.n_kappa == 0 || model.frem_config.is_none() {
+        return Vec::new();
+    }
+    // Not `non_interaction_stage`: under `interaction = false` the Monte-Carlo and VI stages
+    // score their final estimates with the refused marginal too.
+    let Some(m) = options.method_chain().into_iter().find(|&m| {
+        m != EstimationMethod::Laplace && !crate::types::interaction_for(m, options.interaction)
+    }) else {
+        return Vec::new();
+    };
+    vec![Diagnostic::error(
+        "E_IOV_FREM_METHOD",
+        format!(
+            "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+             laplace, saem or imp without interaction = false (got {m:?} with interaction = \
+             false)."
+        ),
+    )
+    .with_block("fit_options")]
+}
+
 /// The `[mixture]` (#977) refusals of a fit's options and starting parameters (#1788), in
 /// `fit()`'s order:
 ///
@@ -4543,6 +4591,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // its; listed here so `ferx check` reports what `fit()` refuses (#1788).
     diags.extend(check_ltbs_model(model));
     diags.extend(check_iiv_on_ruv(model, options));
+    diags.extend(check_iov_frem(model, options));
 
     // A fixed-effects-only model (`n_eta = 0`, #989 / #1007) has no latent variable, so every
     // estimator whose objective *is* an integral over η degenerates. SAEM's E-step is empty: it runs,

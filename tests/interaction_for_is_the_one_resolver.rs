@@ -57,9 +57,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/api/validation.rs",
-        1,
+        2,
         "`W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` resolves the estimating stage's flag \
-         through `interaction_for(stage, options.interaction)`, as the stage loop does (#2647)",
+         through `interaction_for(stage, options.interaction)`, as the stage loop does (#2647); \
+         `E_IOV_FREM_METHOD` resolves every stage of the chain the same way (#3829)",
     ),
     (
         "src/api/postfit.rs",
