@@ -437,8 +437,9 @@ pub(super) fn objective_run(
     // FOCE integrates η out of the linearised model; beside a non-Gaussian term or a density
     // production scores the conditional form under either interaction setting.
     let marginal = !at.interaction && at.ng.is_none() && ctx.densities.is_empty();
-    // Without random effects there is no matrix step to take out.
-    if whole || n == 0 {
+    // Without random effects there is no matrix step to take out. `coupled`'s closed form has no
+    // row for an SDE's filter variance: such a coupled subject is recorded whole.
+    if whole || n == 0 || (ctx.sde && ctx.couples()) {
         return recorded_whole(kind, model, subject, at, grad_l, inp, run);
     }
     // A non-Gaussian subject's rows are scored one by one only.

@@ -515,11 +515,19 @@ fn reconverged_f(model: &CompiledModel, s: &Subject, template: &ModelParameters,
 pub(super) fn oracle_jacobian(
     model: &CompiledModel, s: &Subject, theta: &[f64], sigma: &[f64], eta: &[f64],
 ) -> nalgebra::DMatrix<f64> {
+    let corr = &model.default_params.residual_correlations;
+    oracle_jacobian_at(model, s, theta, sigma, corr, eta)
+}
+
+/// [`oracle_jacobian`] at the `block_sigma` ρ of `corr`, which an SDE filter reads.
+fn oracle_jacobian_at(
+    model: &CompiledModel, s: &Subject, theta: &[f64], sigma: &[f64],
+    corr: &[ferx_model::types::ResidualCorrelation], eta: &[f64],
+) -> nalgebra::DMatrix<f64> {
     let n_obs = s.obs_times.len();
     // An SDE model's predictions are its filter's one-step-ahead means (#1285).
     let predict = |e: &[f64]| {
         if model.is_sde() {
-            let corr = &model.default_params.residual_correlations;
             let mult = model.ruv_obs_mult(s, theta);
             crate::stats::likelihood::ekf_rows(model, s, theta, e, sigma, corr, mult.as_deref()).0
         } else {
@@ -601,7 +609,9 @@ fn reconverged_f_for(
             params.omega_iov.as_ref().unwrap(),
         );
     }
-    let hm = oracle_jacobian(model, s, &params.theta, &params.sigma.values, eta.as_slice());
+    let corr = &params.residual_correlations;
+    let hm =
+        oracle_jacobian_at(model, s, &params.theta, &params.sigma.values, corr, eta.as_slice());
     // The fit's objective over the full residual structure (the public `foce_subject_nll`
     // wraps `block_sigma` pairs only and would drop a serial correlation).
     crate::stats::likelihood::foce_subject_nll_cov(
@@ -11666,12 +11676,15 @@ const SDE_PARITY_BOUND: f64 = 1e-5;
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_adjoint_matches_reconverged_finite_differences() {
-    let (model, s) = sde_fixture();
-    assert!(in_scope(&model, &s));
-    for interaction in [true, false] {
-        let worst = fd_oracle(&model, &s, interaction);
-        eprintln!("sde interaction={interaction} worst {worst:.3e}");
-        assert!(worst < SDE_PARITY_BOUND, "interaction={interaction}: {worst:.2e}");
+    for (name, (model, s)) in
+        [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures())
+    {
+        assert!(in_scope(&model, &s), "{name}");
+        for interaction in [true, false] {
+            let worst = fd_oracle(&model, &s, interaction);
+            eprintln!("sde {name} interaction={interaction} worst {worst:.3e}");
+            assert!(worst < SDE_PARITY_BOUND, "{name} interaction={interaction}: {worst:.2e}");
+        }
     }
 }
 
@@ -11863,6 +11876,11 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
         // Measured 2.8e-7 (Laplace), 3.8e-9, 3.2e-9; bound 1e-5 is SDE_PARITY_BOUND.
         assert!(worst < SDE_PARITY_BOUND, "n_agq={n_agq} exact={exact}: {worst:.2e}");
     }
+    for (name, (model, s)) in sde_coupled_fixtures() {
+        let worst = fd_oracle_agq(&model, &s, 1, true);
+        eprintln!("sde {name} Laplace worst {worst:.3e}");
+        assert!(worst < SDE_PARITY_BOUND, "{name} Laplace: {worst:.2e}");
+    }
 }
 
 /// The covariance R-matrix of an SDE subject (the variance rows as one more stage of the
@@ -11876,17 +11894,18 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_covariance_hessian_matches_fd_of_the_gradient() {
-    let (model, s) = sde_fixture();
-    for (objective, bound) in [
-        (Objective::Foce, 3e-7),
-        (Objective::Focei, 1e-9),
-        (Objective::Agq { n_agq: 3, exact: true }, 1e-9),
-    ] {
-        let (a, _) = hessian_gaps_for(&model, &s, objective);
-        eprintln!("sde hessian {objective:?}: gap {a:.3e}");
-        // Measured on Linux under `auto`: 5.8e-8 (FOCE, its frozen-variance mode unpolished),
-        // 7.9e-11 (FOCEI), 4.1e-11 (AGQ n=3 exact).
-        assert!(a < bound, "{objective:?}: {a:.2e}");
+    for (_, (model, s)) in [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures()) {
+        for (objective, bound) in [
+            (Objective::Foce, 3e-7),
+            (Objective::Focei, 1e-9),
+            (Objective::Agq { n_agq: 3, exact: true }, 1e-9),
+        ] {
+            let (a, _) = hessian_gaps_for(&model, &s, objective);
+            eprintln!("sde hessian {objective:?}: gap {a:.3e}");
+            // Measured on Linux under `auto`: 5.8e-8 (FOCE, its frozen-variance mode unpolished),
+            // 7.9e-11 (FOCEI), 4.1e-11 (AGQ n=3 exact).
+            assert!(a < bound, "{objective:?}: {a:.2e}");
+        }
     }
 }
 
@@ -12083,47 +12102,6 @@ fn sde_magnitude_row_covariance_hessian_matches_fd_of_the_gradient() {
     }
 }
 
-/// `block_sigma` × SDE routes to finite differences (#3126): the EKF variance recording's
-/// leaves are θ‖σ, so ρ in the Kalman `R` would be differentiated as a constant (FOCEI parity
-/// 3.755e-4 measured before this route). The model-level gate (`recorder_in_scope`, which the
-/// outer, inner, covariance and SAEM scopes all read) and the recorder's own decline (the
-/// per-row inner callers record without asking the model gate) are each pinned. Controls on
-/// both sides of the gate: the same SDE without `block_sigma`, and the same `block_sigma`
-/// without `[diffusion]`, stay on the dual. The FD objective itself carries ρ in `R`
-/// (`ekf_row_variance_tests::ekf_p_obs_matches_the_closed_form_riccati_per_row_term`).
-#[test]
-fn sde_block_sigma_routes_to_finite_differences() {
-    use crate::estimation::inner_optimizer::analytic_eta_nll_gradient;
-    let (dense, s) = sde_dense_fixture();
-    let (diag, _) = sde_fixture();
-    let no_sde_src = SDE_ONE_CPT
-        .replace(
-            "  sigma PROP_ERR ~ 0.1 (sd)\n",
-            "  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.004, 0.04]\n",
-        )
-        .replace("proportional(PROP_ERR)", "combined(PROP_ERR, ADD_ERR)")
-        .replace("[diffusion]\n  central ~ 0.02\n", "");
-    let no_sde = parse_model_string(&no_sde_src).unwrap();
-    assert!(!no_sde.is_sde() && !no_sde.residual_correlations.is_empty(), "premise");
-    assert!(dense.is_sde() && !dense.residual_correlations.is_empty(), "premise");
-    assert!(recorder_in_scope(&diag) && outer_model_in_scope(&diag), "control: SDE, diagonal Σ");
-    assert!(recorder_in_scope(&no_sde), "control: block_sigma without [diffusion]");
-    assert!(!recorder_in_scope(&dense), "block_sigma × SDE must decline at the model gate");
-    assert!(!outer_model_in_scope(&dense), "the outer scope reads the model gate");
-    let p = &dense.default_params;
-    let eta = [0.08, -0.06, 0.1];
-    assert!(
-        analytic_eta_nll_gradient(&dense, &s, &p.theta, &eta, &p.omega, &p.sigma.values).is_none(),
-        "the recorder itself must decline block_sigma × SDE for the per-row inner callers"
-    );
-    let (d, _) = sde_fixture();
-    let pd = &d.default_params;
-    assert!(
-        analytic_eta_nll_gradient(&d, &s, &pd.theta, &eta, &pd.omega, &pd.sigma.values).is_some(),
-        "control: the diagonal SDE subject is recorded"
-    );
-}
-
 /// Central difference of `l` along `e[a]`, Richardson-extrapolated from steps `h` and `2h`.
 fn richardson(l: &dyn Fn(&[f64]) -> f64, e: &[f64], a: usize, h: f64) -> f64 {
     let d = |st: f64| {
@@ -12149,11 +12127,94 @@ fn sde_dense_fixture() -> (CompiledModel, Subject) {
     (model, s)
 }
 
+/// SDE fixtures whose residual covariance takes the coupled form: a `block_sigma` within a
+/// row, one under `iiv_on_ruv`, and one across two endpoints sampled at the same times.
+fn sde_coupled_fixtures() -> [(&'static str, (CompiledModel, Subject)); 3] {
+    let (block, s) = sde_dense_fixture();
+    let base = SDE_ONE_CPT.replace(
+        "  sigma PROP_ERR ~ 0.1 (sd)\n",
+        "  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.004, 0.04]\n",
+    );
+    let parse = |src: &str| with_tol(parse_model_string(src).unwrap(), 1e-11, 1e-13);
+    let iiv = base
+        .replace("  omega ETA_KA ~ 0.40\n", "  omega ETA_KA ~ 0.40\n  omega ETA_RUV ~ 0.05\n")
+        .replace(
+            "DV ~ proportional(PROP_ERR)",
+            "DV ~ combined(PROP_ERR, ADD_ERR)\n  iiv_on_ruv = ETA_RUV",
+        );
+    let percmt = base.replace(
+        "DV ~ proportional(PROP_ERR)",
+        "CMT=1: DV ~ proportional(PROP_ERR)\n  CMT=2: DV ~ additive(ADD_ERR)",
+    );
+    let mut two = s.clone();
+    two.obs_times = s.obs_times.iter().flat_map(|&t| [t, t]).collect();
+    two.observations = s.observations.iter().flat_map(|&y| [y, y * 1.08 + 0.05]).collect();
+    two.obs_cmts = s.obs_cmts.iter().flat_map(|_| [1, 2]).collect();
+    two.cens = vec![0; two.obs_times.len()];
+    two.occasions = vec![1; two.obs_times.len()];
+    [
+        ("block_sigma", (block, s.clone())),
+        ("iiv", (parse(&iiv), s)),
+        ("percmt", (parse(&percmt), two)),
+    ]
+}
+
+/// Which σ an SDE row of each endpoint takes: the two-endpoint fixture's objective against the
+/// block likelihood written out at the filter's `(f, p)` (σ_prop 0.1, σ_add 0.2, covariance
+/// 0.004).
+#[test]
+fn sde_per_cmt_rows_take_their_endpoints_sigma() {
+    let [_, _, (_, (model, s))] = sde_coupled_fixtures();
+    let p = &model.default_params;
+    let eta = [0.08, -0.06, 0.1];
+    let (f, pv) = crate::stats::likelihood::ekf_rows(
+        &model,
+        &s,
+        &p.theta,
+        &eta,
+        &p.sigma.values,
+        &p.residual_correlations,
+        None,
+    );
+    let e = nalgebra::DVector::from_column_slice(&eta);
+    let mut want = e.dot(&(&p.omega.inv * &e)) + p.omega.log_det;
+    for j in (0..s.observations.len()).step_by(2) {
+        let (a, b, c) = (0.01 * f[j] * f[j] + pv[j], 0.04 + pv[j + 1], 0.004 * f[j]);
+        let (r, q) = (s.observations[j] - f[j], s.observations[j + 1] - f[j + 1]);
+        let det = a * b - c * c;
+        want += (b * r * r - 2.0 * c * r * q + a * q * q) / det + det.ln();
+    }
+    let got = crate::stats::likelihood::individual_nll(
+        &model,
+        &s,
+        &p.theta,
+        &eta,
+        &p.omega,
+        &p.sigma.values,
+    );
+    eprintln!("sde per-CMT: {got} vs {}", 0.5 * want);
+    assert!((got - 0.5 * want).abs() < 1e-10 * want.abs(), "{got} vs {}", 0.5 * want);
+}
+
+/// The coupled fixtures' outer gradient at a `ρ` other than the declared one (the filter reads
+/// the live value), in the default tier: against the reconverged difference of production.
+#[test]
+fn sde_coupled_gradient_at_a_moved_rho_matches_fd() {
+    for (name, (model, s)) in sde_coupled_fixtures() {
+        let mut p = moved_params(&model);
+        p.residual_correlations[0].rho += 0.07;
+        for interaction in [true, false] {
+            let (worst, _) = fd_oracle_at(&model, &model, &s, &p, interaction);
+            eprintln!("sde {name} moved rho interaction={interaction} worst {worst:.3e}");
+            assert!(worst < SDE_PARITY_BOUND, "{name} interaction={interaction}: {worst:.2e}");
+        }
+    }
+}
+
 /// The per-row inner assemblers on an SDE subject read the EKF variance rows beside the
 /// predictions (`exact_obs_grads_into` with σ): `analytic_eta_nll_value_gradient_with_schedule`
-/// (the inner search, HMC, the IMH refresh) on its diagonal branch, and the IOV
-/// `analytic_eta_nll_gradient_iov`. (Its dense-`R` `block_sigma` branch declines on an SDE
-/// subject since #3126 — `sde_block_sigma_routes_to_finite_differences`.) Each gradient matches central
+/// (the inner search, HMC, the IMH refresh) on its diagonal and dense-`R` (`block_sigma`)
+/// branches, and the IOV `analytic_eta_nll_gradient_iov`. Each gradient matches central
 /// differences of the production objective it serves (`individual_nll`, `individual_nll_iov`,
 /// which run `ekf_rows`), and the fused value is `individual_nll` itself. Dies when a variance
 /// row's η-jet or its value in `V` is dropped, on any branch: the variance term is live (the
@@ -12165,17 +12226,20 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
         analytic_eta_nll_value_gradient_with_schedule,
     };
     use crate::stats::likelihood::{individual_nll, individual_nll_iov};
-    let eta = [0.08, -0.06, 0.1];
+    let etas = [0.08, -0.06, 0.1, 0.15];
     let mut worst = 0.0f64;
-    for (name, (model, s)) in [("diagonal", sde_fixture())] {
+    for (name, (model, s)) in
+        [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures())
+    {
         let p = &model.default_params;
-        assert!(!model.residual_cov_theta(&p.theta).is_dense());
+        let eta = &etas[..model.n_eta];
+        assert_eq!(model.residual_cov_theta(&p.theta).is_dense(), name != "diagonal");
         let l = |e: &[f64]| individual_nll(&model, &s, &p.theta, e, &p.omega, &p.sigma.values);
-        let g = analytic_eta_nll_gradient(&model, &s, &p.theta, &eta, &p.omega, &p.sigma.values)
+        let g = analytic_eta_nll_gradient(&model, &s, &p.theta, eta, &p.omega, &p.sigma.values)
             .expect("served");
         // The same gradient without the variance rows' η-jets: the term the test exists for.
-        let fd: Vec<f64> = (0..3).map(|a| richardson(&l, &eta, a, 1e-4)).collect();
-        let w = (0..3).fold(0.0f64, |w, a| {
+        let fd: Vec<f64> = (0..eta.len()).map(|a| richardson(&l, eta, a, 1e-4)).collect();
+        let w = (0..eta.len()).fold(0.0f64, |w, a| {
             assert!(fd[a].is_finite() && g[a].is_finite(), "{name}: {} vs {}", g[a], fd[a]);
             w.max((g[a] - fd[a]).abs() / (1.0 + fd[a].abs()))
         });
@@ -12189,7 +12253,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 &model,
                 &s,
                 &p.theta,
-                &eta,
+                eta,
                 &p.omega,
                 &p.sigma.values,
                 model.residual_cov_theta(&p.theta),
@@ -12203,7 +12267,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 Some(&mut extras),
             )
             .expect("served");
-            let (v, want) = (extras.value.expect("the value is fused"), l(&eta));
+            let (v, want) = (extras.value.expect("the value is fused"), l(eta));
             eprintln!("sde fused value {v} vs {want}");
             // Measured equal to the last bit.
             assert!((v - want).abs() < 1e-12 * want.abs().max(1.0), "{v} vs {want}");
@@ -12272,48 +12336,52 @@ fn sde_tv_subject_matches_reconverged_fd() {
 /// individual objective.
 #[test]
 fn sde_fixed_eta_scores_match_fd() {
-    let (model, s) = sde_fixture();
-    let p = moved_params(&model);
-    let eta = [0.08, -0.06, 0.1];
-    let l = |th: &[f64], sg: &[f64], e: &[f64]| {
-        crate::stats::likelihood::individual_nll(&model, &s, th, e, &p.omega, sg)
-    };
-    let (_, dt, ds) =
-        fixed_eta_data_score(&model, &s, &p.theta, &p.sigma.values, &eta).expect("served");
-    let mut worst = 0.0f64;
-    for k in 0..p.theta.len() {
-        let st = 1e-5 * p.theta[k];
-        let (mut a, mut b) = (p.theta.clone(), p.theta.clone());
-        a[k] += st;
-        b[k] -= st;
-        let fd = (l(&a, &p.sigma.values, &eta) - l(&b, &p.sigma.values, &eta)) / (2.0 * st);
-        assert!(dt[k].is_finite() && fd.is_finite(), "theta {k}");
-        worst = worst.max((dt[k] - fd).abs() / (1.0 + fd.abs()));
+    for (_, (model, s)) in [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures()) {
+        let p = moved_params(&model);
+        let etas = [0.08, -0.06, 0.1, 0.15];
+        let eta = &etas[..model.n_eta];
+        let l = |th: &[f64], sg: &[f64], e: &[f64]| {
+            crate::stats::likelihood::individual_nll(&model, &s, th, e, &p.omega, sg)
+        };
+        let (_, dt, ds) =
+            fixed_eta_data_score(&model, &s, &p.theta, &p.sigma.values, eta).expect("served");
+        let mut worst = 0.0f64;
+        for k in 0..p.theta.len() {
+            let st = 1e-5 * p.theta[k];
+            let (mut a, mut b) = (p.theta.clone(), p.theta.clone());
+            a[k] += st;
+            b[k] -= st;
+            let fd = (l(&a, &p.sigma.values, eta) - l(&b, &p.sigma.values, eta)) / (2.0 * st);
+            assert!(dt[k].is_finite() && fd.is_finite(), "theta {k}");
+            worst = worst.max((dt[k] - fd).abs() / (1.0 + fd.abs()));
+        }
+        for k in 0..p.sigma.values.len() {
+            let st = 1e-5 * p.sigma.values[k];
+            let (mut a, mut b) = (p.sigma.values.clone(), p.sigma.values.clone());
+            a[k] += st;
+            b[k] -= st;
+            let fd = (l(&p.theta, &a, eta) - l(&p.theta, &b, eta)) / (2.0 * st);
+            assert!(ds[k].is_finite() && fd.is_finite(), "sigma {k}");
+            worst = worst.max((ds[k] - fd).abs() / (1.0 + fd.abs()));
+        }
+        let g =
+            fixed_theta_data_eta_grad(&model, &s, &p.theta, &p.sigma.values, eta).expect("served");
+        let prior = &p.omega.inv * nalgebra::DVector::from_column_slice(eta);
+        for k in 0..eta.len() {
+            let st = 1e-5;
+            let (mut a, mut b) = (eta.to_vec(), eta.to_vec());
+            a[k] += st;
+            b[k] -= st;
+            let fd = (l(&p.theta, &p.sigma.values, &a) - l(&p.theta, &p.sigma.values, &b))
+                / (2.0 * st)
+                - prior[k];
+            assert!(g[k].is_finite() && fd.is_finite(), "eta {k}");
+            worst = worst.max((g[k] - fd).abs() / (1.0 + fd.abs()));
+        }
+        eprintln!("sde fixed-eta scores worst {worst:.3e}");
+        // Measured 4.0e-9 (the difference quotients' own error); 25× headroom.
+        assert!(worst < 1e-7, "{worst:.2e}");
     }
-    for k in 0..p.sigma.values.len() {
-        let st = 1e-5 * p.sigma.values[k];
-        let (mut a, mut b) = (p.sigma.values.clone(), p.sigma.values.clone());
-        a[k] += st;
-        b[k] -= st;
-        let fd = (l(&p.theta, &a, &eta) - l(&p.theta, &b, &eta)) / (2.0 * st);
-        assert!(ds[k].is_finite() && fd.is_finite(), "sigma {k}");
-        worst = worst.max((ds[k] - fd).abs() / (1.0 + fd.abs()));
-    }
-    let g = fixed_theta_data_eta_grad(&model, &s, &p.theta, &p.sigma.values, &eta).expect("served");
-    let prior = &p.omega.inv * nalgebra::DVector::from_column_slice(&eta);
-    for k in 0..3 {
-        let st = 1e-5;
-        let (mut a, mut b) = (eta, eta);
-        a[k] += st;
-        b[k] -= st;
-        let fd = (l(&p.theta, &p.sigma.values, &a) - l(&p.theta, &p.sigma.values, &b)) / (2.0 * st)
-            - prior[k];
-        assert!(g[k].is_finite() && fd.is_finite(), "eta {k}");
-        worst = worst.max((g[k] - fd).abs() / (1.0 + fd.abs()));
-    }
-    eprintln!("sde fixed-eta scores worst {worst:.3e}");
-    // Measured 4.0e-9 (the difference quotients' own error); 25× headroom.
-    assert!(worst < 1e-7, "{worst:.2e}");
 }
 
 /// An `SS=1` dose on an SDE subject: the filter equilibrates its `(mean, covariance)` pair
@@ -18725,6 +18793,280 @@ fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
             eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
             assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
             assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
+        }
+    }
+}
+
+/// A clock-reset repeated event with a drug-driven hazard on the gap clock `TSLE` (#3507):
+/// an estimated lag, events around the second arrival, a record both concentration and
+/// event read (IOV is refused for a drug-driven hazard). The walk's `(H, h)` against the
+/// production dense solve, the event term's η-gradient and θ-score against Richardson of it,
+/// and the FOCEI / FOCE / Laplace gradients against the re-solved EBE.
+#[cfg(feature = "survival")]
+#[test]
+fn a_gap_clock_ode_hazard_is_exact() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(1.0, 0.1, 10.0)
+  theta TVV(10.0, 1.0, 100.0)
+  theta TVKA(1.0, 0.1, 10.0)
+  theta TVLAG(0.5, 0.05, 2.0)
+  theta TVS(8.0, 1.0, 100.0)
+  theta SHAPE(1.5, 0.5, 4.0)
+  theta BETA(0.15, -2.0, 2.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_LAG ~ 0.04
+  omega ETA_S ~ 0.09
+  sigma PROP_ERR ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL * exp(ETA_CL)
+  V     = TVV
+  KA    = TVKA
+  ALAG1 = TVLAG * exp(ETA_LAG)
+  S     = TVS * exp(ETA_S)
+  K     = SHAPE
+  B     = BETA
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  d/dt(depot)   = -KA * depot
+  d/dt(central) = KA * depot - (CL/V) * central
+[scaling]
+  obs_scale = V
+[event_model]
+  cmt    = 3
+  type   = rtte
+  clock  = reset
+  hazard = (K / S) * (TSLE / S)^(K - 1) * exp(B * central / V)
+[error_model]
+  DV ~ proportional(PROP_ERR)
+";
+    let data = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n\
+        1,0.5,1,0,.,3,0,0\n\
+        1,1,.,1,100,1,0,1\n\
+        1,2,6,0,.,2,0,0\n\
+        1,5,1,0,.,3,0,0\n\
+        1,8,4,0,.,2,0,0\n\
+        1,12,.,1,100,1,0,1\n\
+        1,12.3,1,0,.,3,0,0\n\
+        1,14,9,0,.,2,0,0\n\
+        1,14,1,0,.,3,0,0\n\
+        1,24,.,1,100,1,0,1\n\
+        1,26,7,0,.,2,0,0\n\
+        1,30,0,0,.,3,0,0\n";
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(data.as_bytes()).unwrap();
+    // Without the lag nothing but the clock asks for the event walk.
+    let unlagged = src.replace("ALAG1 = TVLAG", "QLAG  = TVLAG");
+    for src in [src.to_string(), unlagged] {
+        let mut model = parse_model_string(&src).unwrap();
+        let ode = model.ode_spec.as_mut().unwrap();
+        ode.solver_opts.reltol = 1e-12;
+        ode.solver_opts.abstol = 1e-14;
+        let model = &model;
+        assert!(outer_model_in_scope(model), "the outer route is analytic");
+        let (pop, _) = crate::api::read_population_for(
+            model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let s = &pop.subjects[0];
+        let theta = moved_params(model).theta;
+        let chz = 2;
+        let eta = [0.1, -0.2, 0.15];
+        let times = [0.5, 5.0, 12.3, 14.0, 30.0];
+        let walk = ode_states_at_g::<f64>(model, s, &theta, &eta, &times).expect("served");
+        let (cum, haz) = cumhaz_hazard_from_states(model, s, chz, &times, &walk).unwrap();
+        let (cum_d, haz_d) =
+            ferx_model::survival::ode_cumhaz_hazard(model, s, chz, &theta, &eta, &times);
+        let mut worst = 0.0f64;
+        for (a, b) in cum.iter().chain(&haz).zip(cum_d.iter().chain(&haz_d)) {
+            assert!(a.is_finite() && b.is_finite() && *b >= 0.0, "{a} vs {b}");
+            worst = worst.max((a - b).abs() / b.max(1e-3)); // nan-ok: asserted finite above
+        }
+        eprintln!("gap clock: walk vs dense solve {worst:.2e}");
+        assert!(worst < 1e-8, "walk vs dense {worst:.2e}");
+        let nll = |th: &[f64], e: &[f64]| {
+            let mut acc = 0.0;
+            crate::stats::likelihood::accumulate_non_gaussian_nll(
+                model, s, th, e, None, 1.0, &mut acc,
+            );
+            acc
+        };
+        let rich = |f: &dyn Fn(f64) -> f64, x: f64| {
+            let h = 1e-3 * x.abs().max(1e-1);
+            let d = |h: f64| (f(x + h) - f(x - h)) / (2.0 * h);
+            (4.0 * d(h / 2.0) - d(h)) / 3.0
+        };
+        let (_, ge) =
+            ferx_model::survival::tte_subject_eta_grad(model, s, &theta, &eta).expect("exact");
+        let (_, gt) = non_gaussian_theta_score(model, s, &theta, &eta).expect("exact");
+        let mut worst = 0.0f64;
+        let x: Vec<f64> = eta.iter().chain(&theta).copied().collect();
+        for (k, &g) in ge.iter().chain(&gt).enumerate() {
+            let at = |v: f64| {
+                let mut y = x.clone();
+                y[k] = v;
+                nll(&y[3..], &y[..3])
+            };
+            let fd = rich(&at, x[k]);
+            assert!(g.is_finite() && fd.is_finite(), "{k}: {g} vs {fd}");
+            worst = worst.max((g - fd).abs() / (1.0 + fd.abs())); // nan-ok: asserted finite
+        }
+        eprintln!("gap clock: event-term gradients {worst:.2e}");
+        assert!(worst < 1e-6, "event-term gradients {worst:.2e}");
+        for interaction in [true, false] {
+            let w = fd_oracle(model, s, interaction);
+            eprintln!("interaction={interaction}: worst {w:.2e}");
+            assert!(w < 1e-6, "interaction={interaction}: {w:.2e}");
+        }
+        let w = fd_oracle_agq(model, s, 1, true);
+        assert!(w < 1e-6, "Laplace: {w:.2e}");
+    }
+}
+
+/// A `TENTRY` before the subject's first record has no hazard before it: the term and its
+/// gradient are those without it, for a lagged single event and for a gap-clock hazard.
+#[cfg(feature = "survival")]
+#[test]
+fn a_delayed_entry_before_the_first_record_adds_no_hazard() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(2.0, 0.1, 20)
+  theta TVLAG(0.5, 0.01, 2)
+  theta TVH0(0.02, 0.0001, 1.0)
+  omega ETA_H ~ 0.1
+  sigma SIG ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL
+  V     = 10
+  ALAG1 = TVLAG
+  H0    = TVH0 * exp(ETA_H)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[event_model]
+  cmt    = 3
+  type   = tte
+  hazard = H0 * exp(-0.1 * central / V)
+[error_model]
+  DV ~ proportional(SIG)
+";
+    let reset = src
+        .replace("ALAG1 = TVLAG", "QLAG  = TVLAG")
+        .replace("type   = tte", "type   = rtte\n  clock  = reset")
+        .replace("hazard = H0 *", "hazard = H0 * (1 + TSLE / 10) *");
+    let head = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,TENTRY\n1,5,.,1,100,1,0,1,0\n1,6,5,0,.,2,0,0,0\n";
+    let eta = [0.3];
+    let run = |src: &str, rows: &str| {
+        let model = parse_model_string(src).unwrap();
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(format!("{head}{rows}").as_bytes()).unwrap();
+        let (pop, _) = crate::api::read_population_for(
+            &model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (s, theta) = (&pop.subjects[0], &model.default_params.theta);
+        let mut nll = 0.0;
+        crate::stats::likelihood::accumulate_non_gaussian_nll(
+            &model, s, theta, &eta, None, 1.0, &mut nll,
+        );
+        let (_, ge) = ferx_model::survival::tte_subject_eta_grad(&model, s, theta, &eta).unwrap();
+        let (_, gt) = non_gaussian_theta_score(&model, s, theta, &eta).unwrap();
+        std::iter::once(nll).chain(ge).chain(gt).collect::<Vec<f64>>()
+    };
+    let same = |a: &[f64], b: &[f64], what: &str| {
+        for (x, y) in a.iter().zip(b) {
+            assert!(x.is_finite() && (x - y).abs() < 1e-6, "{what}: {a:?} vs {b:?}");
+        }
+    };
+    let row = |t: u32, dv: u32, entry: u32| format!("1,{t},{dv},0,.,3,0,0,{entry}\n");
+    let single = run(src, &row(12, 1, 0));
+    same(&run(src, &row(12, 1, 2)), &single, "lagged");
+    let (a, b) = (row(12, 1, 0), row(20, 0, 0));
+    let sorted = run(&reset, &format!("{a}{b}"));
+    same(&run(&reset, &format!("{}{b}", row(12, 1, 2))), &sorted, "clock reset");
+}
+
+/// A subject with event rows only (a placebo subject: no dose, no concentration) in a
+/// drug-driven hazard: nothing acts, so `H = h·t` with `h = TVH0·e^η` from `t = 0`. A lagged
+/// model and a `TIME`-reading one both take the event walk for it, which must start at zero and
+/// have the `TIME = 0` snapshot.
+#[cfg(feature = "survival")]
+#[test]
+fn an_event_only_subject_accumulates_its_hazard_from_zero() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(2.0, 0.1, 20)
+  theta TVLAG(0.5, 0.01, 2)
+  theta TVH0(0.02, 0.0001, 1.0)
+  omega ETA_H ~ 0.1
+  sigma SIG ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL
+  V     = 10
+  ALAG1 = TVLAG
+  H0    = TVH0 * exp(ETA_H)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[event_model]
+  cmt    = 3
+  type   = tte
+  hazard = H0 * exp(-0.1 * central / V)
+[error_model]
+  DV ~ proportional(SIG)
+";
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(b"ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n1,50,1,0,.,3,0,0\n2,21,0,0,.,3,0,0\n").unwrap();
+    let timed = src
+        .replace("ALAG1 = TVLAG", "QLAG  = TVLAG")
+        .replace("CL    = TVCL\n", "CL    = TVCL * (1 + 0.01 * TIME)\n");
+    for src in [src.to_string(), timed] {
+        let model = &parse_model_string(&src).unwrap();
+        let (pop, _) = crate::api::read_population_for(
+            model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let theta = &model.default_params.theta;
+        let eta = [0.3];
+        let h = 0.02 * 0.3f64.exp();
+        for (s, (t, event)) in pop.subjects.iter().zip([(50.0, 1.0), (21.0, 0.0)]) {
+            let walk = ode_states_at_g::<f64>(model, s, theta, &eta, &[t]).expect("served");
+            let (cum, _) = cumhaz_hazard_from_states(model, s, 1, &[t], &walk).unwrap();
+            let mut nll = 0.0;
+            crate::stats::likelihood::accumulate_non_gaussian_nll(
+                model, s, theta, &eta, None, 1.0, &mut nll,
+            );
+            let want = h * t - event * h.ln();
+            // The default ODE tolerances.
+            assert!((cum[0] - h * t).abs() < 1e-6, "H {} vs {}", cum[0], h * t);
+            assert!((nll - want).abs() < 1e-6, "nll {nll} vs {want}");
+            let (_, g) =
+                ferx_model::survival::tte_subject_eta_grad(model, s, theta, &eta).expect("exact");
+            assert!((g[0] - (h * t - event)).abs() < 1e-6, "{} vs {}", g[0], h * t - event);
         }
     }
 }

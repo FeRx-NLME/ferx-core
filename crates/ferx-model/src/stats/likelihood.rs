@@ -1436,13 +1436,7 @@ pub fn ekf_rows(
     // Single-pass EKF with a constant PK vector, so `TIME` resolves at t=0, as in the
     // single-pass ODE prediction path (#610). ODE-RHS `TIME` still uses the solver clock.
     let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    // An SDE model is always `ErrorSpec::Single` (Form C, needed for per-CMT errors, is
-    // rejected on SDE), so the observation key does not select an endpoint here; it is
-    // still read per row so the call is the scoring's own.
-    debug_assert!(
-        matches!(model.error_spec, ErrorSpec::Single(_)),
-        "EKF path reached with a non-Single error spec (per-CMT + SDE should be unreachable)"
-    );
+    // Each row's `R` takes its endpoint's error model (`CMT=n:` lines), by the key scoring uses.
     let ruv_scale = model.residual_var_scale(eta);
     let keys = model.error_spec.obs_keys(subject);
 

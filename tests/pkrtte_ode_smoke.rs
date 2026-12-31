@@ -411,8 +411,7 @@ mod pkrtte_ode {
     // subject it falls with the tolerance (3.3e-5 / 3.5e-7 / 1.3e-8 on subject 1 at 1e-8 / 1e-10
     // / 1e-12): the integration error, not the scoring. At 1e-12 (macOS arm64): |ΔOFV| 9.6e-9 at
     // the start, 7.0e-8 with left truncation (14×); at the optimum |ΔOFV| 1.6e-7 and worst
-    // relative θ 2.46e-5 (4×), the ODE side's optimizer stopping on FD gradients (the dual walks
-    // decline a gap clock).
+    // relative θ 2.46e-5 (4×), where the two optimizers stop.
     const GAP_RTOL: f64 = 1e-12;
     const BOUND_GAP: f64 = 1e-6;
     const BOUND_GAP_OPT: f64 = 1e-4;
