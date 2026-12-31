@@ -11037,7 +11037,7 @@ pub struct FitOptions {
     /// back to MH otherwise.
     pub saem_n_leapfrog: usize,
     /// The SAEM E-step's primary kernel, set via `[fit_options] saem_kernel`
-    /// (#1449). Defaults to [`SaemKernel::RandomWalk`], the historical block
+    /// (#1449). Unset it is [`SaemKernel::Auto`], the historical block
     /// random walk; [`SaemKernel::Imh`] is the opt-in f-SAEM independent
     /// Metropolis-Hastings kernel. See [`SaemKernel`] for when it pays.
     pub saem_kernel: SaemKernel,
@@ -11919,8 +11919,11 @@ pub enum ScaleAdaptation {
 /// (#1449).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SaemKernel {
-    /// The block random walk `η + δ_i·chol(Ω)·z`, `n_mh_steps` proposals (default).
+    /// The kernel was not named: the random walk, and `Hmc` for a model that SAEM runs in
+    /// normal scores (a `density` positive at its edge).
     #[default]
+    Auto,
+    /// The block random walk `η + δ_i·chol(Ω)·z`, `n_mh_steps` proposals.
     RandomWalk,
     /// The f-SAEM independent MH kernel (Karimi, Lavielle & Moulines, CSDA 2020):
     /// `saem_imh_proposals` draws per subject from `N(η̂_i, c·Γ_i)` with

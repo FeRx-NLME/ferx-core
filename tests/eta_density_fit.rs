@@ -505,10 +505,9 @@ fn a_simulated_gamma_clearance_is_recovered() {
 }
 
 /// A kind with a kink or a positive-density edge (`laplace`, `uniform`, `pareto`, …) is
-/// refused under every method that reads the prior's curvature at the EBE — FOCE, FOCEI,
-/// the GN pair, Laplace, VI's Laplace objective and SAEM's `saem_ofv = focei` — with
-/// `E_DENSITY_UNSUPPORTED` naming IMP / SAEM / Bayes, which run it and report a number that
-/// scores its prior. A smooth kind (`gamma`) is not
+/// refused under every method that reads the prior's curvature at the EBE — FOCE and the GN
+/// pair — with `E_DENSITY_UNSUPPORTED` naming FOCEI and Laplace,
+/// which read the effect as a function of a normal score. A smooth kind (`gamma`) is not
 /// refused under FOCEI: the gate is the kind, not the presence of a density.
 #[test]
 fn a_kink_kind_is_refused_where_curvature_is_read() {
@@ -519,20 +518,14 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
         plain,
         "",
     );
-    for method in [
-        EstimationMethod::Foce,
-        EstimationMethod::FoceI,
-        EstimationMethod::FoceGn,
-        EstimationMethod::FoceGnHybrid,
-        EstimationMethod::Laplace,
-        EstimationMethod::Vi,
-    ] {
+    for method in [EstimationMethod::Foce, EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid]
+    {
         let e = ferx_core::fit(&kink, &pop, &kink.default_params, &short(method, true))
             .expect_err(&format!("{method:?} refuses a kink kind"));
         let code = e.diagnostic().map(|d| d.code.clone());
         assert_eq!(code.as_deref(), Some("E_DENSITY_UNSUPPORTED"), "{method:?}: {e}");
         let msg = e.to_string();
-        assert!(msg.contains("density laplace") && msg.contains("method = imp"), "{msg}");
+        assert!(msg.contains("density laplace") && msg.contains("method = focei"), "{msg}");
     }
     // Where a kink kind runs, the reported number is one that scores its prior (#2669
     // review, finding 1). IMP: `ofv` is the IS marginal itself, labelled so; SAEM: its own
@@ -567,13 +560,13 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
             _ => assert!(!r.ofv_is_importance_sampling),
         }
     }
-    // SAEM reporting the FOCE objective reads the curvature: refused.
+    // SAEM reporting the FOCEI objective runs on the normal score, where the prior has one.
     let o = FitOptions {
         saem_ofv: ferx_core::types::SaemOfv::Focei,
         ..short(EstimationMethod::Saem, true)
     };
-    let e = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect_err("saem_ofv = focei");
-    assert!(e.to_string().contains("saem_ofv = focei"), "{e}");
+    let r = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect("saem_ofv = focei");
+    assert!(r.ofv.is_finite(), "{}", r.ofv);
     // The other side of the gate: a smooth kind under FOCEI runs (`every_density_
     // estimator_runs` uses gamma and t).
     let (smooth, _) = model_and_data();

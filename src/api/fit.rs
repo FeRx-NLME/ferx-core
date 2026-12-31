@@ -8,6 +8,7 @@ use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
 use crate::pk;
+use crate::types::SaemKernel;
 use ferx_model::dist::{Distribution, StandardNormal};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
@@ -2545,6 +2546,29 @@ fn fit_inner(
         // density has none.
         let scores = normal_scores::of_stage(model, &stage_params, method, &stage_opts);
         let lowered = scores.map(|s| s.lower(&stage_params));
+        // On the normal score a width is a θ without a random effect, which only
+        // `saem_kernel = hmc` moves together with the effects.
+        let keep_samples = stage_opts.saem_conddist_keep_samples;
+        if let (Some(_), EstimationMethod::Saem) = (scores, method) {
+            stage_opts.saem_conddist_keep_samples = true;
+            match stage_opts.saem_kernel {
+                SaemKernel::Auto => {
+                    stage_opts.saem_kernel = SaemKernel::Hmc;
+                    accumulated_warnings.push(
+                        "SAEM samples this model with `saem_kernel = hmc`: its `density` effects \
+                         run in normal scores, where their widths are θs without a random effect"
+                            .to_string(),
+                    );
+                }
+                SaemKernel::Hmc => {}
+                SaemKernel::RandomWalk | SaemKernel::Imh => accumulated_warnings.push(
+                    "the widths of this model's `density` effects move slowly under this \
+                     `saem_kernel`: in normal scores they are θs without a random effect, which \
+                     only `saem_kernel = hmc` moves together with the effects"
+                        .to_string(),
+                ),
+            }
+        }
         let (run_model, run_params) = match (scores, &lowered) {
             (Some(s), Some(p)) => (&s.model, p),
             _ => (model, &stage_params),
@@ -2826,17 +2850,19 @@ fn fit_inner(
         }
 
         let stage_result = match method {
-            EstimationMethod::Saem => saem::run_saem(model, population, &stage_params, &stage_opts)
-                .map_err(EngineError::uncoded)?,
+            EstimationMethod::Saem => {
+                saem::run_saem(run_model, population, run_params, &stage_opts)
+                    .map_err(EngineError::uncoded)?
+            }
             EstimationMethod::Impmap => {
                 // Warm-start the first MAP inner loop from the preceding stage's
                 // EBEs when chained (e.g. [focei, impmap] / [saem, impmap]).
-                let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
+                let warm = normal_scores::warm_etas(scores, run_params, result.as_ref());
                 crate::estimation::impmap::run_impmap_stage(
-                    model,
+                    run_model,
                     population,
-                    &stage_params,
-                    warm,
+                    run_params,
+                    warm.as_deref(),
                     &stage_opts,
                 )
                 .map_err(EngineError::uncoded)?
@@ -2866,12 +2892,12 @@ fn fit_inner(
                 // (`imp_eval_only`) is handled by the IMP branch above and never
                 // reaches here. Warm-start from the preceding stage's EBEs when
                 // chained (e.g. [saem, imp]).
-                let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
+                let warm = normal_scores::warm_etas(scores, run_params, result.as_ref());
                 crate::estimation::impmap::run_imp_stage(
-                    model,
+                    run_model,
                     population,
-                    &stage_params,
-                    warm,
+                    run_params,
+                    warm.as_deref(),
                     &stage_opts,
                 )
                 .map_err(EngineError::uncoded)?
@@ -2901,7 +2927,12 @@ fn fit_inner(
         };
         twin_run = scores.map(|s| (s, normal_scores::kept(&stage_result)));
         let stage_result = match scores {
-            Some(s) => normal_scores::lift(s, stage_result, &stage_params),
+            Some(s) => {
+                let at = stage_result.params.theta.clone();
+                let mut lifted = normal_scores::lift(s, stage_result, &stage_params);
+                normal_scores::lift_cond_dist(s, model, &at, &mut lifted, keep_samples);
+                lifted
+            }
             None => stage_result,
         };
 
@@ -3008,10 +3039,11 @@ fn fit_inner(
         if is_last_estimating && matches!(method, EstimationMethod::Imp | EstimationMethod::Impmap)
         {
             let r = result.as_ref().expect("stage result was just set");
+            let (scored_model, r) = normal_scores::scored(model, twin_run.as_ref(), r);
             let marg_call = crate::estimation::impmap::evaluate_final_marginal(
-                model,
+                scored_model,
                 population,
-                r,
+                &r,
                 &stage_opts,
                 method,
             );

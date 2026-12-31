@@ -7,7 +7,9 @@
 //! stage's own objective ([`scored`]) goes back to the twin.
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::sir::SirResult;
-use crate::types::{CompiledModel, EstimationMethod, FitOptions, ModelParameters, ViFinalOfv};
+use crate::types::{
+    CompiledModel, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters, SaemOfv, ViFinalOfv,
+};
 use ferx_model::stats::normal_scores::NormalScores;
 use nalgebra::{DMatrix, DVector};
 
@@ -17,7 +19,14 @@ pub(crate) fn of_stage<'m>(
     options: &FitOptions,
 ) -> Option<&'m NormalScores> {
     let kink = || crate::stats::eta_density::kink_kind(model, params).is_some();
+    let edge = || crate::stats::eta_density::edge_kind(model).is_some();
     let needed = match method {
+        // A quadrature evaluation integrates the prior as it is.
+        EstimationMethod::Imp => !options.imp_eval_only && edge(),
+        EstimationMethod::Impmap => edge(),
+        // Positive at its edge, a density's width has no score on the draws (Punzo and
+        // Bagnato, arXiv 2006.12180); on the normal score it is a θ like another.
+        EstimationMethod::Saem => edge() || (options.saem_ofv == SaemOfv::Focei && kink()),
         EstimationMethod::FoceI => kink(),
         // A quadrature evaluation integrates the prior as it is.
         EstimationMethod::Laplace => !(options.agq_eval_only && options.n_agq > 1) && kink(),
@@ -32,11 +41,23 @@ pub(crate) fn of_stage<'m>(
     model.normal_scores.as_ref()?.as_ref().ok().map(|s| &**s)
 }
 
+/// The preceding stage's modes, on the twin's scores where this stage runs on the twin at `at`.
+pub(crate) fn warm_etas(
+    scores: Option<&NormalScores>, at: &ModelParameters, previous: Option<&OuterResult>,
+) -> Option<Vec<DVector<f64>>> {
+    let r = previous?;
+    let Some(s) = scores else { return Some(r.eta_hats.clone()) };
+    let class = |i: usize| r.mixture_posteriors.as_ref().map_or(1, |m| m.mixest[i] + 1);
+    let lower = |(i, eta)| s.lower_eta(&at.theta, eta, false, class(i));
+    Some(r.eta_hats.iter().enumerate().map(lower).collect())
+}
+
 /// The twin's `result` as the model's; `like` holds what no fit moves.
 pub(crate) fn lift(
     scores: &NormalScores, mut result: OuterResult, like: &ModelParameters,
 ) -> OuterResult {
     let vi = result.vi.take();
+    let impmap_trace = result.impmap_trace.take().map(|t| lift_trace(scores, t, like));
     let theta = &result.params.theta;
     let class = |i: usize| result.mixture_posteriors.as_ref().map_or(1, |m| m.mixest[i] + 1);
     let (mut eta_hats, mut h_matrices) = (Vec::new(), Vec::new());
@@ -78,12 +99,71 @@ pub(crate) fn lift(
         h_matrices,
         kappas,
         vi,
+        impmap_trace,
         covariance_matrix: cov(&result.covariance_matrix),
         sir_fallback_proposal: cov(&result.sir_fallback_proposal),
         final_gradient: result.final_gradient.as_ref().map(|g| lift_gradient(&jac, g)),
         packed_estimate: None,
         params,
         ..result
+    }
+}
+
+/// An IMP trace's rows as the model's. The standard-error row keeps the model's θs' entries.
+fn lift_trace(
+    scores: &NormalScores, mut trace: ImpmapTrace, like: &ModelParameters,
+) -> ImpmapTrace {
+    let n = like.omega.matrix.nrows();
+    let mut twin = scores.lower(like);
+    for row in &mut trace.rows {
+        // −1e9 − 1 is NONMEM's standard-error row.
+        if row.iteration == -1_000_000_001 {
+            row.theta = (0..like.theta.len()).map(|k| row.theta[scores.theta(k)]).collect();
+            continue;
+        }
+        twin.theta.clone_from(&row.theta);
+        twin.sigma.values.clone_from(&row.sigma);
+        let p = scores.lift(&twin, like);
+        row.theta = p.theta;
+        let tri = |i| (0..=i).map(move |j| (i, j));
+        row.omega_lower_tri = (0..n).flat_map(tri).map(|at| p.omega.matrix[at]).collect();
+    }
+    trace.theta_names.truncate(like.theta.len());
+    trace
+}
+
+/// The conditional-distribution pass of a SAEM stage on the model's scale: every draw lifted,
+/// at the twin's θ `theta`, and the moments taken again. The pass must have kept its draws.
+pub(crate) fn lift_cond_dist(
+    scores: &NormalScores, model: &CompiledModel, theta: &[f64], result: &mut OuterResult,
+    keep_samples: bool,
+) {
+    let maps = crate::stats::eta_density::model_effect_maps(model, &result.params.theta);
+    let mixest = result.mixture_posteriors.as_ref().map(|m| m.mixest.clone());
+    let Some(cd) = result.cond_dist.as_mut() else { return };
+    for (i, draws) in cd.samples.iter_mut().enumerate() {
+        let class = mixest.as_ref().map_or(1, |m| m[i] + 1);
+        for x in draws.iter_mut() {
+            let (eta, _) = scores.lift_eta(theta, &DVector::from_column_slice(x), false, class);
+            for (j, v) in x.iter_mut().enumerate() {
+                *v = maps
+                    .get(j)
+                    .and_then(Option::as_ref)
+                    .map_or(eta[j], |d| crate::stats::eta_density::effect_of_latent(d, eta[j]));
+            }
+        }
+        let n = draws.len() as f64;
+        for j in 0..cd.cond_mean[i].len() {
+            let mean = draws.iter().map(|x| x[j]).sum::<f64>() / n;
+            let ss = draws.iter().map(|x| (x[j] - mean).powi(2)).sum::<f64>();
+            cd.cond_mean[i][j] = mean;
+            cd.cond_sd[i][j] = (ss / (n - 1.0).max(1.0)).sqrt();
+        }
+    }
+    cd.shrinkage =
+        crate::estimation::saem_conddist::shrinkage(model, &result.params, &maps, &cd.cond_mean);
+    if !keep_samples {
+        cd.samples.iter_mut().for_each(Vec::clear);
     }
 }
 

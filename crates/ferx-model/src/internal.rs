@@ -1515,12 +1515,7 @@ pub trait EtaDensityInternal: sealed::Sealed + Sized {
     fn kind(&self) -> DensityKind;
     fn is_truncated(&self) -> bool;
     fn has_margins(&self) -> bool;
-    /// Whether its kind, or one of its margins, ends where it is positive.
-    fn has_edge(&self) -> bool;
     fn diagonal_omega(&self) -> bool;
-    /// `F(z)` of the group's one effect at its latent `z`, variance `w` and `shapes`; not of a
-    /// truncated kind.
-    fn latent_cdf<T: crate::sens::num::PkNum>(&self, z: f64, w: T, shapes: &[T]) -> Option<T>;
     fn local_mstep_group(&self) -> Self;
     fn normal_copula_group(etas: Vec<usize>) -> Self;
     #[cfg(any(test, feature = "test-support"))]
@@ -1542,13 +1537,6 @@ impl EtaDensityInternal for EtaDensity {
     }
     fn is_truncated(&self) -> bool {
         self.trunc.is_some()
-    }
-    fn latent_cdf<T: crate::sens::num::PkNum>(&self, z: f64, w: T, shapes: &[T]) -> Option<T> {
-        let x = T::from_f64(self.kind.map().apply(z));
-        crate::stats::eta_density::kinds::eta_cdf(self.kind, x, w, shapes)
-    }
-    fn has_edge(&self) -> bool {
-        self.margins.iter().chain([&self.kind]).any(|k| k.has_edge())
     }
     fn has_margins(&self) -> bool {
         !self.margins.is_empty()
