@@ -2850,7 +2850,7 @@ fn objective(model: &CompiledModel, s: &Subject) -> f64 {
 /// whether or not there are covariate rows; an η-dependent one checks the outer gradient.
 #[cfg(feature = "survival")]
 #[test]
-fn frem_rows_keep_their_variance_beside_an_event_record() {
+fn frem_rows_keep_their_variance_beside_an_event_record_without_occasions() {
     use crate::types::{EventType, ObsRecord};
     let model = |hazard: &str| {
         tight(
