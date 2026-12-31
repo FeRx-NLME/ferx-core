@@ -3857,7 +3857,7 @@ fn focei_objective_is_inner_plus_log_det_across_residual_structures() {
     let g = objective_gaps(&m3, &s3, &m3.default_params, &[0.08, -0.06, 0.1]);
     assert!(g.0 < 1e-12 && g.1 < 1e-12, "diagonal + M3: {g:?}");
 
-    // 2. block_sigma + M3 rows (row-wise for both F and l, live ρ)
+    // 2. block_sigma + M3 rows (their joint probability in both F and l, live ρ)
     let mut bs = parse_model_string(&dense_src("", true)).unwrap();
     bs.bloq_method = crate::types::BloqMethod::M3;
     let sb = censor(dense_subject(&bs), &[0, 7]);
@@ -3886,11 +3886,10 @@ fn focei_objective_is_inner_plus_log_det_across_residual_structures() {
     let g = objective_gaps(&sr, &srs, &sr.default_params, &[0.08, -0.06, 0.12]);
     assert!(g.0 < 1e-10 && g.1 < 1e-10, "block_sigma + RUV IIV: {g:?}");
 
-    // 5. a serial correlation with a `FREMTYPE > 0` row that no `[frem]` block maps:
-    //    production scores the subject row by row on any non-zero FREMTYPE (#2093 review
-    //    round 2, finding 10); the kernel used to require a mapping and scored it densely.
-    //    Cross-row correlation is what makes the two differ (a `block_sigma` pair correlates
-    //    within a row, where dense and row-wise agree), so the straddle uses `ar1`.
+    // 5. a serial correlation with a `FREMTYPE > 0` row and no `[frem]` block: the column means
+    //    nothing there and the row is an ordinary one of `R`, in production and in the kernel
+    //    (#2093 review round 2, finding 10: the two once disagreed). Dies under: `R` without
+    //    that row, or the subject scored row by row.
     let mut sf = dense_subject(&sm);
     sf.fremtype = vec![0; sf.observations.len()];
     sf.fremtype[3] = 3;
@@ -18725,8 +18724,8 @@ fn closed_form_matrix_algebra_matches_the_recorded_kernel() {
 /// A residual covariance that couples rows, in closed form (`ode_adjoint_coupled`) against the
 /// same objective recorded whole, FOCE and FOCEI: each serial kind and `block_sigma`, one block
 /// and several, with IIV on the residual, κ, an η density (FOCE's conditional form, its variance
-/// frozen for `∇_η l` alone), a variance without `f` (`R⁰` at `f₀`), and M3 rows beside it (FOCE's
-/// marginal keeps the coupling). The recorded program grows with the rows, not with their pairs.
+/// frozen for `∇_η l` alone), a variance without `f` (`R⁰` at `f₀`), and M3 rows beside it, which
+/// FOCEI records whole and FOCE declines. The recorded program grows with the rows, not with their pairs.
 /// Mutation: drop any one term of `curvature_bar`, `grad_l_bar`, `marginal` or `pull` -> the
 /// gradients differ; route a coupling covariance to `recorded_whole` -> the instruction count.
 #[test]
@@ -18783,15 +18782,22 @@ fn closed_form_coupled_covariance_matches_the_recorded_kernel() {
         let x = pack_params(&params);
         let pt = PackedPoint::new(&params, &x).unwrap();
         for objective in [Objective::Focei, Objective::Foce] {
-            // FOCEI under M3 scores the rows one by one.
             let eta = ebe_for(&model, &s, &params, 1e-12, objective == Objective::Focei);
             let go = || subject_adjoint_gradient_at(&model, &s, &pt, eta.as_slice(), objective);
+            if label == "M3" && objective == Objective::Foce {
+                assert!(go().is_none(), "FOCE refuses censored rows of a correlated residual");
+                continue;
+            }
             let closed = go().unwrap_or_else(|| panic!("{label} {objective:?}: in adjoint scope"));
             let kept = PLAN_INSTRUCTIONS.with(|c| c.get());
             let worst = whole_kernel_gap(&closed, go);
             let whole = PLAN_INSTRUCTIONS.with(|c| c.get());
             eprintln!("{label} {objective:?}: {worst:.1e}, {kept} of {whole} instructions");
             assert!(worst < WHOLE_KERNEL_TOL, "{label} {objective:?}: {worst:.1e}");
+            if label == "M3" {
+                assert_eq!(kept, whole, "{label}: its joint probability is recorded whole");
+                continue;
+            }
             assert!(kept < whole, "{label} {objective:?}: {kept} of {whole} instructions");
         }
     }

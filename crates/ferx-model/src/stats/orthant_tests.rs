@@ -59,6 +59,7 @@ fn a_chain_matches_a_fine_grid() {
                 let got = ln_orthant(CHAIN, &b, &vec![r; m - 1]);
                 let gap = 2.0 * (got - want).abs();
                 assert!(gap <= 1e-6, "m {m}, r {r}, {from} to {to}: {got} against {want}");
+                assert!(gap.is_finite());
                 worst = worst.max(gap);
             }
         }

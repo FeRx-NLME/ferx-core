@@ -1464,7 +1464,8 @@ pub(crate) fn correlated_residual_draw<R: rand::Rng>(
     }
     let n = ipreds.len();
     // A FREM pseudo-observation has its own variance, independent of the residuals.
-    for j in (0..n).filter(|&j| subject.fremtype.get(j).is_some_and(|&t| t > 0)) {
+    let frem = |j: usize| residual_cov.frem && subject.fremtype.get(j).is_some_and(|&t| t > 0);
+    for j in (0..n).filter(|&j| frem(j)) {
         r[(j, j)] =
             model.sim_residual_variance(subject, j, ipreds[j], sigma_values, &[], 1.0, None);
     }

@@ -234,6 +234,8 @@ fn every_published_covariance_matrix_is_written_with_its_estimator() {
         ("src/estimation/outer_optimizer.rs", (6, 6)),
         // The profiled outer loop (#1065).
         ("src/estimation/profile.rs", (1, 1)),
+        // A fit on the twin in normal scores: the lifted result, and what a re-score keeps.
+        ("src/estimation/normal_scores.rs", (2, 2)),
         ("src/estimation/saem.rs", (1, 1)),
         ("src/estimation/trust_region.rs", (1, 1)),
         ("src/estimation/vi/run.rs", (1, 1)),

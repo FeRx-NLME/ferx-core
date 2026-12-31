@@ -402,7 +402,7 @@ fn rows_and_metric(
     (g, rows, DMatrix::from_vec(n, n, m))
 }
 
-/// Correlated rows whose variances a filter adds to: `M` against its definition,
+/// Correlated sigmas in rows whose variances a filter adds to: `M` against its definition,
 /// `gᵀR⁻¹g + ½tr(R⁻¹R'ₖR⁻¹R'ₗ) + Ω⁻¹`, on the whole residual matrix `e^{2ηᵣ}R₀(f) + diag(P)`
 /// differenced in each random effect, the residual one included.
 /// Mutations: drop the filter's cross term or its square, or its part of the residual η's row.
@@ -412,13 +412,12 @@ fn a_dense_residuals_metric_carries_the_filters_variance() {
     let src = std::fs::read_to_string(format!("{root}/examples/warfarin_sde.ferx"))
         .unwrap()
         .replace("central ~ 0.01", "central ~ 0.05")
-        .replace("[parameters]", "[parameters]\n  theta RHO(0.4, -0.95, 0.95)")
-        .replace("  sigma PROP_ERR", "  omega ETA_RUV ~ 0.05\n  sigma PROP_ERR")
-        .replace("PROP_ERR ~ 0.01 (sd)", "PROP_ERR ~ 0.08 (sd)")
         .replace(
-            "[fit_options]",
-            "  correlation ar1(RHO) by ID\n  iiv_on_ruv = ETA_RUV\n\n[fit_options]",
-        );
+            "  sigma PROP_ERR ~ 0.01 (sd)",
+            "  omega ETA_RUV ~ 0.05\n  block_sigma (PROP_ERR, ADD_ERR) = [0.0064, 0.004, 0.01]",
+        )
+        .replace("proportional(PROP_ERR)", "combined(PROP_ERR, ADD_ERR)")
+        .replace("[fit_options]", "  iiv_on_ruv = ETA_RUV\n\n[fit_options]");
     let file = tempfile::NamedTempFile::with_suffix(".ferx").unwrap();
     std::fs::write(file.path(), src).unwrap();
     let data = format!("{root}/data/warfarin.csv");
@@ -452,8 +451,7 @@ fn a_dense_residuals_metric_carries_the_filters_variance() {
     };
     let (_, rows, m) = rows_and_metric(model, s, &x, None);
     let r = r_at(&x);
-    let corr = |i: usize, j: usize| r[(i, j)] / (r[(i, i)] * r[(j, j)]).sqrt();
-    assert!((1..n_obs).any(|j| corr(j - 1, j) > 0.1), "the rows are correlated");
+    assert!(model.residual_is_dense(), "the dense branch");
     let p_share = rows[n_obs + 3].f / r[(3, 3)];
     assert!((0.05..0.95).contains(&p_share), "the filter's share of the variance: {p_share}");
     let r_inv = r.try_inverse().unwrap();

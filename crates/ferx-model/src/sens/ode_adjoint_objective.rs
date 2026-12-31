@@ -437,10 +437,14 @@ pub(super) fn objective_run(
     // FOCE integrates η out of the linearised model; beside a non-Gaussian term or a density
     // production scores the conditional form under either interaction setting.
     let marginal = !at.interaction && at.ng.is_none() && ctx.densities.is_empty();
+    // No fit integrates out censored rows of a correlated residual: FOCE refuses them.
+    if marginal && ctx.joint() {
+        return None;
+    }
     // Without random effects there is no matrix step to take out. `coupled`'s closed form has no
     // row for an SDE's filter variance: such a coupled subject is recorded whole.
     // The censored rows of a correlated residual are one term in all of them, recorded with it.
-    if whole || n == 0 || (ctx.sde && ctx.couples()) || (!marginal && ctx.joint()) {
+    if whole || n == 0 || (ctx.sde && ctx.couples()) || ctx.joint() {
         return recorded_whole(kind, model, subject, at, grad_l, inp, run);
     }
     let mut g = vec![0.0; n_rows * n];
@@ -532,7 +536,7 @@ pub(super) fn objective_run(
             }
             None if couples => {
                 let RowParts { f0, base, grad, .. } =
-                    focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), at.interaction)?;
+                    focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), rows_f.slopes)?;
                 out.push(f0);
                 out.extend(rows_f.record(ctx, &quant, &f, &e, &p));
                 out.extend(listed(&base, &entries)?);

@@ -264,14 +264,40 @@ impl Of {
         }
     }
 
-    /// The second derivatives `(i, j)`, `from ≤ i ≤ j`, in order, a few `i` at a time.
+    /// The second derivatives `(i, j)`, `from ≤ i ≤ j`, in order. `S_k` is linear in each of its
+    /// directions, so only `x` is differentiated twice: the block of two directions is that of
+    /// `x` with itself of the `S` of the others, and one direction's with itself is zero.
     fn second<T: PkNum>(&self, y: &[T], from: usize, each: &mut impl FnMut(usize, usize, T)) {
-        for start in (from..y.len()).step_by(LANES) {
-            let by = self.mixed(&seeds(y, start), true).1;
-            for i in start..y.len().min(start + LANES) {
-                by.iter().enumerate().skip(i).for_each(|(j, b)| each(i, j, b.g[i - start]));
+        let n = y.len() / (self.k + 1);
+        for (i, row) in (from..n).zip(self.rows(y, from, n)) {
+            row[i..].iter().enumerate().for_each(|(j, &v)| each(i, i + j, v));
+        }
+        for a in (1..=self.k).filter(|a| from < (a + 1) * n) {
+            let block = |b: usize| {
+                let others = y.chunks(n).enumerate().filter(|(c, _)| *c != a && *c != b);
+                let others: Vec<T> = others.flat_map(|(_, part)| part.iter().copied()).collect();
+                Of { k: self.k - 2, ..*self }.rows(&others, 0, n)
+            };
+            let blocks: Vec<Vec<Vec<T>>> = (a + 1..=self.k).map(block).collect();
+            for i in from.max(a * n)..(a + 1) * n {
+                (i..(a + 1) * n).for_each(|j| each(i, j, T::from_f64(0.0)));
+                for (b, block) in (a + 1..).zip(&blocks) {
+                    (0..n).for_each(|j| each(i, b * n + j, block[i - a * n][j]));
+                }
             }
         }
+    }
+
+    /// The derivatives of the gradient in the inputs `from..to`, a few at a time.
+    fn rows<T: PkNum>(&self, y: &[T], from: usize, to: usize) -> Vec<Vec<T>> {
+        let mut rows = Vec::with_capacity(to.saturating_sub(from));
+        for start in (from..to).step_by(LANES) {
+            let by = self.mixed(&seeds(y, start), true).1;
+            for l in 0..LANES.min(to - start) {
+                rows.push(by.iter().map(|b| b.g[l]).collect());
+            }
+        }
+        rows
     }
 }
 

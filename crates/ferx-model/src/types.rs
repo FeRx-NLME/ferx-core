@@ -7187,7 +7187,11 @@ impl CompiledModel {
         // An SDE model's filter conditions each row on those before it, its `correlation` line
         // included (`ekf_rows`): the rows it leaves to score are independent.
         match self.is_sde() {
-            true => crate::stats::residual_error::ResidualCov { pairs, serial: None },
+            true => crate::stats::residual_error::ResidualCov {
+                pairs,
+                serial: None,
+                frem: self.frem_config.is_some(),
+            },
             false => self.residual_draw_cov(pairs, theta),
         }
     }
@@ -7205,7 +7209,8 @@ impl CompiledModel {
                 rho: theta.get(s.rho_theta).copied().unwrap_or(f64::NAN),
             }
         });
-        crate::stats::residual_error::ResidualCov { pairs, serial }
+        let frem = self.frem_config.is_some();
+        crate::stats::residual_error::ResidualCov { pairs, serial, frem }
     }
 
     /// Can this model's residual covariance `R` couple two observation rows? The

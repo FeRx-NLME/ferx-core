@@ -344,7 +344,7 @@ impl Stack {
         eta_work: &mut DVector<f64>, prior_work: &mut DVector<f64>,
     ) -> f64 {
         // The calls below score `R` at the declared `block_sigma` correlations, not the live ones.
-        if self.is_iov() && !params.residual_correlations.is_empty() {
+        if self.is_iov() && model.residual_is_dense() {
             let Some(layout) =
                 crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject)
             else {

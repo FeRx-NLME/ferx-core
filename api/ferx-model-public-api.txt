@@ -1269,6 +1269,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::nonrec_val(self) -> core::option::Option<f64>
 pub fn ferx_model::sens::dual2::Dual2<N>::pow(self, e: Self) -> Self
@@ -1291,6 +1292,7 @@ pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
 pub ferx_model::sens::num::HostFn::DensityQuantile
 pub ferx_model::sens::num::HostFn::FrechetShape
+pub ferx_model::sens::num::HostFn::LnOrthant
 pub ferx_model::sens::num::HostFn::LuFactor
 pub ferx_model::sens::num::HostFn::NakagamiShape
 pub ferx_model::sens::num::HostFn::RemEuclid
@@ -1350,6 +1352,7 @@ pub fn ferx_model::sens::num::PkNum::lift3(self, v: f64, d1: f64, d2: f64, _d3: 
 pub fn ferx_model::sens::num::PkNum::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::num::PkNum::ln(self) -> Self
 pub fn ferx_model::sens::num::PkNum::ln_gamma(self) -> Self
+pub fn ferx_model::sens::num::PkNum::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::num::PkNum::logit(self) -> Self
 pub fn ferx_model::sens::num::PkNum::nonrec_val(self) -> core::option::Option<f64>
 pub fn ferx_model::sens::num::PkNum::pow(self, e: Self) -> Self
@@ -1392,6 +1395,7 @@ pub fn f64::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn f64::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn f64::ln(self) -> Self
 pub fn f64::ln_gamma(self) -> Self
+pub fn f64::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn f64::logit(self) -> Self
 pub fn f64::nonrec_val(self) -> core::option::Option<f64>
 pub fn f64::pow(self, e: Self) -> Self
@@ -1434,6 +1438,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::nonrec_val(self) -> core::option::Option<f64>
 pub fn ferx_model::sens::dual2::Dual2<N>::pow(self, e: Self) -> Self
@@ -2567,6 +2572,7 @@ pub fn ferx_model::types::CompiledModel::is_ode_based(&self) -> bool
 pub fn ferx_model::types::CompiledModel::is_sde(&self) -> bool
 pub fn ferx_model::types::CompiledModel::random_effect_moves_a_dose_time(&self, subject: &ferx_model::types::Subject) -> bool
 pub fn ferx_model::types::CompiledModel::random_effect_moves_an_ode_switch(&self) -> bool
+pub fn ferx_model::types::CompiledModel::residual_draw_cov<'a>(&'a self, pairs: &'a [ferx_model::types::ResidualCorrelation], theta: &[f64]) -> ferx_model::stats::residual_error::ResidualCov<'a>
 pub fn ferx_model::types::CompiledModel::residual_var_scale(&self, eta: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at(&self, cmt: usize, f_pred: f64, sigma: &[f64]) -> f64
 pub fn ferx_model::types::CompiledModel::residual_variance_at_scaled(&self, cmt: usize, f_pred: f64, sigma: &[f64], mult: core::option::Option<&[f64]>) -> f64

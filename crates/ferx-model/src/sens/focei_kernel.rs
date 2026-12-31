@@ -411,7 +411,7 @@ impl<'a> LikCtx<'a> {
         }
     }
 
-    /// Whether `R` couples rows in `F` and `l`; the rows it does not hold ([`Self::own`]) are
+    /// Whether `R` couples rows in `F` and `l`; the rows it does not hold (`own`) are
     /// scored one by one beside it.
     pub fn dense(&self) -> bool {
         self.couples() || (self.cov.is_dense() && self.any_censored())
@@ -422,7 +422,7 @@ impl<'a> LikCtx<'a> {
     }
 
     /// Whether the subject has M3-censored rows in a correlated `R`: their probability given the
-    /// quantified rows is one term ([`censored_l`]).
+    /// quantified rows is one term (`censored_l`).
     pub fn joint(&self) -> bool {
         self.dense() && self.any_censored()
     }
@@ -774,7 +774,7 @@ pub fn foce_f_grad_density<T: PkNum>(
     Some((fv, grad))
 }
 
-/// `F` of the conditional objective ([`focei_parts`]).
+/// `F` of the conditional objective (`focei_parts`).
 pub fn conditional_f<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
     interaction: bool,
@@ -1871,7 +1871,7 @@ fn censored_runs(ctx: &LikCtx, blk: &RBlocks) -> Option<Vec<CensoredRun>> {
     Some(runs)
 }
 
-/// Whether every censored row of the subject has its joint probability ([`censored_runs`]).
+/// Whether every censored row of the subject has its joint probability (`censored_runs`).
 pub fn censored_rows_served(ctx: &LikCtx) -> bool {
     let mut blk = RBlocks::singletons(ctx.n());
     let Some(entries) = ctx.coupled_entries() else { return false };

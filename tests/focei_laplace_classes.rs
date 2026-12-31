@@ -12,8 +12,8 @@ use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{
     CompiledModel, EstimationMethod, FitOptions, FitResult, OmegaMatrix, Population,
 };
-use ferx_core::{SimOutcome, SimulationResult};
-use nalgebra::{DMatrix, DVector};
+use ferx_core::{SimOutcome, SimulateOptions, SimulationResult};
+use nalgebra::DMatrix;
 
 struct Case {
     model: CompiledModel,
@@ -126,6 +126,7 @@ impl Case {
             if !(gap <= tol) {
                 bad.push(format!("coordinate {k}: {} against {fd}", g[k]));
             }
+            assert!(gap.is_finite(), "{name}: coordinate {k}");
             worst = worst.max(gap);
         }
         assert!(bad.is_empty(), "{name}: {bad:#?}");
@@ -544,8 +545,8 @@ fn a_censored_row_is_the_integral_over_its_values() {
 /// The Laplace objective of one random effect from the conditional likelihood alone: that of an
 /// effect held near zero at the shifted `TVCL`, minimised with the prior, and its second
 /// derivative by differences. The gradient's checks cannot see the curvature: value and
-/// gradient would lose it together.
-/// Dies under: the censored rows' part of the mode's curvature left out.
+/// gradient would lose it together. FOCEI's curvature is code of its own, which
+/// `censored_rows_without_correlation_are_beals_m3` pins.
 #[test]
 fn laplace_from_the_conditional_likelihood() {
     const OMEGA: f64 = 0.09;
@@ -817,8 +818,7 @@ fn simulation_draws_the_correlated_residuals() {
     let hazard = "[event_model]\n  cmt = 3\n  hazard = H0\n";
     let h0 = "  theta TVH0(0.05, 0.001, 1.0)\n";
     let rho = "  theta RHO(0.6, 0.0, 0.9)\n";
-    let blocks =
-        format!("{DRIFT}[scaling]\n  obs_scale = V\n{hazard}[simulation]\n  horizon = 30\n");
+    let blocks = format!("{DRIFT}[scaling]\n  obs_scale = V\n{hazard}");
     let with_events =
         iv(&format!("{rho}{h0}{none}{PROP}"), CL, &format!("{V}\n  H0 = TVH0"), AR1, &blocks)
             .replace("pk one_cpt_iv(cl=CL, v=V)", "ode(obs_cmt=central, states=[central])");
@@ -831,7 +831,11 @@ fn simulation_draws_the_correlated_residuals() {
     ] {
         let c = case(&model, &csv);
         let (model, reps) = (&c.model, 20_000);
-        let draws = ferx_core::simulate_with_seed(model, &c.pop, &model.default_params, reps, 7)
+        // The events need a horizon.
+        let options =
+            SimulateOptions { seed: Some(7), horizon: Some(30.0), ..SimulateOptions::default() };
+        let p = &model.default_params;
+        let draws = ferx_core::simulate_with_options(model, &c.pop, p, reps, &options)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let of = |t: f64| -> Vec<f64> {
             let residual = |d: &SimulationResult| match d.outcome {

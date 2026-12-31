@@ -562,14 +562,6 @@ has no score form (the message says why).
 
   With few random effects, `method = laplace` with `n_agq` of 15 or more is the
   better choice.
-- The kinds with a kink at the peak (`laplace`, `symtriangular`, `pgg` below 2)
-  give the FOCEI and Laplace objectives a kink too: their log-determinant changes
-  slope where a subject's mode crosses the peak, and the optimum can come to sit
-  there. The likelihood itself is smooth. In a test with 12 subjects and one
-  such mode, the standard error of clearance was 0.67 (FOCEI) and 0.60 (Laplace)
-  against 0.40 with 21-node quadrature; the other standard errors agreed within
-  6 %. ferx warns with `W_DENSITY_KINK_COVARIANCE`; set `n_agq` for standard
-  errors of the integrated likelihood.
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`
   (`ofv_type: importance_sampling` in the YAML), not the final Laplace pass an
   IMP fit otherwise reports. If the marginal cannot be evaluated, `ofv` is NaN

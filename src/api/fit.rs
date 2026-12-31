@@ -1624,19 +1624,6 @@ fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
     )
 }
 
-/// The warning for standard errors taken from an objective with a kink of its own: where a
-/// subject's mode crosses the peak of its density, the approximation's log-determinant jumps in
-/// slope, and an optimum can sit there. The exact marginal is smooth.
-fn density_kink_covariance_warning(kind: &str, eta: &str) -> String {
-    format!(
-        "W_DENSITY_KINK_COVARIANCE: `{eta}` follows `density {kind}`, which has a kink at its \
-         peak. The FOCEI and Laplace objectives then change slope where a subject's mode crosses \
-         it, and the standard errors of parameters that move the mode can be far too large or \
-         too small. Set `n_agq` (15 or more with few random effects) for standard errors of the \
-         integrated likelihood, which is smooth."
-    )
-}
-
 /// The objective a SAEM fit reports at its final estimates (#2973), by `saem_ofv`: NONMEM's
 /// SAEM objective (accumulated during the run), the importance-sampled `−2 log L` (NONMEM
 /// `IMP EONLY=1`) or the adaptive-quadrature one. `prev` is the SAEM stage's result, whose
@@ -2577,16 +2564,6 @@ fn fit_inner(
                 stage_opts.sir = false;
                 if !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")) {
                     accumulated_warnings.push(density_no_covariance_warning(k.name(), &eta));
-                }
-            }
-        }
-        let kinked = |k: &str| matches!(k, "laplace" | "symtriangular" | "pgg");
-        if scores.is_some() && stage_opts.run_covariance_step && stage_opts.n_agq <= 1 {
-            let kink = crate::stats::eta_density::kink_kind(model, &stage_params);
-            if let Some((k, eta)) = kink.filter(|(k, _)| kinked(k.name())) {
-                let warning = density_kink_covariance_warning(k.name(), &eta);
-                if !accumulated_warnings.contains(&warning) {
-                    accumulated_warnings.push(warning);
                 }
             }
         }

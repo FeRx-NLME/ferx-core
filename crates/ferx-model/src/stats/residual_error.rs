@@ -1306,6 +1306,9 @@ pub struct ResidualCov<'a> {
     /// A `correlation <kind>(RHO) by COL` line resolved at the θ being scored
     /// (#1081). The blocks it couples are the subject's `obs_rgroup`.
     pub serial: Option<SerialCov>,
+    /// Whether the model reads `FREMTYPE`: `R` then holds no row with one. Without a FREM block
+    /// the column means nothing, and such a row is an observation like any other.
+    pub frem: bool,
 }
 
 /// A `correlation` line's structure and its `ρ` at the θ being scored (#1081).
@@ -1319,7 +1322,7 @@ impl<'a> ResidualCov<'a> {
     /// The structure carried by a bare `block_sigma` correlation list — the shape every
     /// `pub` builder taking `&[ResidualCorrelation]` describes.
     pub fn block_sigma(pairs: &'a [ResidualCorrelation]) -> Self {
-        Self { pairs, serial: None }
+        Self { pairs, serial: None, frem: false }
     }
 
     /// Can `R` hold an off-diagonal term? The one predicate for "take the dense-`R`
@@ -2317,7 +2320,7 @@ pub fn r_matrix_maybe_scaled(
     error_spec: &ErrorSpec, preds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, ruv_mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
-    if let Some(r) = on_pk_rows(preds, err_keys, subject, ruv_mult, |f, k, s, m| {
+    if let Some(r) = on_pk_rows(preds, err_keys, subject, cov, ruv_mult, |f, k, s, m| {
         r_matrix_maybe_scaled(error_spec, f, k, s, sigma_values, cov, m)
     }) {
         return r;
@@ -2354,10 +2357,11 @@ pub fn r_matrix_maybe_scaled(
 /// `matrix` over the subject's rows without its FREM pseudo-observations, whose rows and columns
 /// are zero: the caller adds their own variance to the diagonal. `None` without any.
 fn on_pk_rows(
-    preds: &[f64], err_keys: &[usize], subject: &Subject, mult: Option<&[Vec<f64>]>,
+    preds: &[f64], err_keys: &[usize], subject: &Subject, cov: ResidualCov<'_>,
+    mult: Option<&[Vec<f64>]>,
     matrix: impl FnOnce(&[f64], &[usize], &Subject, Option<&[Vec<f64>]>) -> DMatrix<f64>,
 ) -> Option<DMatrix<f64>> {
-    let frem = |j: usize| subject.fremtype.get(j).is_some_and(|&t| t > 0);
+    let frem = |j: usize| cov.frem && subject.fremtype.get(j).is_some_and(|&t| t > 0);
     let n = preds.len();
     if !(0..n).any(frem) {
         return None;
@@ -2462,7 +2466,7 @@ pub fn row_slopes_cov(
     error_spec: &ErrorSpec, ipreds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
-    if let Some(u) = on_pk_rows(ipreds, err_keys, subject, mult, |f, k, s, m| {
+    if let Some(u) = on_pk_rows(ipreds, err_keys, subject, cov, mult, |f, k, s, m| {
         row_slopes_cov(error_spec, f, k, s, sigma_values, cov, m)
     }) {
         return u;

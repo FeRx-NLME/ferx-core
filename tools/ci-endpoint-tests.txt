@@ -30,6 +30,7 @@ discrete_tad
 dose_compartment_routing
 dtmm_nonmem_anchor
 endpoint_lead_clock_nonmem_anchor
+focei_laplace_classes
 kappa_correlation_auto_lbfgs_fits
 kmmc_survfit_reference
 lagged_zero_order_break_times
