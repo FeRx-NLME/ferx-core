@@ -1263,3 +1263,147 @@ fn non_iov_salvage_probes_resolve_at_the_stencil_tol() {
     assert_eq!(declines.declined_indices(), vec![0], "fixture: subject 0 is salvaged");
     assert_solves_at_stencil_tol("non-IOV salvage", &rec, |_| true, opts.inner_tol);
 }
+
+/// #3812: a subject whose individual objective has two modes, the lower one at `η > 0`.
+/// `CL = TVCL·exp(η² + 0.3η)` with `TVCL` at half the data's clearance puts the data's fit at
+/// both roots of `η² + 0.3η = ln 2`, `η ≈ 0.70` and `η ≈ −1.0`, and the prior makes the
+/// first the lower mode. Returns the model, the population and the two modes' solves.
+fn two_mode_fixture() -> (CompiledModel, Population, FinalInnerSolve, FinalInnerSolve) {
+    let model = parse_model_string(
+        "[parameters]\n theta TVCL(2.5, 0.1, 50)\n theta TVV(50, 5, 500)\n omega ETA_CL ~ 1\n sigma PROP ~ 0.01\n[individual_parameters]\n CL = TVCL * exp(ETA_CL * ETA_CL + 0.3 * ETA_CL)\n V = TVV\n F = 0.7\n ALAG = 0.3\n[structural_model]\n pk one_cpt_iv(cl=CL, v=V, f=F, lagtime=ALAG)\n[error_model]\n DV ~ proportional(PROP)",
+    )
+    .unwrap();
+    let (_, pop) = fixture(false, false);
+    let params = &model.default_params;
+    let mu_k = compute_mu_k(&model, &params.theta, true);
+    let seeded = |v: f64| {
+        let seed: Vec<DVector<f64>> =
+            pop.subjects.iter().map(|_| DVector::from_element(1, v)).collect();
+        final_inner_solve(&model, &pop, params, &mu_k, Some(&seed), &FitOptions::default())
+    };
+    let (low, high) = (seeded(0.7), seeded(-1.0));
+    (model, pop, low, high)
+}
+
+fn incumbent_of(s: &FinalInnerSolve) -> IncumbentSolve {
+    IncumbentSolve {
+        xs: vec![0.1, 0.2],
+        etas: s.etas.clone(),
+        h_mats: s.h_mats.clone(),
+        kappas: s.kappas.clone(),
+        class_etas: Vec::new(),
+        scores: None,
+        kappa_seeded: vec![false; s.etas.len()],
+    }
+}
+
+/// #3812: the test that a trial moved a subject off the incumbent's mode is the multi-start's
+/// `SCREEN_MIN_OMEGA_DIST` (0.5) in the Ω⁻¹ metric: with `ω² = 0.04` (SD 0.2), a move of 0.11
+/// counts and one of 0.09 does not. A trial whose subject count differs reports none.
+#[test]
+fn a_trial_moves_a_subject_off_the_incumbent_mode_past_half_a_prior_sd() {
+    let (model, _) = cancel_fixture(false);
+    let omega = &model.default_params.omega;
+    let held = vec![DVector::from_element(1, 0.2); 3];
+    let mut trial = held.clone();
+    trial[1][0] += 0.11;
+    trial[2][0] -= 0.09;
+    let jumps = subjects_off_the_incumbent_mode(&trial, &held, omega);
+    assert_eq!(jumps.len(), 1);
+    assert_eq!((jumps[0].0, jumps[0].1[0]), (1, trial[1][0]), "the trial's EBE is the start");
+    assert!(subjects_off_the_incumbent_mode(&trial[..2], &held, omega).is_empty());
+}
+
+/// #3812: from a trial's EBE in the other basin, the incumbent's subject moves to the lower mode
+/// of its individual objective at the incumbent's own parameters, and the population objective
+/// changes by exactly that subject's term. The negatives, one per gate: a start in the held
+/// basin (it descends back to the held mode, no farther than half a prior SD), and an incumbent
+/// already at the lower mode (the descent from the other basin ends higher).
+#[test]
+fn the_incumbent_moves_to_a_lower_mode_of_its_individual_objective_only() {
+    let (model, pop, low, high) = two_mode_fixture();
+    let params = &model.default_params;
+    let options = FitOptions::default();
+    let (a, b) = (high.etas[0][0], low.etas[0][0]);
+    let obj = |e: f64| {
+        2.0 * individual_objective(
+            &model,
+            &pop.subjects[0],
+            params,
+            &DVector::from_element(1, e),
+            &[],
+        )
+    };
+    // Premise: two interior modes, the one at η > 0 lower by far more than the threshold.
+    assert!(a < -0.5 && b > 0.3, "modes {a}, {b}");
+    let gain = obj(a) - obj(b);
+    assert!(gain > 100.0 * PLATEAU_OFV_THRESHOLD, "gain {gain}");
+
+    let inc = incumbent_of(&high);
+    let start = |v: f64| [(0, DVector::from_element(1, v))];
+    let (moved, delta) =
+        lower_modes_at_incumbent(&model, &pop, params, &inc, &start(0.6), &options).expect("moves");
+    assert!((moved.etas[0][0] - b).abs() < 1e-4, "{} vs {b}", moved.etas[0][0]);
+    assert_eq!(moved.etas[1..], inc.etas[1..], "the other subjects stay");
+    assert_eq!(moved.h_mats[1..], inc.h_mats[1..]);
+    let score = |s: &IncumbentSolve| {
+        2.0 * pop_nll_opts(&model, &pop, params, &s.etas, &s.h_mats, &s.kappas, &options)
+    };
+    let realised = score(&moved) - score(&inc);
+    assert!(delta != 0.0 && (delta - realised).abs() < 1e-9, "{delta} vs {realised}");
+
+    assert!(lower_modes_at_incumbent(&model, &pop, params, &inc, &start(-0.9), &options).is_none());
+    let at_low = incumbent_of(&low);
+    assert!(
+        lower_modes_at_incumbent(&model, &pop, params, &at_low, &start(-0.9), &options).is_none()
+    );
+}
+
+/// #3812: a cold solve that put a subject in the **higher** mode of its individual objective
+/// gives the held EBE back when its FOCE term is the lower one (its `H` ×0.25), so a cold
+/// check cannot pull the fit back onto the mode the incumbent left. The negatives, one per
+/// gate: the same cold mode with a higher term (`H` ×4) stays cold, as the start-dependence
+/// checks need; a cold EBE in the lower mode stays cold whatever the held term; an IOV model
+/// is out of scope.
+#[test]
+fn a_cold_solve_in_a_higher_mode_keeps_the_held_mode_only_where_its_term_is_lower() {
+    let (model, pop, low, high) = two_mode_fixture();
+    let params = &model.default_params;
+    let options = FitOptions::default();
+    let s0 = &pop.subjects[0];
+    let term = |e: &DVector<f64>, h: &DMatrix<f64>| {
+        2.0 * subject_nll(&model, s0, params, e, h, &[], options.interaction)
+    };
+    let run = |held: &FinalInnerSolve, cold_of: &FinalInnerSolve, scale: f64| {
+        let mut cold = cold_of.clone();
+        cold.h_mats[0] *= scale;
+        let lower = term(&held.etas[0], &held.h_mats[0]) - term(&cold.etas[0], &cold.h_mats[0]);
+        let kept = keep_held_lower_individual_modes(
+            &model,
+            &pop,
+            params,
+            (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+            (&held.etas, &held.h_mats, &held.kappas),
+            &options,
+        );
+        (kept, cold, lower)
+    };
+    let (kept, cold, lower) = run(&low, &high, 0.25);
+    assert!(lower > PLATEAU_OFV_THRESHOLD, "premise: the cold term is lower by {lower}");
+    assert_eq!(kept, [0]);
+    assert_eq!((&cold.etas[0], &cold.h_mats[0]), (&low.etas[0], &low.h_mats[0]));
+    assert_eq!(cold.etas[1..], high.etas[1..], "the other subjects keep their cold EBEs");
+
+    let (kept, cold, lower) = run(&low, &high, 4.0);
+    assert!(lower < -PLATEAU_OFV_THRESHOLD, "premise: the cold term is higher by {}", -lower);
+    assert!(kept.is_empty());
+    assert_eq!(cold.etas[0], high.etas[0]);
+
+    let (kept, _, lower) = run(&high, &low, 0.25);
+    assert!(lower > PLATEAU_OFV_THRESHOLD, "premise: the cold term is lower by {lower}");
+    assert!(kept.is_empty(), "the cold EBE is the lower mode");
+
+    let (iov_model, _) = cancel_fixture(true);
+    assert!(mode_switch_applies(&model, params, &options));
+    assert!(!mode_switch_applies(&iov_model, &iov_model.default_params, &options));
+}

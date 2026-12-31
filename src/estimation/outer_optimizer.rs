@@ -3176,6 +3176,131 @@ fn absorb_cold_incumbent(
     }
 }
 
+/// Whether [`lower_modes_at_incumbent`] runs for this fit (#3812): FOCE/FOCEI without IOV or
+/// a mixture, where the per-subject term is [`subject_nll`] and the inner search minimises
+/// [`individual_objective`] (the exclusions of [`keep_held_modes_cold_found`]).
+fn mode_switch_applies(
+    model: &CompiledModel, params: &ModelParameters, options: &FitOptions,
+) -> bool {
+    model.n_kappa == 0
+        && params.mixture.is_none()
+        && options.agq_nodes().is_none()
+        && crate::estimation::inner_optimizer::EbeVariance::for_options(options, model)
+            != crate::estimation::inner_optimizer::EbeVariance::Population
+        && params.residual_correlations == model.residual_correlations
+}
+
+/// The subjects whose EBE at a trial point left the incumbent's mode (#3812): more than
+/// `SCREEN_MIN_OMEGA_DIST` from it in the Ω⁻¹ metric, the multi-start's test for a different
+/// mode. Each with the EBE it reached, the start [`lower_modes_at_incumbent`] descends from.
+fn subjects_off_the_incumbent_mode(
+    trial: &[DVector<f64>], held: &[DVector<f64>], omega: &crate::types::OmegaMatrix,
+) -> Vec<(usize, DVector<f64>)> {
+    use crate::estimation::inner_optimizer::{omega_distance, SCREEN_MIN_OMEGA_DIST};
+    if trial.len() != held.len() {
+        return Vec::new();
+    }
+    trial
+        .iter()
+        .zip(held)
+        .enumerate()
+        .filter(|(_, (t, h))| {
+            t.len() == h.len()
+                && omega_distance(t.as_slice(), h.as_slice(), omega) > SCREEN_MIN_OMEGA_DIST
+        })
+        .map(|(i, (t, _))| (i, t.clone()))
+        .collect()
+}
+
+/// The incumbent's modes with each subject of `jumps` moved to a **lower mode of its individual
+/// objective** at the incumbent's own parameters `params`, and the change of the population
+/// objective that makes (#3812). `jumps` are the EBEs a trial point's solves reached away from
+/// the incumbent's modes ([`subjects_off_the_incumbent_mode`]); from each, one descent at
+/// `params` is kept when it converges more than `SCREEN_MIN_OMEGA_DIST` from the held mode and
+/// lower than it by more than [`PLATEAU_OFV_THRESHOLD`] (as −2LL). `None` when no subject moves.
+///
+/// The EBE is the mode of the individual objective; a held mode a lower one beats is a local
+/// mode the warm start carried along. Its FOCE term can still be the lower one: near a fold,
+/// where the held mode is about to vanish, `log|H|` falls without bound, so the outer
+/// optimizer is drawn toward the fold and every step past it is rejected. On the melphalan
+/// fit of #3812 one subject's held mode scored 0.06 higher in −2LL than another mode at the
+/// same point, but 0.6 lower in its FOCE term. It existed only within ~1e-6 of the
+/// incumbent, so L-BFGS gained ~1e-4 per iteration over 1,700 evaluations, each line search
+/// starting with a blown-up trial.
+fn lower_modes_at_incumbent(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, inc: &IncumbentSolve,
+    jumps: &[(usize, DVector<f64>)], options: &FitOptions,
+) -> Option<(IncumbentSolve, f64)> {
+    use crate::estimation::inner_optimizer::{omega_distance, SCREEN_MIN_OMEGA_DIST};
+    let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+    let mut solve: Option<IncumbentSolve> = None;
+    let mut delta = 0.0;
+    for (i, start) in jumps {
+        let (i, subject) = (*i, &population.subjects[*i]);
+        let held = &inc.etas[i];
+        let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+            model,
+            subject,
+            params,
+            options.inner_maxiter,
+            options.inner_tol,
+            Some(start.as_slice()),
+            Some(&mu_k),
+            0,
+            options,
+        );
+        let gain = 2.0
+            * (individual_objective(model, subject, params, held, &[])
+                - individual_objective(model, subject, params, &ebe.eta, &[]));
+        let new_term =
+            subject_nll(model, subject, params, &ebe.eta, &ebe.h_matrix, &[], options.interaction);
+        let old_term =
+            subject_nll(model, subject, params, held, &inc.h_mats[i], &[], options.interaction);
+        // `>` on differences: a `NaN` side never moves a subject.
+        if !(ebe.converged
+            && gain > PLATEAU_OFV_THRESHOLD
+            && omega_distance(ebe.eta.as_slice(), held.as_slice(), &params.omega)
+                > SCREEN_MIN_OMEGA_DIST
+            && crate::stats::likelihood::is_usable_subject_nll(new_term)
+            && old_term.is_finite())
+        {
+            continue;
+        }
+        let s = solve.get_or_insert_with(|| inc.clone());
+        s.etas[i] = ebe.eta;
+        s.h_mats[i] = ebe.h_matrix;
+        s.scores = None;
+        delta += 2.0 * (new_term - old_term);
+    }
+    solve.map(|s| (s, delta))
+}
+
+/// Make `solve`, the incumbent with some subjects moved to lower modes of their individual
+/// objectives ([`lower_modes_at_incumbent`]), the leg's incumbent at its re-scored objective
+/// `(penalized, clean)` (#3812). [`absorb_cold_incumbent`]'s trackers, but the objective can go
+/// **up**: every tracker is set to it, not only lowered, so a later trial is measured against
+/// the objective at the incumbent's true modes, not the one the abandoned mode scored.
+#[allow(clippy::too_many_arguments)]
+fn adopt_lower_modes(
+    state: &mut NloptState, best: &mut BestPoint, best_solve: &mut Option<IncumbentSolve>,
+    last_gradient: &mut Option<Vec<f64>>, plateau: &mut (f64, usize, usize),
+    (ofv, ofv_clean): (f64, f64), model: &CompiledModel, solve: IncumbentSolve,
+) {
+    state.restart_from_modes(Some(outer_cache_warm_starts(
+        model,
+        &solve.etas,
+        &solve.kappas,
+        None,
+        Some(&solve.kappa_seeded),
+    )));
+    state.best_ofv = ofv;
+    best.rescore(&solve.xs, ofv, ofv_clean);
+    *best_solve = Some(solve);
+    *last_gradient = None;
+    plateau.0 = ofv;
+    plateau.1 = plateau.2;
+}
+
 /// By how much a cold re-solve at the restored point *beat* the objective the optimizer
 /// minimised there, when by more than [`BASIN_SHIFT_ABS_TOL`] (#1565). The other half of
 /// [`failure_is_converged_plateau`] / [`cold_solve_verdict`] (which ask "worse?"): some
@@ -3637,6 +3762,41 @@ fn keep_held_modes_cold_found(
         }
     }
     (kept, delta)
+}
+
+/// Puts back the held EBE of each subject whose cold one scores lower in its FOCE term but
+/// **higher in the individual objective** (both by more than [`PLATEAU_OFV_THRESHOLD`], as
+/// −2LL), and returns which (#3812). The cold descent stopped in a higher mode of the
+/// objective the inner search minimises, so its lower term is no lower mode: read as one, it
+/// would pull the fit back onto the mode [`lower_modes_at_incumbent`] left. A cold solve that
+/// reads worse is left alone, as the start-dependence checks (#833, #1277) need. Only where
+/// [`mode_switch_applies`].
+fn keep_held_lower_individual_modes(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    (cold_etas, cold_h_mats, _): ColdTriple<'_>, (etas, h_mats, _): EbeTriple<'_>,
+    options: &FitOptions,
+) -> Vec<usize> {
+    let n = population.subjects.len();
+    if !mode_switch_applies(model, params, options) || etas.len() != n || cold_etas.len() != n {
+        return Vec::new();
+    }
+    let mut kept = Vec::new();
+    for (i, subject) in population.subjects.iter().enumerate() {
+        let term = |eta: &DVector<f64>, h: &DMatrix<f64>| {
+            2.0 * subject_nll(model, subject, params, eta, h, &[], options.interaction)
+        };
+        let objective =
+            |eta: &DVector<f64>| 2.0 * individual_objective(model, subject, params, eta, &[]);
+        // `>` on differences: a `NaN` side keeps the cold solve.
+        let lower_term = term(&etas[i], &h_mats[i]) - term(&cold_etas[i], &cold_h_mats[i]);
+        let higher_mode = objective(&cold_etas[i]) - objective(&etas[i]);
+        if lower_term > PLATEAU_OFV_THRESHOLD && higher_mode > PLATEAU_OFV_THRESHOLD {
+            cold_etas[i] = etas[i].clone();
+            cold_h_mats[i] = h_mats[i].clone();
+            kept.push(i);
+        }
+    }
+    kept
 }
 
 /// Which way a cold term may differ from the held one on the same mode for
@@ -5180,6 +5340,16 @@ impl BestPoint {
             true
         } else {
             false
+        }
+    }
+
+    /// Re-score the incumbent at `x` to `ofv` (`ofv_clean`), up or down: its EBEs moved to
+    /// lower modes of their individual objectives ([`adopt_lower_modes`], #3812). A tracker
+    /// whose incumbent is not at `x` is left alone.
+    pub(crate) fn rescore(&mut self, x: &[f64], ofv: f64, ofv_clean: f64) {
+        if let Some(b) = self.inner.as_mut().filter(|b| b.x == x) {
+            b.ofv = ofv;
+            b.ofv_clean = ofv_clean;
         }
     }
 
@@ -7126,6 +7296,9 @@ fn optimize_nlopt_attempt_probed(
 
     // NLopt objective: receives xs (scaled), unscales before running inner loop.
     // Gradient: d(OFV)/d(xs[i]) = d(OFV)/d(x[i]) * scale[i] (chain rule).
+    // #3812: whether the incumbent's EBEs are checked against the modes a trial reaches.
+    let mode_switch_on = mode_switch_applies(model, init_params, options);
+    let n_obs_total = population_n_obs(population);
     let objective = |xs: &[f64], grad: Option<&mut [f64]>, state: &mut NloptState| -> f64 {
         // Cooperative cancellation: short-circuit cheaply so NLopt burns through
         // its remaining iteration budget in microseconds instead of minutes.
@@ -7656,6 +7829,23 @@ fn optimize_nlopt_attempt_probed(
             }
         }
 
+        // #3812: which subjects this trial moved off the incumbent's modes, at a point that is
+        // neither an improvement (it becomes the incumbent) nor blown up (its modes say
+        // nothing about the incumbent's).
+        let mode_jumps = if mode_switch_on
+            && !guarded
+            && ofv >= state.best_ofv
+            && !blown_up(ofv - state.best_ofv, n_obs_total)
+        {
+            best_solve_cl
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|inc| subjects_off_the_incumbent_mode(&ehs, &inc.etas, &params.omega))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // Update state. The EBE cache is adopted only when this eval improved on the
         // best objective seen; otherwise the incumbent's EBEs stay in place — kept
         // by skipping the `cached_etas` write, restored from the snapshot for the
@@ -7950,6 +8140,19 @@ fn optimize_nlopt_attempt_probed(
                             PrevEtas::Placeholder,
                         )
                     });
+                    let (mut ehs, mut hms, mut kappas) = (ehs, hms, kappas);
+                    if let Some(inc) =
+                        best_solve_cl.lock().unwrap().as_ref().filter(|inc| inc.xs == xs_inc)
+                    {
+                        keep_held_lower_individual_modes(
+                            model,
+                            population,
+                            &p,
+                            (&mut ehs, &mut hms, &mut kappas),
+                            (&inc.etas, &inc.h_mats, &inc.kappas),
+                            probe_options,
+                        );
+                    }
                     let cold = 2.0
                         * pop_nll_opts(model, population, &p, &ehs, &hms, &kappas, probe_options);
                     if let Some(gap) = cold_solve_beats_best_seen(Some(cold), best) {
@@ -8050,6 +8253,46 @@ fn optimize_nlopt_attempt_probed(
                             }
                         }
                     }
+                }
+            }
+        }
+        // #3812: an incumbent whose EBEs a trial showed are not the lowest modes of their
+        // individual objectives is re-scored on the lower ones, and the leg continues from them
+        // ([`lower_modes_at_incumbent`]).
+        if !mode_jumps.is_empty() && !state.stagnation_stopped {
+            let inc = best_solve_cl.lock().unwrap().clone();
+            if let Some(inc) = inc.filter(|inc| inc.etas.len() == n_subj) {
+                let x_inc: Vec<f64> = inc.xs.iter().zip(&scale).map(|(v, s)| v * s).collect();
+                let p = unpack_params(&x_inc, init_params);
+                let moved = run_in_leg_scope(leg, || {
+                    lower_modes_at_incumbent(model, population, &p, &inc, &mode_jumps, eval_options)
+                });
+                let mut leg_tracker = leg_best.borrow_mut();
+                let mut seen_tracker = best_seen_cl.lock().unwrap();
+                let tracker: &mut BestPoint =
+                    if in_verify_leg { &mut leg_tracker } else { &mut seen_tracker };
+                let at_incumbent =
+                    tracker.get().filter(|b| b.x == inc.xs).map(|b| (b.ofv, b.ofv_clean));
+                if let (Some((solve, delta)), Some((ofv_inc, clean_inc))) = (moved, at_incumbent) {
+                    if verbose {
+                        eprintln!(
+                            "Eval {:>4}: the incumbent's EBEs are not the lowest modes of their \
+                             individual objectives; re-scored on the lower ones, {:.6} → {:.6}.",
+                            state.n_evals,
+                            clean_inc,
+                            clean_inc + delta,
+                        );
+                    }
+                    adopt_lower_modes(
+                        state,
+                        tracker,
+                        &mut best_solve_cl.lock().unwrap(),
+                        &mut last_gradient_cl.lock().unwrap(),
+                        &mut plateau_tracker_cl.lock().unwrap(),
+                        (ofv_inc + delta, clean_inc + delta),
+                        model,
+                        solve,
+                    );
                 }
             }
         }
@@ -8602,6 +8845,19 @@ fn optimize_nlopt_attempt_probed(
                     &warm_leg,
                     options,
                 );
+                // #3812: on any stop, not only a certified one.
+                if let Some(inc) =
+                    best_solve_cl.lock().unwrap().as_ref().filter(|inc| inc.xs == best_x)
+                {
+                    keep_held_lower_individual_modes(
+                        model,
+                        population,
+                        &p,
+                        (&mut cold.etas, &mut cold.h_mats, &mut cold.kappas),
+                        (&inc.etas, &inc.h_mats, &inc.kappas),
+                        options,
+                    );
+                }
                 if verbose && kept > 0 {
                     eprintln!(
                         "Cold solve at the verified stop: {kept} subject(s) on the held \
@@ -9071,6 +9327,21 @@ fn optimize_nlopt_attempt_probed(
                     final_inner_solve(model, population, &final_params, &final_mu_k, None, options)
                 }
             };
+            // #3812: a subject the cold solve put in a higher mode of its individual
+            // objective keeps the held one, whatever its term.
+            let mut cold_solve = cold_solve;
+            if let Some(inc) =
+                best_solve.lock().unwrap().as_ref().filter(|inc| inc.xs == restored_xs)
+            {
+                keep_held_lower_individual_modes(
+                    model,
+                    population,
+                    &final_params,
+                    (&mut cold_solve.etas, &mut cold_solve.h_mats, &mut cold_solve.kappas),
+                    (&inc.etas, &inc.h_mats, &inc.kappas),
+                    options,
+                );
+            }
             // Only the cold solve can screen: the seeded re-solve below is warm.
             screen_moved_ids = cold_solve.screen_moved_ids;
             kink_stall_ids = cold_solve.kink_stall_ids;
