@@ -181,7 +181,7 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
         let score = b.score(&at, z, g, &target, &[0]).expect("a score");
         b.correct(z.to_vec(), score, 0.7)
     };
-    let (mut mass, mut mean, mut plain, mut apart) = (0.0, [0.0; 13], 0.0, 0.0f64);
+    let (mut mass, mut mean, mut plain) = (0.0, [0.0; 13], 0.0);
     for i in 0..1 << 16 {
         // A Kronecker sequence under the prior, weighted by the likelihood.
         let x = DVector::from_fn(3, |j, _| {
@@ -198,8 +198,8 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
         let c = correct(&both, &z, &g);
         if i % 997 == 0 {
             let each = one.each_ref().map(|b| correct(b, &z, &g).sigma[0]);
-            apart = apart.max((c.sigma[0] - (each[0] + each[1]) / 2.0).abs());
-            assert!(apart.is_finite());
+            let off = (c.sigma[0] - (each[0] + each[1]) / 2.0).abs();
+            assert!(off.is_finite() && off < 1e-9, "sigma is not the average: off by {off}");
             plain += (each[0] - each[1]).abs();
         }
         let (e, o, v) = (&c.mean, &c.outer, &c.virial);
@@ -222,9 +222,9 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
         mean.iter_mut().zip(all).for_each(|(m, f)| *m += w * f);
     }
     let mean: Vec<f64> = mean.iter().map(|m| m / mass).collect();
-    println!("ORBIT2 means {mean:?} apart {apart:e} spread {plain:e}");
+    println!("ORBIT2 means {mean:?} spread {plain:e}");
     assert!(mean.iter().all(|m| m.abs() < 1e-2), "{mean:?}");
-    assert!(plain > 1e-3 && apart < 1e-9, "sigma is not the average: {apart} beside {plain}");
+    assert!(plain > 1e-3, "the two effects give σ one correction: {plain}");
 }
 
 /// The same for the score in every `ln σ`, under each residual error: no code of the correction
