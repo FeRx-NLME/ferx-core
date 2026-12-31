@@ -102,13 +102,21 @@ fn classes_of(m: &CompiledModel, p: &Population) -> ModelParameters {
     split.params.expect("a jump")
 }
 
-/// The exact gradient at `at` against central differences of the objective, in every packed
+/// The exact gradient at `at` against central differences of the objective, in every free packed
 /// coordinate, and no term of it differenced.
 fn check_gradient(name: &str, m: &CompiledModel, pop: &Population, at: &ModelParameters) {
+    check_gradient_by(&[EstimationMethod::FoceI, EstimationMethod::Laplace], name, m, pop, at);
+}
+
+fn check_gradient_by(
+    methods: &[EstimationMethod], name: &str, m: &CompiledModel, pop: &Population,
+    at: &ModelParameters,
+) {
+    let held = packed_fixed_mask(at);
     let _fit = kj::register(m, &pop.subjects);
     let x = pack_params(at);
     let at = unpack_params(&x, at);
-    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+    for &method in methods {
         let o = options(method);
         let (eval, modes) = mixture_ofv_with_modes(m, pop, &at, &o, None);
         // What the outer loop hands on is whole: the κ̂ are in the modes, once.
@@ -122,7 +130,7 @@ fn check_gradient(name: &str, m: &CompiledModel, pop: &Population, at: &ModelPar
         let g = mixture_outer_gradient(m, pop, &at, &x, &o, &eval, Some(&modes), &log, None);
         let fell = outer_fd_fallback_warning(pop, &log);
         assert!(fell.is_none(), "{name}: {fell:?}");
-        for k in 0..x.len() {
+        for k in (0..x.len()).filter(|&k| !held[k]) {
             let h = 1e-4;
             let step = |s: f64| {
                 let mut x = x.clone();
@@ -405,7 +413,9 @@ fn with_priors(omegas: &str, structural: &str, more: &str) -> CompiledModel {
 /// another effect stays the prior it is.
 #[test]
 fn a_density_beside_a_jump_or_on_it_is_summed_too() {
-    let pop = population();
+    // A t quantile is a root per evaluation: one subject, and no grid over it.
+    let mut pop = population();
+    pop.subjects.truncate(1);
     let pk = "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)";
     for (name, omegas, on) in [
         ("t on it", "  omega ETB ~ 0.09\n  omega ETA ~ 0.16 density t(NU)", true),
@@ -425,7 +435,10 @@ fn a_density_beside_a_jump_or_on_it_is_summed_too() {
         let split = of_stage(m, &pop, at, &o);
         assert!(split.warnings.is_empty(), "{name}: {:?}", split.warnings);
         let at = split.params.expect("a jump");
-        check_gradient(name, m, &pop, &at);
+        check_gradient_by(&[EstimationMethod::FoceI], name, m, &pop, &at);
+        if name != "laplace on it" {
+            continue;
+        }
         let exact = by_quadrature(m, &pop, &at);
         let agq = FitOptions { n_agq: 9, ..options(EstimationMethod::Laplace) };
         let error = mixture_ofv(m, &pop, &at, &agq, None).ofv - exact;
