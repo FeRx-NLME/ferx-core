@@ -4,7 +4,7 @@ use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
 use crate::estimation::covariate_mu_ref::GroupStepInput;
-use crate::estimation::eta_density_mstep::fade;
+use crate::estimation::eta_density_mstep::{fade, DensityMstep};
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
     obs_nll_subject_score_iov, sigma_nll, sigma_score_info, SigmaRows,
@@ -7366,6 +7366,8 @@ pub fn run_saem(
             }
             for &t in &density_owned_thetas {
                 log_theta[t] = pack_theta(t, theta_nat[t]);
+                // The next draws are of the density as it is now: a θ M-step may be iterations away.
+                state.theta[t] = unpack_theta(t, log_theta[t]);
             }
             // No prediction reads them.
             hmc.unchanged(Signer::Density, &density_owned_thetas, &[], &log_theta, &state.etas);
@@ -8680,17 +8682,25 @@ pub fn run_saem(
             ));
         }
     }
-    let steps = density_mstep.iter().chain(class_density_msteps.values().flatten());
-    let unreliable = steps.flat_map(|s| s.unreliable()).map(|e| &model.eta_names[e]);
-    let of_kappa = kappa_density_mstep.iter().flat_map(|s| s.unreliable());
-    let unreliable: std::collections::BTreeSet<_> =
-        unreliable.chain(of_kappa.map(|e| &model.kappa_names[e])).map(String::as_str).collect();
-    if !unreliable.is_empty() {
+    let of_eta: Vec<_> =
+        density_mstep.iter().chain(class_density_msteps.values().flatten()).collect();
+    let named = |of: &dyn Fn(&DensityMstep) -> Vec<usize>| {
+        let etas = of_eta.iter().flat_map(|s| of(s)).map(|e| model.eta_names[e].as_str());
+        let kappas = kappa_density_mstep.iter().flat_map(of).map(|e| model.kappa_names[e].as_str());
+        let names: std::collections::BTreeSet<_> = etas.chain(kappas).collect();
+        (!names.is_empty()).then(|| Vec::from_iter(names).join(", "))
+    };
+    if let Some(names) = named(&|s| s.unreliable().collect()) {
         warnings.push(format!(
-            "SAEM: the estimated width of {} is unreliable, too narrow as a rule. The support of its \
-             density ends where that width puts the edge, and SAEM can follow an edge only for an \
-             effect of its own density in a model with gradients. Compare with another method",
-            Vec::from_iter(unreliable).join(", ")
+            "SAEM: the estimated width of {names} is unreliable, too narrow as a rule. The support of \
+             its density ends where that width puts the edge, and SAEM can follow an edge only for \
+             an effect of its own density in a model with gradients. Compare with another method"
+        ));
+    }
+    if let Some(names) = named(&|s| s.moving().collect()) {
+        warnings.push(format!(
+            "SAEM: the width of {names} was still moving when the run ended. Run longer (n_exploration, \
+             n_convergence) or start closer to the estimate"
         ));
     }
 

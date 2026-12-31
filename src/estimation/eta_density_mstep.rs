@@ -63,6 +63,8 @@ pub(crate) struct DensityMstep {
     unreliable: Vec<bool>,
     /// Per group the edges before and after its last step, where it followed them.
     moved: Vec<Option<(Edge, Edge)>>,
+    /// Per group the scores of its steps along an edge while they are averaged.
+    scores: Vec<Vec<DVector<f64>>>,
 }
 
 /// `logit((θ − lo)/(hi − lo))`, and back.
@@ -146,7 +148,7 @@ impl DensityMstep {
         let n = layouts.len();
         let (info, unreliable, moved) = (vec![None; n], vec![false; n], vec![None; n]);
         let groups = groups.to_vec();
-        Some(Self { groups, layouts, info, unreliable, moved })
+        Some(Self { groups, layouts, info, unreliable, moved, scores: vec![vec![]; n] })
     }
 
     /// Put a draw that the last step left outside its support where it was between the edges. From
@@ -169,6 +171,20 @@ impl DensityMstep {
     /// The effects with an edge that a step did not follow.
     pub(crate) fn unreliable(&self) -> impl Iterator<Item = usize> + '_ {
         let groups = self.groups.iter().zip(&self.unreliable).filter(|(_, u)| **u);
+        groups.flat_map(|(d, _)| d.etas().iter().copied())
+    }
+
+    /// The effects whose edge was still on its way at the end. Where the likelihood is highest its
+    /// score has mean zero. At ten, a width 5 % off costs one unit of `−2 log L`.
+    pub(crate) fn moving(&self) -> impl Iterator<Item = usize> + '_ {
+        let groups = self.groups.iter().zip(&self.scores).filter(|(_, s)| {
+            // The second half: a width that arrived on the way is there.
+            let of = |k: usize| s[s.len() / 2..].iter().map(move |s| s[k]).collect::<Vec<_>>();
+            (0..s.first().map_or(0, DVector::len)).any(|k| {
+                let (mean, se) = batch_mean(&of(k));
+                mean.abs() >= 10.0 && mean.abs() >= 10.0 * se
+            })
+        });
         groups.flat_map(|(d, _)| d.etas().iter().copied())
     }
 
@@ -231,10 +247,18 @@ impl DensityMstep {
                 (s, j) = bounded;
             }
             let g_eff = gamma.clamp(0.0, 1.0);
-            let info = match self.info[g].take() {
-                Some(i) => &i + (&j - &i) * g_eff,
+            if follows_edge && g_eff < 1.0 {
+                self.scores[g].push(s.clone());
+            }
+            let before = self.info[g].take();
+            let kept = match &before {
+                Some(i) => i + (&j - i) * g_eff,
                 None => j,
             };
+            // A draw beside the edge has a large score, and would shorten its own step by the
+            // information it adds: outward steps would be short and inward ones long. Along an edge
+            // the information is that of the iterations before.
+            let info = before.filter(|_| follows_edge).unwrap_or_else(|| kept.clone());
             if let Some(step) = info.clone().lu().solve(&s) {
                 if let (true, Some(old)) = (follows_edge, edges) {
                     // The draws' own objective ends where the edge would leave one of them out;
@@ -255,7 +279,7 @@ impl DensityMstep {
                     unpack(d, &layout, &psi_new, omega, theta);
                 }
             }
-            self.info[g] = Some(info);
+            self.info[g] = Some(kept);
         }
     }
 
@@ -473,6 +497,17 @@ fn chol_of<T: PkNum>(n: usize, p: &[T]) -> Vec<Vec<T>> {
         }
     }
     l
+}
+
+/// The mean of a chain's values and its standard error, from the means of `√n` batches.
+fn batch_mean(x: &[f64]) -> (f64, f64) {
+    let size = (x.len() as f64).sqrt().ceil() as usize;
+    let means: Vec<f64> =
+        x.chunks_exact(size.max(1)).map(|b| b.iter().sum::<f64>() / size as f64).collect();
+    let n = means.len() as f64;
+    let mean = means.iter().sum::<f64>() / n;
+    let squares = means.iter().map(|m| (m - mean).powi(2)).sum::<f64>();
+    (mean, (squares / (n * (n - 1.0))).sqrt())
 }
 
 /// The edges of a coordinate's support.

@@ -396,16 +396,21 @@ $$\partial_\psi \ln p(y) = E\big[h\,\partial_\psi \ln p - w\,\{(1-h)\,\partial_z
 
 $h$ is one except over the last standard deviation of the subject's own earlier draws
 before an edge, where it falls to zero. The information is the sum of the outer
-products, averaged as elsewhere. A step is at most half a unit of $\ln a$ (of the logit of a
+products, averaged as elsewhere, but without the present draws: one beside the edge has a large
+score and would shorten its own step. A step is at most half a unit of $\ln a$ (of the logit of a
 shape), and shorter where it would leave every draw outside. A draw that the new edge
 leaves outside is put back where it was between the edges. We
 found no earlier use of this form.
 
-A `gpd` needs a long run: with 60 subjects it ended 15 −2 log L units above the best
-after 400 iterations and 0.35 after 2,000. So do few subjects, where a fit of default
-length is sometimes far off: with 3 to 12 subjects 13 of 480 fits of the other four
-kinds were more than 3 above the best, three of them more than 100. Compare a second
-seed.
+A `gpd` needs a long run: with 60 subjects it ended 12 −2 log L units above the best
+after 400 iterations and 0.3 after 2,000. Its upper edge fixes the largest parameter
+value, so the typical value and ω can only move together. A start far from the
+estimate also takes time. SAEM warns that a width was still moving when, over the
+second half of the averaging phase, the mean score is at least 10 (5 % more or less
+width then changes −2 log L by one) and ten times its standard error. The warning
+does not see the slow `gpd`, and with few subjects some fits stay a few units above the
+best without it (7 of 480 with 3 to 12 subjects more than 3, at most 5.3). Compare a
+second seed.
 
 SAEM cannot do this for the margin of a copula, a density cut by `truncated`, or a
 model without gradients. It then warns, by name, that the width is unreliable. IMP and IMPMAP report the

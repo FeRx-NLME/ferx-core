@@ -341,6 +341,100 @@ fn a_draw_left_outside_is_carried_with_the_edge() {
     assert_eq!(step(&model(copula), &INSIDE).0.unreliable().collect::<Vec<_>>(), [0, 1]);
 }
 
+/// A step along an edge is scaled by the information of the iterations before, whatever the scores
+/// of its own draws.
+#[test]
+fn a_draw_at_the_edge_does_not_shorten_its_step() {
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  omega ETA ~ 0.06 density uniform\n  \
+         sigma PROP ~ 0.04\n[individual_parameters]\n  CL = TVCL * exp(ETA)\n  V = 20\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+         DV ~ proportional(PROP)\n",
+    )
+    .expect("parses");
+    let etas: Vec<Vec<f64>> = [-0.2, -0.1, 0.0, 0.1].map(|z| vec![z]).into();
+    let mut dm = DensityMstep::new(&model, &[false], &[false], &[(0.5, 30.0)]).expect("a density");
+    let mut omega = model.default_params.omega.matrix.clone();
+    let mut theta = model.default_params.theta.clone();
+    let mut step = |pull: Pull<'_>| {
+        let from = omega[(0, 0)];
+        dm.sa_step(&model, &etas, &|_, _| true, pull, &mut omega, &mut theta, 1.0);
+        0.5 * (omega[(0, 0)] / from).ln()
+    };
+    // Four draws, each with the score −1: a step of −1, at most half.
+    assert!((step(&INSIDE) + 0.5).abs() < 1e-9);
+    // Scores of 5·(0.2, 0.1, 0, −0.1), one in all, over the four units before. Their own
+    // information, 1.5, would give 0.5.
+    let got = step(&|_, _, _| Some((0.0, 5.0)));
+    assert!((got - 0.25).abs() < 1e-6, "{got}");
+}
+
+/// Six subjects with a log-uniform effect on the clearance, whose bounds are θs.
+fn log_uniform(
+    start: (f64, f64), sigma: &str, iterations: (usize, usize), seed: u64,
+) -> crate::FitResult {
+    let model = crate::parser::model_parser::parse_model_string(&format!(
+        "[parameters]\n  theta LO({}, 0.05, 0.99)\n  theta HI({}, 1.01, 9.0)\n  \
+         omega ETA ~ 1 FIX density loguniform(LO, HI)\n  sigma PROP ~ 0.1 (sd){sigma}\n\
+         [individual_parameters]\n  CL = 3 * ETA\n  V = 20\n[structural_model]\n  \
+         pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n",
+        start.0, start.1
+    ))
+    .expect("parses");
+    let subjects = (0..6).map(|i| crate::types::Subject {
+        id: format!("{i}"),
+        doses: vec![crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        obs_times: vec![2.0, 6.0, 12.0],
+        observations: [2.0, 6.0, 12.0]
+            .map(|t: f64| {
+                let effect = 0.5 * 4f64.powf((i as f64 + 0.5) / 6.0);
+                5.0 * (-0.15 * effect * t).exp() * (1.0 + 0.05 * (i as f64 + t).sin())
+            })
+            .into(),
+        obs_cmts: vec![1; 3],
+        cens: vec![0; 3],
+        ..Default::default()
+    });
+    let population = crate::types::Population {
+        subjects: subjects.collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let options = crate::types::FitOptions {
+        method: crate::types::EstimationMethod::Saem,
+        saem_n_exploration: iterations.0,
+        saem_n_convergence: iterations.1,
+        saem_seed: Some(seed),
+        run_covariance_step: false,
+        verbose: false,
+        ..Default::default()
+    };
+    crate::fit(&model, &population, &model.default_params, &options).expect("fits")
+}
+
+/// The sampler reads the shape θs the density step has just moved, also in the iterations without
+/// a θ M-step. With older ones it leaves draws outside, which every fit in a test build checks.
+#[test]
+fn the_draws_are_of_the_density_as_it_is_now() {
+    for seed in 1..=4 {
+        let fit = log_uniform((0.7, 1.4), "", (150, 50), seed);
+        assert!((0.45..0.65).contains(&fit.theta[0]), "{:?}", fit.theta);
+        assert!((1.5..2.2).contains(&fit.theta[1]), "{:?}", fit.theta);
+        assert!(!fit.warnings.iter().any(|w| w.contains("still moving")), "{:?}", fit.warnings);
+    }
+}
+
+/// A run too short to reach the width says so.
+#[test]
+fn a_width_that_still_moves_is_named() {
+    let fit = log_uniform((0.9, 1.1), " FIX", (1, 60), 1);
+    let named = |w: &String| w.contains("width of ETA was still moving");
+    assert!(fit.warnings.iter().any(named), "{:?}", fit.warnings);
+}
+
 /// A fit follows the edge, of a random effect and of an occasion effect: with the effects spread
 /// evenly over a uniform's support the width comes near theirs, from half of it. On the prior's
 /// score it shrinks to nothing.
