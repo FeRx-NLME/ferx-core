@@ -244,7 +244,8 @@ fn the_renewals_of_a_default_run() {
 fn the_likeliest_class_counts_the_width_of_its_posterior() {
     let of = |sd: f64, nll: f64| {
         let l = DMatrix::from_diagonal_element(2, 2, sd);
-        Some((Posterior { mode: vec![0.0; 2], l, laplace: true }, nll))
+        let prior = DMatrix::zeros(2, 2);
+        Some((Posterior { mode: vec![0.0; 2], l, laplace: true, prior }, nll))
     };
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
@@ -440,7 +441,8 @@ fn a_chain_outside_the_support_comes_back() {
         let far = vec![edge + 0.2, 0.0];
         assert!(!possible(target.nll(&far)), "{kind}: premise");
         let mut rng = StdRng::seed_from_u64(3784);
-        let mut at = Some(Posterior { mode: far, l: DMatrix::identity(2, 2), laplace: true });
+        let (l, prior) = (DMatrix::identity(2, 2), DMatrix::zeros(2, 2));
+        let mut at = Some(Posterior { mode: far, l, laplace: true, prior });
         let options = FitOptions::default();
         let (mut z, mut nll) = restart(&model, &s, p, &mut at, None, &options).expect("a mode");
         assert!(possible(nll) && z[0].abs() <= edge, "{kind}: put at {z:?}");
@@ -1370,8 +1372,8 @@ fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
     let fit = fit_hmc(&model, subjects, &["WT"]);
     assert_eq!(fit.saem_n_subjects_hmc, Some(29));
     // From 0.4. With an error of 0.03 % the walk hardly moves that subject, and where it stands
-    // shifts the estimate: 0.58 to 0.79 over five seeds at 150 + 250 and at 1000 + 1000
-    // iterations, 0.765 with every subject on hmc.
+    // shifts the estimate: over five seeds 0.59 to 0.78, and 0.67 to 0.78 before the exploration
+    // corrected its draws; 0.765 with every subject on hmc.
     assert!((fit.theta[2] - 0.7).abs() < 0.15, "the exponent is {}", fit.theta[2]);
     assert!(warns(&fit, "1 of 30 subjects have no gradient"), "{:?}", fit.warnings);
     assert!(!warns(&fit, "estimated parameter(s)"), "{:?}", fit.warnings);

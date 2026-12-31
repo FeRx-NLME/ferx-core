@@ -6953,9 +6953,7 @@ pub fn run_saem(
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 sigma_curves(model, subject, &p, at, &sigma_steps, schedule)
             };
-            // Ω moves far between renewals in the exploration only.
-            let follow =
-                k <= k1 && model.eta_densities.is_empty() && model.kappa_densities.is_empty();
+            let follow = model.eta_densities.is_empty() && model.kappa_densities.is_empty();
             let of_class: Vec<ModelParameters> = match (follow, class_omegas.as_slice()) {
                 (false, _) => Vec::new(),
                 (true, []) => vec![base.clone()],
@@ -7020,21 +7018,19 @@ pub fn run_saem(
         }
 
         // The gain of each entry of the second moments: in the exploration larger where the
-        // corrections take off noise.
+        // corrections take off noise, and the averaging goes on from there.
         let mut gains = [n_eta, n_kappa].map(|n| DMatrix::from_element(n, n, gamma_omega));
         if hmc.on && k > omega_burnin {
+            let free = [Some(&init_params.omega), init_params.omega_iov.as_ref()];
+            for (level, omega) in free.into_iter().enumerate() {
+                let Some(omega) = omega else { continue };
+                gains[level] = newton.gains(level, &omega.free_mask, gamma_omega, k > k1);
+            }
+            // After it: a gain that knows the draw it multiplies would be biased.
             newton.measure(|i| {
                 let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
                 levels::chain_z(model, &population.subjects[i], eta, kappas)
             });
-            let free = [Some(&init_params.omega), init_params.omega_iov.as_ref()];
-            for (level, omega) in free.into_iter().enumerate() {
-                let Some(omega) = omega else { continue };
-                let of = newton.gains(level, &omega.free_mask, gamma_omega);
-                if k <= k1 {
-                    gains[level] = of;
-                }
-            }
         }
         let average = |mean: &mut DMatrix<f64>, new: &DMatrix<f64>, gain: &DMatrix<f64>| {
             mean.zip_zip_apply(new, gain, |s, new, g| *s = (1.0 - g) * *s + g * new);

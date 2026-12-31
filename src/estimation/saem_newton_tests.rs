@@ -56,7 +56,7 @@ fn the_corrected_statistics_keep_their_means() {
         let z: Vec<f64> = z.iter().zip(&at.mode).map(|(a, b)| a + b).collect();
         let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
         let w = (lowest - target.nll(&z)).exp();
-        let c = Correction::of(&metric(&at, None), z.clone(), &DVector::from_vec(g), 0.7, &[]);
+        let c = Correction::of(&metric(&at, None), z.clone(), &DVector::from_vec(g), 0.7, 0.7, &[]);
         let stats = [z[0], z[1], z[0] * z[0], z[0] * z[1], z[1] * z[1]];
         let (m, o) = (&c.mean, &c.outer);
         let add = [m[0], m[1], o[(0, 0)], o[(0, 1)], o[(1, 1)]];
@@ -144,7 +144,7 @@ fn the_corrected_sigma_score_keeps_its_mean() {
             let z: Vec<f64> = z.iter().zip(&at.mode).map(|(a, b)| a + b).collect();
             let w = (lowest - target.nll(&z)).exp();
             let g = DVector::from_vec(target.nll_gradient(&z, None).expect(label).gradient);
-            let c = Correction::of(&centre, z.clone(), &g, 0.7, &curves);
+            let c = Correction::of(&centre, z.clone(), &g, 0.7, 0.7, &curves);
             let preds = crate::pk::compute_predictions_with_tv(&model, &s, &p.theta, &z);
             #[rustfmt::skip]
             let score = crate::estimation::fixed_eta_gradient::sigma_score_info(
@@ -222,9 +222,10 @@ fn a_moved_eta_moves_its_corrections() {
     let of = |shift: f64, a: f64| {
         let moved = |v: &[f64; 2]| vec![v[0], (v[1] - shift) * a];
         let scale = DMatrix::from_diagonal(&DVector::from_vec(vec![1.0, a]));
-        let at = Posterior { mode: moved(&mode), l: &scale * &l, laplace: true };
+        let prior = DMatrix::zeros(2, 2);
+        let at = Posterior { mode: moved(&mode), l: &scale * &l, laplace: true, prior };
         let g = DVector::from_vec(vec![g[0], g[1] / a]);
-        Correction::of(&metric(&at, None), moved(&z), &g, 0.6, &[])
+        Correction::of(&metric(&at, None), moved(&z), &g, 0.6, 0.6, &[])
     };
     let (mut newton, _) = one(1.0, 0.0);
     for (shift, a) in [(0.25, 1.0), (0.0, 1.3)] {
@@ -296,7 +297,7 @@ fn the_corrections_have_mean_zero_whatever_the_distribution() {
                 }
                 let g =
                     target.nll_gradient(&z, None).unwrap_or_else(|| panic!("{label}: at {z:?}"));
-                let c = Correction::of(&centre, z, &DVector::from_vec(g.gradient), 0.7, &[]);
+                let c = Correction::of(&centre, z, &DVector::from_vec(g.gradient), 0.7, 0.7, &[]);
                 let own = [c.mean[0], c.outer[(0, 0)], c.virial[0]];
                 mass += w;
                 for (j, v) in own.into_iter().enumerate() {
@@ -400,7 +401,7 @@ fn the_corrections_of_a_block_have_mean_zero() {
                 continue;
             }
             let g = target.nll_gradient(&z, None).expect(label).gradient;
-            let c = Correction::of(&centre, z, &DVector::from_vec(g), 0.7, &[]);
+            let c = Correction::of(&centre, z, &DVector::from_vec(g), 0.7, 0.7, &[]);
             let (e, o) = (&c.mean, &c.outer);
             let own = [e[0], e[1], o[(0, 0)], o[(0, 1)], o[(1, 1)]];
             mass += w;
@@ -423,18 +424,18 @@ fn steady(gain: f64, n_eta: usize, n_kappa: usize) -> [DMatrix<f64>; 2] {
 
 /// One subject with a posterior of width `sd` about `mode`.
 fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
-    let at =
-        [Some(Posterior { mode: vec![mode], l: DMatrix::from_element(1, 1, sd), laplace: true })];
+    let (l, prior) = (DMatrix::from_element(1, 1, sd), DMatrix::zeros(1, 1));
+    let at = [Some(Posterior { mode: vec![mode], l, laplace: true, prior })];
     let newton = Newton {
         smooth: vec![true],
         steep: vec![(0.0, 0.0)],
         draws: vec![],
         outer: Default::default(),
         curves: vec![],
-        made: vec![],
-        last: vec![vec![]],
+        last: vec![(false, vec![])],
         changes: [vec![[0.0; 3]; 1], vec![]],
         used: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
+        gain: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
         blocks: vec![vec![]],
     };
     (newton, at)
@@ -870,22 +871,76 @@ fn the_gain_follows_the_noise_that_is_left() {
             newton.draws = vec![Some(Correction { mean, outer, sigma: vec![], virial })];
             newton.measure(|_| vec![(1.0 + up).sqrt(); 2]);
         }
-        let gains = newton.gains(0, &DMatrix::from_fn(2, 2, |a, b| block || a == b), 0.1);
+        let gains = newton.gains(0, &DMatrix::from_fn(2, 2, |a, b| block || a == b), 0.1, false);
         let diagonal = |m: &DMatrix<f64>| [m[(0, 0)], m[(1, 1)]];
         (diagonal(&gains), diagonal(&newton.used[0]), gains[(0, 1)])
     };
     let near = |a: [f64; 2], b: [f64; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12);
     // Half of each change is left, a quarter of the variance; and all of it.
     let (gain, used, _) = of([-0.5, 0.0], false);
-    assert!(near(gain, [0.4, 0.1]) && near(used, [1.0, 1.0]), "{gain:?}, {used:?}");
+    assert!(near(gain, [0.2, 0.1]) && near(used, [1.0, 1.0]), "{gain:?}, {used:?}");
     // One that adds noise, and one twice too large: half of it leaves nothing.
     let (gain, used, _) = of([1.0, -2.0], false);
     assert!(near(gain, [0.1, 1.0]) && near(used, [0.0, 0.5]), "{gain:?}, {used:?}");
     let (gain, used, cross) = of([-0.5, -2.0], true);
     assert!(near(used, [0.5; 2]), "{used:?}");
     // With half of the first correction three quarters of its change are left.
-    let want = 0.1 / 0.5625;
+    let want = 0.1 / 0.75;
     assert!(near(gain, [want; 2]) && (cross - want).abs() < 1e-12, "{gain:?}, {cross}");
+}
+
+/// The averaging goes on with the exploration's gain until its own is smaller, and takes the
+/// corrections in full, whatever share the exploration has learned.
+#[test]
+fn the_averaging_goes_on_from_the_exploration() {
+    let (mut newton, _) = one(1.0, 0.0);
+    let free = DMatrix::from_element(1, 1, true);
+    // The regression's share is a half; three quarters of the variance are left.
+    newton.changes[0] = vec![[4.0, -2.0, 4.0]];
+    let gain = newton.gains(0, &free, 0.1, false)[(0, 0)];
+    assert!(
+        (gain - 0.1 / 0.75_f64.sqrt()).abs() < 1e-12 && newton.used[0][(0, 0)] == 0.5,
+        "{gain}"
+    );
+    assert_eq!([1.0, 0.05].map(|g| newton.gains(0, &free, g, true)[(0, 0)]), [gain, 0.05]);
+    assert_eq!(newton.used[0][(0, 0)], 1.0);
+}
+
+/// Where the data say little the posterior is nearly the prior, and the corrections take off nearly
+/// all of the noise: from the third draw on ω² takes whole steps, though no strength is learned yet.
+#[test]
+fn a_small_omega_takes_whole_steps_at_once() {
+    let sd = 0.1;
+    let (mut newton, at) = one(sd, 0.0);
+    for white in [1.9, -0.3, 1.1] {
+        let slope = white / sd * (1.0 + 0.02 * white);
+        let draw = |_| Some((vec![sd * white], vec![slope]));
+        newton.draw(&at, false, |i| i, |_, _| None, |_| None, draw);
+        newton.measure(|_| vec![sd * white]);
+    }
+    let gain = newton.gains(0, &DMatrix::from_element(1, 1, true), 0.1, false)[(0, 0)];
+    assert_eq!(gain, 1.0);
+}
+
+/// ω² falls twentyfold while the changes are summed, and the posterior is not renewed. The data say
+/// nothing, so the correction takes nearly all of the noise off, with the curvature of the prior of
+/// each draw.
+#[test]
+fn a_falling_omega_does_not_hide_what_the_correction_takes_off() {
+    let (mut newton, mut at) = one(1.0, 0.0);
+    at[0].as_mut().expect("one").prior = DMatrix::identity(1, 1);
+    let free = DMatrix::from_element(1, 1, true);
+    for k in 0..60 {
+        let omega = 0.95_f64.powi(k);
+        // Squares of 0.6 and 1.4 times ω², on both sides.
+        let z = [0.6, 1.4, 1.4, 0.6][k as usize % 4] * omega;
+        let z = z.sqrt() * [1.0, -1.0][k as usize % 2];
+        let prior = |_| Some(DMatrix::from_element(1, 1, 1.0 / omega));
+        newton.draw(&at, false, |i| i, |_, _| None, prior, |_| Some((vec![z], vec![z / omega])));
+        newton.measure(|_| vec![z]);
+    }
+    let gain = newton.gains(0, &free, 0.1, false)[(0, 0)];
+    assert!(gain > 0.4 && newton.used[0][(0, 0)] > 0.9, "{gain}, {}", newton.used[0]);
 }
 
 /// The curvature and the centre under another Ω are those of the posterior there: exactly on a
@@ -901,8 +956,9 @@ fn the_metric_follows_omega() {
     };
     let (then, now) = (prior(5.0, 9.0), prior(60.0, 4.0));
     let (mode, m) = posterior(&then);
-    let at = Posterior { mode: mode.data.into(), l: m.cholesky().expect("").l(), laplace: true };
-    let (mode, m) = metric(&at, Some((&(&data + &then), &now - &then)));
+    let l = m.cholesky().expect("a covariance").l();
+    let at = Posterior { mode: mode.data.into(), l, laplace: true, prior: then };
+    let (mode, m) = metric(&at, Some(now.clone()));
     let want = posterior(&now);
     assert!((mode - want.0).amax() < 1e-12 && (m - want.1).amax() < 1e-12);
 }
