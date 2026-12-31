@@ -708,6 +708,10 @@ impl NestedLayout {
         let mut out = Vec::new();
         for l in 0..self.level_width.len() {
             let ks = self.level_kappas(l);
+            // A level may carry no κ: its groups hold nothing to draw.
+            if ks.is_empty() {
+                continue;
+            }
             for g in 0..self.level_count[l] {
                 out.push((ks.clone(), self.level_offset[l] + g * self.level_width[l]));
             }

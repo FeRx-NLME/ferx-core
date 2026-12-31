@@ -2418,7 +2418,10 @@ pub(crate) fn mh_kappa_steps(
             Some(n) => (0..model.nested_levels().map_or(0, |l| l.levels.len()))
                 .flat_map(|level| {
                     let n = &n;
-                    (0..n.level_count(level)).map(move |g| {
+                    // A level may carry no κ: nothing to propose there.
+                    let ks = n.kappas_at(level);
+                    let groups = if ks.is_empty() { 0 } else { n.level_count(level) };
+                    (0..groups).map(move |g| {
                         let cells = (0..n.n_cells()).filter(|&c| n.cell_group(c, level) == g);
                         (n.kappas_at(level), cells.collect())
                     })

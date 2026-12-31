@@ -31,6 +31,7 @@ use crate::estimation::saem::{
     mh_kappa_steps, mh_steps, mh_steps_componentwise, MhScratch, SAEM_OMEGA_DIAG_FLOOR,
 };
 use crate::estimation::saem_hmc::{transition, Chain, Posterior, Target};
+use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::stats::convergence::ess_bulk;
@@ -183,7 +184,8 @@ fn hmc_chain(
             return false;
         }
         if sweep >= burnin {
-            draws.push(&chain.z);
+            // One κ vector per cell, as the random walk stores them.
+            draws.push(&levels::stacked(model, subject, &chain.z));
         }
     }
     true
@@ -281,7 +283,7 @@ pub(crate) fn conditional_distribution(
 
             let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
             if options.saem_kernel == SaemKernel::Hmc {
-                let warm: Vec<f64> = eta.iter().chain(kappas.iter().flatten()).copied().collect();
+                let warm = levels::chain_z(model, subject, &eta, &kappas);
                 let schedule = schedule.as_ref();
                 if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
                 {

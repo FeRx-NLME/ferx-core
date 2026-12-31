@@ -1538,6 +1538,17 @@ const NESTED_MODEL: &str = r"
 /// One study of two arms, and a second study of one: three distinct κ draws in the first, two in
 /// the second.
 fn nested_population() -> (CompiledModel, Population) {
+    nested_population_of(NESTED_MODEL)
+}
+
+/// `text` with a `t(NU)` density on every kappa line.
+fn with_kappa_densities(text: &str, nu: f64) -> String {
+    text.replace("at STUDY\n", "at STUDY density t(NU)\n")
+        .replace("at ARM\n", "at ARM density t(NU)\n")
+        .replace("  level STUDY", &format!("  theta NU({nu:.1}, 3.0, 200.0) FIX\n  level STUDY"))
+}
+
+fn nested_population_of(text: &str) -> (CompiledModel, Population) {
     let mut csv = String::from("ID,STUDY,ARM,TIME,DV\n");
     for (id, study, arm, dv) in [
         (1, 1, 1, [4.0, 11.5]),
@@ -1554,7 +1565,7 @@ fn nested_population() -> (CompiledModel, Population) {
     let path = tmp.path().join("nested.csv");
     std::fs::write(&path, csv).unwrap();
     let (model, pop, _) = crate::estimation::inner_optimizer::test_helpers::load_iov_fixture(
-        NESTED_MODEL,
+        text,
         path.to_str().unwrap(),
         usize::MAX,
     );
@@ -1709,14 +1720,111 @@ fn both_kernels_sample_a_nested_posterior() {
     assert_moments("rw", &draws, &mean, &cov);
 }
 
+/// A density on a kappa of each level is part of the prior of every group's block.
+#[test]
+fn a_nested_target_carries_the_densities_of_its_blocks() {
+    let (model, pop) = nested_population_of(&with_kappa_densities(NESTED_MODEL, 4.0));
+    let (s, p) = (&pop.subjects[1], &model.default_params);
+    let target = target(&model, s, p);
+    let z = vec![0.5, -0.4, 0.9, -0.7, 0.6];
+    let at = target.nll_gradient(&z, None).expect("served");
+    assert!((at.nll - target.nll(&z)).abs() < 1e-10);
+    let h = 1e-6;
+    for i in 0..z.len() {
+        let moved = |d: f64| {
+            let mut x = z.clone();
+            x[i] += d;
+            target.nll(&x)
+        };
+        let fd = (moved(h) - moved(-h)) / (2.0 * h);
+        assert!((at.gradient[i] - fd).abs() < 1e-6, "∂/∂z{i}: {} by FD {fd}", at.gradient[i]);
+    }
+}
+
+/// A level may carry no kappa: it has no block and no proposal, and both kernels and the
+/// conditional distribution run beside a density on the other level.
+#[test]
+fn a_level_without_a_kappa_holds_no_block() {
+    use crate::estimation::saem_levels as levels;
+    let text = NESTED_MODEL
+        .replace("  kappa K_ST ~ 0.09 at STUDY\n", "")
+        .replace("K_ST + K_ARM", "ETA + K_ARM")
+        .replace("  level STUDY", "  omega ETA ~ 0.04\n  level STUDY");
+    let (model, pop) = nested_population_of(&with_kappa_densities(&text, 4.0));
+    let (s, p) = (&pop.subjects[1], &model.default_params);
+    let blocks = levels::kappa_blocks(&model, s, 4);
+    assert_eq!(blocks, [(vec![0], 1), (vec![0], 2), (vec![0], 3)]);
+    let mut kappas = vec![vec![0.0; 1]; 3];
+    let (_, proposals, _) = crate::estimation::saem::mh_kappa_steps(
+        &mut kappas,
+        target(&model, s, p).nll(&[0.0; 4]),
+        s,
+        &model,
+        &p.theta,
+        &[0.0],
+        &p.omega,
+        p.omega_iov.as_ref().expect("has one"),
+        &p.sigma.values,
+        1.0,
+        &mut StdRng::seed_from_u64(1),
+        None,
+        &mut crate::pk::EventPkParams::default(),
+    );
+    assert_eq!(proposals, 3, "one per arm, none for the studies");
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+        let o = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: kernel,
+            saem_n_exploration: 5,
+            saem_n_convergence: 5,
+            saem_conddist: true,
+            saem_seed: Some(1),
+            ..FitOptions::default()
+        };
+        assert!(quiet_fit(&model, &pop, p, o).ofv.is_finite(), "{kernel:?}");
+    }
+}
+
+/// Each level's density is fitted on its own level's draws: a `t` near its Gaussian limit gives
+/// the variances the model without densities gives. A density reading the other level's draws
+/// reads zeros there, which shrinks its variance.
+#[test]
+fn a_nested_density_is_fitted_on_its_own_levels_draws() {
+    let (plain, pop) = nested_additive();
+    let (dense, dense_pop) = nested_additive_of(|text| with_kappa_densities(&text, 200.0));
+    let o = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_n_exploration: 60,
+        saem_n_convergence: 40,
+        saem_seed: Some(1),
+        ..FitOptions::default()
+    };
+    let fit = |m: &CompiledModel, pop: &Population| {
+        let got = quiet_fit(m, pop, &m.default_params, o.clone());
+        got.omega_iov.expect("fitted").diagonal()
+    };
+    let (want, got) = (fit(&plain, &pop), fit(&dense, &dense_pop));
+    for k in 0..2 {
+        let ratio = got[k] / want[k];
+        println!("kappa {k}: {ratio:.3}");
+        assert!((0.8..1.25).contains(&ratio), "kappa {k}: {} against {}", got[k], want[k]);
+    }
+}
+
 /// [`NESTED_MODEL`] made linear in its random effects with additive error, so that FOCEI's
 /// marginal is exact, and data of 20 subjects drawn from it.
 fn nested_additive() -> (CompiledModel, Population) {
+    nested_additive_of(|text| text)
+}
+
+/// [`nested_additive`]'s data under `edit` of its model.
+fn nested_additive_of(edit: impl FnOnce(String) -> String) -> (CompiledModel, Population) {
     let text = NESTED_MODEL
         .replace("  level STUDY", "  omega ETA ~ 4.0\n  level STUDY")
         .replace("kappa K_ST ~ 0.09", "kappa K_ST ~ 2.0")
         .replace("kappa K_ARM ~ 0.16", "kappa K_ARM ~ 2.0")
         .replace("E = TVE * exp(K_ST + K_ARM)", "E = TVE + ETA + K_ST + K_ARM");
+    let text = edit(text);
     let mut rng = StdRng::seed_from_u64(60);
     let mut draw = |sd: f64| sd * rng.sample::<f64, _>(StandardNormal);
     let mut csv = String::from("ID,STUDY,ARM,TIME,DV\n");
