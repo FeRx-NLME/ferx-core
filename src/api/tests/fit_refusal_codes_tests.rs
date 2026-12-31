@@ -385,6 +385,46 @@ fn iiv_on_ruv_refusals_are_coded() {
     assert!(!clean.iter().any(|c| c.starts_with("E_IIV_ON_RUV")), "{clean:?}");
 }
 
+// ── FREM beside kappa ────────────────────────────────────────────────────────
+
+/// FREM with `kappa` without interaction is `E_IOV_FREM_METHOD` on `fit_options`, from
+/// `fit()` and `ferx check`; with interaction neither names it.
+#[test]
+fn frem_beside_kappa_without_interaction_is_refused() {
+    let src = std::fs::read_to_string(format!(
+        "{}/nonmem_anchor/frem_iov.ferx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("anchor model");
+    let model = parse_model_string(&src).expect("parse");
+    let foce =
+        FitOptions { method: EstimationMethod::Foce, interaction: false, ..FitOptions::default() };
+    assert_coded(
+        &fit_refusal(&model, &gaussian_population(), &model.default_params, &foce),
+        "foce",
+        "E_IOV_FREM_METHOD",
+        Some("fit_options"),
+        "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+         laplace, saem or imp without interaction = false (got Foce with interaction = false).",
+    );
+    let foce_src = src.replace("method           = focei", "method           = foce");
+    assert!(check_codes(&foce_src).contains(&"E_IOV_FREM_METHOD".to_string()));
+    assert!(!check_codes(&src).contains(&"E_IOV_FREM_METHOD".to_string()));
+    // The Monte-Carlo, Bayes and VI stages end on the same marginal when the API turns
+    // interaction off (there is no model-file key for it).
+    use EstimationMethod::{Bayes, Imp, Saem, Vi};
+    for method in [Saem, Imp, Bayes, Vi] {
+        let at = |interaction| {
+            let opts = FitOptions { method, interaction, ..FitOptions::default() };
+            crate::api::validation::check_iov_frem(&model, &opts)
+                .iter()
+                .any(|d| d.code == "E_IOV_FREM_METHOD")
+        };
+        assert!(at(false), "{method:?}");
+        assert!(!at(true), "{method:?}");
+    }
+}
+
 // ── AGQ grid under IOV, single occasion ─────────────────────────────────────
 
 fn iov_model() -> CompiledModel {

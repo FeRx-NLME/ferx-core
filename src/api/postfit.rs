@@ -2781,12 +2781,6 @@ pub(crate) fn contribution_terms(
     mix_class: Option<usize>,
 ) -> Vec<ContributionTerm> {
     let iov = !kappas.is_empty();
-    if iov && crate::stats::likelihood::iov_refuses_frem(model, subject) {
-        return vec![ContributionTerm {
-            name: "IOV + FREM refusal".into(),
-            nll: crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
-        }];
-    }
     let _mix_guard =
         mix_class.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
     // That class's Ω and Σ, as `compute_subject_results` scores the contribution (#2266).
@@ -2920,7 +2914,7 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// floor), a residual variance that is not finite and positive, the censored (M3) term,
 /// the random-effect prior, the curvature log-determinant or an `H̃` that is not
 /// positive definite — a time-to-event term at the `1e20` hazard sentinel, a
-/// categorical or CTMM term, the IOV + FREM refusal, or a quadrature objective's own
+/// categorical or CTMM term, or a quadrature objective's own
 /// term, which `fit` scores first (#3195). When every scored term is
 /// usable it says that, so a reader knows the failure is in how they combine (only
 /// their sum, FOCE's linearization, the non-Gaussian curvature) rather than in one of
@@ -2948,8 +2942,7 @@ fn count_and_first(it: impl Iterator<Item = usize>) -> (usize, Option<usize>) {
 /// prior, that is past the cutoff and adds up to the objective
 /// ([`REREAD_AGREEMENT`]). Then the objective is "at the divergence sentinel" when a
 /// named subject's contribution is non-finite (the estimator clamped it), is `2·1e20`
-/// or `2·1e18` (the likelihood guards and the IOV + FREM refusal), or holds a term at
-/// one of those; otherwise "too large to be a fit". When that differs from the
+/// (the likelihood guards), or holds a term at that value; otherwise "too large to be a fit". When that differs from the
 /// total's reading, the gate's sentence is rebuilt with it and `details["reason"]`
 /// follows; `reason_read_from` says which reading the label is.
 ///
@@ -3033,7 +3026,7 @@ pub(crate) fn name_nonfinite_subjects(
     // its terms, and their sum with the prior fails the way the objective did and
     // adds up to it. A `NaN` or infinite objective keeps its label: that one is
     // read, not inferred.
-    use crate::stats::likelihood::{IOV_FREM_REFUSAL_NLL, SUBJECT_SENTINEL_NLL};
+    use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
     // The estimator clamps a non-finite subject to `1e20` and doubles it.
     let clamped_total = subjects
         .iter()
@@ -3055,7 +3048,7 @@ pub(crate) fn name_nonfinite_subjects(
                 && (clamped_total - ofv).abs() <= REREAD_AGREEMENT * ofv.abs()
         })
         .map(|_| {
-            let rail = |nll: f64| nll == SUBJECT_SENTINEL_NLL || nll == IOV_FREM_REFUSAL_NLL;
+            let rail = |nll: f64| nll == SUBJECT_SENTINEL_NLL;
             // A non-finite post-hoc contribution is one the estimator clamped.
             let clamped = named.iter().any(|n| {
                 !n.s.ofv_contribution.is_finite()

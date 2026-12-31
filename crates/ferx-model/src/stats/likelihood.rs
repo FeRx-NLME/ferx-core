@@ -614,25 +614,13 @@ pub fn non_gaussian_terms(
 /// (non-finite NLL, non-PD `R`, diverged solve, unscorable term): large and finite so
 /// the optimizer is repelled, not aborted. Single home of the value (#2269): guards
 /// here and in survival / categorical / markov return it, and `gauss_newton`, `agq` and
-/// `W_NONFINITE_OBJECTIVE` compare against it. The IOV + FREM refusal deliberately
-/// uses [`IOV_FREM_REFUSAL_NLL`].
+/// `W_NONFINITE_OBJECTIVE` compare against it.
 pub const SUBJECT_SENTINEL_NLL: f64 = 1e20;
 
 /// Whether an NLL is real rather than NaN/∞ or on the [`SUBJECT_SENTINEL_NLL`] rail.
 /// `<` rather than `!=` so a sum holding a sentinel also reads unusable (#2269).
 pub fn is_usable_subject_nll(nll: f64) -> bool {
     nll.is_finite() && nll < SUBJECT_SENTINEL_NLL
-}
-
-/// What the IOV marginal returns for a subject with FREM covariate rows, which it
-/// refuses: the augmented `b̂` and block-diagonal `Σ_b` are not set up for FREM
-/// R-overrides. Named so `W_NONFINITE_OBJECTIVE` reports the refusal as such (#2267).
-pub const IOV_FREM_REFUSAL_NLL: f64 = 1e18;
-
-/// Whether the IOV marginal refuses `subject` (see [`IOV_FREM_REFUSAL_NLL`]). Only
-/// consulted for a subject scored with κ.
-pub fn iov_refuses_frem(model: &CompiledModel, subject: &Subject) -> bool {
-    model.frem_config.is_some() && subject.fremtype.iter().any(|&ft| ft > 0)
 }
 
 /// Hot-path variant taking a pre-built [`pk::event_driven::EventSchedule`] (built once
@@ -3359,8 +3347,8 @@ pub fn foce_subject_nll_iov_linearized(
 
 /// The parts of an IOV subject's [`foce_subject_nll_iov_linearized`] contribution, as
 /// [`foce_subject_contribution_parts`] records them without κ (#2267). `random-effect
-/// prior` is over the stacked `[η, κ]`; curvature and `R̃` carry κ columns. A FREM
-/// refusal has the one part `IOV + FREM refusal`.
+/// prior` is over the stacked `[η, κ]`; curvature and `R̃` carry κ columns. FREM rows
+/// without interaction have the one part `IOV + FREM without interaction`.
 pub fn foce_subject_iov_contribution_parts(
     model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, interaction: bool,
@@ -3415,12 +3403,16 @@ pub fn foce_subject_nll_iov_linearized_split(
         (Vec::new(), Vec::new())
     };
     let ipreds = if model.is_sde() { &ekf_ipreds } else { ipreds };
-    // IOV + FREM is unsupported: the augmented b̂ vector and block-diagonal
-    // Σ_b are not set up for FREM R-overrides.  Return a sentinel NLL so the
-    // optimizer steers away from this region rather than silently ignoring FREM.
-    if iov_refuses_frem(model, subject) {
-        note(&mut parts, "IOV + FREM refusal", IOV_FREM_REFUSAL_NLL);
-        return IOV_FREM_REFUSAL_NLL;
+    // FREM covariate rows: their own variance, `EPSCOV²`, over the stacked system. Their
+    // rows of `ipreds` and `h_full` are already `θ_i + η_e` and the unit `η_e` column.
+    // Without interaction they are not scored (`fit` refuses the stage,
+    // `E_IOV_FREM_METHOD`), so a direct caller is repelled like any unscorable subject.
+    let frem_r_override =
+        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
+    let has_frem_rows = model.frem_config.is_some() && subject.fremtype.iter().any(|&ft| ft > 0);
+    if has_frem_rows && !interaction {
+        note(&mut parts, "IOV + FREM without interaction", SUBJECT_SENTINEL_NLL);
+        return SUBJECT_SENTINEL_NLL;
     }
     // As in `foce_subject_nll_cov_split`: no mode without the prediction the search holds `R` at.
     let pop_preds = if interaction {
@@ -3463,7 +3455,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
-            None,
+            frem_r_override.as_deref(),
             q,
             h,
             interaction,
@@ -3505,7 +3497,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
-            None,
+            frem_r_override.as_deref(),
             0.0,
             DMatrix::zeros(n_b, n_b),
             false,
@@ -3521,7 +3513,7 @@ pub fn foce_subject_nll_iov_linearized_split(
         // As `foce_subject_nll_cov`: dense `R` takes the dense interaction marginal over the
         // stacked `[η, κ…]` system, except censored subjects, scored row-wise both here and
         // in the IOV EBE search (`individual_nll_iov_frozen_in`).
-        let rowwise = model.bloq_in_force().has_censored_row(&subject.cens);
+        let rowwise = has_frem_rows || model.bloq_in_force().has_censored_row(&subject.cens);
         if !residual_cov.is_dense() || rowwise {
             foce_subject_nll_interaction_split(
                 subject,
@@ -3533,10 +3525,10 @@ pub fn foce_subject_nll_iov_linearized_split(
                 &model.error_spec,
                 model.bloq_in_force(),
                 &p_obs_iov,
-                None, // IOV + FREM unsupported (guarded above)
+                frem_r_override.as_deref(),
                 model.residual_error_eta,
                 ruv_mult.as_deref(),
-                &[],
+                residual_cov.pairs,
                 density.as_ref(),
                 parts,
             )
@@ -3879,7 +3871,8 @@ pub fn has_iov_group_record(subject: &Subject) -> bool {
 }
 
 /// Whether any scored observation can read each [`iov_occasion_groups`] entry's κ
-/// (#1911). A group owning an observation is informed. Otherwise, with
+/// (#1911). A group owning an observation is informed; a FREM covariate row (`fremtype > 0`)
+/// is not one, as no κ reaches its prediction. Otherwise, with
 /// `carries_state = false` (`$PRED`-style) it never is; else it is informed when some
 /// observation sits at or after its first record (a tie counts — conservative). A
 /// reset row counts only when `reset_reseeds` (its κ reaches predictions only through
@@ -3902,10 +3895,11 @@ pub fn iov_group_informed(
                 .zip(&subject.reset_occasions)
                 .filter(|_| reset_reseeds),
         );
+    let reads_kappa = |j: usize| subject.fremtype.get(j).is_none_or(|&ft| ft == 0);
     iov_occasion_groups(subject)
         .into_iter()
         .map(|(occ, obs_idx)| {
-            if !obs_idx.is_empty() {
+            if obs_idx.iter().any(|&j| reads_kappa(j)) {
                 return true;
             }
             if !carries_state {
@@ -3919,7 +3913,8 @@ pub fn iov_group_informed(
             };
             let first = times.fold(t0, f64::min);
             // A non-finite time: keep it, the historical behaviour.
-            !first.is_finite() || subject.obs_times.iter().any(|&t| t >= first)
+            !first.is_finite()
+                || subject.obs_times.iter().enumerate().any(|(j, &t)| t >= first && reads_kappa(j))
         })
         .collect()
 }
