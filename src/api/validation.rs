@@ -4932,8 +4932,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
 
     // Nested levels (#1082) are integrated by the FOCE / FOCEI marginal and by SAEM, which
     // draws the random effects; every other estimator (and FOCEI's quadrature refinement) is
-    // enabled later, each with its own anchor. So are SAEM's quadrature and importance-sampled
-    // objectives, which lay κ out per level cell.
+    // enabled later, each with its own anchor.
     if model.has_nested_levels() {
         let refused = chain
             .iter()
@@ -4942,12 +4941,6 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 !matches!(m, Foce | FoceI | Saem)
             })
             .map(|m| format!("method = {}", m.label().to_lowercase()))
-            .or_else(|| {
-                use crate::types::SaemOfv::{Agq, Imp};
-                (chain.last() == Some(&EstimationMethod::Saem)
-                    && matches!(options.saem_ofv, Agq | Imp))
-                .then(|| format!("saem_ofv = {:?}", options.saem_ofv).to_lowercase())
-            })
             .or_else(|| {
                 (options.n_agq > 1 && chain.contains(&EstimationMethod::FoceI))
                     .then(|| format!("method = focei with n_agq = {}", options.n_agq))

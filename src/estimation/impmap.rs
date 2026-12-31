@@ -4041,6 +4041,8 @@ pub(crate) fn draw_obs_nll(
 ) -> f64 {
     let n_eta = model.n_eta;
     if b.len() > n_eta {
+        // Under nested levels a sample holds one block per group; the predictions read cells.
+        let b = &*crate::estimation::saem_levels::stacked(model, subject, b);
         // Split κ into a per-thread buffer rather than `n_occ` fresh `Vec`s per
         // sample: this runs K times per subject per iteration.
         KAPPA_SPLIT.with(|buf| {
