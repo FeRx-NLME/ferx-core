@@ -1825,7 +1825,7 @@ pub fn foce_subject_nll_cov_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs,
-            frem_r_override.as_deref(),
+            None,
             tte_nll_at_mode,
             tte_h,
             // `interaction` alone selects FOCE/FOCEI; M3 no longer promotes (#367/#591). Known
@@ -2728,14 +2728,17 @@ pub fn conditional_obs_neg2ll_terms(
         (Vec::new(), Vec::new())
     };
     let ipreds = if model.is_sde() { &ekf_ipreds[..] } else { ipreds };
-    // The joint TTE path scores its Gaussian rows with the legacy (uncorrelated) variance;
-    // mirror it so a joint subject's terms are its own.
+    // The joint TTE path scores its Gaussian rows with no FREM override and the
+    // legacy (uncorrelated) variance; mirror it so a joint subject's terms are its own.
     #[cfg(feature = "survival")]
     let joint_tte = !subject.obs_records.is_empty();
     #[cfg(not(feature = "survival"))]
     let joint_tte = false;
-    let frem_r_override =
-        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
+    let frem_r_override = if joint_tte {
+        None
+    } else {
+        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values)
+    };
     let correlations = (!joint_tte).then_some(residual_cov.pairs);
     let mut terms = vec![f64::NAN; n_obs];
     let _ = gaussian_foce_accum(

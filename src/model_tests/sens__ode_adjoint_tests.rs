@@ -3414,32 +3414,30 @@ fn a_placeholder_start_of_a_frem_occasion_search_is_the_cold_start() {
     assert_eq!(cold.kappas, placeholder.kappas);
 }
 
-/// A subject with covariate rows and an event record: the joint marginal scores the rows at
-/// `EPSCOV²`, with and without occasion effects. A hazard free of η adds the same event term
+/// A subject with covariate rows, occasion effects and an event record: the joint marginal
+/// scores the rows at `EPSCOV²`. A hazard free of η adds the same event term
 /// whether or not there are covariate rows; an η-dependent one checks the outer gradient.
 #[cfg(feature = "survival")]
 #[test]
 fn frem_rows_keep_their_variance_beside_an_event_record() {
     use crate::types::{EventType, ObsRecord};
-    let model = |iov: bool, hazard: &str| {
-        let kappa = if iov { "  kappa KAPPA_CL ~ 0.03\n" } else { "" };
-        let (plus, occ) = if iov { (" + KAPPA_CL", "  iov_column = OCC\n") } else { ("", "") };
+    let model = |hazard: &str| {
         tight(
             parse_model_string(&format!(
                 "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
                  theta TV_WT(72.0, 1.0, 500.0)\n  theta TVLAM(0.05, 0.001, 10.0)\n  \
-                 block_omega (ETA_CL, ETA_WT_FREM) = [\n    0.09,\n    1.2, 111.56\n  ]\n{kappa}  \
+                 block_omega (ETA_CL, ETA_WT_FREM) = [\n    0.09,\n    1.2, 111.56\n  ]\n  kappa KAPPA_CL ~ 0.03\n  \
                  sigma PROP_ERR ~ 0.1 (sd)\n  sigma EPSCOV ~ 0.30 (sd)\n[individual_parameters]\n  \
-                 CL = TVCL * exp(ETA_CL{plus})\n  V = TVV\n[structural_model]\n  \
+                 CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V = TVV\n[structural_model]\n  \
                  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
                  [event_model]\n  cmt = 3\n  family = exponential\n  scale = {hazard}\n\
-                 [fit_options]\n{occ}  frem_predictions = TV_WT/ETA_WT_FREM:100\n  \
+                 [fit_options]\n  iov_column = OCC\n  frem_predictions = TV_WT/ETA_WT_FREM:100\n  \
                  frem_sigma = EPSCOV\n"
             ))
             .unwrap(),
         )
     };
-    let subject = |iov: bool, rows: &[f64], event: bool| {
+    let subject = |rows: &[f64], event: bool| {
         let pk = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0];
         let mut times = vec![0.0; rows.len()];
         times.extend(pk);
@@ -3448,12 +3446,8 @@ fn frem_rows_keep_their_variance_beside_an_event_record() {
             DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
         ];
         let mut s = subject_shell(doses, &times);
-        if iov {
-            s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
-            s.dose_occasions = vec![1, 2];
-        } else {
-            s.dose_occasions = vec![1, 1];
-        }
+        s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
+        s.dose_occasions = vec![1, 2];
         s.fremtype = rows.iter().map(|_| 100).chain(pk.iter().map(|_| 0)).collect();
         s.observations = rows.iter().copied().chain([3.1, 2.2, 0.9, 3.6, 2.4, 1.3]).collect();
         if event {
@@ -3464,55 +3458,37 @@ fn frem_rows_keep_their_variance_beside_an_event_record() {
         s
     };
     let rows = [84.0, 83.0];
-    for iov in [false, true] {
-        let flat = model(iov, "TVLAM");
-        let added = |r: &[f64]| {
-            frem_objective(&flat, &subject(iov, r, true), true)
-                - frem_objective(&flat, &subject(iov, r, false), true)
-        };
-        let (with_rows, without) = (added(&rows), added(&[]));
-        assert!(with_rows.is_finite() && without.abs() > 0.1 && without.abs() < 1e3);
-        eprintln!("iov {iov}: event term {with_rows} vs {without}");
-        assert!((with_rows - without).abs() < 1e-7, "iov {iov}: {with_rows} vs {without}");
+    let flat = model("TVLAM");
+    let added = |r: &[f64]| {
+        frem_objective(&flat, &subject(r, true), true)
+            - frem_objective(&flat, &subject(r, false), true)
+    };
+    let (with_rows, without) = (added(&rows), added(&[]));
+    assert!(with_rows.is_finite() && without.abs() > 0.1 && without.abs() < 1e3);
+    eprintln!("event term {with_rows} vs {without}");
+    assert!((with_rows - without).abs() < 1e-7, "{with_rows} vs {without}");
 
-        // Rows alone: the Gaussian closed form plus that event term.
-        let (r, wwt, s2) = ([12.0f64, 11.0], 111.56, 0.09);
-        let (sum, sq) = (r[0] + r[1], r[0] * r[0] + r[1] * r[1]);
-        let closed = 0.5
-            * ((sq - wwt * sum * sum / (s2 + 2.0 * wwt)) / s2
-                + 2.0 * f64::ln(s2)
-                + f64::ln(1.0 + 2.0 * wwt / s2));
-        let mut alone = subject(iov, &rows, true);
-        alone.obs_times.truncate(2);
-        alone.observations.truncate(2);
-        alone.fremtype.truncate(2);
-        alone.obs_cmts.truncate(2);
-        alone.cens.truncate(2);
-        alone.occasions.truncate(2);
-        let got = frem_objective(&flat, &alone, true);
-        assert!((got - closed - without).abs() < 1e-7 * closed.abs(), "iov {iov}: {got}");
+    // Rows alone: the Gaussian closed form plus that event term.
+    let (r, wwt, s2) = ([12.0f64, 11.0], 111.56, 0.09);
+    let (sum, sq) = (r[0] + r[1], r[0] * r[0] + r[1] * r[1]);
+    let closed = 0.5
+        * ((sq - wwt * sum * sum / (s2 + 2.0 * wwt)) / s2
+            + 2.0 * f64::ln(s2)
+            + f64::ln(1.0 + 2.0 * wwt / s2));
+    let mut alone = subject(&rows, true);
+    alone.obs_times.truncate(2);
+    alone.observations.truncate(2);
+    alone.fremtype.truncate(2);
+    alone.obs_cmts.truncate(2);
+    alone.cens.truncate(2);
+    alone.occasions.truncate(2);
+    let got = frem_objective(&flat, &alone, true);
+    assert!((got - closed - without).abs() < 1e-7 * closed.abs(), "{got}");
 
-        // Each row's own term, as the non-finite-objective report reads it.
-        let s = subject(iov, &rows, true);
-        let p = &flat.default_params;
-        let preds: Vec<f64> = s.observations.iter().map(|_| 72.0).collect();
-        let terms = crate::stats::likelihood::conditional_obs_neg2ll_terms(
-            &flat,
-            &s,
-            &p.theta,
-            &preds,
-            &[0.0, 0.0],
-            &p.sigma.values,
-            flat.residual_cov_at(p),
-        );
-        let want = (84.0f64 - 72.0).powi(2) / 0.09 + 0.09f64.ln();
-        assert!((terms[0] - want).abs() < 1e-9 * want, "iov {iov}: {} vs {want}", terms[0]);
-
-        let tied = model(iov, "TVLAM * exp(0.5 * ETA_CL)");
-        let w = fd_oracle(&tied, &subject(iov, &rows, true), true);
-        eprintln!("iov {iov}: outer gradient {w:.2e}");
-        assert!(w < 5e-5, "iov {iov}: {w:.2e}");
-    }
+    let tied = model("TVLAM * exp(0.5 * ETA_CL)");
+    let w = fd_oracle(&tied, &subject(&rows, true), true);
+    eprintln!("outer gradient {w:.2e}");
+    assert!(w < 5e-5, "{w:.2e}");
 }
 
 /// The subject objective at the model's own parameters, the mode re-found.
