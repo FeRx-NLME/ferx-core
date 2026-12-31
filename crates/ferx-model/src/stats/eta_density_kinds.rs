@@ -940,7 +940,7 @@ pub(super) fn effect_moments(kind: DensityKind, w: f64, s: &[f64]) -> Option<(f6
 /// `F_η(x)`, the CDF of a univariate kind at the random effect `x`, over `T`; `None` for a
 /// kind with no CDF here (none at present). The NIG has no closed form and is integrated
 /// numerically (the trapezoid rule in `u = ln(x − t)` over its exponential tails).
-pub(super) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Option<T> {
+pub(crate) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Option<T> {
     use special::{regularized_gamma_p, regularized_gamma_q};
     // `Φ` as one recorded primitive: `normal_cdf_g`'s tail switches are branches on the
     // value, which a latent crosses during an EBE search (a recording would re-record).

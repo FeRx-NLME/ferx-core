@@ -789,7 +789,7 @@ fn omega_line_distribution_refusals() {
     // reaches the refusal under test.
     let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
     let err = |omegas: &str, extra: &str| densed(omegas, indiv, extra).unwrap_err();
-    let cases: [(&str, &str, &str); 10] = [
+    let cases: [(&str, &str, &str); 11] = [
         (
             "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  kappa K ~ 0.04 transform boxcox(L)",
             "",
@@ -805,6 +805,11 @@ fn omega_line_distribution_refusals() {
         ("  omega ETA_CL ~ 0.1 density gamma(L)\n  omega ETA_V ~ 0.1", "", "no shape θ"),
         ("  omega ETA_CL ~ 0.1 density t(L)\n  omega ETA_V ~ 0.1", "", "bounded inside (0, inf)"),
         ("  omega ETA_CL ~ 0.1 density beta(NU)\n  omega ETA_V ~ 0.1", "", "inside [0, 1]"),
+        (
+            "  theta XI(-0.5, -1, 0.4)\n  omega ETA_CL ~ 0.1 density gev(XI)\n  omega ETA_V ~ 0.1",
+            "",
+            "bounded inside (-1, 0.5)",
+        ),
         ("  omega ETA_CL ~ 0.1 density t(NU) banana\n  omega ETA_V ~ 0.1", "", "must end"),
         (
             "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.1",

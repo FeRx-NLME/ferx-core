@@ -362,7 +362,8 @@ impl DensityKind {
             shape("RHO", 0.0, -0.95, 0.95, (-1.0, 1.0), true),
         ];
         const PGG: &[ShapeSpec] = &[shape("P", 2.0, 0.5, 20.0, (0.0, INF), true)];
-        const GEV: &[ShapeSpec] = &[shape("XI", 0.1, -0.45, 0.45, (-INF, 0.5), true)];
+        // From ξ = −1 down the density is positive or infinite at its upper edge.
+        const GEV: &[ShapeSpec] = &[shape("XI", 0.1, -0.45, 0.45, (-1.0, 0.5), true)];
         const ERLANG: &[ShapeSpec] = &[shape("K", 2.0, 1.0, 50.0, (0.0, INF), true)];
         const NCCHISQ: &[ShapeSpec] = &[shape("K", 2.0, 0.1, 100.0, (0.0, INF), true)];
         const LOGUNIF: &[ShapeSpec] = &[
@@ -476,7 +477,7 @@ pub(crate) use kinds::implied_shape_root;
 use kinds::ln1p_g;
 
 #[path = "eta_density_kinds.rs"]
-mod kinds;
+pub(crate) mod kinds;
 
 /// `d` with its θ-valued truncation bounds at the values `theta_of(name)` gives (a fit's
 /// estimates, or the parameters a prediction runs at), so the effect it maps to is the
