@@ -22,6 +22,9 @@
 //! that does not leaves the model to the random walk (`edge_kind`), or is cut by `truncated`; the
 //! statistics then stay plain.
 //!
+//! It fails, too, in a random effect the likelihood jumps in ([`CompiledModel::jump_axes`]). A
+//! subject with one has its draws averaged along it instead (`saem_balanced`).
+//!
 //! σ has no average of its own that every residual error shares. Its statistic is the score of the
 //! data in the variance, `S = ∂(−log p(y | z))/∂σ²`, and
 //!
@@ -42,6 +45,7 @@
 //! `H + ΔΩ⁻¹` and `ẑ − (H + ΔΩ⁻¹)⁻¹ΔΩ⁻¹ẑ`. With the old ones a falling ω² steepens `g`, the
 //! correction overshoots, and ω² falls further.
 
+use crate::estimation::saem_balanced::Balanced;
 use crate::estimation::saem_hmc::{Posterior, Target};
 use crate::estimation::saem_levels as levels;
 use crate::pk::event_driven::EventSchedule;
@@ -95,16 +99,16 @@ pub(crate) fn sigma_curves(
 
 /// One draw's corrections.
 #[derive(Clone)]
-struct Correction {
+pub(super) struct Correction {
     /// `−c·n`.
-    mean: DVector<f64>,
-    outer: DMatrix<f64>,
+    pub(super) mean: DVector<f64>,
+    pub(super) outer: DMatrix<f64>,
     /// Per free σ of its score.
-    sigma: Vec<f64>,
+    pub(super) sigma: Vec<f64>,
     /// Per coordinate `c·(1 − zⱼgⱼ)`.
-    virial: DVector<f64>,
+    pub(super) virial: DVector<f64>,
     /// What `outer` times this has the strength `c`.
-    to_c: f64,
+    pub(super) to_c: f64,
 }
 
 impl Correction {
@@ -129,11 +133,30 @@ impl Correction {
     }
 }
 
+/// The coordinates of a subject's draw that its likelihood can jump in, empty where none. Under
+/// nested levels a block of the draw moves every cell of its group.
+pub(super) fn jumping_axes(model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+    let cells = model.jump_axes(subject);
+    let width = levels::width(model, subject);
+    let moves = |a: usize| {
+        let mut unit = vec![0.0; width];
+        unit[a] = 1.0;
+        let spread = levels::stacked(model, subject, &unit);
+        spread.iter().zip(&cells).any(|(v, &jumps)| jumps && *v != 0.0)
+    };
+    let jumps: Vec<bool> = (0..width).map(moves).collect();
+    Some(jumps).filter(|j| j.contains(&true)).unwrap_or_default()
+}
+
+/// A subject's [`Target`] at the parameters its draw was made with, and the free σ.
+pub(crate) type At<'a> = (&'a (dyn Fn(usize, &mut dyn FnMut(&Target)) + Sync), &'a [usize]);
+
 pub(crate) struct Newton {
-    /// Per subject whether `E[g] = 0`: no density is cut where it is positive, and the likelihood
-    /// does not jump in a random effect, by the model's text or where one moves a dose past an
-    /// observation.
+    /// Per subject whether its draws are corrected: no density is cut where it is positive, and no
+    /// draw has lacked a gradient.
     smooth: Vec<bool>,
+    /// Per subject its [`jumping_axes`].
+    jumps: Vec<Vec<bool>>,
     /// Per subject the κ of each block of its draw and where they start (`levels::kappa_blocks`).
     blocks: Vec<Vec<(Vec<usize>, usize)>>,
     /// Per subject the sum of `gᵀMg/rank` over its draws so far, and their number.
@@ -155,6 +178,8 @@ pub(crate) struct Newton {
     /// The gain of each entry of a second moment that the exploration came to, one where no
     /// correction has been measured.
     gain: [DMatrix<f64>; 2],
+    /// Per posterior its balanced coordinates where the likelihood jumps, since it was last renewed.
+    balanced: Vec<Option<Option<Balanced>>>,
 }
 
 /// Per effect the smallest value of its block, over the `free` entries of Ω.
@@ -173,11 +198,11 @@ impl Newton {
     pub(crate) fn new(model: &CompiledModel, subjects: &[Subject]) -> Self {
         let cut =
             model.eta_densities.iter().chain(&model.kappa_densities).any(|d| d.is_truncated());
-        let may_jump = cut || model.likelihood_may_jump;
-        let smooth = |s: &Subject| !may_jump && !model.random_effect_moves_a_dose_time(s);
+        let jumps: Vec<Vec<bool>> = subjects.iter().map(|s| jumping_axes(model, s)).collect();
         let blocks = |s: &Subject| levels::kappa_blocks(model, s, levels::width(model, s));
         Self {
-            smooth: subjects.iter().map(smooth).collect(),
+            smooth: vec![!cut; subjects.len()],
+            jumps,
             blocks: match model.n_kappa {
                 0 => vec![Vec::new(); subjects.len()],
                 _ => subjects.iter().map(blocks).collect(),
@@ -190,6 +215,7 @@ impl Newton {
             changes: [vec![[0.0; 3]; model.n_eta], vec![[0.0; 3]; model.n_kappa]],
             used: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
             gain: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
+            balanced: Vec::new(),
         }
     }
 
@@ -279,6 +305,7 @@ impl Newton {
     /// At new modes and curvatures.
     pub(crate) fn renew(&mut self) {
         self.curves.clear();
+        self.balanced.clear();
     }
 
     /// The draws `z` with the gradients at them, both at the parameters they were made with;
@@ -290,23 +317,49 @@ impl Newton {
         &mut self, at: &[Option<Posterior>], averaging: bool, slot: impl Fn(usize) -> usize + Sync,
         curves: impl Fn(usize, &Posterior) -> Option<Vec<Curve>> + Sync,
         prior: impl Fn(usize, usize) -> Option<DMatrix<f64>> + Sync,
-        draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync,
+        draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync, (on, free): At<'_>,
     ) {
         self.curves.resize_with(at.len(), || None);
+        self.balanced.resize_with(at.len(), || None);
+        // A subject with a jump: in the averaging phase only, its strength too.
+        let made = crate::par::map(self.smooth.len(), |i| {
+            let wanted = averaging && self.smooth[i] && !self.jumps[i].is_empty();
+            let p = at[slot(i)].as_ref().filter(|_| wanted)?;
+            self.balanced[slot(i)].is_none().then(|| {
+                let mut made = None;
+                on(i, &mut |target| made = Balanced::new(p, &self.jumps[i], target));
+                made
+            })
+        });
+        for (i, made) in made.into_iter().enumerate().filter(|(_, made)| made.is_some()) {
+            self.balanced[slot(i)] = made;
+        }
         let new = crate::par::map(self.smooth.len(), |i| {
-            let p = at[slot(i)].as_ref().filter(|_| averaging && self.smooth[i])?;
+            let wanted = averaging && self.smooth[i] && self.jumps[i].is_empty();
+            let p = at[slot(i)].as_ref().filter(|_| wanted)?;
             self.curves[slot(i)].is_none().then(|| curves(i, p).unwrap_or_default())
         });
         for (i, new) in new.into_iter().enumerate().filter(|(_, new)| new.is_some()) {
             self.curves[slot(i)] = new;
         }
         let made = crate::par::map(self.smooth.len(), |i| {
-            let p = at[slot(i)].as_ref().filter(|_| self.smooth[i])?;
+            let jumps = !self.jumps[i].is_empty();
+            let p = at[slot(i)].as_ref().filter(|_| self.smooth[i] && (averaging || !jumps))?;
             let Some((z, g)) = draw(i) else { return Some(None) };
+            let (sum, n) = self.steep[i];
+            if jumps {
+                // No table, where its lines have no value: plain, for this posterior.
+                let balanced = self.balanced[slot(i)].as_ref()?.as_ref()?;
+                let mut score = None;
+                on(i, &mut |target| score = balanced.score(p, &z, &g, target, free));
+                let Some(score) = score else { return Some(None) };
+                let steep = balanced.steep(&score);
+                let correct = || balanced.correct(z, score, (n / sum).min(1.0));
+                return Some(Some((steep, (n > 0.0).then(correct))));
+            }
             let centre = metric(p, prior(i, p.mode.len()));
             let g = DVector::from_vec(g);
             let steep = g.dot(&(&centre.1 * &g)) / g.len() as f64;
-            let (sum, n) = self.steep[i];
             let curves = self.curves[slot(i)].as_deref().unwrap_or_default();
             let c = if n > 0.0 { (n / sum).min(1.0) } else { 0.0 };
             // The exploration learns how far to use a correction of a square over all subjects.

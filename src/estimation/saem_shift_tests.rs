@@ -868,3 +868,78 @@ fn a_kinked_prior_informs_the_theta_that_moves_with_it() {
     assert!((&laplace.gain - &normal.gain).amax() < 1e-9 * normal.gain.amax(), "{}", laplace.gain);
     assert!((&laplace.a - &normal.a).amax() < 1e-9, "{}", laplace.a);
 }
+
+/// Across a jump the gradient's mean is not zero, so the step's zero is not the likelihood's: no
+/// joint step where a random effect moves a lag past a bolus or switches a condition. The lag
+/// without one is stepped as ever.
+#[test]
+fn no_joint_step_where_the_likelihood_can_jump() {
+    let of = |lag: &str, scale: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(2.0, 0.1, 20.0)\n  theta TVV(20.0, 1.0, 200.0)\n  \
+             theta TVLAG(1.0, 0.1, 5.0)\n  omega ETA_CL ~ 0.09\n  omega ETA_X ~ 0.09\n  \
+             sigma ADD ~ 1.0\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  \
+             {lag}\n{scale}[structural_model]\n  pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)\n\
+             [error_model]\n  DV ~ additive(ADD)\n"
+        ))
+        .expect("parses")
+    };
+    let lagged = "ALAG = TVLAG * exp(ETA_X)";
+    let cases = [
+        ("an effect on the lag", lagged, "", false, 0.0),
+        ("the same before an infusion", lagged, "", true, 50.0),
+        (
+            "a condition",
+            "ALAG = TVLAG",
+            "[scaling]\n  obs_scale = if (ETA_X > 0) 1.2 else 1.0\n",
+            false,
+            0.0,
+        ),
+        (
+            "no effect on the lag",
+            "ALAG = TVLAG",
+            "[scaling]\n  obs_scale = exp(ETA_X)\n",
+            true,
+            0.0,
+        ),
+    ];
+    for (what, lag, scale, stepped, rate) in cases {
+        let model = of(lag, scale);
+        let mut subject = one_subject(&[0.5, 1.5, 4.0], &[1.0, 3.0, 2.0]);
+        subject.doses = vec![DoseEvent::new(0.0, 100.0, 1, rate, false, 0.0)];
+        let population = Population {
+            subjects: vec![subject],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let params = model.default_params.clone();
+        let packs_log = [true; 3];
+        let mut x: Vec<f64> = params.theta.iter().map(|v| v.ln()).collect();
+        let (lower, upper) = ([-10.0; 3], [10.0; 3]);
+        let step = ShiftStep {
+            model: &model,
+            population: &population,
+            schedules: &[None],
+            params: &params,
+            classes: None,
+            cols: &vec![1],
+            packs_log: &packs_log,
+            lower: &lower,
+            upper: &upper,
+            gamma: 1.0,
+        };
+        let mut at = at_modes(&[vec![0.0; 2]]);
+        let mut at: Vec<Option<&mut Posterior>> = at.iter_mut().map(Some).collect();
+        let (before, mut etas, mut damping) = (x.clone(), vec![vec![0.1, 0.1]], 0.0);
+        let moved = step.run(&mut x, &mut etas, &mut at, &mut [None], &mut damping);
+        if stepped {
+            assert!(moved.is_ok() && x != before, "{what}: {moved:?}");
+        } else {
+            assert_eq!(moved, Err(NoStep::NoResponse), "{what}");
+            assert!(x == before && etas[0] == [0.1, 0.1], "{what}");
+        }
+    }
+}

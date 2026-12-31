@@ -1969,6 +1969,18 @@ fn a_nested_density_is_fitted_on_its_own_levels_draws() {
     }
 }
 
+/// A step on the arms' κ makes each arm's block of the draw one the likelihood jumps in, and
+/// leaves the studies'.
+#[test]
+fn a_step_on_a_level_is_a_jump_in_each_of_its_blocks() {
+    use crate::estimation::saem_newton::jumping_axes;
+    let step = "exp(K_ST + K_ARM) * (if (K_ARM > 0.1) 1.2 else 1.0)";
+    let (model, pop) = nested_population_of(&NESTED_MODEL.replace("exp(K_ST + K_ARM)", step));
+    assert_eq!(jumping_axes(&model, &pop.subjects[1]), [false, false, true, true, true]);
+    let (model, pop) = nested_population();
+    assert!(jumping_axes(&model, &pop.subjects[1]).is_empty());
+}
+
 /// [`NESTED_MODEL`] made linear in its random effects with additive error, so that FOCEI's
 /// marginal is exact, and data of 20 subjects drawn from it.
 fn nested_additive() -> (CompiledModel, Population) {
