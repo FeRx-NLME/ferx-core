@@ -325,25 +325,45 @@ fn eval_defensive_alpha(options: &FitOptions) -> f64 {
     }
 }
 
-/// What a pilot pass keeps of its draws: the ESS fraction and the weighted moments.
+/// What a pilot pass keeps of its draws: the ESS fraction, the weighted moments, and the point
+/// of highest posterior density among the draws and the centre they were drawn around.
 struct PilotMoments {
     ess_fraction: f64,
     mean: Vec<f64>,
     second_moment: DMatrix<f64>,
+    best: Vec<f64>,
 }
 
 /// One pilot pass: [`subject_is_draws_with`] at unit scale, without the per-draw `Vec`s it
 /// retains for the M-step (the draws are stored flat), so the same draws and weights, and the
-/// same moments bit for bit. A pass with no usable proposal reports ESS 0.
+/// same moments bit for bit. A pass with no usable proposal reports ESS 0 and its centre.
 #[allow(clippy::too_many_arguments)]
 fn subject_pilot_moments(
     obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, mixture: Option<&DefensiveMixture>,
 ) -> PilotMoments {
+    // `−log p(y|b)p(b)` up to a constant, the lowest value seen and where.
+    let nlp = |b: &[f64], nll: f64| {
+        let quad: f64 =
+            (0..d).map(|i| b[i] * (0..d).map(|j| omega_inv[(i, j)] * b[j]).sum::<f64>()).sum();
+        nll + 0.5 * quad
+    };
+    let at_center = nlp(eta_hat.as_slice(), obs_nll(eta_hat.as_slice(), scratch));
+    let best = std::cell::RefCell::new((at_center, eta_hat.as_slice().to_vec()));
+    let watched = |b: &[f64], sc: &mut EventPkParams| {
+        let nll = obs_nll(b, sc);
+        let v = nlp(b, nll);
+        let mut best = best.borrow_mut();
+        if v < best.0 || best.0.is_nan() {
+            best.0 = v;
+            best.1.copy_from_slice(b);
+        }
+        nll
+    };
     let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
-    let Some(log_w) = is_log_weights(
-        obs_nll,
+    let log_w = is_log_weights(
+        &watched,
         eta_hat,
         h,
         omega_inv,
@@ -357,17 +377,20 @@ fn subject_pilot_moments(
         false,
         mixture,
         Some(&mut flat),
-    ) else {
+    );
+    let best = best.into_inner().1;
+    let Some(log_w) = log_w else {
         return PilotMoments {
             ess_fraction: 0.0,
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
+            best,
         };
     };
     let (_, weights) = logsumexp_with_normalised(&log_w);
     let ess_fraction = ess_from_weights(&weights) / (k_samples as f64);
     let (mean, second_moment) = weighted_moments(&weights, &flat, d);
-    PilotMoments { ess_fraction, mean, second_moment }
+    PilotMoments { ess_fraction, mean, second_moment, best }
 }
 
 /// The proposal centre and precision a pilot's weighted moments give, or `None`
@@ -390,9 +413,16 @@ fn proposal_from_moments(draws: &PilotMoments, k: usize) -> Option<(DVector<f64>
 /// Move one subject's proposal onto its posterior: each of `passes` pilot passes
 /// draws `k_samples` from the current proposal and re-centres it on their
 /// weighted mean and covariance, as IMP does across iterations and NONMEM
-/// `EONLY=1` across `NITER` (#2653). A pass whose moments are unusable
-/// ([`proposal_from_moments`]) ends the adaptation at the last good proposal, so
-/// a subject no pilot can improve keeps the one it came in with.
+/// `EONLY=1` across `NITER` (#2653).
+///
+/// A pass whose moments are unusable ([`proposal_from_moments`]) has mostly missed the
+/// posterior: the centre it was given is a lower mode, as where the likelihood jumps in a lag
+/// time and the inner search ended on the wrong side. It moves the centre to its draw of
+/// highest posterior density, or leaves it where no draw is higher, keeps the covariance, and
+/// the next pass goes on from there.
+///
+/// The pilots only choose the proposal. The marginal is read from draws of a stream of their
+/// own ([`pilot_seed`]), independent of the choice, so its estimate stays unbiased.
 ///
 /// The covariance is used as the Student-t *scale*, a little wider than the
 /// posterior, which suits a proposal. It is not capped at Ω as in the MCEM
@@ -425,7 +455,7 @@ fn adapt_proposal(
         );
         match proposal_from_moments(&draws, k_samples) {
             Some((m, p)) => (center, h) = (m, p),
-            None => break,
+            None => center = DVector::from_vec(draws.best),
         }
     }
     (center, h)
@@ -478,14 +508,16 @@ pub(crate) fn marginal_reliability_warning(r: &ImportanceSamplingResult) -> Opti
         return None;
     }
     let fix = if r.adapt_passes == 0 {
-        "Set `imp_adapt_passes` above 0 or raise `imp_samples`."
+        "Set `imp_adapt_passes` above 0, so that pilot passes look for it, or raise `imp_samples`."
     } else {
-        "Raise `imp_samples`."
+        "Raise `imp_samples`, so that the pilot passes find it, and compare two values of \
+         `imp_seed`."
     };
     Some(format!(
         "IMP: the marginal −2 log L is unreliable: the worst subject has {worst:.1} effective \
          draws of K = {}. With so few, the marginal tends to read high and its MC SE \
-         understates the error. {fix}",
+         understates the error. The likely cause is a mode of the posterior that the proposal \
+         misses, as with two modes or where the likelihood jumps in a lag time. {fix}",
         r.n_samples
     ))
 }
@@ -4639,14 +4671,55 @@ mod tests {
 
     /// A likelihood far sharper than anything the pilot can land on leaves one
     /// draw holding the weight, whose covariance is not positive-definite. The
-    /// input must survive whole. The ESS floor is pinned separately, by
-    /// `proposal_from_moments_needs_enough_effective_draws`: this fixture stops
-    /// at the Cholesky with or without it.
+    /// centre moves to the closest draw and the precision survives. 600 draws of
+    /// a density of about 0.35 there leave a gap of about 0.005.
     #[test]
-    fn adapt_proposal_keeps_the_proposal_when_one_draw_holds_the_weight() {
+    fn adapt_proposal_moves_to_the_best_draw_when_one_holds_the_weight() {
         let nll = normal_nll(0.3, 1e-7);
         let (center, h) = adapt_1d(&nll, 0.0, 1.0, 200, 3, None);
-        assert_eq!((center[0], h[(0, 0)]), (0.0, 1.0));
+        assert!((center[0] - 0.3).abs() < 0.03, "centre {}", center[0]);
+        assert_eq!(h[(0, 0)], 1.0);
+        // No draw is higher than a centre on the mode itself: it stays.
+        let (center, h) = adapt_1d(&nll, 0.3, 1.0, 200, 3, None);
+        assert_eq!((center[0], h[(0, 0)]), (0.3, 1.0));
+    }
+
+    /// Where every pass has usable moments the proposal is the one of the moments
+    /// alone, bit for bit: the best draw is not read.
+    #[test]
+    fn adapt_proposal_on_an_easy_subject_follows_the_moments_alone() {
+        let nll = normal_nll(2.0, 0.5);
+        let mix = DefensiveMixture::new(&scalar(1.0), 1, IS_EVAL_DEFENSIVE_ALPHA);
+        let (mut center, mut h) = (DVector::from_element(1, 1.5), scalar(5.0));
+        for pass in 0..3 {
+            let (k, seed) = (500, pilot_seed(17, pass));
+            let sc = &mut EventPkParams::default();
+            let d = subject_is_draws_with(
+                &nll,
+                &center,
+                &h,
+                &scalar(1.0),
+                0.0,
+                1,
+                k,
+                5.0,
+                seed,
+                sc,
+                1.0,
+                false,
+                mix.as_ref(),
+            );
+            let moments = PilotMoments {
+                ess_fraction: d.ess_fraction,
+                mean: d.mean,
+                second_moment: d.second_moment,
+                best: Vec::new(),
+            };
+            (center, h) = proposal_from_moments(&moments, k).expect("usable moments");
+        }
+        let got = adapt_1d(&nll, 1.5, 5.0, 500, 3, mix.as_ref());
+        assert_eq!(got.0[0].to_bits(), center[0].to_bits());
+        assert_eq!(got.1[(0, 0)].to_bits(), h[(0, 0)].to_bits());
     }
 
     #[test]
@@ -4673,7 +4746,12 @@ mod tests {
     }
 
     fn pilot(ess_fraction: f64, mean: f64, second_moment: f64) -> PilotMoments {
-        PilotMoments { ess_fraction, mean: vec![mean], second_moment: scalar(second_moment) }
+        PilotMoments {
+            ess_fraction,
+            mean: vec![mean],
+            second_moment: scalar(second_moment),
+            best: vec![mean],
+        }
     }
 
     #[test]
@@ -4788,6 +4866,7 @@ mod tests {
         assert!(msg.contains("has 3.5 effective draws of K = 1000"), "{msg}");
         assert!(msg.contains("tends to read high"), "{msg}");
         assert!(msg.contains("MC SE understates the error"), "{msg}");
+        assert!(msg.contains("a mode of the posterior that the proposal misses"), "{msg}");
     }
 
     /// The advice is the one sentence that depends on the input, so assert the
@@ -4796,12 +4875,13 @@ mod tests {
     #[test]
     fn reliability_warning_advice_follows_the_adaptation_state() {
         let adapted = marginal_reliability_warning(&is_result(0.001, 1000, 5)).unwrap();
-        assert!(adapted.contains("Raise `imp_samples`."), "{adapted}");
+        assert!(adapted.contains("Raise `imp_samples`, so that the pilot passes"), "{adapted}");
         assert!(!adapted.contains("imp_adapt_passes"), "{adapted}");
 
         let single = marginal_reliability_warning(&is_result(0.001, 1000, 0)).unwrap();
         assert!(
-            single.contains("Set `imp_adapt_passes` above 0 or raise `imp_samples`."),
+            single.contains("Set `imp_adapt_passes` above 0")
+                && single.contains("or raise `imp_samples`."),
             "{single}"
         );
     }
