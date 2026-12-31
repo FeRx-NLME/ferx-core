@@ -89,6 +89,10 @@ objective — same analytic gradient, same covariance step, same code — into a
 Gauss–Hermite quadrature. Prefer `n_agq = 1` when you want a
 NONMEM-`LAPLACIAN`-comparable fit or a baseline to raise `n_agq` from.
 
+Laplace and quadrature at any `n_agq` assume a likelihood that is smooth in the random effects.
+A random effect on the lag time of a bolus, or in a condition, breaks that:
+see [A likelihood that jumps](foce.qmd#likelihood-not-smooth).
+
 It is the cheapest quadrature configuration — one node, no grid. It still costs more
 per iteration than FOCEI, which needs no second derivatives of the prediction: on
 warfarin it takes fewer objective evaluations than FOCEI (27 against 30) but about 1.5× its

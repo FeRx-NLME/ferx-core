@@ -6,7 +6,11 @@ use super::model_parser::{
     analytic_readout_state_names, every_block_body, strip_newlines_in_groups, tokenize,
     ExtractedBlocks, Token, OUTSIDE_READER_BLOCKS,
 };
-use crate::types::{CompiledModel, DoseAttr, RateMode, Subject, PK_IDX_LAGTIME};
+use crate::pk::absorption::{InputRateForcing, InputRateKind};
+use crate::types::{
+    CompiledModel, DoseAttr, DoseEvent, EtaParamType, PkModel, RateMode, Subject, PK_IDX_F,
+    PK_IDX_LAGTIME,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The model's part of [`CompiledModel::jump_axes`]: one flag per η, then one per κ.
@@ -16,6 +20,36 @@ pub struct JumpSources {
     lags: Vec<bool>,
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
     clock: bool,
+    /// For [`CompiledModel::not_smooth`], which claims a jump only where it was traced: the
+    /// effects followed to a condition, and to each time of a dose. The clock is not among them:
+    /// a lag moves it in `[odes]` alone, where a restart only bends the state.
+    traced_conditions: Vec<bool>,
+    traced_times: Vec<TracedTime>,
+}
+
+/// A parameter that sets when a dose into `cmt` (1-based) starts or ends.
+#[derive(Debug, Clone)]
+struct TracedTime {
+    name: String,
+    attr: DoseAttr,
+    cmt: usize,
+    /// An argument of `first_order(...)` or `zero_order(...)`, which every dose there reads.
+    input: bool,
+    effects: Vec<bool>,
+}
+
+/// Why a likelihood is not smooth in a random effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSmooth {
+    /// It jumps; otherwise its slope does.
+    pub jumps: bool,
+    /// The random effects that move the place.
+    pub effects: Vec<String>,
+    /// The lag time, or the modeled duration or rate of an infusion, that they are on; `None`
+    /// for a condition or a rounding.
+    pub parameter: Option<(String, DoseAttr)>,
+    /// It is not the only place.
+    pub others: bool,
 }
 
 /// Where the likelihood can jump in the operand that follows. `min`, `max` and `abs` only bend.
@@ -70,11 +104,39 @@ fn switch_names(statement: &[Token], switches: &mut HashSet<String>) -> Option<(
     Some(())
 }
 
+/// Whether the rate of `f` steps up from zero, which bends the state; a transit or an inverse
+/// Gaussian input rises smoothly, and a Weibull one by its shape.
+fn starts_at_once(f: &InputRateForcing) -> bool {
+    matches!(f.kind, InputRateKind::FirstOrder | InputRateKind::ZeroOrder)
+}
+
+/// Whether the one step of `statement` asks `P > 0` of a log-normal `P`: `exp(η)` cannot change
+/// its sign.
+fn keeps_its_sign(statement: &[Token], model: &CompiledModel) -> bool {
+    let log_normal = |p: &String| {
+        let mut own =
+            model.eta_param_info.iter().filter(|e| e.individual_param_name == *p).peekable();
+        own.peek().is_some() && own.all(|e| e.param_type == EtaParamType::LogNormal)
+    };
+    let steps = statement.iter().filter(
+        |t| matches!(t, Token::Ident(n) if STEPS.iter().any(|s| n.eq_ignore_ascii_case(s))),
+    );
+    steps.count() == 1
+        && statement.windows(5).any(|w| {
+            matches!(w, [Token::LParen, Token::Ident(p), Token::Gt | Token::Ge, Token::Number(z), Token::RParen]
+                if *z == 0.0 && log_normal(p))
+        })
+}
+
 /// The model's sources of jumps, from the blocks it was compiled from; `None` says "all".
 pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Option<JumpSources> {
     // Per assigned name, what its lines read; and what the steps read.
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut switches = HashSet::new();
+    // For what is claimed rather than feared: per statement, what it assigns and what its steps
+    // read; and the names a prediction or the likelihood reads.
+    let mut compared: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
+    let mut used: Vec<String> = Vec::new();
     let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
@@ -97,7 +159,21 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
-            switch_names(statement, &mut switches)?;
+            let mut own = HashSet::new();
+            switch_names(statement, &mut own)?;
+            switches.extend(own.iter().cloned());
+            let mut assigned = HashSet::new();
+            if ty == "individual_parameters" {
+                let at = statement.iter().position(|t| *t == Token::Eq).unwrap_or(0);
+                assigned.extend(read_names(&statement[..at]));
+            } else {
+                used.extend(read_names(statement));
+            }
+            // In a right-hand side the clock passes the place: the state only bends.
+            let clocked = ty == "odes" && own.iter().any(|n| n == "TIME" || n == "T");
+            if !clocked && !keeps_its_sign(statement, model) {
+                compared.push((assigned, own));
+            }
             if let Some(at) = statement.iter().position(|t| *t == Token::Eq) {
                 let value: Vec<String> = read_names(&statement[at + 1..]).collect();
                 for name in read_names(&statement[..at]) {
@@ -126,11 +202,11 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         // The time since a dose moves with its lag.
         .filter(|n| n != "TAD" && n != "TAFD")
         .collect();
-    // The effects a set of names depends on: all of them once one is a state or unknown.
-    let effects_of = |from: &HashSet<String>| -> Vec<bool> {
+    // The effects a set of names is followed to, and whether every name was: a state is not.
+    let traced = |from: &HashSet<String>| -> (Vec<bool>, bool) {
         let mut out = vec![false; effects.len()];
         let mut todo: Vec<&String> = from.iter().collect();
-        let mut seen = HashSet::new();
+        let (mut seen, mut whole) = (HashSet::new(), true);
         while let Some(name) = todo.pop() {
             if !seen.insert(name) {
                 continue;
@@ -140,17 +216,72 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             } else if let Some(read) = reads.get(name).filter(|_| !states.contains(name)) {
                 todo.extend(read);
             } else if !data.contains(name) {
-                return vec![true; effects.len()];
+                whole = false;
             }
         }
-        out
+        (out, whole)
+    };
+    // All of them once one is a state or unknown.
+    let effects_of = |from: &HashSet<String>| match traced(from) {
+        (out, true) => out,
+        _ => vec![true; effects.len()],
     };
     let lags = model.indiv_param_names.iter().enumerate().filter(|(i, p)| {
         matches!(DoseAttr::from_indexed_name(p), Some((DoseAttr::Lag, _)))
             || model.pk_indices.get(*i) == Some(&PK_IDX_LAGTIME)
     });
-    let lags = lags.map(|(_, p)| p.to_ascii_uppercase()).collect();
-    Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags), clock })
+    let lags: Vec<&String> = lags.map(|(_, p)| p).collect();
+    let time = |name: &String, attr, cmt, input| {
+        let effects = traced(&HashSet::from([name.to_ascii_uppercase()])).0;
+        TracedTime { name: name.clone(), attr, cmt, input, effects }
+    };
+    let mut traced_times: Vec<TracedTime> = (model.indiv_param_names.iter())
+        .filter_map(|p| match DoseAttr::from_indexed_name(p) {
+            Some((DoseAttr::F, _)) => None,
+            Some((attr, cmt)) => Some(time(p, attr, cmt, false)),
+            None => lags.contains(&p).then(|| time(p, DoseAttr::Lag, 1, false)),
+        })
+        .collect();
+    let slot = |i: usize| model.pk_indices.get(i).copied().unwrap_or(i);
+    for f in model.ode_spec.iter().flat_map(|o| &o.input_rate).filter(|f| starts_at_once(f)) {
+        let window = f.arg_slots.first().filter(|_| f.kind == InputRateKind::ZeroOrder);
+        for (at, attr) in [(f.lag_slot.as_ref(), DoseAttr::Lag), (window, DoseAttr::Duration)] {
+            let named =
+                model.indiv_param_names.iter().enumerate().find(|(i, _)| at == Some(&slot(*i)));
+            traced_times.extend(named.map(|(_, p)| time(p, attr, f.cmt + 1, true)));
+        }
+    }
+    // A dose reads its lag, bioavailability, duration and rate by their names.
+    used.extend(
+        (model.indiv_param_names.iter().enumerate())
+            .filter(|(i, p)| {
+                DoseAttr::from_indexed_name(p).is_some()
+                    || [PK_IDX_LAGTIME, PK_IDX_F].contains(&slot(*i))
+            })
+            .map(|(_, p)| p.to_ascii_uppercase()),
+    );
+    let mut live = HashSet::new();
+    while let Some(name) = used.pop() {
+        if live.insert(name.clone()) {
+            used.extend(reads.get(&name).into_iter().flatten().cloned());
+        }
+    }
+    let lags: HashSet<String> = lags.iter().map(|p| p.to_ascii_uppercase()).collect();
+    Some(JumpSources {
+        conditions: effects_of(&switches),
+        lags: effects_of(&lags),
+        clock,
+        // A statement that compares a state as well bends in `[odes]`, and is left out.
+        traced_conditions: (compared.iter())
+            .filter(|(to, _)| to.is_empty() || !to.is_disjoint(&live))
+            .map(|(_, own)| traced(own))
+            .filter(|t| t.1)
+            .fold(vec![false; effects.len()], |mut all, (own, _)| {
+                all.iter_mut().zip(own).for_each(|(a, o)| *a |= o);
+                all
+            }),
+        traced_times,
+    })
 }
 
 impl CompiledModel {
@@ -175,5 +306,73 @@ impl CompiledModel {
         };
         let kappas = (0..occasions).flat_map(|_| n_eta..n_eta + n_kappa);
         (0..n_eta).chain(kappas).map(flag).collect()
+    }
+
+    /// Where the likelihood of `subjects` is known not to be smooth in a random effect: a jump
+    /// before a kink. Unlike [`Self::jump_axes`] it stays silent about what it could not follow,
+    /// such as a condition on a state.
+    pub fn not_smooth(&self, subjects: &[Subject]) -> Option<NotSmooth> {
+        let sources = self.jump_sources.as_ref()?;
+        let names = |on: &[bool]| -> Vec<String> {
+            let all = self.eta_names.iter().chain(&self.kappa_names).zip(on);
+            all.filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect()
+        };
+        let time = |jumps: bool| {
+            let mut times = sources.traced_times.iter().filter(|t| t.effects.contains(&true));
+            let t = times.find(|t| {
+                let mut doses = subjects.iter().flat_map(|s| &s.doses);
+                doses.any(|d| {
+                    d.cmt_1based() == t.cmt
+                        && match t.attr {
+                            _ if t.input => !jumps,
+                            DoseAttr::Duration => {
+                                !jumps && d.rate_mode == RateMode::ModeledDuration
+                            }
+                            DoseAttr::Rate => !jumps && d.rate_mode == RateMode::ModeledRate,
+                            _ if jumps => self.bolus_is_read(d),
+                            _ => {
+                                let mut into = self.forcings(d).peekable();
+                                into.peek().is_none() || into.any(starts_at_once)
+                            }
+                        }
+                })
+            })?;
+            let parameter = Some((t.name.clone(), t.attr));
+            Some(NotSmooth { jumps, effects: names(&t.effects), parameter, others: false })
+        };
+        let effects = names(&sources.traced_conditions);
+        let switched = (!effects.is_empty()).then_some(NotSmooth {
+            jumps: true,
+            effects,
+            parameter: None,
+            others: false,
+        });
+        let mut all = [time(true), switched, time(false)].into_iter().flatten();
+        let first = all.next()?;
+        Some(NotSmooth { others: all.any(|o| o.parameter != first.parameter), ..first })
+    }
+
+    /// The built-in input rates that `d` feeds.
+    fn forcings(&self, d: &DoseEvent) -> impl Iterator<Item = &InputRateForcing> {
+        let k = d.cmt_1based() - 1;
+        self.ode_spec.iter().flat_map(|o| &o.input_rate).filter(move |f| f.cmt == k)
+    }
+
+    /// Whether `d` is a bolus into a compartment that some observation reads: the prediction
+    /// jumps when it arrives.
+    fn bolus_is_read(&self, d: &DoseEvent) -> bool {
+        let k = d.cmt_1based() - 1;
+        let bolus = d.rate <= 0.0 && matches!(d.rate_mode, RateMode::Fixed);
+        bolus
+            && self.forcings(d).next().is_none()
+            && match (&self.ode_spec, &self.analytic_readout) {
+                (Some(ode), _) => ode.readout.reads_state(ode.readout_program.as_ref(), k),
+                (None, Some(r)) => r.readout.reads_state(r.program.as_ref(), k),
+                (None, None) => match self.pk_model {
+                    PkModel::OneCptIv | PkModel::TwoCptIv | PkModel::ThreeCptIv => k == 0,
+                    PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral => k == 1,
+                    _ => false,
+                },
+            }
     }
 }

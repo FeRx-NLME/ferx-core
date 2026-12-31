@@ -2183,6 +2183,11 @@ fn fit_inner(
     {
         accumulated_warnings.push(d.message);
     }
+    if let Some(d) =
+        crate::api::validation::check_smooth_likelihood(model, all_records_read, options)
+    {
+        accumulated_warnings.push(d.message);
+    }
     // Warning-severity *option* diagnostics (e.g. W_GN_NO_RANDOM_EFFECTS, #1006):
     // the findings worth saying but not worth refusing, since an option *combination*
     // may well have been chosen deliberately. `first_error` above consumes only
