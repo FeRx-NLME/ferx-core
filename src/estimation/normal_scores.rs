@@ -7,7 +7,7 @@
 //! stage's own objective ([`scored`]) goes back to the twin.
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::sir::SirResult;
-use crate::types::{CompiledModel, EstimationMethod, FitOptions, ModelParameters};
+use crate::types::{CompiledModel, EstimationMethod, FitOptions, ModelParameters, ViFinalOfv};
 use ferx_model::stats::normal_scores::NormalScores;
 use nalgebra::{DMatrix, DVector};
 
@@ -16,20 +16,27 @@ pub(crate) fn of_stage<'m>(
     model: &'m CompiledModel, params: &ModelParameters, method: EstimationMethod,
     options: &FitOptions,
 ) -> Option<&'m NormalScores> {
-    let reads_curvature = match method {
-        EstimationMethod::FoceI => true,
+    let kink = || crate::stats::eta_density::kink_kind(model, params).is_some();
+    let needed = match method {
+        EstimationMethod::FoceI => kink(),
         // A quadrature evaluation integrates the prior as it is.
-        EstimationMethod::Laplace => !(options.agq_eval_only && options.n_agq > 1),
+        EstimationMethod::Laplace => !(options.agq_eval_only && options.n_agq > 1) && kink(),
+        // VI's Gaussian guide draws outside a bounded support.
+        EstimationMethod::Vi => {
+            crate::stats::eta_density::bounded_latent(model)
+                || (options.vi_final_ofv == ViFinalOfv::Laplace && kink())
+        }
         _ => false,
     };
-    crate::stats::eta_density::kink_kind(model, params).filter(|_| reads_curvature)?;
+    needed.then_some(())?;
     model.normal_scores.as_ref()?.as_ref().ok().map(|s| &**s)
 }
 
 /// The twin's `result` as the model's; `like` holds what no fit moves.
 pub(crate) fn lift(
-    scores: &NormalScores, result: OuterResult, like: &ModelParameters,
+    scores: &NormalScores, mut result: OuterResult, like: &ModelParameters,
 ) -> OuterResult {
+    let vi = result.vi.take();
     let theta = &result.params.theta;
     let class = |i: usize| result.mixture_posteriors.as_ref().map_or(1, |m| m.mixest[i] + 1);
     let (mut eta_hats, mut h_matrices) = (Vec::new(), Vec::new());
@@ -46,6 +53,23 @@ pub(crate) fn lift(
         .iter()
         .map(|ks| ks.iter().map(|z| scores.lift_eta(theta, z, true, 1).0).collect())
         .collect();
+    // VI's guide on the model's scale: the delta method at its mean.
+    let vi = vi.map(|mut vi| {
+        for (i, (mean, cov)) in vi.eta_means.iter_mut().zip(&mut vi.eta_covs).enumerate() {
+            let z = DVector::from_column_slice(mean);
+            let (eta, j) = scores.lift_eta(theta, &z, false, class(i));
+            let c = &j * DMatrix::from_fn(z.len(), z.len(), |a, b| cov[a][b]) * j.transpose();
+            mean.copy_from_slice(eta.as_slice());
+            cov.iter_mut()
+                .enumerate()
+                .for_each(|(a, r)| r.iter_mut().enumerate().for_each(|(b, v)| *v = c[(a, b)]));
+        }
+        for k in vi.kappa_means.iter_mut().flatten() {
+            let z = DVector::from_column_slice(k);
+            k.copy_from_slice(scores.lift_eta(theta, &z, true, 1).0.as_slice());
+        }
+        vi
+    });
     let jac = scores.packed_jacobian(&result.params, like);
     let cov = |c: &Option<DMatrix<f64>>| c.as_ref().map(|c| &jac * c * jac.transpose());
     let params = scores.lift(&result.params, like);
@@ -53,6 +77,7 @@ pub(crate) fn lift(
         eta_hats,
         h_matrices,
         kappas,
+        vi,
         covariance_matrix: cov(&result.covariance_matrix),
         sir_fallback_proposal: cov(&result.sir_fallback_proposal),
         final_gradient: result.final_gradient.as_ref().map(|g| lift_gradient(&jac, g)),

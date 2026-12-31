@@ -2881,7 +2881,7 @@ fn fit_inner(
                     .map_err(EngineError::uncoded)?
             }
             EstimationMethod::Vi => {
-                crate::estimation::vi::run_vi(model, population, &stage_params, &stage_opts)
+                crate::estimation::vi::run_vi(run_model, population, run_params, &stage_opts)
                     .map_err(EngineError::uncoded)?
             }
             // #1065: a `profile`d block takes its own outer loop over the structural

@@ -1707,6 +1707,35 @@ pub fn edge_kind(model: &crate::types::CompiledModel) -> Option<(DensityKind, St
     })
 }
 
+/// Whether an ETA or κ follows a kind whose latent scale has an end. A truncation is drawn
+/// through its own bounded map, so it does not count.
+pub fn bounded_latent(model: &crate::types::CompiledModel) -> bool {
+    use DensityKind::*;
+    model.eta_densities.iter().chain(&model.kappa_densities).filter(|d| d.trunc.is_none()).any(
+        |d| {
+            let kinds: &[DensityKind] =
+                if d.margins.is_empty() { std::slice::from_ref(&d.kind) } else { &d.margins };
+            kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    Uniform
+                        | Arcsine
+                        | Biweight
+                        | Triweight
+                        | Epanechnikov
+                        | Cosine
+                        | Semicircle
+                        | SymTriangular
+                        | LogUniform
+                        | Pareto
+                        | GeneralizedPareto
+                        | GeneralizedExtremeValue
+                )
+            })
+        },
+    )
+}
+
 /// Which summary of its individual parameter each typical-value θ is (#2669), from the
 /// model's mu-references and its density groups' log anchors:
 ///
@@ -1803,6 +1832,17 @@ pub fn fit_refusal(
     // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
     // FOCEI and Laplace run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
+    // VI's Gaussian guide draws outside a bounded support; it runs on the twin.
+    if options.method_chain().contains(&M::Vi)
+        && bounded_latent(model)
+        && !matches!(model.normal_scores, Some(Ok(_)))
+    {
+        return Some(
+            "`method = vi` reads a bounded `density` random effect as a function of a standard \
+             normal score, which this model does not admit. Fit it with `method = saem`"
+                .to_string(),
+        );
+    }
     if let Some((k, eta)) = kink_kind(model, params) {
         let no_twin = match &model.normal_scores {
             Some(Ok(_)) => None,
@@ -1811,7 +1851,7 @@ pub fn fit_refusal(
         };
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
-                M::FoceI | M::Laplace if no_twin.is_none() => return None,
+                M::FoceI | M::Laplace | M::Vi if no_twin.is_none() => return None,
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its
                 // Hessian only places the nodes); Laplace at one node is the curvature.
                 M::Laplace if options.agq_eval_only && options.n_agq > 1 => return None,

@@ -2,7 +2,7 @@
 
 use ferx_core::api::read_population_for;
 use ferx_core::parser::model_parser::parse_full_model;
-use ferx_core::types::{EstimationMethod, FitOptions};
+use ferx_core::types::{EstimationMethod, FitOptions, ViFinalOfv};
 
 const MODEL: &str =
     "[parameters]\n  theta TVCL(0.15, 0.001, 10.0)\n  theta TVV(8.0, 0.1, 500.0)\n  \
@@ -57,5 +57,41 @@ fn a_bounded_effect_runs_under_focei_and_in_a_chain() {
             found.push(r.ofv);
         }
         assert!((found[0] - found[2]).abs() < 1e-2, "{kind}: {found:?}");
+    }
+}
+
+/// VI's Gaussian guide runs on the scores too (#1716): without the twin it draws outside the
+/// support, where the objective is not finite. The reported guide is on the effect's scale.
+#[test]
+fn a_bounded_effect_runs_under_vi() {
+    for (kind, reach) in [("uniform", 3.0_f64), ("epanechnikov", 5.0)] {
+        let parsed = parse_full_model(&MODEL.replace("KIND", kind)).expect("parses");
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            "data/warfarin.csv",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect("reads");
+        let options = FitOptions {
+            method: EstimationMethod::Vi,
+            methods: vec![EstimationMethod::Vi],
+            vi_iters: 400,
+            vi_final_ofv: ViFinalOfv::Laplace,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let r = ferx_core::fit(&parsed.model, &pop, &parsed.model.default_params, &options)
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let half = (r.omega[(0, 0)] * reach).sqrt();
+        let vi = r.vi.as_ref().expect("a VI result");
+        assert!(r.ofv.is_finite() && vi.neg_two_elbo.is_finite(), "{kind}: {}", r.ofv);
+        for (mean, cov) in vi.eta_means.iter().zip(&vi.eta_covs) {
+            assert!(mean[0].abs() <= half && cov[0][0] >= 0.0, "{kind}: {mean:?} beyond {half}");
+        }
     }
 }
