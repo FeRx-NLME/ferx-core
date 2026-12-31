@@ -4607,14 +4607,6 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         }
     }
 
-    if chain.contains(&EstimationMethod::Saem) {
-        if let Some(why) = crate::estimation::saem::hmc_solver_conflict(options) {
-            diags.push(
-                Diagnostic::error("E_SAEM_HMC_SCORE_SA", why.to_string()).with_block("fit_options"),
-            );
-        }
-    }
-
     // Pure Gauss-Newton at n_eta = 0 (#1006) is start-sensitive rather than invalid: with no inner EBE
     // loop to absorb a poor `sigma` start, the BHHH outer-product Hessian over-estimates curvature far
     // from the optimum and the LM-damped step can collapse (on `one_cpt_iv_pooled` it stops 8940 OFV

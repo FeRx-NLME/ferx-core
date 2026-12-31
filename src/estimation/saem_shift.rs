@@ -15,12 +15,11 @@ use crate::estimation::saem_hmc::{prior_precision, Posterior, Target};
 use crate::estimation::saem_imh::eta_jacobian_and_preds;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
+use crate::sens::focei_kernel::{focei_information, LikCtx, OmegaT, ParT};
 use crate::sens::ode_provider::adjoint::{
     fixed_eta_data_score, fixed_eta_theta_adjoint_cols, joint_jacobian,
 };
-use crate::stats::likelihood::conditional_eta_precision;
-use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Population, Subject};
-use ferx_model::internal::CompiledModelInternal as _;
+use crate::types::{CompiledModel, ModelParameters, Population, Subject};
 use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use std::sync::{Mutex, PoisonError};
@@ -35,20 +34,20 @@ struct Response {
 }
 
 impl Response {
-    /// The predictions' derivatives in `(η, packed κ)` at `eta`. `cols`: the θ being moved;
-    /// `chain[c]`: `dθ/dx` of each. With them the predictions.
+    /// The predictions and their derivatives in `(η, packed κ)` at `eta`, one row each. `cols`:
+    /// the θ being moved; `chain[c]`: `dθ/dx` of each.
     fn rows(
         model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &Vec<usize>,
         chain: &[f64],
-    ) -> Option<(DMatrix<f64>, Vec<f64>)> {
+    ) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
         let (ne, nk, nt) = (eta.len(), cols.len(), theta.len());
         if subject.observations.is_empty() {
             // No prediction rows: event records, whose curvature is exact, or nothing at all.
-            return Some((DMatrix::zeros(0, ne + nk), Vec::new()));
+            return Some((Vec::new(), Vec::new()));
         }
         let w = ne + nk;
         // One forward over η and θ; past its widest kernel one for each.
-        let (mut f, jac) = match joint_jacobian(model, subject, theta, eta, cols) {
+        let (f, jac) = match joint_jacobian(model, subject, theta, eta, cols) {
             Some(x) => x,
             None => {
                 let (h_eta, f, _) = eta_jacobian_and_preds(model, subject, theta, None, eta)?;
@@ -64,51 +63,50 @@ impl Response {
                 (f, jac)
             }
         };
-        // A FREM covariate row predicts `θ + η`.
-        let covariate = |j: usize| {
-            let ft = subject.fremtype.get(j).filter(|&&ft| ft > 0)?;
-            model.frem_config.as_ref()?.fremtype_to_indices.get(ft).copied()
-        };
-        let h = DMatrix::from_fn(f.len(), w, |j, c| {
-            let slope = match (covariate(j), c.checked_sub(ne)) {
-                (Some((_, own)), None) => f64::from(own == c),
-                (Some((own, _)), Some(k)) => f64::from(own == cols[k]),
-                (None, _) => jac[j * w + c],
-            };
-            slope * c.checked_sub(ne).map_or(1.0, |k| chain[k])
-        });
-        for (j, f) in f.iter_mut().enumerate() {
-            if let Some((t, e)) = covariate(j) {
-                *f = theta[t] + eta[e];
-            }
-        }
-        Some((h, f))
+        let g = (0..f.len())
+            .map(|j| {
+                (0..w)
+                    .map(|c| jac[j * w + c] * c.checked_sub(ne).map_or(1.0, |k| chain[k]))
+                    .collect()
+            })
+            .collect();
+        Some((f, g))
     }
 
     fn at(
         model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
         cols: &Vec<usize>, chain: &[f64],
     ) -> Option<Self> {
-        let (h, f) = Self::rows(model, subject, &params.theta, eta, cols, chain)?;
+        let (f, g) = Self::rows(model, subject, &params.theta, eta, cols, chain)?;
         let (ne, nk) = (eta.len(), cols.len());
-        // One curvature over (η, κ): κ has no prior, so its block of Ω⁻¹ is zero.
-        let mut wide: OmegaMatrix = params.omega.clone();
-        wide.inv = DMatrix::zeros(ne + nk, ne + nk);
-        wide.inv.view_mut((0, 0), (ne, ne)).copy_from(&prior_precision(model, params, ne));
+        // FOCEI's expected information over (η, κ), for every residual model, at once: κ has no
+        // prior, so its block of Ω⁻¹ is zero.
+        let mut inv = vec![vec![0.0; ne + nk]; ne + nk];
+        let prior = prior_precision(model, params, ne);
+        for (a, row) in inv.iter_mut().enumerate().take(ne) {
+            for (b, v) in row.iter_mut().enumerate().take(ne) {
+                *v = prior[(a, b)];
+            }
+        }
+        let omega = OmegaT { chol: Vec::new(), inv, log_det: 0.0 };
+        let pv = ParT::of_with_omega(model, subject, params, omega);
         let mut at = eta.to_vec();
         at.resize(ne + nk, 0.0);
-        let mut c = conditional_eta_precision(
-            model,
-            subject,
-            &params.theta,
-            &at,
-            &f,
-            &[],
-            &h,
-            &wide,
-            &params.sigma.values,
-            true,
-        )?;
+        let ctx = LikCtx::new(model, subject, params);
+        let info = focei_information(&ctx, &f, &g, &at, &pv)?;
+        let mut c = DMatrix::from_fn(ne + nk, ne + nk, |a, b| info[a][b]);
+        // A FREM covariate row predicts `θ + η`, which the recorded rows do not hold.
+        for (t, e, s) in (0..f.len()).filter_map(|j| ctx.frem_row(j)) {
+            let Some(k) = cols.iter().position(|&c| c == t) else { continue };
+            let (weight, k) = ((params.sigma.values[s].powi(2)).max(1e-12).recip(), ne + k);
+            let d = chain[k - ne];
+            c[(e, k)] += d * weight;
+            c[(k, e)] += d * weight;
+            c[(k, k)] += d * d * weight;
+        }
+        if !c.iter().all(|v| v.is_finite()) {
+            return None;
+        }
         if !subject.obs_records.is_empty() {
             // The event, binary and Markov records' exact share. The packing's own curvature
             // is left out here as in the Gauss-Newton blocks: it multiplies the total θ-score,
@@ -216,6 +214,42 @@ impl ShiftStep<'_> {
         }
     }
 
+    /// At one chain's draw the objective and its shifted score `∂_κ + Aᵀ∂_z`, both from the
+    /// solve the transition ended on, and whether the chain follows its response `r`. `None`
+    /// without a score in θ.
+    fn score(
+        &self, target: &Target<'_>, z: &[f64], solve: Option<Solve>, r: Option<&Response>,
+        chain: &[f64],
+    ) -> Option<(f64, DVector<f64>, Option<Solve>, bool)> {
+        let (model, cols, theta) = (self.model, self.cols, target.theta);
+        let at = target.nll_gradient(z, solve.filter(|s| !s.d_theta.is_empty()));
+        #[cfg(test)]
+        if crate::estimation::saem_hmc::withheld("no score", &target.subject.id) {
+            return None;
+        }
+        // A θ-dependent magnitude moves the variance beside the predictions, and a subject may
+        // have no gradient: these are scored on their own.
+        let direct = model.has_theta_dependent_ruv_magnitude();
+        let of_theta = match at.as_ref().filter(|_| !direct) {
+            Some(at) => at.solve.d_theta.clone(),
+            None => {
+                let sigma = &self.params.sigma.values;
+                fixed_eta_data_score(model, target.subject, theta, sigma, z)?.1
+            }
+        };
+        let mut s = DVector::from_fn(cols.len(), |c, _| chain[c] * of_theta[cols[c]]);
+        let (nll, gradient, solve) = match at {
+            Some(at) => (at.nll, Some(at.gradient), Some(at.solve)),
+            None => (target.nll(z), None, None),
+        };
+        // Without a gradient the chain keeps its η, `A_i = 0`: in the score, the gain and the
+        // move.
+        let follows = r.zip(gradient).map(|(r, gradient)| {
+            s += r.a.tr_mul(&DVector::from_vec(gradient));
+        });
+        s.iter().all(|v| v.is_finite()).then_some((nll, s, solve, follows.is_some()))
+    }
+
     /// Move `x` (packed θ) and every η with it. `etas` holds the chains
     /// (stacked with their occasion effects under IOV)
     /// one after another, `at` each subject's posterior, whose mode follows its response. A subject
@@ -232,10 +266,6 @@ impl ShiftStep<'_> {
     ) -> Result<Vec<usize>, NoStep> {
         let ns = self.population.subjects.len();
         let (model, params, cols) = (self.model, self.params, self.cols);
-        // Residual errors `conditional_eta_precision` does not score.
-        if model.residual_is_dense() || model.log_transform {
-            return Err(NoStep::NoResponse);
-        }
         let theta = &params.theta;
         let nk = cols.len();
         let chain: Vec<f64> =
@@ -255,37 +285,15 @@ impl ShiftStep<'_> {
             return Err(NoStep::NoResponse);
         }
         let nb = base.len();
-        // At each draw the objective and its shifted score `∂_κ + Aᵀ∂_z`, both from the solve the
-        // transition ended on. A θ-dependent magnitude moves the variance beside the predictions,
-        // and a subject may have no gradient: these are scored on their own.
-        let direct = model.has_theta_dependent_ruv_magnitude();
         let per = crate::par::map(etas.len(), |i| {
             let (this, _class) = self.of(i);
-            let target = this.target(i % ns, theta);
-            let solve = take(i).filter(|s| !s.d_theta.is_empty());
-            let at = target.nll_gradient(&etas[i], solve);
-            #[cfg(test)]
-            if crate::estimation::saem_hmc::withheld("no score", &target.subject.id) {
-                return None;
-            }
-            let of_theta = match at.as_ref().filter(|_| !direct) {
-                Some(at) => at.solve.d_theta.clone(),
-                None => {
-                    let sigma = &this.params.sigma.values;
-                    fixed_eta_data_score(model, target.subject, theta, sigma, &etas[i])?.1
-                }
-            };
-            let mut s = DVector::from_fn(nk, |c, _| chain[c] * of_theta[cols[c]]);
-            let (nll, gradient, solve) = match at {
-                Some(at) => (at.nll, Some(at.gradient), Some(at.solve)),
-                None => (target.nll(&etas[i]), None, None),
-            };
-            // Without a gradient the chain keeps its η, `A_i = 0`: in the score, the gain and
-            // the move.
-            let follows = base[i % nb].as_ref().zip(gradient).map(|(r, gradient)| {
-                s += r.a.tr_mul(&DVector::from_vec(gradient));
-            });
-            s.iter().all(|v| v.is_finite()).then_some((nll, s, solve, follows.is_some()))
+            this.score(
+                &this.target(i % ns, theta),
+                &etas[i],
+                take(i),
+                base[i % nb].as_ref(),
+                &chain,
+            )
         });
         let per = per.into_iter().collect::<Option<Vec<_>>>().ok_or(NoStep::NoScore)?;
         let follows = |i: usize| per[i].3;

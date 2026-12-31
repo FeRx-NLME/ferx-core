@@ -51,7 +51,6 @@
 //! | `W_AUTO_OPTIMIZER_FOLLOWS_GRADIENT` | `gradient = fd` with `optimizer` left at `auto` on a model whose analytic gradient *is* in scope: `auto` follows the gradient, so the one line moved the optimizer too (#1381) |
 //! | `E_IMP_CHAIN`             | `imp` mis-placed in a method chain (repeated / non-terminal) |
 //! | `E_SAEM_NO_RANDOM_EFFECTS`| `method = saem` anywhere in a chain on a model with `n_eta = 0` |
-//! | `E_SAEM_HMC_SCORE_SA` | `saem_kernel = hmc` together with `mstep_solver = score_sa` |
 //! | `E_METHOD_NO_RANDOM_EFFECTS` | `method = imp` / `impmap` / `bayes` anywhere in a chain on a model with `n_eta = 0` |
 //! | `W_GN_NO_RANDOM_EFFECTS`  | `method = gn` as the last estimating stage on a model with `n_eta = 0` (start-sensitive; prefer `gn_hybrid`) |
 //! | `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` | `bloq_method = m3` with the estimates from the FOCEI marginal (`focei`, or `gn`/`gn_hybrid` with interaction) and a residual variance that depends on the prediction; ω² is biased up and the OFV down, use AGQ; also `saem_ofv = focei` (OFV only) (#2647) |

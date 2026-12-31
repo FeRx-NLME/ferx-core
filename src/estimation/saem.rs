@@ -4525,16 +4525,6 @@ pub(crate) fn saem_sampler_summary_for(
     }
 }
 
-/// Why `saem_kernel = hmc` cannot run with these options, or `None`.
-pub(crate) fn hmc_solver_conflict(options: &FitOptions) -> Option<&'static str> {
-    (options.saem_kernel == crate::types::SaemKernel::Hmc
-        && options.saem_mstep_solver == crate::types::SaemMstepSolver::ScoreSa)
-        .then_some(
-            "saem_kernel = hmc moves a theta without a random effect together with the etas; \
-             mstep_solver = score_sa moves it alone, on the averaged score. Use one of the two.",
-        )
-}
-
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -4971,10 +4961,6 @@ pub fn run_saem(
         return Err("SAEM requires at least one random effect (n_eta = 0). \
              Use FOCE/FOCEI for fixed-effects-only models."
             .to_string());
-    }
-    // As for `ferx check` (`E_SAEM_HMC_SCORE_SA`), for callers that bypass it.
-    if let Some(why) = hmc_solver_conflict(options) {
-        return Err(why.to_string());
     }
     let n_kappa = model.n_kappa;
     let k1 = options.saem_n_exploration;
@@ -7121,7 +7107,8 @@ pub fn run_saem(
                           logs: (&mut [f64], &[f64]),
                           pins: (&mut [f64], &mut [f64])| {
             let bounds = (log_theta_lower.as_slice(), log_theta_upper.as_slice());
-            let gamma = if k > k1 { gamma } else { 1.0 };
+            // `mstep_damping`, the numerical M-step's factor (1 while it is off).
+            let gamma = gamma.min(gamma_mstep);
             #[rustfmt::skip]
             mode_response_mstep(
                 model, population, &schedules, init_params, state, mix, extra, hmc, logs,
@@ -7395,6 +7382,19 @@ pub fn run_saem(
                 // channel. The scalar statistic gate has no free numerical θ
                 // or σ dimension left for this solve.
                 if scalar_residual_model.is_none() {
+                    // The θ the joint step has a gain for are its own; it pins them for the
+                    // solver of the rest.
+                    if hmc.on {
+                        joint_move(
+                            &mut state,
+                            saem_mix.as_ref(),
+                            &mut extra_eta_draws,
+                            &mut hmc,
+                            (&mut log_theta, &log_sigma),
+                            (&mut temp_theta_lower, &mut temp_theta_upper),
+                        );
+                        audit(&state, None, &mut hmc, &log_theta);
+                    }
                     if let Some(sa) = score_sa.as_mut() {
                         // #1458: one Newton step on the Robbins-Monro averaged
                         // score and information, in place of blending in the
@@ -7421,17 +7421,6 @@ pub fn run_saem(
                             &schedules,
                         );
                     } else {
-                        if hmc.on {
-                            joint_move(
-                                &mut state,
-                                saem_mix.as_ref(),
-                                &mut extra_eta_draws,
-                                &mut hmc,
-                                (&mut log_theta, &log_sigma),
-                                (&mut temp_theta_lower, &mut temp_theta_upper),
-                            );
-                            audit(&state, None, &mut hmc, &log_theta);
-                        }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,
                             population,
@@ -7590,6 +7579,19 @@ pub fn run_saem(
                 // + sigma. For a mixture, `mstep_classes` guards each subject so
                 // class-switched thetas are estimated per class (#985).
                 if scalar_residual_model.is_none() {
+                    let (mut temp_theta_lower, mut temp_theta_upper) =
+                        (log_theta_lower.clone(), log_theta_upper.clone());
+                    if hmc.on {
+                        joint_move(
+                            &mut state,
+                            saem_mix.as_ref(),
+                            &mut extra_eta_draws,
+                            &mut hmc,
+                            (&mut log_theta, &log_sigma),
+                            (&mut temp_theta_lower, &mut temp_theta_upper),
+                        );
+                        audit(&state, None, &mut hmc, &log_theta);
+                    }
                     if let Some(sa) = score_sa.as_mut() {
                         // #1458, as in the closed-form branch above: the SA
                         // average over score and information replaces the blend
@@ -7602,8 +7604,8 @@ pub fn run_saem(
                             &state.etas,
                             &mut log_theta,
                             &mut log_sigma,
-                            &log_theta_lower,
-                            &log_theta_upper,
+                            &temp_theta_lower,
+                            &temp_theta_upper,
                             &log_sigma_lower,
                             &log_sigma_upper,
                             &theta_packs_log_mask,
@@ -7612,19 +7614,6 @@ pub fn run_saem(
                             &schedules,
                         );
                     } else {
-                        let (mut temp_theta_lower, mut temp_theta_upper) =
-                            (log_theta_lower.clone(), log_theta_upper.clone());
-                        if hmc.on {
-                            joint_move(
-                                &mut state,
-                                saem_mix.as_ref(),
-                                &mut extra_eta_draws,
-                                &mut hmc,
-                                (&mut log_theta, &log_sigma),
-                                (&mut temp_theta_lower, &mut temp_theta_upper),
-                            );
-                            audit(&state, None, &mut hmc, &log_theta);
-                        }
                         let (theta_new, sigma_new) = theta_sigma_mstep_light(
                             model,
                             population,
@@ -8311,13 +8300,6 @@ pub fn run_saem(
         }
         if !hmc.joint || hmc.unscored > 0 {
             warnings.extend(unanchored);
-        } else if options.saem_mstep_damping.is_some() && numerically_estimated_theta {
-            warnings.push(
-                "SAEM: `mstep_damping` damps only sigma under saem_kernel = hmc: a theta without a \
-                 random effect moves together with every eta, in a step of its own that the option \
-                 does not reach."
-                    .to_string(),
-            );
         }
         let count = |f: &dyn Fn(usize) -> bool| (0..n_subjects).filter(|&i| f(i)).count();
         let without = count(&|i| !hmc_subjects[i]);
