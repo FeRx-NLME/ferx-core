@@ -19,10 +19,11 @@ pub struct JumpSources {
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
     clock: bool,
     /// For [`CompiledModel::not_smooth`], which claims a jump only where it was traced: the
-    /// effects that were followed to a condition, and per lag time its name, its compartment
-    /// and the effects followed to it.
+    /// effects followed to a condition, whether that clock is read outside a right-hand side,
+    /// and per lag time, modeled duration or modeled rate its name, compartment and effects.
     traced_conditions: Vec<bool>,
-    traced_lags: Vec<(String, usize, Vec<bool>)>,
+    traced_clock: bool,
+    traced_times: Vec<(String, DoseAttr, usize, Vec<bool>)>,
 }
 
 /// Why a likelihood is not smooth in a random effect.
@@ -32,8 +33,9 @@ pub struct NotSmooth {
     pub jumps: bool,
     /// The random effects that move the place.
     pub effects: Vec<String>,
-    /// The lag time they are on; `None` for a condition or a rounding.
-    pub lag: Option<String>,
+    /// The lag time, or the modeled duration or rate of an infusion, that they are on; `None`
+    /// for a condition or a rounding.
+    pub parameter: Option<(String, DoseAttr)>,
 }
 
 /// Where the likelihood can jump in the operand that follows. `min`, `max` and `abs` only bend.
@@ -95,7 +97,8 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     let mut switches = HashSet::new();
     // Per statement, for what is claimed rather than feared.
     let mut compared: Vec<HashSet<String>> = Vec::new();
-    let mut clock = false;
+    let (mut clock, mut traced_clock) = (false, false);
+    let is_clock = |n: &str| n.eq_ignore_ascii_case("TAD") || n.eq_ignore_ascii_case("TAFD");
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
         let read = ty == "individual_parameters" || OUTSIDE_READER_BLOCKS.contains(&ty);
@@ -110,10 +113,9 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         let text = text.replace("->", " ").replace('~', "=").replace(':', "\n");
         let tokens = tokenize(&text).ok()?;
         let tokens = strip_newlines_in_groups(tokens);
-        clock |= tokens.iter().any(|t| {
-            matches!(t, Token::Ident(n)
-                if n.eq_ignore_ascii_case("TAD") || n.eq_ignore_ascii_case("TAFD"))
-        });
+        let reads_clock = tokens.iter().any(|t| matches!(t, Token::Ident(n) if is_clock(n)));
+        clock |= reads_clock;
+        traced_clock |= reads_clock && ty != "odes";
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
@@ -121,7 +123,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             switch_names(statement, &mut own)?;
             switches.extend(own.iter().cloned());
             // In a right-hand side the clock passes the place: the state only bends.
-            if !(ty == "odes" && (own.contains("TIME") || own.contains("T"))) {
+            if ty != "odes" || !own.iter().any(|n| n == "TIME" || n == "T" || is_clock(n)) {
                 compared.push(own);
             }
             if let Some(at) = statement.iter().position(|t| *t == Token::Eq) {
@@ -181,12 +183,22 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             || model.pk_indices.get(*i) == Some(&PK_IDX_LAGTIME)
     });
     let lags: Vec<&String> = lags.map(|(_, p)| p).collect();
-    let traced_lag = |p: &&String| {
-        let cmt = DoseAttr::from_indexed_name(p).map_or(1, |(_, cmt)| cmt);
-        (p.to_string(), cmt, traced(&HashSet::from([p.to_ascii_uppercase()])).0)
-    };
-    let traced_lags = lags.iter().map(traced_lag).collect();
-    let lags = lags.iter().map(|p| p.to_ascii_uppercase()).collect();
+    let traced_times = (model.indiv_param_names.iter())
+        .filter_map(|p| {
+            let (attr, cmt) = match DoseAttr::from_indexed_name(p) {
+                Some((DoseAttr::F, _)) | None if !lags.contains(&p) => return None,
+                Some((attr, cmt)) if attr != DoseAttr::F => (attr, cmt),
+                _ => (DoseAttr::Lag, 1),
+            };
+            Some((p.clone(), attr, cmt, traced(&HashSet::from([p.to_ascii_uppercase()])).0))
+        })
+        .collect();
+    let lags: HashSet<String> = lags.iter().map(|p| p.to_ascii_uppercase()).collect();
+    // The time since a dose restarts where the lag puts the arrival.
+    for own in compared.iter_mut().filter(|own| own.iter().any(|n| is_clock(n))) {
+        own.retain(|n| !is_clock(n));
+        own.extend(lags.iter().cloned());
+    }
     Some(JumpSources {
         conditions: effects_of(&switches),
         lags: effects_of(&lags),
@@ -199,7 +211,8 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
                 all
             },
         ),
-        traced_lags,
+        traced_clock,
+        traced_times,
     })
 }
 
@@ -236,22 +249,30 @@ impl CompiledModel {
             let all = self.eta_names.iter().chain(&self.kappa_names).zip(on);
             all.filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect()
         };
-        let lag = |jumps: bool| {
-            let mut lags = sources.traced_lags.iter().filter(|(_, _, on)| on.contains(&true));
-            let (name, _, on) = lags.find(|(_, cmt, _)| {
+        let time = |jumps: bool| {
+            let mut times = sources.traced_times.iter().filter(|t| t.3.contains(&true));
+            let (name, attr, _, on) = times.find(|(_, attr, cmt, _)| {
                 let mut doses = subjects.iter().flat_map(|s| &s.doses);
-                let own = |d: &DoseEvent| d.cmt_1based() == *cmt;
-                doses.any(|d| own(d) && (!jumps || sources.clock || self.bolus_is_read(d)))
+                doses.any(|d| {
+                    d.cmt_1based() == *cmt
+                        && match attr {
+                            DoseAttr::Duration => {
+                                !jumps && d.rate_mode == RateMode::ModeledDuration
+                            }
+                            DoseAttr::Rate => !jumps && d.rate_mode == RateMode::ModeledRate,
+                            _ => !jumps || sources.traced_clock || self.bolus_is_read(d),
+                        }
+                })
             })?;
-            Some(NotSmooth { jumps, effects: names(on), lag: Some(name.clone()) })
+            Some(NotSmooth { jumps, effects: names(on), parameter: Some((name.clone(), *attr)) })
         };
         let switched = names(&sources.traced_conditions);
         let switched = (!switched.is_empty()).then_some(NotSmooth {
             jumps: true,
             effects: switched,
-            lag: None,
+            parameter: None,
         });
-        lag(true).or(switched).or_else(|| lag(false))
+        time(true).or(switched).or_else(|| time(false))
     }
 
     /// Whether `d` is a bolus into a compartment that some observation reads: the prediction

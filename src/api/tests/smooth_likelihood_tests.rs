@@ -1,7 +1,9 @@
 //! `W_LIKELIHOOD_NOT_SMOOTH`: per kind of place and per method, what is said and what is not.
 use super::check_smooth_likelihood;
 use crate::parser::model_parser::parse_model_string;
-use crate::types::{CompiledModel, DoseEvent, EstimationMethod, FitOptions, Population, Subject};
+use crate::types::{
+    CompiledModel, DoseEvent, EstimationMethod, FitOptions, Population, RateMode, Subject,
+};
 use EstimationMethod::{Bayes, Foce, FoceGn, FoceGnHybrid, FoceI, Imp, Impmap, Laplace, Saem, Vi};
 
 fn model(individual: &str, structural: &str) -> CompiledModel {
@@ -77,6 +79,42 @@ fn an_absorbed_or_infused_dose_has_a_kink() {
         assert!(got.contains("has a kink") && got.contains("fast absorption"), "{got}");
         assert_eq!(said(&m, &pop, &[Saem]), None, "only a jump is said of standard errors");
     }
+}
+
+/// The end of an infusion moves with its modeled duration or rate, where a dose asks for it.
+#[test]
+fn a_modeled_duration_or_rate_has_a_kink() {
+    let iv = "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL / V * central";
+    let modes =
+        [("D1", RateMode::ModeledDuration, "duration"), ("R1", RateMode::ModeledRate, "rate")];
+    for (name, mode, word) in modes {
+        let m = model(&format!("  {name} = TVLAG * exp(ETA_LAG)"), iv);
+        let mut pop = population(0.0);
+        assert_eq!(said(&m, &pop, &[FoceI]), None, "a bolus does not read {name}");
+        pop.subjects[0].doses[0].rate_mode = mode;
+        let got = said(&m, &pop, &[FoceI]).expect("a warning");
+        let what =
+            format!("ETA_LAG moves the {word} {name} of an infusion, so the likelihood has a kink");
+        assert!(got.contains(&what) && !got.contains("absorption"), "{got}");
+    }
+}
+
+/// `TAD` restarts at the arrival, which moves with the lag; in a right-hand side it only bends.
+#[test]
+fn a_condition_on_the_time_after_dose_moves_with_the_lag() {
+    let tad = format!("{LAG}\n  F = if (TAD > 2) 1.4 else 1");
+    let oral = "pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG, f=F)";
+    let pop = population(0.0);
+    let got = said(&model(&tad, oral), &pop, &[FoceI]).expect("a warning");
+    assert!(got.contains("so the likelihood jumps"), "{got}");
+    let no_effect = tad.replace(" * exp(ETA_LAG)", "");
+    assert_eq!(said(&model(&no_effect, oral), &pop, &[FoceI]), None);
+    let ode =
+        "ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
+               d/dt(central) = KA * depot - CL / V * central * (if (TAD > 2) 0.5 else 1)";
+    let lag = LAG.replace("ALAG", "LAGTIME");
+    let got = said(&model(&lag, ode), &pop, &[FoceI]).expect("a warning");
+    assert!(got.contains("LAGTIME of an absorbed") && got.contains("has a kink"), "{got}");
 }
 
 #[test]

@@ -4528,10 +4528,16 @@ pub(crate) fn check_smooth_likelihood(
     let sampled = last(&[Saem, Imp, Impmap]).filter(|_| options.run_covariance_step);
     let method = smooth.or(sampled)?.label();
     let found = model.not_smooth(&population.subjects)?;
-    let what = match &found.lag {
-        Some(lag) if found.jumps => format!("the lag time {lag} of a bolus dose"),
-        Some(lag) => format!("the lag time {lag} of an absorbed or infused dose"),
-        None => "a condition or a rounding".to_string(),
+    use crate::types::DoseAttr;
+    let (what, most) = match &found.parameter {
+        Some((d, DoseAttr::Duration)) => (format!("the duration {d} of an infusion"), ""),
+        Some((r, DoseAttr::Rate)) => (format!("the rate {r} of an infusion"), ""),
+        Some((lag, _)) if found.jumps => (format!("the lag time {lag} of a bolus dose"), ""),
+        Some((lag, _)) => (
+            format!("the lag time {lag} of an absorbed or infused dose"),
+            ", most with fast absorption",
+        ),
+        None => ("a condition or a rounding".to_string(), ""),
     };
     let does = if found.jumps { "jumps" } else { "has a kink" };
     let rest = match (smooth, found.jumps) {
@@ -4541,7 +4547,7 @@ pub(crate) fn check_smooth_likelihood(
         ),
         (Some(_), false) => format!(
             "{method} assumes a smooth likelihood: the estimates, the OFV and the standard errors \
-             can be off, most with fast absorption. Compare with method = saem, scored with imp."
+             can be off{most}. Compare with method = saem, scored with imp."
         ),
         (None, true) => format!(
             "The estimates of {method} allow for that, its standard errors do not: they come from \
