@@ -22,6 +22,10 @@
 //! that does not leaves the model to the random walk (`edge_kind`), or is cut by `truncated`; the
 //! statistics then stay plain.
 //!
+//! It fails, too, in a random effect the likelihood jumps in ([`CompiledModel::jump_axes`]). The
+//! field `n` then runs along the jump, with no component in those coordinates ([`metric`]), and
+//! every formula above stays exact. σ stays plain: across a jump the score is a step.
+//!
 //! σ has no average of its own that every residual error shares. Its statistic is the score of the
 //! data in the variance, `S = ∂(−log p(y | z))/∂σ²`, and
 //!
@@ -41,11 +45,34 @@ use crate::types::{CompiledModel, ModelParameters, Subject};
 use ferx_model::internal::EtaDensityInternal as _;
 use nalgebra::{DMatrix, DVector};
 
-/// What the field `M·g` of a subject's corrections is made with: `M = H⁻¹`, and its rank. The one
-/// place that forms it. Zero rows and columns take a coordinate out: every identity here needs
-/// `E[∂ⱼU] = 0` and `E[zᵢ∂ⱼU] = δᵢⱼ` for the `j` that `M` keeps, and nothing of the others.
-fn metric(at: &Posterior) -> (DMatrix<f64>, f64) {
-    (&at.l * at.l.transpose(), at.mode.len() as f64)
+/// What the field `M·g` of a subject's corrections is made with: `M`, its rank and, where the
+/// likelihood can jump in the coordinates `jumps` flags, `H`. The one place that forms them. Zero
+/// rows and columns take a coordinate out: every identity here needs `E[∂ⱼU] = 0` and
+/// `E[zᵢ∂ⱼU] = δᵢⱼ` for the `j` that `M` keeps, and nothing of the others. `M` is `H⁻¹`, or the
+/// inverse of the block of `H` over the others.
+fn metric(at: &Posterior, jumps: &[bool]) -> (DMatrix<f64>, f64, Option<DMatrix<f64>>) {
+    let all = &at.l * at.l.transpose();
+    let n = at.mode.len();
+    let (across, along): (Vec<usize>, Vec<usize>) =
+        (0..n).partition(|&j| jumps.get(j) == Some(&true));
+    if across.is_empty() {
+        return (all, n as f64, None);
+    }
+    let pick =
+        |r: &[usize], c: &[usize]| DMatrix::from_fn(r.len(), c.len(), |i, j| all[(r[i], c[j])]);
+    // (H_TT)⁻¹ is the covariance of T given the others, under the normal of covariance H⁻¹.
+    let mut m = DMatrix::zeros(n, n);
+    let inverse = pick(&across, &across).cholesky();
+    let l_inv = at.l.solve_lower_triangular(&DMatrix::identity(n, n));
+    let (Some(inverse), Some(l_inv)) = (inverse, l_inv) else { return (m, 1.0, None) };
+    let given =
+        pick(&along, &along) - pick(&along, &across) * inverse.solve(&pick(&across, &along));
+    for (i, &a) in along.iter().enumerate() {
+        for (j, &b) in along.iter().enumerate() {
+            m[(a, b)] = given[(i, j)];
+        }
+    }
+    (m, along.len() as f64, Some(l_inv.tr_mul(&l_inv)))
 }
 
 /// The slope `b` and the curvature `A` in `z` of the score in one `σ²`, at the mode.
@@ -90,29 +117,55 @@ struct Correction {
 }
 
 impl Correction {
-    /// Of the draw `z`, `g` its gradient.
+    /// Of the draw `z`, `g` its gradient, `m` and `h` of [`metric`].
     fn of(
-        at: &Posterior, z: Vec<f64>, m: &DMatrix<f64>, g: &DVector<f64>, c: f64, curves: &[Curve],
+        at: &Posterior, z: Vec<f64>, (m, h): (&DMatrix<f64>, Option<&DMatrix<f64>>),
+        g: &DVector<f64>, c: f64, curves: &[Curve],
     ) -> Self {
         let step = m * g * c;
-        let virial = DVector::from_fn(g.len(), |j, _| c * (1.0 - z[j] * g[j]));
+        // Across a jump `E[zⱼgⱼ] = 1` does not hold: nothing there.
+        let along = |j: usize| h.is_none() || m[(j, j)] > 0.0;
+        let virial =
+            DVector::from_fn(g.len(), |j, _| if along(j) { c * (1.0 - z[j] * g[j]) } else { 0.0 });
         let (z, mode) = (DVector::from_vec(z), DVector::from_column_slice(&at.mode));
         let from_mode = &z - &mode;
         let sigma = curves
             .iter()
             .map(|(b, a)| 0.5 * (c * a.dot(m) - (a * &from_mode).dot(&step)) - b.dot(&step));
         let sigma = sigma.collect();
-        let sum = z + mode;
+        let mut sum = z + mode;
+        // `M·H` is not one across a jump. The mean is exact without this term; it lowers the
+        // variance: `(I − M·H)(z − ẑ)`, of mean zero against `n`, takes out what `z` across the
+        // jump says of `z` along it.
+        if let Some(h) = h {
+            sum += &from_mode - m * (h * &from_mode);
+        }
         let cross = &step * sum.transpose() * 0.5;
         Self { outer: m * c - &cross - cross.transpose(), mean: -step, sigma, virial }
     }
 }
 
+/// The coordinates of a subject's draw that its likelihood can jump in, empty where none. Under
+/// nested levels a block of the draw moves every cell of its group.
+pub(super) fn jumping_axes(model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+    let cells = model.jump_axes(subject);
+    let width = levels::width(model, subject);
+    let moves = |a: usize| {
+        let mut unit = vec![0.0; width];
+        unit[a] = 1.0;
+        let spread = levels::stacked(model, subject, &unit);
+        spread.iter().zip(&cells).any(|(v, &jumps)| jumps && *v != 0.0)
+    };
+    let jumps: Vec<bool> = (0..width).map(moves).collect();
+    Some(jumps).filter(|j| j.contains(&true)).unwrap_or_default()
+}
+
 pub(crate) struct Newton {
-    /// Per subject whether `E[g] = 0`: no density is cut where it is positive, and the likelihood
-    /// does not jump in a random effect, by the model's text or where one moves a dose past an
-    /// observation.
+    /// Per subject whether its draws are corrected: no density is cut where it is positive, some
+    /// coordinate has no jump, and no draw has lacked a gradient.
     smooth: Vec<bool>,
+    /// Per subject its [`jumping_axes`].
+    jumps: Vec<Vec<bool>>,
     /// Per subject the κ of each block of its draw and where they start (`levels::kappa_blocks`).
     blocks: Vec<Vec<(Vec<usize>, usize)>>,
     /// Per subject the sum of `gᵀMg/rank` over its draws so far, and their number.
@@ -128,11 +181,12 @@ impl Newton {
     pub(crate) fn new(model: &CompiledModel, subjects: &[Subject]) -> Self {
         let cut =
             model.eta_densities.iter().chain(&model.kappa_densities).any(|d| d.is_truncated());
-        let may_jump = cut || model.likelihood_may_jump;
-        let smooth = |s: &Subject| !may_jump && !model.random_effect_moves_a_dose_time(s);
+        let jumps: Vec<Vec<bool>> = subjects.iter().map(|s| jumping_axes(model, s)).collect();
+        let smooth = |j: &Vec<bool>| !cut && (j.is_empty() || j.contains(&false));
         let blocks = |s: &Subject| levels::kappa_blocks(model, s, levels::width(model, s));
         Self {
-            smooth: subjects.iter().map(smooth).collect(),
+            smooth: jumps.iter().map(smooth).collect(),
+            jumps,
             blocks: match model.n_kappa {
                 0 => vec![Vec::new(); subjects.len()],
                 _ => subjects.iter().map(blocks).collect(),
@@ -160,7 +214,9 @@ impl Newton {
     ) {
         self.curves.resize_with(at.len(), || None);
         let new = crate::par::map(self.smooth.len(), |i| {
-            let p = at[slot(i)].as_ref().filter(|_| averaging && self.smooth[i])?;
+            // None for a subject with a jump.
+            let wanted = averaging && self.smooth[i] && self.jumps[i].is_empty();
+            let p = at[slot(i)].as_ref().filter(|_| wanted)?;
             self.curves[slot(i)].is_none().then(|| curves(i, p).unwrap_or_default())
         });
         for (i, new) in new.into_iter().enumerate().filter(|(_, new)| new.is_some()) {
@@ -169,12 +225,13 @@ impl Newton {
         let made = crate::par::map(self.smooth.len(), |i| {
             let p = at[slot(i)].as_ref().filter(|_| self.smooth[i])?;
             let Some((z, g)) = draw(i) else { return Some(None) };
-            let (m, rank) = metric(p);
+            let jumps = &self.jumps[i];
+            let (m, rank, h) = metric(p, jumps);
             let g = DVector::from_vec(g);
             let steep = g.dot(&(&m * &g)) / rank;
             let (sum, n) = self.steep[i];
             let curves = self.curves[slot(i)].as_deref().unwrap_or_default();
-            let correct = || Correction::of(p, z, &m, &g, (n / sum).min(1.0), curves);
+            let correct = || Correction::of(p, z, (&m, h.as_ref()), &g, (n / sum).min(1.0), curves);
             Some(Some((steep, (averaging && n > 0.0).then(correct))))
         });
         self.draws = vec![None; made.len()];
