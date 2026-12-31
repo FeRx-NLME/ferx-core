@@ -25,6 +25,10 @@ const MODEL: &str = r"
   DV ~ combined(PROP, ADD)
 ";
 
+fn no_target(_: usize, _: &mut dyn FnMut(&Target)) {
+    unreachable!("no jump")
+}
+
 fn subject() -> Subject {
     Subject {
         id: "1".into(),
@@ -56,7 +60,7 @@ fn the_corrected_statistics_keep_their_means() {
         let z: Vec<f64> = z.iter().zip(&at.mode).map(|(a, b)| a + b).collect();
         let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
         let w = (lowest - target.nll(&z)).exp();
-        let m = metric(&at).0;
+        let m = &at.l * at.l.transpose();
         let c = Correction::of(&at, z.clone(), &m, &DVector::from_vec(g), 0.7, &[]);
         let stats = [z[0], z[1], z[0] * z[0], z[0] * z[1], z[1] * z[1]];
         let (m, o) = (&c.mean, &c.outer);
@@ -77,6 +81,150 @@ fn the_corrected_statistics_keep_their_means() {
         let ratio = [0.228, 0.126, 0.465, 0.277, 0.094][j];
         assert!(v1 < 1.1 * ratio * v0, "statistic {j}: variance {v0} plain, {v1} corrected");
     }
+}
+
+/// A bolus whose lag carries a random effect makes the posterior jump, under a correlated Ω and
+/// with observations just after the arrival. By quadrature over the plane every correction has mean
+/// zero, the plain gradient has not.
+#[test]
+fn the_orbit_keeps_every_mean_across_a_jump() {
+    use crate::estimation::saem_balanced::Balanced;
+    let text = MODEL
+        .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
+        .replace(
+            "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.05\n",
+            "  block_omega (ETA_CL, ETA_LAG) = [0.09, 0.05, 0.09]\n",
+        )
+        .replace("  V  = TVV * exp(ETA_V)", "  V  = TVV\n  ALAG = TVLAG * exp(ETA_LAG)")
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)")
+        .replace("  sigma PROP ~ 0.04\n  sigma ADD ~ 0.02\n", "  sigma ADD ~ 4.0\n")
+        .replace("DV ~ combined(PROP, ADD)", "DV ~ additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut s = subject();
+    s.obs_times = vec![1.0, 1.1, 1.2, 1.3, 1.45, 8.0];
+    s.observations = vec![0.5, 1.0, 2.0, 3.0, 4.0, 1.6];
+    s.obs_cmts = vec![1; 6];
+    s.cens = vec![0; 6];
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let jumps = jumping_axes(&model, &s);
+    assert_eq!(jumps, [false, true]);
+    let balanced = Balanced::new(&at, &jumps, &target).expect("balanced");
+    let lowest = target.nll(&at.mode);
+    let (mut mass, mut mean) = (0.0, [0.0; 9]);
+    const N: usize = 120;
+    for i in 0..=N {
+        let simpson = if i == 0 || i == N { 1.0 } else { 2.0 + 2.0 * (i % 2) as f64 };
+        let z0 = -2.7 + 5.4 * i as f64 / N as f64;
+        // Midpoints across the jump.
+        for k in 0..4000 {
+            let z = vec![z0, -2.7 + 4.5 * (k as f64 + 0.5) / 4000.0];
+            let w = simpson * (lowest - target.nll(&z)).exp();
+            if !(w > 1e-13) {
+                continue;
+            }
+            let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
+            let score = balanced.score(&at, &z, &g, &target, &[0]).expect("a score");
+            let c = balanced.correct(z, score, 0.7);
+            let (e, o, v) = (&c.mean, &c.outer, &c.virial);
+            let all = [e[0], e[1], o[(0, 0)], o[(0, 1)], o[(1, 1)], v[0], v[1], c.sigma[0], g[1]];
+            mass += w;
+            mean.iter_mut().zip(all).for_each(|(m, f)| *m += w * f);
+        }
+    }
+    let mean: Vec<f64> = mean.iter().map(|m| m / mass).collect();
+    println!("ORBIT means (the last is the plain gradient) {mean:?}");
+    assert!(mean[..8].iter().all(|m| m.abs() < 2e-3), "{mean:?}");
+    assert!(mean[8].abs() > 2e-2, "the fixture shows no jump: {mean:?}");
+}
+
+/// Two effects can move a jump, a lag's and a scale's, under a correlated Ω: by random points of
+/// the prior every correction keeps its mean, and σ takes the average over the two effects, not
+/// their sum, which would have the same mean and more noise.
+#[test]
+fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
+    use crate::estimation::saem_balanced::Balanced;
+    let text = MODEL
+        .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
+        .replace(
+            "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.05\n",
+            "  block_omega (ETA_CL, ETA_V, ETA_LAG) = [0.09, 0.03, 0.05, 0.05, 0.02, 0.09]\n",
+        )
+        .replace(
+            "  V  = TVV * exp(ETA_V)",
+            "  V  = TVV * exp(ETA_V)\n  ALAG = TVLAG * exp(ETA_LAG)",
+        )
+        .replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)\n[scaling]\n  \
+             obs_scale = if (ETA_V > 0.05) 1.3 else 1.0",
+        )
+        .replace("  sigma PROP ~ 0.04\n  sigma ADD ~ 0.02\n", "  sigma ADD ~ 1.0\n")
+        .replace("DV ~ combined(PROP, ADD)", "DV ~ additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut s = subject();
+    s.obs_times = vec![1.0, 1.2, 1.45, 8.0];
+    s.observations = vec![0.5, 2.0, 4.0, 1.6];
+    s.obs_cmts = vec![1; 4];
+    s.cens = vec![0; 4];
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let jumps = jumping_axes(&model, &s);
+    assert_eq!(jumps, [false, true, true]);
+    let both = Balanced::new(&at, &jumps, &target).expect("balanced");
+    let one = [[false, true, false], [false, false, true]]
+        .map(|j| Balanced::new(&at, &j, &target).expect("balanced"));
+    let lowest = target.nll(&at.mode);
+    let correct = |b: &Balanced, z: &[f64], g: &[f64]| {
+        let score = b.score(&at, z, g, &target, &[0]).expect("a score");
+        b.correct(z.to_vec(), score, 0.7)
+    };
+    let (mut mass, mut mean, mut plain) = (0.0, [0.0; 13], 0.0);
+    for i in 0..1 << 16 {
+        // A Kronecker sequence under the prior, weighted by the likelihood.
+        let x = DVector::from_fn(3, |j, _| {
+            let a = [0.8191725133961645, 0.6710436067037893, 0.5497004779019703][j];
+            crate::estimation::importance_sampling::inv_normal_cdf((a * (i as f64 + 0.5)).fract())
+        });
+        let z: Vec<f64> = (&p.omega.chol * x).iter().copied().collect();
+        let zv = DVector::from_column_slice(&z);
+        let w = (lowest - target.nll(&z) + 0.5 * zv.dot(&(&p.omega.inv * &zv))).exp();
+        if !(w > 1e-12) {
+            continue;
+        }
+        let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
+        let c = correct(&both, &z, &g);
+        if i % 997 == 0 {
+            let each = one.each_ref().map(|b| correct(b, &z, &g).sigma[0]);
+            let off = (c.sigma[0] - (each[0] + each[1]) / 2.0).abs();
+            assert!(off.is_finite() && off < 1e-9, "sigma is not the average: off by {off}");
+            plain += (each[0] - each[1]).abs();
+        }
+        let (e, o, v) = (&c.mean, &c.outer, &c.virial);
+        let all = [
+            e[0],
+            e[1],
+            e[2],
+            o[(0, 0)],
+            o[(0, 1)],
+            o[(0, 2)],
+            o[(1, 1)],
+            o[(1, 2)],
+            o[(2, 2)],
+            v[0],
+            v[1],
+            v[2],
+            c.sigma[0],
+        ];
+        mass += w;
+        mean.iter_mut().zip(all).for_each(|(m, f)| *m += w * f);
+    }
+    let mean: Vec<f64> = mean.iter().map(|m| m / mass).collect();
+    println!("ORBIT2 means {mean:?} spread {plain:e}");
+    assert!(mean.iter().all(|m| m.abs() < 1e-2), "{mean:?}");
+    assert!(plain > 1e-3, "the two effects give σ one correction: {plain}");
 }
 
 /// The same for the score in every `ln σ`, under each residual error: no code of the correction
@@ -136,7 +284,7 @@ fn the_corrected_sigma_score_keeps_its_mean() {
             .unwrap_or_else(|| panic!("{label}: no posterior"));
         let curves = sigma_curves(&model, &s, p, &at, &free, None).expect(label);
         let target = Target::at(&model, &s, p, None, false);
-        let (m, lowest) = (metric(&at).0, target.nll(&at.mode));
+        let (m, lowest) = (&at.l * at.l.transpose(), target.nll(&at.mode));
         let n = 81;
         let (mut mass, mut sums) = (0.0, vec![[0.0; 4]; free.len()]);
         for i in 0..n * n {
@@ -225,7 +373,7 @@ fn a_moved_eta_moves_its_corrections() {
         let scale = DMatrix::from_diagonal(&DVector::from_vec(vec![1.0, a]));
         let at = Posterior { mode: moved(&mode), l: &scale * &l, laplace: true };
         let g = DVector::from_vec(vec![g[0], g[1] / a]);
-        Correction::of(&at, moved(&z), &metric(&at).0, &g, 0.6, &[])
+        Correction::of(&at, moved(&z), &(&at.l * at.l.transpose()), &g, 0.6, &[])
     };
     let (mut newton, _) = one(1.0, 0.0);
     for (shift, a) in [(0.25, 1.0), (0.0, 1.3)] {
@@ -283,7 +431,7 @@ fn the_corrections_have_mean_zero_whatever_the_distribution() {
             };
             let at = at.unwrap_or_else(|| panic!("{label}: no posterior"));
             let target = Target::at(&model, &s, p, None, false);
-            let (m, lowest) = (metric(&at).0, target.nll(&at.mode));
+            let (m, lowest) = (&at.l * at.l.transpose(), target.nll(&at.mode));
             let (mut mass, mut sums, mut squares) = (0.0, [0.0; 3], [0.0; 3]);
             // Midpoints, so that a kink is none of them, in a variable that reaches the tails.
             let sd = at.l[(0, 0)];
@@ -353,7 +501,7 @@ fn the_sigma_step_has_no_scale_of_its_own_near_the_floor() {
 fn a_subject_that_lost_its_gradient_stays_plain() {
     let (mut newton, at) = one(1.0, 0.0);
     let mut draw = |made: Option<(Vec<f64>, Vec<f64>)>| {
-        newton.draw(&at, true, |i| i, |_, _| None, |_| made.clone());
+        newton.draw(&at, true, |i| i, |_, _| None, |_| made.clone(), (&no_target, &[]));
         newton.means(&[vec![0.0]])[0][0]
     };
     let made = |z: f64| Some((vec![z], vec![z]));
@@ -387,7 +535,7 @@ fn the_corrections_of_a_block_have_mean_zero() {
         let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default())
             .unwrap_or_else(|| panic!("{label}: no posterior"));
         let target = Target::at(&model, &s, p, None, false);
-        let (m, lowest) = (metric(&at).0, target.nll(&at.mode));
+        let (m, lowest) = (&at.l * at.l.transpose(), target.nll(&at.mode));
         let n = 221;
         let (mut mass, mut sums, mut squares) = (0.0, [0.0; 5], [0.0; 5]);
         for i in 0..n * n {
@@ -423,10 +571,12 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
         [Some(Posterior { mode: vec![mode], l: DMatrix::from_element(1, 1, sd), laplace: true })];
     let newton = Newton {
         smooth: vec![true],
+        jumps: vec![Vec::new()],
         steep: vec![(0.0, 0.0)],
         draws: vec![],
         outer: Default::default(),
         curves: vec![],
+        balanced: vec![],
         blocks: vec![vec![]],
     };
     (newton, at)
@@ -438,7 +588,14 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
 fn a_draw_is_not_in_its_own_coefficient() {
     let (mut newton, at) = one(1.0, 0.0);
     let mut mean = |g: f64, averaging: bool| {
-        newton.draw(&at, averaging, |i| i, |_, _| None, |_| Some((vec![0.0], vec![g])));
+        newton.draw(
+            &at,
+            averaging,
+            |i| i,
+            |_, _| None,
+            |_| Some((vec![0.0], vec![g])),
+            (&no_target, &[]),
+        );
         newton.means(&[vec![0.0]])[0][0]
     };
     assert_eq!(mean(2.0, true), 0.0, "no draw before it");
@@ -447,7 +604,14 @@ fn a_draw_is_not_in_its_own_coefficient() {
     assert_eq!(mean(1.0, true), -3.0 / 108.0);
     let (mut newton, at) = one(1.0, 0.0);
     for g in [0.5, 2.0] {
-        newton.draw(&at, true, |i| i, |_, _| None, |_| Some((vec![0.0], vec![g])));
+        newton.draw(
+            &at,
+            true,
+            |i| i,
+            |_, _| None,
+            |_| Some((vec![0.0], vec![g])),
+            (&no_target, &[]),
+        );
     }
     assert_eq!(newton.means(&[vec![0.0]])[0][0], -2.0, "never above one, four here");
 }
@@ -468,6 +632,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |i| i,
             |_, _| None,
             |_| Some((vec![mode + sd * white], vec![white / sd])),
+            (&no_target, &[]),
         );
     }
     let plain = DMatrix::from_element(1, 1, omega);
@@ -480,6 +645,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |i| i,
             |_, _| None,
             |_| Some((vec![0.75 * side], vec![10.0 * side / sd])),
+            (&no_target, &[]),
         );
         newton.average(
             f64::from(k).powf(-0.6),
@@ -550,10 +716,10 @@ fn the_averaged_second_moment_is_corrected_where_omega_stays_a_covariance() {
     assert_eq!(newton.second_moment(0, &plain, &free(3)), plain);
 }
 
-/// Where the likelihood may jump in a random effect the statistics stay plain: a step the text
-/// has, on a random effect or in a block that reaches the likelihood, and a dose that one moves.
+/// Which of CL's and V's effects the statistics take to jump: those a step or a lag reads, both
+/// where that cannot be told, and then, as with a cut density, the statistics stay plain.
 #[test]
-fn a_likelihood_that_may_jump_keeps_the_plain_statistics() {
+fn the_statistics_know_where_the_likelihood_jumps() {
     let iv = "[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)";
     let with = |more: &str, structural: &str| {
         MODEL.replace("  V  = TVV", &format!("{more}\n  V  = TVV")).replace(iv, structural)
@@ -567,41 +733,94 @@ fn a_likelihood_that_may_jump_keeps_the_plain_statistics() {
     let branch = |on: &str| format!("  if ({on}) {{\n    S = 2.0\n  }} else {{\n    S = 1.0\n  }}");
     let iv_f = "[structural_model]\n  pk one_cpt_iv(cl=CL, v=V, f=S)";
     let covariate = with(&branch("WT > 70"), iv_f) + "[covariates]\n  WT continuous\n";
+    // Per effect `J` where it jumps; "plain" where nothing is corrected.
     let cases = [
-        ("smooth", MODEL.to_string(), false),
-        ("density", MODEL.replace("~ 0.09", "~ 0.09 density laplace"), false),
-        ("cut", MODEL.replace("~ 0.09", "~ 0.09 density truncated(laplace, -1, 2)"), true),
-        ("a lag with a random effect", with("  LAGTIME = 0.5 * exp(ETA_V)", iv_lag), true),
-        ("a lag without one", with("  LAGTIME = 0.5", iv_lag), false),
-        ("condition on a random effect", with(&branch("ETA_CL > 0.1"), iv_f), true),
-        ("condition on a covariate", covariate, false),
-        ("remainder", with("  S = 1 + (CL mod 2)", iv_f), true),
-        ("scale", with("", &scaled("obs_scale = if (ETA_V > 0) 1.3 else 1.0")), true),
-        ("readout", with("", &scaled("y = floor(central) / V")), true),
-        ("ODE", with("", &ode("-CL / V * central")), false),
-        ("ODE, floor", with("", &ode("-floor(40 * CL / V) / 40 * central")), true),
-        ("ODE, switch", with("", &ode("-(if (central > V) CL else 2 * CL) / V * central")), true),
+        ("smooth", MODEL.to_string(), "--"),
+        ("density", MODEL.replace("~ 0.09", "~ 0.09 density laplace"), "--"),
+        ("cut", MODEL.replace("~ 0.09", "~ 0.09 density truncated(laplace, -1, 2)"), "plain"),
+        ("a lag with a random effect", with("  LAGTIME = 0.5 * exp(ETA_V)", iv_lag), "-J"),
+        ("a lag without one", with("  LAGTIME = 0.5", iv_lag), "--"),
+        ("condition on a random effect", with(&branch("ETA_CL > 0.1"), iv_f), "J-"),
+        ("condition on a covariate", covariate, "--"),
+        ("remainder", with("  S = 1 + (CL mod 2)", iv_f), "JJ"),
+        ("scale", with("", &scaled("obs_scale = if (ETA_V > 0) 1.3 else 1.0")), "-J"),
+        ("readout", with("", &scaled("y = floor(central) / V")), "JJ"),
+        ("ODE", with("", &ode("-CL / V * central")), "--"),
+        ("ODE, floor", with("", &ode("-floor(40 * CL) / V * central")), "J-"),
+        ("ODE, switch", with("", &ode("-(if (central > V) CL else 2 * CL) / V * central")), "JJ"),
     ];
     for (label, text, want) in cases {
         let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
-        assert_eq!(Newton::new(&model, &[subject()]).smooth, [!want], "{label}");
+        let newton = Newton::new(&model, &[subject()]);
+        let jumps = &newton.jumps[0];
+        let got: String = match newton.smooth[0] {
+            false => "plain".into(),
+            true => (0..2).map(|k| if jumps.get(k) == Some(&true) { 'J' } else { '-' }).collect(),
+        };
+        assert_eq!(got, want, "{label}");
     }
 }
 
-/// The endpoints that have a block of their own.
-#[cfg(feature = "survival")]
+/// A scale that switches with CL's effect: the draws averaged across the jump take most of the
+/// noise out of V's statistics without moving their means. Chains at fixed parameters,
+/// the averages of 250 draws after 150.
 #[test]
-fn a_condition_in_an_endpoint_block_keeps_the_plain_statistics() {
-    let may_jump = |scale: &str| {
-        let text = format!(
-            "[parameters]\n  theta TVL(10.0, 0.1, 100.0)\n  omega ETA_L ~ 0.25\n[event_model]\n  \
-             cmt = 2\n  family = exponential\n  scale = {scale}\n"
-        );
-        parse_model_string(&text).unwrap_or_else(|e| panic!("{scale}: {e}")).likelihood_may_jump
-    };
-    assert!(!may_jump("TVL * exp(ETA_L)"));
-    assert!(may_jump("if (ETA_L > 0) TVL * exp(ETA_L) else TVL"));
-    assert!(may_jump("floor(TVL * exp(ETA_L)) + 1"));
+fn the_orbit_takes_out_noise_beside_a_jump_without_a_shift() {
+    use crate::estimation::saem_hmc::{transition, Chain};
+    use rand::SeedableRng;
+    let text = MODEL.replace(
+        "  pk one_cpt_iv(cl=CL, v=V)",
+        "  pk one_cpt_iv(cl=CL, v=V)\n[scaling]\n  obs_scale = if (ETA_CL > 0.1) 1.15 else 1.0",
+    );
+    let model = parse_model_string(&text).expect("parses");
+    let (mut s, p) = (subject(), &model.default_params);
+    s.dose_occasions = vec![1];
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let posterior = [Some(at.clone())];
+    const REPS: u64 = 200;
+    // Sums over the chains of the plain average of η_V and of its square, and of the corrected.
+    let mut sums = [[0.0; 5]; 2];
+    for rep in 0..REPS {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(rep);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let mut newton = Newton::new(&model, &[s.clone()]);
+        let mut means = [[0.0; 2]; 2];
+        for k in 0..400 {
+            transition(&mut chain, &at.l, &target, &mut rng).expect("a gradient");
+            let z = chain.z.clone();
+            let g = chain.at.as_ref().expect("a gradient").0.clone();
+            newton.draw(
+                &posterior,
+                k >= 150,
+                |i| i,
+                |_, _| None,
+                |_| Some((z.clone(), g.clone())),
+                (&|_, f: &mut dyn FnMut(&Target)| f(&target), &[]),
+            );
+            let Some(c) = newton.draws[0].as_ref() else { continue };
+            assert!(c.sigma.is_empty());
+            for (j, (plain, add)) in
+                [(z[1], c.mean[1]), (z[1] * z[1], c.outer[(1, 1)])].into_iter().enumerate()
+            {
+                means[j][0] += plain / 250.0;
+                means[j][1] += (plain + add) / 250.0;
+            }
+        }
+        for (sum, [a, b]) in sums.iter_mut().zip(means) {
+            for (sum, v) in sum.iter_mut().zip([a, a * a, b, b * b, (b - a).powi(2)]) {
+                *sum += v;
+            }
+        }
+    }
+    let r = REPS as f64;
+    for (j, [a, aa, b, bb, dd]) in sums.into_iter().enumerate() {
+        let ratio = (bb / r - (b / r).powi(2)) / (aa / r - (a / r).powi(2));
+        let shift = (b - a) / r;
+        let z = shift / ((dd / r - shift * shift) / r).sqrt();
+        println!("JUMP {j}: variance ratio {ratio:.3}, shift {z:.2} se");
+        assert!(ratio < 0.5 && z.abs() < 4.0, "{j}: ratio {ratio}, shift {z} se");
+    }
 }
 
 /// What a fit does with the corrected statistics: seeds agree in θ, Ω and Ω of the occasions far

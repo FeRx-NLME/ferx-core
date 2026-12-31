@@ -272,6 +272,15 @@ impl ShiftStep<'_> {
     ) -> Result<Vec<usize>, NoStep> {
         let ns = self.population.subjects.len();
         let (model, params, cols) = (self.model, self.params, self.cols);
+        // The score is a gradient, whose mean misses what a jump adds: across one, in a random
+        // effect, `E[∂_z]` is not zero, and a θ that moves its place has a term of its own. A
+        // subject's own θ-score alone would serve the first and not the second, which no flag
+        // tells apart per θ.
+        let jumps =
+            |s: &Subject| !crate::estimation::saem_newton::jumping_axes(model, s).is_empty();
+        if self.population.subjects.iter().any(jumps) {
+            return Err(NoStep::NoResponse);
+        }
         let theta = &params.theta;
         let nk = cols.len();
         let chain: Vec<f64> =
