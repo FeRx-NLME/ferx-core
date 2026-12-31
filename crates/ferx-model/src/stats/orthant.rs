@@ -435,8 +435,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         }
         let beside = || r[i.saturating_sub(1)..(i + 1).min(m - 1)].iter().map(|r| r.plain());
         let q = beside().map(f64::abs).fold(0.0, f64::max);
-        let top = top[i][0];
-        let a = (-top * (1.0 - q) / (1.0 + q)).max(0.0);
+        let [top, _, a] = top[i];
         let low = top - ((a * a + TAIL).sqrt() - a);
         let far = top + TAIL.sqrt();
         let (high, moves) = if z[i].plain() >= far { (c(far), 0.0) } else { (z[i], 1.0) };
@@ -468,7 +467,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     let first = 0.5 * (top[0][0] * top[0][0] + top[0][1] * top[0][1]);
     let base: Vec<[f64; 2]> = (0..m - 1)
         .map(|i| {
-            let ([e, h], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
+            let ([e, h, _], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
             let to = [cs * e + sn * h, cs * h - sn * e];
             [0, 1].map(|l| {
                 let u = (top[i + 1][l] - r[i].plain() * to[l]) / spread[i].plain();
@@ -483,7 +482,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     let tangent: Vec<Vec<f64>> = (0..m)
         .map(|i| {
             let slope = if i + 1 < m {
-                let ([e, h], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
+                let ([e, h, _], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
                 let (r, s) = (r[i].plain(), spread[i].plain());
                 let to = [cs * e + sn * h, cs * h - sn * e];
                 let u = [0, 1].map(|l| r * (top[i + 1][l] - r * to[l]) / (s * s));
@@ -655,34 +654,35 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     (log, grad)
 }
 
-/// The mode `(e, h)` of every row of a [`recursion`]: an observed `e` is its limit, any other at
-/// most that. Given its neighbours a row is normal with one variance for both coordinates, so
+/// The mode `(e, h)` of every row of a [`recursion`] and the slope of its log density in `e`
+/// there, positive where the limit holds it: below the limit the row's density falls at least as
+/// `exp(−slope·d − d²/2)`. An observed `e` is its limit, any other at most that. Given its neighbours a row is normal with one variance for both coordinates, so
 /// projected Gauss-Seidel sweeps are explicit. It places the nodes only, for which 1e-3 will do.
-fn chain_mode(m: usize, observed: u128, two: bool, x: &[f64]) -> Vec<[f64; 2]> {
+fn chain_mode(m: usize, observed: u128, two: bool, x: &[f64]) -> Vec<[f64; 3]> {
     let (z, rest) = x.split_at(m);
     let (r, turn) = rest.split_at(m - 1);
     let turn = |i: usize| if two { turn[i].sin_cos() } else { (0.0, 1.0) };
     let precision = |i: usize| 1.0 / (1.0 - r[i] * r[i]);
     let seen = |i: usize| observed >> i & 1 == 1;
-    let start = |i: usize| [if seen(i) { z[i] } else { z[i].min(0.0) }, 0.0];
-    let mut at: Vec<[f64; 2]> = (0..m).map(start).collect();
+    let start = |i: usize| [if seen(i) { z[i] } else { z[i].min(0.0) }, 0.0, 0.0];
+    let mut at: Vec<[f64; 3]> = (0..m).map(start).collect();
     for sweep in 0..1000 {
         let mut moved = 0.0f64;
         for k in 0..m {
             let i = if sweep % 2 == 0 { k } else { m - 1 - k };
             let (mut weight, mut sum) = (1.0, [0.0; 2]);
             if i > 0 {
-                let (w, (sn, cs), [e, h]) = (precision(i - 1), turn(i - 1), at[i - 1]);
+                let (w, (sn, cs), [e, h, _]) = (precision(i - 1), turn(i - 1), at[i - 1]);
                 weight = w;
                 sum = [cs * e + sn * h, cs * h - sn * e].map(|v| w * r[i - 1] * v);
             }
             if i + 1 < m {
-                let (w, (sn, cs), [e, h]) = (precision(i) * r[i], turn(i), at[i + 1]);
+                let (w, (sn, cs), [e, h, _]) = (precision(i) * r[i], turn(i), at[i + 1]);
                 weight += w * r[i];
                 sum = [sum[0] + w * (cs * e - sn * h), sum[1] + w * (cs * h + sn * e)];
             }
             let e = if seen(i) { z[i] } else { z[i].min(sum[0] / weight) };
-            let new = [e, sum[1] / weight];
+            let new = [e, sum[1] / weight, (sum[0] - weight * e).max(0.0)];
             moved = moved.max((new[0] - at[i][0]).abs()).max((new[1] - at[i][1]).abs());
             at[i] = new;
         }

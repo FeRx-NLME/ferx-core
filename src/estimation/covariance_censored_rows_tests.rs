@@ -6,7 +6,8 @@ use crate::sens::ode_provider::adjoint::{
 };
 
 /// [`subject_cov_block`]'s differences against the exact second derivatives, one sigma and two,
-/// FOCEI and Laplace. Gaps are relative to the largest entry.
+/// FOCEI and Laplace. Measured, relative to the largest entry: 5.7e-7 at worst, and 2.7e-4 at the
+/// step of a differenced objective, 1e-2.
 /// Dies under: a mode that is not re-solved at the moved point.
 #[test]
 fn a_differenced_block_is_the_exact_one() {
