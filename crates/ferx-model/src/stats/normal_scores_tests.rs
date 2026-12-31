@@ -97,7 +97,7 @@ fn a_smooth_model_has_no_twin() {
 /// `lift ∘ lower` is the identity, and the twin at `z` is the model at the lifted latent.
 #[test]
 fn the_twin_is_the_model_at_the_lifted_latent() {
-    for m in cases() {
+    for (case, m) in cases().into_iter().enumerate() {
         let t = twin(&m);
         let p = &m.default_params;
         let low = t.lower(p);
@@ -108,7 +108,8 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
         for z in [[0.4, -0.7], [-1.6, 0.2], [2.1, 1.3]] {
             let (latent, jac) = t.lift_eta(&low.theta, &DVector::from_row_slice(&z), false, 1);
             let back = t.lower_eta(&low.theta, &latent, false, 1);
-            assert!((back - DVector::from_row_slice(&z)).amax() <= 1e-12, "{z:?}");
+            let off = (back - DVector::from_row_slice(&z)).amax();
+            assert!(off <= 1e-12, "case {case} at {z:?}: the scores come back off by {off:e}");
             let read = |m: &CompiledModel, th: &[f64], eta: &[f64]| -> PkParams {
                 (m.pk_param_fn)(th, eta, &HashMap::new(), 0.0)
             };
