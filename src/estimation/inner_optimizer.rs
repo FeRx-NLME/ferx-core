@@ -151,7 +151,7 @@ pub(crate) fn gradient_route_summary(
 ) -> String {
     let (mut analytic, mut fd) = (0usize, 0usize);
     // On the pool: an IOV subject's route probe records a real gradient (see
-    // `fd_fallback_warning_skipping`).
+    // `fd_fallback_warning`).
     let subjects = &population.subjects;
     let theta = &model.default_params.theta;
     let routes = crate::par::map(subjects.len(), |i| {
@@ -286,21 +286,11 @@ pub(crate) fn iov_fd_reason(model: &CompiledModel, subject: &Subject) -> &'stati
 /// Uses the actual light provider at the prior mode (`η = 0`) so it catches the
 /// *per-point* fallbacks (modeled-duration, SS+reset, oral infusion) that the
 /// coarse model-level [`resolve_gradient_method`] does not.
-#[cfg(test)]
 pub(crate) fn fd_fallback_warning(
     model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Option<String> {
-    fd_fallback_warning_skipping(model, population, theta, false)
-}
-
-/// [`fd_fallback_warning`] for a fit whose every stage skips a refused IOV subject's EBE search
-/// (`refused_skipped`, [`InnerSolvePolicy::skip_refused`]): that subject runs no gradient, so it
-/// is not counted as finite-difference.
-pub(crate) fn fd_fallback_warning_skipping(
-    model: &CompiledModel, population: &Population, theta: &[f64], refused_skipped: bool,
-) -> Option<String> {
     if model.n_kappa != 0 {
-        return iov_fd_fallback_warning(model, population, theta, refused_skipped);
+        return iov_fd_fallback_warning(model, population, theta);
     }
     // No random effects: there is no inner EBE problem, so no inner gradient of either
     // kind to report. Probing `subject_eta_grad` anyway counts every subject of an
@@ -435,7 +425,7 @@ fn subject_inner_runs_fd(
 }
 
 fn iov_fd_fallback_warning(
-    model: &CompiledModel, population: &Population, theta: &[f64], refused_skipped: bool,
+    model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Option<String> {
     let n_total = population.subjects.len();
     let mut n_fd = 0usize;
@@ -444,10 +434,6 @@ fn iov_fd_fallback_warning(
     let subjects = &population.subjects;
     let fd_reasons = crate::par::map(subjects.len(), |i| {
         let subject = &subjects[i];
-        // A refused subject's search is skipped, so it runs no gradient of either kind.
-        if refused_skipped && crate::stats::likelihood::iov_refuses_frem(model, subject) {
-            return None;
-        }
         // A subject with no observations has a prior-only inner problem and no data gradient of
         // either kind (`subject_inner_runs_fd`'s rule); the route is `None` for its empty list.
         if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
@@ -987,20 +973,6 @@ impl EbeVariance {
     }
 }
 
-/// Whether a stage running `options` scores an IOV subject with FREM rows as the constant
-/// `IOV_FREM_REFUSAL_NLL` (the FOCE-family marginal, quadrature excluded: its integrand scores
-/// the subject itself), so that subject's EBE search changes nothing ([`InnerSolvePolicy::skip_refused`]).
-pub(crate) fn skips_refused_subjects(options: &crate::types::FitOptions) -> bool {
-    use crate::types::EstimationMethod;
-    matches!(
-        options.method,
-        EstimationMethod::Foce
-            | EstimationMethod::FoceI
-            | EstimationMethod::FoceGn
-            | EstimationMethod::FoceGnHybrid
-    ) && options.agq_nodes().is_none()
-}
-
 /// Per-call inner-solve policy: the BFGS seed and whether to retain the terminal exact
 /// Hessian (see `find_ebe_impl`). `Default` is the historical solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1062,15 +1034,6 @@ pub(crate) struct InnerSolvePolicy {
     /// tolerance, left it 1.7e-6 above NONMEM and unconverged after four verification legs
     /// (+8.6e-8 converged unseeded). `false`, the `Default`, seeds as `seed` says.
     pub(crate) unseeded_iov_warm: bool,
-    /// Do not search an IOV subject the marginal refuses (FREM rows under κ,
-    /// [`crate::stats::likelihood::iov_refuses_frem`]): the stage's objective is the constant
-    /// `IOV_FREM_REFUSAL_NLL` whatever its EBE is, so the search is wasted work — and its
-    /// inner objective scores the FREM rows differently from the marginal, so it was the one
-    /// finite-difference route left under κ. The subject reports η̂ = κ̂ = 0 and no
-    /// finite-difference gradient. Set by [`Self::for_stage`] for the FOCE family without
-    /// quadrature, whose objective is that constant; quadrature, IMP and the rest keep the
-    /// solve. `false`, the `Default`, solves.
-    pub(crate) skip_refused: bool,
     /// Restart from a small kick of each informative coordinate of the returned EBE and keep a
     /// lower mode ([`kink::kick_restarts`], #3159), where a second mode a barrier away is
     /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every stage
@@ -1102,7 +1065,6 @@ impl InnerSolvePolicy {
             init_is_warm: false,
             keep_certified_start: false,
             unseeded_iov_warm: false,
-            skip_refused: skips_refused_subjects(options),
             kick: options.inner_kick,
             settling: false,
         }
@@ -2278,7 +2240,6 @@ pub(crate) fn find_ebe_for_stage_with_prev(
             ebe_variance: EbeVariance::for_options(stage, model),
             screen: stage.inner_screen,
             twin_seed: stage.inner_twin_seed,
-            skip_refused: skips_refused_subjects(stage),
             kick: stage.inner_kick,
             ..InnerSolvePolicy::default()
         }
@@ -2758,10 +2719,6 @@ fn find_ebe_routed(
     // dose-only occasion counts, #3233),
     // optimize over the flat vector [bsv_eta (n_eta), kappa_1 (n_kappa), ..., kappa_K (n_kappa)].
     if iov_route(model, subject) {
-        let refused = crate::stats::likelihood::iov_refuses_frem(model, subject);
-        if policy.skip_refused && refused {
-            return refused_iov_ebe(model, subject);
-        }
         let ebe = find_ebe_iov_seeded(
             model,
             subject,
@@ -2773,8 +2730,7 @@ fn find_ebe_routed(
             restarts,
             policy.ebe_variance,
             policy.init_is_mode,
-            // A refused subject's zeros are `refused_iov_ebe`'s placeholder, not a solve.
-            policy.init_is_warm && !refused,
+            policy.init_is_warm,
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
             policy.settling,
@@ -4355,15 +4311,22 @@ fn find_ebe_iov_seeded(
         None => eta_init,
     };
     let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
-    if warm.is_none() && model.frem_config.is_some() {
-        // A cold start has each FREM η at its covariate row's own value; see [`cold_eta_seed`].
-        let seed = cold_eta_seed(model, subject, params, n_eta);
-        x.iter_mut().zip(&seed).for_each(|(x, s)| *x += s);
-    }
     // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
     let joint = warm.is_some_and(|w| w.len() == n_flat);
     let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
+    // A cold start, the outer loop's all-zero placeholder included, has each FREM η at its
+    // covariate row's own value; see [`cold_eta_seed`]. All zeros without FREM.
+    let cold_seed = cold_eta_seed(model, subject, params, n_eta);
+    if !warm_start {
+        x.iter_mut().zip(&cold_seed).for_each(|(x, s)| *x += s);
+    }
+    // The cold point the recoveries below restart from: the prior mode under that seed, κ = 0.
+    let cold_point = || {
+        let mut cold = vec![0.0; n_flat];
+        cold.iter_mut().zip(mu.iter().zip(&cold_seed)).for_each(|(c, (m, s))| *c = m + s);
+        cold
+    };
     #[cfg(test)]
     with_recording(|r| {
         r.starts.push(IovStart {
@@ -4455,7 +4418,7 @@ fn find_ebe_iov_seeded(
         v
     };
 
-    // IOV models are not FREM, so no inner preconditioner (identity H0). Use the exact
+    // No inner preconditioner (identity H0). Use the exact
     // analytic stacked-η gradient when the ODE IOV provider serves this model (one
     // provider eval per inner step vs ~2·n_flat+1 predictions for FD, and exact → fewer
     // steps); per-step FD fallback if a given (θ, stacked-η) is out of provider scope.
@@ -4845,8 +4808,7 @@ fn find_ebe_iov_seeded(
     // (the final inner loop, an `outer_maxiter = 0` re-evaluation) scored a handful of
     // subjects thousands of −2LL units too high, while the warm-started trajectory (whose
     // BFGS converges within `tol` from the previous mode) never saw it. The reported OFV
-    // sat 9 300 above the value the optimizer had minimised. IOV + FREM is unsupported
-    // (`foce_subject_nll_iov` returns a sentinel for it), so the FREM-only "take NM
+    // sat 9 300 above the value the optimizer had minimised. The FREM-only "take NM
     // unconditionally to re-center the proposal" arm of the non-IOV path has no twin here.
     // Nelder–Mead end points are certified on stationarity with this solve's own gradient and
     // stall predicate, never on NM's simplex spread (#1527). No `stop_precond`: the IOV BFGS
@@ -4871,8 +4833,7 @@ fn find_ebe_iov_seeded(
     let bfgs_converged = primary.converged();
     let (nm_converged, mut used_fallback) = if !bfgs_converged {
         let partial = x.clone();
-        let mut cold = vec![0.0; n_flat];
-        cold[..n_eta].copy_from_slice(&mu);
+        let cold = cold_point();
         if skip_ode_iov_nm_fallback(model) {
             (false, false)
         } else {
@@ -5078,8 +5039,7 @@ fn find_ebe_iov_seeded(
     if !skip_ode_iov_nm_fallback(model)
         && iov_prior_maha(&x, &mu, n_eta, n_kappa, k_occasions, nested, params) > runaway_limit
     {
-        let mut seed = vec![0.0; n_flat];
-        seed[..n_eta].copy_from_slice(&mu);
+        let seed = cold_point();
         // Certified on stationarity, polish held inside the runaway limit (#1527).
         let (cold, cold_ok) = cert.nelder_mead_recover(&obj, seed, &|p| {
             iov_prior_maha(p, &mu, n_eta, n_kappa, k_occasions, nested, params) <= runaway_limit
@@ -5126,30 +5086,6 @@ fn find_ebe_iov_seeded(
         twin_moved: false,
         kink_stall: ebe_exit == InnerExit::KinkStall,
         iov_scan_moved,
-    }
-}
-
-/// The EBE reported for a subject the IOV marginal refuses when its search is skipped
-/// ([`InnerSolvePolicy::skip_refused`]): the prior mode, η̂ = κ̂ = 0, with a zero `H` and the
-/// refusal objective. Nothing was searched, so no gradient of either kind ran.
-fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
-    let k_occasions = crate::stats::stacked_layout::group_count(subject);
-    EbeResult {
-        eta: DVector::zeros(model.n_eta),
-        h_matrix: DMatrix::zeros(subject.obs_times.len(), model.n_eta),
-        fd_h_redone: false,
-        terminal_hessian: None,
-        ipreds: None,
-        converged: true,
-        used_fallback: false,
-        nm_polished: false,
-        nll: crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
-        kappas: (0..k_occasions).map(|_| DVector::zeros(model.n_kappa)).collect(),
-        hard_reject: false,
-        screen_moved: false,
-        twin_moved: false,
-        kink_stall: false,
-        iov_scan_moved: false,
     }
 }
 

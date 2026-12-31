@@ -724,18 +724,6 @@ fn agq_terms(
     }
 }
 
-/// [`agq_subject_nll`] under a chosen Hessian anchor (`Exact` is Laplace's).
-#[cfg(test)]
-pub(crate) fn agq_subject_objective_anchored(
-    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
-    n_agq: usize, anchor: HessianAnchor,
-) -> f64 {
-    let stack = Stack::new(model, params, 0);
-    let (nodes, weights) = gauss_hermite(n_agq);
-    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
-    agq_subject_nll(model, subject, params, &stack, eta_hat, &nodes, &log_weights, anchor, None)
-}
-
 /// One subject's term of [`agq_population_nll`] at its joint mode `(η̂, κ̂)`: the same
 /// stacked mode, rule and [`agq_subject_evaluate`] call as the population sum, with no
 /// hoisted schedule or retained Hessian, so a caller summing it over subjects reproduces
