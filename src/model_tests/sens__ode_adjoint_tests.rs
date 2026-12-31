@@ -11377,7 +11377,9 @@ const SDE_PARITY_BOUND: f64 = 1e-5;
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_adjoint_matches_reconverged_finite_differences() {
-    for (name, (model, s)) in [("diagonal", sde_fixture()), ("block_sigma", sde_dense_fixture())] {
+    for (name, (model, s)) in
+        [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures())
+    {
         assert!(in_scope(&model, &s), "{name}");
         for interaction in [true, false] {
             let worst = fd_oracle(&model, &s, interaction);
@@ -11575,6 +11577,11 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
         // Measured 2.8e-7 (Laplace), 3.8e-9, 3.2e-9; bound 1e-5 is SDE_PARITY_BOUND.
         assert!(worst < SDE_PARITY_BOUND, "n_agq={n_agq} exact={exact}: {worst:.2e}");
     }
+    for (name, (model, s)) in sde_coupled_fixtures() {
+        let worst = fd_oracle_agq(&model, &s, 1, true);
+        eprintln!("sde {name} Laplace worst {worst:.3e}");
+        assert!(worst < SDE_PARITY_BOUND, "{name} Laplace: {worst:.2e}");
+    }
 }
 
 /// The covariance R-matrix of an SDE subject (the variance rows as one more stage of the
@@ -11588,7 +11595,7 @@ fn sde_laplace_and_agq_match_reconverged_fd() {
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn sde_covariance_hessian_matches_fd_of_the_gradient() {
-    for (model, s) in [sde_fixture(), sde_dense_fixture()] {
+    for (_, (model, s)) in [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures()) {
         for (objective, bound) in [
             (Objective::Foce, 3e-7),
             (Objective::Focei, 1e-9),
@@ -11821,6 +11828,53 @@ fn sde_dense_fixture() -> (CompiledModel, Subject) {
     (model, s)
 }
 
+/// SDE fixtures whose residual covariance takes the coupled form: a `block_sigma` within a
+/// row, one under `iiv_on_ruv`, and one across two endpoints sampled at the same times.
+fn sde_coupled_fixtures() -> [(&'static str, (CompiledModel, Subject)); 3] {
+    let (block, s) = sde_dense_fixture();
+    let base = SDE_ONE_CPT.replace(
+        "  sigma PROP_ERR ~ 0.1 (sd)\n",
+        "  block_sigma (PROP_ERR, ADD_ERR) = [0.01, 0.004, 0.04]\n",
+    );
+    let parse = |src: &str| with_tol(parse_model_string(src).unwrap(), 1e-11, 1e-13);
+    let iiv = base
+        .replace("  omega ETA_KA ~ 0.40\n", "  omega ETA_KA ~ 0.40\n  omega ETA_RUV ~ 0.05\n")
+        .replace(
+            "DV ~ proportional(PROP_ERR)",
+            "DV ~ combined(PROP_ERR, ADD_ERR)\n  iiv_on_ruv = ETA_RUV",
+        );
+    let percmt = base.replace(
+        "DV ~ proportional(PROP_ERR)",
+        "CMT=1: DV ~ proportional(PROP_ERR)\n  CMT=2: DV ~ additive(ADD_ERR)",
+    );
+    let mut two = s.clone();
+    two.obs_times = s.obs_times.iter().flat_map(|&t| [t, t]).collect();
+    two.observations = s.observations.iter().flat_map(|&y| [y, y * 1.08 + 0.05]).collect();
+    two.obs_cmts = s.obs_cmts.iter().flat_map(|_| [1, 2]).collect();
+    two.cens = vec![0; two.obs_times.len()];
+    two.occasions = vec![1; two.obs_times.len()];
+    [
+        ("block_sigma", (block, s.clone())),
+        ("iiv", (parse(&iiv), s)),
+        ("percmt", (parse(&percmt), two)),
+    ]
+}
+
+/// The coupled fixtures' outer gradient at a `ρ` other than the declared one (the filter reads
+/// the live value), in the default tier: against the reconverged difference of production.
+#[test]
+fn sde_coupled_gradient_at_a_moved_rho_matches_fd() {
+    for (name, (model, s)) in sde_coupled_fixtures() {
+        let mut p = moved_params(&model);
+        p.residual_correlations[0].rho += 0.07;
+        for interaction in [true, false] {
+            let (worst, _) = fd_oracle_at(&model, &model, &s, &p, interaction);
+            eprintln!("sde {name} moved rho interaction={interaction} worst {worst:.3e}");
+            assert!(worst < SDE_PARITY_BOUND, "{name} interaction={interaction}: {worst:.2e}");
+        }
+    }
+}
+
 /// The per-row inner assemblers on an SDE subject read the EKF variance rows beside the
 /// predictions (`exact_obs_grads_into` with σ): `analytic_eta_nll_value_gradient_with_schedule`
 /// (the inner search, HMC, the IMH refresh) on its diagonal and dense-`R` (`block_sigma`)
@@ -11836,17 +11890,20 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
         analytic_eta_nll_value_gradient_with_schedule,
     };
     use crate::stats::likelihood::{individual_nll, individual_nll_iov};
-    let eta = [0.08, -0.06, 0.1];
+    let etas = [0.08, -0.06, 0.1, 0.15];
     let mut worst = 0.0f64;
-    for (name, (model, s)) in [("diagonal", sde_fixture()), ("dense", sde_dense_fixture())] {
+    for (name, (model, s)) in
+        [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures())
+    {
         let p = &model.default_params;
-        assert_eq!(model.residual_cov_theta(&p.theta).is_dense(), name == "dense");
+        let eta = &etas[..model.n_eta];
+        assert_eq!(model.residual_cov_theta(&p.theta).is_dense(), name != "diagonal");
         let l = |e: &[f64]| individual_nll(&model, &s, &p.theta, e, &p.omega, &p.sigma.values);
-        let g = analytic_eta_nll_gradient(&model, &s, &p.theta, &eta, &p.omega, &p.sigma.values)
+        let g = analytic_eta_nll_gradient(&model, &s, &p.theta, eta, &p.omega, &p.sigma.values)
             .expect("served");
         // The same gradient without the variance rows' η-jets: the term the test exists for.
-        let fd: Vec<f64> = (0..3).map(|a| richardson(&l, &eta, a, 1e-4)).collect();
-        let w = (0..3).fold(0.0f64, |w, a| {
+        let fd: Vec<f64> = (0..eta.len()).map(|a| richardson(&l, eta, a, 1e-4)).collect();
+        let w = (0..eta.len()).fold(0.0f64, |w, a| {
             assert!(fd[a].is_finite() && g[a].is_finite(), "{name}: {} vs {}", g[a], fd[a]);
             w.max((g[a] - fd[a]).abs() / (1.0 + fd[a].abs()))
         });
@@ -11860,7 +11917,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 &model,
                 &s,
                 &p.theta,
-                &eta,
+                eta,
                 &p.omega,
                 &p.sigma.values,
                 model.residual_cov_theta(&p.theta),
@@ -11874,7 +11931,7 @@ fn sde_per_row_inner_gradients_match_fd_of_the_production_objective() {
                 Some(&mut extras),
             )
             .expect("served");
-            let (v, want) = (extras.value.expect("the value is fused"), l(&eta));
+            let (v, want) = (extras.value.expect("the value is fused"), l(eta));
             eprintln!("sde fused value {v} vs {want}");
             // Measured equal to the last bit.
             assert!((v - want).abs() < 1e-12 * want.abs().max(1.0), "{v} vs {want}");
@@ -11943,21 +12000,22 @@ fn sde_tv_subject_matches_reconverged_fd() {
 /// individual objective.
 #[test]
 fn sde_fixed_eta_scores_match_fd() {
-    for (model, s) in [sde_fixture(), sde_dense_fixture()] {
+    for (_, (model, s)) in [("diagonal", sde_fixture())].into_iter().chain(sde_coupled_fixtures()) {
         let p = moved_params(&model);
-        let eta = [0.08, -0.06, 0.1];
+        let etas = [0.08, -0.06, 0.1, 0.15];
+        let eta = &etas[..model.n_eta];
         let l = |th: &[f64], sg: &[f64], e: &[f64]| {
             crate::stats::likelihood::individual_nll(&model, &s, th, e, &p.omega, sg)
         };
         let (_, dt, ds) =
-            fixed_eta_data_score(&model, &s, &p.theta, &p.sigma.values, &eta).expect("served");
+            fixed_eta_data_score(&model, &s, &p.theta, &p.sigma.values, eta).expect("served");
         let mut worst = 0.0f64;
         for k in 0..p.theta.len() {
             let st = 1e-5 * p.theta[k];
             let (mut a, mut b) = (p.theta.clone(), p.theta.clone());
             a[k] += st;
             b[k] -= st;
-            let fd = (l(&a, &p.sigma.values, &eta) - l(&b, &p.sigma.values, &eta)) / (2.0 * st);
+            let fd = (l(&a, &p.sigma.values, eta) - l(&b, &p.sigma.values, eta)) / (2.0 * st);
             assert!(dt[k].is_finite() && fd.is_finite(), "theta {k}");
             worst = worst.max((dt[k] - fd).abs() / (1.0 + fd.abs()));
         }
@@ -11966,16 +12024,16 @@ fn sde_fixed_eta_scores_match_fd() {
             let (mut a, mut b) = (p.sigma.values.clone(), p.sigma.values.clone());
             a[k] += st;
             b[k] -= st;
-            let fd = (l(&p.theta, &a, &eta) - l(&p.theta, &b, &eta)) / (2.0 * st);
+            let fd = (l(&p.theta, &a, eta) - l(&p.theta, &b, eta)) / (2.0 * st);
             assert!(ds[k].is_finite() && fd.is_finite(), "sigma {k}");
             worst = worst.max((ds[k] - fd).abs() / (1.0 + fd.abs()));
         }
         let g =
-            fixed_theta_data_eta_grad(&model, &s, &p.theta, &p.sigma.values, &eta).expect("served");
-        let prior = &p.omega.inv * nalgebra::DVector::from_column_slice(&eta);
-        for k in 0..3 {
+            fixed_theta_data_eta_grad(&model, &s, &p.theta, &p.sigma.values, eta).expect("served");
+        let prior = &p.omega.inv * nalgebra::DVector::from_column_slice(eta);
+        for k in 0..eta.len() {
             let st = 1e-5;
-            let (mut a, mut b) = (eta, eta);
+            let (mut a, mut b) = (eta.to_vec(), eta.to_vec());
             a[k] += st;
             b[k] -= st;
             let fd = (l(&p.theta, &p.sigma.values, &a) - l(&p.theta, &p.sigma.values, &b))
@@ -18530,5 +18588,74 @@ fn a_gap_clock_ode_hazard_is_exact() {
         }
         let w = fd_oracle_agq(model, s, 1, true);
         assert!(w < 1e-6, "Laplace: {w:.2e}");
+    }
+}
+
+/// A subject with event rows only (a placebo subject: no dose, no concentration) in a
+/// drug-driven hazard: nothing acts, so `H = h·t` with `h = TVH0·e^η` from `t = 0`. A lagged
+/// model and a `TIME`-reading one both take the event walk for it, which must start at zero and
+/// have the `TIME = 0` snapshot.
+#[cfg(feature = "survival")]
+#[test]
+fn an_event_only_subject_accumulates_its_hazard_from_zero() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(2.0, 0.1, 20)
+  theta TVLAG(0.5, 0.01, 2)
+  theta TVH0(0.02, 0.0001, 1.0)
+  omega ETA_H ~ 0.1
+  sigma SIG ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL
+  V     = 10
+  ALAG1 = TVLAG
+  H0    = TVH0 * exp(ETA_H)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[event_model]
+  cmt    = 3
+  type   = tte
+  hazard = H0 * exp(-0.1 * central / V)
+[error_model]
+  DV ~ proportional(SIG)
+";
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(b"ID,TIME,DV,EVID,AMT,CMT,RATE,MDV\n1,50,1,0,.,3,0,0\n2,21,0,0,.,3,0,0\n").unwrap();
+    let timed = src
+        .replace("ALAG1 = TVLAG", "QLAG  = TVLAG")
+        .replace("CL    = TVCL\n", "CL    = TVCL * (1 + 0.01 * TIME)\n");
+    for src in [src.to_string(), timed] {
+        let model = &parse_model_string(&src).unwrap();
+        let (pop, _) = crate::api::read_population_for(
+            model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let theta = &model.default_params.theta;
+        let eta = [0.3];
+        let h = 0.02 * 0.3f64.exp();
+        for (s, (t, event)) in pop.subjects.iter().zip([(50.0, 1.0), (21.0, 0.0)]) {
+            let walk = ode_states_at_g::<f64>(model, s, theta, &eta, &[t]).expect("served");
+            let (cum, _) = cumhaz_hazard_from_states(model, s, 1, &[t], &walk).unwrap();
+            let mut nll = 0.0;
+            crate::stats::likelihood::accumulate_non_gaussian_nll(
+                model, s, theta, &eta, None, 1.0, &mut nll,
+            );
+            let want = h * t - event * h.ln();
+            // The default ODE tolerances.
+            assert!((cum[0] - h * t).abs() < 1e-6, "H {} vs {}", cum[0], h * t);
+            assert!((nll - want).abs() < 1e-6, "nll {nll} vs {want}");
+            let (_, g) =
+                ferx_model::survival::tte_subject_eta_grad(model, s, theta, &eta).expect("exact");
+            assert!((g[0] - (h * t - event)).abs() < 1e-6, "{} vs {}", g[0], h * t - event);
+        }
     }
 }

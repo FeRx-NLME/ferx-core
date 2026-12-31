@@ -3356,7 +3356,7 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
             || event_walk_subject_supported(model, subject)
             // A gap clock needs the walk's segments whatever the subject's records are.
             || (model.n_kappa == 0
-                && model.ode_spec.as_ref().is_some_and(|ode| !ode.gap_clocks().is_empty())
+                && !ode.gap_clocks().is_empty()
                 && crate::sens::ode_provider::ode_walk_model_scope(model)))
 }
 
@@ -3516,7 +3516,9 @@ pub fn ode_states_at_g<T: VmNum>(
     };
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
-    let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
+    // A subject without a dose or concentration record has no snapshot but the `TIME = 0` one.
+    let per_record = crate::pk::subject_needs_per_event_pk(model, subject)
+        && crate::dosing::first_record(subject, subject.doses.len()).is_some();
     let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
         if params[crate::types::PK_IDX_LAGTIME]

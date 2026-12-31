@@ -3135,12 +3135,11 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // own arrival), so the non-init walk is byte-identical. The first event's own segment
     // `[start, t_event]` then integrates with that event's end-of-interval params, matching the
     // convention every other segment uses.
-    // A hazard accumulator accrues from that start with no dose too, and reads `0` at an event
-    // time before it (#1223), as on the dense walk.
-    let hazard = !ode.chz_state_slots.is_empty();
-    if hazard || ode.init_fn.is_some() {
+    // A hazard accumulator accrues from that start with no dose too: a subject with event rows
+    // only starts at 0, not at its first event (#1223).
+    if ode.init_fn.is_some() || !ode.chz_state_slots.is_empty() {
         let start = crate::ode::predictions::subject_integration_start(subject);
-        if start.is_finite() && (hazard || tf(start).br_cmp(Lt, cur_t)) {
+        if start.is_finite() && tf(start).br_cmp(Lt, cur_t) {
             cur_t = tf(start);
         }
     }
@@ -3515,9 +3514,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         .gap_clocks()
         .iter()
         .map(|g| {
-            let mut times: Vec<f64> =
-                crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
-            times.sort_by(f64::total_cmp);
+            let times = crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
             (g.slot, times, 0)
         })
         .collect();
