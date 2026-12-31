@@ -30,35 +30,19 @@ fn value(target: &Target, z: &[f64], free: &[usize]) -> (f64, Vec<f64>) {
     if free.is_empty() || !u.is_finite() {
         return (u, Vec::new());
     }
-    let Target {
-        model,
-        subject,
-        theta,
-        sigma,
-        schedule,
-        ..
-    } = *target;
+    let Target { model, subject, theta, sigma, schedule, .. } = *target;
     let z = levels::stacked(model, subject, z);
     let preds = solve.map(|s| s.preds()).unwrap_or_else(|| {
         let (eta, kappas) = z.split_at(model.n_eta);
-        let kappas: Vec<Vec<f64>> = kappas
-            .chunks(model.n_kappa.max(1))
-            .map(<[f64]>::to_vec)
-            .collect();
+        let kappas: Vec<Vec<f64>> =
+            kappas.chunks(model.n_kappa.max(1)).map(<[f64]>::to_vec).collect();
         let kappas = (model.n_kappa > 0).then_some(kappas.as_slice());
         crate::estimation::saem::draw_predictions(model, subject, theta, eta, kappas, schedule)
     });
     let s = crate::estimation::fixed_eta_gradient::sigma_score_info(
         model, subject, theta, &z, &preds, sigma, free,
     );
-    (
-        u,
-        s.grad
-            .iter()
-            .zip(free)
-            .map(|(g, &k)| g / (2.0 * sigma[k] * sigma[k]))
-            .collect(),
-    )
+    (u, s.grad.iter().zip(free).map(|(g, &k)| g / (2.0 * sigma[k] * sigma[k])).collect())
 }
 
 /// `U` along one coordinate, the others at the mode.
@@ -72,20 +56,14 @@ impl Table {
     /// `prior` is the standard deviation of the coordinate under the prior given the others, `h`
     /// the curvature at the mode.
     pub(super) fn new(
-        mode: f64,
-        prior: f64,
-        h: f64,
-        mut u: impl FnMut(f64) -> f64,
+        mode: f64, prior: f64, h: f64, mut u: impl FnMut(f64) -> f64,
     ) -> Option<Self> {
         let n = NODES as f64;
         let mut x: Vec<f64> = (0..NODES)
             .flat_map(|i| {
                 let e = 2.0 * i as f64 / (n - 1.0) - 1.0;
                 let cell = 2.0 * (i as f64 + 0.5) / n - 1.0;
-                [
-                    mode + 5.0 * prior * e * e.abs(),
-                    mode + 4.0 / h.sqrt() * cell,
-                ]
+                [mode + 5.0 * prior * e * e.abs(), mode + 4.0 / h.sqrt() * cell]
             })
             .collect();
         x.sort_by(f64::total_cmp);
@@ -131,10 +109,7 @@ impl Density<'_> {
     }
 
     fn cell(&self, s: f64) -> usize {
-        self.x
-            .partition_point(|&x| x <= s)
-            .saturating_sub(1)
-            .min(self.x.len() - 2)
+        self.x.partition_point(|&x| x <= s).saturating_sub(1).min(self.x.len() - 2)
     }
 
     fn at(&self, s: f64) -> f64 {
@@ -149,11 +124,7 @@ impl Density<'_> {
 
     pub(super) fn quantile(&self, u: f64) -> f64 {
         let u = u * self.total();
-        let a = self
-            .cd
-            .partition_point(|&c| c <= u)
-            .saturating_sub(1)
-            .min(self.x.len() - 2);
+        let a = self.cd.partition_point(|&c| c <= u).saturating_sub(1).min(self.x.len() - 2);
         let (r, h) = (u - self.cd[a], self.x[a + 1] - self.x[a]);
         let slope = (self.d[a + 1] - self.d[a]) / h;
         let y = 2.0 * r / (self.d[a] + (self.d[a] * self.d[a] + 2.0 * slope * r).max(0.0).sqrt());
@@ -213,11 +184,7 @@ impl Balanced {
             unit[j] = 1.0;
             // The prior's precision of `j`: only the nodes' spread hangs on it.
             let precision = target.prior(&unit).1[j];
-            let prior = if precision > 0.0 {
-                precision.sqrt().recip()
-            } else {
-                1.0
-            };
+            let prior = if precision > 0.0 { precision.sqrt().recip() } else { 1.0 };
             let table = Table::new(at.mode[j], prior, h[(j, j)], |x| {
                 let mut z = at.mode.clone();
                 z[j] = x;
@@ -232,22 +199,12 @@ impl Balanced {
             centre[j] = mean;
             axes.push((j, v, table));
         }
-        Some(Self {
-            m: star.cholesky()?.inverse(),
-            h,
-            centre,
-            axes,
-        })
+        Some(Self { m: star.cholesky()?.inverse(), h, centre, axes })
     }
 
     /// At the draw `z` with `g = ∇U`. `None` where the draw itself has no value.
     pub(super) fn score(
-        &self,
-        at: &Posterior,
-        z: &[f64],
-        g: &[f64],
-        target: &Target,
-        free: &[usize],
+        &self, at: &Posterior, z: &[f64], g: &[f64], target: &Target, free: &[usize],
     ) -> Option<Score> {
         let (here, own) = value(target, z, free);
         if !here.is_finite() {
@@ -293,20 +250,10 @@ impl Balanced {
             star[j] = -c[0] / v;
             diagonal.push((j, 1.0 - c[1] / v - (s + c[0]) * star[j]));
             let share = self.axes.len() as f64 * mass;
-            sigma
-                .iter_mut()
-                .zip(score)
-                .for_each(|(a, b)| *a += b / share);
+            sigma.iter_mut().zip(score).for_each(|(a, b)| *a += b / share);
         }
-        let finite = star
-            .iter()
-            .chain(diagonal.iter().map(|(_, w)| w))
-            .chain(&sigma);
-        finite.clone().all(|v| v.is_finite()).then_some(Score {
-            g: star,
-            w: diagonal,
-            sigma,
-        })
+        let finite = star.iter().chain(diagonal.iter().map(|(_, w)| w)).chain(&sigma);
+        finite.clone().all(|v| v.is_finite()).then_some(Score { g: star, w: diagonal, sigma })
     }
 
     /// `gᵀH*⁻¹g/d` of `g*`.
@@ -325,11 +272,6 @@ impl Balanced {
         let zn = &w * &self.m * c;
         let cross = (&zn + &self.centre * step.transpose()) * 0.5;
         let outer = &self.m * c - &cross - cross.transpose();
-        Correction {
-            mean: -step,
-            outer,
-            sigma: score.sigma,
-            virial,
-        }
+        Correction { mean: -step, outer, sigma: score.sigma, virial }
     }
 }
