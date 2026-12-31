@@ -2082,11 +2082,42 @@ fn saem_readouts_integrate_the_nested_groups() {
     }
 }
 
+/// Five subjects with scaled observations.
+fn one_population(model: &CompiledModel) -> Population {
+    let one = |i: usize| {
+        let mut s = if model.n_kappa > 0 { iov_subject() } else { subject() };
+        s.id = format!("{i}");
+        s.observations.iter_mut().for_each(|y| *y *= 0.8 + 0.1 * i as f64);
+        s
+    };
+    Population {
+        subjects: (0..5).map(one).collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    }
+}
+
+fn fit_with(
+    model: &CompiledModel, population: &Population, kernel: SaemKernel, label: &str,
+) -> FitResult {
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: kernel,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    crate::fit(model, population, &model.default_params, &options).expect(label)
+}
+
 /// A chain hardly moves at the edge of a density that ends where it is positive: the random walk
 /// serves the whole model, as `saem_kernel = rw` does, and the fit names the effect. A kink, or a
 /// density that vanishes at its edge, stays with `hmc`.
 #[test]
-fn a_density_with_an_edge_takes_the_random_walk() {
+fn a_density_with_an_edge_takes_the_walk_only_without_a_score() {
     let of = |kind: &str| MODEL.replace("ETA_CL ~ 0.09", &format!("ETA_CL ~ 0.09 density {kind}"));
     let block =
         "block_omega (ETA_CL, ETA_V) = [0.09, 0.02, 0.05] density copula(ETA_CL = uniform, \
@@ -2100,34 +2131,17 @@ fn a_density_with_an_edge_takes_the_random_walk() {
         ("occasions", kappa, Some("KAPPA_CL")),
         ("epanechnikov", of("epanechnikov"), None),
     ] {
-        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
-        let subjects = || -> Vec<Subject> {
-            let one = |i: usize| {
-                let mut s = if model.n_kappa > 0 { iov_subject() } else { subject() };
-                s.id = format!("{i}");
-                s.observations.iter_mut().for_each(|y| *y *= 0.8 + 0.1 * i as f64);
-                s
-            };
-            (0..5).map(one).collect()
-        };
-        let fit = |kernel| {
-            let population = Population {
-                subjects: subjects(),
-                covariate_names: vec![],
-                dv_column: "DV".into(),
-                input_columns: vec![],
-                exclusions: None,
-                warnings: vec![],
-            };
-            let options = FitOptions {
-                method: EstimationMethod::Saem,
-                saem_kernel: kernel,
-                run_covariance_step: false,
-                verbose: false,
-                ..FitOptions::default()
-            };
-            crate::fit(&model, &population, &model.default_params, &options).expect(label)
-        };
+        let mut model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
+        // An edge density runs on its normal score; the walk serves a model without one.
+        if walks.is_some() {
+            let population = one_population(&model);
+            let r = fit_with(&model, &population, SaemKernel::Hmc, label);
+            assert!(!warns(&r, "has density"), "{label}: {:?}", r.warnings);
+            assert_eq!(r.saem_n_subjects_hmc, Some(5), "{label}");
+        }
+        model.normal_scores = None;
+        let population = one_population(&model);
+        let fit = |kernel| fit_with(&model, &population, kernel, label);
         let hmc = fit(SaemKernel::Hmc);
         let named = |eta: &str| format!("SAEM: {eta} has density");
         assert_eq!(walks.is_some_and(|eta| warns(&hmc, &named(eta))), walks.is_some(), "{label}");

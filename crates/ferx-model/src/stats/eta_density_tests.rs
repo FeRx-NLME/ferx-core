@@ -629,9 +629,9 @@ fn effect_quantiles_are_the_closed_forms() {
 
 /// Every kind, as a parsed model, against every method (#2669 review, findings 1 and 12):
 /// `fit_refusal` refuses exactly the kinds with a kink or an edge, and exactly under the
-/// methods whose reported objective reads the prior's curvature: FOCE and the GN pair.
-/// FOCEI, Laplace, VI's Laplace objective and SAEM's `saem_ofv = focei` run on the twin in
-/// normal scores; IMP, SAEM's own objectives, Bayes and VI's default run every kind. The
+/// methods whose reported objective reads the prior's curvature: FOCE, the GN pair and
+/// SAEM's `saem_ofv = focei` under the random walk. FOCEI, Laplace and VI's Laplace objective
+/// run on the twin in normal scores; IMP, SAEM's own objectives, Bayes and VI's default run every kind. The
 /// refusal names the ETA.
 /// Dies under: any kind dropped from, added to or swapped in `has_kink_or_edge`, or a
 /// method added to or dropped from the gate.
@@ -655,7 +655,7 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
         opts_for.push((format!("{m:?}"), o, reads));
     }
     let o = FitOptions { method: M::Saem, saem_ofv: SaemOfv::Focei, ..FitOptions::default() };
-    opts_for.push(("saem_ofv = focei".into(), o, false));
+    opts_for.push(("saem_ofv = focei".into(), o, true));
     for ofv in [SaemOfv::Imp, SaemOfv::Agq] {
         let o = FitOptions { method: M::Saem, saem_ofv: ofv, ..FitOptions::default() };
         opts_for.push((format!("saem_ofv = {ofv:?}"), o, false));

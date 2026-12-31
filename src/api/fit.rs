@@ -8,7 +8,6 @@ use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
 use crate::pk;
-use crate::types::SaemKernel;
 use ferx_model::dist::{Distribution, StandardNormal};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
@@ -2546,28 +2545,9 @@ fn fit_inner(
         // density has none.
         let scores = normal_scores::of_stage(model, &stage_params, method, &stage_opts);
         let lowered = scores.map(|s| s.lower(&stage_params));
-        // On the normal score a width is a θ without a random effect, which only
-        // `saem_kernel = hmc` moves together with the effects.
         let keep_samples = stage_opts.saem_conddist_keep_samples;
         if let (Some(_), EstimationMethod::Saem) = (scores, method) {
             stage_opts.saem_conddist_keep_samples = true;
-            match stage_opts.saem_kernel {
-                SaemKernel::Auto => {
-                    stage_opts.saem_kernel = SaemKernel::Hmc;
-                    accumulated_warnings.push(
-                        "SAEM samples this model with `saem_kernel = hmc`: its `density` effects \
-                         run in normal scores, where their widths are θs without a random effect"
-                            .to_string(),
-                    );
-                }
-                SaemKernel::Hmc => {}
-                SaemKernel::RandomWalk | SaemKernel::Imh => accumulated_warnings.push(
-                    "the widths of this model's `density` effects move slowly under this \
-                     `saem_kernel`: in normal scores they are θs without a random effect, which \
-                     only `saem_kernel = hmc` moves together with the effects"
-                        .to_string(),
-                ),
-            }
         }
         let (run_model, run_params) = match (scores, &lowered) {
             (Some(s), Some(p)) => (&s.model, p),
