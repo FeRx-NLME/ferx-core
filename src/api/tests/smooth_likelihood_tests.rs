@@ -99,20 +99,14 @@ fn a_modeled_duration_or_rate_has_a_kink() {
     }
 }
 
-/// `TAD` restarts at the arrival, which moves with the lag; in a right-hand side it only bends.
+/// A lag moves `TAD` only in a right-hand side, where its restart bends the state: the dose
+/// into the depot stays a kink. In `[error_model]` the clock is the data's.
 #[test]
-fn a_condition_on_the_time_after_dose_moves_with_the_lag() {
-    let tad = format!("{LAG}\n  F = if (TAD > 2) 1.4 else 1");
-    let oral = "pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG, f=F)";
-    let pop = population(0.0);
-    let got = said(&model(&tad, oral), &pop, &[FoceI]).expect("a warning");
-    assert!(got.contains("so the likelihood jumps"), "{got}");
-    let no_effect = tad.replace(" * exp(ETA_LAG)", "");
-    assert_eq!(said(&model(&no_effect, oral), &pop, &[FoceI]), None);
+fn a_condition_on_the_time_after_dose_is_no_jump() {
+    let (lag, pop) = (LAG.replace("ALAG", "LAGTIME"), population(0.0));
     let ode =
         "ode(obs_cmt=central, states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  \
                d/dt(central) = KA * depot - CL / V * central * (if (TAD > 2) 0.5 else 1)";
-    let lag = LAG.replace("ALAG", "LAGTIME");
     let got = said(&model(&lag, ode), &pop, &[FoceI]).expect("a warning");
     assert!(got.contains("LAGTIME of an absorbed") && got.contains("has a kink"), "{got}");
 }

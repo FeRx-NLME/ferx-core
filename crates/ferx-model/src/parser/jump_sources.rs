@@ -19,10 +19,10 @@ pub struct JumpSources {
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
     clock: bool,
     /// For [`CompiledModel::not_smooth`], which claims a jump only where it was traced: the
-    /// effects followed to a condition, whether that clock is read outside a right-hand side,
-    /// and per lag time, modeled duration or modeled rate its name, compartment and effects.
+    /// effects followed to a condition, and per lag time, modeled duration or modeled rate its
+    /// name, compartment and effects. The clock is not among them: a lag moves it in `[odes]`
+    /// alone, where a restart only bends the state.
     traced_conditions: Vec<bool>,
-    traced_clock: bool,
     traced_times: Vec<(String, DoseAttr, usize, Vec<bool>)>,
 }
 
@@ -97,8 +97,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     let mut switches = HashSet::new();
     // Per statement, for what is claimed rather than feared.
     let mut compared: Vec<HashSet<String>> = Vec::new();
-    let (mut clock, mut traced_clock) = (false, false);
-    let is_clock = |n: &str| n.eq_ignore_ascii_case("TAD") || n.eq_ignore_ascii_case("TAFD");
+    let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
         let read = ty == "individual_parameters" || OUTSIDE_READER_BLOCKS.contains(&ty);
@@ -113,9 +112,10 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         let text = text.replace("->", " ").replace('~', "=").replace(':', "\n");
         let tokens = tokenize(&text).ok()?;
         let tokens = strip_newlines_in_groups(tokens);
-        let reads_clock = tokens.iter().any(|t| matches!(t, Token::Ident(n) if is_clock(n)));
-        clock |= reads_clock;
-        traced_clock |= reads_clock && ty != "odes";
+        clock |= tokens.iter().any(|t| {
+            matches!(t, Token::Ident(n)
+                if n.eq_ignore_ascii_case("TAD") || n.eq_ignore_ascii_case("TAFD"))
+        });
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
@@ -123,7 +123,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             switch_names(statement, &mut own)?;
             switches.extend(own.iter().cloned());
             // In a right-hand side the clock passes the place: the state only bends.
-            if ty != "odes" || !own.iter().any(|n| n == "TIME" || n == "T" || is_clock(n)) {
+            if ty != "odes" || !own.iter().any(|n| n == "TIME" || n == "T") {
                 compared.push(own);
             }
             if let Some(at) = statement.iter().position(|t| *t == Token::Eq) {
@@ -194,11 +194,6 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         })
         .collect();
     let lags: HashSet<String> = lags.iter().map(|p| p.to_ascii_uppercase()).collect();
-    // The time since a dose restarts where the lag puts the arrival.
-    for own in compared.iter_mut().filter(|own| own.iter().any(|n| is_clock(n))) {
-        own.retain(|n| !is_clock(n));
-        own.extend(lags.iter().cloned());
-    }
     Some(JumpSources {
         conditions: effects_of(&switches),
         lags: effects_of(&lags),
@@ -211,7 +206,6 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
                 all
             },
         ),
-        traced_clock,
         traced_times,
     })
 }
@@ -260,7 +254,7 @@ impl CompiledModel {
                                 !jumps && d.rate_mode == RateMode::ModeledDuration
                             }
                             DoseAttr::Rate => !jumps && d.rate_mode == RateMode::ModeledRate,
-                            _ => !jumps || sources.traced_clock || self.bolus_is_read(d),
+                            _ => !jumps || self.bolus_is_read(d),
                         }
                 })
             })?;
