@@ -1354,6 +1354,22 @@ fn a_fit_whose_joint_step_stops_says_so() {
     assert!(warns(&fit, "estimated parameter(s) [BWT]"), "{:?}", fit.warnings);
 }
 
+/// The joint step is not asked for a residual correlation, which no prediction reads: a subject
+/// without a score there stops nothing.
+#[test]
+fn a_residual_correlation_is_left_to_the_plain_m_step() {
+    let (_, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    let text = crate::estimation::saem_shift::tests::EXPONENT_MODEL
+        .replace("theta BWT(0.4, 0.01, 3.0)", "theta BWT(0.75, FIX)\n  theta RHO(0.2, -0.9, 0.95)")
+        .replace("proportional(PROP)", "proportional(PROP)\n  correlation ar1(RHO) by WT");
+    let model = parse_model_string(&text).expect("parses");
+    population.subjects[4].id = "no score after 0 beside a correlation".into();
+    let fit = fit_hmc(&model, population.subjects, &["WT"]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(30));
+    assert!(!warns(&fit, "had no score"), "{:?}", fit.warnings);
+    assert!(warns(&fit, "estimated parameter(s) [RHO]"), "{:?}", fit.warnings);
+}
+
 /// In a mixture every chain moves with the response of the class it was drawn into: clearances four
 /// times apart in the two classes, one exponent.
 #[test]

@@ -4728,8 +4728,10 @@ fn mode_response_mstep(
     (lower, upper): (&[f64], &[f64]), pins: (&mut [f64], &mut [f64]), packs_log: &[bool],
     gamma: f64,
 ) {
+    // A residual correlation is read by no prediction: the step has nothing to move it with.
+    let rho = model.residual_serial.as_ref().map(|s| s.rho_theta);
     let cols: Vec<usize> = (0..log_theta.len())
-        .filter(|&t| !init_params.theta_fixed[t] && pins.0[t] < pins.1[t])
+        .filter(|&t| !init_params.theta_fixed[t] && pins.0[t] < pins.1[t] && Some(t) != rho)
         .collect();
     if cols.is_empty() {
         return;
