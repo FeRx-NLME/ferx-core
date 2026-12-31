@@ -311,8 +311,6 @@ fn omega_line_forms() -> [(&'static str, ferx_core::types::CompiledModel); 4] {
     ]
 }
 
-/// An IOV `kappa` with a density: FOCEI and SAEM fit it on warfarin's occasions, and SAEM's
-/// κ density M-step moves its ω.
 /// `truncated(normal, LO, HI)` was read as the default Gaussian and fitted without its bounds.
 /// At the same parameters, bounds far out change nothing and bounds that cut change the
 /// objective.
@@ -339,6 +337,8 @@ fn a_truncated_normal_keeps_its_bounds() {
     assert!((cut - plain).abs() > 1.0, "{cut} against {plain}");
 }
 
+/// An IOV `kappa` with a density: FOCEI and SAEM fit it on warfarin's occasions, and SAEM's
+/// κ density M-step moves its ω.
 #[test]
 fn a_kappa_density_fits() {
     let src = DENSITY_WARFARIN
