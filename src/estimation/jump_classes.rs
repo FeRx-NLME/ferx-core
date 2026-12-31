@@ -498,7 +498,7 @@ fn least(model: &CompiledModel, subject: &Subject, params: &ModelParameters) -> 
     plain.then_some(())?;
     let keys = model.error_spec.obs_keys(subject);
     let mut sum = 0.0;
-    for (j, (&y, &key)) in subject.observations.iter().zip(&keys).enumerate() {
+    for (j, (&y, &key)) in subject.observations.iter().zip(keys.iter()).enumerate() {
         let v = |f: f64| model.error_spec.variance_at(key, f, &params.sigma.values);
         let (a2, b2) = (v(0.0), v(1.0) - v(0.0));
         ((v(2.0) - a2 - 4.0 * b2).abs() <= 1e-12 * v(2.0)).then_some(())?;
