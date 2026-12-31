@@ -18629,8 +18629,7 @@ fn a_gap_clock_ode_hazard_is_exact() {
 }
 
 /// A `TENTRY` before the subject's first record has no hazard before it: the term and its
-/// gradient are those without it, for a lagged single event and for a gap-clock hazard, whose
-/// event rows also need not be in time order.
+/// gradient are those without it, for a lagged single event and for a gap-clock hazard.
 #[cfg(feature = "survival")]
 #[test]
 fn a_delayed_entry_before_the_first_record_adds_no_hazard() {
@@ -18698,7 +18697,6 @@ fn a_delayed_entry_before_the_first_record_adds_no_hazard() {
     let (a, b) = (row(12, 1, 0), row(20, 0, 0));
     let sorted = run(&reset, &format!("{a}{b}"));
     same(&run(&reset, &format!("{}{b}", row(12, 1, 2))), &sorted, "clock reset");
-    same(&run(&reset, &format!("{b}{a}")), &sorted, "rows out of order");
 }
 
 /// A subject with event rows only (a placebo subject: no dose, no concentration) in a

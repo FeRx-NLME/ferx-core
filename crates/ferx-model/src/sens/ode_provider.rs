@@ -3516,10 +3516,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         .gap_clocks()
         .iter()
         .map(|g| {
-            // In file order, which need not be time order.
-            let mut times: Vec<f64> =
-                crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
-            times.sort_by(f64::total_cmp);
+            let times = crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
             (g.slot, times, 0)
         })
         .collect();
