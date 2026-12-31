@@ -10670,6 +10670,57 @@ fn an_absorbed_cold_incumbent_is_not_displaced_by_a_point_between_the_two() {
     assert!(adopt_warm_start(false, 89.0, state.best_ofv));
 }
 
+/// #3812: adopting the incumbent's lower modes re-scores every tracker, **upward** too: the
+/// incumbent at 100 is 100.6 on its lower modes, so a trial at 100.3 now improves on it, where
+/// the abandoned modes' 100 would have rejected it, and one at 100.7 still does not. Each
+/// tracker is asserted on its own, so dropping any one of the updates names it. A tracker
+/// whose incumbent is elsewhere is not re-scored.
+#[test]
+fn adopted_lower_modes_rescore_the_incumbent_upward() {
+    let xs_inc = vec![0.1, 0.2, 0.3];
+    let mut state = new_nlopt_state(2, 2, &xs_inc, SalvageGuardPolicy::Off);
+    state.best_ofv = 100.0;
+    state.pred_jac = Some(vec![vec![DVector::zeros(2); 3]; 2]);
+    let mut best = BestPoint::new();
+    assert!(best.observe(31, &xs_inc, 100.0, 100.0));
+    let solve = |v: f64| IncumbentSolve {
+        xs: xs_inc.clone(),
+        etas: vec![DVector::from_element(2, v); 2],
+        h_mats: vec![DMatrix::identity(2, 2); 2],
+        kappas: vec![Vec::new(); 2],
+        class_etas: Vec::new(),
+        scores: None,
+        kappa_seeded: vec![false; 2],
+    };
+    let mut held = Some(solve(1.0));
+    let mut last_gradient = Some(vec![1.0, 2.0, 3.0]);
+    let mut plateau = (100.0, 20usize, 32usize);
+    let model = make_model();
+    adopt_lower_modes(
+        &mut state,
+        &mut best,
+        &mut held,
+        &mut last_gradient,
+        &mut plateau,
+        (100.6, 100.5),
+        &model,
+        solve(-0.5),
+    );
+    assert_eq!(state.cached_etas, vec![DVector::from_element(2, -0.5); 2]);
+    assert_eq!(state.cached_etas_kind, PrevEtas::Solved);
+    assert!(state.pred_jac.is_none(), "the abandoned modes' response goes with them");
+    assert_eq!(state.best_ofv, 100.6);
+    assert!(adopt_warm_start(false, 100.3, state.best_ofv), "100.3 beats the true 100.6");
+    assert!(!adopt_warm_start(false, 100.7, state.best_ofv));
+    assert_eq!(best.get().map(|b| (b.ofv, b.ofv_clean)), Some((100.6, 100.5)));
+    assert!(!best.observe(33, &[0.4, 0.5, 0.6], 100.7, 100.7), "100.7 is not restored");
+    assert_eq!(held.as_ref().map(|h| h.etas[0][0]), Some(-0.5));
+    assert!(last_gradient.is_none(), "the abandoned modes' gradient is stale");
+    assert_eq!(plateau, (100.6, 32, 32));
+    best.rescore(&[9.0, 9.0, 9.0], 1.0, 1.0);
+    assert_eq!(best.ofv(), 100.6, "another point's score does not move the incumbent");
+}
+
 /// The basin probe's absorb arm on a real fit, fast enough for every PR (#2674): the
 /// 10-subject Michaelis–Menten trap `tests/fixtures/mm_basin_shift/mm_basin10.csv` with the
 /// warm-start predictor off, once at the shipped share and once at 30 %. The

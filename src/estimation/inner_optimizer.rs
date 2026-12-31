@@ -8110,7 +8110,7 @@ const SCREEN_POOL: usize = 32;
 const SCREEN_SD_MULT: f64 = 2.0;
 /// Least Ω⁻¹-metric distance from the incumbent η̂ at which a #2013 screen descent counts
 /// as a different mode.
-const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
+pub(super) const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 
 /// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
 /// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
