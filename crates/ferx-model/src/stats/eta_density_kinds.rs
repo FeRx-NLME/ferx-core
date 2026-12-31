@@ -54,7 +54,7 @@ fn ln1p_over<T: PkNum>(u: T, lambda: T) -> T {
 }
 
 /// `expm1(λu)/λ`, exact through λ = 0 (where it is `u`).
-fn expm1_over<T: PkNum>(u: T, lambda: T) -> T {
+pub(super) fn expm1_over<T: PkNum>(u: T, lambda: T) -> T {
     u * (lambda * u).jet_unary(JetFn::Exprel)
 }
 

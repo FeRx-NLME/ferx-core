@@ -4,12 +4,14 @@ use crate::columns::{
 };
 use crate::math::PortableMath;
 use crate::parser::covariate_model::CovariateStatBindings;
+use crate::parser::eta_shape::{ShapeKind, ShapeOut};
 use crate::sens::num::NonRecRead;
 use crate::sim::adaptive::{
     round_to_message, validate_increasing_finite, AdaptiveAction, AdaptiveDosingSpec,
     AdaptiveRoute, AdaptiveRule, Comparison, DecisionCovariates, DoseKnowledge, DoseStep,
     DoseValue, IntervalStep,
 };
+use crate::stats::normal_scores;
 use crate::stats::residual_error::FOp;
 use crate::types::*;
 use regex::Regex;
@@ -4839,6 +4841,8 @@ pub struct ParseBindings {
     /// `None` (the default, and what every string entry point supplies) resolves
     /// against the process's working directory.
     pub model_dir: Option<std::path::PathBuf>,
+    /// Compile the model's twin in normal scores (`stats::normal_scores`), not the model.
+    pub normal_scores: bool,
 }
 
 /// The data-derived bindings a compiled model was parsed with (#1621).
@@ -4898,10 +4902,45 @@ fn reject_parameter_case_twins(
     Ok(())
 }
 
+/// What a parse holds of the model's twin in normal scores ([`normal_scores`]).
+enum ScoreTwin {
+    None,
+    Wanted,
+    /// This parse is the twin's: its scores, and its first θ of its own.
+    Of(Vec<normal_scores::Score>, usize),
+}
+
+impl ScoreTwin {
+    fn scores(&self) -> &[normal_scores::Score] {
+        match self {
+            ScoreTwin::Of(scores, _) => scores,
+            _ => &[],
+        }
+    }
+}
+
 /// [`parse_full_model`] with every data-derived binding supplied.
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
 ) -> Result<ParsedModel, String> {
+    let (mut parsed, twin) = parse_model_or_twin(content, bindings)?;
+    if matches!(twin, ScoreTwin::Wanted) {
+        let of_twin = ParseBindings { normal_scores: true, ..bindings.clone() };
+        let of = &parsed.model;
+        let built = parse_model_or_twin(content, &of_twin).and_then(|(p, twin)| match twin {
+            ScoreTwin::Of(s, first) => {
+                Ok(Box::new(normal_scores::NormalScores::new(p.model, s, first, of)))
+            }
+            _ => Err("no twin in normal scores".to_string()),
+        });
+        parsed.model.normal_scores = Some(built);
+    }
+    Ok(parsed)
+}
+
+fn parse_model_or_twin(
+    content: &str, bindings: &ParseBindings,
+) -> Result<(ParsedModel, ScoreTwin), String> {
     let level_bindings = &bindings.levels;
     let mut extracted = extract_blocks(content)?;
     // A deprecated block (`[initial_values]`) is a warning, not an error (#2913):
@@ -4967,13 +5006,13 @@ pub fn parse_full_model_with(
     // ── Required blocks ──
     let param_lines = blocks.get("parameters").ok_or("Missing [parameters] block")?;
     let (
-        thetas,
-        omegas,
-        block_omegas,
+        mut thetas,
+        mut omegas,
+        mut block_omegas,
         sigmas,
         block_sigmas,
         eta_names_bsv,
-        kappa_info,
+        mut kappa_info,
         mut vector_theta_decls,
         mut level_block_decls,
         unbound_level_blocks,
@@ -4990,7 +5029,7 @@ pub fn parse_full_model_with(
         false,
     )?;
     // #1716: each `copula (…) ~ FAMILY(θ)` line joins its ETAs' margins into one group.
-    let eta_densities = merge_copula_lines(
+    let mut eta_densities = merge_copula_lines(
         eta_densities,
         param_lines,
         &eta_names_bsv,
@@ -4999,7 +5038,7 @@ pub fn parse_full_model_with(
         |e| block_omegas.iter().any(|b| b.names.len() > 1 && b.names.iter().any(|n| n == e)),
     )?;
     // #1716: the IOV κ densities, over κ positions `0..n_kappa` against Ω_IOV.
-    let kappa_densities = resolve_eta_densities(
+    let mut kappa_densities = resolve_eta_densities(
         param_lines,
         &kappa_info.names_ordered,
         &thetas,
@@ -5009,6 +5048,38 @@ pub fn parse_full_model_with(
         },
         true,
     )?;
+    let mut twin = if normal_scores::wanted(&eta_densities, &kappa_densities, &thetas) {
+        ScoreTwin::Wanted
+    } else {
+        ScoreTwin::None
+    };
+    if bindings.normal_scores {
+        let first = thetas.len();
+        let names: Vec<String> = thetas.iter().map(|t| t.name.clone()).collect();
+        let sigma_names: Vec<String> = sigmas
+            .iter()
+            .map(|s| s.name.clone())
+            .chain(block_sigmas.iter().flat_map(|b| b.names.clone()))
+            .collect();
+        let class_omegas = match blocks.get("mixture") {
+            Some(l) => {
+                parse_mixture_block(l, &names, &eta_names_bsv, &sigma_names)?.omega_overrides
+            }
+            None => Vec::new(),
+        };
+        let scores = normal_scores::to_scores(normal_scores::Declared {
+            thetas: &mut thetas,
+            omegas: &mut omegas,
+            blocks: &mut block_omegas,
+            kappas: &mut kappa_info,
+            eta_names: &eta_names_bsv,
+            eta_densities: &mut eta_densities,
+            kappa_densities: &mut kappa_densities,
+            class_omegas: &class_omegas,
+        })?;
+        twin = ScoreTwin::Of(scores, first);
+    }
+    let scores = twin.scores();
     // Install the θ level table for the remainder of this parse so a
     // gather (`PLACEBO[IDX]`) resolves identically in every block that parses
     // expressions. Dropped at the end of `parse_full_model`, restoring whatever
@@ -5458,6 +5529,7 @@ pub fn parse_full_model_with(
                 d.read_expr(i, Expression::Eta(off + k)).map(|e| (off + k, e))
             })
         })
+        .chain(scores.iter().map(|s| s.read_expr(n_bsv)))
         .collect();
     for d in &kappa_densities {
         for &k in &d.etas {
@@ -6517,7 +6589,8 @@ pub fn parse_full_model_with(
     // written by hand is exclusive, and the two spellings took different engines.
     let outside_idents = identifiers_of_blocks(&extracted, OUTSIDE_READER_BLOCKS);
     let mut density_shape_thetas = HashSet::new();
-    if !eta_densities.is_empty() || !kappa_densities.is_empty() {
+    // The twin reads its densities' θs in the model by design.
+    if !bindings.normal_scores && !(eta_densities.is_empty() && kappa_densities.is_empty()) {
         let mut data_thetas = HashSet::new();
         collect_theta_eta_in_stmts(&indiv_stmts, &mut data_thetas, &mut HashSet::new());
         for &idx in eta_densities.iter().chain(&kappa_densities).flat_map(|d| &d.shape_thetas) {
@@ -6879,7 +6952,7 @@ pub fn parse_full_model_with(
             "MIXNUM is a reserved read-only mixture index and may not be assigned".to_string()
         );
     }
-    let mixture_spec: Option<crate::types::MixtureSpec> =
+    let mut mixture_spec: Option<crate::types::MixtureSpec> =
         if let Some(mix_lines) = blocks.get("mixture") {
             Some(parse_mixture_block(
                 mix_lines,
@@ -6904,6 +6977,11 @@ pub fn parse_full_model_with(
             }
             None
         };
+
+    // A class variance of an effect in scores is a θ of the twin.
+    if let Some(m) = mixture_spec.as_mut() {
+        m.omega_overrides.retain(|o| !scores.iter().any(|s| s.is_eta(&eta_names_bsv, &o.name)));
+    }
 
     // Build the numeric per-class Omega/Sigma into `default_params.mixture`
     // (#977 Phase 2). Uses the just-built base Omega/Sigma; a local avoids
@@ -6957,6 +7035,7 @@ pub fn parse_full_model_with(
         plan_id: Default::default(),
         eta_densities,
         kappa_densities,
+        normal_scores: None,
         residual_serial: residual_serial.clone(),
         priors: declared_priors,
         // `[priors] from_fit` is read further down, once `extract_blocks` output
@@ -7972,7 +8051,7 @@ pub fn parse_full_model_with(
     // `check_absorption_flip_flop_no_twin`, which key on `absorption_ode_equivalent.is_none()` and
     // run on every entry point. The warning carries the twin parser's own message.
     if let Some(src) = absorption_ode_equivalent_src {
-        match crate::types::AbsorptionOdeEquivalent::build(&src) {
+        match crate::types::AbsorptionOdeEquivalent::build(&src, bindings.normal_scores) {
             Ok(eq) => model.absorption_ode_equivalent = Some(eq),
             Err(e) => model.parse_warnings.push(crate::types::absorption_twin_declined_warning(&e)),
         }
@@ -8497,7 +8576,7 @@ pub fn parse_full_model_with(
     };
     model.indiv_param_partials.data_renames = data_column_map.clone();
 
-    Ok(ParsedModel {
+    let parsed = ParsedModel {
         model,
         simulation,
         adaptive_dosing,
@@ -8507,7 +8586,8 @@ pub fn parse_full_model_with(
         covariate_decls,
         block_lines: extracted.block_lines.clone(),
         bindings: bindings.clone(),
-    })
+    };
+    Ok((parsed, twin))
 }
 
 // ── [derived] and [output] block parsers ────────────────────────────────────
@@ -25529,7 +25609,9 @@ fn split_ipred_node(
                 BinOp::Mod => return Err(ipred_unsupported("`%`")),
                 // A random-effect shape transform (#1716) reads an η, which a residual
                 // magnitude may not.
-                BinOp::Shape(..) => return Err(ipred_unsupported("a shape transform")),
+                BinOp::Shape(..) | BinOp::Args => {
+                    return Err(ipred_unsupported("a shape transform"))
+                }
             },
         ),
         Expression::Power(b, x) => (vec![b, x], FOp::Pow),
@@ -27491,6 +27573,19 @@ pub enum BinOp {
     /// node of its own, so every walker that recurses into a `BinOp`'s operands
     /// sees the η inside it; the kernel is `crate::parser::eta_shape::shape_g`.
     Shape(crate::parser::eta_shape::ShapeKind, crate::parser::eta_shape::ShapeOut),
+    /// `(l, r)`: the argument list of a [`Self::Shape`] of more than two operands, on its
+    /// right side; no value of its own.
+    Args,
+}
+
+/// The right-side operands of a [`BinOp::Shape`] node, in order.
+fn shape_args(rhs: &Expression) -> Vec<&Expression> {
+    match rhs {
+        Expression::BinOp(first, BinOp::Args, rest) => {
+            std::iter::once(&**first).chain(shape_args(rest)).collect()
+        }
+        one => vec![one],
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -31036,6 +31131,12 @@ pub fn eval_expr<E: EvalEnv>(
             let raw = eval_expr(idx, theta, eta, env, nn_outputs);
             eval_gather(spec, theta, raw)
         }
+        Expression::BinOp(lhs, BinOp::Shape(kind, out), rhs) => {
+            let mut args = vec![eval_expr(lhs, theta, eta, env, nn_outputs)];
+            let list = shape_args(rhs);
+            args.extend(list.iter().map(|a| eval_expr(a, theta, eta, env, nn_outputs)));
+            crate::parser::eta_shape::shape_f64(*kind, *out, &args)
+        }
         Expression::BinOp(lhs, op, rhs) => {
             let l = eval_expr(lhs, theta, eta, env, nn_outputs);
             let r = eval_expr(rhs, theta, eta, env, nn_outputs);
@@ -31059,7 +31160,9 @@ pub fn eval_expr<E: EvalEnv>(
                         l.rem_euclid(r)
                     }
                 }
-                BinOp::Shape(kind, out) => crate::parser::eta_shape::shape_f64(*kind, *out, l, r),
+                BinOp::Shape(..) | BinOp::Args => {
+                    unreachable!("a shape evaluates its own operands")
+                }
             }
         }
         Expression::UnaryFn(name, arg) => {
@@ -31565,7 +31668,6 @@ pub fn ip_op_pops(op: &Op) -> Option<usize> {
         | Op::Div
         | Op::Pow
         | Op::Mod
-        | Op::Shape(_)
         | Op::CmpLt
         | Op::CmpLe
         | Op::CmpGt
@@ -31574,6 +31676,7 @@ pub fn ip_op_pops(op: &Op) -> Option<usize> {
         | Op::CmpNe
         | Op::LogicAnd
         | Op::LogicOr => 2,
+        Op::Shape(kind) => kind.arity(),
         Op::JumpIfFalse(_) | Op::Jump(_) => return None,
     })
 }
@@ -32215,7 +32318,6 @@ pub fn scan_stack_depth(ops: &[Op]) -> (i32, i32) {
             | Op::Mul
             | Op::Div
             | Op::Mod
-            | Op::Shape(_)
             | Op::Pow
             | Op::CmpLt
             | Op::CmpLe
@@ -32225,6 +32327,7 @@ pub fn scan_stack_depth(ops: &[Op]) -> (i32, i32) {
             | Op::CmpNe
             | Op::LogicAnd
             | Op::LogicOr => -1,
+            Op::Shape(kind) => 1 - kind.arity() as i32,
             Op::Exp
             | Op::Ln
             | Op::Sqrt
@@ -32334,6 +32437,8 @@ pub fn compile_expr_into(bc: &mut Bytecode, expr: &Expression) {
             compile_expr_into(bc, lhs);
             compile_expr_into(bc, rhs);
             bc.ops.push(match op {
+                // Its operands stay on the stack for the shape that pops them.
+                BinOp::Args => return,
                 BinOp::Add => Op::Add,
                 BinOp::Sub => Op::Sub,
                 BinOp::Mul => Op::Mul,
@@ -32454,6 +32559,7 @@ pub trait Lane: Copy {
     fn splat(x: f64) -> Self;
     fn map(self, f: impl Fn(f64) -> f64) -> Self;
     fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self;
+    fn map_all(args: &[Self], f: impl Fn(&[f64]) -> f64) -> Self;
     /// `Some(b)` when `f(lane)` is `b` in every lane, `None` when the lanes disagree.
     fn all_same(self, f: impl Fn(f64) -> bool) -> Option<bool>;
 }
@@ -32470,6 +32576,9 @@ impl Lane for f64 {
     #[inline(always)]
     fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
         f(self, o)
+    }
+    fn map_all(args: &[Self], f: impl Fn(&[f64]) -> f64) -> Self {
+        f(args)
     }
     #[inline(always)]
     fn all_same(self, f: impl Fn(f64) -> bool) -> Option<bool> {
@@ -32489,6 +32598,9 @@ impl<const N: usize> Lane for [f64; N] {
     #[inline(always)]
     fn zip(self, o: Self, f: impl Fn(f64, f64) -> f64) -> Self {
         std::array::from_fn(|i| f(self[i], o[i]))
+    }
+    fn map_all(args: &[Self], f: impl Fn(&[f64]) -> f64) -> Self {
+        std::array::from_fn(|i| f(&args.iter().map(|a| a[i]).collect::<Vec<f64>>()))
     }
     #[inline(always)]
     fn all_same(self, f: impl Fn(f64) -> bool) -> Option<bool> {
@@ -32593,7 +32705,14 @@ pub fn eval_bytecode_lanes<L: Lane>(
             Op::Div => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a / b }),
             Op::Pow => binary!(|b, e| b.ppowf(e)),
             Op::Mod => binary!(|a, b| if b.abs() < 1e-30 { 0.0 } else { a.rem_euclid(b) }),
-            Op::Shape(kind) => binary!(|eta, s| crate::parser::eta_shape::shape_g(kind, eta, s)),
+            Op::Shape(kind) if kind.arity() == 2 => {
+                binary!(|eta, s| crate::parser::eta_shape::shape_g(kind, &[eta, s]))
+            }
+            Op::Shape(kind) => {
+                let mut args: Vec<L> = (0..kind.arity()).map(|_| pop!()).collect();
+                args.reverse();
+                push!(L::map_all(&args, |a| crate::parser::eta_shape::shape_g(kind, a)));
+            }
             Op::Exp => unary!(|v| v.pexp()),
             Op::Ln => unary!(|v| (if v >= 1e-30 { v } else { 1e-30 }).pln()),
             Op::Sqrt => unary!(|v| (if v >= 0.0 { v } else { 0.0 }).sqrt()),
@@ -32885,9 +33004,9 @@ pub fn eval_bytecode_range_g<T: crate::sens::num::vm::VmNum>(
             }
             // The same kernel the `f64` VM runs, over `T`: exact jets (#1716).
             Op::Shape(kind) => {
-                let s = pop!();
-                let eta = pop!();
-                push!(crate::parser::eta_shape::shape_g(kind, eta, s));
+                let mut args: Vec<T> = (0..kind.arity()).map(|_| pop!()).collect();
+                args.reverse();
+                push!(crate::parser::eta_shape::shape_g(kind, &args));
             }
             Op::Mod => {
                 let b = pop!();
@@ -36691,8 +36810,18 @@ pub fn differentiate_with_chain(
             // ∂h(l; r) = ∂h/∂η · l' + ∂h/∂s · r', the partials being the kernel's
             // own (`ShapeOut::DEta` / `DShape`). A partial node is a first
             // derivative already, and nothing differentiates twice.
-            BinOp::Shape(kind, crate::parser::eta_shape::ShapeOut::Value) => {
-                use crate::parser::eta_shape::ShapeOut;
+            BinOp::Shape(kind @ ShapeKind::Quantile(_), ShapeOut::Value) => (0..)
+                .zip(std::iter::once(&**l).chain(shape_args(r)))
+                .fold(Expression::Literal(0.0), |sum, (k, arg)| {
+                    let part = BinOp::Shape(
+                        *kind,
+                        if k == 0 { ShapeOut::DEta } else { ShapeOut::DArg(k) },
+                    );
+                    let part = Expression::BinOp(l.clone(), part, r.clone());
+                    add(sum, mul(part, differentiate_with_chain(arg, axis, chain)))
+                }),
+            BinOp::Args => unreachable!("differentiate: an argument list has no value"),
+            BinOp::Shape(kind, ShapeOut::Value) => {
                 let part = |out| Expression::BinOp(l.clone(), BinOp::Shape(*kind, out), r.clone());
                 let dl = differentiate_with_chain(l, axis, chain);
                 let dr = differentiate_with_chain(r, axis, chain);
@@ -36891,7 +37020,9 @@ pub fn simplify_expr(expr: &Expression) -> Expression {
                         Expression::BinOp(Box::new(l), *op, Box::new(r))
                     }
                 }
-                BinOp::Mod | BinOp::Shape(..) => Expression::BinOp(Box::new(l), *op, Box::new(r)),
+                BinOp::Mod | BinOp::Shape(..) | BinOp::Args => {
+                    Expression::BinOp(Box::new(l), *op, Box::new(r))
+                }
             }
         }
         Expression::UnaryFn(name, arg) => {

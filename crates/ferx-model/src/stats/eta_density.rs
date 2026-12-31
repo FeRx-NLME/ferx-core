@@ -332,6 +332,28 @@ impl DensityKind {
         matches!(self, Uniform | Arcsine | LogUniform | Pareto | GeneralizedPareto)
     }
 
+    /// Whether its density on ℝ is even.
+    fn symmetric(self) -> bool {
+        use DensityKind::*;
+        matches!(
+            self,
+            StudentT
+                | Logistic
+                | Laplace
+                | Cauchy
+                | PGeneralizedGaussian
+                | Arcsine
+                | Uniform
+                | Biweight
+                | Triweight
+                | Epanechnikov
+                | Cosine
+                | Semicircle
+                | SymTriangular
+                | Normal
+        )
+    }
+
     /// Whether a block of several ETAs can follow it: the multivariate t, the
     /// multivariate log-normal (`lognormal` or `lognormal_mean` on a block, Pumas's
     /// `MvLogNormal`) and the
@@ -478,6 +500,9 @@ use kinds::ln1p_g;
 
 #[path = "eta_density_kinds.rs"]
 pub(crate) mod kinds;
+
+#[path = "eta_density_quantile.rs"]
+pub(crate) mod quantile;
 
 /// `d` with its θ-valued truncation bounds at the values `theta_of(name)` gives (a fit's
 /// estimates, or the parameters a prediction runs at), so the effect it maps to is the
@@ -716,8 +741,7 @@ pub(crate) fn effect_quantiles_at(
                 crate::parser::eta_shape::shape_f64(
                     kind,
                     crate::parser::eta_shape::ShapeOut::Value,
-                    omega.sqrt() * crate::stats::special::normal_inv_cdf(p),
-                    s,
+                    &[omega.sqrt() * crate::stats::special::normal_inv_cdf(p), s],
                 )
             })
             .collect();
@@ -1776,11 +1800,18 @@ pub fn fit_refusal(
     }
     // A kink or an edge under a method whose reported objective reads the prior's curvature
     // at the EBE: the FOCE family, Laplace, VI's Laplace objective, and SAEM under
-    // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself.
+    // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
+    // FOCEI and Laplace run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
     if let Some((k, eta)) = kink_kind(model, params) {
+        let no_twin = match &model.normal_scores {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(why.clone()),
+            None => Some("its shape may leave the range the model file declares".to_string()),
+        };
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
+                M::FoceI | M::Laplace if no_twin.is_none() => return None,
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its
                 // Hessian only places the nodes); Laplace at one node is the curvature.
                 M::Laplace if options.agq_eval_only && options.n_agq > 1 => return None,
@@ -1801,10 +1832,21 @@ pub fn fit_refusal(
             return Some(format!(
                 "`{eta}` follows `density {}`, which has a kink or an edge where its density \
                  is positive, so {m} would read a prior curvature that does not exist there \
-                 and report an objective that may be wrong. Fit it with `method = imp` (its \
-                 OFV is then the importance-sampling −2 log L), `saem` (with `saem_ofv = saem`, \
-                 `imp` or `agq`) or `bayes`",
-                k.name()
+                 and report an objective that may be wrong. {}",
+                k.name(),
+                match no_twin {
+                    None =>
+                        "Fit it with `method = focei` or `laplace`, which read the effect as a \
+                             function of a standard normal score, or with `imp`, `saem` (with \
+                             `saem_ofv = saem`, `imp` or `agq`) or `bayes`"
+                            .to_string(),
+                    Some(why) => format!(
+                        "FOCEI and Laplace would read the effect as a function of a standard \
+                         normal score, which this model does not admit: {why}. Fit it with \
+                         `method = imp` (its OFV is then the importance-sampling −2 log L), \
+                         `saem` (with `saem_ofv = saem`, `imp` or `agq`) or `bayes`"
+                    ),
+                }
             ));
         }
     }

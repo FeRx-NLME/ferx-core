@@ -1,0 +1,61 @@
+//! Random-effect densities with an edge or a kink under FOCEI and Laplace (normal scores).
+
+use ferx_core::api::read_population_for;
+use ferx_core::parser::model_parser::parse_full_model;
+use ferx_core::types::{EstimationMethod, FitOptions};
+
+const MODEL: &str =
+    "[parameters]\n  theta TVCL(0.15, 0.001, 10.0)\n  theta TVV(8.0, 0.1, 500.0)\n  \
+    theta TVKA(1.0, 0.01, 50.0)\n  omega ETA_CL ~ 0.09 density KIND\n  omega ETA_V ~ 0.04\n  \
+    sigma PROP ~ 0.02\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
+    V = TVV * exp(ETA_V)\n  KA = TVKA\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+    [error_model]\n  DV ~ proportional(PROP)\n";
+
+/// A chain of SAEM, which keeps the effects' own scale, and FOCEI, which runs on their scores:
+/// the reported effects are on one scale and inside the density's support, with a covariance
+/// step and an omega that is the variance.
+#[test]
+fn a_bounded_effect_runs_under_focei_and_in_a_chain() {
+    for kind in ["uniform", "arcsine"] {
+        let parsed = parse_full_model(&MODEL.replace("KIND", kind)).expect("parses");
+        let (pop, _) = read_population_for(
+            &parsed.model,
+            &parsed.covariate_decls,
+            "data/warfarin.csv",
+            None,
+            None,
+            None,
+            &[],
+        )
+        .expect("reads");
+        use EstimationMethod::{FoceI, Laplace, Saem};
+        let mut found = Vec::new();
+        for methods in [vec![FoceI], vec![Laplace], vec![Saem, FoceI]] {
+            let options = FitOptions {
+                method: methods[0],
+                methods: methods.clone(),
+                interaction: true,
+                run_covariance_step: true,
+                saem_n_exploration: 60,
+                saem_n_convergence: 60,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            let r = ferx_core::fit(&parsed.model, &pop, &parsed.model.default_params, &options)
+                .unwrap_or_else(|e| panic!("{kind}, {methods:?}: {e}"));
+            assert!(r.ofv.is_finite(), "{kind}, {methods:?}");
+            let half = (r.omega[(0, 0)] * if kind == "uniform" { 3.0 } else { 2.0 }).sqrt();
+            let widest = r.subjects.iter().map(|s| s.eta[0].abs()).fold(0.0, f64::max);
+            println!(
+                "{kind}, {methods:?}: {:.5}, omega {:?}, widest {widest:.4} of {half:.4}, SE {:?}",
+                r.ofv,
+                r.omega.diagonal().as_slice(),
+                r.se_omega
+            );
+            assert!(widest <= half * (1.0 + 1e-9), "{kind}, {methods:?}: {widest} beyond {half}");
+            assert!(r.se_omega.as_ref().is_some_and(|se| se[0].is_finite() && se[0] > 0.0));
+            found.push(r.ofv);
+        }
+        assert!((found[0] - found[2]).abs() < 1e-2, "{kind}: {found:?}");
+    }
+}

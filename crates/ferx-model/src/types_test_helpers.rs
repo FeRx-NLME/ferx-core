@@ -120,6 +120,7 @@ pub fn bare_model(default_params: ModelParameters) -> CompiledModel {
         analytical_init: Vec::new(),
         analytic_readout: None,
         eta_densities: Vec::new(),
+        normal_scores: None,
         kappa_densities: Vec::new(),
         ruv_magnitude: None,
         absorption_ode_equivalent: None,

@@ -22,6 +22,7 @@
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 
+use crate::estimation::normal_scores;
 use crate::estimation::uncertainty_samples::fitted_params_from_result;
 use crate::types::*;
 use nalgebra::DVector;
@@ -271,6 +272,13 @@ fn run_sir_resolved(
         .in_context("run_sir"));
     }
 
+    // A fit that ran on the twin in normal scores is scored there.
+    let scores = normal_scores::of_stage(model_ref, &params, options.method, options);
+    let at = scores.map(|s| s.lower(&params));
+    let modes = scores.zip(at.as_ref()).map(|(s, at)| normal_scores::lower_modes(s, fit, at));
+    let own_fit = fit;
+    let fit = modes.as_ref().unwrap_or(own_fit);
+
     // --- Reconstruct eta_hats ----------------------------------------------
     let eta_hats: Vec<DVector<f64>> = fit.subjects.iter().map(|s| s.eta.clone()).collect();
     // The draws' warm starts, as the in-fit SIR hands them: each subject's η̂ and κ̂
@@ -299,17 +307,27 @@ fn run_sir_resolved(
     })?;
 
     // --- Run SIR (identical to the inline path in fit()) ------------------
+    let twin_cov = scores
+        .zip(at.as_ref())
+        .and_then(|(s, at)| normal_scores::lower_covariance(s, cov, at, &params));
+    let keep = options.sir_keep_samples;
+    let sir_options = FitOptions { sir_keep_samples: keep || scores.is_some(), ..options.clone() };
     let sir = crate::estimation::sir::run_sir_core_coded(
-        model_ref,
+        scores.map_or(model_ref, |s| &s.model),
         pop_ref,
-        &params,
+        at.as_ref().unwrap_or(&params),
         &warm,
-        cov,
+        twin_cov.as_ref().unwrap_or(cov),
         // The data OFV (#254): `run_sir_core` adds the prior penalty itself, so the
         // penalized `fit.ofv` would count it twice.
         fit.ofv_data,
-        options,
+        &sir_options,
     )?;
+    let sir = match (scores, &at) {
+        (Some(s), Some(at)) => normal_scores::lift_sir(s, sir, at, &params, keep),
+        _ => sir,
+    };
+    let fit = own_fit;
 
     // --- Build the augmented FitResult ------------------------------------
     let mut out = fit.clone();

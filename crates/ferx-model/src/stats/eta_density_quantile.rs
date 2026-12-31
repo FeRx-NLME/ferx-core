@@ -1,0 +1,125 @@
+//! A random effect as a function of a standard normal: `η = Q(Φ(z); ω, shapes)`, the
+//! probability integral transform (Nelson et al. 2006, *J. Comput. Graph. Stat.* 15:39;
+//! Liu and Yu 2008), over [`PkNum`]. With `z ~ N(0, 1)` the prior has no edge and no kink
+//! whatever the kind, and `ω`, the shapes and a truncation's bounds act through `η`.
+//!
+//! `Q` is written on both tail masses, `p = Φ(z)` and `q = Φ(−z)`: `1 − p` has no digits left
+//! beyond `z ≈ 8`. A kind without a closed `Q` takes the root of its CDF ([`quantile_root`], a
+//! [`HostFn`]) and three Newton steps over `T`, whose jets are those of the implicit function
+//! `∂Q/∂ψ = −(∂F/∂ψ)/f`, as [`super::kinds`]' implied shapes do.
+
+use super::{kinds, DensityKind};
+use crate::sens::num::{BranchCmp as B, HostFn, JetFn, PkNum};
+
+/// Which quantile function: the kind, which truncation bounds the arguments end with, and
+/// whether the score is a Student-t's (a t copula's margin), whose ν is then the last argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quantile {
+    pub(crate) kind: DensityKind,
+    pub(crate) lo: bool,
+    pub(crate) hi: bool,
+    pub(crate) t_score: bool,
+}
+
+impl Quantile {
+    /// `z, ω, shapes…, [lo], [hi], [ν]`.
+    pub(crate) fn arity(self) -> usize {
+        2 + self.kind.shapes().len()
+            + usize::from(self.lo)
+            + usize::from(self.hi)
+            + usize::from(self.t_score)
+    }
+
+    /// The random effect at score `args[0]`; `NaN` where the parameters admit no distribution.
+    pub(crate) fn value<T: PkNum>(self, args: &[T]) -> T {
+        let c = T::from_f64;
+        let (z, w) = (args[0], args[1]);
+        let (s, tail) = args[2..].split_at(self.kind.shapes().len());
+        let mut tail = tail.iter().copied();
+        let lo = self.lo.then(|| tail.next()).flatten();
+        let hi = self.hi.then(|| tail.next()).flatten();
+        let phi = |z: T| z.jet_unary(JetFn::Pnorm);
+        let score = match self.t_score.then(|| tail.next()).flatten() {
+            Some(nu) => {
+                let t = |z| kinds::eta_cdf(DensityKind::StudentT, z, c(1.0), &[nu]);
+                t(z).zip(t(-z)).map(|(p, q)| [p, q])
+            }
+            None => Some([phi(z), phi(-z)]),
+        };
+        // A truncation takes the share of the mass between its bounds.
+        let cdf = |b: Option<T>, open: f64| match b {
+            Some(b) => kinds::eta_cdf(self.kind, b, w, s),
+            None => Some(c(open)),
+        };
+        let (Some([p, q]), Some(below), Some(upto)) = (score, cdf(lo, 0.0), cdf(hi, 1.0)) else {
+            return c(f64::NAN);
+        };
+        if !(self.lo || self.hi) {
+            return of_tails(self.kind, p, q, w, s);
+        }
+        let mass = upto - below;
+        of_tails(self.kind, below + p * mass, (c(1.0) - upto) + q * mass, w, s)
+    }
+}
+
+/// `Q` at `P(η ≤ x) = p`, `P(η > x) = q`.
+fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -> T {
+    use DensityKind as K;
+    let c = T::from_f64;
+    let two = c(2.0);
+    let below = p.br_cmp(B::Lt, q);
+    // An odd function of the score, from the smaller tail.
+    let odd = |half: &dyn Fn(T) -> T| if below { -half(p) } else { half(q) };
+    // `ln q`, exact where `q → 1`.
+    let ln_q = || if below { kinds::ln1p_g(-p) } else { q.ln() };
+    match kind {
+        K::Normal => odd(&|m| -w.sqrt() * m.jet_unary(JetFn::NormInvCdf)),
+        K::Laplace => odd(&|m| -(w * c(0.5)).sqrt() * (two * m).ln()),
+        K::SymTriangular => odd(&|m| (c(6.0) * w).sqrt() * (c(1.0) - (two * m).sqrt())),
+        K::Uniform => (c(3.0) * w).sqrt() * (p - q),
+        K::Arcsine => (two * w).sqrt() * (c(std::f64::consts::FRAC_PI_2) * (p - q)).sin(),
+        K::LogUniform => (s[0].ln() + p * (s[1].ln() - s[0].ln())).exp(),
+        K::Pareto => {
+            let a = c(1.0) + (c(1.0) + c(1.0) / w).sqrt();
+            (((a - c(1.0)) / a).ln() - ln_q() / a).exp()
+        }
+        K::GeneralizedPareto => {
+            let xi = (c(1.0) - c(1.0) / w) * c(0.5);
+            (c(1.0) - xi) * kinds::expm1_over(-ln_q(), xi)
+        }
+        _ => {
+            let mut at = vec![c(kind as u8 as f64), p, q, w];
+            at.extend_from_slice(s);
+            let mut x = T::host(HostFn::DensityQuantile, &at)[0];
+            if !kinds::finite(x) {
+                return c(f64::NAN);
+            }
+            for _ in 0..3 {
+                let Some(f) = kinds::eta_cdf(kind, x, w, s) else { return c(f64::NAN) };
+                x = x - (f - p) / kinds::eta_log_pdf(kind, x, w, s).exp();
+            }
+            x
+        }
+    }
+}
+
+/// `x` with `F(x) = p`, on a symmetric kind from the smaller tail: the root behind
+/// [`Quantile::value`]. `args = [kind, p, q, ω, shapes…]`.
+pub(crate) fn quantile_root(args: &[f64]) -> f64 {
+    let kind = DensityKind::ALL.into_iter().find(|&k| k as u8 as f64 == args[0]);
+    let (p, q, w, s) = (args[1], args[2], args[3], &args[4..]);
+    match kind {
+        Some(kind) if p > 0.0 && q > 0.0 && w > 0.0 => {
+            if kind.symmetric() && q < p {
+                -super::margin_quantile(kind, q, w, s)
+            } else {
+                super::margin_quantile(kind, p, w, s)
+            }
+        }
+        _ => f64::NAN,
+    }
+}
+
+#[cfg(test)]
+#[path = "eta_density_quantile_tests.rs"]
+mod tests;
