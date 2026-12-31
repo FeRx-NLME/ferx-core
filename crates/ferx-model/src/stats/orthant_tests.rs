@@ -297,7 +297,11 @@ fn a_limits_matrix_is_its_integral() {
             }
             want /= (2.0 * std::f64::consts::PI).sqrt();
             let gap = (got[j][l] - want).abs();
-            assert!(gap < 1e-9, "end {end}, slope {slope}, {j}, {l}: {} {want}", got[j][l]);
+            assert!(
+                gap.is_finite() && gap < 1e-9,
+                "end {end}, slope {slope}, {j}, {l}: {} {want}",
+                got[j][l]
+            );
             worst = worst.max(gap);
         }
         println!("limit {end}, slope {slope}: {worst:.1e}");
