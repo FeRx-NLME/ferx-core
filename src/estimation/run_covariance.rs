@@ -298,9 +298,8 @@ fn run_covariance_resolved(
         (Some(s), Some((at, modes))) => (&s.model, at, pack_params(at), modes),
         _ => (model_ref, &params, x_hat, fit),
     };
-    let split = jump_classes::of_stage(step_model, pop_ref, step_params, options.method);
-    let split = split.ok().flatten();
-    let step_params = split.as_ref().unwrap_or(step_params);
+    let split = jump_classes::of_stage(step_model, pop_ref, step_params, options);
+    let step_params = split.params.as_ref().unwrap_or(step_params);
     let (eta_hats, h_matrices, kappas) =
         reported_ebe_inputs(modes, step_model, pop_ref, step_params, options);
 

@@ -759,7 +759,9 @@ pub(crate) fn assemble_score_cross_product(
     options: &FitOptions, free_idx: &[usize],
     schedules: Option<&crate::estimation::mixture::ScheduleCache>,
 ) -> Result<(DMatrix<f64>, usize), String> {
-    if crate::estimation::jump_classes::active(template) {
+    if template.mixture.is_some()
+        && crate::estimation::jump_classes::splits(model, population, options)
+    {
         let rows = crate::estimation::jump_classes::score_rows(
             model, population, template, x_hat, options,
         );

@@ -2601,7 +2601,7 @@ impl SubjectKey {
             solver: m.map_or_else(|| solver_desc(model), |e| e.0[0].clone()),
             subject: s.map_or_else(|| subject_desc(subject), |e| e.0[0].clone()),
             observed: None,
-            class: crate::parser::model_parser::current_mixture_class(),
+            class: crate::parser::model_parser::plan_class(),
             layout: None,
             n,
             n_theta,
@@ -3637,7 +3637,7 @@ impl HotKey {
             n,
             n_in,
             kind,
-            class: crate::parser::model_parser::current_mixture_class(),
+            class: crate::parser::model_parser::plan_class(),
         }
     }
 }

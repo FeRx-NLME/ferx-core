@@ -1,7 +1,8 @@
 //! The sum over the intervals between a likelihood's jumps: against quadrature, against the
 //! ordinary term where a place cannot matter, and its gradient against differences.
 use super::*;
-use crate::estimation::mixture::{mixture_ofv, mixture_outer_gradient};
+use crate::estimation::mixture::{mixture_ofv, mixture_ofv_with_modes, mixture_outer_gradient};
+use crate::estimation::outer_optimizer::{outer_fd_fallback_warning, OuterFdDeclineLog};
 use crate::parser::model_parser::parse_model_string;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
 use crate::types::{DoseEvent, Subject};
@@ -96,43 +97,102 @@ fn options(method: EstimationMethod) -> FitOptions {
 }
 
 fn classes_of(m: &CompiledModel, p: &Population) -> ModelParameters {
-    of_stage(m, p, &m.default_params, EstimationMethod::FoceI).expect("served").expect("a jump")
+    let split = of_stage(m, p, &m.default_params, &options(EstimationMethod::FoceI));
+    assert!(split.warnings.is_empty(), "{:?}", split.warnings);
+    split.params.expect("a jump")
 }
 
-/// Each source of a jump, each method: the exact gradient against central differences of the
-/// objective, in every packed coordinate (a place moves with θ, a covariate's θ and Ω).
+/// The exact gradient at `at` against central differences of the objective, in every packed
+/// coordinate, and no term of it differenced.
+fn check_gradient(name: &str, m: &CompiledModel, pop: &Population, at: &ModelParameters) {
+    let _fit = kj::register(m, &pop.subjects);
+    let x = pack_params(at);
+    let at = unpack_params(&x, at);
+    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let o = options(method);
+        let (eval, modes) = mixture_ofv_with_modes(m, pop, &at, &o, None);
+        assert!(eval.etas_by_class[0].iter().all(|m| m.len() > 6), "{name}: no jump was found");
+        let value = |x: &[f64]| {
+            let warm = Some(&eval.etas_by_class[..]);
+            mixture_ofv(m, pop, &unpack_params(x, &at), &o, warm).ofv
+        };
+        let log = OuterFdDeclineLog::new(pop.subjects.len());
+        let g = mixture_outer_gradient(m, pop, &at, &x, &o, &eval, Some(&modes), &log, None);
+        let fell = outer_fd_fallback_warning(pop, &log);
+        assert!(fell.is_none(), "{name}: {fell:?}");
+        for k in 0..x.len() {
+            let h = 1e-4;
+            let step = |s: f64| {
+                let mut x = x.clone();
+                x[k] += s * h;
+                value(&x)
+            };
+            let d = (8.0 * (step(1.0) - step(-1.0)) - (step(2.0) - step(-2.0))) / (12.0 * h);
+            let tol = 1e-6 * (1.0 + d.abs());
+            assert!((g[k] - d).abs() < tol, "{name} {method:?} x[{k}]: {} is not {d}", g[k]);
+        }
+    }
+}
+
+/// Each source of a jump (a place moves with θ, a covariate's θ and Ω).
 #[test]
 fn the_gradient_is_the_difference_of_the_objective() {
     let pop = population();
     for (name, m) in jumping() {
-        let at = classes_of(&m, &pop);
-        let _fit = kj::register(&m, &pop.subjects);
-        let x = pack_params(&at);
-        let at = crate::estimation::parameterization::unpack_params(&x, &at);
-        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
-            let o = options(method);
-            let value = |x: &[f64]| {
-                let p = crate::estimation::parameterization::unpack_params(x, &at);
-                mixture_ofv(&m, &pop, &p, &o, None).ofv
-            };
-            let eval = mixture_ofv(&m, &pop, &at, &o, None);
-            assert!(eval.pmix.iter().all(|p| p.len() > 1), "{name}: no jump was found");
-            let log = crate::estimation::outer_optimizer::OuterFdDeclineLog::new(2);
-            let g = mixture_outer_gradient(&m, &pop, &at, &x, &o, &eval, None, &log, None);
-            let fell = crate::estimation::outer_optimizer::outer_fd_fallback_warning(&pop, &log);
-            assert!(fell.is_none(), "{name}: {fell:?}");
-            for k in 0..x.len() {
-                let h = 1e-4;
-                let step = |s: f64| {
-                    let mut x = x.clone();
-                    x[k] += s * h;
-                    value(&x)
-                };
-                let d = (8.0 * (step(1.0) - step(-1.0)) - (step(2.0) - step(-2.0))) / (12.0 * h);
-                let tol = 1e-6 * (1.0 + d.abs());
-                assert!((g[k] - d).abs() < tol, "{name} {method:?} x[{k}]: {} is not {d}", g[k]);
-            }
-        }
+        check_gradient(name, &m, &pop, &classes_of(&m, &pop));
+    }
+}
+
+/// The classes of a `[mixture]` each hold their own: a lag whose typical value, variance and
+/// residual error differ between them.
+#[test]
+fn a_mixture_of_split_likelihoods_has_its_gradient() {
+    let text = "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+        theta LAG1(1.0, 0.1, 20.0)\n  theta LAG2(1.6, 0.1, 20.0)\n  \
+        theta P1(0.4, 0.001, 0.999)\n  omega ETB ~ 0.09\n  omega ETA ~ 0.16\n  \
+        sigma ADD ~ 0.25\n[mixture]\n  nsub = 2\n  p(1) = P1\n  omega(2) ETA ~ 0.1\n  \
+        sigma(2) ADD ~ 0.4\n[individual_parameters]\n  CL = TVCL * exp(ETB)\n  V = TVV\n  \
+        ALAG = (if (MIXNUM == 1) LAG1 else LAG2) * exp(ETA)\n[structural_model]\n  \
+        pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)\n[error_model]\n  DV ~ additive(ADD)\n";
+    let m = parse_model_string(text).unwrap_or_else(|e| panic!("{e}"));
+    let pop = population();
+    let split = of_stage(&m, &pop, &m.default_params, &options(EstimationMethod::FoceI));
+    assert!(split.splits && split.params.is_none(), "{:?}", split.warnings);
+    check_gradient("mixture", &m, &pop, &m.default_params);
+}
+
+/// The covariance step's R is the second difference of the objective, its S the scores'.
+#[test]
+fn the_covariance_step_differentiates_the_sum() {
+    let (m, pop) = (lagged(), population());
+    let at = classes_of(&m, &pop);
+    let _fit = kj::register(&m, &pop.subjects);
+    let (x, o) = (pack_params(&at), options(EstimationMethod::FoceI));
+    let h = hessian(&m, &pop, &at, &x, &o);
+    let warm = mixture_ofv(&m, &pop, &at, &o, None).etas_by_class;
+    let value = |j: usize, a: f64, k: usize, b: f64| {
+        let mut x = x.clone();
+        x[j] += a;
+        x[k] += b;
+        mixture_ofv(&m, &pop, &unpack_params(&x, &at), &o, Some(&warm)).ofv
+    };
+    let e = 1e-3;
+    for (j, k) in (0..x.len()).flat_map(|j| (0..=j).map(move |k| (j, k))) {
+        let d = (value(j, e, k, e) - value(j, e, k, -e) - value(j, -e, k, e) + value(j, -e, k, -e))
+            / (4.0 * e * e);
+        assert!(
+            (h[(j, k)] - d).abs() < 1e-3 * (1.0 + d.abs()),
+            "R[{j},{k}]: {} is not {d}",
+            h[(j, k)]
+        );
+    }
+    let rows = score_rows(&m, &pop, &at, &x, &o);
+    let log = OuterFdDeclineLog::new(2);
+    let eval = mixture_ofv(&m, &pop, &at, &o, None);
+    let g = mixture_outer_gradient(&m, &pop, &at, &x, &o, &eval, None, &log, None);
+    for k in 0..x.len() {
+        let sum = 2.0 * (rows[0][k] + rows[1][k]);
+        assert!((sum - g[k]).abs() < 1e-6 * (1.0 + sum.abs()), "S[{k}]: {sum} is not {}", g[k]);
     }
 }
 
@@ -215,12 +275,9 @@ fn a_place_out_of_reach_changes_nothing() {
 #[test]
 fn a_smooth_model_is_left_alone() {
     let m = model("", "pk one_cpt_iv(cl=CL, v=V)", "[scaling]\n  obs_scale = exp(ETA)");
-    assert!(m.jumps.is_none());
-    assert_eq!(
-        of_stage(&m, &population(), &m.default_params, EstimationMethod::FoceI)
-            .map(|p| p.is_none()),
-        Ok(true)
-    );
+    assert!(m.jumps.as_ref().is_none_or(|j| j.classes(&m, &population().subjects).is_none()));
+    let split = of_stage(&m, &population(), &m.default_params, &options(EstimationMethod::FoceI));
+    assert!(!split.splits && split.params.is_none() && split.warnings.is_empty());
 }
 
 /// Two occasions of one dose each; `lag` is the lag's exponent.
@@ -245,40 +302,14 @@ fn in_occasions(mut p: Population) -> Population {
     p
 }
 
-/// The gradient where a lag moves with the effects between subjects, of an occasion, or both:
-/// against differences, from one reference class.
+/// A lag that moves with the effects between subjects, of an occasion, or both, from one
+/// reference class.
 #[test]
 fn the_gradient_over_occasions_is_the_difference_of_the_objective() {
     let pop = in_occasions(population());
     for lag in ["ETA", "KLAG", "ETA + KLAG"] {
         let m = over_occasions(lag, "");
-        let at = classes_of(&m, &pop);
-        let _fit = kj::register(&m, &pop.subjects);
-        let x = pack_params(&at);
-        let at = crate::estimation::parameterization::unpack_params(&x, &at);
-        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
-            let o = options(method);
-            let eval = mixture_ofv(&m, &pop, &at, &o, None);
-            let value = |x: &[f64]| {
-                let p = crate::estimation::parameterization::unpack_params(x, &at);
-                mixture_ofv(&m, &pop, &p, &o, Some(&eval.etas_by_class)).ofv
-            };
-            let log = crate::estimation::outer_optimizer::OuterFdDeclineLog::new(2);
-            let g = mixture_outer_gradient(&m, &pop, &at, &x, &o, &eval, None, &log, None);
-            let fell = crate::estimation::outer_optimizer::outer_fd_fallback_warning(&pop, &log);
-            assert!(fell.is_none(), "{lag}: {fell:?}");
-            for k in 0..x.len() {
-                let h = 1e-4;
-                let step = |s: f64| {
-                    let mut x = x.clone();
-                    x[k] += s * h;
-                    value(&x)
-                };
-                let d = (8.0 * (step(1.0) - step(-1.0)) - (step(2.0) - step(-2.0))) / (12.0 * h);
-                let tol = 1e-6 * (1.0 + d.abs());
-                assert!((g[k] - d).abs() < tol, "{lag} {method:?} x[{k}]: {} is not {d}", g[k]);
-            }
-        }
+        check_gradient(lag, &m, &pop, &classes_of(&m, &pop));
     }
 }
 
@@ -304,7 +335,7 @@ fn the_twin_over_occasions_is_the_model() {
         };
         let plain: f64 = pop.subjects.iter().enumerate().map(plain).sum();
         let eval = mixture_ofv(&m, &pop, &at, &o, None);
-        assert!(eval.pmix.iter().all(|p| p.len() > 1), "no place was found");
+        assert!(eval.etas_by_class[0].iter().all(|m| m.len() > 6), "no place was found");
         let gap = eval.ofv - plain;
         assert!(gap.abs() < 1e-7 * plain.abs(), "{method:?}: {} is not {plain}", eval.ofv);
     }
@@ -320,7 +351,7 @@ fn a_reference_class_is_near_the_full_sum() {
         let mut at = classes_of(&m, &pop);
         // Records this noisy leave several classes open in both occasions.
         at.sigma.values[0] = 2.0;
-        let stage = Stage::new(&m, &pop, &at, &o);
+        let stage = Stage::of(&m, &pop, &at, &o).expect("a jump");
         for i in 0..2 {
             let one = stage.solve(i, None, None).nll;
             let c = stage.coordinates(i).expect("a jump");

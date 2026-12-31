@@ -703,7 +703,6 @@ impl Jumps {
     fn compile(&self, model: &CompiledModel, occasions: usize) -> Result<JumpClasses, String> {
         let beside = [
             (model.has_densities(), "the model gives a random effect a density"),
-            (model.mixture.is_some(), "the model has a [mixture]"),
             (model.has_nested_levels(), "the model has nested levels"),
             (model.kappa_weights.iter().any(Option::is_some), "a KAPPA carries a weight"),
             (model.is_sde(), "the model has a [diffusion] block"),
@@ -834,6 +833,7 @@ impl JumpClasses {
             t.theta_upper[i] = p.theta_upper[k];
             t.theta_fixed[i] = p.theta_fixed[k];
         }
+        t.mixture = None;
         t.sigma = p.sigma.clone();
         t.sigma_fixed.clone_from(&p.sigma_fixed);
         t.residual_correlations.clone_from(&p.residual_correlations);

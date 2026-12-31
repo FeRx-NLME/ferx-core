@@ -7062,6 +7062,12 @@ fn parse_model_or_twin(
             None
         };
 
+    // A twin over intervals takes each class's Ω and σ as its own when it is lowered.
+    if let Some(m) = mixture_spec.as_mut().filter(|_| bindings.jump_twin.is_some()) {
+        m.omega_overrides.clear();
+        m.sigma_overrides.clear();
+    }
+
     // A class variance of an effect in scores is a θ of the twin.
     if let Some(m) = mixture_spec.as_mut() {
         m.omega_overrides.retain(|o| !scores.iter().any(|s| s.is_eta(&eta_names_bsv, &o.name)));
@@ -27676,6 +27682,32 @@ thread_local! {
 
 pub fn current_mixture_class() -> usize {
     MIXTURE_CLASS.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// Which class of a likelihood split at its jumps this thread evaluates
+    /// (`stats::jump_classes`), 0 for none: each has its own order of events, and its own plans.
+    static JUMP_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets [`JUMP_CLASS`] until it drops.
+pub struct JumpClassGuard(usize);
+
+impl JumpClassGuard {
+    pub fn enter(class: usize) -> Self {
+        JumpClassGuard(JUMP_CLASS.with(|c| c.replace(class)))
+    }
+}
+
+impl Drop for JumpClassGuard {
+    fn drop(&mut self) {
+        JUMP_CLASS.with(|c| c.set(self.0));
+    }
+}
+
+/// The class a subject's plans are kept under: the mixture's and the jumps'.
+pub(crate) fn plan_class() -> usize {
+    (JUMP_CLASS.with(std::cell::Cell::get) << 16) + current_mixture_class()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

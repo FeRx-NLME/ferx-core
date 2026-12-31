@@ -2576,17 +2576,10 @@ fn fit_inner(
             _ => (model, &stage_params),
         };
         // A stage whose terms are normal at a mode sums over the intervals between the jumps.
-        let split = jump_classes::of_stage(run_model, population, run_params, method)
-            .unwrap_or_else(|why| {
-                accumulated_warnings.push(jump_classes::left_warning(&why));
-                None
-            });
-        jumps_split = split.is_some();
-        if matches!(method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
-            let step = jump_classes::step_warning(run_model, population, run_params);
-            accumulated_warnings.extend(step.filter(|w| !accumulated_warnings.contains(w)));
-        }
-        let run_params = split.as_ref().unwrap_or(run_params);
+        let split = jump_classes::of_stage(run_model, population, run_params, &stage_opts);
+        accumulated_warnings.extend(split.warnings);
+        jumps_split = split.splits;
+        let run_params = split.params.as_ref().unwrap_or(run_params);
         // A density with a kink or an edge (#2669 review, finding 1): the covariance step
         // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
         // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
@@ -2949,7 +2942,7 @@ fn fit_inner(
             }
             None => stage_result,
         };
-        if split.is_some() {
+        if split.params.is_some() {
             stage_result.params.mixture = None;
             stage_result.mixture_posteriors = None;
         }
@@ -3262,7 +3255,8 @@ fn fit_inner(
     }
     if jumps_split {
         let at = objective_stage_opts.as_ref().unwrap_or(options);
-        jump_classes::rescore(model, population, &result.params, at, &mut subjects);
+        let classes = mixest_classes.as_deref();
+        jump_classes::rescore(model, population, &result.params, at, classes, &mut subjects);
     }
     result.warnings.extend(ss_notes);
     let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();
@@ -3566,7 +3560,7 @@ fn fit_inner(
     // does from the stored fit and the fallback below does, so an IOV draw does not restart
     // κ at 0 (#2261).
     let (scored_model, scored) = normal_scores::scored(model, twin_run.as_ref(), &result);
-    let split = jumps_split.then(|| jump_classes::parameters(&scored.params));
+    let split = jumps_split.then(|| jump_classes::parameters(&scored.params)).flatten();
     let scored_params = split.as_ref().unwrap_or(&scored.params);
     let sir_warm =
         crate::estimation::outer_optimizer::joint_warm_starts(&scored.eta_hats, &scored.kappas);

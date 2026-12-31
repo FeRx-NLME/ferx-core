@@ -2,19 +2,18 @@
 //! ([`ferx_model::stats::jump_classes`]): each interval is a class with its own mode and its own
 //! ordinary subject term, and the subject's objective is `−2 log Σ exp(−F_k)`.
 //!
-//! The outer loop sees a `[mixture]` of one class (`MixtureParams` with `K = 1`, which no model
-//! file declares); the functions of [`super::mixture`] come here for it.
+//! The functions of [`super::mixture`] take a subject's sum in place of its ordinary term, in
+//! each class of a `[mixture]` or in the one class of `MixtureParams` with `K = 1`, which no
+//! model file declares and which sends the outer loop there ([`of_stage`]).
 use crate::estimation::agq::SubjectScoreContext;
 use crate::estimation::inner_optimizer::{EbeResult, InnerLoopStats};
-use crate::estimation::mixture::{
-    class_term, quadrature, MixtureClassModes, MixtureEval, Quadrature, ScheduleCache,
-};
+use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
 use crate::estimation::parameterization::{
     compute_bounds, fd_step, fd_step_floors, pack_params, packed_fixed_mask, unpack_params,
 };
 use crate::estimation::sens_outer_gradient::subject_objective_gradient_at;
-use crate::parser::model_parser::MixtureClassGuard;
+use crate::parser::model_parser::{JumpClassGuard, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::PackedPoint;
 use crate::stats::stacked_layout::kappa_group_count;
 use crate::types::{
@@ -29,33 +28,65 @@ use nalgebra::{DMatrix, DVector};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-/// Whether `params` ask for the sum over intervals.
+/// Whether `params` carry the one class of [`parameters`].
 pub(crate) fn active(params: &ModelParameters) -> bool {
     params.mixture.as_ref().is_some_and(|m| m.omega.len() == 1)
 }
 
-/// The parameters a stage of `method` runs at where a random effect moves a jump of some
-/// subject's likelihood; `None` for a stage that keeps its own, with the reason where a jump is
-/// left in it.
-pub(crate) fn of_stage(
-    model: &CompiledModel, population: &Population, params: &ModelParameters,
-    method: EstimationMethod,
-) -> Result<Option<ModelParameters>, String> {
-    let serves = matches!(method, EstimationMethod::FoceI | EstimationMethod::Laplace);
-    let Some(jumps) = model.jumps.as_ref().filter(|_| serves) else { return Ok(None) };
-    if !population.subjects.iter().any(|s| jumps.switches.concern(model, s)) {
-        return Ok(None);
-    }
-    let Some(classes) = jumps.classes(model, &population.subjects) else { return Ok(None) };
-    let classes = classes?;
-    for s in &population.subjects {
-        classes.coordinates(model, s, params)?;
-    }
-    Ok(Some(parameters(params)))
+/// What [`of_stage`] decides.
+#[derive(Default)]
+pub(crate) struct Split {
+    /// The parameters the stage runs at where they are not its own.
+    pub(crate) params: Option<ModelParameters>,
+    /// Whether some subject's likelihood is summed over intervals.
+    pub(crate) splits: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
-/// `params` asking for the sum over intervals ([`active`]).
-pub(crate) fn parameters(params: &ModelParameters) -> ModelParameters {
+/// The classes a stage of these options sums over for `population`, or why it has none.
+fn classes(
+    model: &CompiledModel, population: &Population, options: &FitOptions,
+) -> Option<Result<Arc<JumpClasses>, String>> {
+    matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace).then_some(())?;
+    let jumps = model.jumps.as_ref()?;
+    let concerned = population.subjects.iter().any(|s| jumps.switches.concern(model, s));
+    concerned.then(|| jumps.classes(model, &population.subjects)).flatten()
+}
+
+/// Whether a stage of these options sums over intervals.
+pub(crate) fn splits(model: &CompiledModel, population: &Population, options: &FitOptions) -> bool {
+    classes(model, population, options).is_some_and(|c| c.is_ok())
+}
+
+/// Whether, and at which parameters, a stage sums over the intervals between the jumps of its
+/// subjects' likelihoods, with what it leaves in them.
+pub(crate) fn of_stage(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
+) -> Split {
+    let mut out = Split::default();
+    if matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
+        out.warnings.extend(step_warning(model, population, params));
+    }
+    let twin = match classes(model, population, options) {
+        None => return out,
+        Some(Ok(twin)) => twin,
+        Some(Err(why)) => {
+            out.warnings.push(left_warning(&why));
+            return out;
+        }
+    };
+    let coordinates = |s: &Subject| twin.coordinates(model, s, params).err();
+    if let Some(why) = population.subjects.iter().find_map(coordinates) {
+        out.warnings.push(left_warning(&why));
+    }
+    out.params = parameters(params);
+    out.splits = true;
+    out
+}
+
+/// `params` with the one class that stands for no `[mixture]`, `None` where they have their own.
+pub(crate) fn parameters(params: &ModelParameters) -> Option<ModelParameters> {
+    params.mixture.is_none().then_some(())?;
     let mixture = MixtureParams {
         omega: vec![params.omega.clone()],
         sigma: vec![params.sigma.clone()],
@@ -64,7 +95,7 @@ pub(crate) fn parameters(params: &ModelParameters) -> ModelParameters {
         sigma_override_addr: Vec::new(),
         sigma_override_fixed: Vec::new(),
     };
-    ModelParameters { mixture: Some(mixture), ..params.clone() }
+    Some(ModelParameters { mixture: Some(mixture), ..params.clone() })
 }
 
 /// The warning for a population θ that moves a jump which no random effect moves.
@@ -100,8 +131,8 @@ pub(crate) fn left_warning(why: &str) -> String {
     )
 }
 
-/// What every subject's sum at one point reads.
-struct Stage<'a> {
+/// What every subject's sum at one point of one mixture class reads.
+pub(crate) struct Stage<'a> {
     model: &'a CompiledModel,
     population: &'a Population,
     params: &'a ModelParameters,
@@ -111,25 +142,34 @@ struct Stage<'a> {
     lowered: ModelParameters,
 }
 
-/// One subject's sum: its classes with their objectives `F − ln P` and modes, the weight of each
-/// in the gradient, and which has the lowest objective. `c` is `None` for the ordinary term.
+/// One class of a subject: its objective `f = F − ln P`, its mode `x`, and the search that found
+/// them, `None` for one held from an earlier point ([`NOTHING`]).
+struct Own {
+    class: Class,
+    f: f64,
+    x: DVector<f64>,
+    e: Option<EbeResult>,
+}
+
+/// One subject's sum: its classes, the weight of each in the gradient, and which has the lowest
+/// objective. `c` is `None` for the ordinary term.
 struct Solved {
     c: Option<Coordinates>,
-    classes: Vec<(Class, f64, EbeResult)>,
+    classes: Vec<Own>,
     nll: f64,
     weights: Vec<f64>,
     best: usize,
 }
 
 impl<'a> Stage<'a> {
-    fn new(
+    /// The stage at the parameters `params` of one class; `None` where nothing is split.
+    pub(crate) fn of(
         model: &'a CompiledModel, population: &'a Population, params: &'a ModelParameters,
         options: &'a FitOptions,
-    ) -> Self {
-        let jumps = model.jumps.as_ref().and_then(|j| j.classes(model, &population.subjects));
-        let jumps = jumps.and_then(Result::ok).expect("a stage over intervals has its twin");
+    ) -> Option<Self> {
+        let jumps = classes(model, population, options)?.ok()?;
         let lowered = jumps.lower(params);
-        Stage { model, population, params, options, jumps, lowered }
+        Some(Stage { model, population, params, options, jumps, lowered })
     }
 
     /// The coordinates of a subject whose likelihood jumps.
@@ -139,59 +179,58 @@ impl<'a> Stage<'a> {
     }
 
     /// Each class keeps the plans of its own order of events.
-    fn plans(c: &Coordinates, at: &[usize]) -> MixtureClassGuard {
+    fn plans(c: &Coordinates, at: &[usize]) -> JumpClassGuard {
         let place = at.iter().zip(c.stretches()).fold(0, |p, (&k, n)| p * n + k);
-        MixtureClassGuard::enter(place + 1)
+        JumpClassGuard::enter(place + 1)
     }
 
-    /// Subject `i`'s sum. `warm` holds an earlier one's modes ([`mode_of`]).
+    /// Subject `i`'s sum. `warm` is an earlier one's modes ([`Solved::modes`]).
     ///
     /// With one compared quantity, or none of an occasion, every class is summed. Else the sum
     /// is taken one quantity at a time from a reference class `r`,
     /// `F = F_r − Σ_o ln Σ_k exp(−(F_{r, o→k} − F_r))`: exact where the quantities'
     /// contributions add. `r` is the lowest class of a coordinate search from cold, and stays
     /// that of `warm`, so that a run minimises one function.
-    fn solve(
-        &self, i: usize, warm: Option<&[Vec<DVector<f64>>]>, quad: Option<&Quadrature<'_>>,
-    ) -> Solved {
+    fn solve(&self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>) -> Solved {
         let own = &self.population.subjects[i];
-        let warm: Vec<&[f64]> = warm.map_or_else(Vec::new, |w| {
-            w.iter().filter_map(|c| Some(c.get(i)?.as_slice())).collect()
-        });
         let Some(c) = self.coordinates(i) else {
             let n = self.jumps.twin.n_eta;
-            let start = warm.first().copied().filter(|w| !w.is_empty() && w.len() <= n);
+            let start = warm.filter(|w| w.len() <= n);
             let quad = quad.map(|q| (q, i));
             let (nll, e) = class_term(self.model, own, self.params, start, self.options, quad);
-            let classes = vec![(Class { at: Vec::new(), ln_p: 0.0 }, nll, e)];
+            let class = Class { at: Vec::new(), ln_p: 0.0 };
+            let classes = vec![Own { class, f: nll, x: e.eta.clone(), e: Some(e) }];
             return Solved { c: None, classes, nll, weights: vec![1.0], best: 0 };
         };
         let subject = self.jumps.subject(own);
         let n = self.jumps.twin.n_eta;
-        let known: Vec<(Vec<usize>, &[f64])> = (warm.iter())
-            .filter(|w| w.len() > n)
-            .map(|w| (w[n..].iter().map(|&k| k as usize).collect(), &w[..n]))
-            .collect();
+        let known = warm.map_or_else(Vec::new, |w| self.classes_of(&c, w));
+        let sizes = c.stretches();
+        let lowest = known.iter().map(|k| k.f).fold(f64::INFINITY, f64::min);
         // The twin's subject is not the one the schedules were built for under a κ.
         let none = [None];
         let quad = quad.map(|&(nodes, anchor, policy, schedules)| match subject {
             Cow::Borrowed(_) => ((nodes, anchor, policy, schedules), i),
             Cow::Owned(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
-        let solve = |at: Vec<usize>| {
+        let search = |at: Vec<usize>, hold: bool| {
             let _plans = Self::plans(&c, &at);
-            let start = known.iter().find(|k| k.0 == at).map(|k| k.1);
+            let held = known.iter().find(|k| k.at == at);
+            if let Some(held) = held.filter(|h| hold && h.f - lowest > NOTHING) {
+                let x = DVector::from_column_slice(held.x);
+                return Own { class: self.jumps.class(&c, at), f: held.f, x, e: None };
+            }
+            let start = held.map(|k| k.x);
             let class = self.jumps.class(&c, at);
             let p = self.jumps.in_class(&self.lowered, &c, &class);
             let quad = quad.as_ref().map(|(q, i)| (q, *i));
             let (nll, e) = class_term(&self.jumps.twin, &subject, &p, start, self.options, quad);
-            let nll = nll - class.ln_p;
-            (class, nll, e)
+            Own { f: nll - class.ln_p, class, x: e.eta.clone(), e: Some(e) }
         };
-        let sizes = c.stretches();
-        let mut classes: Vec<(Class, f64, EbeResult)> = Vec::new();
+        let solve = |at: Vec<usize>| search(at, true);
+        let mut classes: Vec<Own> = Vec::new();
         if c.by_axis {
-            let mut r = known.first().map_or_else(|| c.middle(), |k| k.0.clone());
+            let mut r = known.first().map_or_else(|| c.middle(), |k| k.at.clone());
             // A condition's places can leave the range they are looked for in.
             r.iter_mut().zip(&sizes).for_each(|(k, n)| *k = (*k).min(n - 1));
             loop {
@@ -200,16 +239,15 @@ impl<'a> Stage<'a> {
                     for k in 0..sizes[o] {
                         let mut at = lowest.clone();
                         at[o] = k;
-                        if classes.iter().all(|c| c.0.at != at) {
+                        if classes.iter().all(|c| c.class.at != at) {
                             classes.push(solve(at));
                         }
                     }
-                    let along = |c: &&(Class, f64, EbeResult)| {
-                        (0..sizes.len()).all(|j| j == o || c.0.at[j] == lowest[j])
-                    };
-                    let best = classes.iter().filter(along).min_by(|a, b| a.1.total_cmp(&b.1));
+                    let along =
+                        |c: &&Own| (0..sizes.len()).all(|j| j == o || c.class.at[j] == lowest[j]);
+                    let best = classes.iter().filter(along).min_by(|a, b| a.f.total_cmp(&b.f));
                     if known.is_empty() {
-                        lowest.clone_from(&best.expect("just solved").0.at);
+                        lowest.clone_from(&best.expect("just solved").class.at);
                     }
                 }
                 if lowest == r {
@@ -218,8 +256,8 @@ impl<'a> Stage<'a> {
                 r = lowest;
             }
             let steps = |at: &[usize]| at.iter().zip(&r).filter(|(a, b)| a != b).count();
-            classes.retain(|c| steps(&c.0.at) <= 1);
-            classes.sort_by_key(|c| (steps(&c.0.at), c.0.at.clone()));
+            classes.retain(|c| steps(&c.class.at) <= 1);
+            classes.sort_by_key(|c| (steps(&c.class.at), c.class.at.clone()));
         } else {
             let mut at = vec![Vec::new()];
             for &n in &sizes {
@@ -228,22 +266,128 @@ impl<'a> Stage<'a> {
             }
             classes.extend(at.into_iter().map(solve));
         }
-        let f: Vec<f64> = classes.iter().map(|c| c.1).collect();
-        // Which sum a class belongs to: that of the quantity it changes, or the one there is.
-        let sum_of = |k: usize| {
-            let changed = |o: &usize| classes[k].0.at[*o] != classes[0].0.at[*o];
-            if c.by_axis {
-                (0..sizes.len()).find(changed)
-            } else {
-                Some(0)
-            }
-        };
-        let sums: Vec<Option<usize>> = (0..f.len()).map(|k| sum_of(k).filter(|_| k > 0)).collect();
-        let (nll, weights) = combine(&f, &sums);
-        let best = (0..f.len()).min_by(|&a, &b| f[a].total_cmp(&f[b])).expect("a class");
+        let lowest_of =
+            |c: &[Own]| (0..c.len()).min_by(|&a, &b| c[a].f.total_cmp(&c[b].f)).expect("a class");
+        let mut best = lowest_of(&classes);
+        // One held from a point too far away is not what the subject reports.
+        while classes[best].e.is_none() {
+            classes[best] = search(classes[best].class.at.clone(), false);
+            best = lowest_of(&classes);
+        }
+        let f: Vec<f64> = classes.iter().map(|c| c.f).collect();
+        let (nll, weights) = combine(&f, &sums(&c, classes.iter().map(|c| &c.class.at[..])));
         Solved { c: Some(c), classes, nll, weights, best }
     }
+
+    /// The classes in `modes` ([`Solved::modes`]); none for an ordinary term's mode.
+    fn classes_of<'m>(&self, c: &Coordinates, modes: &'m [f64]) -> Vec<Held<'m>> {
+        let n = self.jumps.twin.n_eta;
+        let class = |m: &'m [f64]| Held {
+            f: m[0],
+            x: &m[1..=n],
+            at: m[n + 1..].iter().map(|&k| k as usize).collect(),
+        };
+        if modes.len() <= n {
+            return Vec::new();
+        }
+        modes.chunks_exact(1 + n + c.stretches().len()).map(class).collect()
+    }
+
+    /// Subject `i`'s objective, and its modes as a mode search returns one.
+    pub(crate) fn term(
+        &self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>,
+    ) -> (f64, EbeResult) {
+        let mut s = self.solve(i, warm, quad);
+        let modes = s.modes();
+        let counts = |k: usize| s.weights[k].abs() > 1e-6;
+        let any = |f: fn(&EbeResult) -> bool| {
+            (0..s.classes.len()).any(|k| counts(k) && s.classes[k].e.as_ref().is_some_and(f))
+        };
+        let (converged, used_fallback) = (!any(|e| !e.converged), any(|e| e.used_fallback));
+        let (nm_polished, hard_reject) = (any(|e| e.nm_polished), any(|e| e.hard_reject));
+        let fd_h_redone = any(|e| e.fd_h_redone);
+        let Own { class, e, .. } = s.classes.swap_remove(s.best);
+        let mut e = e.expect("the lowest class was searched");
+        if let Some(c) = &s.c {
+            let (b, jac) = self.jumps.lift(c, &class, &e.eta);
+            let n = self.model.n_eta;
+            let h = jac.try_inverse().filter(|_| e.h_matrix.ncols() == b.len());
+            e.h_matrix = h.map_or_else(|| e.h_matrix.clone(), |j| &e.h_matrix * j);
+            e.h_matrix = e.h_matrix.columns(0, n.min(e.h_matrix.ncols())).into_owned();
+            let groups = kappa_group_count(self.model, &self.population.subjects[i]);
+            let kappa = |g: usize| b.rows(n + g * self.model.n_kappa, self.model.n_kappa);
+            e.kappas = (0..groups).map(|g| kappa(g).into_owned()).collect();
+        }
+        e.eta = modes;
+        let e = EbeResult { converged, used_fallback, nm_polished, hard_reject, fd_h_redone, ..e };
+        (s.nll, e)
+    }
+
+    /// The etas that subject `i` reports at `modes`: those of its class of the lowest objective.
+    pub(crate) fn reported(&self, i: usize, modes: &DVector<f64>) -> DVector<f64> {
+        let n = self.model.n_eta;
+        let coordinates = self.coordinates(i);
+        let first = coordinates.as_ref().and_then(|c| {
+            let classes = self.classes_of(c, modes.as_slice());
+            let best = classes.into_iter().min_by(|a, b| a.f.total_cmp(&b.f))?;
+            let class = self.jumps.class(c, best.at);
+            Some(self.jumps.lift(c, &class, &DVector::from_column_slice(best.x)).0)
+        });
+        first.as_ref().unwrap_or(modes).rows(0, n).into_owned()
+    }
+
+    /// Subject `i`'s `∂F/∂x = Σ w_k ∂(F_k − ln P_k)/∂x` over the packed layout of the stage's
+    /// parameters, at its `modes`; and whether every term was exact. One the adjoint declines is
+    /// differenced on the twin, its interval's ends included.
+    pub(crate) fn gradient(&self, i: usize, modes: &DVector<f64>) -> (Vec<f64>, bool) {
+        let options = self.options;
+        let objective = crate::estimation::covariance::cov_objective(options);
+        let term = |model: &CompiledModel, subject: &Subject, p: &ModelParameters, mode: &[f64]| {
+            let x = pack_params(p);
+            let exact = PackedPoint::new(p, &x)
+                .and_then(|pt| subject_objective_gradient_at(model, subject, &pt, mode, objective));
+            if let Some(g) = exact {
+                return (g, true);
+            }
+            let bounds = compute_bounds(p);
+            let g = if options.agq_nodes().is_some() {
+                SubjectScoreContext::new(model, p, &x, options, &bounds, true)
+                    .reconverged_score(subject, mode)
+                    .unwrap_or_else(|| vec![0.0; x.len()])
+            } else {
+                let mode = &DVector::from_column_slice(mode);
+                subject_reconverged_fd_gradient(&x, p, model, subject, mode, &bounds, options)
+            };
+            (g, false)
+        };
+        let own = &self.population.subjects[i];
+        let Some(c) = self.coordinates(i) else {
+            return term(self.model, own, self.params, modes.as_slice());
+        };
+        let subject = self.jumps.subject(own);
+        let classes = self.classes_of(&c, modes.as_slice());
+        let f: Vec<f64> = classes.iter().map(|h| h.f).collect();
+        let (_, weights) = combine(&f, &sums(&c, classes.iter().map(|h| &h.at[..])));
+        let mut out = vec![0.0; pack_params(self.params).len()];
+        let mut all_exact = true;
+        // A class whose weight the sum does not hold adds nothing to it.
+        for (h, w) in classes.into_iter().zip(weights).filter(|(_, w)| w.abs() > f64::EPSILON) {
+            let _plans = Self::plans(&c, &h.at);
+            let class = self.jumps.class(&c, h.at);
+            let p = self.jumps.in_class(&self.lowered, &c, &class);
+            let (g, exact) = term(&self.jumps.twin, &subject, &p, h.x);
+            all_exact &= exact;
+            let g = self.jumps.pull_back(self.model, own, self.params, &c, &class, &p, &g);
+            out.iter_mut().zip(g).for_each(|(o, g)| *o += w * g);
+        }
+        (out, all_exact)
+    }
 }
+
+/// How far above a subject's lowest class one adds nothing to the sum an `f64` holds
+/// (`e^{−40}` = 4e-18). A class that was so far off keeps its objective until the modes are next
+/// solved from cold: most intervals of a lag hold no dose that the data allow.
+const NOTHING: f64 = 40.0;
 
 /// `F_0 − Σ_o ln Σ_k exp(−(F_k − F_0))`, each sum over the classes that `sums` gives to `o` and
 /// the first class, and `∂F/∂F_k`. With one sum it is `−ln Σ exp(−F_k)`.
@@ -263,84 +407,59 @@ fn combine(f: &[f64], sums: &[Option<usize>]) -> (f64, Vec<f64>) {
     out
 }
 
-/// A class's mode as a warm start hands it on: the effects, and then its stretches.
-fn mode_of(class: &Class, e: &EbeResult) -> DVector<f64> {
-    let x = joint_warm_start(&e.eta, &e.kappas);
-    let at = class.at.iter().map(|&k| k as f64);
-    DVector::from_iterator(x.len() + class.at.len(), x.iter().copied().chain(at))
+/// Which sum of [`combine`] each class belongs to: that of the quantity it changes from the
+/// first class, or the one there is.
+fn sums<'c>(c: &Coordinates, at: impl Iterator<Item = &'c [usize]>) -> Vec<Option<usize>> {
+    let at: Vec<&[usize]> = at.collect();
+    let changed = |a: &&[usize]| a.iter().zip(at[0]).position(|(a, b)| a != b);
+    at.iter().map(|a| changed(a).map(|o| if c.by_axis { o } else { 0 })).collect()
 }
 
-/// [`super::mixture::mixture_ofv`] over the intervals.
-pub(crate) fn ofv(
-    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
-    warm: Option<&[Vec<DVector<f64>>]>, hoisted: Option<&ScheduleCache>,
-) -> (MixtureEval, MixtureClassModes) {
-    let stage = Stage::new(model, population, params, options);
-    let built = (options.agq_nodes().is_some() && hoisted.is_none())
-        .then(|| crate::estimation::inner_optimizer::build_schedule_cache(model, population));
-    let quad = quadrature(model, options, hoisted.or(built.as_deref()));
-    let n = population.subjects.len();
-    let solved = crate::par::map(n, |i| stage.solve(i, warm, quad.as_ref()));
-    let k = solved.iter().map(|s| s.classes.len()).max().unwrap_or(1);
-    let mut out = MixtureEval {
-        ofv: 0.0,
-        mixest_etas: Vec::with_capacity(n),
-        mixest_h_mats: Vec::with_capacity(n),
-        mixest_kappas: Vec::with_capacity(n),
-        pmix: Vec::with_capacity(n),
-        mixest: Vec::with_capacity(n),
-        etas_by_class: vec![vec![DVector::zeros(0); n]; k],
-        ebe_stats: InnerLoopStats::default(),
-        n_fd_h_redone: 0,
-        class_nll: Vec::with_capacity(n),
-    };
-    for (i, s) in solved.into_iter().enumerate() {
-        out.ofv += 2.0 * s.nll;
-        let any = |f: fn(&EbeResult) -> bool| {
-            usize::from(s.classes.iter().zip(&s.weights).any(|(c, w)| w.abs() > 1e-6 && f(&c.2)))
-        };
-        out.ebe_stats.n_unconverged += any(|e| !e.converged);
-        out.ebe_stats.n_fallback += any(|e| e.used_fallback);
-        out.ebe_stats.n_nm_polished += any(|e| e.nm_polished);
-        out.ebe_stats.n_start_rejected += any(|e| e.hard_reject);
-        out.n_fd_h_redone += any(|e| e.fd_h_redone);
-        let (class, _, e) = &s.classes[s.best];
-        let (eta, h, kappas) = match &s.c {
-            None => (e.eta.clone(), e.h_matrix.clone(), e.kappas.clone()),
-            Some(c) => {
-                let (b, jac) = stage.jumps.lift(c, class, &e.eta);
-                let h = jac.try_inverse().filter(|_| e.h_matrix.ncols() == b.len());
-                let h = h.map_or_else(|| e.h_matrix.clone(), |j| &e.h_matrix * j);
-                let groups = kappa_group_count(model, &population.subjects[i]);
-                let kappa = |g: usize| b.rows(model.n_eta + g * model.n_kappa, model.n_kappa);
-                let kappas = (0..groups).map(|g| kappa(g).into_owned()).collect();
-                let between = h.columns(0, model.n_eta.min(h.ncols())).into_owned();
-                (b.rows(0, model.n_eta).into_owned(), between, kappas)
-            }
-        };
-        out.mixest_etas.push(eta);
-        out.mixest_h_mats.push(h);
-        out.mixest_kappas.push(kappas);
-        for (k, (class, _, e)) in s.classes.iter().enumerate() {
-            out.etas_by_class[k][i] = mode_of(class, e);
+/// One class as [`Solved::modes`] holds it.
+struct Held<'m> {
+    f: f64,
+    at: Vec<usize>,
+    x: &'m [f64],
+}
+
+impl Solved {
+    /// The modes as a warm start and the gradient take them: the ordinary term's `[η̂, κ̂…]`, or
+    /// for each class its objective, its mode and its stretches.
+    fn modes(&self) -> DVector<f64> {
+        if self.c.is_none() {
+            let e = self.classes[0].e.as_ref().expect("the ordinary term was searched");
+            return joint_warm_start(&e.eta, &e.kappas);
         }
-        out.class_nll.push(vec![s.nll]);
-        out.pmix.push(s.weights);
-        out.mixest.push(s.best);
+        let class = |c: &Own| {
+            let at = c.class.at.iter().map(|&k| k as f64);
+            std::iter::once(c.f).chain(c.x.iter().copied()).chain(at).collect::<Vec<f64>>()
+        };
+        DVector::from_vec(self.classes.iter().flat_map(class).collect())
     }
-    // The modes carry their κ̂ themselves.
-    (out, MixtureClassModes { kappas: Vec::new(), scan_moved: Vec::new() })
 }
 
-/// The gradients of [`subject_gradients`] at `x`, every mode solved there from `warm`.
+/// Each subject's `∂(−log L_i)/∂x` at `x`, every mode solved there from `warm`; and the modes.
 fn gradients_at(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
     options: &FitOptions, warm: Option<&[Vec<DVector<f64>>]>,
-) -> (MixtureEval, Vec<Vec<f64>>) {
+) -> (Vec<Vec<DVector<f64>>>, Vec<Vec<f64>>) {
+    use crate::estimation::mixture::{mixture_ofv_cached, mixture_subject_gradients};
     let params = unpack_params(x, template);
-    let eval = ofv(model, population, &params, options, warm, None).0;
-    let rows = subject_gradients(model, population, &params, options, &eval, |_| ());
-    (eval, rows)
+    let (eval, modes) = mixture_ofv_cached(model, population, &params, options, warm, None);
+    let salvage = |_: DeclinedTerm<'_>| None;
+    let modes = Some(&modes);
+    let rows = mixture_subject_gradients(
+        model,
+        population,
+        &params,
+        options,
+        &eval,
+        modes,
+        Some(&salvage),
+        |f| f(),
+    );
+    let zero = || vec![vec![0.0; x.len()]; population.subjects.len()];
+    (eval.etas_by_class, rows.unwrap_or_else(zero))
 }
 
 /// The covariance step's score of each subject, `∂(−log L_i)/∂x`.
@@ -359,7 +478,7 @@ pub(crate) fn hessian(
     options: &FitOptions,
 ) -> DMatrix<f64> {
     let options = crate::estimation::mixture::cov_score_options(model, options);
-    let modes = gradients_at(model, population, template, x, &options, None).0.etas_by_class;
+    let modes = gradients_at(model, population, template, x, &options, None).0;
     let floor = fd_step_floors(template, model);
     let held = packed_fixed_mask(template);
     let mut h = DMatrix::zeros(x.len(), x.len());
@@ -384,9 +503,15 @@ pub(crate) fn hessian(
 /// coordinates of that class, whose prior is normal.
 pub(crate) fn rescore(
     model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
-    subjects: &mut [crate::types::SubjectResult],
+    mixest: Option<&[usize]>, subjects: &mut [crate::types::SubjectResult],
 ) {
-    let stage = Stage::new(model, population, params, options);
+    let class_of = |i: usize| mixest.map_or(0, |m| m[i]);
+    let parameters: Vec<ModelParameters> = match &params.mixture {
+        Some(m) => (0..m.omega.len()).map(|k| class_params(params, k)).collect(),
+        None => vec![params.clone()],
+    };
+    let stages: Vec<_> =
+        parameters.iter().map(|p| Stage::of(model, population, p, options)).collect();
     let built = options
         .agq_nodes()
         .map(|_| crate::estimation::inner_optimizer::build_schedule_cache(model, population));
@@ -401,9 +526,12 @@ pub(crate) fn rescore(
         warnings: Vec::new(),
     };
     let solved = crate::par::map(subjects.len(), |i| {
+        let _class = MixtureClassGuard::enter(class_of(i) + 1);
+        let stage = stages[class_of(i)].as_ref()?;
         let s = stage.solve(i, None, quad.as_ref());
         let c = s.c.as_ref()?;
-        let (class, _, e) = &s.classes[s.best];
+        let Own { class, e, .. } = &s.classes[s.best];
+        let e = e.as_ref()?;
         let own = stage.jumps.subject(&population.subjects[i]).into_owned();
         let one = Population { subjects: vec![own], ..alone.clone() };
         let p = stage.jumps.in_class(&stage.lowered, c, class);
@@ -427,57 +555,6 @@ pub(crate) fn rescore(
             (own.ofv_contribution, own.cwres) = (nll, cwres);
         }
     }
-}
-
-/// Each subject's `∂(−log L_i)/∂x = Σ w_k ∂(F_k − ln P_k)/∂x` over the packed layout of `params`
-/// ([`super::mixture::mixture_subject_gradients`]), at the modes of `eval`. A term the adjoint
-/// declines is differenced on the twin, its interval's ends included.
-pub(crate) fn subject_gradients(
-    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
-    eval: &MixtureEval, declines: impl Fn(usize) + Sync,
-) -> Vec<Vec<f64>> {
-    let stage = Stage::new(model, population, params, options);
-    let objective = crate::estimation::covariance::cov_objective(options);
-    let term = |model: &CompiledModel, i: usize, subject: &Subject, p: &ModelParameters, mode| {
-        let mode: &[f64] = mode;
-        let x = pack_params(p);
-        let exact = PackedPoint::new(p, &x)
-            .and_then(|pt| subject_objective_gradient_at(model, subject, &pt, mode, objective));
-        exact.unwrap_or_else(|| {
-            declines(i);
-            let bounds = compute_bounds(p);
-            if options.agq_nodes().is_some() {
-                let context = SubjectScoreContext::new(model, p, &x, options, &bounds, true);
-                return context
-                    .reconverged_score(subject, mode)
-                    .unwrap_or_else(|| vec![0.0; x.len()]);
-            }
-            let mode = &DVector::from_column_slice(mode);
-            subject_reconverged_fd_gradient(&x, p, model, subject, mode, &bounds, options)
-        })
-    };
-    let n = stage.jumps.twin.n_eta;
-    let width = pack_params(params).len();
-    crate::par::map(population.subjects.len(), |i| {
-        let own = &population.subjects[i];
-        let Some(c) = stage.coordinates(i) else {
-            return term(model, i, own, params, eval.etas_by_class[0][i].as_slice());
-        };
-        let subject = stage.jumps.subject(own);
-        let mut out = vec![0.0; width];
-        // A class whose weight the sum does not hold adds nothing to it.
-        for (k, w) in eval.pmix[i].iter().enumerate().filter(|(_, w)| w.abs() > f64::EPSILON) {
-            let (mode, at) = eval.etas_by_class[k][i].as_slice().split_at(n);
-            let at: Vec<usize> = at.iter().map(|&k| k as usize).collect();
-            let _plans = Stage::plans(&c, &at);
-            let class = stage.jumps.class(&c, at);
-            let p = stage.jumps.in_class(&stage.lowered, &c, &class);
-            let g = term(&stage.jumps.twin, i, &subject, &p, mode);
-            let g = stage.jumps.pull_back(model, own, params, &c, &class, &p, &g);
-            out.iter_mut().zip(g).for_each(|(o, g)| *o += w * g);
-        }
-        out
-    })
 }
 
 #[cfg(test)]
