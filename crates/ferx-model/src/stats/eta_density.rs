@@ -1537,11 +1537,11 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
     // On `(0, ∞)` the search is on `ln x`: a lower-tail quantile of a wide gamma is far below
     // any fixed bracket.
     let log = kind.map() == DomainMap::Exp;
-    let at = |x: f64| if log { x.exp() } else { x };
+    let at = |x: f64| if log { x.pexp() } else { x };
     let cdf = |x: f64| kinds::eta_cdf::<f64>(kind, at(x), w, s).unwrap_or(f64::NAN);
     let (mut a, mut b) = match kind.map() {
         DomainMap::Identity => (-w.sqrt(), w.sqrt()),
-        DomainMap::Exp => (f64::MIN_POSITIVE.ln(), 0.0),
+        DomainMap::Exp => (f64::MIN_POSITIVE.pln(), 0.0),
         DomainMap::InvLogit => (1e-15, 1.0 - 1e-15),
     };
     if kind.map() == DomainMap::Identity {
