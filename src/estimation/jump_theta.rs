@@ -150,10 +150,13 @@ impl Line {
             .into_iter()
             .map(|(i, j)| show((self.intervals[i].0, self.intervals[j].1)))
             .collect();
+        let (a, b) = self.intervals[best];
+        let at_end = (x - a).min(b - x) <= 1e-6 * (b - a);
+        let side = if at_end { ", at its end: the objective is the limit from inside" } else { "" };
         format!(
             "W_JUMP_IN_THETA: the likelihood is a step function of {name}, which moves a lag time \
              or a condition and has no random effect. It was fitted inside each of the {} \
-             intervals between its jumps that came near the best: {name} = {x:.6} in {}. The data \
+             intervals between its jumps that came near the best: {name} = {x:.6} in {}{side}. The data \
              do not rule out (95 %, Hansen's threshold ratio of 7.35) {}. {name} has no standard \
              error, and those of the other parameters hold it at its estimate.",
             self.intervals.len(),

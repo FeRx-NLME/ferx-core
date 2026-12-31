@@ -1470,6 +1470,12 @@ impl JumpClasses {
         }
         let by_axis =
             cut.iter().filter(|c| **c).count() > 1 && cut[self.layout.between..].contains(&true);
+        let classes: f64 = axes.iter().map(|a: &Vec<Stretch>| a.len() as f64).product();
+        if !by_axis && classes > MAX_PLACES as f64 {
+            return Err(format!(
+                "its jumps cut the random effects into more than {MAX_PLACES} parts"
+            ));
+        }
         let scale = self.scale(&l).try_inverse().expect("a Cholesky factor");
         let by_raw = &l * scale;
         Ok(Coordinates { axes, m: &inverse * &by_raw, by_raw, l, inverse, by_axis })

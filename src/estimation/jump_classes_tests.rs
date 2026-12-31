@@ -5,7 +5,7 @@ use crate::estimation::mixture::{mixture_ofv, mixture_ofv_with_modes, mixture_ou
 use crate::estimation::outer_optimizer::{outer_fd_fallback_warning, OuterFdDeclineLog};
 use crate::parser::model_parser::parse_model_string;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
-use crate::types::{DoseEvent, Subject};
+use crate::types::{DoseEvent, OmegaMatrix, Subject};
 
 /// `ETA` moves the jump, `ETB` sits on CL, a block joins them.
 fn model(individual: &str, structural: &str, more: &str) -> CompiledModel {
@@ -111,6 +111,8 @@ fn check_gradient(name: &str, m: &CompiledModel, pop: &Population, at: &ModelPar
     for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
         let o = options(method);
         let (eval, modes) = mixture_ofv_with_modes(m, pop, &at, &o, None);
+        // What the outer loop hands on is whole: the κ̂ are in the modes, once.
+        assert!(modes.kappas.is_empty(), "{name}: κ̂ beside the modes that hold them");
         assert!(eval.etas_by_class[0].iter().all(|m| m.len() > 6), "{name}: no jump was found");
         let value = |x: &[f64]| {
             let warm = Some(&eval.etas_by_class[..]);
@@ -595,4 +597,70 @@ fn a_method_that_does_not_split_names_the_effects() {
             assert!(of(m).warnings.is_empty(), "{method:?}: {:?}", of(m).warnings);
         }
     }
+}
+
+/// The bound on a record is below its likelihood at every prediction, and reached or nearly so.
+#[test]
+fn the_bound_of_a_record_is_its_largest_likelihood() {
+    for y in [-3.0, 0.0, 0.02, 1.0, 40.0] {
+        for (a, b) in [(1.0, 0.0), (0.3, 0.1), (0.3, 0.9), (0.0, 0.2), (2.0, 3.0)] {
+            if a == 0.0 && y == 0.0 {
+                continue;
+            }
+            let bound = least_of_record(y, a * a, b * b);
+            let at = |f: f64| {
+                let v: f64 = a * a + b * b * f * f;
+                (y - f) * (y - f) / v + v.ln()
+            };
+            let grid = (-40_000..=40_000).map(|i| at(f64::from(i) * 0.0025));
+            let grid: Vec<f64> = grid.filter(|v| !v.is_nan()).collect();
+            let least = grid.iter().copied().min_by(f64::total_cmp).expect("a value");
+            assert!(
+                bound.is_finite() && bound <= least + 1e-9,
+                "{y} {a} {b}: {bound} over {least}"
+            );
+            assert!(least - bound < 2.5, "{y} {a} {b}: {bound} is far below {least}");
+        }
+    }
+}
+
+/// The reviewer's case against a bound that starts at a mode: far from the data the objective
+/// is flat in the effects, and the class that turns out lowest looked out of reach.
+#[test]
+fn a_class_is_not_skipped_for_where_its_mode_was() {
+    let text = "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+        theta TVX(16.0, 0.1, 40.0)\n  omega ETB ~ 0.09\n  omega ETA ~ 0.49\n  sigma ADD ~ 24.5\n\
+        [individual_parameters]\n  CL = 0.5\n  V = TVV\n  \
+        F = (if (ETB > 0) 0.5 else 1) * TVX * exp(ETA)\n[structural_model]\n  \
+        pk one_cpt_iv(cl=CL, v=V, f=F)\n[error_model]\n  DV ~ additive(ADD)\n";
+    let m = parse_model_string(text).unwrap_or_else(|e| panic!("{e}"));
+    let mut pop = population();
+    pop.subjects.truncate(1);
+    let s = &mut pop.subjects[0];
+    s.doses.truncate(1);
+    s.dose_occasions.truncate(1);
+    (s.obs_times, s.observations) = (vec![0.05], vec![80.0]);
+    (s.obs_cmts, s.cens, s.occasions) = (vec![1], vec![0], vec![1]);
+    let far = classes_of(&m, &pop);
+    let mut near = far.clone();
+    near.theta[2] = 1.0;
+    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let o = options(method);
+        let modes = mixture_ofv(&m, &pop, &far, &o, None).etas_by_class;
+        let warm = mixture_ofv(&m, &pop, &near, &o, Some(&modes)).ofv;
+        let cold = mixture_ofv(&m, &pop, &near, &o, None).ofv;
+        assert!((warm - cold).abs() < 1e-5, "{method:?}: warm {warm}, cold {cold}");
+    }
+}
+
+/// Steps on several effects multiply: too many parts are refused, and not enumerated.
+#[test]
+fn too_many_parts_are_refused() {
+    let m = model(
+        "  S = 1 + 0.01 * floor(ETA * 40) + 0.01 * floor(ETB * 40)",
+        "pk one_cpt_iv(cl=CL, v=V)",
+        "[scaling]\n  obs_scale = S",
+    );
+    let got = warnings(&m, &population());
+    assert!(got.iter().any(|w| w.contains("more than 1000 parts")), "{got:?}");
 }

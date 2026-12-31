@@ -643,7 +643,11 @@ fn mixture_ofv_impl(
         n_fd_h_redone,
         class_nll,
     };
-    let modes = MixtureClassModes { kappas: kappas_by_class, scan_moved: scan_moved_by_class };
+    let modes = match &twin {
+        None => MixtureClassModes { kappas: kappas_by_class, scan_moved: scan_moved_by_class },
+        // The modes of a likelihood split at its jumps hold their κ̂ themselves.
+        Some(_) => MixtureClassModes { kappas: Vec::new(), scan_moved: Vec::new() },
+    };
     (eval, modes)
 }
 

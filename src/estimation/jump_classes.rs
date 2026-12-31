@@ -6,9 +6,7 @@
 //! each class of a `[mixture]` or in the one class of `MixtureParams` with `K = 1`, which no
 //! model file declares and which sends the outer loop there ([`of_stage`]).
 use crate::estimation::agq::SubjectScoreContext;
-use crate::estimation::inner_optimizer::{
-    analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov, EbeResult,
-};
+use crate::estimation::inner_optimizer::EbeResult;
 use crate::estimation::jump_theta::Line;
 use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
@@ -19,11 +17,10 @@ use crate::estimation::sens_outer_gradient::subject_objective_gradient_at;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::{register, Prints};
 use crate::parser::model_parser::{JumpClassGuard, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::PackedPoint;
-use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 use crate::stats::stacked_layout::kappa_group_count;
 use crate::types::{
-    CompiledModel, EstimationMethod, FitOptions, MixtureParams, ModelParameters, OmegaMatrix,
-    Population, Subject,
+    CompiledModel, EstimationMethod, FitOptions, MixtureParams, ModelParameters, Population,
+    Subject,
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
@@ -314,8 +311,9 @@ impl<'a> Stage<'a> {
             None => ((nodes, anchor, policy, schedules), i),
             Some(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
-        // Where modes are handed on, a class that cannot count at these parameters is not searched
-        // ([`NOTHING`]).
+        // No mode decides whether a class is searched: the objective is a function of the
+        // parameters, from cold and from any earlier point.
+        let records = least(model, own, self.params);
         let search = |at: Vec<usize>, lowest: Option<&Own>| {
             let _plans = Self::plans(&c, &at);
             let held = known.iter().find(|k| k.at.as_ref() == Some(&at)).map(|k| k.x);
@@ -323,11 +321,11 @@ impl<'a> Stage<'a> {
             let start = held.or(near);
             let class = jumps.class(&c, at);
             let p = jumps.in_class(&self.lowered, &c, &class);
-            if let (Some(l), Some(x)) = (lowest, start) {
-                let least = least(&jumps.twin, subject, &p, x);
-                if least.is_some_and(|f| f - class.ln_p - l.f > NOTHING) {
-                    return Own { f: f64::MAX, class, x: DVector::from_column_slice(x), e: None };
-                }
+            let at_least = records.map(|r| r - class.ln_p);
+            if lowest.zip(at_least).is_some_and(|(l, f)| f - l.f > NOTHING) {
+                let x =
+                    start.map_or_else(|| DVector::zeros(self.width(i)), DVector::from_column_slice);
+                return Own { f: f64::MAX, class, x, e: None };
             }
             let quad = quad.as_ref().map(|(q, i)| (q, *i));
             let (nll, e) = class_term(&jumps.twin, subject, &p, start, options, quad);
@@ -484,42 +482,44 @@ impl<'a> Stage<'a> {
 }
 
 /// How far above a subject's lowest class one no longer counts: it would add `e^{−20}` = 2e-9
-/// to the objective, less than the modes are solved to. Most intervals of a lag hold no dose
-/// that the data allow.
+/// to the objective, less than the modes are solved to.
 const NOTHING: f64 = 20.0;
 
-/// A lower bound on a subject term from one gradient `g` at `x`, instead of its mode:
-/// `F ≥ u(x) − ½ gᵀΩg`. The curvature of `u` in FOCEI's form is `Ω⁻¹` and a positive part, so
-/// that `u` lies above the parabola through `x` whose least value that is, and
-/// `½ log|ΩH| ≥ 0`. `None` without a gradient.
-fn least(m: &CompiledModel, s: &Subject, p: &ModelParameters, x: &[f64]) -> Option<f64> {
-    let (theta, omega, sigma) = (&p.theta, &p.omega, &p.sigma.values);
-    // The value below reads the declared correlations of `block_sigma`, not those of `p`.
-    (!m.residual_is_dense()).then_some(())?;
-    let through = |o: &OmegaMatrix, g: &[f64]| {
-        let g = DVector::from_column_slice(g);
-        g.dot(&(&o.matrix * &g))
-    };
-    let (u, spread, log_det) = match &p.omega_iov {
-        None => {
-            let g = analytic_eta_nll_gradient(m, s, theta, x, omega, sigma)?;
-            let u = individual_nll(m, s, theta, x, omega, sigma);
-            (u, through(omega, &g), omega.log_det)
-        }
-        Some(iov) => {
-            let mult = m.ruv_obs_mult(s, theta);
-            let mult = mult.as_deref();
-            let g = analytic_eta_nll_gradient_iov(m, s, theta, x, omega, iov, sigma, mult)?;
-            let (eta, kappas) = x.split_at(m.n_eta);
-            let own: Vec<Vec<f64>> = kappas.chunks(m.n_kappa).map(<[f64]>::to_vec).collect();
-            let u = individual_nll_iov(m, s, theta, eta, &own, omega, Some(iov), sigma);
-            let (first, rest) = g.split_at(m.n_eta);
-            let spread: f64 = rest.chunks(m.n_kappa).map(|g| through(iov, g)).sum();
-            (u, through(omega, first) + spread, omega.log_det + own.len() as f64 * iov.log_det)
-        }
-    };
-    let f = u - 0.5 * log_det - 0.5 * spread;
-    f.is_finite().then_some(f)
+/// A lower bound on the data part of `subject`'s objective at any random effects:
+/// `½ Σ min_f [(y − f)²/V(f) + ln V(f)]`. A class of probability `P` then adds at most
+/// `P·exp(−bound)`, wherever its mode is, and the bound moves with σ alone. `None` where the
+/// variance of some record is not `a² + b²f²`, or a record is no residual.
+fn least(model: &CompiledModel, subject: &Subject, params: &ModelParameters) -> Option<f64> {
+    let plain = !model.residual_is_dense()
+        && !model.has_non_gaussian()
+        && model.residual_error_eta.is_none()
+        && model.frem_config.is_none()
+        && model.ruv_obs_mult(subject, &params.theta).is_none();
+    plain.then_some(())?;
+    let keys = model.error_spec.obs_keys(subject);
+    let mut sum = 0.0;
+    for (j, (&y, &key)) in subject.observations.iter().zip(&keys).enumerate() {
+        let v = |f: f64| model.error_spec.variance_at(key, f, &params.sigma.values);
+        let (a2, b2) = (v(0.0), v(1.0) - v(0.0));
+        ((v(2.0) - a2 - 4.0 * b2).abs() <= 1e-12 * v(2.0)).then_some(())?;
+        let own = least_of_record(y, a2, b2);
+        // A probability, of a value below the limit of quantification, is at most 1.
+        sum += if subject.cens.get(j).is_some_and(|&c| c != 0) { own.min(0.0) } else { own };
+    }
+    sum.is_finite().then_some(0.5 * sum)
+}
+
+/// `min_f [(y − f)²/V + ln V]` at `V = a² + b²f²`, or less. With `s = √V`, `|f| ≤ s/b`; in
+/// `u = |y|/s` that leaves `(u − 1/b)₊² − 2 ln u + 2 ln|y|`, least at `u² − u/b = 1` and
+/// limited by `s ≥ a`.
+fn least_of_record(y: f64, a2: f64, b2: f64) -> f64 {
+    if b2 <= 0.0 || y == 0.0 {
+        return a2.pln();
+    }
+    let c = 1.0 / b2.sqrt();
+    let u = (0.5 * (c + (c * c + 4.0).sqrt())).min(y.abs() / a2.sqrt());
+    let over = (u - c).max(0.0);
+    over * over + 2.0 * (y.abs() / u).pln()
 }
 
 /// `F_0 − Σ_o ln Σ_k exp(−(F_k − F_0))`, each sum over the classes that `sums` gives to `o` and

@@ -4846,11 +4846,15 @@ fn kappa_seeded(warm: &[DVector<f64>], ehs: &[DVector<f64>]) -> Vec<bool> {
 /// A mixture's per-class warm-start cache (`[class][subject]`): each class's modes through
 /// [`outer_cache_warm_starts`], so an ODE + IOV class keeps the κ seed of `held` (the cache
 /// the pass read) as the single population does (#3176), and every other IOV class carries
-/// its `κ̂` (#2261).
+/// its `κ̂` (#2261). Where the likelihood is split at its jumps `modes` is empty: the class
+/// modes are whole as they are.
 fn mixture_cache_warm_starts(
     model: &CompiledModel, etas_by_class: &[Vec<DVector<f64>>],
     modes: &crate::estimation::mixture::MixtureClassModes, held: Option<&[Vec<DVector<f64>>]>,
 ) -> Vec<Vec<DVector<f64>>> {
+    if modes.kappas.is_empty() {
+        return etas_by_class.to_vec();
+    }
     etas_by_class
         .iter()
         .enumerate()

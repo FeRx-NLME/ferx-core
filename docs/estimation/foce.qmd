@@ -603,7 +603,7 @@ The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when
 - the residual error or a FREM covariate reads the jumping effect itself;
 - a copula of its own family joins the jumping effect to others;
 - the model has a `[covariate_nn]`, whose outputs are not followed;
-- there are more than 1,000 jumps.
+- the jumps cut a subject's random effects into more than 1,000 parts; steps on several effects multiply.
 
 A condition on a state or on the clock inside the right-hand side of `[odes]` only bends the prediction, and gives no warning.
 
