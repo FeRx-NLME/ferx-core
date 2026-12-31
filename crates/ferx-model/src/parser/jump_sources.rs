@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet};
 pub struct JumpSources {
     conditions: Vec<bool>,
     lags: Vec<bool>,
+    /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
+    clock: bool,
 }
 
 /// Where the likelihood can jump in the operand that follows. `min`, `max` and `abs` only bend.
@@ -73,6 +75,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     // Per assigned name, what its lines read; and what the steps read.
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut switches = HashSet::new();
+    let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
         let read = ty == "individual_parameters" || OUTSIDE_READER_BLOCKS.contains(&ty);
@@ -87,6 +90,10 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         let text = text.replace("->", " ").replace('~', "=").replace(':', "\n");
         let tokens = tokenize(&text).ok()?;
         let tokens = strip_newlines_in_groups(tokens);
+        clock |= tokens.iter().any(|t| {
+            matches!(t, Token::Ident(n)
+                if n.eq_ignore_ascii_case("TAD") || n.eq_ignore_ascii_case("TAFD"))
+        });
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
@@ -143,7 +150,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             || model.pk_indices.get(*i) == Some(&PK_IDX_LAGTIME)
     });
     let lags = lags.map(|(_, p)| p.to_ascii_uppercase()).collect();
-    Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags) })
+    Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags), clock })
 }
 
 impl CompiledModel {
@@ -152,7 +159,8 @@ impl CompiledModel {
     /// can move a jump of this subject's likelihood. Where that cannot be told, every entry.
     ///
     /// The likelihood is continuous along the entries that are `false`. A lag counts for every
-    /// subject with a bolus; an infusion's late start only bends the prediction.
+    /// subject with a bolus; an infusion's late start only bends the prediction, and counts only
+    /// where the model reads `TAD` or `TAFD`, which restart there.
     pub fn jump_axes(&self, subject: &Subject) -> Vec<bool> {
         let (n_eta, n_kappa) = (self.n_eta, self.n_kappa);
         let occasions = match n_kappa {
@@ -162,7 +170,8 @@ impl CompiledModel {
         let bolus =
             subject.doses.iter().any(|d| d.rate <= 0.0 && matches!(d.rate_mode, RateMode::Fixed));
         let flag = |k: usize| {
-            self.jump_sources.as_ref().is_none_or(|s| s.conditions[k] || (bolus && s.lags[k]))
+            let sources = self.jump_sources.as_ref();
+            sources.is_none_or(|s| s.conditions[k] || ((bolus || s.clock) && s.lags[k]))
         };
         let kappas = (0..occasions).flat_map(|_| n_eta..n_eta + n_kappa);
         (0..n_eta).chain(kappas).map(flag).collect()

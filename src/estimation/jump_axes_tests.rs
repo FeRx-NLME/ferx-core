@@ -150,6 +150,29 @@ fn a_lag_jumps_for_a_subject_with_a_bolus() {
 }
 
 #[test]
+fn a_lag_jumps_under_an_infusion_where_the_time_since_the_dose_is_read() {
+    let lag = "  ALAG = 1.0*exp(ETA)";
+    let readout = "[scaling]\n  y = central / V * (1 + TAD)";
+    let mut s = infused(RateMode::Fixed);
+    s.doses.push(DoseEvent::new(2.0, 100.0, 1, 80.0, false, 0.0));
+    s.dose_occasions = vec![1; 2];
+    s.obs_times = vec![3.05, 5.0];
+    s.observations = vec![9.0, 8.0];
+    // ALAG2 is a lag by its name alone, on the second compartment's doses.
+    let second = "  d/dt(depot) = -KA*depot\n  d/dt(central) = KA*depot/V - CL/V*central";
+    let named = model(
+        "  ALAG2 = 1.0*exp(ETA)",
+        "ode(obs_cmt=central, states=[depot, central])",
+        &ode(second),
+    );
+    let mut into_second = subject();
+    into_second.doses = vec![DoseEvent::new(0.0, 100.0, 2, 0.0, false, 0.0)];
+    // A wide residual leaves mass on both sides of the arrival at the first observation.
+    let noisy = model(lag, IV_LAG, readout).replace("sigma ADD ~ 0.25", "sigma ADD ~ 36.0");
+    run(vec![("infusions, TAD read", noisy, s, E), ("lag by name", named, into_second, E)]);
+}
+
+#[test]
 fn a_condition_jumps_through_intermediates_in_every_block() {
     let base = "[scaling]\n  obs_scale = ";
     let named =
@@ -245,6 +268,26 @@ fn event_count_binary_and_markov_blocks() {
         }],
         ..Default::default()
     };
+    let clocked = model(
+        "  LAGTIME = 1.0*exp(ETA)",
+        CENTRAL,
+        &format!(
+            "{}\n[scaling]\n  obs_scale = V\n[event_model]\n  cmt = 2\n  hazard = 0.1 * (1.0 + TAD) * CL / 3.0",
+            ode("  d/dt(central) = -CL/V*central")
+        ),
+    );
+    let mut infused_twice = event.clone();
+    infused_twice.doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 80.0, false, 0.0),
+        DoseEvent::new(2.0, 100.0, 1, 80.0, false, 0.0),
+    ];
+    infused_twice.dose_occasions = vec![1; 2];
+    infused_twice.obs_records = vec![ObsRecord::Event {
+        time: 3.05,
+        event_type: EventType::Exact,
+        entry_time: 0.0,
+        cmt: 2,
+    }];
     run(vec![
         (
             "tte if",
@@ -253,6 +296,7 @@ fn event_count_binary_and_markov_blocks() {
             E,
         ),
         ("tte smooth", tte("TVL*exp(ETA + ETB)"), event.clone(), NONE),
+        ("tte TAD hazard", clocked, infused_twice, E),
     ]);
     for (label, block) in [
         ("binary", "[binary_model]\n  cmt = 2\n  logit = if (ETA > 0) 1.0 + ETB else ETB"),

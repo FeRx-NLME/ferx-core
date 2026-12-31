@@ -79,6 +79,87 @@ fn the_corrected_statistics_keep_their_means() {
     }
 }
 
+/// With a lag before a bolus on the effect correlated with CL's: every mean, product and virial
+/// is kept by quadrature, split where the dose arrives at the first observation, and the variances
+/// are what the measured field gives.
+#[test]
+fn the_field_along_a_jump_keeps_the_means_under_a_correlated_omega() {
+    let text = MODEL
+        .replace("  theta TVV", "  theta TVLAG(0.7, 0.1, 5.0)\n  theta TVV")
+        .replace(
+            "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.05\n",
+            "  block_omega (ETA_CL, ETA_LAG) = [0.09, 0.05, 0.09]\n",
+        )
+        .replace("  V  = TVV * exp(ETA_V)", "  V  = TVV\n  ALAG = TVLAG * exp(ETA_LAG)")
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)")
+        .replace("  sigma PROP ~ 0.04\n  sigma ADD ~ 0.02\n", "  sigma ADD ~ 4.0\n")
+        .replace("DV ~ combined(PROP, ADD)", "DV ~ additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut s = subject();
+    (s.obs_times, s.observations) = (vec![1.05, 8.0], vec![3.0, 1.6]);
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let jumps = jumping_axes(&model, &s);
+    assert_eq!(jumps, [false, true]);
+    let (m, rank, h) = metric(&at, &jumps);
+    assert_eq!(rank, 1.0);
+    // Simpson's rule over [a, b].
+    let rule = |a: f64, b: f64, n: usize| {
+        (0..=n).map(move |i| {
+            let w = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            (a + (b - a) * i as f64 / n as f64, w * (b - a) / n as f64 / 3.0)
+        })
+    };
+    let arrival = (1.05f64 / 0.7).ln();
+    let lags: Vec<(f64, f64)> =
+        rule(-2.7, arrival - 1e-12, 200).chain(rule(arrival + 1e-12, 1.8, 200)).collect();
+    let lowest = target.nll(&at.mode);
+    let (mut mass, mut plain, mut both) = (0.0, vec![[0.0; 2]; 5], vec![[0.0; 2]; 5]);
+    let mut virial = [0.0; 2];
+    for (z0, w0) in rule(-2.7, 2.7, 240) {
+        for &(z1, w1) in &lags {
+            let z = vec![z0, z1];
+            let w = w0 * w1 * (lowest - target.nll(&z)).exp();
+            if !(w > 1e-14) {
+                continue;
+            }
+            let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
+            let g = DVector::from_vec(g);
+            let c = Correction::of(&at, z.clone(), (&m, h.as_ref()), &g, 0.7, &[]);
+            let stats = [z[0], z[1], z[0] * z[0], z[0] * z[1], z[1] * z[1]];
+            let (e, o) = (&c.mean, &c.outer);
+            let add = [e[0], e[1], o[(0, 0)], o[(0, 1)], o[(1, 1)]];
+            mass += w;
+            virial[0] += w * c.virial[0];
+            virial[1] += w * c.virial[1];
+            for (j, (s, a)) in stats.iter().zip(add).enumerate() {
+                for (sum, v) in [(&mut plain[j], *s), (&mut both[j], s + a)] {
+                    sum[0] += w * v;
+                    sum[1] += w * v * v;
+                }
+            }
+        }
+    }
+    for v in virial {
+        assert!((v / mass).abs() < 1e-6, "virial {}", v / mass);
+    }
+    for (j, (a, b)) in plain.iter().zip(&both).enumerate() {
+        let moments = |s: &[f64; 2]| (s[0] / mass, s[1] / mass - (s[0] / mass).powi(2));
+        let ((m0, v0), (m1, v1)) = (moments(a), moments(b));
+        println!("CORR {j}: shift {:.2e} sd, variance ratio {:.4}", (m1 - m0) / v0.sqrt(), v1 / v0);
+        assert!((m1 - m0).abs() < 1e-6 * v0.sqrt(), "statistic {j}: {m0} plain, {m1} corrected");
+        let ratio = [0.336, 1.0, 0.166, 0.492, 1.0][j];
+        assert!(v1 < 1.02 * ratio * v0, "statistic {j}: variance {v0} plain, {v1} corrected");
+    }
+}
+
 /// The same for the score in every `ln σ`, under each residual error: no code of the correction
 /// knows which one it is.
 #[test]

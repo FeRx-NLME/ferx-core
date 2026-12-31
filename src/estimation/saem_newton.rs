@@ -134,8 +134,9 @@ impl Correction {
             .map(|(b, a)| 0.5 * (c * a.dot(m) - (a * &from_mode).dot(&step)) - b.dot(&step));
         let sigma = sigma.collect();
         let mut sum = z + mode;
-        // `M·H` is not one across a jump: `(I − M·H)(z − ẑ)`, of mean zero against `n`, takes out
-        // what `z` there says of `z` along it.
+        // `M·H` is not one across a jump. The mean is exact without this term; it lowers the
+        // variance: `(I − M·H)(z − ẑ)`, of mean zero against `n`, takes out what `z` across the
+        // jump says of `z` along it.
         if let Some(h) = h {
             sum += &from_mode - m * (h * &from_mode);
         }
