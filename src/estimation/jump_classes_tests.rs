@@ -715,3 +715,13 @@ fn standard_errors_that_ignore_a_jump_say_so() {
         assert!(at.is_none() && said.is_none(), "{method:?}: {said:?}");
     }
 }
+
+/// Forty occasions with five stretches each have more classes than a `usize` counts; the number
+/// of a class's plans wraps there.
+#[test]
+fn the_plans_of_many_occasions_have_a_number() {
+    let sizes = vec![5; 40];
+    let last = place_of(&[4; 40], &sizes);
+    assert_ne!(last, place_of(&[3; 40], &sizes));
+    assert_eq!(place_of(&[1, 2], &[3, 4]), 1 * 4 + 2);
+}

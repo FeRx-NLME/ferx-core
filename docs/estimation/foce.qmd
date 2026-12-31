@@ -611,19 +611,7 @@ A condition on a state or on the clock inside the right-hand side of `[odes]` on
 
 Places are searched along each random effect. As a check on that search, every switch is compared with its interval at draws of the random effects, at the start and at the estimates; one that decides otherwise gives the same warning. A window with too little prior probability for these draws (4,096 in all, at least 64 per subject) can still go unseen.
 
-### A parameter without a random effect {#jump-in-theta}
-
-A lag time or a cut-off that is one value for the population makes the likelihood a step function of that parameter: smooth between its jumps, with a step at each. This is threshold regression (Lerman 1980; Hansen 2000). ferx then
-
-1. fits with the parameter held inside the interval that holds its initial estimate;
-2. evaluates the objective just inside both ends of every other interval, with everything else at that fit;
-3. fits every interval whose value comes within 7.35 of the best fit, the lowest first, and repeats step 2 when a better one is found.
-
-The value in step 2 is an upper bound on what a fit in that interval reaches, so an interval that needs large changes of the other parameters can be missed.
-
-`W_JUMP_IN_THETA` reports the estimate, its interval, and the intervals the data do not rule out: those within 7.35 of the best, Hansen's 95 % point for a threshold (3.84 covers too little here). The parameter has no standard error, and the covariance step holds it at its estimate. The estimate often lies at an end of its interval; inside one a cut-off on a covariate is free.
-
-When two or more such parameters move jumps, the fit runs as before and the warning names them.
+A parameter that moves a jump and has no random effect on it, such as a lag time or a cut-off that is one value for the population, makes the likelihood a step function of that parameter. The fit does not see the steps, and a standard error does not count them: `W_JUMP_IN_THETA` names the parameter. Compare fits from several starts.
 
 ## Optimizer Options
 

@@ -2122,8 +2122,6 @@ fn fit_inner(
     let mut twin_run = None;
     // Whether that stage summed over the intervals between the likelihood's jumps.
     let mut jumps_split = false;
-    // A θ that it fitted interval by interval, which has no standard error.
-    let mut step_theta: Option<usize> = None;
     let mut accumulated_warnings: Vec<String> = model.parse_warnings.clone();
     accumulated_warnings.extend(pre_run_warnings);
     // Data-reader warnings (W_ADDL_MISSING_II, W_IOV_OCC_MISSING, W_MISSING_DV,
@@ -2919,24 +2917,9 @@ fn fit_inner(
                     )
                 })
             }
-            _ => {
-                let run = |p: &ModelParameters, o: &FitOptions| {
-                    floor_escaped(run_model, population, p, o, |p, o| {
-                        optimize_population(run_model, population, p, o)
-                    })
-                };
-                // A θ that moves a jump without a random effect is fitted interval by interval.
-                match split.line.as_ref().filter(|_| stage_opts.outer_maxiter > 0) {
-                    Some(line) => {
-                        let (r, said) =
-                            line.fit(run_model, population, run_params, &stage_opts, run);
-                        accumulated_warnings.push(said);
-                        step_theta = Some(line.theta());
-                        r
-                    }
-                    None => run(run_params, &stage_opts),
-                }
-            }
+            _ => floor_escaped(run_model, population, run_params, &stage_opts, |p, o| {
+                optimize_population(run_model, population, p, o)
+            }),
         };
         twin_run = scores.map(|s| (s, normal_scores::kept(&stage_result)));
         let mut stage_result = match scores {
@@ -3420,12 +3403,8 @@ fn fit_inner(
     );
 
     // Extract SEs from covariance matrix using converged parameter values
-    let (mut se_theta, se_omega, se_sigma, se_kappa) =
+    let (se_theta, se_omega, se_sigma, se_kappa) =
         extract_standard_errors(&result.covariance_matrix, &result.params);
-    // A θ fitted interval by interval has a set of intervals and no standard error.
-    if let Some(se) = se_theta.as_mut().zip(step_theta).and_then(|(se, k)| se.get_mut(k)) {
-        *se = f64::NAN;
-    }
     let se_residual_correlations =
         extract_residual_correlation_se(&result.covariance_matrix, &result.params);
     let se_mixture_overrides =

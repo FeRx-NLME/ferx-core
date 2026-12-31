@@ -7,7 +7,6 @@
 //! model file declares and which sends the outer loop there ([`of_stage`]).
 use crate::estimation::agq::SubjectScoreContext;
 use crate::estimation::inner_optimizer::EbeResult;
-use crate::estimation::jump_theta::Line;
 use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
 use crate::estimation::parameterization::{
@@ -42,8 +41,6 @@ pub(crate) struct Split {
     /// Whether some subject's likelihood is summed over intervals.
     pub(crate) splits: bool,
     pub(crate) warnings: Vec<String>,
-    /// The intervals of a θ that moves a jump without a random effect.
-    pub(crate) line: Option<Line>,
 }
 
 /// The classes a stage of these options sums over for `population`, or why it has none.
@@ -121,10 +118,7 @@ pub(crate) fn of_stage(
     if !matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
         return out;
     }
-    out.line = Line::of(model, population, params);
-    if out.line.is_none() {
-        out.warnings.extend(step_warning(model, population, params));
-    }
+    out.warnings.extend(step_warning(model, population, params));
     let twin = match classes(model, population, options) {
         None => return out,
         Some(Ok(twin)) => twin,
@@ -299,10 +293,11 @@ impl<'a> Stage<'a> {
         c.ok().filter(|c| c.stretches().iter().any(|&n| n > 1))
     }
 
-    /// Each class keeps the plans of its own order of events.
+    /// Each class keeps the plans of its own order of events. With many occasions the number
+    /// wraps: two classes that then share one record in turn, and the plans' own checks tell them
+    /// apart.
     fn plans(c: &Coordinates, at: &[usize]) -> JumpClassGuard {
-        let place = at.iter().zip(c.stretches()).fold(0, |p, (&k, n)| p * n + k);
-        JumpClassGuard::enter(place + 1)
+        JumpClassGuard::enter(place_of(at, &c.stretches()).wrapping_add(1))
     }
 
     /// Subject `i`'s sum. `warm` is an earlier one's modes ([`Solved::modes`]).
@@ -520,13 +515,20 @@ impl<'a> Stage<'a> {
     }
 }
 
+/// The number of the stretches `at` among `sizes`, wrapped past what a `usize` holds.
+fn place_of(at: &[usize], sizes: &[usize]) -> usize {
+    at.iter().zip(sizes).fold(0, |p: usize, (&k, &n)| p.wrapping_mul(n).wrapping_add(k))
+}
+
 /// How far above a subject's lowest class one no longer counts: it would add `e^{−20}` = 2e-9
 /// to the objective, less than the modes are solved to.
 const NOTHING: f64 = 20.0;
 
 /// A lower bound on the data part of `subject`'s objective at any random effects:
 /// `½ Σ min_f [(y − f)²/V(f) + ln V(f)]`. A class of probability `P` then adds at most
-/// `P·exp(−bound)`, wherever its mode is, and the bound moves with σ alone. `None` where the
+/// `P·exp(−bound)` to the integral, wherever its mode is, and the bound moves with σ alone. So it is
+/// for FOCEI's term, whose `½ log|ΩH|` is not negative; Laplace's can be, where the exact curvature
+/// at the mode is below the prior's, and for it the margin of [`NOTHING`] is a rule. `None` where the
 /// variance of some record is not `a² + b²f²`, or a record is no residual.
 fn least(model: &CompiledModel, subject: &Subject, params: &ModelParameters) -> Option<f64> {
     let plain = !model.residual_is_dense()
