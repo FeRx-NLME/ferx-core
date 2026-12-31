@@ -13,6 +13,7 @@ use crate::estimation::parameterization::{
     compute_bounds, fd_step, fd_step_floors, pack_params, packed_fixed_mask, unpack_params,
 };
 use crate::estimation::sens_outer_gradient::subject_objective_gradient_at;
+use crate::parser::model_parser::rhs_regcode::kernel_jit::{register, Prints};
 use crate::parser::model_parser::{JumpClassGuard, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::PackedPoint;
 use crate::stats::stacked_layout::kappa_group_count;
@@ -25,7 +26,6 @@ use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 use ferx_model::stats::jump_classes::{Class, Coordinates, JumpClasses};
 use nalgebra::{DMatrix, DVector};
-use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Whether `params` carry the one class of [`parameters`].
@@ -48,9 +48,33 @@ fn classes(
     model: &CompiledModel, population: &Population, options: &FitOptions,
 ) -> Option<Result<Arc<JumpClasses>, String>> {
     matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace).then_some(())?;
-    let jumps = model.jumps.as_ref()?;
-    let concerned = population.subjects.iter().any(|s| jumps.switches.concern(model, s));
-    concerned.then(|| jumps.classes(model, &population.subjects)).flatten()
+    model.jumps.as_ref()?.classes(model, &population.subjects)
+}
+
+/// The twin of a stage that sums over intervals, and its subjects.
+pub(crate) struct Twin<'a> {
+    model: &'a CompiledModel,
+    population: &'a Population,
+    options: &'a FitOptions,
+    jumps: Arc<JumpClasses>,
+    /// The population as the twin reads it, where that is not as the model does.
+    subjects: Option<Vec<Subject>>,
+}
+
+impl<'a> Twin<'a> {
+    /// `None` where nothing is split.
+    pub(crate) fn of(
+        model: &'a CompiledModel, population: &'a Population, options: &'a FitOptions,
+    ) -> Option<Self> {
+        let jumps = classes(model, population, options)?.ok()?;
+        let subjects = population.subjects.iter().map(|s| jumps.subject(s)).collect();
+        Some(Twin { model, population, options, jumps, subjects })
+    }
+
+    /// The fit's plans know the twin's subjects while this is held.
+    pub(crate) fn register(&self) -> Option<Prints<'_>> {
+        self.subjects.as_ref().map(|s| register(&self.jumps.twin, s))
+    }
 }
 
 /// Whether a stage of these options sums over intervals.
@@ -133,11 +157,8 @@ pub(crate) fn left_warning(why: &str) -> String {
 
 /// What every subject's sum at one point of one mixture class reads.
 pub(crate) struct Stage<'a> {
-    model: &'a CompiledModel,
-    population: &'a Population,
+    twin: &'a Twin<'a>,
     params: &'a ModelParameters,
-    options: &'a FitOptions,
-    jumps: Arc<JumpClasses>,
     /// `params` as the twin's.
     lowered: ModelParameters,
 }
@@ -162,19 +183,22 @@ struct Solved {
 }
 
 impl<'a> Stage<'a> {
-    /// The stage at the parameters `params` of one class; `None` where nothing is split.
-    pub(crate) fn of(
-        model: &'a CompiledModel, population: &'a Population, params: &'a ModelParameters,
-        options: &'a FitOptions,
-    ) -> Option<Self> {
-        let jumps = classes(model, population, options)?.ok()?;
-        let lowered = jumps.lower(params);
-        Some(Stage { model, population, params, options, jumps, lowered })
+    /// The stage at the parameters `params` of one class.
+    pub(crate) fn new(twin: &'a Twin<'a>, params: &'a ModelParameters) -> Self {
+        Stage { twin, params, lowered: twin.jumps.lower(params) }
+    }
+
+    /// Subject `i` as the twin reads it.
+    fn subject(&self, i: usize) -> &'a Subject {
+        let own = self.twin.subjects.as_ref();
+        &own.unwrap_or(&self.twin.population.subjects)[i]
     }
 
     /// The coordinates of a subject whose likelihood jumps.
     fn coordinates(&self, i: usize) -> Option<Coordinates> {
-        let c = self.jumps.coordinates(self.model, &self.population.subjects[i], self.params);
+        let twin = self.twin;
+        let subject = &twin.population.subjects[i];
+        let c = twin.jumps.coordinates(twin.model, subject, self.params);
         c.ok().filter(|c| c.stretches().iter().any(|&n| n > 1))
     }
 
@@ -192,39 +216,39 @@ impl<'a> Stage<'a> {
     /// contributions add. `r` is the lowest class of a coordinate search from cold, and stays
     /// that of `warm`, so that a run minimises one function.
     fn solve(&self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>) -> Solved {
-        let own = &self.population.subjects[i];
+        let Twin { model, population, options, jumps, subjects } = self.twin;
+        let own = &population.subjects[i];
         let Some(c) = self.coordinates(i) else {
-            let n = self.jumps.twin.n_eta;
+            let n = jumps.twin.n_eta;
             let start = warm.filter(|w| w.len() <= n);
             let quad = quad.map(|q| (q, i));
-            let (nll, e) = class_term(self.model, own, self.params, start, self.options, quad);
+            let (nll, e) = class_term(model, own, self.params, start, options, quad);
             let class = Class { at: Vec::new(), ln_p: 0.0 };
             let classes = vec![Own { class, f: nll, x: e.eta.clone(), e: Some(e) }];
             return Solved { c: None, classes, nll, weights: vec![1.0], best: 0 };
         };
-        let subject = self.jumps.subject(own);
-        let n = self.jumps.twin.n_eta;
+        let subject = self.subject(i);
         let known = warm.map_or_else(Vec::new, |w| self.classes_of(&c, w));
         let sizes = c.stretches();
         let lowest = known.iter().map(|k| k.f).fold(f64::INFINITY, f64::min);
         // The twin's subject is not the one the schedules were built for under a κ.
         let none = [None];
-        let quad = quad.map(|&(nodes, anchor, policy, schedules)| match subject {
-            Cow::Borrowed(_) => ((nodes, anchor, policy, schedules), i),
-            Cow::Owned(_) => ((nodes, anchor, policy, &none[..]), 0),
+        let quad = quad.map(|&(nodes, anchor, policy, schedules)| match subjects {
+            None => ((nodes, anchor, policy, schedules), i),
+            Some(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
         let search = |at: Vec<usize>, hold: bool| {
             let _plans = Self::plans(&c, &at);
             let held = known.iter().find(|k| k.at == at);
             if let Some(held) = held.filter(|h| hold && h.f - lowest > NOTHING) {
                 let x = DVector::from_column_slice(held.x);
-                return Own { class: self.jumps.class(&c, at), f: held.f, x, e: None };
+                return Own { class: jumps.class(&c, at), f: held.f, x, e: None };
             }
             let start = held.map(|k| k.x);
-            let class = self.jumps.class(&c, at);
-            let p = self.jumps.in_class(&self.lowered, &c, &class);
+            let class = jumps.class(&c, at);
+            let p = jumps.in_class(&self.lowered, &c, &class);
             let quad = quad.as_ref().map(|(q, i)| (q, *i));
-            let (nll, e) = class_term(&self.jumps.twin, &subject, &p, start, self.options, quad);
+            let (nll, e) = class_term(&jumps.twin, subject, &p, start, options, quad);
             Own { f: nll - class.ln_p, class, x: e.eta.clone(), e: Some(e) }
         };
         let solve = |at: Vec<usize>| search(at, true);
@@ -281,7 +305,7 @@ impl<'a> Stage<'a> {
 
     /// The classes in `modes` ([`Solved::modes`]); none for an ordinary term's mode.
     fn classes_of<'m>(&self, c: &Coordinates, modes: &'m [f64]) -> Vec<Held<'m>> {
-        let n = self.jumps.twin.n_eta;
+        let n = self.twin.jumps.twin.n_eta;
         let class = |m: &'m [f64]| Held {
             f: m[0],
             x: &m[1..=n],
@@ -293,10 +317,11 @@ impl<'a> Stage<'a> {
         modes.chunks_exact(1 + n + c.stretches().len()).map(class).collect()
     }
 
-    /// Subject `i`'s objective, and its modes as a mode search returns one.
+    /// Subject `i`'s objective, what it reports as a mode search does (the lowest class's mode
+    /// on the model's own effects), and its modes ([`Solved::modes`]).
     pub(crate) fn term(
         &self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>,
-    ) -> (f64, EbeResult) {
+    ) -> (f64, EbeResult, DVector<f64>) {
         let mut s = self.solve(i, warm, quad);
         let modes = s.modes();
         let counts = |k: usize| s.weights[k].abs() > 1e-6;
@@ -309,38 +334,26 @@ impl<'a> Stage<'a> {
         let Own { class, e, .. } = s.classes.swap_remove(s.best);
         let mut e = e.expect("the lowest class was searched");
         if let Some(c) = &s.c {
-            let (b, jac) = self.jumps.lift(c, &class, &e.eta);
-            let n = self.model.n_eta;
+            let model = self.twin.model;
+            let (b, jac) = self.twin.jumps.lift(c, &class, &e.eta);
+            let (n, n_kappa) = (model.n_eta, model.n_kappa);
             let h = jac.try_inverse().filter(|_| e.h_matrix.ncols() == b.len());
             e.h_matrix = h.map_or_else(|| e.h_matrix.clone(), |j| &e.h_matrix * j);
             e.h_matrix = e.h_matrix.columns(0, n.min(e.h_matrix.ncols())).into_owned();
-            let groups = kappa_group_count(self.model, &self.population.subjects[i]);
-            let kappa = |g: usize| b.rows(n + g * self.model.n_kappa, self.model.n_kappa);
+            let groups = kappa_group_count(model, self.subject(i));
+            let kappa = |g: usize| b.rows(n + g * n_kappa, n_kappa);
             e.kappas = (0..groups).map(|g| kappa(g).into_owned()).collect();
+            e.eta = b.rows(0, n).into_owned();
         }
-        e.eta = modes;
         let e = EbeResult { converged, used_fallback, nm_polished, hard_reject, fd_h_redone, ..e };
-        (s.nll, e)
-    }
-
-    /// The etas that subject `i` reports at `modes`: those of its class of the lowest objective.
-    pub(crate) fn reported(&self, i: usize, modes: &DVector<f64>) -> DVector<f64> {
-        let n = self.model.n_eta;
-        let coordinates = self.coordinates(i);
-        let first = coordinates.as_ref().and_then(|c| {
-            let classes = self.classes_of(c, modes.as_slice());
-            let best = classes.into_iter().min_by(|a, b| a.f.total_cmp(&b.f))?;
-            let class = self.jumps.class(c, best.at);
-            Some(self.jumps.lift(c, &class, &DVector::from_column_slice(best.x)).0)
-        });
-        first.as_ref().unwrap_or(modes).rows(0, n).into_owned()
+        (s.nll, e, modes)
     }
 
     /// Subject `i`'s `∂F/∂x = Σ w_k ∂(F_k − ln P_k)/∂x` over the packed layout of the stage's
     /// parameters, at its `modes`; and whether every term was exact. One the adjoint declines is
     /// differenced on the twin, its interval's ends included.
     pub(crate) fn gradient(&self, i: usize, modes: &DVector<f64>) -> (Vec<f64>, bool) {
-        let options = self.options;
+        let Twin { model, population, options, jumps, .. } = self.twin;
         let objective = crate::estimation::covariance::cov_objective(options);
         let term = |model: &CompiledModel, subject: &Subject, p: &ModelParameters, mode: &[f64]| {
             let x = pack_params(p);
@@ -360,11 +373,10 @@ impl<'a> Stage<'a> {
             };
             (g, false)
         };
-        let own = &self.population.subjects[i];
+        let own = &population.subjects[i];
         let Some(c) = self.coordinates(i) else {
-            return term(self.model, own, self.params, modes.as_slice());
+            return term(model, own, self.params, modes.as_slice());
         };
-        let subject = self.jumps.subject(own);
         let classes = self.classes_of(&c, modes.as_slice());
         let f: Vec<f64> = classes.iter().map(|h| h.f).collect();
         let (_, weights) = combine(&f, &sums(&c, classes.iter().map(|h| &h.at[..])));
@@ -373,11 +385,11 @@ impl<'a> Stage<'a> {
         // A class whose weight the sum does not hold adds nothing to it.
         for (h, w) in classes.into_iter().zip(weights).filter(|(_, w)| w.abs() > f64::EPSILON) {
             let _plans = Self::plans(&c, &h.at);
-            let class = self.jumps.class(&c, h.at);
-            let p = self.jumps.in_class(&self.lowered, &c, &class);
-            let (g, exact) = term(&self.jumps.twin, &subject, &p, h.x);
+            let class = jumps.class(&c, h.at);
+            let p = jumps.in_class(&self.lowered, &c, &class);
+            let (g, exact) = term(&jumps.twin, self.subject(i), &p, h.x);
             all_exact &= exact;
-            let g = self.jumps.pull_back(self.model, own, self.params, &c, &class, &p, &g);
+            let g = jumps.pull_back(model, own, self.params, &c, &class, &p, &g);
             out.iter_mut().zip(g).for_each(|(o, g)| *o += w * g);
         }
         (out, all_exact)
@@ -510,8 +522,9 @@ pub(crate) fn rescore(
         Some(m) => (0..m.omega.len()).map(|k| class_params(params, k)).collect(),
         None => vec![params.clone()],
     };
-    let stages: Vec<_> =
-        parameters.iter().map(|p| Stage::of(model, population, p, options)).collect();
+    let Some(twin) = Twin::of(model, population, options) else { return };
+    let _prints = twin.register();
+    let stages: Vec<_> = parameters.iter().map(|p| Stage::new(&twin, p)).collect();
     let built = options
         .agq_nodes()
         .map(|_| crate::estimation::inner_optimizer::build_schedule_cache(model, population));
@@ -527,17 +540,16 @@ pub(crate) fn rescore(
     };
     let solved = crate::par::map(subjects.len(), |i| {
         let _class = MixtureClassGuard::enter(class_of(i) + 1);
-        let stage = stages[class_of(i)].as_ref()?;
+        let stage = &stages[class_of(i)];
         let s = stage.solve(i, None, quad.as_ref());
         let c = s.c.as_ref()?;
         let Own { class, e, .. } = &s.classes[s.best];
         let e = e.as_ref()?;
-        let own = stage.jumps.subject(&population.subjects[i]).into_owned();
-        let one = Population { subjects: vec![own], ..alone.clone() };
-        let p = stage.jumps.in_class(&stage.lowered, c, class);
+        let one = Population { subjects: vec![stage.subject(i).clone()], ..alone.clone() };
+        let p = twin.jumps.in_class(&stage.lowered, c, class);
         let _plans = Stage::plans(c, &class.at);
         let twin = crate::api::compute_subject_results(
-            &stage.jumps.twin,
+            &twin.jumps.twin,
             &one,
             &p,
             std::slice::from_ref(&e.eta),

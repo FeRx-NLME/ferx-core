@@ -589,9 +589,9 @@ It applies to `method = focei`, `laplace` and its quadrature (`n_agq`), without 
 
 **A lag before absorption does not count.** A dose into a depot only bends the prediction when it arrives. On the warfarin example with such a lag the intervals changed nothing in the estimates and cost about ten times as much, so these fits run as before.
 
-**Several quantities.** Two lags, or a lag and a condition, are taken together: every choice of intervals is summed. A lag with a κ has a quantity per occasion, and the choices multiply; there the sum is taken one occasion at a time from the subject's lowest choice, which is exact where the occasions do not interact.
+**Several quantities.** Two lags, or a lag and a condition, are taken together: every choice of intervals is summed. A lag with a κ has a quantity per occasion, and the choices multiply; there the sum is taken one occasion at a time from the subject's lowest choice, which is exact where the occasions do not interact. In a `[mixture]` each class sums over its own intervals.
 
-**What is not split.** The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when a jump moves with several random effects other than through one weighted sum of them (`CL * 2 > V` is one, on the log scale), when there are more than 1,000 jumps, and beside a `[mixture]`, nested levels, FREM, `[diffusion]`, a weighted κ, or a `density` on a random effect. A condition on a model state is not seen, nor is one in a model with a `[covariate_nn]`. A parameter that moves a jump and has no random effect on it makes the likelihood a step function of that parameter: `W_JUMP_IN_THETA` names it.
+**What is not split.** The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when a jump moves with several random effects other than through one weighted sum of them (`CL * 2 > V` is one, on the log scale), when there are more than 1,000 jumps, and beside nested levels, FREM, `[diffusion]`, a weighted κ, or a `density` on a random effect. A condition on a model state is not seen, nor is one in a model with a `[covariate_nn]`. A parameter that moves a jump and has no random effect on it makes the likelihood a step function of that parameter: `W_JUMP_IN_THETA` names it.
 
 ## Optimizer Options
 

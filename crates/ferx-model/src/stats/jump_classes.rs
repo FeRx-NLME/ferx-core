@@ -38,7 +38,6 @@ use crate::types::{
     CompiledModel, DoseEvent, ModelParameters, OmegaMatrix, PkModel, RateMode, Subject,
 };
 use nalgebra::{DMatrix, DVector};
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -459,15 +458,40 @@ impl Switches {
         self.program.eval_var_slots_g(theta, &eta, look.covariates, &look.slots)
     }
 
-    /// The gradient in `[θ, b]` of the value behind outcome `k`.
-    fn slope(&self, looks: &[Look<'_>], k: usize, theta: &[f64], eta: &[f64]) -> Vec<f64> {
+    /// The look that outcome `k` belongs to, and its place there.
+    fn look_of<'l, 'a>(looks: &'l [Look<'a>], k: usize) -> (&'l Look<'a>, usize) {
         let mut at = k;
         let look = looks.iter().find(|l| {
             let here = at < l.slots.len();
             at -= if here { 0 } else { l.slots.len() };
             here
         });
-        let look = look.expect("an outcome belongs to a look");
+        (look.expect("an outcome belongs to a look"), at)
+    }
+
+    /// How far the value behind outcome `k` is beyond the place where the outcome goes from
+    /// `from` to `to`, its neighbour.
+    fn beyond(
+        &self, looks: &[Look<'_>], subject: &Subject, (k, from, to): (usize, i64, i64),
+        theta: &[f64], eta: &[f64],
+    ) -> f64 {
+        let (look, at) = Self::look_of(looks, k);
+        let v = self.values(look, theta, eta)[at];
+        v - match look.decides[at] {
+            Decides::Sign => 0.0,
+            Decides::Integer => from.max(to) as f64,
+            Decides::Arrival(dose) => {
+                // The records after the arrival: the earliest of the larger count is passed.
+                let mut times = subject.obs_times.clone();
+                times.sort_unstable_by(f64::total_cmp);
+                times[times.len() - from.max(to) as usize] - dose
+            }
+        }
+    }
+
+    /// The gradient in `[θ, b]` of the value behind outcome `k`.
+    fn slope(&self, looks: &[Look<'_>], k: usize, theta: &[f64], eta: &[f64]) -> Vec<f64> {
+        let (look, at) = Self::look_of(looks, k);
         let x: Vec<f64> = theta.iter().chain(eta).copied().collect();
         let of = |p: usize| {
             let g = |i: usize| [f64::from(u8::from(i == p))];
@@ -621,7 +645,7 @@ enum Decides {
 /// it lands in, or some block a clock that the arrival restarts. Any other lag, and an infusion's,
 /// only bends the prediction.
 fn arrival_jumps(model: &CompiledModel, d: &DoseEvent) -> bool {
-    if model.jump_sources.as_ref().is_none_or(|s| s.clock) || std::env::var("JORAL").is_ok() {
+    if model.jump_sources.as_ref().is_none_or(|s| s.clock) {
         return true;
     }
     if d.rate > 0.0 || !matches!(d.rate_mode, RateMode::Fixed) {
@@ -679,11 +703,12 @@ impl Jumps {
     }
 
     /// The classes for `population`, whose subjects set how many occasions the twin holds;
-    /// `None` where no random effect moves a jump.
+    /// `None` where no random effect moves a jump of theirs.
     pub fn classes(
         &self, model: &CompiledModel, population: &[Subject],
     ) -> Option<Result<Arc<JumpClasses>, String>> {
-        (!self.effects.is_empty()).then_some(())?;
+        let concerned = || population.iter().any(|s| self.switches.concern(model, s));
+        (!self.effects.is_empty() && concerned()).then_some(())?;
         let occasions = population.iter().map(|s| kappa_group_count(model, s)).max().unwrap_or(0);
         let mut twins = self.twins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, twin)) = twins.iter().find(|t| t.0 == occasions) {
@@ -694,10 +719,9 @@ impl Jumps {
         Some(twin)
     }
 
-    /// The twins compiled so far.
-    pub(crate) fn twins(&self) -> Vec<Arc<JumpClasses>> {
-        let twins = self.twins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        twins.iter().filter_map(|t| t.1.clone().ok()).collect()
+    /// Drop the twins: the model beside them has changed.
+    pub(crate) fn forget(&mut self) {
+        self.twins = Mutex::default();
     }
 
     fn compile(&self, model: &CompiledModel, occasions: usize) -> Result<JumpClasses, String> {
@@ -751,11 +775,10 @@ impl JumpClasses {
         self.layout.members.iter().enumerate()
     }
 
-    /// `subject` as the twin reads it: every record with its occasion's place.
-    pub fn subject<'a>(&self, subject: &'a Subject) -> Cow<'a, Subject> {
-        if self.layout.occasions == 0 {
-            return Cow::Borrowed(subject);
-        }
+    /// `subject` as the twin reads it, every record with its occasion's place; `None` where it
+    /// reads the model's.
+    pub fn subject(&self, subject: &Subject) -> Option<Subject> {
+        (self.layout.occasions > 0).then_some(())?;
         let labels = iov_group_labels(subject);
         let mut own = subject.clone();
         let mark = |maps: &mut Vec<HashMap<String, f64>>, of: &[u32], n: usize| {
@@ -770,7 +793,7 @@ impl JumpClasses {
         mark(&mut own.pk_only_covariates, &subject.pk_only_occasions, subject.pk_only_times.len());
         mark(&mut own.reset_covariates, &subject.reset_occasions, subject.reset_times.len());
         own.covariates.insert(OCCASION.to_string(), 0.0);
-        Cow::Owned(own)
+        Some(own)
     }
 
     /// The parameters ([`ends`]) of member `i`'s interval in `class`.
@@ -908,15 +931,26 @@ impl JumpClasses {
                 [-REACH * sd].into_iter().chain(grid).chain([REACH * sd]).collect();
             let on =
                 |s: f64| at((e * s).as_slice(), (e * s.clamp(-LOOK * sd, LOOK * sd)).as_slice());
+            let beyond = |change: (usize, i64, i64), s: f64| {
+                let eta = self.among_all((e * s).as_slice());
+                self.switches.beyond(&looks, subject, change, theta, &eta)
+            };
             let seen: Vec<Vec<i64>> = grid.iter().map(|&s| on(s)).collect();
             let mut places = Vec::new();
             for i in 1..grid.len() {
                 let (a, b) = ((grid[i - 1], &seen[i - 1][..]), (grid[i], &seen[i][..]));
-                split(&on, f64::EPSILON * sd, a, b, &mut places);
+                split(&on, &beyond, f64::EPSILON * sd, a, b, &mut places);
             }
             if places.len() > MAX_PLACES {
                 return Err(format!("a random effect moves more than {MAX_PLACES} jumps"));
             }
+            // Two switches of one place, or a condition's equality on its way across: a stretch
+            // this narrow holds nothing.
+            places.dedup_by(|next, last| {
+                let one = next.0 - last.1 < 1e-12 * sd;
+                last.1 = if one { next.1 } else { last.1 };
+                one
+            });
             Ok(places)
         };
         let unit = |i: usize| DVector::from_fn(n, |j, _| f64::from(u8::from(i == j)));
@@ -1170,21 +1204,59 @@ impl Coordinates {
 /// The places between two points of a line where the outcomes change, each as its two sides and
 /// the first outcome that does; `tiny` is a width that no place needs beaten.
 fn split(
-    at: &dyn Fn(f64) -> Vec<i64>, tiny: f64, (a, fa): (f64, &[i64]), (b, fb): (f64, &[i64]),
-    places: &mut Vec<(f64, f64, usize)>,
+    at: &dyn Fn(f64) -> Vec<i64>, beyond: &dyn Fn((usize, i64, i64), f64) -> f64, tiny: f64,
+    (a, fa): (f64, &[i64]), (b, fb): (f64, &[i64]), places: &mut Vec<(f64, f64, usize)>,
 ) {
     let Some(k) = fa.iter().zip(fb).position(|(x, y)| x != y) else { return };
     if places.len() > MAX_PLACES {
         return;
     }
-    if b - a <= tiny.max(2.0 * f64::EPSILON * a.abs().max(b.abs())) {
+    let tiny = tiny.max(2.0 * f64::EPSILON * a.abs().max(b.abs()));
+    if b - a <= tiny {
         places.push((a, b, k));
         return;
     }
+    // One change by one step: where its value crosses.
+    let steps: i64 = fa.iter().zip(fb).map(|(x, y)| (x - y).abs()).sum();
+    let root = (steps == 1 && b - a > 64.0 * tiny)
+        .then(|| crossing(&|s| beyond((k, fa[k], fb[k]), s), tiny, a, b))
+        .flatten();
+    if let Some(root) = root {
+        let (lo, hi) = ((root - 4.0 * tiny).max(a), (root + 4.0 * tiny).min(b));
+        let (below, above) = (at(lo), at(hi));
+        if below == fa && above == fb {
+            return split(at, beyond, tiny, (lo, fa), (hi, fb), places);
+        }
+    }
     let c = 0.5 * (a + b);
     let fc = at(c);
-    split(at, tiny, (a, fa), (c, &fc), places);
-    split(at, tiny, (c, &fc), (b, fb), places);
+    split(at, beyond, tiny, (a, fa), (c, &fc), places);
+    split(at, beyond, tiny, (c, &fc), (b, fb), places);
+}
+
+/// Where `f` crosses 0 between `a` and `b`, by secants that keep the crossing between their
+/// ends (Illinois); `None` without a change of sign or when they do not settle.
+fn crossing(f: &dyn Fn(f64) -> f64, tiny: f64, mut a: f64, mut b: f64) -> Option<f64> {
+    let (mut fa, mut fb) = (f(a), f(b));
+    if !(fa * fb < 0.0 && (fa - fb).is_finite()) {
+        return None;
+    }
+    let mut last = f64::INFINITY;
+    for _ in 0..64 {
+        let c = (a * fb - b * fa) / (fb - fa);
+        let fc = f(c);
+        if fc == 0.0 || (c - last).abs() <= tiny.max(f64::EPSILON * c.abs()) {
+            return Some(c);
+        }
+        last = c;
+        if fc * fb < 0.0 {
+            (a, fa) = (b, fb);
+        } else {
+            fa *= 0.5;
+        }
+        (b, fb) = (c, fc);
+    }
+    None
 }
 
 #[cfg(test)]

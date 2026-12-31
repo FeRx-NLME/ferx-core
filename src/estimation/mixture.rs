@@ -490,7 +490,9 @@ fn mixture_ofv_impl(
     // convergence flags.
     let mut nll: Vec<Vec<f64>> = vec![vec![0.0; n]; k];
     let mut etas_by_class: Vec<Vec<DVector<f64>>> = Vec::with_capacity(k);
-    let mut reported_by_class: Vec<Option<Vec<DVector<f64>>>> = Vec::with_capacity(k);
+    let mut reported_by_class: Vec<Vec<DVector<f64>>> = Vec::with_capacity(k);
+    let twin = jump_classes::Twin::of(model, population, options);
+    let _prints = twin.as_ref().map(jump_classes::Twin::register);
     let mut hmats_by_class: Vec<Vec<DMatrix<f64>>> = Vec::with_capacity(k);
     // Per-occasion κ̂ per class per subject (#985). Empty inner `Vec` for a
     // non-IOV class; kept so the MIXEST class's κ can be carried into postfit.
@@ -514,24 +516,25 @@ fn mixture_ofv_impl(
         let cp = class_params(params, cls);
         #[cfg(test)]
         CLASS_SOLVES.with(|c| c.set(c.get() + n));
-        let jumps = jump_classes::Stage::of(model, population, &cp, options);
+        let jumps = twin.as_ref().map(|twin| jump_classes::Stage::new(twin, &cp));
         // One subject's solve in this class and its class objective, under `MIXNUM = cls + 1`
         // on the calling thread.
-        let solve = |i: usize| -> (f64, EbeResult) {
+        let solve = |i: usize| -> (f64, EbeResult, Option<DVector<f64>>) {
             let subject = &population.subjects[i];
             let warm_i =
                 warm.and_then(|w| w.get(cls)).and_then(|wc| wc.get(i)).map(|e| e.as_slice());
-            match &jumps {
-                Some(stage) => stage.term(i, warm_i, quad.as_ref()),
-                None => {
-                    class_term(model, subject, &cp, warm_i, options, quad.as_ref().map(|q| (q, i)))
-                }
+            if let Some(stage) = &jumps {
+                let (nll, ebe, modes) = stage.term(i, warm_i, quad.as_ref());
+                return (nll, ebe, Some(modes));
             }
+            let quad = quad.as_ref().map(|q| (q, i));
+            let (nll, ebe) = class_term(model, subject, &cp, warm_i, options, quad);
+            (nll, ebe, None)
         };
         // The quadrature class term is the single population's, parallel over subjects; the
         // results come back in subject order, so everything downstream reduces as the serial
         // loop did. FOCE / FOCEI keep the historical serial solve (one guard for the class).
-        let solved: Vec<(f64, EbeResult)> = if quad.is_some() || jumps.is_some() {
+        let solved: Vec<_> = if quad.is_some() || jumps.is_some() {
             crate::par::map(n, |i| {
                 let _guard = MixtureClassGuard::enter(cls + 1);
                 solve(i)
@@ -544,7 +547,10 @@ fn mixture_ofv_impl(
         let mut hmats_c = Vec::with_capacity(n);
         let mut kappas_c = Vec::with_capacity(n);
         let mut scan_moved_c = Vec::with_capacity(n);
-        for (i, (nll_i, ebe)) in solved.into_iter().enumerate() {
+        // The modes of a likelihood split at its jumps are not what the subject reports.
+        let mut reported = Vec::new();
+        for (i, (nll_i, mut ebe, modes)) in solved.into_iter().enumerate() {
+            reported.extend(modes.map(|m| std::mem::replace(&mut ebe.eta, m)));
             nll[cls][i] = nll_i;
             fd_h_redone[cls][i] = ebe.fd_h_redone;
             converged[cls][i] = ebe.converged;
@@ -556,11 +562,6 @@ fn mixture_ofv_impl(
             kappas_c.push(ebe.kappas);
             scan_moved_c.push(ebe.iov_scan_moved);
         }
-        // What a subject reports is its lowest interval's mode, on the model's own effects.
-        let reported = jumps.map(|stage| {
-            let _guard = MixtureClassGuard::enter(cls + 1);
-            (0..n).map(|i| stage.reported(i, &etas_c[i])).collect::<Vec<_>>()
-        });
         reported_by_class.push(reported);
         etas_by_class.push(etas_c);
         hmats_by_class.push(hmats_c);
@@ -616,8 +617,8 @@ fn mixture_ofv_impl(
         if any_contributing(&fd_h_redone_i, &probs) {
             n_fd_h_redone += 1;
         }
-        let etas = reported_by_class[best].as_ref().unwrap_or(&etas_by_class[best]);
-        mixest_etas.push(etas[i].clone());
+        let reported = reported_by_class[best].get(i).unwrap_or(&etas_by_class[best][i]);
+        mixest_etas.push(reported.clone());
         mixest_h_mats.push(hmats_by_class[best][i].clone());
         mixest_kappas.push(kappas_by_class[best][i].clone());
         pmix.push(probs);
@@ -855,8 +856,10 @@ pub(crate) fn mixture_subject_gradients(
             (cp, x_k)
         })
         .collect();
-    let jumps: Vec<Option<jump_classes::Stage<'_>>> = (classes.iter())
-        .map(|(cp, _)| jump_classes::Stage::of(model, population, cp, options))
+    let twin = jump_classes::Twin::of(model, population, options);
+    let _prints = twin.as_ref().map(jump_classes::Twin::register);
+    let jumps: Vec<jump_classes::Stage<'_>> = (twin.iter())
+        .flat_map(|t| classes.iter().map(move |(cp, _)| jump_classes::Stage::new(t, cp)))
         .collect();
     let points: Vec<Option<PackedPoint<'_>>> =
         classes.iter().map(|(cp, x_k)| PackedPoint::new(cp, x_k)).collect();
@@ -874,7 +877,7 @@ pub(crate) fn mixture_subject_gradients(
                 }
                 // `MIXNUM` resolves to the class on this (worker) thread.
                 let _class = MixtureClassGuard::enter(cls + 1);
-                if let Some(stage) = &jumps[cls] {
+                if let Some(stage) = jumps.get(cls) {
                     let eta = &eval.etas_by_class[cls][i];
                     let (g_c, exact) = stage.gradient(i, eta);
                     if let Some(salvage) = salvage.filter(|_| !exact) {

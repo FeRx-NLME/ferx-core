@@ -2742,10 +2742,10 @@ pub fn register_held<'a>(
     if let Some(twin) = model.absorption_ode_equivalent.as_ref().map(|t| t.built()) {
         add.push((twin as *const _ as usize, [solver_desc(twin), held]));
     }
-    // Their θs are not the model's: they hold none.
-    let twins = model.jumps.as_ref().map_or_else(Vec::new, |j| j.twins());
+    // The twin over intervals has other θs than the model: it holds none.
+    let classes = model.jumps.as_ref().and_then(|j| j.classes(model, subjects)?.ok());
     add.extend(
-        twins
+        classes
             .iter()
             .map(|c| (&c.twin as *const _ as usize, [solver_desc(&c.twin), Desc::of(|_| ())])),
     );
