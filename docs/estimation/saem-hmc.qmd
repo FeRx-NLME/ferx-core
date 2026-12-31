@@ -138,7 +138,7 @@ In the coordinates $(s,\ z-\gamma(s))$ it changes $s$ alone and has the Jacobian
 
 **Who gets it.** A transition of the kernel moves about one unit of the length $l$ along the ridge, measured with $H$. In the diffusion limit the squares $f = s^2$ then have the correlation time
 $$\tau = 2\int \frac{F^2}{q}\left(\frac{dl}{ds}\right)^2 ds \Big/ \int \bar f^2 q\, ds,\qquad F(s) = \int_{-\infty}^{s} \bar f q,$$
-with $\bar f$ the centred $f$ and $q$ normalised; on a normal posterior $\tau = 1$. A subject has the move where $\tau$ is above 5, the iterations between two renewals of the exploration: a chain should forget within the time in which the parameters may move. The check runs at the first renewal after the burn-in and at the first of the averaging. It draws no random number, and a subject without a ridge keeps its draws bit for bit. Subjects whose likelihood jumps are left out, since following the mode needs a smooth $U$.
+with $\bar f$ the centred $f$ and $q$ normalised; on a normal posterior $\tau = 1$. A subject has the move where $\tau$ is above 5, the iterations between two renewals of the exploration: a chain should forget within the time in which the parameters may move. The check runs at the first renewal after the burn-in and at the first of the averaging. It draws no random number, and a subject without a ridge keeps its draws bit for bit. Left out are subjects whose likelihood jumps, since following the mode needs a smooth $U$, and those without a mode, whose scale is taken at the draw.
 
 Independence steps in transformed coordinates are standard. The pairing with a followed ridge and the test by $\tau$ are our own derivation; we have not searched for an earlier use.
 
@@ -152,7 +152,7 @@ Independence steps in transformed coordinates are standard. The pairing with a f
 
 For the three subjects with such a tail the correlation time of $\eta_{KA}^2$ is 1.2 to 1.4 with the move. Looking for a ridge costs every fit some 11 gradients per subject, twice: 1.3 to 4.1 % of the default schedule on seven models, less in longer runs. The look cannot stop where nothing near the mode suggests a tail: subject 17 of this dataset has a second peak behind a wall, with less than 0.1 % of the probability, and a chain that came into it stayed to the end.
 
-**Limits.** One direction, the softest at the mode. A peak off that ridge, or on it behind a wall higher than 25 in $-\ln p$, is not found. What a user sees then is two ω² that are too large together, and another seed that gives a lower −2LL; run a second seed, or a longer averaging phase.
+**Limits.** One direction, the softest at the mode. With occasion effects that usually misses the tail: occasions that are alike share the softest direction among them, a mixture along which each moves only part of the way, and the tail looks short. On a subject with two alike occasions $\tau$ was 10.6 along one occasion's effects and 4.7 or 2.9 along the mixtures. Such a subject mostly keeps the kernel alone; the chain is exact, but slow in the tail. A peak off that ridge, or on it behind a wall higher than 25 in $-\ln p$, is not found. What a user sees then is two ω² that are too large together, and another seed that gives a lower −2LL; run a second seed, or a longer averaging phase.
 
 ### Which models {#saem-hmc-statistics-scope}
 

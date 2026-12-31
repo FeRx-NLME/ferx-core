@@ -1120,13 +1120,9 @@ const RIDGE_MODEL: &str = r"
   DV ~ proportional(PROP)
 ";
 
-/// The move along the ridge leaves the posterior as it is: with it the moments are those of a
-/// quadrature, and the chain forgets the tail at once, which the kernel alone does not. A posterior
-/// without a tail has no ridge.
-#[test]
-fn the_move_along_a_ridge_samples_the_exact_posterior() {
-    // Subject 5 of data/two_cpt_oral_cov.csv.
-    let s = Subject {
+/// Subject 5 of data/two_cpt_oral_cov.csv.
+fn tail_subject() -> Subject {
+    Subject {
         doses: vec![DoseEvent::new(0.0, 250.0, 1, 0.0, false, 0.0)],
         obs_times: vec![0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 24.0, 36.0, 48.0],
         observations: vec![
@@ -1135,7 +1131,15 @@ fn the_move_along_a_ridge_samples_the_exact_posterior() {
         obs_cmts: vec![2; 10],
         cens: vec![0; 10],
         ..subject()
-    };
+    }
+}
+
+/// The move along the ridge leaves the posterior as it is: with it the moments are those of a
+/// quadrature, and the chain forgets the tail at once, which the kernel alone does not. A posterior
+/// without a tail has no ridge.
+#[test]
+fn the_move_along_a_ridge_samples_the_exact_posterior() {
+    let s = tail_subject();
     let model = parse_model_string(RIDGE_MODEL).expect("parses");
     let p = &model.default_params;
     let of = target(&model, &s, p);
@@ -1192,6 +1196,71 @@ fn the_move_along_a_ridge_samples_the_exact_posterior() {
     let (s, p) = (subject(), &model.default_params);
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     assert!(Ridge::of(&at, &target(&model, &s, p), 5.0).is_none(), "no tail");
+}
+
+/// Who gets no ridge although the tail is there: a subject whose likelihood jumps, and one whose
+/// posterior has no mode.
+#[test]
+fn a_jump_or_a_missing_mode_leaves_the_ridge_out() {
+    let smooth = RIDGE_MODEL.to_string();
+    let jump = smooth.clone() + "[scaling]\n  obs_scale = if (ETA_KA > 9) 1.1 else 1.0\n";
+    let found = |text: &str, laplace: bool| {
+        let (model, s) = (parse_model_string(text).expect("parses"), tail_subject());
+        let p = &model.default_params;
+        let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+        Ridge::of(&Posterior { laplace, ..at }, &target(&model, &s, p), 5.0).is_some()
+    };
+    assert!(found(&smooth, true));
+    assert!(!found(&jump, true), "a jump, where no draw comes near it");
+    assert!(!found(&smooth, false), "no mode");
+}
+
+/// A whole fit of twenty copies of that subject, whose ω² at the maximum are known by quadrature,
+/// for random effects and for occasion effects: with the move they are within a few percent. In 20
+/// fits their spread was 4 to 5 % with it and 14 to 22 % without.
+#[test]
+fn a_fit_with_a_long_tail_ends_at_the_exact_omega() {
+    let theta = RIDGE_MODEL
+        .replace("TVV1(50.0, 1.0, 500.0)", "TVV1(90.0, 1.0, 500.0) FIX")
+        .replace("TVKA(1.2, 0.01, 10.0)", "TVKA(3.0, 0.01, 20.0) FIX")
+        .replace("PROP ~ 0.1 (sd)", "PROP ~ 0.15 (sd) FIX");
+    let kappa = theta
+        .replace("  omega ETA_V1", "  omega ETA_CL ~ 0.000001 FIX\n  kappa ETA_V1")
+        .replace("  omega ETA_KA", "  kappa ETA_KA")
+        .replace("CL = 5", "CL = 5 * exp(ETA_CL)");
+    for (label, text, occasions) in [("eta", theta, false), ("kappa", kappa, true)] {
+        let model = parse_model_string(&text).expect("parses");
+        let one = |i: usize| {
+            let s = Subject { id: format!("{i}"), ..tail_subject() };
+            let n = usize::from(occasions);
+            Subject { occasions: vec![1; 10 * n], dose_occasions: vec![1; n], ..s }
+        };
+        let population = Population {
+            subjects: (1..=20).map(one).collect(),
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let off = (1..=4).flat_map(|seed| {
+            let options = FitOptions {
+                method: EstimationMethod::Saem,
+                saem_kernel: SaemKernel::Hmc,
+                saem_seed: Some(seed),
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            let r = crate::fit(&model, &population, &model.default_params, &options).expect(label);
+            let omega = if occasions { r.omega_iov.expect("occasions") } else { r.omega };
+            [omega[(0, 0)] / 0.5762 - 1.0, omega[(1, 1)] / 0.6992 - 1.0]
+        });
+        let off: Vec<f64> = off.collect();
+        let rms = (off.iter().map(|x| x * x).sum::<f64>() / off.len() as f64).sqrt();
+        println!("TAIL {label} {rms} {off:?}");
+        assert!(rms < 0.08, "{label}: {off:?}");
+    }
 }
 
 /// A chain does not leave the basin it starts in, so the start is the lowest mode. In the

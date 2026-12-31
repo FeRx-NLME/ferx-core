@@ -32,7 +32,7 @@ use crate::estimation::saem_hmc::{
     Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
-use crate::estimation::saem_newton::{jumping_axes, sigma_curves, Newton};
+use crate::estimation::saem_newton::{sigma_curves, Newton};
 use crate::estimation::saem_ridge::Ridge;
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
@@ -4702,6 +4702,15 @@ impl Hmc {
         kept.as_ref().map(|k| k.1.preds())
     }
 
+    /// Whether to look for ridges at the renewal of iteration `k`: the first with a free Ω, and the
+    /// first of the averaging.
+    fn look(&mut self, k: usize, burn_in: usize, exploration: usize) -> bool {
+        let phase = usize::from(k > burn_in) + usize::from(k > exploration);
+        let new = phase > self.looked;
+        self.looked = phase.max(self.looked);
+        new
+    }
+
     fn forget(&mut self) {
         self.kept.iter_mut().for_each(|k| *k = Default::default());
     }
@@ -6274,20 +6283,14 @@ pub fn run_saem(
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
             newton.renew();
-            // At the first renewal with a free Ω, and at the first of the averaging.
-            let phase = usize::from(k > omega_burnin) + usize::from(k > k1);
-            if phase > hmc.looked {
-                hmc.looked = phase;
+            if hmc.look(k, omega_burnin, k1) {
                 hmc.ridges = crate::par::map(hmc.at.len(), |c| {
                     let (class, i) = (c / n_subjects, c % n_subjects);
                     let _class = (!by_class.is_empty())
                         .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
                     let params = by_class.get(class).unwrap_or(&base);
                     let subject = &population.subjects[i];
-                    let at = hmc.at[c].as_ref().filter(|p| p.laplace)?;
-                    if !jumping_axes(model, subject).is_empty() {
-                        return None;
-                    }
+                    let at = hmc.at[c].as_ref()?;
                     let target =
                         Target::at(model, subject, params, schedules[i].as_ref(), hmc.joint);
                     Ridge::of(at, &target, SIGMA_SA_MAX_STEP.recip())
@@ -6527,7 +6530,9 @@ pub fn run_saem(
                             // subject in this iteration, from the same state.
                             if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
                                 let ridge = hmc_ref.ridges.get(mix_class * n_subjects + i);
-                                let along = ridge.and_then(Option::as_ref).is_some_and(|r| {
+                                // Without a mode `p` sits at the draw, and the move would hang on it.
+                                let ridge = ridge.and_then(Option::as_ref).filter(|_| p.laplace);
+                                let along = ridge.is_some_and(|r| {
                                     r.transition(&mut chain, p, &target, &mut rng)
                                 });
                                 let moved = moved || along;

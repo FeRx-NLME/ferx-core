@@ -22,6 +22,7 @@
 //! The pairing with a followed ridge and this test are our own derivation.
 
 use crate::estimation::saem_hmc::{possible, Chain, Posterior, Target};
+use crate::estimation::saem_newton::jumping_axes;
 use crate::estimation::saem_table::{Table, DEPTH};
 use ferx_model::math::PortableMath;
 use nalgebra::DVector;
@@ -42,8 +43,12 @@ pub(crate) struct Ridge {
 }
 
 impl Ridge {
-    /// `None` where the kernel forgets within `period` transitions, or has no gradient.
+    /// `None` where the kernel forgets within `period` transitions, where there is no mode to start
+    /// from or no gradient, and where the likelihood jumps.
     pub(crate) fn of(at: &Posterior, target: &Target, period: f64) -> Option<Self> {
+        if !at.laplace || !jumping_axes(target.model, target.subject).is_empty() {
+            return None;
+        }
         let m = &at.l * at.l.transpose();
         let eigen = m.clone().symmetric_eigen();
         let (soft, sd) = (eigen.eigenvalues.imax(), eigen.eigenvalues.max().sqrt());

@@ -2404,6 +2404,19 @@ fn the_sigma_rows_are_the_general_score() {
     }
 }
 
+/// Ridges are looked for once with a free Ω and once in the averaging, also where the burn-in goes
+/// on into it or there is none.
+#[test]
+fn ridges_are_looked_for_once_per_phase() {
+    let looks = |burn_in: usize, exploration: usize| {
+        let mut hmc = Hmc::default();
+        (1..=60).filter(|&k| hmc.look(k, burn_in, exploration)).collect::<Vec<_>>()
+    };
+    assert_eq!(looks(20, 40), [21, 41]);
+    assert_eq!(looks(45, 40), [41, 46]);
+    assert_eq!(looks(0, 0), [1]);
+}
+
 /// The check of the kept solves compares only those a step signed for, counts a kind of step as
 /// checked only once something was compared, and after a difference nothing is kept or signed.
 #[test]
