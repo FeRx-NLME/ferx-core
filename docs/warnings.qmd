@@ -544,8 +544,7 @@ infinite, or at or above the `1e14` cutoff, the fit comes back with
 * `NaN` or `infinite`;
 * **at the divergence sentinel** — finite and, when read from the subjects, at
   least one subject's objective was clamped (one clamped subject alone
-  contributes `2e20`) or refused outright (IOV combined with FREM is refused at
-  `1e18`). When read from the total, it means only that the objective is at or
+  contributes `2e20`). When read from the total, it means only that the objective is at or
   above `1e20`; see the paragraph after this list;
 * **too large to be a fit** — finite, past the cutoff, and, when read from the
   subjects, no subject was clamped: some subject's objective is that large on
@@ -671,8 +670,7 @@ When neither clause names a record (`every observation's likelihood term usable
 on its own; every IPRED and PRED finite`), the cause is not in a single Gaussian record. Many
 records whose terms are each large but below the cutoff can add up past it. A
 non-Gaussian term can do it as well (a time-to-event, binary or Markov
-likelihood), as can a covariance matrix that is not positive definite, or a
-subject the likelihood refuses outright, such as IOV combined with FREM. The
+likelihood), as can a covariance matrix that is not positive definite. The
 term clause below says which.
 
 #### Which term failed
@@ -708,7 +706,6 @@ alike. A failed factorization stops the marginal: the part that failed is listed
 | `time-to-event on CMT n`, `categorical`, `CTMM` | both | each non-Gaussian data term | an overflowing or non-positive hazard (the `1e20` sentinel) |
 | `non-Gaussian curvature (η-Hessian … not finite)` | both | in place of the curvature, when those terms' η-Hessian is not finite | a hazard that overflows next to the EBE |
 | `curvature (H̃ not positive definite once the non-Gaussian Hessian is added)` | both | in place of the curvature, when the Gaussian side alone factors | a non-Gaussian term strongly non-convex at the EBE |
-| `IOV + FREM refusal` | IOV | the value the IOV likelihood returns for a subject with FREM covariate rows, which it does not support | the combination itself |
 | `IOV random effects (κ̂ do not match the occasion groups)` | IOV | in place of every part, when the marginal refuses the subject's κ̂ | an EBE vector of the wrong shape |
 
 A subject with time-to-event, categorical or CTMM records is scored by the joint

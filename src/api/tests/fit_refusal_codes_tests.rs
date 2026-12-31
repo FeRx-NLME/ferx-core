@@ -385,6 +385,33 @@ fn iiv_on_ruv_refusals_are_coded() {
     assert!(!clean.iter().any(|c| c.starts_with("E_IIV_ON_RUV")), "{clean:?}");
 }
 
+// ── FREM beside kappa ────────────────────────────────────────────────────────
+
+/// FREM with `kappa` without interaction is `E_IOV_FREM_METHOD` on `fit_options`, from
+/// `fit()` and `ferx check`; with interaction neither names it.
+#[test]
+fn frem_beside_kappa_without_interaction_is_refused() {
+    let src = std::fs::read_to_string(format!(
+        "{}/nonmem_anchor/frem_iov.ferx",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("anchor model");
+    let model = parse_model_string(&src).expect("parse");
+    let foce =
+        FitOptions { method: EstimationMethod::Foce, interaction: false, ..FitOptions::default() };
+    assert_coded(
+        &fit_refusal(&model, &gaussian_population(), &model.default_params, &foce),
+        "foce",
+        "E_IOV_FREM_METHOD",
+        Some("fit_options"),
+        "FREM with inter-occasion variability (kappa) needs an interaction or Monte-Carlo \
+         method: use method = focei, laplace, saem or imp (got Foce with interaction = false).",
+    );
+    let foce_src = src.replace("method           = focei", "method           = foce");
+    assert!(check_codes(&foce_src).contains(&"E_IOV_FREM_METHOD".to_string()));
+    assert!(!check_codes(&src).contains(&"E_IOV_FREM_METHOD".to_string()));
+}
+
 // ── AGQ grid under IOV, single occasion ─────────────────────────────────────
 
 fn iov_model() -> CompiledModel {
