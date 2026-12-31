@@ -183,6 +183,27 @@ fn two_processes_match_the_general_integral() {
     }
 }
 
+/// A quantified row far out drags the second process with it, up or down: the nodes follow.
+/// Dies under: the second coordinate's nodes about zero.
+#[test]
+fn an_outlying_quantified_row_is_followed() {
+    let (angle, r) = ([0.2, 0.7, 1.3], [0.8, 0.7]);
+    let turn = [angle[1] - angle[0], angle[2] - angle[1]];
+    let c = [r[0] * turn[0].cos(), r[0] * r[1] * (turn[0] + turn[1]).cos(), r[1] * turn[1].cos()];
+    let seen = Structure::Recursion { observed: 0b010, two: true };
+    for out in [-20.0, -12.0, -5.0, 5.0, 12.0, 20.0] {
+        for (low, high) in [(-1.0, 0.4), (3.0, -2.0), (15.0, 9.0)] {
+            let got = ln_orthant(seen, &[low, out, high], &[r[0], r[1], turn[0], turn[1]]);
+            let (s1, s3) = ((1.0 - c[0] * c[0]).sqrt(), (1.0 - c[2] * c[2]).sqrt());
+            let limits = [(low - c[0] * out) / s1, (high - c[2] * out) / s3];
+            let given = ln_orthant(CHAIN, &limits, &[(c[1] - c[0] * c[2]) / (s1 * s3)]);
+            let want = given - 0.5 * (out * out + (2.0 * std::f64::consts::PI).ln());
+            println!("{out}, {low}, {high}: {:.1e}", 2.0 * (got - want));
+            assert!((got - want).abs() <= 5e-7, "{out}, {low}, {high}: {got} against {want}");
+        }
+    }
+}
+
 /// Without turns the second process integrates out, whatever is observed.
 #[test]
 fn two_processes_without_turns_are_one() {

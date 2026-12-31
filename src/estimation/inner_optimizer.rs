@@ -6495,7 +6495,7 @@ fn dense_residual_data_gradient(
 }
 
 /// [`dense_residual_data_gradient`] of a subject with M3-censored rows: the kernel's weights on
-/// the predictions (`sens::focei_kernel::add_coupled_grad`), and the FREM rows' own.
+/// the predictions (`stats::likelihood::joint_rows_weights`), and the FREM rows' own.
 #[allow(clippy::too_many_arguments)]
 fn joint_rows_gradient(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma: &[f64],

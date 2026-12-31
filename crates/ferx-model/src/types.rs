@@ -6162,6 +6162,15 @@ pub struct FremConfig {
     pub covariate_sigma_index: usize,
 }
 
+impl FremConfig {
+    /// The `(θ, η)` of observation `j`'s prediction where it is a covariate's
+    /// pseudo-observation: the one test for a row the residual covariance does not hold.
+    pub(crate) fn row(&self, subject: &Subject, j: usize) -> Option<(usize, usize)> {
+        let kind = subject.fremtype.get(j).filter(|&&t| t > 0)?;
+        self.fremtype_to_indices.get(kind).copied()
+    }
+}
+
 /// Inner-loop (per-subject EBE) gradient method.
 ///
 /// The inner optimizer is BFGS; what differs across variants is how the
@@ -7190,7 +7199,7 @@ impl CompiledModel {
             true => crate::stats::residual_error::ResidualCov {
                 pairs,
                 serial: None,
-                frem: self.frem_config.is_some(),
+                frem: self.frem_config.as_ref(),
             },
             false => self.residual_draw_cov(pairs, theta),
         }
@@ -7209,7 +7218,7 @@ impl CompiledModel {
                 rho: theta.get(s.rho_theta).copied().unwrap_or(f64::NAN),
             }
         });
-        let frem = self.frem_config.is_some();
+        let frem = self.frem_config.as_ref();
         crate::stats::residual_error::ResidualCov { pairs, serial, frem }
     }
 

@@ -1964,6 +1964,7 @@ fn model_data_errors(
     diags.extend(check_residual_magnitude(model, population));
     diags.extend(check_frem_types(model, population));
     diags.extend(check_residual_correlation(model, population, params));
+    diags.extend(check_censored_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
     // surfaced by `check_model_data_warnings` so `fit()` reports it too (this
@@ -5689,12 +5690,14 @@ pub(crate) fn check_residual_correlation_value(
 /// `E_CENSORED_CORRELATION`: M3-censored rows of one subject whose correlated residuals have no
 /// joint probability ferx computes (`sens::focei_kernel::censored_runs`). Checked at the lowest
 /// correlation the fit can reach, since `cs` below 0 is served for up to three rows only.
-fn check_censored_correlation(model: &CompiledModel, population: &Population) -> Vec<Diagnostic> {
+fn check_censored_correlation(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Vec<Diagnostic> {
     use ferx_model::sens::focei_kernel::{censored_rows_served, LikCtx};
     if !model.residual_is_dense() || !matches!(model.bloq_in_force(), BloqMethod::M3) {
         return Vec::new();
     }
-    let mut params = model.default_params.clone();
+    let mut params = params.clone();
     if let Some(s) = model.residual_serial.as_ref().filter(|s| !params.theta_fixed[s.rho_theta]) {
         params.theta[s.rho_theta] = params.theta_lower[s.rho_theta];
     }
@@ -5705,10 +5708,11 @@ fn check_censored_correlation(model: &CompiledModel, population: &Population) ->
     });
     let message = |id: &str| {
         format!(
-            "subject {id} has more than three censored rows whose residuals are correlated by \
-             neither ar1 / car1 nor one cs correlation of 0 or above, and ferx does not compute \
-             their joint probability (bloq_method = m3). Use ar1 or car1, or cs with one sigma \
-             and a lower bound of 0 on its correlation, or use bloq_method = drop."
+            "subject {id} has more than three censored rows whose residuals are correlated \
+             (bloq_method = m3). ferx computes their joint probability for `correlation ar1`, \
+             `car1`, and `cs` with a correlation that cannot fall below 0, and with two sigmas \
+             for at most {} records of a block. Use one of those, or bloq_method = drop.",
+            ferx_model::sens::focei_kernel::MOST_TWO_SIGMA_ROWS
         )
     };
     let diagnostic = |s: &Subject| Diagnostic::error("E_CENSORED_CORRELATION", message(&s.id));
@@ -6688,7 +6692,6 @@ fn check_residual_correlation(
         }
     };
     let mut diags = check_residual_correlation_data(model, population);
-    diags.extend(check_censored_correlation(model, population));
     diags.extend(residual_correlation_range(model, population, &line, range, &what));
     diags
 }

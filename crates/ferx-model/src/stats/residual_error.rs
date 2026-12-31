@@ -1306,9 +1306,8 @@ pub struct ResidualCov<'a> {
     /// A `correlation <kind>(RHO) by COL` line resolved at the θ being scored
     /// (#1081). The blocks it couples are the subject's `obs_rgroup`.
     pub serial: Option<SerialCov>,
-    /// Whether the model reads `FREMTYPE`: `R` then holds no row with one. Without a FREM block
-    /// the column means nothing, and such a row is an observation like any other.
-    pub frem: bool,
+    /// The model's FREM block, whose pseudo-observations `R` does not hold ([`Self::holds`]).
+    pub frem: Option<&'a crate::types::FremConfig>,
 }
 
 /// A `correlation` line's structure and its `ρ` at the θ being scored (#1081).
@@ -1319,10 +1318,15 @@ pub struct SerialCov {
 }
 
 impl<'a> ResidualCov<'a> {
+    /// Whether `R` holds observation `j`: every one but a FREM pseudo-observation.
+    pub fn holds(&self, subject: &Subject, j: usize) -> bool {
+        self.frem.and_then(|c| c.row(subject, j)).is_none()
+    }
+
     /// The structure carried by a bare `block_sigma` correlation list — the shape every
     /// `pub` builder taking `&[ResidualCorrelation]` describes.
     pub fn block_sigma(pairs: &'a [ResidualCorrelation]) -> Self {
-        Self { pairs, serial: None, frem: false }
+        Self { pairs, serial: None, frem: None }
     }
 
     /// Can `R` hold an off-diagonal term? The one predicate for "take the dense-`R`
@@ -1863,7 +1867,7 @@ pub fn residual_groups(model: &crate::types::CompiledModel, subject: &Subject) -
     (0..subject.obs_times.len())
         .map(|j| {
             // A FREM pseudo-observation is a covariate's value, with no residual of the model's.
-            if subject.fremtype.get(j).is_some_and(|&t| t > 0) {
+            if model.frem_config.as_ref().is_some_and(|c| c.row(subject, j).is_some()) {
                 return 0;
             }
             let cov = subject.obs_cov(j);
@@ -2361,12 +2365,11 @@ fn on_pk_rows(
     mult: Option<&[Vec<f64>]>,
     matrix: impl FnOnce(&[f64], &[usize], &Subject, Option<&[Vec<f64>]>) -> DMatrix<f64>,
 ) -> Option<DMatrix<f64>> {
-    let frem = |j: usize| cov.frem && subject.fremtype.get(j).is_some_and(|&t| t > 0);
     let n = preds.len();
-    if !(0..n).any(frem) {
+    if (0..n).all(|j| cov.holds(subject, j)) {
         return None;
     }
-    let rows: Vec<usize> = (0..n).filter(|&j| !frem(j)).collect();
+    let rows: Vec<usize> = (0..n).filter(|&j| cov.holds(subject, j)).collect();
     fn of<T: Clone>(rows: &[usize], v: &[T]) -> Vec<T> {
         rows.iter().filter_map(|&j| v.get(j).cloned()).collect()
     }

@@ -134,14 +134,16 @@ correlation 0 it is Beal's product. The probability is computed by iterated
 one-dimensional quadrature: a forward recursion along an `ar1` or `car1` process,
 one integral over the common part of a `cs` group (Dunnett and Sobel, 1955,
 *Biometrika* 42:258), and a nested integral for up to three rows of any other
-structure. More than three censored rows of one subject in such another structure
-are refused with `E_CENSORED_CORRELATION`:
+structure. With a combined error model each sigma has its own process with the
+same `ρ`, and the recursion and the integral run over the two together. That is
+slow: the covariance step then takes differences of the exact gradient. The same
+standard deviation written with one sigma,
+`additive(EPS * sqrt((B * IPRED)^2 + A^2))`, is one process and fast, but another
+correlation model: two rows then correlate by the structure's value whatever
+their predictions. More than three censored rows of one subject are refused with
+`E_CENSORED_CORRELATION` in these cases:
 
-- a combined error model with two sigmas. Each sigma has its own process with the
-  same `ρ`, so the residual is not one process. The same standard deviation
-  written with one sigma, `additive(EPS * sqrt((B * IPRED)^2 + A^2))`, is one
-  process and is fitted. It is another correlation model: two rows then correlate
-  by the structure's value whatever their predictions.
+- two sigmas and a residual block of more than 104 records.
 - `cs` with a correlation that may fall below 0.
 - a `block_sigma` over more than three endpoints.
 

@@ -149,10 +149,7 @@ pub(crate) fn ln_orthant_tensor(args: &[f64]) -> Vec<f64> {
         2 => Structure::Common,
         3 => Structure::Three,
         4 => Structure::TwoCommon { observed },
-        two => Structure::Recursion {
-            observed: args[4] as u128 | (args[5] as u128) << 52,
-            two: two == 1,
-        },
+        two => Structure::Recursion { observed, two: two == 1 },
     };
     let of = Of { structure, m, k };
     let (wanted, y) = (args[6], &args[7..]);
@@ -431,30 +428,18 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     let (z, rest) = x.split_at(m);
     let (r, turn) = rest.split_at(m - 1);
     let seen = |i: usize| observed >> i & 1 == 1;
-    // Where each row's density is largest: its own limit, or what a neighbour's drags it to.
-    let mut top: Vec<f64> =
-        (0..m).map(|i| if seen(i) { z[i].plain() } else { z[i].plain().min(0.0) }).collect();
-    let drag = |i: usize, from: f64| r[i].plain().max(0.0) * from;
-    for i in 1..m {
-        if !seen(i) {
-            top[i] = top[i].min(drag(i - 1, top[i - 1]));
-        }
-    }
-    for i in (1..m).rev() {
-        if !seen(i - 1) {
-            top[i - 1] = top[i - 1].min(drag(i - 1, top[i]));
-        }
-    }
+    let top = chain_mode(m, observed, two, &x.iter().map(|x| x.plain()).collect::<Vec<_>>());
     let nodes = |i: usize| -> Nodes<T> {
         if seen(i) {
             return Nodes { at: vec![[z[i], one]], gain: vec![[1.0, 0.0]] };
         }
         let beside = || r[i.saturating_sub(1)..(i + 1).min(m - 1)].iter().map(|r| r.plain());
         let q = beside().map(f64::abs).fold(0.0, f64::max);
-        let a = -top[i] * (1.0 - q) / (1.0 + q);
-        let low = top[i] - ((a * a + TAIL).sqrt() - a);
-        let free = z[i].plain() >= TAIL.sqrt();
-        let (high, moves) = if free { (c(TAIL.sqrt()), 0.0) } else { (z[i], 1.0) };
+        let top = top[i][0];
+        let a = (-top * (1.0 - q) / (1.0 + q)).max(0.0);
+        let low = top - ((a * a + TAIL).sqrt() - a);
+        let far = top.max(0.0) + TAIL.sqrt();
+        let (high, moves) = if z[i].plain() >= far { (c(far), 0.0) } else { (z[i], 1.0) };
         let width = high - c(low);
         let rule = unit_rule(width.plain() / (1.0 - q * q).sqrt(), beside().any(|r| r < 0.0));
         Nodes {
@@ -464,13 +449,14 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     };
     let grid: Vec<Nodes<T>> = (0..m).map(nodes).collect();
     let spread: Vec<T> = r.iter().map(|&r| (one - r * r).sqrt()).collect();
-    let across: Vec<[f64; 2]> = if two {
+    // The second coordinates' nodes, about their value at the mode, and their weight.
+    let (across, h_step): (Vec<f64>, f64) = if two {
         let narrowest = spread.iter().map(|s| s.plain()).fold(1.0, f64::min);
         let n = (4.0 + 12.5 / narrowest).ceil().min(400.0) as usize;
         let step = 12.0 / (n - 1) as f64;
-        (0..n).map(|k| [step * k as f64 - 6.0, step]).collect()
+        ((0..n).map(|k| step * k as f64 - 6.0).collect(), step)
     } else {
-        vec![[0.0, 1.0]]
+        (vec![0.0], 1.0)
     };
     let (n_h, dims) = (across.len(), if two { 2.0 } else { 1.0 });
     let norm = (2.0 * std::f64::consts::PI).powf(-0.5 * dims);
@@ -478,16 +464,18 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         true => turn.iter().map(|&t| [t.cos(), t.sin()]).collect(),
         false => vec![[one, zero]; m - 1],
     };
-    // Each exponent is taken relative to its value at the tops.
-    let first = 0.5 * top[0] * top[0];
-    let base: Vec<f64> = (0..m - 1)
+    // Each exponent is taken relative to its value at the mode.
+    let first = 0.5 * (top[0][0] * top[0][0] + top[0][1] * top[0][1]);
+    let base: Vec<[f64; 2]> = (0..m - 1)
         .map(|i| {
-            let u = (top[i + 1] - r[i].plain() * top[i]) / spread[i].plain();
-            0.5 * u * u
+            let ([e, h], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
+            let to = [cs * e + sn * h, cs * h - sn * e];
+            [0, 1].map(|l| {
+                let u = (top[i + 1][l] - r[i].plain() * to[l]) / spread[i].plain();
+                0.5 * u * u
+            })
         })
         .collect();
-    let h_0 = across[0][0];
-    let h_step = if two { across[0][1] } else { 0.0 };
     // The means of `(e, h)` after a step.
     let mean = |i: usize, e: T, h: f64| {
         let ([cs, sn], h) = (turned[i], c(h));
@@ -499,15 +487,17 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         let rise = r[i] * turned[i][1] * c(h_step) / sd;
         for &[y, w] in &grid[i + 1].at {
             let from = along.len();
-            ladder((y - mean(i, e, h_0)[0]) / sd, -rise, n_h, base[i], &mut along);
+            let at = mean(i, e, top[i][1] + across[0])[0];
+            ladder((y - at) / sd, -rise, n_h, base[i][0], &mut along);
             along[from..].iter_mut().for_each(|a| a[0] = a[0] * w);
         }
         let mut beside = Vec::with_capacity(n_h * n_h);
-        for &[h, _] in &across {
+        for h in across.iter().map(|h| top[i][1] + h) {
             match two {
                 true => {
                     let from = beside.len();
-                    ladder((c(h_0) - mean(i, e, h)[1]) / sd, c(h_step) / sd, n_h, 0.0, &mut beside);
+                    let x = (c(top[i + 1][1] + across[0]) - mean(i, e, h)[1]) / sd;
+                    ladder(x, c(h_step) / sd, n_h, base[i][1], &mut beside);
                     beside[from..].iter_mut().for_each(|b| b[0] = b[0] * c(h_step));
                 }
                 false => beside.push([one, zero]),
@@ -520,8 +510,10 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         false => c(norm) / spread[i],
     };
     let start = |&[e, w]: &[T; 2]| -> Vec<T> {
-        let phi =
-            |&[h, v]: &[f64; 2]| (c(first - 0.5 * h * h) - half * e * e).exp() * w * c(v * norm);
+        let phi = |&h: &f64| {
+            let h = top[0][1] + h;
+            (c(first - 0.5 * h * h) - half * e * e).exp() * w * c(h_step * norm)
+        };
         across.iter().map(phi).collect()
     };
     let mut log = c(-first);
@@ -553,7 +545,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
             }
             let k = scale(i);
             next.iter_mut().for_each(|f| *f = *f * k);
-            log = log - c(base[i]);
+            log = log - c(base[i][0] + base[i][1]);
         }
         rows.push((std::mem::replace(&mut f, next), total));
     }
@@ -586,7 +578,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
                 continue;
             }
             let s = step(i, e);
-            for (b, &[h, _]) in across.iter().enumerate() {
+            for (b, h) in across.iter().map(|h| top[i][1] + h).enumerate() {
                 if negligible(f[a * n_h + b]) {
                     continue;
                 }
@@ -639,6 +631,44 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     (log, grad)
 }
 
+/// The mode `(e, h)` of every row of a [`recursion`]: an observed `e` is its limit, any other at
+/// most that. Given its neighbours a row is normal with one variance for both coordinates, so
+/// projected Gauss-Seidel sweeps are explicit. It places the nodes only, for which 1e-3 will do.
+fn chain_mode(m: usize, observed: u128, two: bool, x: &[f64]) -> Vec<[f64; 2]> {
+    let (z, rest) = x.split_at(m);
+    let (r, turn) = rest.split_at(m - 1);
+    let turn = |i: usize| if two { turn[i].sin_cos() } else { (0.0, 1.0) };
+    let precision = |i: usize| 1.0 / (1.0 - r[i] * r[i]);
+    let seen = |i: usize| observed >> i & 1 == 1;
+    let start = |i: usize| [if seen(i) { z[i] } else { z[i].min(0.0) }, 0.0];
+    let mut at: Vec<[f64; 2]> = (0..m).map(start).collect();
+    for sweep in 0..1000 {
+        let mut moved = 0.0f64;
+        for k in 0..m {
+            let i = if sweep % 2 == 0 { k } else { m - 1 - k };
+            let (mut weight, mut sum) = (1.0, [0.0; 2]);
+            if i > 0 {
+                let (w, (sn, cs), [e, h]) = (precision(i - 1), turn(i - 1), at[i - 1]);
+                weight = w;
+                sum = [cs * e + sn * h, cs * h - sn * e].map(|v| w * r[i - 1] * v);
+            }
+            if i + 1 < m {
+                let (w, (sn, cs), [e, h]) = (precision(i) * r[i], turn(i), at[i + 1]);
+                weight += w * r[i];
+                sum = [sum[0] + w * (cs * e - sn * h), sum[1] + w * (cs * h + sn * e)];
+            }
+            let e = if seen(i) { z[i] } else { z[i].min(sum[0] / weight) };
+            let new = [e, sum[1] / weight];
+            moved = moved.max((new[0] - at[i][0]).abs()).max((new[1] - at[i][1]).abs());
+            at[i] = new;
+        }
+        if moved < 1e-3 {
+            break;
+        }
+    }
+    at
+}
+
 /// Whether a node's share of the whole mass is below what the tails leave out.
 fn negligible<T: PkNum>(f: T) -> bool {
     f.plain() < 1e-13
@@ -674,18 +704,6 @@ impl<T: PkNum> Shared<'_, T> {
             let l = DualT::<1, T> { v: x, g: [T::from_f64(1.0)] }.jet_unary(JetFn::LogNormCdf);
             each(x, l.g[0]);
             s + l.v
-        })
-    }
-    /// [`Self::ln`] on values.
-    fn plain(z: &[f64], frame: &[[f64; 2]], own: f64, observed: u128, u: [f64; 2]) -> f64 {
-        let start = -0.5 * (u[0] * u[0] + u[1] * u[1]);
-        z.iter().zip(frame).enumerate().fold(start, |s, (i, (z, a))| {
-            let x = (z - a[0] * u[0] - a[1] * u[1]) / own;
-            s + if observed >> i & 1 == 1 {
-                -0.5 * x * x - own.ln()
-            } else {
-                x.jet_unary(JetFn::LogNormCdf)
-            }
         })
     }
 }
@@ -748,7 +766,8 @@ fn common<T: PkNum>(b: &[T], r: T, sweep: bool) -> (T, Vec<T>) {
     let of = Shared { z: b, frame: &frame, own, observed: 0 };
     let limits: Vec<f64> = b.iter().map(|b| b.plain()).collect();
     let values = vec![[load.plain(), 0.0]; b.len()];
-    let at = |u: f64| Shared::<f64>::plain(&limits, &values, own.plain(), 0, [u, 0.0]);
+    let plain = Shared { z: &limits, frame: &values, own: own.plain(), observed: 0 };
+    let at = |u: f64| plain.ln([u, 0.0], |_, _| {});
     let (mut low, mut high) = (-60.0, 10.0);
     for _ in 0..80 {
         let (p, q) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
@@ -812,7 +831,8 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
     };
     let limits: Vec<f64> = z.iter().map(|z| z.plain()).collect();
     let loads: Vec<[f64; 2]> = frame.iter().map(|a| a.map(|a| a.plain())).collect();
-    let value = |u: [f64; 2]| Shared::<f64>::plain(&limits, &loads, own.plain(), observed, u);
+    let plain = Shared { z: &limits, frame: &loads, own: own.plain(), observed };
+    let value = |u: [f64; 2]| plain.ln(u, |_, _| {});
     let of = Shared { z, frame: &frame, own, observed };
     let mut mode = [0.0; 2];
     let mut factor = [[1.0, 0.0], [0.0, 1.0]];

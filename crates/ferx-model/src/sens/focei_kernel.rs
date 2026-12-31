@@ -443,11 +443,7 @@ impl<'a> LikCtx<'a> {
     #[inline]
     pub fn frem_row(&self, j: usize) -> Option<(usize, usize, usize)> {
         let fc = self.model.frem_config.as_ref()?;
-        let ft = self.subject.fremtype.get(j).copied().unwrap_or(0);
-        if ft == 0 {
-            return None;
-        }
-        fc.fremtype_to_indices.get(&ft).map(|&(ti, ei)| (ti, ei, fc.covariate_sigma_index))
+        fc.row(self.subject, j).map(|(ti, ei)| (ti, ei, fc.covariate_sigma_index))
     }
 
     /// Row `j`'s η-sensitivity in FOCE's marginal: its `G_j`, a FREM row's unit `η_e` column.
@@ -1870,6 +1866,9 @@ fn censored_runs(ctx: &LikCtx, blk: &RBlocks) -> Option<Vec<CensoredRun>> {
     }
     Some(runs)
 }
+
+/// The most records of a residual block with two sigmas and more than three censored rows.
+pub const MOST_TWO_SIGMA_ROWS: usize = crate::stats::orthant::MOST_ROWS;
 
 /// Whether every censored row of the subject has its joint probability (`censored_runs`).
 pub fn censored_rows_served(ctx: &LikCtx) -> bool {

@@ -104,10 +104,11 @@ without interaction. A refusal comes before the fit, with a code that
 | Nested levels with FREM | no | yes | yes | no | no | no | no | no | no |
 | Nested levels with a mixture | no | yes | yes | no | no | no | no | no | no |
 
-Two narrow cases stay refused under `focei` and `laplace`
+Three narrow cases stay refused under `focei` and `laplace`
 (`E_CENSORED_CORRELATION`): more than three censored records of a subject with a
-`cs` correlation that may fall below 0, or with a `block_sigma` over more than
-three endpoints. An SDE model takes no `kappa`, FREM or M3 under any method.
+`cs` correlation that may fall below 0, with a `block_sigma` over more than
+three endpoints, or with two sigmas in a residual block of more than 104 records.
+An SDE model takes no `kappa`, FREM or M3 under any method.
 
 ## Method chaining
 

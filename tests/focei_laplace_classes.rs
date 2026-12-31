@@ -395,6 +395,46 @@ fn sde(parameters: &str, error: &str, q: Option<f64>) -> String {
 
 /// The filter conditions each record's residual on the ones before it. Without process noise
 /// that is the fit of the dense `R`, at correlation 0 the filter of independent residuals.
+/// A steady-state dose replaces the state, so what the records before it said of the state is
+/// gone, and only the residuals still correlate across it.
+/// Dies under: the state's covariance with the earlier innovations kept across the dose.
+#[test]
+fn a_steady_state_dose_ends_the_states_memory() {
+    let (times, dose) = ([0.2f64, 0.5, 1.0, 1.3, 1.6, 2.5], 1.2);
+    let dv = [1.9, 1.2, 1.5, 1.4, 1.9, 0.9];
+    let mut csv = String::from("ID,TIME,AMT,EVID,MDV,CMT,DV,SS,II\n1,0,2,1,1,1,0,0,0\n");
+    for (t, y) in times.iter().zip(dv) {
+        if *t == 1.3 {
+            csv += &format!("1,{dose},2,1,1,1,0,1,12\n");
+        }
+        csv += &format!("1,{t},0,0,0,1,{y},0,0\n");
+    }
+    let (k, q, s2, rho) = (0.8, 0.3, 0.05, 0.7f64);
+    let p = format!(
+        "  theta RHO({rho}, 0.0, 0.9)\n  omega ETA_CL ~ 1e-14 FIX\n  \
+         omega ETA_V ~ 1e-14 FIX\n  sigma ADD ~ {s2}\n"
+    );
+    let line = "  DV ~ additive(ADD)\n  correlation ar1(RHO) by ID\n";
+    let model = sde(&p, line, Some(q)).replace("TVCL(5.0,", "TVCL(40.0,");
+    let got = case(&model, &csv).at(EstimationMethod::FoceI, 1, None).ofv;
+    let after = |t: f64| t > dose;
+    let v = DMatrix::from_fn(6, 6, |i, j| {
+        let (s, t) = (times[i], times[j]);
+        let start = if after(s) { 0.0 } else { (-k * (t + s)).exp() };
+        let state = q / (2.0 * k) * ((-k * (t - s).abs()).exp() - start);
+        (if after(s) == after(t) { state } else { 0.0 }) + s2 * rho.powi(i.abs_diff(j) as i32)
+    });
+    let r = nalgebra::DVector::from_fn(6, |i, _| {
+        let steady = 2.0 / (1.0 - (-k * 12.0f64).exp());
+        let since = if after(times[i]) { times[i] - dose } else { times[i] };
+        dv[i] - if after(times[i]) { steady } else { 2.0 } * (-k * since).exp()
+    });
+    let l = v.cholesky().expect("positive definite");
+    let want = r.dot(&l.solve(&r)) + 2.0 * l.l().diagonal().map(f64::ln).sum();
+    println!("across a steady-state dose: {:.1e}", got - want);
+    assert!((got - want).abs() <= 1e-6, "{got} against {want}");
+}
+
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_correlated_residual_under_process_noise() {
@@ -579,6 +619,77 @@ fn laplace_from_the_conditional_likelihood() {
         println!("{name}: Laplace {got:.6}, rebuilt {:.1e}", got - want);
         assert!((got - want).abs() <= 1e-5, "{name}: {got} against {want}");
     }
+}
+
+/// A prediction linear in the effect with an additive error: FOCEI's curvature is Laplace's, and
+/// both are the reviewer's 5.2501211 of an independent program (#3839).
+/// Dies under: the censored rows' part of FOCEI's curvature left out (5.1770986).
+#[test]
+fn focei_curvature_of_censored_rows_is_exact_where_the_model_is_linear() {
+    let mut csv = String::from("ID,TIME,AMT,EVID,MDV,CMT,DV,CENS\n1,0,100,1,1,1,0,0\n");
+    for (t, dv, cens) in [
+        (0.5, 1.9453, 0),
+        (1.5, 1.46866, 0),
+        (3.0, 1.71568, 1),
+        (5.0, 1.37269, 1),
+        (8.0, 1.20753, 0),
+        (12.0, 0.73813, 1),
+    ] {
+        csv += &format!("1,{t},0,0,0,1,{dv},{cens}\n");
+    }
+    let p = "  theta RHO(0.7, 0.0, 0.95)\n  omega ETA_B ~ 0.09\n  sigma ADD ~ 0.03\n";
+    let error = "  DV ~ additive(ADD)\n  correlation ar1(RHO) by ID\n";
+    let blocks = format!("[scaling]\n  y = central/V + B\n{M3}");
+    let c = case(&iv(p, "TVCL", "TVV\n  B = ETA_B", error, &blocks), &csv);
+    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let ofv = c.at(method, 1, None).ofv;
+        assert!((ofv - 5.2501211).abs() <= 1e-6, "{method:?}: {ofv}");
+    }
+}
+
+/// More than three censored rows without a joint probability are refused before the fit, with a
+/// `correlation` line and with a `block_sigma` alone; three are fitted.
+#[test]
+fn censored_rows_without_a_joint_probability_are_refused() {
+    let code = |model: &str, csv: &str| {
+        let c = case(model, csv);
+        let options = FitOptions { method: EstimationMethod::FoceI, ..c.options.clone() };
+        let fit = ferx_core::fit(&c.model, &c.pop, &c.model.default_params, &options);
+        fit.err().and_then(|e| e.diagnostic().map(|d| d.code.clone()))
+    };
+    let refused = Some("E_CENSORED_CORRELATION".to_string());
+    let four = |censored: usize| {
+        let mut csv = String::from("ID,TIME,AMT,EVID,MDV,CMT,DV,L2,CENS\n1,0,100,1,1,1,0,0,0\n");
+        for (l2, t) in [1.0, 4.0].into_iter().enumerate() {
+            for cmt in 1..=4 {
+                let cens = (l2 == 0 && cmt <= censored) as u8;
+                csv += &format!("1,{t},0,0,0,{cmt},{},{},{cens}\n", 1.9 / t, l2 + 1);
+            }
+        }
+        csv
+    };
+    let states = "[odes]\n  d/dt(c1) = -(CL / V) * c1\n  d/dt(c2) = -(CL / V) * c2\n  \
+                  d/dt(c3) = -(CL / V) * c3\n  d/dt(c4) = -(CL / V) * c4\n";
+    let model = format!(
+        "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+         omega ETA_CL ~ 0.09\n  block_sigma (S1, S2, S3, S4) = [0.04, 0.02, 0.04, 0.02, 0.02, \
+         0.04, 0.02, 0.02, 0.02, 0.04]\n[individual_parameters]\n  CL = {CL}\n  V = TVV\n\
+         [structural_model]\n  ode(states=[c1, c2, c3, c4])\n{states}[scaling]\n  \
+         y[CMT=1] = c1 / V\n  y[CMT=2] = c1 / V\n  y[CMT=3] = c1 / V\n  y[CMT=4] = c1 / V\n\
+         [error_model]\n  CMT=1: DV ~ additive(S1)\n  CMT=2: DV ~ additive(S2)\n  \
+         CMT=3: DV ~ additive(S3)\n  CMT=4: DV ~ additive(S4)\n{M3}"
+    );
+    assert_eq!(code(&model, &four(4)), refused, "block_sigma, four censored");
+    assert_eq!(code(&model, &four(3)), None, "block_sigma, three censored");
+    let base = iv_csv(1, 1, "", |_, _, _| String::new(), NONE);
+    let cs = |low: &str| {
+        let p = format!("  theta RHO(0.4, {low}, 0.9)\n{ETAS}{PROP}");
+        iv(&p, CL, V, &AR1.replace("ar1", "cs"), M3)
+    };
+    let many = censored(&base, 1.7, None);
+    assert!(many.lines().filter(|l| l.ends_with(",1")).count() > 3, "the premise");
+    assert_eq!(code(&cs("-0.1"), &many), refused, "cs that may be negative");
+    assert_eq!(code(&cs("0.0"), &many), None, "cs from 0");
 }
 
 #[test]

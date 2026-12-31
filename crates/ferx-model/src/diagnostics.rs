@@ -240,7 +240,7 @@
 //! | `E_BLOCK_SIGMA_SDE_UNSUPPORTED` | a `block_sigma` SDE (`[diffusion]`) model with `saem` in the chain; SAEM's data term carries no EKF process noise (FOCE/FOCEI are fine) |
 //! | `E_BLOCK_SIGMA_TTE_UNSUPPORTED` | `block_sigma` correlated residual errors on a model with any non-Gaussian endpoint (TTE, binary/categorical, Markov) under a method other than `focei` / `laplace` |
 //! | `E_RESIDUAL_CORRELATION_SCOPE` | a residual `correlation` line with a method other than `foce` / `focei` / `laplace` / `saem`, or with `bloq_method = m3`, FREM, a non-Gaussian endpoint, a mixture or an SDE model by a method other than `focei` / `laplace` (#1081) |
-//! | `E_CENSORED_CORRELATION` | more than three M3-censored rows of a subject whose correlated residuals are neither one Markov process nor equally correlated |
+//! | `E_CENSORED_CORRELATION` | more than three M3-censored rows of a subject whose correlated residuals follow none of `ar1`, `car1` and a `cs` correlation of 0 or above, or stand in a block of more than 104 records with two sigmas |
 //! | `E_PRIOR_METHOD_UNSUPPORTED` | a parameter prior is in force but the last estimating stage is not `foce` / `focei` / `laplace` / `gn` / `gn_hybrid`, so the prior would be silently dropped (#254) |
 //! | `E_PRIOR_COV_METHOD_UNSUPPORTED` | a parameter prior is in force with the covariance step on and `covariance_method = s` or `rsr`, neither of which can carry a prior's curvature (#254) |
 //! | `E_ABSORPTION_DOMAIN` | a built-in absorption input-rate parameter (e.g. transit `mtt ≤ 0` / `n < 0`, igd `mat`/`cv2 ≤ 0`, a non-finite per-route `lag=`) is out of domain at typical values at some dose record into its compartment (#1574) |

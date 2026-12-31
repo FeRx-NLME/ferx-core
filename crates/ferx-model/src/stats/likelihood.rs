@@ -1155,8 +1155,8 @@ fn frem_beside_dense(
     };
     p_obs.resize(preds.len(), 0.0);
     for (j, v) in variances.iter().enumerate() {
-        let at = config.and_then(|c| c.fremtype_to_indices.get(&subject.fremtype[j]));
-        if let (Some(v), Some(&(t, e))) = (v, at) {
+        let at = config.and_then(|c| c.row(subject, j));
+        if let (Some(v), Some((t, e))) = (v, at) {
             preds[j] = theta[t] + eta[e];
             p_obs[j] = *v;
         }
@@ -1197,32 +1197,52 @@ pub fn joint_rows_weights(
     })?
 }
 
-/// The conditional objective ([`foce_subject_nll_interaction_dense`]'s) of such a subject, the
-/// non-Gaussian term `events` of it in value and curvature.
+/// The conditional objective of a subject whose residual covariance couples rows
+/// ([`foce_subject_nll_interaction_dense`]), its M3-censored rows by their joint probability, with
+/// the non-Gaussian term `events` in value and curvature.
 #[allow(clippy::too_many_arguments)]
-fn joint_rows_nll(
+fn coupled_rows_nll(
     model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
-    residual_cov: ResidualCov<'_>, omega: &OmegaMatrix, f: &[f64], b_hat: &[f64], h: &DMatrix<f64>,
-    events: Option<(f64, &DMatrix<f64>)>, interaction: bool, parts: &mut PartSink<'_>,
-) -> Option<f64> {
+    residual_cov: ResidualCov<'_>, omega: &OmegaMatrix, f: &[f64], b_hat: &DVector<f64>,
+    h: &DMatrix<f64>, p_obs: &[f64], ruv_mult: Option<&[Vec<f64>]>, interaction: bool,
+    density: Option<&crate::stats::eta_density::DensityAtMode>,
+    events: Option<(f64, DMatrix<f64>)>, mut parts: PartSink<'_>,
+) -> f64 {
     let rows = |m: &DMatrix<f64>| -> Vec<Vec<f64>> {
         m.row_iter().map(|r| r.iter().copied().collect()).collect()
     };
-    let nll = with_joint_rows(
-        model,
+    let chol = Some(&omega.chol);
+    let joint =
+        with_joint_rows(model, subject, theta, sigma_values, residual_cov, chol, |ctx, p| {
+            let ng = events.as_ref().map(|(q, h)| NonGauss {
+                q: *q,
+                g: vec![0.0; b_hat.len()],
+                h: rows(h),
+            });
+            conditional_f(ctx, f, &rows(h), b_hat.as_slice(), p, ng.as_ref(), interaction)
+        });
+    if let Some(nll) = joint {
+        let nll = nll.filter(|v| v.is_finite()).unwrap_or(SUBJECT_SENTINEL_NLL);
+        note(&mut parts, "correlated residuals with censored rows", nll);
+        return nll;
+    }
+    foce_subject_nll_interaction_dense_split(
         subject,
-        theta,
+        f,
+        b_hat,
+        h,
+        omega,
         sigma_values,
+        &model.error_spec,
         residual_cov,
-        Some(&omega.chol),
-        |ctx, p| {
-            let ng = events.map(|(q, h)| NonGauss { q, g: vec![0.0; b_hat.len()], h: rows(h) });
-            conditional_f(ctx, f, &rows(h), b_hat, p, ng.as_ref(), interaction)
-        },
-    )?;
-    let nll = nll.filter(|v| v.is_finite()).unwrap_or(SUBJECT_SENTINEL_NLL);
-    note(parts, "correlated residuals with censored rows", nll);
-    Some(nll)
+        p_obs,
+        ruv_mult,
+        model.residual_error_eta,
+        interaction,
+        density,
+        events,
+        parts,
+    )
 }
 
 /// Dense correlated-residual (block_sigma) Gaussian data term for one subject:
@@ -1931,35 +1951,19 @@ pub fn foce_subject_nll_cov_split(
             joint_share.as_ref(),
             &mut parts,
         );
-        if let Some(nll) = joint_rows_nll(
-            model,
-            subject,
-            theta,
-            sigma_values,
-            residual_cov,
-            omega,
-            &ipreds,
-            eta_hat.as_slice(),
-            h_matrix,
-            Some((tte_nll_at_mode, &tte_h)),
-            interaction,
-            &mut parts,
-        ) {
-            return nll;
-        }
-        if dense {
-            return foce_subject_nll_interaction_dense_split(
+        if residual_cov.is_dense() {
+            return coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                omega,
                 &ipreds,
                 eta_hat,
                 h_matrix,
-                omega,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 interaction,
                 density.as_ref(),
                 Some((tte_nll_at_mode, tte_h)),
@@ -2037,31 +2041,12 @@ pub fn foce_subject_nll_cov_split(
         );
     }
 
-    if interaction {
-        if let Some(nll) = joint_rows_nll(
-            model,
-            subject,
-            theta,
-            sigma_values,
-            residual_cov,
-            omega,
-            &ipreds,
-            eta_hat.as_slice(),
-            h_matrix,
-            None,
-            true,
-            &mut parts,
-        ) {
-            return nll;
-        }
-    }
     // M3 no longer promotes to interaction: FOCE-M3 and FOCEI-M3 are different optima
     // (NONMEM `METHOD=1 LAPLACE` with/without INTER). Interaction routes on whether R
     // is diagonal: `block_sigma` uses `foce_subject_nll_interaction_dense` (#616);
-    // the diagonal accumulator would drop the off-diagonals. A subject with censored rows is
-    // scored row-wise by both objectives, so `F − ½log|H̃|` stays the inner objective.
+    // the diagonal accumulator would drop the off-diagonals.
     if interaction {
-        if !dense {
+        if !residual_cov.is_dense() {
             foce_subject_nll_interaction_split(
                 subject,
                 &ipreds,
@@ -2080,18 +2065,18 @@ pub fn foce_subject_nll_cov_split(
                 parts,
             )
         } else {
-            foce_subject_nll_interaction_dense_split(
+            coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                omega,
                 &ipreds,
                 eta_hat,
                 h_matrix,
-                omega,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 true,
                 density.as_ref(),
                 None,
@@ -3630,35 +3615,19 @@ pub fn foce_subject_nll_iov_linearized_split(
         let n_b = b_hat.len();
         let mut h = DMatrix::<f64>::zeros(n_b, n_b);
         h.view_mut((0, 0), (n_eta, n_eta)).copy_from(&hq);
-        if let Some(nll) = joint_rows_nll(
-            model,
-            subject,
-            theta,
-            sigma_values,
-            residual_cov,
-            sigma_b,
-            ipreds,
-            b_hat.as_slice(),
-            h_full,
-            Some((q, &h)),
-            interaction,
-            &mut parts,
-        ) {
-            return nll;
-        }
-        if dense {
-            return foce_subject_nll_interaction_dense_split(
+        if residual_cov.is_dense() {
+            return coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                sigma_b,
                 ipreds,
                 b_hat,
                 h_full,
-                sigma_b,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs_iov,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 interaction,
                 density.as_ref(),
                 Some((q, h)),
@@ -3731,26 +3700,9 @@ pub fn foce_subject_nll_iov_linearized_split(
     // A dense `R` here is a `correlation … by` line (#1082 PR5), whose ρ is a θ, or a
     // `block_sigma` off-diagonal (#979), whose live ρ the caller passes in `residual_cov`.
     if interaction {
-        if let Some(nll) = joint_rows_nll(
-            model,
-            subject,
-            theta,
-            sigma_values,
-            residual_cov,
-            sigma_b,
-            &ipreds,
-            b_hat.as_slice(),
-            h_full,
-            None,
-            true,
-            &mut parts,
-        ) {
-            return nll;
-        }
         // As `foce_subject_nll_cov`: dense `R` takes the dense interaction marginal over the
-        // stacked `[η, κ…]` system, except censored subjects, scored row-wise both here and
-        // in the IOV EBE search (`individual_nll_iov_frozen_in`).
-        if !dense {
+        // stacked `[η, κ…]` system.
+        if !residual_cov.is_dense() {
             foce_subject_nll_interaction_split(
                 subject,
                 &ipreds,
@@ -3769,18 +3721,18 @@ pub fn foce_subject_nll_iov_linearized_split(
                 parts,
             )
         } else {
-            foce_subject_nll_interaction_dense_split(
+            coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                &sigma_b,
                 &ipreds,
                 &b_hat,
                 &h_full,
-                &sigma_b,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs_iov,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 true,
                 density.as_ref(),
                 None,
