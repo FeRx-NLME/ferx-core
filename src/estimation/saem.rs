@@ -32,7 +32,8 @@ use crate::estimation::saem_hmc::{
     Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
-use crate::estimation::saem_newton::{sigma_curves, Newton};
+use crate::estimation::saem_newton::{jumping_axes, sigma_curves, Newton};
+use crate::estimation::saem_ridge::Ridge;
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
 use crate::stats::eta_density::EtaDensity;
@@ -4633,6 +4634,9 @@ struct Hmc {
     at: Vec<Option<Posterior>>,
     /// The gradient at each chain's state with the solve it comes from.
     kept: Vec<std::sync::Mutex<Option<(Vec<f64>, Solve)>>>,
+    /// Each posterior's ridge, where the kernel alone is slow, and the phases it was looked for in.
+    ridges: Vec<Option<Ridge>>,
+    looked: usize,
     /// The packed θ and the η the kept solves hold at. A step that moves θ or η and leaves the
     /// predictions as they are says so ([`Self::unchanged`]); after any other move the solves are
     /// not used.
@@ -6270,6 +6274,25 @@ pub fn run_saem(
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
             newton.renew();
+            // At the first renewal with a free Ω, and at the first of the averaging.
+            let phase = usize::from(k > omega_burnin) + usize::from(k > k1);
+            if phase > hmc.looked {
+                hmc.looked = phase;
+                hmc.ridges = crate::par::map(hmc.at.len(), |c| {
+                    let (class, i) = (c / n_subjects, c % n_subjects);
+                    let _class = (!by_class.is_empty())
+                        .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
+                    let params = by_class.get(class).unwrap_or(&base);
+                    let subject = &population.subjects[i];
+                    let at = hmc.at[c].as_ref().filter(|p| p.laplace)?;
+                    if !jumping_axes(model, subject).is_empty() {
+                        return None;
+                    }
+                    let target =
+                        Target::at(model, subject, params, schedules[i].as_ref(), hmc.joint);
+                    Ridge::of(at, &target, SIGMA_SA_MAX_STEP.recip())
+                });
+            }
         }
 
         // No transition starts where the density is zero.
@@ -6503,6 +6526,11 @@ pub fn run_saem(
                             // Where it has no gradient the random walk below serves the
                             // subject in this iteration, from the same state.
                             if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
+                                let ridge = hmc_ref.ridges.get(mix_class * n_subjects + i);
+                                let along = ridge.and_then(Option::as_ref).is_some_and(|r| {
+                                    r.transition(&mut chain, p, &target, &mut rng)
+                                });
+                                let moved = moved || along;
                                 let mut eta = vec![0.0; n_eta];
                                 let mut kappas = kappas_i.clone();
                                 levels::set_state(model, subject, &chain.z, &mut eta, &mut kappas);

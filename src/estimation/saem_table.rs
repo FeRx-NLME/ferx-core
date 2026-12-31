@@ -6,6 +6,10 @@ use ferx_model::math::PortableMath;
 /// The nodes of a table: half spread under the prior, half about the mode.
 const NODES: usize = 24;
 
+/// How far `U` can lie above the table's lowest node before it counts as this far: the density's
+/// floor `e⁻²⁵` keeps every cell inside the table within reach of a move.
+pub(super) const DEPTH: f64 = 25.0;
+
 /// `U` at the nodes `x` of a line or a curve.
 #[derive(Clone)]
 pub(super) struct Table {
@@ -52,8 +56,7 @@ impl Table {
         };
         let l: Vec<f64> = self.x.iter().zip(&self.u).map(finite).collect();
         let low = l.iter().copied().fold(f64::INFINITY, f64::min);
-        // The floor `e⁻²⁵` keeps every cell inside the table within reach of the orbit.
-        let d: Vec<f64> = l.iter().map(|l| (-(l - low).min(25.0)).pexp()).collect();
+        let d: Vec<f64> = l.iter().map(|l| (-(l - low).min(DEPTH)).pexp()).collect();
         let mut cd = vec![0.0; d.len()];
         for i in 1..d.len() {
             cd[i] = cd[i - 1] + (self.x[i] - self.x[i - 1]) * (d[i] + d[i - 1]) / 2.0;

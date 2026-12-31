@@ -7,6 +7,7 @@ use super::{
 };
 use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
 use crate::estimation::saem::{mh_steps, MhScratch};
+use crate::estimation::saem_ridge::Ridge;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
 use ferx_model::dist::StandardNormal;
@@ -1094,6 +1095,103 @@ fn hmc_samples_the_exact_posterior() {
             .collect();
         assert_moments(label, &draws, &mean, &cov);
     }
+}
+
+/// V1 and KA can fall together at hardly any cost.
+const RIDGE_MODEL: &str = r"
+[parameters]
+  theta TVV1(50.0, 1.0, 500.0)
+  theta TVKA(1.2, 0.01, 10.0)
+  omega ETA_V1 ~ 0.4
+  omega ETA_KA ~ 0.4
+  sigma PROP ~ 0.1 (sd)
+
+[individual_parameters]
+  CL = 5
+  V1 = TVV1 * exp(ETA_V1)
+  Q  = 10
+  V2 = 100
+  KA = TVKA * exp(ETA_KA)
+
+[structural_model]
+  pk two_cpt_oral(cl=CL, v1=V1, q=Q, v2=V2, ka=KA)
+
+[error_model]
+  DV ~ proportional(PROP)
+";
+
+/// The move along the ridge leaves the posterior as it is: with it the moments are those of a
+/// quadrature, and the chain forgets the tail at once, which the kernel alone does not. A posterior
+/// without a tail has no ridge.
+#[test]
+fn the_move_along_a_ridge_samples_the_exact_posterior() {
+    // Subject 5 of data/two_cpt_oral_cov.csv.
+    let s = Subject {
+        doses: vec![DoseEvent::new(0.0, 250.0, 1, 0.0, false, 0.0)],
+        obs_times: vec![0.5, 1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 24.0, 36.0, 48.0],
+        observations: vec![
+            2.5156, 3.4577, 3.4849, 2.1547, 1.5615, 1.2411, 0.9369, 0.5478, 0.3222, 0.1834,
+        ],
+        obs_cmts: vec![2; 10],
+        cens: vec![0; 10],
+        ..subject()
+    };
+    let model = parse_model_string(RIDGE_MODEL).expect("parses");
+    let p = &model.default_params;
+    let of = target(&model, &s, p);
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let ridge = Ridge::of(&at, &of, 5.0).expect("a long tail");
+    // Alone it moves the chain along the ridge and keeps it as far beside it.
+    let z = DVector::from_column_slice(&at.mode) + &at.l * DVector::from_vec(vec![1.0, 1.0]);
+    let z: Vec<f64> = z.iter().copied().collect();
+    let beside = ridge.beside(&z, &at);
+    assert!(beside.norm() > 0.01, "{beside}");
+    let mut chain = Chain { nll: of.nll(&z), z, at: None };
+    let mut rng = StdRng::seed_from_u64(3837);
+    let moves = (0..100).filter(|_| {
+        let moved = ridge.transition(&mut chain, &at, &of, &mut rng);
+        assert!((ridge.beside(&chain.z, &at) - &beside).norm() < 1e-9);
+        moved
+    });
+    assert!(moves.count() > 50);
+    let (mean, cov) = grid_moments(2, &[0.4_f64.sqrt(); 2], &mut |z| of.nll(z));
+    let run = |ridge: Option<&Ridge>| {
+        let mut rng = StdRng::seed_from_u64(3837);
+        let mut chain = Chain { nll: of.nll(&at.mode), z: at.mode.clone(), at: None };
+        let mut moves = 0;
+        let draws: Vec<Vec<f64>> = (0..20_000)
+            .map(|_| {
+                transition(&mut chain, &at.l, &of, &mut rng);
+                let along = ridge.is_some_and(|r| r.transition(&mut chain, &at, &of, &mut rng));
+                moves += usize::from(along);
+                chain.z.clone()
+            })
+            .collect();
+        assert!((chain.nll - of.nll(&chain.z)).abs() < 1e-9, "the chain has its value");
+        (draws, moves)
+    };
+    let (draws, moves) = run(Some(&ridge));
+    assert!(moves > 10_000, "{moves} moves");
+    assert_moments("a ridge", &draws, &mean, &cov);
+    // The correlation time of the volume's squares.
+    let time = |draws: &[Vec<f64>]| {
+        let squares: Vec<f64> = draws.iter().map(|z| z[0] * z[0]).collect();
+        let n = squares.len() as f64;
+        let mean = squares.iter().sum::<f64>() / n;
+        let lag = |k: usize| {
+            let pairs = squares.iter().zip(&squares[k..]);
+            pairs.map(|(a, b)| (a - mean) * (b - mean)).sum::<f64>() / n
+        };
+        1.0 + 2.0 * (1..100).map(lag).sum::<f64>() / lag(0)
+    };
+    let (with, without) = (time(&draws), time(&run(None).0));
+    // 1.4 and 33 in a prototype.
+    assert!(with < 3.0 && without > 10.0, "{with} with the move, {without} without");
+
+    let model = parse_model_string(MODEL).expect("parses");
+    let (s, p) = (subject(), &model.default_params);
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    assert!(Ridge::of(&at, &target(&model, &s, p), 5.0).is_none(), "no tail");
 }
 
 /// A chain does not leave the basin it starts in, so the start is the lowest mode. In the

@@ -128,14 +128,31 @@ An exploration of a few iterations measures ρ badly. With 25 iterations, of whi
 
 A subject whose likelihood jumps in a random effect keeps plain draws in the exploration; its [average over four points](#saem-hmc-statistics-scope) belongs to the averaging phase.
 
-### A chain in a flat tail {#saem-hmc-flat-tail}
+### A flat tail and the move along its ridge {#saem-hmc-flat-tail}
 
-The posterior of a subject can have a long flat tail, which a chain takes some 100 transitions to leave. While it is there, ω² comes out too large. No correction sees this, and the random walk has it too.
+Where two parameters can change together at hardly any cost, the posterior of a subject has a long flat tail. In `examples/two_cpt_oral_cov.ferx` that is the volume and the absorption rate, falling together. The kernel diffuses along it: some 100 transitions to get in, and as many to get out. While a chain is there ω² comes out too large, and no correction sees it.
 
-- **How to recognise it.** The ω² of two parameters rise together late in the averaging, and another seed ends at a lower −2LL.
-- **What to do.** Fit with another seed, or with a longer averaging phase (`n_convergence`), which helps in proportion.
+**The move.** The ridge $\gamma(s)$ starts at the mode $\hat z$ along the softest direction $v$ of the curvature $H$, with $v^\top\gamma(s) = s$; the other effects follow at their own mode. With $s = v^\top(z-\hat z)$ and a density $q$, $e^{-U}$ tabulated along the ridge,
+$$s' \sim q,\qquad z' = z + \gamma(s') - \gamma(s),\qquad \text{accepted with } \min\left(1,\ e^{U(z)-U(z')}\,\frac{q(s)}{q(s')}\right).$$
+In the coordinates $(s,\ z-\gamma(s))$ it changes $s$ alone and has the Jacobian 1. It is an independence step in one coordinate, and leaves the posterior as it is for every ridge and every $q$ that do not depend on the draw. A bad ridge costs acceptance, not exactness. The straight line in place of the ridge hardly helped.
 
-In `examples/two_cpt_oral_cov.ferx` three of 30 subjects were caught there, with the volume and the absorption rate falling together. Their tails hold 2 to 20 % of the probability. With all parameters held, 1 to 4 % of the chains of such a subject spend more than half of 250 iterations in it. Of 140 default fits 18 ended more than 0.1 above the best and 3 more than 1, the largest 2.1; the two that were traced had such chains. Longer trajectories and an added independence draw did not cure it.
+**Who gets it.** A transition of the kernel moves about one unit of the length $l$ along the ridge, measured with $H$. In the diffusion limit the squares $f = s^2$ then have the correlation time
+$$\tau = 2\int \frac{F^2}{q}\left(\frac{dl}{ds}\right)^2 ds \Big/ \int \bar f^2 q\, ds,\qquad F(s) = \int_{-\infty}^{s} \bar f q,$$
+with $\bar f$ the centred $f$ and $q$ normalised; on a normal posterior $\tau = 1$. A subject has the move where $\tau$ is above 5, the iterations between two renewals of the exploration: a chain should forget within the time in which the parameters may move. The check runs at the first renewal after the burn-in and at the first of the averaging. It draws no random number, and a subject without a ridge keeps its draws bit for bit. Subjects whose likelihood jumps are left out, since following the mode needs a smooth $U$.
+
+Independence steps in transformed coordinates are standard. The pairing with a followed ridge and the test by $\tau$ are our own derivation; we have not searched for an earlier use.
+
+**Measured** on the dataset of `examples/two_cpt_oral_cov.ferx` with the default schedule, mean gap in −2LL to the best value, 100 seeds that no decision had used:
+
+| | mean | median | largest | above 0.1 |
+|---|---|---|---|---|
+| without a corrected exploration or the move | 0.056 | 0.025 | 0.66 | 17 of 100 |
+| with a corrected exploration | 0.088 | 0.022 | 2.00 | 17 |
+| and with the move | 0.009 | 0.006 | 0.05 | 0 |
+
+For the three subjects with such a tail the correlation time of $\eta_{KA}^2$ is 1.2 to 1.4 with the move. Looking for a ridge costs every fit some 11 gradients per subject, twice: 1.3 to 4.1 % of the default schedule on seven models, less in longer runs. The look cannot stop where nothing near the mode suggests a tail: subject 17 of this dataset has a second peak behind a wall, with less than 0.1 % of the probability, and a chain that came into it stayed to the end.
+
+**Limits.** One direction, the softest at the mode. A peak off that ridge, or on it behind a wall higher than 25 in $-\ln p$, is not found. What a user sees then is two ω² that are too large together, and another seed that gives a lower −2LL; run a second seed, or a longer averaging phase.
 
 ### Which models {#saem-hmc-statistics-scope}
 

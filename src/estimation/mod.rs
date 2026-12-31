@@ -60,6 +60,7 @@ pub(crate) mod saem_levels;
 pub(crate) mod saem_mixture;
 pub(crate) mod saem_newton;
 pub(crate) mod saem_objective;
+pub(crate) mod saem_ridge;
 pub(crate) mod saem_shift;
 pub(crate) mod saem_table;
 pub(crate) use ferx_model::estimation::saem_settings;
