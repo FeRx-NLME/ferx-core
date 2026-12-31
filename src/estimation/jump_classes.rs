@@ -6,7 +6,9 @@
 //! each class of a `[mixture]` or in the one class of `MixtureParams` with `K = 1`, which no
 //! model file declares and which sends the outer loop there ([`of_stage`]).
 use crate::estimation::agq::SubjectScoreContext;
-use crate::estimation::inner_optimizer::EbeResult;
+use crate::estimation::inner_optimizer::{
+    analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov, EbeResult,
+};
 use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
 use crate::estimation::parameterization::{
@@ -16,10 +18,11 @@ use crate::estimation::sens_outer_gradient::subject_objective_gradient_at;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::{register, Prints};
 use crate::parser::model_parser::{JumpClassGuard, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::PackedPoint;
+use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 use crate::stats::stacked_layout::kappa_group_count;
 use crate::types::{
-    CompiledModel, EstimationMethod, FitOptions, MixtureParams, ModelParameters, Population,
-    Subject,
+    CompiledModel, EstimationMethod, FitOptions, MixtureParams, ModelParameters, OmegaMatrix,
+    Population, Subject,
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
@@ -188,7 +191,7 @@ pub(crate) struct Stage<'a> {
 }
 
 /// One class of a subject: its objective `f = F − ln P`, its mode `x`, and the search that found
-/// them, `None` for one held from an earlier point ([`NOTHING`]).
+/// them, `None` for one that was not searched ([`NOTHING`]).
 struct Own {
     class: Class,
     f: f64,
@@ -258,36 +261,39 @@ impl<'a> Stage<'a> {
         let subject = self.subject(i);
         let known = warm.map_or_else(Vec::new, |w| self.classes_of(i, &c, w));
         let sizes = c.stretches();
-        let lowest = known.iter().map(|k| k.f).fold(f64::INFINITY, f64::min);
         // The twin's subject is not the one the schedules were built for under a κ.
         let none = [None];
         let quad = quad.map(|&(nodes, anchor, policy, schedules)| match subjects {
             None => ((nodes, anchor, policy, schedules), i),
             Some(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
-        let search = |at: Vec<usize>, hold: bool, near: Option<DVector<f64>>| {
+        // A class from the mode it had, or else from `near`, the lowest so far. Where modes are
+        // handed on, one that cannot count at these parameters is not searched ([`NOTHING`]).
+        let search = |at: Vec<usize>, lowest: Option<&Own>| {
             let _plans = Self::plans(&c, &at);
-            let held = known.iter().find(|k| k.at == at);
-            if let Some(held) = held.filter(|h| hold && h.f - lowest > NOTHING) {
-                let x = DVector::from_column_slice(held.x);
-                return Own { class: jumps.class(&c, at), f: held.f, x, e: None };
-            }
-            let start = held.map(|k| k.x).or(near.as_ref().map(|x| x.as_slice()));
+            let held = known.iter().find(|k| k.at.as_ref() == Some(&at)).map(|k| k.x);
+            let start = held.or(lowest.map(|l| l.x.as_slice()));
             let class = jumps.class(&c, at);
             let p = jumps.in_class(&self.lowered, &c, &class);
+            if let (Some(l), Some(x), false) = (lowest, start, known.is_empty()) {
+                let least = least(&jumps.twin, subject, &p, x);
+                if least.is_some_and(|f| f - class.ln_p - l.f > NOTHING) {
+                    return Own { f: f64::MAX, class, x: DVector::from_column_slice(x), e: None };
+                }
+            }
             let quad = quad.as_ref().map(|(q, i)| (q, *i));
             let (nll, e) = class_term(&jumps.twin, subject, &p, start, options, quad);
             let x = joint_warm_start(&e.eta, &e.kappas);
             Own { f: nll - class.ln_p, class, x, e: Some(e) }
         };
-        let mut r = known.first().map_or_else(|| c.middle(), |k| k.at.clone());
-        // A condition's places can leave the range they are looked for in.
-        r.iter_mut().zip(&sizes).for_each(|(k, n)| *k = (*k).min(n - 1));
-        let mut classes = vec![search(r.clone(), true, None)];
+        let reference = known.first().and_then(|k| k.at.clone());
+        let looking = reference.is_none();
+        let mut r = reference.unwrap_or_else(|| c.middle());
+        let mut classes = vec![search(r.clone(), None)];
         let solve = |classes: &mut Vec<Own>, at: Vec<usize>| {
             if classes.iter().all(|c| c.class.at != at) {
-                let lowest = classes.iter().min_by(|a, b| a.f.total_cmp(&b.f));
-                classes.push(search(at, true, lowest.map(|c| c.x.clone())));
+                let next = search(at, classes.iter().min_by(|a, b| a.f.total_cmp(&b.f)));
+                classes.push(next);
             }
         };
         if c.by_axis {
@@ -302,7 +308,7 @@ impl<'a> Stage<'a> {
                     let along =
                         |c: &&Own| (0..sizes.len()).all(|j| j == o || c.class.at[j] == lowest[j]);
                     let best = classes.iter().filter(along).min_by(|a, b| a.f.total_cmp(&b.f));
-                    if known.is_empty() {
+                    if looking {
                         lowest.clone_from(&best.expect("just solved").class.at);
                     }
                 }
@@ -322,14 +328,8 @@ impl<'a> Stage<'a> {
             }
             at.into_iter().for_each(|at| solve(&mut classes, at));
         }
-        let lowest_of =
-            |c: &[Own]| (0..c.len()).min_by(|&a, &b| c[a].f.total_cmp(&c[b].f)).expect("a class");
-        let mut best = lowest_of(&classes);
-        // One held from a point too far away is not what the subject reports.
-        while classes[best].e.is_none() {
-            classes[best] = search(classes[best].class.at.clone(), false, None);
-            best = lowest_of(&classes);
-        }
+        let best = (0..classes.len()).min_by(|&a, &b| classes[a].f.total_cmp(&classes[b].f));
+        let best = best.expect("the reference class");
         let f: Vec<f64> = classes.iter().map(|c| c.f).collect();
         let (nll, weights) = combine(&f, &sums(&c, classes.iter().map(|c| &c.class.at[..])));
         Solved { c: Some(c), classes, nll, weights, best }
@@ -345,11 +345,7 @@ impl<'a> Stage<'a> {
     /// The classes in `modes` ([`Solved::modes`]); none for an ordinary term's mode.
     fn classes_of<'m>(&self, i: usize, c: &Coordinates, modes: &'m [f64]) -> Vec<Held<'m>> {
         let n = self.width(i);
-        let class = |m: &'m [f64]| Held {
-            f: m[0],
-            x: &m[1..=n],
-            at: m[n + 1..].iter().map(|&k| k as usize).collect(),
-        };
+        let class = |m: &'m [f64]| Held { f: m[0], x: &m[1..=n], at: c.named(&m[n + 1..]) };
         if modes.len() <= n {
             return Vec::new();
         }
@@ -419,16 +415,18 @@ impl<'a> Stage<'a> {
             return term(model, own, self.params, modes.as_slice());
         };
         let classes = self.classes_of(i, &c, modes.as_slice());
-        let f: Vec<f64> = classes.iter().map(|h| h.f).collect();
-        let (_, weights) = combine(&f, &sums(&c, classes.iter().map(|h| &h.at[..])));
+        let (f, classes): (Vec<f64>, Vec<(Vec<usize>, &[f64])>) =
+            classes.into_iter().filter_map(|h| Some((h.f, (h.at?, h.x)))).unzip();
+        let (_, weights) = combine(&f, &sums(&c, classes.iter().map(|h| &h.0[..])));
         let mut out = vec![0.0; pack_params(self.params).len()];
         let mut all_exact = true;
         // A class whose weight the sum does not hold adds nothing to it.
-        for (h, w) in classes.into_iter().zip(weights).filter(|(_, w)| w.abs() > f64::EPSILON) {
-            let _plans = Self::plans(&c, &h.at);
-            let class = jumps.class(&c, h.at);
+        for ((at, x), w) in classes.into_iter().zip(weights).filter(|(_, w)| w.abs() > f64::EPSILON)
+        {
+            let _plans = Self::plans(&c, &at);
+            let class = jumps.class(&c, at);
             let p = jumps.in_class(&self.lowered, &c, &class);
-            let (g, exact) = term(&jumps.twin, self.subject(i), &p, h.x);
+            let (g, exact) = term(&jumps.twin, self.subject(i), &p, x);
             all_exact &= exact;
             let g = jumps.pull_back(model, own, self.params, &c, &class, &p, &g);
             out.iter_mut().zip(g).for_each(|(o, g)| *o += w * g);
@@ -437,10 +435,44 @@ impl<'a> Stage<'a> {
     }
 }
 
-/// How far above a subject's lowest class one adds nothing to the sum an `f64` holds
-/// (`e^{−40}` = 4e-18). A class that was so far off keeps its objective until the modes are next
-/// solved from cold: most intervals of a lag hold no dose that the data allow.
-const NOTHING: f64 = 40.0;
+/// How far above a subject's lowest class one no longer counts: it would add `e^{−20}` = 2e-9
+/// to the objective, less than the modes are solved to. Most intervals of a lag hold no dose
+/// that the data allow.
+const NOTHING: f64 = 20.0;
+
+/// A lower bound on a subject term from one gradient `g` at `x`, instead of its mode:
+/// `F ≥ u(x) − ½ gᵀΩg`. The curvature of `u` in FOCEI's form is `Ω⁻¹` and a positive part, so
+/// that `u` lies above the parabola through `x` whose least value that is, and
+/// `½ log|ΩH| ≥ 0`. `None` without a gradient.
+fn least(m: &CompiledModel, s: &Subject, p: &ModelParameters, x: &[f64]) -> Option<f64> {
+    let (theta, omega, sigma) = (&p.theta, &p.omega, &p.sigma.values);
+    // The bound's prediction reads the declared correlations of `block_sigma`.
+    p.residual_correlations.is_empty().then_some(())?;
+    let through = |o: &OmegaMatrix, g: &[f64]| {
+        let g = DVector::from_column_slice(g);
+        g.dot(&(&o.matrix * &g))
+    };
+    let (u, spread, log_det) = match &p.omega_iov {
+        None => {
+            let g = analytic_eta_nll_gradient(m, s, theta, x, omega, sigma)?;
+            let u = individual_nll(m, s, theta, x, omega, sigma);
+            (u, through(omega, &g), omega.log_det)
+        }
+        Some(iov) => {
+            let mult = m.ruv_obs_mult(s, theta);
+            let mult = mult.as_deref();
+            let g = analytic_eta_nll_gradient_iov(m, s, theta, x, omega, iov, sigma, mult)?;
+            let (eta, kappas) = x.split_at(m.n_eta);
+            let own: Vec<Vec<f64>> = kappas.chunks(m.n_kappa).map(<[f64]>::to_vec).collect();
+            let u = individual_nll_iov(m, s, theta, eta, &own, omega, Some(iov), sigma);
+            let (first, rest) = g.split_at(m.n_eta);
+            let spread: f64 = rest.chunks(m.n_kappa).map(|g| through(iov, g)).sum();
+            (u, through(omega, first) + spread, omega.log_det + own.len() as f64 * iov.log_det)
+        }
+    };
+    let f = u - 0.5 * log_det - 0.5 * spread;
+    f.is_finite().then_some(f)
+}
 
 /// `F_0 − Σ_o ln Σ_k exp(−(F_k − F_0))`, each sum over the classes that `sums` gives to `o` and
 /// the first class, and `∂F/∂F_k`. With one sum it is `−ln Σ exp(−F_k)`.
@@ -468,24 +500,25 @@ fn sums<'c>(c: &Coordinates, at: impl Iterator<Item = &'c [usize]>) -> Vec<Optio
     at.iter().map(|a| changed(a).map(|o| if c.by_axis { o } else { 0 })).collect()
 }
 
-/// One class as [`Solved::modes`] holds it.
+/// One class as [`Solved::modes`] holds it; `at` is `None` where these parameters have no such
+/// stretch.
 struct Held<'m> {
     f: f64,
-    at: Vec<usize>,
+    at: Option<Vec<usize>>,
     x: &'m [f64],
 }
 
 impl Solved {
     /// The modes as a warm start and the gradient take them: the ordinary term's `[η̂, κ̂…]`, or
-    /// for each class its objective, its mode and its stretches.
+    /// for each class its objective, its mode and the names of its stretches.
     fn modes(&self) -> DVector<f64> {
-        if self.c.is_none() {
+        let Some(coordinates) = &self.c else {
             let e = self.classes[0].e.as_ref().expect("the ordinary term was searched");
             return joint_warm_start(&e.eta, &e.kappas);
-        }
+        };
         let class = |c: &Own| {
-            let at = c.class.at.iter().map(|&k| k as f64);
-            std::iter::once(c.f).chain(c.x.iter().copied()).chain(at).collect::<Vec<f64>>()
+            let names = coordinates.names(&c.class.at);
+            std::iter::once(c.f).chain(c.x.iter().copied()).chain(names).collect::<Vec<f64>>()
         };
         DVector::from_vec(self.classes.iter().flat_map(class).collect())
     }

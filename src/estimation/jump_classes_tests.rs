@@ -526,10 +526,50 @@ fn an_unsettled_jump_is_named_and_a_bend_is_not() {
         "clamp(TVX * exp(ETA), CUT, 8)",
         "if (ETA * ETA > CUT) 1.4 else 1",
         "if (abs(ETA - CUT) < 0.004) 1.8 else 1",
+        "if (abs(TVX * exp(ETA) - 1.12) < 0.05) 1.8 else 1",
     ] {
         let got = warnings(&scaled(s), &pop);
         assert!(got.is_empty(), "{s}: {got:?}");
     }
     let got = warnings(&scaled("if (TVX > 1.1) 1.4 else 1"), &pop);
     assert!(got.iter().any(|w| w.starts_with("W_JUMP_IN_THETA")), "{got:?}");
+}
+
+/// From the modes at other parameters the objective is the one from cold: where a place comes
+/// into the searched range or leaves it, and where a class that did not count begins to.
+#[test]
+fn the_objective_does_not_depend_on_the_modes_it_starts_from() {
+    let pop = population();
+    for (name, m) in jumping() {
+        let first = classes_of(&m, &pop);
+        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+            let o = options(method);
+            let at = |sd: f64, x: f64| {
+                let mut p = first.clone();
+                p.theta[2] = x;
+                let omega = first.omega.matrix.map_with_location(|i, j, v| {
+                    v * [i, j].iter().filter(|k| **k == 1).map(|_| sd / 0.4).product::<f64>()
+                });
+                let names = first.omega.eta_names.clone();
+                p.omega = OmegaMatrix::from_matrix(omega, names, false);
+                parameters(&ModelParameters { mixture: None, ..p }).expect("one class")
+            };
+            // The first place of a lag at record 0.5 leaves 37 sd between .0187 and .0188.
+            let mut points = vec![(0.0186, 1.0), (0.0189, 1.0), (0.02, 1.05), (0.1, 1.05)];
+            points.extend([(0.1, 1.6), (0.4, 2.4), (0.4, 0.8), (0.05, 1.0)]);
+            let mut warm: Option<Vec<Vec<DVector<f64>>>> = None;
+            for (sd, x) in points {
+                let p = at(sd, x);
+                let cold = mixture_ofv(&m, &pop, &p, &o, None).ofv;
+                let eval = mixture_ofv(&m, &pop, &p, &o, warm.as_deref());
+                let gap = eval.ofv - cold;
+                assert!(
+                    gap.abs() < 1e-5,
+                    "{name} {method:?} at {sd}, {x}: {} is not {cold}",
+                    eval.ofv
+                );
+                warm = Some(eval.etas_by_class);
+            }
+        }
+    }
 }

@@ -235,6 +235,8 @@ fn every_published_covariance_matrix_is_written_with_its_estimator() {
         // The profiled outer loop (#1065).
         ("src/estimation/profile.rs", (1, 1)),
         ("src/estimation/saem.rs", (1, 1)),
+        // A result on a density's twin, as the model's and as kept for a re-score (#1716).
+        ("src/estimation/normal_scores.rs", (2, 2)),
         ("src/estimation/trust_region.rs", (1, 1)),
         ("src/estimation/vi/run.rs", (1, 1)),
         // The standalone re-run, which assigns onto a cloned `FitResult`.

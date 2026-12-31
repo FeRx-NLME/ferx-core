@@ -375,8 +375,9 @@ pub(crate) fn to_scores(d: Declared<'_>, asked: &JumpTwin) -> Layout {
     d.thetas.extend(init.into_iter().enumerate().map(|(t, init)| ThetaSpec {
         name: format!("JUMP({t})"),
         init,
-        lower: -1e20,
-        upper: 1e20,
+        // Set per subject and never searched: only wide enough for any value.
+        lower: -1e15,
+        upper: 1e15,
         fixed: false,
     }));
     layout
@@ -860,6 +861,17 @@ impl Switches {
     }
 }
 
+/// Where the outcomes change on a line: its two sides, the first outcome that does, and what it
+/// goes from and to.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    a: f64,
+    b: f64,
+    k: usize,
+    from: i64,
+    to: i64,
+}
+
 /// The stretch of one compared quantity between two of its places.
 #[derive(Debug, Clone, Copy)]
 struct Stretch {
@@ -867,6 +879,24 @@ struct Stretch {
     hi: f64,
     /// Which outcome changes at each end; `None` for an end of the line.
     cuts: [Option<usize>; 2],
+    /// Which stretch it is at any parameters: the changes at its ends. A place that comes into
+    /// the range or leaves it renumbers the stretches, and does not rename them.
+    id: u64,
+}
+
+/// The name of the stretch between the changes `lo` and `hi`: 52 bits, which an `f64` holds.
+fn name_of(lo: Option<&Place>, hi: Option<&Place>, of_its_own: [f64; 2]) -> u64 {
+    let ends = [lo.map(|p| (p.k, p.to)), hi.map(|p| (p.k, p.from))];
+    let parts = ends.into_iter().flat_map(|e| match e {
+        Some((k, outcome)) => [k as u64 + 1, outcome as u64],
+        None => [0, 0],
+    });
+    let parts = parts.chain(of_its_own.map(f64::to_bits));
+    // FNV-1a.
+    let hash = parts.fold(0xcbf2_9ce4_8422_2325_u64, |h, v| {
+        v.to_le_bytes().iter().fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3))
+    });
+    hash >> 12
 }
 
 /// The coordinates of a subject's effects: `b = M·z`, `M = D⁻ᵀL` with `L` the Cholesky factor of
@@ -1254,8 +1284,8 @@ impl JumpClasses {
             // Two switches of one place, or a condition's equality on its way across: a stretch
             // this narrow holds nothing.
             places.dedup_by(|next, last| {
-                let one = next.0 - last.1 < 1e-12 * sd;
-                last.1 = if one { next.1 } else { last.1 };
+                let one = next.a - last.b < 1e-12 * sd;
+                last.b = if one { next.b } else { last.b };
                 one
             });
             Ok(places)
@@ -1268,7 +1298,7 @@ impl JumpClasses {
         // One effect alone has to reach the places of a sum.
         let together: f64 = (0..n).map(|i| omega[(i, i)].sqrt()).sum();
         for (o, m) in self.members().filter(|(_, m)| m.ends.is_some()) {
-            for (a, _, k) in line(&unit(o), together)? {
+            for Place { a, k, .. } in line(&unit(o), together)? {
                 let eta = self.among_all((unit(o) * a).as_slice());
                 let slope = &self.switches.slope(&looks, k, theta, &eta)[theta.len()..];
                 let normal =
@@ -1331,7 +1361,8 @@ impl JumpClasses {
         let l = l.unpack();
         let mut axes = Vec::with_capacity(n);
         for o in 0..n {
-            let whole = Stretch { lo: f64::NEG_INFINITY, hi: f64::INFINITY, cuts: [None; 2] };
+            let whole =
+                Stretch { lo: f64::NEG_INFINITY, hi: f64::INFINITY, cuts: [None; 2], id: 0 };
             if !cut[o] {
                 axes.push(vec![whole]);
                 continue;
@@ -1343,7 +1374,7 @@ impl JumpClasses {
             let e = inverse.column(o).into_owned();
             let places = line(&e, sd)?;
             // A place is one of the sum alone: it stays when the other effects move.
-            for &(a, b, k) in &places {
+            for &Place { a, b, k, .. } in &places {
                 let near = 1e-6 * sd;
                 let moved = (0..n).filter(|&j| j != o).flat_map(|j| {
                     let step = inverse.column(j) * l.row(j).norm();
@@ -1359,12 +1390,26 @@ impl JumpClasses {
                     }
                 }
             }
-            let mut out = vec![whole];
-            for (a, b, k) in places {
-                let last = out.last_mut().expect("the line");
-                let next = Stretch { lo: b, hi: last.hi, cuts: [Some(k), None] };
-                (last.hi, last.cuts[1]) = (a, Some(k));
-                out.push(next);
+            let ends = |i: usize| (i.checked_sub(1).map(|i| &places[i]), places.get(i));
+            let mut out: Vec<Stretch> = (0..=places.len())
+                .map(|i| {
+                    let (lo, hi) = ends(i);
+                    Stretch {
+                        lo: lo.map_or(whole.lo, |p| p.b),
+                        hi: hi.map_or(whole.hi, |p| p.a),
+                        cuts: [lo.map(|p| p.k), hi.map(|p| p.k)],
+                        id: name_of(lo, hi, [0.0; 2]),
+                    }
+                })
+                .collect();
+            // A value that turns passes one place several times: such stretches are known by
+            // where they are, and not again at other parameters.
+            let names: Vec<u64> = out.iter().map(|s| s.id).collect();
+            for (i, s) in out.iter_mut().enumerate() {
+                if names.iter().filter(|n| **n == s.id).count() > 1 {
+                    let (lo, hi) = ends(i);
+                    s.id = name_of(lo, hi, [s.lo, s.hi]);
+                }
             }
             axes.push(out);
         }
@@ -1563,6 +1608,17 @@ impl Coordinates {
         self.axes.iter().map(Vec::len).collect()
     }
 
+    /// The names of the stretches `at`, which hold at other parameters too.
+    pub fn names(&self, at: &[usize]) -> Vec<f64> {
+        self.axes.iter().zip(at).map(|(a, &k)| a[k].id as f64).collect()
+    }
+
+    /// The stretches of those `names`, where they are still there.
+    pub fn named(&self, names: &[f64]) -> Option<Vec<usize>> {
+        let of = |(a, n): (&Vec<Stretch>, &f64)| a.iter().position(|s| s.id as f64 == *n);
+        self.axes.iter().zip(names).map(of).collect()
+    }
+
     /// The stretch of each score that holds the middle of its line.
     pub fn middle(&self) -> Vec<usize> {
         let at = |a: &Vec<Stretch>| a.iter().position(|s| s.hi > 0.0).unwrap_or(0);
@@ -1574,7 +1630,7 @@ impl Coordinates {
 /// the first outcome that does; `tiny` is a width that no place needs beaten.
 fn split(
     at: &dyn Fn(f64) -> Vec<i64>, beyond: &dyn Fn((usize, i64, i64), f64) -> f64, tiny: f64,
-    (a, fa): (f64, &[i64]), (b, fb): (f64, &[i64]), places: &mut Vec<(f64, f64, usize)>,
+    (a, fa): (f64, &[i64]), (b, fb): (f64, &[i64]), places: &mut Vec<Place>,
 ) {
     let Some(k) = fa.iter().zip(fb).position(|(x, y)| x != y) else { return };
     if places.len() > MAX_PLACES {
@@ -1582,7 +1638,7 @@ fn split(
     }
     let tiny = tiny.max(2.0 * f64::EPSILON * a.abs().max(b.abs()));
     if b - a <= tiny {
-        places.push((a, b, k));
+        places.push(Place { a, b, k, from: fa[k], to: fb[k] });
         return;
     }
     // One change by one step: where its value crosses.

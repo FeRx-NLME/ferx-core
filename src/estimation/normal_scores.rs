@@ -110,6 +110,7 @@ pub(crate) fn lift(
         vi,
         impmap_trace,
         covariance_matrix: cov(&result.covariance_matrix),
+        covariance_method: result.covariance_method,
         sir_fallback_proposal: cov(&result.sir_fallback_proposal),
         final_gradient: result.final_gradient.as_ref().map(|g| lift_gradient(&jac, g)),
         packed_estimate: None,
@@ -185,6 +186,7 @@ pub(crate) fn kept(result: &OuterResult) -> OuterResult {
         h_matrices: result.h_matrices.clone(),
         kappas: result.kappas.clone(),
         covariance_matrix: result.covariance_matrix.clone(),
+        covariance_method: result.covariance_method,
         sir_fallback_proposal: result.sir_fallback_proposal.clone(),
         ..OuterResult::from_params(result.params.clone())
     }

@@ -591,7 +591,23 @@ It applies to `method = focei`, `laplace` and its quadrature (`n_agq`), without 
 
 **Several quantities.** Two lags, or a lag and a condition, are taken together: every choice of intervals is summed. A lag with a κ has a quantity per occasion, and the choices multiply; there the sum is taken one occasion at a time from the subject's lowest choice, which is exact where the occasions do not interact. In a `[mixture]` each class sums over its own intervals.
 
-**What is not split.** The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when a jump moves with several random effects other than through one weighted sum of them (`CL * 2 > V` is one, on the log scale), when there are more than 1,000 jumps, and beside nested levels, FREM, `[diffusion]`, a weighted κ, or a `density` on a random effect. A condition on a model state is not seen, nor is one in a model with a `[covariate_nn]`. A parameter that moves a jump and has no random effect on it makes the likelihood a step function of that parameter: `W_JUMP_IN_THETA` names it.
+### What is not split {#jumps-not-split}
+
+The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when
+
+- a jump moves with several random effects other than through one weighted sum of them (`if (ETA_A * ETA_B > 0.02)`; `CL * 2 > V` is such a sum, on the log scale);
+- a condition or a step function of a readout reads a model state (`y = if (central > X) ...`), or one outside `[individual_parameters]`, `[odes]` and `[scaling]` depends on a random effect;
+- a κ moves the jump in a model with nested levels or a weighted κ, or two correlated κs of one occasion each move one;
+- the residual error or a FREM covariate reads the jumping effect itself;
+- a copula of its own family joins the jumping effect to others;
+- the model has a `[covariate_nn]`, whose outputs are not followed;
+- there are more than 1,000 jumps.
+
+A condition on a state or on the clock inside the right-hand side of `[odes]` only bends the prediction, and gives no warning.
+
+Places are searched along each random effect. As a check on that search, every switch is compared with its interval at draws of the random effects, at the start and at the estimates; one that decides otherwise gives the same warning. A window with too little prior probability for these draws (4,096 in all, at least 64 per subject) can still go unseen.
+
+A parameter that moves a jump and has no random effect on it makes the likelihood a step function of that parameter: `W_JUMP_IN_THETA` names it.
 
 ## Optimizer Options
 
