@@ -2602,11 +2602,15 @@ fn run_mcem(
         // on iterations 2+, leaving the iter-1 modes in place for the final EBE
         // pass).
         if run_inner {
-            // Stacked `[η̂, κ̂]` for an IOV subject, so κ is warm-started too.
-            let warm: Vec<DVector<f64>> = eta_hats
-                .iter()
-                .zip(kappa_hats.iter())
-                .map(|(e, kap)| stack_eta_kappa(e, kap))
+            // Stacked `[η̂, κ̂]` for an IOV subject, so κ is warm-started too. A draw above the
+            // mode takes its place: the descent from there ends in a higher mode than the search
+            // found, as where the likelihood jumps in a lag time. The next search still starts
+            // from η = 0 as well and keeps the best.
+            let warm: Vec<DVector<f64>> = (eta_hats.iter().zip(&kappa_hats).zip(&draws))
+                .map(|((e, kap), d)| match &d.higher {
+                    Some(b) => DVector::from_column_slice(b),
+                    None => stack_eta_kappa(e, kap),
+                })
                 .collect();
             prev_etas = Some(warm.clone());
             last_eta_hats = warm;
@@ -7233,6 +7237,42 @@ mod tests {
     fn iov_pop() -> Population {
         crate::read_nonmem_csv(std::path::Path::new("data/warfarin_iov.csv"), None, Some("OCC"))
             .expect("warfarin_iov.csv reads")
+    }
+
+    /// With every parameter fixed the iterations' own objectives are the marginal, 361.80 by two
+    /// quadratures outside ferx. The EBE search leaves three of the six subjects with a lag on
+    /// the wrong side of a record, and iterations that returned to its mode stayed between 401
+    /// and 499 over 12 iterations. The trail is read, not the final marginal: that one has
+    /// pilots of its own.
+    #[test]
+    fn impmap_leaves_a_mode_that_its_draws_beat() {
+        let text: String = include_str!("../../tests/data/bolus_kappa_lag.ferx")
+            .lines()
+            .map(|l| {
+                let kind = ["theta", "omega", "kappa", "sigma"];
+                let fix = kind.iter().any(|k| l.trim_start().starts_with(k));
+                format!("{l}{}\n", if fix { " FIX" } else { "" })
+            })
+            .collect();
+        let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+        let path = std::path::Path::new("tests/data/bolus_kappa_lag.csv");
+        let pop = crate::read_nonmem_csv(path, None, Some("OCC")).expect("loads");
+        let options = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            iov_column: Some("OCC".into()),
+            impmap_iterations: 8,
+            impmap_averaging: 1,
+            impmap_samples: 3000,
+            impmap_auto: false,
+            impmap_seed: Some(12345),
+            ..FitOptions::default()
+        };
+        let run = run_impmap_stage(&model, &pop, &model.default_params, None, &options);
+        let trail = run.expect("runs").mcem_objective_trail.expect("a trail").objectives;
+        println!("{trail:?}");
+        let last = trail.last().expect("iterations") - 361.80;
+        assert!(last.is_finite() && last.abs() < 3.0, "off by {last}: {trail:?}");
     }
 
     /// A draw set carrying only the given stacked second moment (the Ω_iov

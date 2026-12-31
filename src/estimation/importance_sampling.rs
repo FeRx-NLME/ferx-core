@@ -325,45 +325,27 @@ fn eval_defensive_alpha(options: &FitOptions) -> f64 {
     }
 }
 
-/// What a pilot pass keeps of its draws: the ESS fraction, the weighted moments, and the point
-/// of highest posterior density among the draws and the centre they were drawn around.
+/// What a pilot pass keeps of its draws: the ESS fraction, the weighted moments, and the draw
+/// of highest posterior density where that is above the centre's ([`Kept::higher_than`]).
 struct PilotMoments {
     ess_fraction: f64,
     mean: Vec<f64>,
     second_moment: DMatrix<f64>,
-    best: Vec<f64>,
+    higher: Option<Vec<f64>>,
 }
 
 /// One pilot pass: [`subject_is_draws_with`] at unit scale, without the per-draw `Vec`s it
 /// retains for the M-step (the draws are stored flat), so the same draws and weights, and the
-/// same moments bit for bit. A pass with no usable proposal reports ESS 0 and its centre.
+/// same moments bit for bit. A pass with no usable proposal reports ESS 0.
 #[allow(clippy::too_many_arguments)]
 fn subject_pilot_moments(
     obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, mixture: Option<&DefensiveMixture>,
 ) -> PilotMoments {
-    // `−log p(y|b)p(b)` up to a constant, the lowest value seen and where.
-    let nlp = |b: &[f64], nll: f64| {
-        let quad: f64 =
-            (0..d).map(|i| b[i] * (0..d).map(|j| omega_inv[(i, j)] * b[j]).sum::<f64>()).sum();
-        nll + 0.5 * quad
-    };
-    let at_center = nlp(eta_hat.as_slice(), obs_nll(eta_hat.as_slice(), scratch));
-    let best = std::cell::RefCell::new((at_center, eta_hat.as_slice().to_vec()));
-    let watched = |b: &[f64], sc: &mut EventPkParams| {
-        let nll = obs_nll(b, sc);
-        let v = nlp(b, nll);
-        let mut best = best.borrow_mut();
-        if v < best.0 || best.0.is_nan() {
-            best.0 = v;
-            best.1.copy_from_slice(b);
-        }
-        nll
-    };
-    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
-    let log_w = is_log_weights(
-        &watched,
+    let mut kept = Kept::new(k_samples * d);
+    let Some(log_w) = is_log_weights(
+        obs_nll,
         eta_hat,
         h,
         omega_inv,
@@ -376,21 +358,20 @@ fn subject_pilot_moments(
         1.0,
         false,
         mixture,
-        Some(&mut flat),
-    );
-    let best = best.into_inner().1;
-    let Some(log_w) = log_w else {
+        Some(&mut kept),
+    ) else {
         return PilotMoments {
             ess_fraction: 0.0,
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
-            best,
+            higher: None,
         };
     };
     let (_, weights) = logsumexp_with_normalised(&log_w);
     let ess_fraction = ess_from_weights(&weights) / (k_samples as f64);
-    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
-    PilotMoments { ess_fraction, mean, second_moment, best }
+    let (mean, second_moment) = weighted_moments(&weights, &kept.flat, d);
+    let higher = kept.higher_than(eta_hat.as_slice(), obs_nll, omega_inv, scratch);
+    PilotMoments { ess_fraction, mean, second_moment, higher }
 }
 
 /// The proposal centre and precision a pilot's weighted moments give, or `None`
@@ -457,7 +438,11 @@ fn adapt_proposal(
         );
         match proposal_from_moments(&draws, k_samples) {
             Some((m, p)) => (center, h) = (m, p),
-            None => center = DVector::from_vec(draws.best),
+            None => {
+                if let Some(b) = draws.higher {
+                    center = DVector::from_vec(b);
+                }
+            }
         }
     }
     (center, h)
@@ -1331,6 +1316,9 @@ pub(crate) struct SubjectDraws {
     /// Weighted second moment `Σₖ w̃ᵢₖ ηᵢₖ ηᵢₖᵀ` (d×d) — the per-subject Ω
     /// sufficient statistic.
     pub second_moment: DMatrix<f64>,
+    /// The draw of highest posterior density where that is above the proposal centre's: the
+    /// centre was not the highest mode, and IMPMAP's next search starts here.
+    pub higher: Option<Vec<f64>>,
 }
 
 impl SubjectDraws {
@@ -1347,6 +1335,7 @@ impl SubjectDraws {
             weights: Vec::new(),
             mean: vec![0.0; n_eta],
             second_moment: DMatrix::zeros(n_eta, n_eta),
+            higher: None,
         }
     }
 }
@@ -1685,7 +1674,8 @@ pub(crate) fn subject_is_draws_frem_rb(
         }
     }
 
-    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment })
+    let higher = None;
+    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, higher })
 }
 
 /// Draw `K` importance samples for one subject from a proposal centered at the
@@ -1746,6 +1736,33 @@ pub(crate) fn subject_is_draws(
 /// `[η, κ₁..κ_K]` of an IOV subject (the IMP/IMPMAP E-step, #2301).
 pub(crate) type SampleObsNll<'a> = dyn Fn(&[f64], &mut EventPkParams) -> f64 + 'a;
 
+/// The draws of [`is_log_weights`], stored flat, and the one of highest posterior density.
+struct Kept {
+    flat: Vec<f64>,
+    /// `log p(y|b)p(b)` up to the prior's constant, and the draw's place.
+    highest: (f64, usize),
+}
+
+impl Kept {
+    fn new(capacity: usize) -> Self {
+        Kept { flat: Vec::with_capacity(capacity), highest: (f64::NEG_INFINITY, 0) }
+    }
+
+    /// The highest draw where its posterior density is above that of the `center` it was drawn
+    /// around.
+    fn higher_than(
+        &self, center: &[f64], obs_nll: &SampleObsNll<'_>, omega_inv: &DMatrix<f64>,
+        scratch: &mut EventPkParams,
+    ) -> Option<Vec<f64>> {
+        let (d, (highest, at)) = (center.len(), self.highest);
+        let c = DVector::from_row_slice(center);
+        let own = -obs_nll(center, scratch) - 0.5 * c.dot(&(omega_inv * &c));
+        // A centre without a finite density is below any draw with one.
+        let above = highest.is_finite() && !(own >= highest);
+        above.then(|| self.flat[at * d..(at + 1) * d].to_vec())
+    }
+}
+
 /// Draw `K` importance samples for one subject and return their log importance
 /// weights `log p(y|b) + log p(b) − log q(b)`, in draw order. The one sampler
 /// behind both the MCEM E-step ([`subject_is_draws_with`]) and the
@@ -1760,7 +1777,7 @@ fn is_log_weights(
     obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
-    mut keep: Option<&mut Vec<f64>>,
+    mut keep: Option<&mut Kept>,
 ) -> Option<Vec<f64>> {
     let mut rng = StdRng::seed_from_u64(seed);
 
@@ -1851,8 +1868,12 @@ fn is_log_weights(
         };
 
         log_w.push(log_p_y + log_p_eta - log_q);
-        if let Some(etas) = keep.as_deref_mut() {
-            etas.extend_from_slice(&eta_sample);
+        if let Some(kept) = keep.as_deref_mut() {
+            kept.flat.extend_from_slice(&eta_sample);
+            let density = log_p_y - 0.5 * quad_form;
+            if density > kept.highest.0 {
+                kept.highest = (density, sample_idx);
+            }
         }
     }
 
@@ -1870,7 +1891,7 @@ pub(crate) fn subject_is_draws_with(
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
 ) -> SubjectDraws {
-    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
+    let mut kept = Kept::new(k_samples * d);
     let Some(log_w) = is_log_weights(
         obs_nll,
         eta_hat,
@@ -1885,7 +1906,7 @@ pub(crate) fn subject_is_draws_with(
         iscale,
         use_sobol,
         mixture,
-        Some(&mut flat),
+        Some(&mut kept),
     ) else {
         return SubjectDraws {
             log_marginal: 0.0,
@@ -1894,6 +1915,7 @@ pub(crate) fn subject_is_draws_with(
             weights: Vec::new(),
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
+            higher: None,
         };
     };
 
@@ -1901,10 +1923,11 @@ pub(crate) fn subject_is_draws_with(
     let log_marginal = lse - (k_samples as f64).pln();
     let ess = ess_from_weights(&weights);
     let ess_fraction = ess / (k_samples as f64);
-    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
-    let etas: Vec<Vec<f64>> = flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
+    let (mean, second_moment) = weighted_moments(&weights, &kept.flat, d);
+    let etas: Vec<Vec<f64>> = kept.flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
 
-    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment }
+    let higher = kept.higher_than(eta_hat.as_slice(), obs_nll, omega_inv, scratch);
+    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, higher }
 }
 
 /// Weighted first and second moments `Σₖ w̃ₖ ηₖ` and `Σₖ w̃ₖ ηₖ ηₖᵀ` of draws stored flat,
@@ -4715,7 +4738,7 @@ mod tests {
                 ess_fraction: d.ess_fraction,
                 mean: d.mean,
                 second_moment: d.second_moment,
-                best: Vec::new(),
+                higher: None,
             };
             (center, h) = proposal_from_moments(&moments, k).expect("usable moments");
         }
@@ -4752,7 +4775,7 @@ mod tests {
             ess_fraction,
             mean: vec![mean],
             second_moment: scalar(second_moment),
-            best: vec![mean],
+            higher: None,
         }
     }
 

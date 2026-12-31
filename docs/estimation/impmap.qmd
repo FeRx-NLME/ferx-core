@@ -280,6 +280,12 @@ start's mode is kept on ties. The extra cost is one inner solve per subject per
 iteration. FOCEI does a similar cold-versus-warm check at its final estimates
 (#833).
 
+A mode that both starts miss can still be found by the iteration's own draws. Where one of
+them has a higher posterior density than the mode, the next iteration's search starts from that
+draw in place of the mode. This happens for example on a bolus with a lag time that carries a
+random effect, where the likelihood jumps. A subject whose draws never beat its mode is not
+affected.
+
 ## Multi-start MAP (`impmap_mceta`)
 
 In high-dimensional models (e.g. FREM with many covariates, ≥ 5 ETAs) the
