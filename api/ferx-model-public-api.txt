@@ -1201,6 +1201,7 @@ impl<const N: usize> ferx_model::sens::dual2::Dual2<N>
 pub fn ferx_model::sens::dual2::Dual2<N>::abs(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::acos(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::constant(value: f64) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::by_gradient<F: ferx_model::sens::num::ByGradient>(_f: &F, _x: &[Self]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::cos(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::exp(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::inv_logit(self) -> Self
@@ -1208,6 +1209,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::jet_max_abs(self) -> f64
 pub fn ferx_model::sens::dual2::Dual2<N>::jets_finite(self) -> bool
 pub fn ferx_model::sens::dual2::Dual2<N>::lift2(self, v: f64, d1: f64, d2: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> (Self, Self)
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::powd(self, e: Self) -> Self
@@ -1251,6 +1253,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::br_cmp_c(self, cc: ferx_model::sens::n
 pub fn ferx_model::sens::dual2::Dual2<N>::br_floor_div(self, step: f64) -> f64
 pub fn ferx_model::sens::dual2::Dual2<N>::br_is_nan(self) -> bool
 pub fn ferx_model::sens::dual2::Dual2<N>::br_shift_cmp(self, base: f64, cc: ferx_model::sens::num::BranchCmp, c: f64) -> bool
+pub fn ferx_model::sens::dual2::Dual2<N>::by_gradient<F: ferx_model::sens::num::ByGradient>(_f: &F, _x: &[Self]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::cos(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::exp(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::exprel(self, orders: usize) -> Self
@@ -1268,6 +1271,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift2(self, v: f64, d1: f64, d2: f64) 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> (Self, Self)
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
@@ -1314,6 +1318,9 @@ pub ferx_model::sens::num::JetFn::NormInvCdf
 pub ferx_model::sens::num::JetFn::Pnorm
 pub ferx_model::sens::num::JetFn::Softplus
 pub ferx_model::sens::num::JetFn::Tanh
+pub trait ferx_model::sens::num::ByGradient
+pub fn ferx_model::sens::num::ByGradient::gradient<T: ferx_model::sens::num::PkNum>(&self, x: &[T], value: T) -> alloc::vec::Vec<T>
+pub fn ferx_model::sens::num::ByGradient::value(&self, x: &[f64]) -> f64
 pub trait ferx_model::sens::num::NonRecording: ferx_model::sens::num::PkNum
 pub fn ferx_model::sens::num::NonRecording::val(self) -> f64
 impl ferx_model::sens::num::NonRecording for f64
@@ -1334,6 +1341,7 @@ pub fn ferx_model::sens::num::PkNum::br_cmp_c(self, cc: ferx_model::sens::num::B
 pub fn ferx_model::sens::num::PkNum::br_floor_div(self, step: f64) -> f64
 pub fn ferx_model::sens::num::PkNum::br_is_nan(self) -> bool
 pub fn ferx_model::sens::num::PkNum::br_shift_cmp(self, base: f64, cc: ferx_model::sens::num::BranchCmp, c: f64) -> bool
+pub fn ferx_model::sens::num::PkNum::by_gradient<F: ferx_model::sens::num::ByGradient>(_f: &F, _x: &[Self]) -> Self
 pub fn ferx_model::sens::num::PkNum::cos(self) -> Self
 pub fn ferx_model::sens::num::PkNum::exp(self) -> Self
 pub fn ferx_model::sens::num::PkNum::exprel(self, orders: usize) -> Self
@@ -1351,6 +1359,7 @@ pub fn ferx_model::sens::num::PkNum::lift2(self, v: f64, d1: f64, d2: f64) -> Se
 pub fn ferx_model::sens::num::PkNum::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::num::PkNum::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::num::PkNum::ln(self) -> Self
+pub fn ferx_model::sens::num::PkNum::ln_cdf(self) -> (Self, Self)
 pub fn ferx_model::sens::num::PkNum::ln_gamma(self) -> Self
 pub fn ferx_model::sens::num::PkNum::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::num::PkNum::logit(self) -> Self
@@ -1377,6 +1386,7 @@ pub fn f64::br_cmp_c(self, cc: ferx_model::sens::num::BranchCmp, c: f64) -> bool
 pub fn f64::br_floor_div(self, step: f64) -> f64
 pub fn f64::br_is_nan(self) -> bool
 pub fn f64::br_shift_cmp(self, base: f64, cc: ferx_model::sens::num::BranchCmp, c: f64) -> bool
+pub fn f64::by_gradient<F: ferx_model::sens::num::ByGradient>(f: &F, x: &[f64]) -> f64
 pub fn f64::cos(self) -> Self
 pub fn f64::exp(self) -> Self
 pub fn f64::exprel(self, _orders: usize) -> Self
@@ -1394,6 +1404,7 @@ pub fn f64::lift2(self, v: f64, _d1: f64, _d2: f64) -> Self
 pub fn f64::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn f64::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn f64::ln(self) -> Self
+pub fn f64::ln_cdf(self) -> (f64, f64)
 pub fn f64::ln_gamma(self) -> Self
 pub fn f64::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn f64::logit(self) -> Self
@@ -1420,6 +1431,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::br_cmp_c(self, cc: ferx_model::sens::n
 pub fn ferx_model::sens::dual2::Dual2<N>::br_floor_div(self, step: f64) -> f64
 pub fn ferx_model::sens::dual2::Dual2<N>::br_is_nan(self) -> bool
 pub fn ferx_model::sens::dual2::Dual2<N>::br_shift_cmp(self, base: f64, cc: ferx_model::sens::num::BranchCmp, c: f64) -> bool
+pub fn ferx_model::sens::dual2::Dual2<N>::by_gradient<F: ferx_model::sens::num::ByGradient>(_f: &F, _x: &[Self]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::cos(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::exp(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::exprel(self, orders: usize) -> Self
@@ -1437,6 +1449,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift2(self, v: f64, d1: f64, d2: f64) 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> (Self, Self)
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
