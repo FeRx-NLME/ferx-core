@@ -169,3 +169,49 @@ fn postfit_ipred_and_iwres_of_an_ode_frem_row() {
         }
     }
 }
+
+/// Under `log(DV)` the PK rows are logged and the covariate rows are not: their prediction
+/// is `θ + η` on the covariate's scale. With the row logged, `η_WT` follows it and the
+/// row's IPRED is `ln 70`, not 70.
+#[test]
+fn log_dv_leaves_frem_covariate_rows_on_their_own_scale() {
+    let src = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  theta TV_WT(70.0) FIX
+  omega ETA_V ~ 0.09
+  omega ETA_WT ~ 100.0
+  sigma S ~ 0.04
+  sigma EPSCOV ~ 0.0001 FIX
+[individual_parameters]
+  CL = TVCL
+  V  = TVV * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  log(DV) ~ additive(S)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  frem_predictions = TV_WT/ETA_WT:100
+  frem_sigma = EPSCOV
+"#;
+    let parsed = crate::parser::model_parser::parse_full_model(src).expect("parse");
+    let mut s = subject(false);
+    s.observations = vec![70.0, 1.6, 1.2, 70.0, 0.3];
+    let population = Population {
+        subjects: vec![s],
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let init = &parsed.model.default_params;
+    let fitted = fit(&parsed.model, &population, init, &parsed.fit_options).expect("fit");
+    assert!(fitted.ofv.is_finite() && fitted.ofv.abs() < 1e3, "{}", fitted.ofv);
+    assert_eq!(fitted.subjects[0].ipred[0], fitted.subjects[0].ipred[3]);
+    assert!((fitted.subjects[0].ipred[0] - 70.0).abs() < 0.1);
+}
