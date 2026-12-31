@@ -182,7 +182,7 @@ fn jet_shim(f: crate::sens::num::JetFn, k: u8) -> NativeUnary {
             }
         };
     }
-    entries!(f.index(), k, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
+    entries!(f.index(), k, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
 }
 
 #[cfg(test)]

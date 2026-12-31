@@ -2582,6 +2582,10 @@ fn fit_inner(
                 None
             });
         jumps_split = split.is_some();
+        if matches!(method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
+            let step = jump_classes::step_warning(run_model, population, run_params);
+            accumulated_warnings.extend(step.filter(|w| !accumulated_warnings.contains(w)));
+        }
         let run_params = split.as_ref().unwrap_or(run_params);
         // A density with a kink or an edge (#2669 review, finding 1): the covariance step
         // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
@@ -2630,7 +2634,7 @@ fn fit_inner(
                 crate::estimation::outer_optimizer::joint_warm_starts(&r.eta_hats, &r.kappas)
             });
             use crate::estimation::outer_optimizer::OuterResult;
-            let mut evaluated = if run_model.mixture.is_some() {
+            let mut evaluated = if run_params.mixture.is_some() {
                 // The class-marginal, as a Laplace stage that takes no step reports it.
                 let at_start = FitOptions { outer_maxiter: 0, ..stage_opts.clone() };
                 optimize_population(run_model, population, run_params, &at_start)
@@ -3562,6 +3566,8 @@ fn fit_inner(
     // does from the stored fit and the fallback below does, so an IOV draw does not restart
     // κ at 0 (#2261).
     let (scored_model, scored) = normal_scores::scored(model, twin_run.as_ref(), &result);
+    let split = jumps_split.then(|| jump_classes::parameters(&scored.params));
+    let scored_params = split.as_ref().unwrap_or(&scored.params);
     let sir_warm =
         crate::estimation::outer_optimizer::joint_warm_starts(&scored.eta_hats, &scored.kappas);
     let keep_draws = sir_opts.sir_keep_samples;
@@ -3579,7 +3585,7 @@ fn fit_inner(
             match crate::estimation::sir::run_sir_core(
                 scored_model,
                 population,
-                &scored.params,
+                scored_params,
                 &sir_warm,
                 cov,
                 result.ofv,
@@ -3618,7 +3624,7 @@ fn fit_inner(
         scored.sir_fallback_proposal.as_ref(),
         scored_model,
         population,
-        &scored.params,
+        scored_params,
         &scored.eta_hats,
         &scored.kappas,
         result.ofv,
@@ -3924,7 +3930,7 @@ fn fit_inner(
         use crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans;
         // The owner's options are recorded by every stage this check can re-score; an
         // `imp_eval_only` owner records none and is out of scope anyway.
-        let stage = objective_stage_opts.filter(|o| otc::method_in_scope(o.method));
+        let stage = objective_stage_opts.filter(|o| otc::method_in_scope(o.method) && !jumps_split);
         if let (Some(stage), None) = (stage, &result.mixture_posteriors) {
             // The check re-records every subject at a tighter solver override, which a plan
             // carries (`Plan::ode_override`): it starts from no plans of the phases before it

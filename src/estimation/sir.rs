@@ -962,7 +962,7 @@ fn run_sir_in_box(
                  fitted_params_from_result or pass the fit's own parameters.",
             ))
         }
-        (false, true) => {
+        (false, true) if !crate::estimation::jump_classes::active(params) => {
             return Err(crate::entry_refusals::param_shape(
                 "run_sir_core: the parameters carry per-class Ω/Σ \
                  (ModelParameters::mixture) but the model declares no [mixture].",
@@ -1452,7 +1452,7 @@ pub(crate) fn sir_draw_ofv(
     eta_params: &ModelParameters, eta_hats: &[DVector<f64>],
     class_etas: Option<&[Vec<DVector<f64>>]>, options: &FitOptions,
 ) -> Option<f64> {
-    if model.mixture.is_some() {
+    if params.mixture.is_some() {
         use crate::estimation::mixture::mixture_ofv;
         let warm = class_etas.filter(|_| !same_point(params, eta_params));
         let mut eval = mixture_ofv(model, population, params, options, warm);
@@ -1503,7 +1503,7 @@ pub(crate) struct DrawEbes {
 pub(crate) fn sir_class_etas(
     model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
 ) -> Option<Vec<Vec<DVector<f64>>>> {
-    model.mixture.as_ref()?;
+    params.mixture.as_ref()?;
     Some(
         crate::estimation::mixture::mixture_ofv(model, population, params, options, None)
             .etas_by_class,

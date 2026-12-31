@@ -15,7 +15,7 @@ pub struct JumpSources {
     conditions: Vec<bool>,
     lags: Vec<bool>,
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
-    clock: bool,
+    pub(crate) clock: bool,
 }
 
 /// Where the likelihood can jump in the operand that follows. `min`, `max` and `abs` only bend.

@@ -201,6 +201,9 @@ pub enum JetFn {
     LnBesselK1,
     /// `Φ⁻¹(p)`, the standard normal quantile (a Gaussian copula's scores, #1716).
     NormInvCdf,
+    /// `Φ⁻¹(eˣ)`: the quantile at a log-probability, whose derivatives stay in range where those
+    /// of `Φ⁻¹` overflow (an effect cut to an interval, `stats::jump_classes`).
+    LogNormInvCdf,
 }
 
 impl JetFn {
@@ -238,6 +241,7 @@ impl JetFn {
             JetFn::Lnrel => crate::stats::special::lnrel_jet(x),
             JetFn::LnBesselK1 => crate::stats::special::ln_bessel_k1_jet(x),
             JetFn::NormInvCdf => crate::stats::special::norm_inv_cdf_jet(x),
+            JetFn::LogNormInvCdf => crate::stats::special::log_norm_inv_cdf_jet(x),
         }
     }
     /// Exhaustive on purpose: a new function does not compile until it has an index and a
@@ -259,10 +263,11 @@ impl JetFn {
             JetFn::Lnrel => 12,
             JetFn::LnBesselK1 => 13,
             JetFn::NormInvCdf => 14,
+            JetFn::LogNormInvCdf => 15,
         }
     }
     /// Every function, in index order (see the test pinning it to [`Self::index`]).
-    pub(crate) const ALL: [JetFn; 15] = [
+    pub(crate) const ALL: [JetFn; 16] = [
         JetFn::NegLogNormCdf,
         JetFn::Softplus,
         JetFn::Pnorm,
@@ -278,6 +283,7 @@ impl JetFn {
         JetFn::Lnrel,
         JetFn::LnBesselK1,
         JetFn::NormInvCdf,
+        JetFn::LogNormInvCdf,
     ];
     /// The function of [`Self::index`] `i`.
     pub(crate) const fn from_index(i: u8) -> JetFn {

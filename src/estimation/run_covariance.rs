@@ -26,11 +26,11 @@ use ferx_model::internal::*;
 
 use crate::api::{cov_diagnostics, extract_standard_errors, resolve_covariance_status};
 use crate::estimation::covariance::{run_covariance_step_inner, CovStepOutcome};
-use crate::estimation::normal_scores;
 use crate::estimation::parameterization::{compute_mu_k, pack_params, unpack_params};
 use crate::estimation::uncertainty_samples::{
     fit_packed_estimate, fitted_params_from_result, PackedEstimate,
 };
+use crate::estimation::{jump_classes, normal_scores};
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
 
@@ -298,6 +298,9 @@ fn run_covariance_resolved(
         (Some(s), Some((at, modes))) => (&s.model, at, pack_params(at), modes),
         _ => (model_ref, &params, x_hat, fit),
     };
+    let split = jump_classes::of_stage(step_model, pop_ref, step_params, options.method);
+    let split = split.ok().flatten();
+    let step_params = split.as_ref().unwrap_or(step_params);
     let (eta_hats, h_matrices, kappas) =
         reported_ebe_inputs(modes, step_model, pop_ref, step_params, options);
 

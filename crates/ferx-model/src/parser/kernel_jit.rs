@@ -2742,6 +2742,11 @@ pub fn register_held<'a>(
     if let Some(twin) = model.absorption_ode_equivalent.as_ref().map(|t| t.built()) {
         add.push((twin as *const _ as usize, [solver_desc(twin), held]));
     }
+    if let Some(Some(Ok(classes))) = model.jumps.as_ref().map(|j| &j.classes) {
+        // Its θs are not the model's: it holds none.
+        let twin = &classes.twin;
+        add.push((twin as *const _ as usize, [solver_desc(twin), Desc::of(|_| ())]));
+    }
     add.extend(
         subjects.iter().map(|s| (s as *const _ as usize, [subject_desc(s), observed_desc(s)])),
     );

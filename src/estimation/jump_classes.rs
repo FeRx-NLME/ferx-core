@@ -31,7 +31,7 @@ pub(crate) fn active(params: &ModelParameters) -> bool {
 }
 
 fn classes(model: &CompiledModel) -> Option<&JumpClasses> {
-    model.jump_classes.as_ref()?.as_ref().ok().map(|c| &**c)
+    model.jumps.as_ref()?.classes.as_ref()?.as_ref().ok()
 }
 
 /// The parameters a stage of `method` runs at where a random effect moves a jump of some
@@ -42,13 +42,20 @@ pub(crate) fn of_stage(
     method: EstimationMethod,
 ) -> Result<Option<ModelParameters>, String> {
     let serves = matches!(method, EstimationMethod::FoceI | EstimationMethod::Laplace);
-    let mut jumping = population.subjects.iter().filter(|s| model.jump_axes(s).contains(&true));
-    let Some(twin) = model.jump_classes.as_ref().filter(|_| serves) else { return Ok(None) };
-    let Some(first) = jumping.next() else { return Ok(None) };
-    let jumps = twin.as_ref().map_err(String::clone)?;
-    for s in std::iter::once(first).chain(jumping) {
-        jumps.coordinates(model, s, params)?;
+    let Some(jumps) = model.jumps.as_ref().filter(|_| serves) else { return Ok(None) };
+    let Some(classes) = &jumps.classes else { return Ok(None) };
+    if !population.subjects.iter().any(|s| jumps.switches.concern(model, s)) {
+        return Ok(None);
     }
+    let classes = classes.as_ref().map_err(String::clone)?;
+    for s in &population.subjects {
+        classes.coordinates(model, s, params)?;
+    }
+    Ok(Some(parameters(params)))
+}
+
+/// `params` asking for the sum over intervals ([`active`]).
+pub(crate) fn parameters(params: &ModelParameters) -> ModelParameters {
     let mixture = MixtureParams {
         omega: vec![params.omega.clone()],
         sigma: vec![params.sigma.clone()],
@@ -57,7 +64,29 @@ pub(crate) fn of_stage(
         sigma_override_addr: Vec::new(),
         sigma_override_fixed: Vec::new(),
     };
-    Ok(Some(ModelParameters { mixture: Some(mixture), ..params.clone() }))
+    ModelParameters { mixture: Some(mixture), ..params.clone() }
+}
+
+/// The warning for a population θ that moves a jump which no random effect moves.
+pub(crate) fn step_warning(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Option<String> {
+    let switches = &model.jumps.as_ref()?.switches;
+    let steps = |s: &Subject| switches.steps_in_theta(model, s, params);
+    let mut moved: Vec<usize> = population.subjects.iter().flat_map(steps).collect();
+    moved.sort_unstable();
+    moved.dedup();
+    let names: Vec<&str> = moved.iter().map(|&k| &params.theta_names[k][..]).collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "W_JUMP_IN_THETA: the likelihood is a step function of {} where a lag time or a \
+             condition that reads it carries no random effect: it jumps where the arrival of a \
+             dose passes a record, or the condition changes, and is flat or smooth between. A \
+             gradient does not see the jumps and a standard error does not count them. Compare \
+             fits from several starts, or put a random effect on it.",
+            names.join(", ")
+        )
+    })
 }
 
 /// The warning of a FOCEI or Laplace stage that leaves a jump in the likelihood.

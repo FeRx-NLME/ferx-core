@@ -27,37 +27,42 @@ use crate::sens::jet::DualT;
 use crate::sens::num::{vm::VmNum, BranchCmp as B, JetFn, PkNum};
 use crate::stats::eta_density::{DensityKind, EtaDensity};
 use crate::stats::normal_scores::coords;
-use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, RateMode, Subject};
+use crate::types::{
+    CompiledModel, DoseEvent, ModelParameters, OmegaMatrix, PkModel, RateMode, Subject,
+};
 use nalgebra::{DMatrix, DVector};
 use std::collections::HashMap;
 
 /// `Φ(±37)` is the last tail an `f64` holds: a score there is at infinity.
 const REACH: f64 = 37.0;
 
+/// Where a condition's places are looked for, in sd: beyond lies a prior mass of 1e-12.
+const LOOK: f64 = 7.0;
+
+/// The places of one compared quantity past which a likelihood is not split: each is a mode
+/// search per evaluation.
+const MAX_PLACES: usize = 1000;
+
 /// Why a likelihood is not summed over intervals: the places are not planes.
 const SEVERAL: &str = "a jump moves with several random effects, and not with one sum of them";
 
-/// `(A, B)` with the farther end below: `Φ` at both is then small, and their difference exact.
-fn reflected<T: PkNum>(a: T, b: T) -> (T, T, f64) {
-    if (a + b).br_cmp_c(B::Gt, 0.0) {
-        (-b, -a, -1.0)
-    } else {
-        (a, b, 1.0)
-    }
+/// `ln Φ(z)`.
+fn ln_phi<T: PkNum>(z: T) -> T {
+    z.jet_unary(JetFn::LogNormCdf)
 }
 
-fn phi<T: PkNum>(z: T) -> T {
-    z.jet_unary(JetFn::Pnorm)
-}
-
-/// `ln(Φ(B) − Φ(A))`.
+/// `ln(Φ(B) − Φ(A))`, from the tail both lie in or the nearer one.
 pub(crate) fn ln_mass<T: PkNum>(a: T, b: T) -> T {
-    let (a, b, _) = reflected(a, b);
-    (phi(b) - phi(a)).ln()
+    let (a, b) = if (a + b).br_cmp_c(B::Gt, 0.0) { (-b, -a) } else { (a, b) };
+    let ratio = (ln_phi(a) - ln_phi(b)).exp();
+    ln_phi(b) + (-ratio).jet_unary(JetFn::Ln1p)
 }
 
 /// `args = [x, A, B]`: the score in `(A, B)` at the standard normal `x`; `x` itself on the line.
-/// A fourth argument shifts both ends ([`ends`]).
+/// A fourth argument shifts both ends ([`shifted`]).
+///
+/// `Φ(z) = Φ(B)·(Φ(x) + Φ(−x)·Φ(A)/Φ(B))`, and `Φ(−z)` likewise; the score is read off the
+/// smaller of the two, in logs, so that a far or a narrow interval keeps its digits.
 pub(crate) fn interval_score<T: PkNum>(args: &[T]) -> T {
     let (x, mut a, mut b) = (args[0], args[1], args[2]);
     if let Some(&shift) = args.get(3) {
@@ -66,13 +71,15 @@ pub(crate) fn interval_score<T: PkNum>(args: &[T]) -> T {
     if a.br_cmp_c(B::Le, -REACH) && b.br_cmp_c(B::Ge, REACH) {
         return x;
     }
-    let (a, b, sign) = reflected(a, b);
-    let (x, sign) = (x * T::from_f64(sign), T::from_f64(sign));
-    let mass = phi(b) - phi(a);
-    let (p, q) = (phi(a) + mass * phi(x), phi(-b) + mass * phi(-x));
+    let phi = |z: T| z.jet_unary(JetFn::Pnorm);
+    let ln_share = |x: T, near: T, far: T| {
+        let near = ln_phi(near);
+        near + (phi(x) + phi(-x) * (ln_phi(far) - near).exp()).ln()
+    };
+    let (p, q) = (ln_share(x, b, a), ln_share(-x, -a, -b));
     let one = T::from_f64(1.0);
     let side = T::select_if(B::Le, p, q, one, -one);
-    sign * side * T::select_if(B::Le, p, q, p, q).jet_unary(JetFn::NormInvCdf)
+    side * T::select_if(B::Le, p, q, p, q).jet_unary(JetFn::LogNormInvCdf)
 }
 
 /// The interval of axis `o` once the scores `z` before it are known. `p` holds, per axis, its
@@ -318,6 +325,113 @@ impl Switches {
             |(i, &(_, integer)): (usize, &(String, bool))| Switch { slot: n_params + i, integer };
         Switches { program, switches: found.iter().enumerate().map(slot).collect() }
     }
+
+    /// The program's values of `look`.
+    fn values<T: VmNum>(&self, look: &Look<'_>, theta: &[T], eta: &[T]) -> Vec<T> {
+        let _time = ModelTimeGuard::enter_if(self.program.reads_time_builtin(), look.time);
+        self.program.eval_var_slots_g(theta, eta, look.covariates, &look.slots)
+    }
+
+    /// The gradient in `[θ, η]` of the value behind outcome `k`.
+    fn slope(&self, looks: &[Look<'_>], k: usize, theta: &[f64], eta: &[f64]) -> Vec<f64> {
+        let mut at = k;
+        let look = looks.iter().find(|l| {
+            let here = at < l.slots.len();
+            at -= if here { 0 } else { l.slots.len() };
+            here
+        });
+        let look = look.expect("an outcome belongs to a look");
+        let x: Vec<f64> = theta.iter().chain(eta).copied().collect();
+        let of = |p: usize| {
+            let g = |i: usize| [f64::from(u8::from(i == p))];
+            let x: Vec<_> = x.iter().enumerate().map(|(i, &v)| DualT { v, g: g(i) }).collect();
+            self.values::<DualT<1, f64>>(look, &x[..theta.len()], &x[theta.len()..])[at].g[0]
+        };
+        (0..x.len()).map(of).collect()
+    }
+
+    /// The outcome of every switch at the effects `eta`, `near` for those that an effect can
+    /// throw any number of times.
+    fn outcomes(
+        &self, looks: &[Look<'_>], subject: &Subject, theta: &[f64], eta: &[f64], near: &[f64],
+    ) -> Vec<i64> {
+        let outcome = |v: f64, d: Decides| match d {
+            Decides::Sign => v.partial_cmp(&0.0).map_or(2, |o| o as i64),
+            Decides::Integer => v.floor() as i64,
+            Decides::Arrival(at) => {
+                subject.obs_times.iter().filter(|&&t| at + v <= t).count() as i64
+            }
+        };
+        let of = |l: &Look<'_>| {
+            let far = self.values(l, theta, eta);
+            let near = if near == eta { far.clone() } else { self.values(l, theta, near) };
+            let at = |(k, &d): (usize, &Decides)| match d {
+                Decides::Arrival(_) => outcome(far[k], d),
+                _ => outcome(near[k], d),
+            };
+            l.decides.iter().enumerate().map(at).collect::<Vec<_>>()
+        };
+        looks.iter().flat_map(of).collect()
+    }
+
+    /// The free θs that move a jump of `subject`'s likelihood which no random effect moves: it
+    /// is a step function of them.
+    pub fn steps_in_theta(
+        &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters,
+    ) -> Vec<usize> {
+        let looks = self.looks(model, subject);
+        let n = params.theta.len();
+        let eta = vec![0.0; self.program.n_eta_axis()];
+        let mut out = Vec::new();
+        for k in 0..looks.iter().map(|l| l.slots.len()).sum() {
+            let slope = self.slope(&looks, k, &params.theta, &eta);
+            if slope[n..].iter().all(|v| *v == 0.0) {
+                out.extend((0..n).filter(|&k| slope[k] != 0.0 && !params.theta_fixed[k]));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether some switch or arrival can make `subject`'s likelihood jump.
+    pub fn concern(&self, model: &CompiledModel, subject: &Subject) -> bool {
+        self.looks(model, subject).iter().any(|l| !l.slots.is_empty())
+    }
+
+    /// The runs of the switches' program that decide `subject`'s branches.
+    fn looks<'a>(&self, model: &CompiledModel, subject: &'a Subject) -> Vec<Look<'a>> {
+        let timed = self.program.reads_time_builtin();
+        let look = |covariates, time| Look {
+            covariates,
+            time,
+            slots: self.switches.iter().map(|s| s.slot).collect(),
+            decides: (self.switches.iter())
+                .map(|s| if s.integer { Decides::Integer } else { Decides::Sign })
+                .collect(),
+        };
+        let varies = timed || subject.has_tv_covariates();
+        let mut looks = vec![look(&subject.covariates, 0.0)];
+        if varies {
+            let n = subject.obs_times.len();
+            looks = (0..n).map(|j| look(subject.obs_cov(j), subject.param_time_obs(j))).collect();
+        }
+        let vars = model.indiv_param_partials.indiv_param_program.as_ref();
+        let vars = vars.map_or(&[][..], |p| p.pk_var_slots());
+        let map = model.active_dose_attr_map();
+        for (j, d) in subject.doses.iter().enumerate() {
+            if varies {
+                looks.push(look(subject.dose_cov(j), subject.param_time_at(d.time)));
+            }
+            let lag = map.lag_slot_for_dose(d).filter(|_| arrival_jumps(model, d));
+            if let Some(var) = lag.and_then(|s| vars.iter().find(|v| v.0 == s)) {
+                let own = looks.last_mut().expect("a subject has a look");
+                own.slots.push(var.1);
+                own.decides.push(Decides::Arrival(d.time));
+            }
+        }
+        looks
+    }
 }
 
 /// The stretch of one compared quantity between two of its places.
@@ -362,12 +476,45 @@ enum Decides {
     Arrival(f64),
 }
 
+/// Whether the prediction jumps when a bolus of `d` arrives: some readout reads the compartment
+/// it lands in, or some block a clock that the arrival restarts. Any other lag, and an infusion's,
+/// only bends the prediction.
+fn arrival_jumps(model: &CompiledModel, d: &DoseEvent) -> bool {
+    if model.jump_sources.as_ref().is_none_or(|s| s.clock) || std::env::var("JORAL").is_ok() {
+        return true;
+    }
+    if d.rate > 0.0 || !matches!(d.rate_mode, RateMode::Fixed) {
+        return false;
+    }
+    let k = d.cmt_1based() - 1;
+    match (&model.ode_spec, &model.analytic_readout) {
+        (Some(ode), _) => {
+            model.has_non_gaussian() || ode.readout.reads_state(ode.readout_program.as_ref(), k)
+        }
+        (None, Some(r)) => r.readout.reads_state(r.program.as_ref(), k),
+        (None, None) => match model.pk_model {
+            PkModel::OneCptIv | PkModel::TwoCptIv | PkModel::ThreeCptIv => k == 0,
+            PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral => k == 1,
+            _ => false,
+        },
+    }
+}
+
 /// One run of the program for a subject, and the values read off it.
 struct Look<'a> {
     covariates: &'a HashMap<String, f64>,
     time: f64,
     slots: Vec<usize>,
     decides: Vec<Decides>,
+}
+
+/// What a model whose likelihood can jump in a random effect holds: its switches, and what the
+/// sum over their intervals needs, or why there is none.
+#[derive(Debug)]
+pub struct Jumps {
+    pub switches: Switches,
+    /// `None` where no random effect moves a jump.
+    pub classes: Option<Result<JumpClasses, String>>,
 }
 
 /// What a model needs for its classes.
@@ -475,86 +622,11 @@ impl JumpClasses {
         t
     }
 
-    /// The runs of the switches' program that decide `subject`'s branches.
-    fn looks<'a>(&self, model: &CompiledModel, subject: &'a Subject) -> Vec<Look<'a>> {
-        let timed = self.switches.program.reads_time_builtin();
-        let look = |covariates, time| Look {
-            covariates,
-            time,
-            slots: self.switches.switches.iter().map(|s| s.slot).collect(),
-            decides: (self.switches.switches.iter())
-                .map(|s| if s.integer { Decides::Integer } else { Decides::Sign })
-                .collect(),
-        };
-        let varies = timed || subject.has_tv_covariates();
-        let mut looks = vec![look(&subject.covariates, 0.0)];
-        if varies {
-            let n = subject.obs_times.len();
-            looks = (0..n).map(|j| look(subject.obs_cov(j), subject.param_time_obs(j))).collect();
-        }
-        let vars = model.indiv_param_partials.indiv_param_program.as_ref();
-        let vars = vars.map_or(&[][..], |p| p.pk_var_slots());
-        let map = model.active_dose_attr_map();
-        for (j, d) in subject.doses.iter().enumerate() {
-            if varies {
-                looks.push(look(subject.dose_cov(j), subject.param_time_at(d.time)));
-            }
-            let bolus = d.rate <= 0.0 && matches!(d.rate_mode, RateMode::Fixed);
-            let lag = map.lag_slot_for_dose(d).filter(|_| bolus);
-            if let Some(var) = lag.and_then(|s| vars.iter().find(|v| v.0 == s)) {
-                let own = looks.last_mut().expect("a subject has a look");
-                own.slots.push(var.1);
-                own.decides.push(Decides::Arrival(d.time));
-            }
-        }
-        looks
-    }
-
-    /// The program's values of `look` at the group's effects `eta`, the others 0.
-    fn values<T: VmNum>(&self, look: &Look<'_>, theta: &[T], eta: &[T]) -> Vec<T> {
-        let program = &self.switches.program;
-        let mut all = vec![T::from_f64(0.0); program.n_eta_axis()];
-        for (&k, &v) in self.layout.group.iter().zip(eta) {
-            all[k] = v;
-        }
-        let _time = ModelTimeGuard::enter_if(program.reads_time_builtin(), look.time);
-        program.eval_var_slots_g(theta, &all, look.covariates, &look.slots)
-    }
-
-    /// The gradient in `[θ, η]` (the group's η) of the value behind outcome `k`.
-    fn slope(&self, looks: &[Look<'_>], k: usize, theta: &[f64], eta: &[f64]) -> Vec<f64> {
-        let mut at = k;
-        let look = looks.iter().find(|l| {
-            let here = at < l.slots.len();
-            at -= if here { 0 } else { l.slots.len() };
-            here
-        });
-        let look = look.expect("an outcome belongs to a look");
-        let x: Vec<f64> = theta.iter().chain(eta).copied().collect();
-        let of = |p: usize| {
-            let g = |i: usize| [f64::from(u8::from(i == p))];
-            let x: Vec<_> = x.iter().enumerate().map(|(i, &v)| DualT { v, g: g(i) }).collect();
-            self.values::<DualT<1, f64>>(look, &x[..theta.len()], &x[theta.len()..])[at].g[0]
-        };
-        (0..x.len()).map(of).collect()
-    }
-
-    /// The outcome of every switch at the group's effects `eta`.
-    fn outcomes(
-        &self, looks: &[Look<'_>], subject: &Subject, theta: &[f64], eta: &[f64],
-    ) -> Vec<i64> {
-        let outcome = |v: f64, d: Decides| match d {
-            Decides::Sign => v.partial_cmp(&0.0).map_or(2, |o| o as i64),
-            Decides::Integer => v.floor() as i64,
-            Decides::Arrival(at) => {
-                subject.obs_times.iter().filter(|&&t| at + v <= t).count() as i64
-            }
-        };
-        let of = |l: &Look<'_>| {
-            let v = self.values(l, theta, eta);
-            v.into_iter().zip(&l.decides).map(|(v, &d)| outcome(v, d)).collect::<Vec<_>>()
-        };
-        looks.iter().flat_map(of).collect()
+    /// The group's effects `eta` among all the program reads, the others 0.
+    fn among_all(&self, eta: &[f64]) -> Vec<f64> {
+        let mut all = vec![0.0; self.switches.program.n_eta_axis()];
+        self.layout.group.iter().zip(eta).for_each(|(&k, &v)| all[k] = v);
+        all
     }
 
     /// The coordinates of `subject`'s effects at `params`, with every place on them; or why its
@@ -565,30 +637,39 @@ impl JumpClasses {
         let g = &self.layout.group;
         let n = g.len();
         let theta = &params.theta;
-        let looks = self.looks(model, subject);
-        let at = |eta: &[f64]| self.outcomes(&looks, subject, theta, eta);
+        let looks = self.switches.looks(model, subject);
+        let at = |eta: &[f64], near: &[f64]| {
+            let (eta, near) = (self.among_all(eta), self.among_all(near));
+            self.switches.outcomes(&looks, subject, theta, &eta, &near)
+        };
         let omega = DMatrix::from_fn(n, n, |i, j| params.omega.matrix[(g[i], g[j])]);
-        // Out to 6 sd by the look of 33 points, beyond by what the ends of the line show.
+        // By the look of 33 points out to `LOOK` sd. A dose passes each record once: its places
+        // are found wherever they are, from the ends of the line.
         let line = |e: &DVector<f64>, sd: f64| {
-            let grid = (0..=32).map(|i| (-6.0 + 0.375 * f64::from(i)) * sd);
+            let grid = (0..=32).map(|i| (f64::from(i) / 16.0 - 1.0) * LOOK * sd);
             let grid: Vec<f64> =
                 [-REACH * sd].into_iter().chain(grid).chain([REACH * sd]).collect();
-            let on = |s: f64| at((e * s).as_slice());
+            let on =
+                |s: f64| at((e * s).as_slice(), (e * s.clamp(-LOOK * sd, LOOK * sd)).as_slice());
             let seen: Vec<Vec<i64>> = grid.iter().map(|&s| on(s)).collect();
             let mut places = Vec::new();
             for i in 1..grid.len() {
                 let (a, b) = ((grid[i - 1], &seen[i - 1][..]), (grid[i], &seen[i][..]));
                 split(&on, f64::EPSILON * sd, a, b, &mut places);
             }
-            places
+            if places.len() > MAX_PLACES {
+                return Err(format!("a random effect moves more than {MAX_PLACES} jumps"));
+            }
+            Ok(places)
         };
         // The directions: a place's normal, where the axis of an effect meets it.
         let mut normals: Vec<DVector<f64>> = Vec::new();
         for o in 0..self.layout.n_axes {
             let e = DVector::from_fn(n, |i, _| f64::from(u8::from(i == o)));
-            for (a, _, k) in line(&e, omega[(o, o)].sqrt()) {
-                let slope = self.slope(&looks, k, theta, (&e * a).as_slice());
-                let normal = DVector::from_column_slice(&slope[theta.len()..]);
+            for (a, _, k) in line(&e, omega[(o, o)].sqrt())? {
+                let eta = self.among_all((&e * a).as_slice());
+                let slope = &self.switches.slope(&looks, k, theta, &eta)[theta.len()..];
+                let normal = DVector::from_fn(n, |i, _| slope[g[i]]);
                 let normal = &normal / normal[o];
                 if !normal.iter().all(|v| v.is_finite()) {
                     return Err("a switch has no slope at its place".into());
@@ -633,7 +714,7 @@ impl JumpClasses {
         for o in 0..n_axes {
             let e = inverse.column(o).into_owned();
             let sd = l.row(o).norm();
-            let places = line(&e, sd);
+            let places = line(&e, sd)?;
             // A place is one of the sum alone: it stays when the other effects move.
             for &(a, b, k) in &places {
                 let near = 1e-6 * sd;
@@ -642,7 +723,10 @@ impl JumpClasses {
                     [&e * a + &step, &e * a - step]
                 });
                 for eta in moved {
-                    let side = |s: f64| at((&eta + &e * s).as_slice())[k];
+                    let side = |s: f64| {
+                        let eta = &eta + &e * s;
+                        at(eta.as_slice(), eta.as_slice())[k]
+                    };
                     if side(-near) == side(b - a + near) {
                         return Err(SEVERAL.into());
                     }
@@ -699,7 +783,7 @@ impl JumpClasses {
         by_axis[1] -= density(own[1]);
         let by_m = DMatrix::from_fn(n, n, |i, j| theta(self.layout.m(i, j)));
         // A place moves with θ alone, along its axis.
-        let looks = self.looks(model, subject);
+        let looks = self.switches.looks(model, subject);
         let mut by_theta = vec![0.0; params.theta.len()];
         for (o, axis) in c.axes.iter().enumerate() {
             let at = axis[class.at[o]];
@@ -708,9 +792,10 @@ impl JumpClasses {
                 let Some(cut) = cut else { continue };
                 let by = by_axis[axis_offset(o) + end] / c.l[(o, o)];
                 if by != 0.0 {
-                    let slope = self.slope(&looks, cut, &params.theta, (e * place).as_slice());
+                    let eta = self.among_all((e * place).as_slice());
+                    let slope = self.switches.slope(&looks, cut, &params.theta, &eta);
                     let (dt, de) = slope.split_at(params.theta.len());
-                    let along: f64 = de.iter().zip(e.iter()).map(|(a, b)| a * b).sum();
+                    let along: f64 = group.iter().zip(e.iter()).map(|(&k, e)| de[k] * e).sum();
                     by_theta.iter_mut().zip(dt).for_each(|(o, d)| *o -= by * d / along);
                 }
             }
@@ -761,6 +846,9 @@ fn split(
     places: &mut Vec<(f64, f64, usize)>,
 ) {
     let Some(k) = fa.iter().zip(fb).position(|(x, y)| x != y) else { return };
+    if places.len() > MAX_PLACES {
+        return;
+    }
     if b - a <= tiny.max(2.0 * f64::EPSILON * a.abs().max(b.abs())) {
         places.push((a, b, k));
         return;

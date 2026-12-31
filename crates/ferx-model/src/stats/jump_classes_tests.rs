@@ -3,7 +3,7 @@ use super::*;
 use crate::stats::eta_density::{quantile::Quantile, DensityKind};
 use crate::stats::special::log_normal_cdf;
 
-const CUTS: [(f64, f64); 7] = [
+const CUTS: [(f64, f64); 9] = [
     (-REACH, -6.0),
     (-6.0, -0.4),
     (-0.4, -0.4 + 1e-6),
@@ -11,6 +11,9 @@ const CUTS: [(f64, f64); 7] = [
     (1.3, 5.0),
     (5.0, 7.0),
     (7.0, REACH),
+    // Beyond where `φ(z)⁻⁴` overflows.
+    (24.0, 24.5),
+    (-REACH, -30.0),
 ];
 
 /// Cuts that tile the line have probabilities that sum to one.

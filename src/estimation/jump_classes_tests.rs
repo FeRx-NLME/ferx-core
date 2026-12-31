@@ -3,6 +3,7 @@
 use super::*;
 use crate::estimation::mixture::{mixture_ofv, mixture_outer_gradient};
 use crate::parser::model_parser::parse_model_string;
+use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
 use crate::types::{DoseEvent, Subject};
 
 /// `ETA` moves the jump, `ETB` sits on CL, a block joins them.
@@ -105,6 +106,7 @@ fn the_gradient_is_the_difference_of_the_objective() {
     let pop = population();
     for (name, m) in jumping() {
         let at = classes_of(&m, &pop);
+        let _fit = kj::register(&m, &pop.subjects);
         let x = pack_params(&at);
         for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
             let o = options(method);
@@ -166,6 +168,7 @@ fn the_sum_is_the_integral() {
         [("lag", lagged()), ("if", conditional()), ("floor", stepped()), ("none", nothing)]
     {
         let at = classes_of(&m, &pop);
+        let _fit = kj::register(&m, &pop.subjects);
         let exact = by_quadrature(&m, &pop, &at);
         let agq = FitOptions { n_agq: 9, ..options(EstimationMethod::Laplace) };
         let by = |o: &FitOptions| mixture_ofv(&m, &pop, &at, o, None).ofv - exact;
@@ -176,7 +179,8 @@ fn the_sum_is_the_integral() {
         ];
         println!("{name}: {exact} {errors:?}");
         assert!(errors[0].abs() < 5e-3, "{name}: 9 nodes are off by {}", errors[0]);
-        assert!(errors[1].abs() < 0.5 && errors[2].abs() < 0.5, "{name}: {errors:?}");
+        // FOCEI leaves out the curvature of a prediction far from its data.
+        assert!(errors[1].abs() < 0.2 && errors[2].abs() < 1.0, "{name}: {errors:?}");
     }
 }
 
@@ -211,7 +215,7 @@ fn a_place_out_of_reach_changes_nothing() {
 #[test]
 fn a_smooth_model_is_left_alone() {
     let m = model("", "pk one_cpt_iv(cl=CL, v=V)", "[scaling]\n  obs_scale = exp(ETA)");
-    assert!(m.jump_classes.is_none());
+    assert!(m.jumps.is_none());
     assert_eq!(
         of_stage(&m, &population(), &m.default_params, EstimationMethod::FoceI)
             .map(|p| p.is_none()),

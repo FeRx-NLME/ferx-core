@@ -408,6 +408,30 @@ pub(crate) fn norm_inv_cdf_jet(p: f64) -> [f64; 5] {
     [q, 1.0 / f, q / (f * f), (1.0 + 2.0 * q * q) / f.powi(3), q * (7.0 + 6.0 * q * q) / f.powi(4)]
 }
 
+/// `z = Φ⁻¹(eˡ)` for `l ≤ ln ½` and its first four derivatives in `l`, by the Mills ratio
+/// `h = φ/Φ` at `z`: `z′ = 1/h`, `h′ = −h·s` with `s = z + h`. Newton steps on `ln Φ` polish the
+/// start until one no longer moves it.
+pub(crate) fn log_norm_inv_cdf_jet(l: f64) -> [f64; 5] {
+    let mut z = if l > -700.0 { normal_inv_cdf(l.pexp()) } else { -(-2.0 * l).sqrt() };
+    let mut h = f64::NAN;
+    for _ in 0..8 {
+        let ln_phi = log_normal_cdf_g(z);
+        h = (-0.5 * z * z - HALF_LN_2PI - ln_phi).pexp();
+        let step = (ln_phi - l) / h;
+        z -= step;
+        if !(step.abs() > 4.0 * f64::EPSILON * z.abs()) {
+            break;
+        }
+    }
+    if !z.is_finite() {
+        return [z, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
+    }
+    let s = z + h;
+    let n = 1.0 - h * s + 2.0 * s * s;
+    let dn = h * s * s + (4.0 * s - h) * (1.0 - h * s);
+    [z, 1.0 / h, s / (h * h), n / h.powi(3), (dn + 3.0 * n * s) / h.powi(4)]
+}
+
 /// `softplus(x) = ln(1 + eˣ)` (`max(x, 0) + ln1p(e^{−|x|})`, without overflow) and its
 /// first four derivatives: the logistic `p` and its own first three.
 pub fn softplus_jet(x: f64) -> [f64; 5] {

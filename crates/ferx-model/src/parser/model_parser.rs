@@ -4945,25 +4945,25 @@ pub fn parse_full_model_with(
             None => (0..parsed.model.n_eta).collect(),
         };
         let model = &parsed.model;
-        let effects_only = effects.iter().all(|&k| k < model.n_eta);
-        if !effects.is_empty() {
+        let beside = [
+            (effects.iter().any(|&k| k >= model.n_eta), "it moves with a KAPPA"),
+            (model.has_densities(), "the model gives a random effect a density"),
+            (model.mixture.is_some(), "the model has a [mixture]"),
+        ];
+        let classes = (!effects.is_empty()).then(|| {
+            if let Some((_, why)) = beside.iter().find(|b| b.0) {
+                return Err(why.to_string());
+            }
             let of_twin = ParseBindings { jump_effects: effects, ..bindings.clone() };
-            let beside = [
-                (!effects_only, "it moves with a KAPPA"),
-                (model.has_densities(), "the model gives a random effect a density"),
-                (model.mixture.is_some(), "the model has a [mixture]"),
-            ];
-            let built = match beside.iter().find(|b| b.0) {
-                Some((_, why)) => Err(why.to_string()),
-                None => parse_model_or_twin(content, &of_twin).and_then(|(p, t, _)| match t {
-                    ScoreTwin::Intervals(l) => {
-                        Ok(Box::new(jump_classes::JumpClasses::new(p.model, l, switches)))
-                    }
-                    _ => Err("no twin over intervals".to_string()),
-                }),
-            };
-            parsed.model.jump_classes = Some(built);
-        }
+            let (twin, layout, _) = parse_model_or_twin(content, &of_twin)?;
+            match layout {
+                ScoreTwin::Intervals(l) => {
+                    Ok(jump_classes::JumpClasses::new(twin.model, l, switches.clone()))
+                }
+                _ => Err("no twin over intervals".to_string()),
+            }
+        });
+        parsed.model.jumps = Some(Box::new(jump_classes::Jumps { switches, classes }));
     }
     Ok(parsed)
 }
@@ -6321,7 +6321,9 @@ fn parse_model_or_twin(
         }
     }
     // The arguments of the switches a random effect can move (`stats::jump_classes`).
-    let switches = if bindings.jump_effects.is_empty() && !bindings.normal_scores {
+    // A network's outputs are not among what its program can read.
+    let own = bindings.jump_effects.is_empty() && !bindings.normal_scores;
+    let switches = if own && nn_specs_for_ctx.is_empty() {
         let mut readouts = readout.clone();
         for lines in blocks.get("scaling") {
             readouts.extend(
@@ -6332,23 +6334,33 @@ fn parse_model_or_twin(
             );
         }
         let (stmts, found) = jump_classes::with_switches(&indiv_stmts, &readouts);
-        let names: Vec<String> =
-            indiv_var_names.iter().cloned().chain(found.iter().map(|f| f.0.clone())).collect();
-        let program = build_pk_param_fn(
-            stmts,
-            &HashMap::new(),
-            &names,
-            &[],
-            &[],
-            &[],
-            &HashSet::new(),
-            thetas.len(),
-            n_eta_extended_for_partials,
-            #[cfg(feature = "nn")]
-            &[],
-        )?
-        .3;
-        Some(jump_classes::Switches::new(program, &found, indiv_var_names.len()))
+        let is_lag =
+            |name: &String| matches!(engine_dose_attr(name, is_algebraic), Some(DoseAttr::Lag));
+        let lagged = pk_param_map.keys().chain(&indiv_var_names).any(is_lag);
+        (lagged || !found.is_empty())
+            .then(|| {
+                let names: Vec<String> = indiv_var_names
+                    .iter()
+                    .cloned()
+                    .chain(found.iter().map(|f| f.0.clone()))
+                    .collect();
+                let program = build_pk_param_fn(
+                    stmts,
+                    &HashMap::new(),
+                    &names,
+                    &[],
+                    &[],
+                    &[],
+                    &HashSet::new(),
+                    thetas.len(),
+                    n_eta_extended_for_partials,
+                    #[cfg(feature = "nn")]
+                    &[],
+                );
+                let program = program.ok()?.3;
+                Some(jump_classes::Switches::new(program, &found, indiv_var_names.len()))
+            })
+            .flatten()
     } else {
         None
     };
@@ -7169,7 +7181,7 @@ fn parse_model_or_twin(
             .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
-        jump_classes: None,
+        jumps: None,
         jump_sources: None, // set below, once every block is read
         eta_params,
         eta_param_info,
