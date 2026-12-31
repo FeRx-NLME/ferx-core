@@ -183,12 +183,6 @@ pub(crate) fn to_scores(d: Declared<'_>) -> Result<Vec<Score>, String> {
                         )
                     })
                     .collect();
-                if n > 1 && elliptical && !class_omegas.is_empty() {
-                    return Err(format!(
-                        "`{}` has a class variance inside a copula block",
-                        name(i)
-                    ));
-                }
                 let mut args: Vec<E> = shapes.iter().map(|&t| E::Theta(t)).collect();
                 let mut bound = |b: Bound| {
                     args.push(match b {
@@ -485,8 +479,10 @@ impl NormalScores {
     ) -> DVector<f64> {
         let mut z = eta.clone();
         self.of(kappa).for_each(|s| z[s.slot] = 0.0);
-        // Each effect is an increasing function of its own score and those before it.
+        // Each effect is increasing in its own score. So is its latent, but under an upper bound
+        // alone, where it is `ln(hi − x)`.
         for s in self.of(kappa) {
+            let up = s.q.lo || !s.q.hi;
             let at = |v: f64| {
                 let mut z = z.clone();
                 z[s.slot] = v;
@@ -495,7 +491,7 @@ impl NormalScores {
             let (mut a, mut b) = (-SCORE_REACH, SCORE_REACH);
             for _ in 0..60 {
                 let m = 0.5 * (a + b);
-                if at(m) < eta[s.slot] {
+                if (at(m) < eta[s.slot]) == up {
                     a = m;
                 } else {
                     b = m;

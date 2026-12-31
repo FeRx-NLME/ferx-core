@@ -317,3 +317,31 @@ pub(crate) fn lift_sir(
         ..sir
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stage's warning names the twin's own θs as what they are in the model.
+    #[test]
+    fn warnings_name_the_twins_thetas_in_the_models_terms() {
+        let m = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             block_omega (ETA_CL, ETA_V) = [0.1, 0.03, 0.2] density copula(ETA_CL = uniform, \
+             ETA_V = laplace)\n  sigma PROP ~ 0.02\n[individual_parameters]\n  \
+             CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n[structural_model]\n  \
+             pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP)\n",
+        )
+        .expect("parses");
+        let scores = m.normal_scores.as_ref().expect("wants a twin").as_ref().expect("has one");
+        let said = in_model_names(
+            scores,
+            m.theta_names.len(),
+            "OMEGA(ETA_CL) and CORR(ETA_V,ETA_CL) at a bound; TVCL too",
+        );
+        assert_eq!(
+            said,
+            "the omega of ETA_CL and the correlation of ETA_V and ETA_CL at a bound; TVCL too"
+        );
+    }
+}

@@ -63,7 +63,7 @@ impl Quantile {
 }
 
 /// `Q` at `P(η ≤ x) = p`, `P(η > x) = q`.
-fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -> T {
+pub(super) fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -> T {
     use DensityKind as K;
     let c = T::from_f64;
     let two = c(2.0);

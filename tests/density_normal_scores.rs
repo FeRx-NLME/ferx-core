@@ -144,7 +144,7 @@ fn occasion_effects_with_an_edge_fit_and_simulate() {
     let nested = flat.replace("[fit_options]\n  iov_column = OCC\n", "").replace(
         "  kappa K_CL ~ 0.04 density uniform\n",
         "  level PER by OCC in ID\n  level DAY by OCC in PER\n  \
-             kappa K_CL ~ 0.04 density uniform at DAY\n",
+             kappa K_CL ~ 0.04 at DAY density uniform\n",
     );
     for (label, src, iov) in [("flat", flat, Some("OCC")), ("nested", nested, None)] {
         let (model, pop) = warfarin(&src, "data/warfarin_iov.csv", iov);
@@ -167,4 +167,72 @@ fn occasion_effects_with_an_edge_fit_and_simulate() {
             "{label}"
         );
     }
+}
+
+/// Every report of a stage on the scores is the model's: EBEs inside the support, θ and Ω of
+/// the model's size, the SIR draws lifted one by one, and the post-fit steps on the stored fit
+/// reproducing the fit's own covariance.
+#[test]
+fn a_lifted_stage_reports_in_the_models_terms() {
+    let (model, pop) = warfarin(&MODEL.replace("KIND", "uniform"), "data/warfarin.csv", None);
+    let options = FitOptions {
+        methods: vec![EstimationMethod::FoceI, EstimationMethod::Impmap],
+        method: EstimationMethod::Impmap,
+        impmap_iterations: 4,
+        impmap_samples: 100,
+        impmap_trace: true,
+        run_covariance_step: true,
+        sir: true,
+        sir_samples: 100,
+        sir_resamples: 40,
+        ..short(EstimationMethod::Impmap)
+    };
+    let r = ferx_core::fit(&model, &pop, &model.default_params, &options).expect("chain fits");
+    let n_theta = r.theta_names.len();
+    let half = (r.omega[(0, 0)] * 3.0).sqrt();
+    for s in &r.subjects {
+        assert!(s.eta[0].abs() <= half * (1.0 + 1e-9), "{} beyond {half}", s.eta[0]);
+    }
+    let trace = r.impmap_trace.as_ref().expect("trace kept");
+    assert_eq!(trace.theta_names.len(), n_theta);
+    assert!(trace.rows.iter().all(|row| row.theta.len() == n_theta), "twin θs in the trace");
+    assert_eq!(r.sir_ci_theta.as_ref().expect("SIR ran").len(), n_theta);
+    for (&(lo, hi), &est) in r.sir_ci_theta.iter().flatten().zip(&r.theta) {
+        assert!(lo <= est * 1.5 && hi >= est * 0.5, "{lo} {hi} around {est}");
+    }
+
+    let focei = FitOptions { run_covariance_step: true, ..short(EstimationMethod::FoceI) };
+    let r = ferx_core::fit(&model, &pop, &model.default_params, &focei).expect("focei fits");
+    let own = r.covariance_matrix.clone().expect("a covariance step");
+    let again = ferx_core::run_covariance(&r, Some(&model), Some(&pop), &focei).expect("again");
+    let redone = again.covariance_matrix.expect("a covariance matrix");
+    assert_eq!(redone.shape(), own.shape());
+    for (a, b) in redone.iter().zip(own.iter()) {
+        assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "{a} vs {b}");
+    }
+    let sir = FitOptions { sir_samples: 100, sir_resamples: 40, ..focei };
+    let sir = ferx_core::run_sir(&r, Some(&model), Some(&pop), &sir).expect("SIR");
+    assert_eq!(sir.sir_ci_theta.expect("intervals").len(), n_theta);
+}
+
+/// The conditional distribution of a chain on the scores is reported on the effect's scale.
+#[test]
+fn the_conditional_distribution_is_on_the_effects_scale() {
+    let (model, pop) = warfarin(&MODEL.replace("KIND", "uniform"), "data/warfarin.csv", None);
+    let options = FitOptions {
+        saem_n_exploration: 8,
+        saem_n_convergence: 8,
+        saem_kernel: ferx_core::types::SaemKernel::Hmc,
+        saem_conddist: true,
+        saem_conddist_nsamp: 40,
+        saem_conddist_keep_samples: false,
+        ..short(EstimationMethod::Saem)
+    };
+    let r = ferx_core::fit(&model, &pop, &model.default_params, &options).expect("saem fits");
+    let half = (r.omega[(0, 0)] * 3.0).sqrt() * (1.0 + 1e-9);
+    let cd = r.cond_dist.as_ref().expect("asked for");
+    assert!(cd.cond_mean.iter().all(|m| m[0].abs() <= half), "{:?}", cd.cond_mean);
+    assert!(cd.cond_sd.iter().all(|s| s[0] > 0.0 && s[0] <= half));
+    assert!(cd.shrinkage.iter().all(|s| s.is_finite()));
+    assert!(cd.samples.iter().all(Vec::is_empty), "draws not asked for");
 }

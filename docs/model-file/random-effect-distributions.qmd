@@ -543,8 +543,7 @@ written, so FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
 `saem_ofv = focei` under `saem_kernel = hmc` read them
 [on their normal score](#normal-scores). FOCE, the Gauss–Newton pair and
 `saem_ofv = focei` under the random walk refuse them with `E_DENSITY_UNSUPPORTED`, as does any method
-for the rare model that has no score form (the message says why). IMP and IMPMAP
-refuse such a model too for a density positive at its edge. They also run
+for the rare model that has no score form (the message says why). They also run
 under:
 
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`

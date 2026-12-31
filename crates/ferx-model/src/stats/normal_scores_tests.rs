@@ -59,10 +59,31 @@ fn cases() -> Vec<CompiledModel> {
         ),
         // Shapes far from the usual ones: a cusp, and a variance ten times the typical value's.
         model(
-            &format!("  omega ETA_CL ~ 0.1 density pgeneralizedgaussian(0.4)\n{v}"),
+            &format!(
+                "  theta P(0.4, 0.3, 5.0)\n  omega ETA_CL ~ 0.1 density pgeneralizedgaussian(P)\n{v}"
+            ),
             "TVCL * exp(ETA_CL)",
         ),
         model(&format!("  omega ETA_CL ~ 10.0 density gpd\n{v}"), "TVCL * ETA_CL"),
+        // One side of a truncation open.
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -0.5, inf)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -inf, 0.8)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        // A mixture's own variance of the effect.
+        parse_model_string(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.1 density uniform\n  omega ETA_V ~ 0.04\n  sigma PROP ~ 0.02\n\
+             [individual_parameters]\n  CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else 2 * TVCL * \
+             exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n[structural_model]\n  pk one_cpt_iv(cl=CL, \
+             v=V)\n[error_model]\n  DV ~ proportional(PROP)\n[mixture]\n  nsub = 2\n  logit(1) \
+             = 0\n  omega(2) ETA_CL ~ 0.3\n",
+        )
+        .expect("parses"),
     ]
 }
 
@@ -76,7 +97,7 @@ fn a_smooth_model_has_no_twin() {
 /// `lift ∘ lower` is the identity, and the twin at `z` is the model at the lifted latent.
 #[test]
 fn the_twin_is_the_model_at_the_lifted_latent() {
-    for m in cases() {
+    for (case, m) in cases().into_iter().enumerate() {
         let t = twin(&m);
         let p = &m.default_params;
         let low = t.lower(p);
@@ -87,7 +108,8 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
         for z in [[0.4, -0.7], [-1.6, 0.2], [2.1, 1.3]] {
             let (latent, jac) = t.lift_eta(&low.theta, &DVector::from_row_slice(&z), false, 1);
             let back = t.lower_eta(&low.theta, &latent, false, 1);
-            assert!((back - DVector::from_row_slice(&z)).amax() <= 1e-12, "{z:?}");
+            let off = (back - DVector::from_row_slice(&z)).amax();
+            assert!(off <= 1e-12, "case {case} at {z:?}: the scores come back off by {off:e}");
             let read = |m: &CompiledModel, th: &[f64], eta: &[f64]| -> PkParams {
                 (m.pk_param_fn)(th, eta, &HashMap::new(), 0.0)
             };
