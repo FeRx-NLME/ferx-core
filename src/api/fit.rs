@@ -3,6 +3,7 @@
 use super::*;
 use crate::diagnostics::{first_error, EngineError};
 use crate::estimation::inner_optimizer::EbeVariance;
+use crate::estimation::normal_scores;
 use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
@@ -2117,6 +2118,8 @@ fn fit_inner(
     // Run each stage in sequence, feeding params forward.
     let mut stage_params: ModelParameters = init_params.clone();
     let mut result: Option<crate::estimation::outer_optimizer::OuterResult> = None;
+    // The last estimating stage's own result where it ran on the twin in normal scores.
+    let mut twin_run = None;
     let mut accumulated_warnings: Vec<String> = model.parse_warnings.clone();
     accumulated_warnings.extend(pre_run_warnings);
     // Data-reader warnings (W_ADDL_MISSING_II, W_IOV_OCC_MISSING, W_MISSING_DV,
@@ -2543,11 +2546,30 @@ fn fit_inner(
                     .to_string(),
             );
         }
+        // A stage that reads the prior's curvature runs on the twin in normal scores where a
+        // density has none.
+        let scores = normal_scores::of_stage(model, &stage_params, method, &stage_opts);
+        let lowered = scores.map(|s| s.lower(&stage_params));
+        if scores.is_some() && (stage_opts.run_covariance_step || stage_opts.sir) {
+            if let Some(note) =
+                normal_scores::kink_covariance(model, &stage_params, &mut stage_opts)
+            {
+                accumulated_warnings.push(note);
+            }
+        }
+        let keep_samples = stage_opts.saem_conddist_keep_samples;
+        if let (Some(_), EstimationMethod::Saem) = (scores, method) {
+            stage_opts.saem_conddist_keep_samples = true;
+        }
+        let (run_model, run_params) = match (scores, &lowered) {
+            (Some(s), Some(p)) => (&s.model, p),
+            _ => (model, &stage_params),
+        };
         // A density with a kink or an edge (#2669 review, finding 1): the covariance step
         // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
         // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
         // reason, rather than reported as standard errors.
-        if stage_opts.run_covariance_step || stage_opts.sir {
+        if scores.is_none() && (stage_opts.run_covariance_step || stage_opts.sir) {
             if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
                 stage_opts.run_covariance_step = false;
                 stage_opts.sir = false;
@@ -2586,11 +2608,28 @@ fn fit_inner(
         if method == EstimationMethod::Laplace && stage_opts.agq_eval_only {
             // Warm from the preceding stage's joint mode, κ̂ included, so an IOV subject does
             // not restart κ at 0 (#2261).
-            let warm = result.as_ref().map(|r| {
+            let warm = result.as_ref().filter(|_| scores.is_none()).map(|r| {
                 crate::estimation::outer_optimizer::joint_warm_starts(&r.eta_hats, &r.kappas)
             });
-            let (ofv, eta_hats, h_matrices, kappas) =
-                agq_marginal_at(model, population, &stage_params, warm.as_deref(), &stage_opts);
+            use crate::estimation::outer_optimizer::OuterResult;
+            let evaluated = if run_model.mixture.is_some() {
+                // The class-marginal, as a Laplace stage that takes no step reports it.
+                let at_start = FitOptions { outer_maxiter: 0, ..stage_opts.clone() };
+                optimize_population(run_model, population, run_params, &at_start)
+            } else {
+                let warm = warm.as_deref();
+                let (ofv, eta_hats, h_matrices, kappas) =
+                    agq_marginal_at(run_model, population, run_params, warm, &stage_opts);
+                OuterResult {
+                    ofv,
+                    eta_hats,
+                    h_matrices,
+                    kappas,
+                    // Not a verdict yet: the standalone arm below gates one.
+                    converged: false,
+                    ..OuterResult::from_params(run_params.clone())
+                }
+            };
             // This stage writes `result.ofv` on both branches, so it owns the
             // published objective even though it estimates nothing (#1303).
             objective_stage = Some(method);
@@ -2598,7 +2637,7 @@ fn fit_inner(
             match result.as_mut() {
                 // Chained: keep the estimator's parameters and replace only the OFV, so the
                 // reported objective is the quadrature marginal at the point it reached.
-                Some(prev) => prev.ofv = ofv,
+                Some(prev) => prev.ofv = evaluated.ofv,
                 // Standalone: there is nothing to preserve, so this becomes the canonical
                 // result at the (unchanged) initial parameters.
                 None => {
@@ -2611,19 +2650,14 @@ fn fit_inner(
                     let gate_warning =
                         crate::estimation::outer_optimizer::gate_converged_on_objective(
                             &mut converged,
-                            ofv,
+                            evaluated.ofv,
                         );
-                    result = Some(crate::estimation::outer_optimizer::OuterResult {
-                        ofv,
-                        converged,
-                        eta_hats,
-                        h_matrices,
-                        kappas,
-                        warnings: gate_warning.into_iter().collect(),
-                        // No covariance step on an evaluation-only stage, so no estimator to name (#1382).
-                        ..crate::estimation::outer_optimizer::OuterResult::from_params(
-                            stage_params.clone(),
-                        )
+                    let warnings = gate_warning.into_iter().collect();
+                    let evaluated = OuterResult { converged, warnings, ..evaluated };
+                    twin_run = scores.map(|s| (s, normal_scores::kept(&evaluated)));
+                    result = Some(match scores {
+                        Some(s) => normal_scores::lift(s, evaluated, &stage_params),
+                        None => evaluated,
                     });
                 }
             }
@@ -2810,17 +2844,19 @@ fn fit_inner(
         }
 
         let stage_result = match method {
-            EstimationMethod::Saem => saem::run_saem(model, population, &stage_params, &stage_opts)
-                .map_err(EngineError::uncoded)?,
+            EstimationMethod::Saem => {
+                saem::run_saem(run_model, population, run_params, &stage_opts)
+                    .map_err(EngineError::uncoded)?
+            }
             EstimationMethod::Impmap => {
                 // Warm-start the first MAP inner loop from the preceding stage's
                 // EBEs when chained (e.g. [focei, impmap] / [saem, impmap]).
-                let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
+                let warm = normal_scores::warm_etas(scores, run_params, result.as_ref());
                 crate::estimation::impmap::run_impmap_stage(
-                    model,
+                    run_model,
                     population,
-                    &stage_params,
-                    warm,
+                    run_params,
+                    warm.as_deref(),
                     &stage_opts,
                 )
                 .map_err(EngineError::uncoded)?
@@ -2850,12 +2886,12 @@ fn fit_inner(
                 // (`imp_eval_only`) is handled by the IMP branch above and never
                 // reaches here. Warm-start from the preceding stage's EBEs when
                 // chained (e.g. [saem, imp]).
-                let warm = result.as_ref().map(|r| r.eta_hats.as_slice());
+                let warm = normal_scores::warm_etas(scores, run_params, result.as_ref());
                 crate::estimation::impmap::run_imp_stage(
-                    model,
+                    run_model,
                     population,
-                    &stage_params,
-                    warm,
+                    run_params,
+                    warm.as_deref(),
                     &stage_opts,
                 )
                 .map_err(EngineError::uncoded)?
@@ -2865,7 +2901,7 @@ fn fit_inner(
                     .map_err(EngineError::uncoded)?
             }
             EstimationMethod::Vi => {
-                crate::estimation::vi::run_vi(model, population, &stage_params, &stage_opts)
+                crate::estimation::vi::run_vi(run_model, population, run_params, &stage_opts)
                     .map_err(EngineError::uncoded)?
             }
             // #1065: a `profile`d block takes its own outer loop over the structural
@@ -2873,13 +2909,25 @@ fn fit_inner(
             // and laplace at one node. A run that did not leave its start is probed
             // (#2591), as on every other outer optimizer.
             _ if !model.indiv_param_partials.theta_blocks().profiled_names().is_empty() => {
-                floor_escaped(model, population, &stage_params, &stage_opts, |p, o| {
-                    crate::estimation::profile::optimize_profiled_probed(model, population, p, o)
+                floor_escaped(run_model, population, run_params, &stage_opts, |p, o| {
+                    crate::estimation::profile::optimize_profiled_probed(
+                        run_model, population, p, o,
+                    )
                 })
             }
-            _ => floor_escaped(model, population, &stage_params, &stage_opts, |p, o| {
-                optimize_population(model, population, p, o)
+            _ => floor_escaped(run_model, population, run_params, &stage_opts, |p, o| {
+                optimize_population(run_model, population, p, o)
             }),
+        };
+        twin_run = scores.map(|s| (s, normal_scores::kept(&stage_result)));
+        let stage_result = match scores {
+            Some(s) => {
+                let at = stage_result.params.theta.clone();
+                let mut lifted = normal_scores::lift(s, stage_result, &stage_params);
+                normal_scores::lift_cond_dist(s, model, &at, &mut lifted, keep_samples);
+                lifted
+            }
+            None => stage_result,
         };
 
         let stage_cov_secs = stage_result.covariance_wall_time_secs;
@@ -2985,10 +3033,11 @@ fn fit_inner(
         if is_last_estimating && matches!(method, EstimationMethod::Imp | EstimationMethod::Impmap)
         {
             let r = result.as_ref().expect("stage result was just set");
+            let (scored_model, r) = normal_scores::scored(model, twin_run.as_ref(), r);
             let marg_call = crate::estimation::impmap::evaluate_final_marginal(
-                model,
+                scored_model,
                 population,
-                r,
+                &r,
                 &stage_opts,
                 method,
             );
@@ -3024,7 +3073,10 @@ fn fit_inner(
     // curvature the kind does not have. IMP reports its importance-sampling marginal
     // instead, which scores the prior itself; no number is reported where none is valid.
     let mut ofv_is_importance_sampling = false;
-    if let Some((k, eta)) = crate::stats::eta_density::kink_kind(model, &stage_params) {
+    // A SAEM run on the twin scored its objectives on a normal prior.
+    let saem_on_twin = twin_run.is_some() && chain.last() == Some(&EstimationMethod::Saem);
+    let kink = crate::stats::eta_density::kink_kind(model, &stage_params);
+    if let Some((k, eta)) = kink.filter(|_| !saem_on_twin) {
         // The last estimating stage, or the evaluator of an evaluation-only run.
         let last = chain
             .iter()
@@ -3149,6 +3201,8 @@ fn fit_inner(
         .as_ref()
         .filter(|_| mixest_classes.is_none())
         .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
+    // Resolved above (`post_opts`), and read once for both subject passes.
+    let interaction = options.interaction;
     let t_subject_results = std::time::Instant::now();
     // Read before the pass, which counts its own.
     let unfinished_during_fit = crate::ode::solver::unfinished_solves_of_run();
@@ -3161,12 +3215,29 @@ fn fit_inner(
             &result.eta_hats,
             &result.h_matrices,
             &result.kappas,
-            options.interaction,
+            interaction,
             mixest_classes.as_deref(),
             agq_term,
             ode_model,
         )
     });
+    if let Some((s, on)) = &twin_run {
+        let (scored, _) = compute_subject_results(
+            &s.model,
+            population,
+            &on.params,
+            &on.eta_hats,
+            &on.h_matrices,
+            &on.kappas,
+            interaction,
+            mixest_classes.as_deref(),
+            agq_term,
+            false,
+        );
+        for (own, twin) in subjects.iter_mut().zip(scored) {
+            own.ofv_contribution = twin.ofv_contribution;
+        }
+    }
     result.warnings.extend(ss_notes);
     let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();
     // No second, sensitivity sweep here (#3076). One used to run the analytic η-Hessian per
@@ -3326,7 +3397,7 @@ fn fit_inner(
         crate::api::extract_mixture_override_se(&result.covariance_matrix, &result.params);
 
     // Optional SIR step
-    let mut warnings = result.warnings;
+    let mut warnings = std::mem::take(&mut result.warnings);
     // Warnings emitted *typed at source* (with a `details` payload) rather than
     // string-classified. Seeded into `FitResult.warnings_structured`;
     // `rebuild_warnings_structured` prefers these over re-classifying the string.
@@ -3468,17 +3539,25 @@ fn fit_inner(
     // The SIR draws re-solve each EBE from the fit's joint mode, κ̂ included, as `run_sir`
     // does from the stored fit and the fallback below does, so an IOV draw does not restart
     // κ at 0 (#2261).
+    let (scored_model, scored) = normal_scores::scored(model, twin_run.as_ref(), &result);
     let sir_warm =
-        crate::estimation::outer_optimizer::joint_warm_starts(&result.eta_hats, &result.kappas);
+        crate::estimation::outer_optimizer::joint_warm_starts(&scored.eta_hats, &scored.kappas);
+    let keep_draws = sir_opts.sir_keep_samples;
+    // A run on the twin is lifted draw by draw.
+    let sir_opts = FitOptions { sir_keep_samples: keep_draws || twin_run.is_some(), ..sir_opts };
+    let lift_sir = |sir| match &twin_run {
+        Some((s, on)) => normal_scores::lift_sir(s, sir, &on.params, &result.params, keep_draws),
+        None => sir,
+    };
     let sir_result = if options.sir && !crate::cancel::is_cancelled(&options.cancel) {
-        if let Some(ref cov) = result.covariance_matrix {
+        if let Some(ref cov) = scored.covariance_matrix {
             if options.verbose {
                 eprintln!("\nRunning SIR...");
             }
             match crate::estimation::sir::run_sir_core(
-                model,
+                scored_model,
                 population,
-                &result.params,
+                &scored.params,
                 &sir_warm,
                 cov,
                 result.ofv,
@@ -3488,7 +3567,7 @@ fn fit_inner(
                     for w in &sir.warnings {
                         warnings.push(format!("SIR: {}", w));
                     }
-                    Some(sir)
+                    Some(lift_sir(sir))
                 }
                 Err(e) => {
                     warnings.push(format!("SIR failed: {}", e));
@@ -3514,15 +3593,16 @@ fn fit_inner(
         &sir_opts,
         result.covariance_matrix.is_some(),
         sir_result.is_some(),
-        result.sir_fallback_proposal.as_ref(),
-        model,
+        scored.sir_fallback_proposal.as_ref(),
+        scored_model,
         population,
-        &result.params,
-        &result.eta_hats,
-        &result.kappas,
+        &scored.params,
+        &scored.eta_hats,
+        &scored.kappas,
         result.ofv,
         &mut warnings,
-    );
+    )
+    .map(lift_sir);
 
     // Only now, with both SIR paths resolved, can we tell a user who asked for
     // SIR *why* they got none — and point them at the right knob (#972).
@@ -3684,11 +3764,12 @@ fn fit_inner(
                 name: format!("quadrature marginal (n_agq = {n_agq})"),
                 nll: s.ofv_contribution / 2.0,
             });
+            let (model, result) = normal_scores::scored(model, twin_run.as_ref(), &result);
             let data_terms = contribution_terms(
                 model,
                 data,
                 &result.params,
-                &s.eta,
+                twin_run.as_ref().map_or(&s.eta, |(_, on)| &on.eta_hats[i]),
                 result.h_matrices.get(i).filter(|_| agq_term.is_none()),
                 options.interaction,
                 result.kappas.get(i).map_or(&[][..], |k| k.as_slice()),
@@ -3839,12 +3920,13 @@ fn fit_inner(
             } else {
                 let t_check = std::time::Instant::now();
                 release_fit_plans();
+                let (model, on) = normal_scores::scored(model, twin_run.as_ref(), &result);
                 let shift = otc::ofv_tolerance_shift(
                     model,
                     population,
-                    &result.params,
-                    &result.eta_hats,
-                    &result.kappas,
+                    &on.params,
+                    &on.eta_hats,
+                    &on.kappas,
                     &stage,
                 );
                 release_fit_plans();

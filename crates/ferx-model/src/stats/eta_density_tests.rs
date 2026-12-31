@@ -629,9 +629,10 @@ fn effect_quantiles_are_the_closed_forms() {
 
 /// Every kind, as a parsed model, against every method (#2669 review, findings 1 and 12):
 /// `fit_refusal` refuses exactly the kinds with a kink or an edge, and exactly under the
-/// methods whose reported objective reads the prior's curvature: FOCE, FOCEI, the GN pair,
-/// Laplace, VI's `vi_final_ofv = laplace` and SAEM's `saem_ofv = focei`. IMP, SAEM's own
-/// objectives, Bayes and VI's default run every kind. The refusal names the ETA.
+/// methods whose reported objective reads the prior's curvature: FOCE, the GN pair and
+/// SAEM's `saem_ofv = focei` under the random walk. FOCEI, Laplace and VI's Laplace objective
+/// run on the twin in normal scores; IMP, SAEM's own objectives, Bayes and VI's default run every kind. The
+/// refusal names the ETA.
 /// Dies under: any kind dropped from, added to or swapped in `has_kink_or_edge`, or a
 /// method added to or dropped from the gate.
 #[test]
@@ -640,10 +641,10 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
     let mut opts_for: Vec<(String, FitOptions, bool)> = Vec::new();
     for (m, reads) in [
         (M::Foce, true),
-        (M::FoceI, true),
+        (M::FoceI, false),
         (M::FoceGn, true),
         (M::FoceGnHybrid, true),
-        (M::Laplace, true),
+        (M::Laplace, false),
         (M::Imp, false),
         (M::Impmap, false),
         (M::Saem, false),
@@ -661,7 +662,7 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
     }
     let o =
         FitOptions { method: M::Vi, vi_final_ofv: ViFinalOfv::Laplace, ..FitOptions::default() };
-    opts_for.push(("vi_final_ofv = laplace".into(), o, true));
+    opts_for.push(("vi_final_ofv = laplace".into(), o, false));
     let mut kinks = Vec::new();
     for kind in DensityKind::ALL {
         if matches!(kind, DensityKind::Normal | DensityKind::Copula) {
@@ -700,7 +701,10 @@ fn every_kink_kind_is_refused_exactly_where_curvature_is_read() {
             let r = fit_refusal(&model, o, &model.default_params);
             assert_eq!(r.is_some(), kink && *reads, "{} under {label}: {r:?}", kind.name());
             if let Some(msg) = r {
-                assert!(msg.contains("`ETA_CL` follows") && msg.contains("method = imp"), "{msg}");
+                assert!(
+                    msg.contains("`ETA_CL` follows") && msg.contains("method = focei"),
+                    "{msg}"
+                );
             }
             if kind == DensityKind::PGeneralizedGaussian {
                 let mut bounded = model.default_params.clone();

@@ -5602,6 +5602,9 @@ pub struct CompiledModel {
     /// `density` (κ positions `0..n_kappa`); every occasion's κ follows it. Empty for
     /// Gaussian IOV.
     pub kappa_densities: Vec<crate::stats::eta_density::EtaDensity>,
+    /// The model with its random effects in normal scores, where a density has an edge or a kink
+    /// (`stats::normal_scores`), or why it has none; `None` where nothing asks for one.
+    pub normal_scores: Option<Result<Box<crate::stats::normal_scores::NormalScores>, String>>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.
@@ -6057,8 +6060,10 @@ impl AbsorptionOdeEquivalent {
     /// as a parse warning rather than failing the primary parse (#1008). The source contains
     /// no `pk one_cpt_transit`/…/`pk two_cpt_ig` line, so this parse cannot recurse into the
     /// desugar that produced it.
-    pub(crate) fn build(source: &str) -> Result<Self, String> {
-        let built = crate::parser::model_parser::parse_model_string(source)?;
+    pub(crate) fn build(source: &str, normal_scores: bool) -> Result<Self, String> {
+        use crate::parser::model_parser::{parse_full_model_with, ParseBindings};
+        let bindings = ParseBindings { normal_scores, ..ParseBindings::default() };
+        let built = parse_full_model_with(source, &bindings)?.model;
         Ok(Self { built: Box::new(built) })
     }
 
@@ -6547,6 +6552,9 @@ impl CompiledModel {
         // Runs whether or not the primary carries an `ode_spec`.
         if let Some(eq) = self.absorption_ode_equivalent.as_mut() {
             eq.sync_solver_opts(opts);
+        }
+        if let Some(Ok(scores)) = self.normal_scores.as_mut() {
+            scores.model.sync_ode_solver_opts(opts);
         }
     }
 

@@ -95,7 +95,7 @@ fn foce_refuses_a_pgg_shape_that_can_go_below_two() {
         .replace("density t(NU)", "density pgg(NU)");
     let model = parse_full_model(&text).unwrap().model;
     let result =
-        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::FoceI, true));
+        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::Foce, true));
     let error = result.err().expect("the free shape can reach a singular curvature").to_string();
     assert!(error.contains("density pgeneralizedgaussian"), "{error}");
 }
@@ -531,10 +531,9 @@ fn a_simulated_gamma_clearance_is_recovered() {
 }
 
 /// A kind with a kink or a positive-density edge (`laplace`, `uniform`, `pareto`, …) is
-/// refused under every method that reads the prior's curvature at the EBE — FOCE, FOCEI,
-/// the GN pair, Laplace, VI's Laplace objective and SAEM's `saem_ofv = focei` — with
-/// `E_DENSITY_UNSUPPORTED` naming IMP / SAEM / Bayes, which run it and report a number that
-/// scores its prior. A smooth kind (`gamma`) is not
+/// refused under every method that reads the prior's curvature at the EBE — FOCE, the GN pair
+/// and SAEM's `saem_ofv = focei` — with `E_DENSITY_UNSUPPORTED` naming FOCEI and Laplace,
+/// which read the effect as a function of a normal score. A smooth kind (`gamma`) is not
 /// refused under FOCEI: the gate is the kind, not the presence of a density.
 #[test]
 fn a_kink_kind_is_refused_where_curvature_is_read() {
@@ -545,20 +544,14 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
         plain,
         "",
     );
-    for method in [
-        EstimationMethod::Foce,
-        EstimationMethod::FoceI,
-        EstimationMethod::FoceGn,
-        EstimationMethod::FoceGnHybrid,
-        EstimationMethod::Laplace,
-        EstimationMethod::Vi,
-    ] {
+    for method in [EstimationMethod::Foce, EstimationMethod::FoceGn, EstimationMethod::FoceGnHybrid]
+    {
         let e = ferx_core::fit(&kink, &pop, &kink.default_params, &short(method, true))
             .expect_err(&format!("{method:?} refuses a kink kind"));
         let code = e.diagnostic().map(|d| d.code.clone());
         assert_eq!(code.as_deref(), Some("E_DENSITY_UNSUPPORTED"), "{method:?}: {e}");
         let msg = e.to_string();
-        assert!(msg.contains("density laplace") && msg.contains("method = imp"), "{msg}");
+        assert!(msg.contains("density laplace") && msg.contains("method = focei"), "{msg}");
     }
     // Where a kink kind runs, the reported number is one that scores its prior (#2669
     // review, finding 1). IMP: `ofv` is the IS marginal itself, labelled so; SAEM: its own
@@ -593,13 +586,17 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
             _ => assert!(!r.ofv_is_importance_sampling),
         }
     }
-    // SAEM reporting the FOCE objective reads the curvature: refused.
+    // SAEM reporting the FOCEI objective reads the curvature: refused under the walk, and on
+    // the normal score under `saem_kernel = hmc`.
     let o = FitOptions {
         saem_ofv: ferx_core::types::SaemOfv::Focei,
         ..short(EstimationMethod::Saem, true)
     };
     let e = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect_err("saem_ofv = focei");
     assert!(e.to_string().contains("saem_ofv = focei"), "{e}");
+    let o = FitOptions { saem_kernel: ferx_core::types::SaemKernel::Hmc, ..o };
+    let r = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect("on the normal score");
+    assert!(r.ofv.is_finite(), "{}", r.ofv);
     // The other side of the gate: a smooth kind under FOCEI runs (`every_density_
     // estimator_runs` uses gamma and t).
     let (smooth, _) = model_and_data();
@@ -676,10 +673,10 @@ fn agq_integrates_a_kink_kind_to_the_is_marginal() {
         is.minus2_log_likelihood, is.mc_standard_error
     );
     assert!(gap < 4.0 * is.mc_standard_error, "gap {gap:.5}, SE {:.5}", is.mc_standard_error);
-    // One node is Laplace, which reads the curvature: refused.
+    // One node is Laplace, which reads the curvature: on the normal score.
     let o = FitOptions { n_agq: 1, ..o };
-    let e = ferx_core::fit(m, &pop, &m.default_params, &o).expect_err("Laplace refused");
-    assert!(e.to_string().contains("follows `density laplace`"), "{e}");
+    let r = ferx_core::fit(m, &pop, &m.default_params, &o).expect("Laplace runs a kink kind");
+    assert!((r.ofv - is.minus2_log_likelihood).abs() < 3.0, "{}", r.ofv);
 }
 
 /// VI's density M-step writes only its own slots (#2669 review, finding 8): a FIXed θ keeps

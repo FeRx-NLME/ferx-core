@@ -941,7 +941,12 @@ pub fn run_vi(
 
         if options.vi_omega_update == ViOmegaUpdate::ClosedForm {
             let (omega, omega_iov) = closed_form_omega(fams, &phis, &k_occasions, init_params);
+            // A density's ω is not a second moment: keep it for its own step below, which
+            // cannot start from a width that puts its prior at zero.
+            let kept: Vec<(usize, f64)> =
+                density_owned_slots(model, init_params).iter().map(|&i| (i, x[i])).collect();
             write_closed_form_omegas(&mut x, &omega, omega_iov.as_ref(), init_params, &layout);
+            kept.into_iter().for_each(|(i, v)| x[i] = v);
         }
         density_vi_mstep(
             model,
@@ -1070,6 +1075,10 @@ pub fn run_vi(
     // set them (θ, including a density's shape θ, is already `x_final`'s).
     if model.has_densities() {
         let mut xf = crate::estimation::parameterization::pack_params(&final_params);
+        // From the averaged iterate, not the second moment above (see the loop).
+        for i in density_owned_slots(model, init_params) {
+            xf[i] = x_final[i];
+        }
         density_vi_mstep(
             model,
             fams,
