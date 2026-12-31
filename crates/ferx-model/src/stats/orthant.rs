@@ -438,7 +438,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         let top = top[i][0];
         let a = (-top * (1.0 - q) / (1.0 + q)).max(0.0);
         let low = top - ((a * a + TAIL).sqrt() - a);
-        let far = top.max(0.0) + TAIL.sqrt();
+        let far = top + TAIL.sqrt();
         let (high, moves) = if z[i].plain() >= far { (c(far), 0.0) } else { (z[i], 1.0) };
         let width = high - c(low);
         let rule = unit_rule(width.plain() / (1.0 - q * q).sqrt(), beside().any(|r| r < 0.0));
@@ -474,6 +474,25 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
                 let u = (top[i + 1][l] - r[i].plain() * to[l]) / spread[i].plain();
                 0.5 * u * u
             })
+        })
+        .collect();
+    // The later rows' part of the density is log-concave in a row's `(e, h)`: at most its tangent
+    // at the mode. Times that tangent a node's mass bounds its share of the whole, by which it
+    // may be dropped, and stays near 1 beside an outlying row. The factors are taken out again
+    // where the row passes on, so they enter no derivative.
+    let tangent: Vec<Vec<f64>> = (0..m)
+        .map(|i| {
+            let slope = if i + 1 < m {
+                let ([e, h], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
+                let (r, s) = (r[i].plain(), spread[i].plain());
+                let to = [cs * e + sn * h, cs * h - sn * e];
+                let u = [0, 1].map(|l| r * (top[i + 1][l] - r * to[l]) / (s * s));
+                [cs * u[0] - sn * u[1], cs * u[1] + sn * u[0]]
+            } else {
+                [0.0; 2]
+            };
+            let nodes = grid[i].at.iter().flat_map(|e| across.iter().map(move |h| (e[0], h)));
+            nodes.map(|(e, h)| (slope[0] * (e.plain() - top[i][0]) + slope[1] * h).exp()).collect()
         })
         .collect();
     // The means of `(e, h)` after a step.
@@ -521,13 +540,15 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     let mut rows: Vec<(Vec<T>, T)> = Vec::with_capacity(m);
     let mut f: Vec<T> = grid[0].at.iter().flat_map(start).collect();
     for i in 0..m {
+        f.iter_mut().zip(&tangent[i]).for_each(|(f, &t)| *f = *f * c(t));
         let total = f.iter().fold(zero, |s, &f| s + f);
         f.iter_mut().for_each(|f| *f = *f / total);
         log = log + total.ln();
         let mut next = Vec::new();
         if i + 1 < m {
             next = vec![zero; grid[i + 1].at.len() * n_h];
-            for (&[e, _], f) in grid[i].at.iter().zip(f.chunks_exact(n_h)) {
+            let by_e = f.chunks_exact(n_h).zip(tangent[i].chunks_exact(n_h));
+            for (&[e, _], (f, tangent)) in grid[i].at.iter().zip(by_e) {
                 if f.iter().all(|&f| negligible(f)) {
                     continue;
                 }
@@ -536,6 +557,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
                     if negligible(f) {
                         continue;
                     }
+                    let f = f / c(tangent[b]);
                     let to = &s.beside[b * n_h..(b + 1) * n_h];
                     for (row, along) in next.chunks_exact_mut(n_h).zip(s.along.chunks_exact(n_h)) {
                         let fp = f * along[b][0];
@@ -569,6 +591,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     for i in (0..m - 1).rev() {
         let (f, total) = (&rows[i].0, rows[i].1);
         let k = scale(i);
+        let by_mass: Vec<T> = g.iter().zip(&tangent[i + 1]).map(|(&g, &t)| g * c(t)).collect();
         let mut by_next = vec![zero; grid[i + 1].at.len()];
         let mut by_node = vec![zero; grid[i].at.len()];
         let mut h_bar = vec![zero; f.len()];
@@ -584,10 +607,11 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
                 }
                 let to = &s.beside[b * n_h..(b + 1) * n_h];
                 let along = s.along.iter().skip(b).step_by(n_h);
+                let k = k / c(tangent[i][a * n_h + b]);
                 let weight = f[a * n_h + b] * k;
                 // Sums over the new nodes of `g·p·q`, and with `u₁`, `u₂`, `u₁² + u₂²`.
                 let mut sums = [zero; 4];
-                for ((row, &[p, u]), by) in g.chunks_exact(n_h).zip(along).zip(&mut by_next) {
+                for ((row, &[p, u]), by) in by_mass.chunks_exact(n_h).zip(along).zip(&mut by_next) {
                     let mut t = [zero; 3];
                     for (&g, &[q, v]) in row.iter().zip(to) {
                         let gq = g * q;

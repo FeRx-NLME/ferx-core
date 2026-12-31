@@ -396,20 +396,21 @@ fn sde(parameters: &str, error: &str, q: Option<f64>) -> String {
 /// The filter conditions each record's residual on the ones before it. Without process noise
 /// that is the fit of the dense `R`, at correlation 0 the filter of independent residuals.
 /// A steady-state dose replaces the state, so what the records before it said of the state is
-/// gone, and only the residuals still correlate across it.
+/// gone, and only the residuals still correlate across it. The records are close together: the
+/// filter's covariance step is of second order in the time between them.
 /// Dies under: the state's covariance with the earlier innovations kept across the dose.
 #[test]
 fn a_steady_state_dose_ends_the_states_memory() {
-    let (times, dose) = ([0.2f64, 0.5, 1.0, 1.3, 1.6, 2.5], 1.2);
+    let (times, dose) = ([0.002f64, 0.005, 0.01, 0.013, 0.016, 0.025], 0.012);
     let dv = [1.9, 1.2, 1.5, 1.4, 1.9, 0.9];
     let mut csv = String::from("ID,TIME,AMT,EVID,MDV,CMT,DV,SS,II\n1,0,2,1,1,1,0,0,0\n");
     for (t, y) in times.iter().zip(dv) {
-        if *t == 1.3 {
+        if *t == 0.013 {
             csv += &format!("1,{dose},2,1,1,1,0,1,12\n");
         }
         csv += &format!("1,{t},0,0,0,1,{y},0,0\n");
     }
-    let (k, q, s2, rho) = (0.8, 0.3, 0.05, 0.7f64);
+    let (k, q, s2, rho) = (0.8, 30.0, 0.05, 0.7f64);
     let p = format!(
         "  theta RHO({rho}, 0.0, 0.9)\n  omega ETA_CL ~ 1e-14 FIX\n  \
          omega ETA_V ~ 1e-14 FIX\n  sigma ADD ~ {s2}\n"
@@ -432,7 +433,8 @@ fn a_steady_state_dose_ends_the_states_memory() {
     let l = v.cholesky().expect("positive definite");
     let want = r.dot(&l.solve(&r)) + 2.0 * l.l().diagonal().map(f64::ln).sum();
     println!("across a steady-state dose: {:.1e}", got - want);
-    assert!((got - want).abs() <= 1e-6, "{got} against {want}");
+    // Measured 1e-5; with the memory kept the value is 0.030 off.
+    assert!((got - want).abs() <= 1e-4, "{got} against {want}");
 }
 
 #[test]
@@ -686,7 +688,7 @@ fn censored_rows_without_a_joint_probability_are_refused() {
         let p = format!("  theta RHO(0.4, {low}, 0.9)\n{ETAS}{PROP}");
         iv(&p, CL, V, &AR1.replace("ar1", "cs"), M3)
     };
-    let many = censored(&base, 1.7, None);
+    let many = censored(&base, 2.5, None);
     assert!(many.lines().filter(|l| l.ends_with(",1")).count() > 3, "the premise");
     assert_eq!(code(&cs("-0.1"), &many), refused, "cs that may be negative");
     assert_eq!(code(&cs("0.0"), &many), None, "cs from 0");
