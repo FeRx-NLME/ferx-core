@@ -61,7 +61,8 @@ data the model was fitted to, so they do not follow the model to another dataset
 | an argument, other than the model's own dataset | the run spec's |
 | the model's own `[data]` | the model's; a `[data_selection]` in the run spec replaces the model's |
 
-A rule of the model file that is not used is named in the run's warnings. To keep one, such as
+This also holds for selection rules written in the model's `[fit_options]`. A rule of the model
+file that is not used is named in the run's warnings. To keep one, such as
 `ignore = EVID == 2`, repeat it in the run spec. A model file that holds the run's blocks
 itself keeps its rules on any dataset.
 
@@ -128,12 +129,14 @@ let result = simulate_adaptive_run(&run, model, &population, &inputs, policy)?;
 `run_model_simulate` takes a run spec whose `[simulation]` block describes a synthetic
 design. The solver settings of the block apply to the simulation, and the fit that follows
 runs at the model's `[fit_options]`. It simulates one dataset, so `n_sim` above 1 is
-refused.
+refused. The design makes its own subjects: a `[data]` or `[data_selection]` block of the run
+spec is not read, and a warning says so.
 
 `ferx check run.ferxsim` reports every refusal a run would raise before it simulates. Add
 `--data` to check against another dataset. Without any dataset, a `[simulation]` block that
 describes a synthetic design is checked as that design, the way `run_model_simulate` runs it;
-otherwise the checks that need the subjects are left out. The checks of a fit belong to the model file:
+otherwise the checks that need the subjects are left out. When the run spec or its model names a
+dataset too, what stops the design is a warning, as the same file can run on the dataset. The checks of a fit belong to the model file:
 run `ferx check` on that.
 
 ## What is refused

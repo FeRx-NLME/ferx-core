@@ -504,6 +504,67 @@ fn a_models_data_rules_stay_with_the_models_data() {
     assert!(codes.contains(&"W_DATA_PATH_OVERRIDE") && codes.contains(&"W_RUN_SPEC"), "{codes:?}");
 }
 
+/// A selection rule in the model's `[fit_options]` stays with the model's data as one in its
+/// `[data_selection]` does; the options beside it go with the model.
+#[test]
+fn selection_rules_of_fit_options_stay_with_the_models_data() {
+    let options = "\n[data]\n  PATH = ../runs/d.csv\n[fit_options]\n  ignore = TIME == 12\n  \
+                   maxiter = 7\n  accept = WT > 1\n  ignore_subjects = [2] # why\n";
+    let files = Files::new(&format!("{MODEL}{options}"));
+    let one = files.write("runs/one.csv", DATA).display().to_string();
+    let named = "[data]\n  path = one.csv\n";
+    let rule = "[data_selection]\n  ignore = TIME == 90\n";
+    let copied = "[data_selection]\n  ignore_subjects=[2]\n  ignore=TIME==12\n  accept=WT>1\n";
+    // (spec blocks, `data` argument, rules read, rules reported)
+    type Row<'a> = (String, Option<&'a String>, [usize; 3], bool);
+    let table: [Row; 5] = [
+        (String::new(), None, [1, 1, 1], false),
+        (named.into(), None, [0, 0, 0], true),
+        (String::new(), Some(&one), [0, 0, 0], true),
+        (rule.into(), None, [1, 0, 0], true),
+        (format!("{named}{copied}"), None, [1, 1, 1], false),
+    ];
+    for (blocks, data, rules, reported) in table {
+        let text = format!("[model]\n  path = ../models/m.ferx\n{blocks}{POLICY}");
+        let mut args = RunArguments::default();
+        args.data = data.cloned();
+        let mut spec = RunSpec::load(files.spec(&text)).unwrap_or_else(|e| panic!("{e}"));
+        let run = spec.resolve_adaptive(&args).unwrap();
+        let read = ReaderSettings::from_parsed(&spec.parsed);
+        let count = [read.ignore_exprs.len(), read.accept_exprs.len(), read.ignore_subjects.len()];
+        assert_eq!(count, rules, "{blocks}");
+        assert_eq!(spec.parsed.fit_options.outer_maxiter, 7);
+        let notes = run.warnings.join("|");
+        for rule in ["`ignore = TIME == 12`", "`accept = WT > 1`", "`ignore_subjects = [2]`"] {
+            assert_eq!(notes.contains(rule), reported, "{blocks}: {notes}");
+        }
+        assert_eq!(notes.contains("model file's `[fit_options]`"), reported, "{notes}");
+        // The dataset's path is no rule to repeat, however the key is written.
+        assert!(!notes.contains("maxiter") && !notes.contains("PATH"), "{notes}");
+    }
+}
+
+/// A line of the spec is read as the same line of a model file is, comments included.
+#[test]
+fn a_data_path_is_read_as_in_a_model_file() {
+    let files = Files::new(MODEL);
+    for path in ["pat's.csv # note", "\"a#b.csv\"", "'d.csv'", "d.csv // note"] {
+        let blocks = format!("[data]\n  path = {path}\n{POLICY}");
+        let one = files.write("runs/one.ferx", &format!("{MODEL}\n{blocks}"));
+        let spec = files.spec(&format!("[model]\n  path = ../models/m.ferx\n{blocks}"));
+        let data = |file: PathBuf| RunSpec::load(file).unwrap().parsed.data_path.unwrap();
+        assert_eq!(data(spec), data(one), "{path}");
+    }
+}
+
+/// A run spec is known by its extension, in any case, before it can be read.
+#[test]
+fn the_extension_ignores_case() {
+    for (name, is_spec) in [("a.ferxsim", true), ("a.FERXSIM", true), ("a.ferx", false)] {
+        assert_eq!(is_run_spec_path(Path::new(name)), is_spec, "{name}");
+    }
+}
+
 /// `ferx check` reports what needs the model or the data, at the spec's line.
 #[test]
 fn a_check_reports_the_refusals_of_a_run() {
@@ -546,6 +607,25 @@ fn a_check_reports_the_refusals_of_a_run() {
             report.diagnostics.iter().filter(|d| d.is_error()).map(|d| d.code.as_str()).collect();
         assert_eq!(codes, ["E_MISSING_COVARIATE"]);
     }
+
+    // A level block binds to the run's dataset, which has no `STUDY`.
+    let levels = MODEL.replace("theta TVV(80.0,", "theta TVV[STUDY](80.0,");
+    let path = Files::new(&levels);
+    let report = validate_model_file(path.spec(HEAD).to_str().unwrap(), None);
+    let found: Vec<_> = report.diagnostics.iter().filter(|d| d.is_error()).collect();
+    assert!(found.iter().any(|d| d.code == "E_THETA_LEVEL_BINDING"), "{found:?}");
+
+    // A warning of the model's own parse.
+    let deprecated = Files::new(&format!("{MODEL}\n[initial_values]\n  x = 1\n"));
+    let report = validate_model_file(deprecated.spec(HEAD).to_str().unwrap(), None);
+    let codes: Vec<_> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"W_DEPRECATED_BLOCK"), "{codes:?}");
+
+    // A line number in the message is the spec's own.
+    let path = files.spec("[model]\n  path = ../models/m.ferx\n[simulation]\n  model = foo\n");
+    let report = validate_model_file(path.to_str().unwrap(), None);
+    let [found] = &report.diagnostics[..] else { panic!("{report:?}") };
+    assert!(found.message.contains("`model foo` (line 4) is inside"), "{}", found.message);
 
     // A note of the run is a warning of the check.
     let path = files.spec(&format!("{HEAD}{POLICY}[simulation]\n  times = [1]\n"));
@@ -673,14 +753,16 @@ fn the_specs_ode_abstol_reaches_the_solver() {
 #[test]
 fn a_model_without_the_runs_solver_settings_is_refused() {
     let files = Files::new(MODEL);
-    let mut spec = load(&files, &format!("{POLICY}[simulation]\n  ode_reltol = 3e-9\n"));
-    let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
-    let population = crate::read_nonmem_csv(Path::new(run.data.as_ref().unwrap()), None, None);
-    let model = &spec.parsed.model;
-    let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
-    let inputs = AdaptiveInputs::new(&model.default_params);
-    let err = simulate_adaptive_run(&run, model, &population.unwrap(), &inputs, policy);
-    assert!(err.unwrap_err().to_string().contains("apply_solver"));
+    for setting in ["ode_reltol = 3e-9", "ode_abstol = 3e-9", "ode_method = rodas4"] {
+        let mut spec = load(&files, &format!("{POLICY}[simulation]\n  {setting}\n"));
+        let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
+        let population = crate::read_nonmem_csv(Path::new(run.data.as_ref().unwrap()), None, None);
+        let model = &spec.parsed.model;
+        let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
+        let inputs = AdaptiveInputs::new(&model.default_params);
+        let err = simulate_adaptive_run(&run, model, &population.unwrap(), &inputs, policy);
+        assert!(err.expect_err(setting).to_string().contains("apply_solver"), "{setting}");
+    }
 }
 
 /// η from a fit bring the fit's solver settings, so a run that states its own is refused
@@ -1045,6 +1127,12 @@ fn unread_design_keys_are_reported() {
     let warnings = run_with("times = [1, 2]").warnings.join("|");
     assert!(warnings.contains("does not read `times`"), "{warnings}");
     assert!(!run_with("seed = 3").warnings.join("|").contains("does not read"));
+    // Also before the run has a dataset: its policy says that it will run on one.
+    let files = Files::new(MODEL);
+    let text = format!("[model]\n  path = ../models/m.ferx\n{POLICY}[simulation]\n  times = [1]\n");
+    let run = RunSpec::load(files.spec(&text)).unwrap().resolve_adaptive(&RunArguments::default());
+    let run = run.unwrap();
+    assert!(run.data.is_none() && run.warnings.join("|").contains("does not read `times`"));
 }
 
 /// The documentation's table lists every kind of row, and no other.

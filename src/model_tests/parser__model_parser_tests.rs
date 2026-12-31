@@ -14820,6 +14820,9 @@ fn test_nearest_block_name_thresholds() {
     assert_eq!(nearest_block_name("odez"), Some("odes"));
     // Far enough away that a suggestion would be noise.
     assert_eq!(nearest_block_name("qqqqqqqq"), None);
+    // `[model]` belongs to a run spec, so a model file is not offered it (#948).
+    assert_ne!(nearest_block_name("modle"), Some("model"));
+    assert_ne!(nearest_block_name("mode"), Some("model"));
 }
 
 /// The registry is what the rest of the parser looks up, so nothing may be in

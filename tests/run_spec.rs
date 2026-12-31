@@ -199,6 +199,19 @@ fn a_synthetic_design_runs_the_same_when_split() {
         |fit: &ferx_core::FitResult| fit.warnings.join("|").contains("policy is not applied");
     assert!(note(&fit) && !note(&fine_fit), "{:?}", fit.warnings);
 
+    // Nor is a dataset, which a run on that dataset would read.
+    let path = split(dir.path(), SIMULATED, "simulation");
+    let plain = run_model_simulate(path.to_str().unwrap()).unwrap().0;
+    let blocks = std::fs::read_to_string(&path).unwrap()
+        + "\n[data]\n  path = none.csv\n[data_selection]\n  ignore_subjects = [2]\n";
+    std::fs::write(&path, blocks).unwrap();
+    let fit = run_model_simulate(path.to_str().unwrap()).unwrap().0;
+    for block in ["data", "data_selection"] {
+        let note = format!("the run spec's `[{block}]` is not read");
+        assert!(fit.warnings.join("|").contains(&note), "{:?}", fit.warnings);
+        assert!(!plain.warnings.join("|").contains(&note), "{:?}", plain.warnings);
+    }
+
     let several = SIMULATED.replace("  seed ", "  n_sim = 2\n  seed ");
     let err = run_model_simulate(split(dir.path(), &several, "simulation").to_str().unwrap());
     let err = err.err().expect("several datasets").to_string();
@@ -268,6 +281,22 @@ fn a_check_of_a_synthetic_design_reports_what_its_run_refuses() {
         let found = check(&split(dir.path(), text, "simulation"), data);
         assert!(found.is_empty(), "{found:?}");
     }
+    // A model with a dataset of its own: the file can run there, so what stops its design is a
+    // warning. An argument's dataset leaves no design to check.
+    let warned = |text: &str, data: Option<&str>| {
+        let text = format!("[data]\n  path = d.csv\n\n{text}");
+        let path = split(dir.path(), &text, "simulation");
+        let report = ferx_core::validate_model_file(path.to_str().unwrap(), data);
+        assert!(!report.diagnostics.iter().any(|d| d.is_error()), "{report:?}");
+        let mut notes = report.diagnostics.into_iter().map(|d| d.message);
+        notes.find(|m| m.contains("design cannot be simulated"))
+    };
+    let bad = edited("  seed ", "  cmt = 9\n  seed ");
+    assert!(warned(&bad, None).expect("a warning").contains("compartment 9"));
+    assert!(warned(&several, None).expect("a warning").contains("`n_sim` above 1"));
+    assert_eq!(warned(SIMULATED, None), None);
+    assert_eq!(warned(&options, None), None);
+    assert_eq!(warned(&bad, data.to_str()), None);
     // A policy runs on a dataset, so its spec has no design to check.
     let policy =
         "\n[adaptive_dosing]\n  observe = central / V\n  at = [24]\n  start_dose = 500\n  \

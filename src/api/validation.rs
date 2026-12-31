@@ -9534,15 +9534,6 @@ fn validate_run_spec(
         bound.map_err(|d| diags.push(d)).ok()
     });
 
-    // Without a dataset, a block with design keys is a run of that design.
-    let design = data.is_none()
-        && spec.parsed.adaptive_dosing.is_none()
-        && spec.design_keys().is_ok_and(|keys| !keys.is_empty());
-    if design {
-        let checked = super::run::check_simulation_design(&mut spec.parsed, &spec.text);
-        diags.extend(checked.err().map(refused));
-    }
-
     let model = &spec.parsed.model;
     if let Some(policy) = &spec.parsed.adaptive_dosing {
         let checked = match &population {
@@ -9564,6 +9555,26 @@ fn validate_run_spec(
         diags.extend(checked.err().map(refused));
     } else if let Some(population) = &population {
         diags.extend(check_simulation_data(model, population));
+    }
+
+    // A block with design keys can run as that design. On a dataset the same file can also run
+    // there, so what stops the design is then a warning. Last: it binds the model to the design.
+    if data_path.is_none()
+        && spec.parsed.adaptive_dosing.is_none()
+        && !spec.design_keys().is_empty()
+    {
+        let checked = super::run::check_simulation_design(&mut spec.parsed, &spec.text);
+        diags.extend(checked.err().map(refused).map(|d| match &data {
+            None => d,
+            Some(_) => Diagnostic::warning(
+                "W_RUN_SPEC",
+                format!(
+                    "[simulation]: the block's own design cannot be simulated \
+                     (`run_model_simulate`): {}",
+                    d.message
+                ),
+            ),
+        }));
     }
     for d in &mut diags {
         if let (None, Some(block)) = (d.line, &d.block) {

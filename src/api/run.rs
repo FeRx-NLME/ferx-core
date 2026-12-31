@@ -818,7 +818,7 @@ pub fn run_model_simulate_with_overrides(
 
     // One read of the model file (#1752), as in `prepare_run_with_inits`.
     let spec = super::RunSpec::load(model_path)?;
-    let unused_policy = spec.unused_policy()?;
+    let unused = spec.unused_by_design()?;
     let super::RunSpec { text, model_path, model_text, model_hash, mut parsed, .. } = spec;
     let model_path = &*model_path.to_string_lossy();
     let sim_spec =
@@ -835,7 +835,7 @@ pub fn run_model_simulate_with_overrides(
     let SimulationOutput { results: sim_results, warnings: mut sim_warnings, .. } =
         simulate_design(&mut parsed, &sim_spec, &template, 1)?;
     sim_warnings.extend(super::run_spec::solver_conflicts(&sim_spec.run, &parsed.fit_options));
-    sim_warnings.extend(unused_policy);
+    sim_warnings.extend(unused);
 
     // Group the simulation results by subject id once (they are emitted in
     // subject order, but a map keeps the write-back independent of that), then

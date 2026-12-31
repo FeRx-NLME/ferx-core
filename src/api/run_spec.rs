@@ -14,8 +14,9 @@ use crate::edit::ModelText;
 use crate::io::hash::sha256_bytes;
 use crate::io::model_source::{ModelSource, ModelSourceError};
 use crate::parser::model_parser::{
-    apply_fit_option, block_header, known_block_names, parse_data_block, parse_full_model_source,
-    parse_priors_block, resolve_against, strip_line_comment, RUN_SPEC_MODEL_BLOCK,
+    apply_fit_option, block_header, known_block_names, parse_data_block, parse_fit_options,
+    parse_full_model_source, parse_priors_block, resolve_against, strip_line_comment,
+    RUN_SPEC_MODEL_BLOCK,
 };
 use crate::sim::adaptive::{
     AdaptiveDosingSpec, AdaptiveReference, DecisionCovariates, DoseKnowledge,
@@ -30,7 +31,8 @@ use ferx_model::internal::*;
 const RUN_BLOCKS: [&str; 4] = ["data", "data_selection", "simulation", "adaptive_dosing"];
 
 /// The blocks that describe one dataset. A model file states them for the data it was fitted
-/// to, so they do not follow the model to another dataset.
+/// to, so they do not follow the model to another dataset. Neither does a selection rule in
+/// its `[fit_options]` ([`is_selection_rule`]), which belongs with `[data_selection]`.
 const DATASET_BLOCKS: [&str; 2] = ["data", "data_selection"];
 
 /// The `[simulation]` keys that set the ODE solver.
@@ -139,6 +141,40 @@ fn headers(text: &str) -> Vec<(String, Option<String>, usize)> {
             block_header(strip_line_comment(l).trim()).map(|(name, inst)| (name, inst, i + 1))
         })
         .collect()
+}
+
+/// The lines of `[block]` in `text`, as the model parser reads them.
+fn block_lines(text: &str, block: &str) -> Vec<String> {
+    let mut inside = false;
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let code = strip_line_comment(line).trim();
+        if let Some((name, _)) = block_header(code) {
+            inside = name == block;
+        } else if inside && !code.is_empty() && code != "end" {
+            lines.push(code.to_string());
+        }
+    }
+    lines
+}
+
+/// Whether a `[fit_options]` line selects records: that block takes the keys of
+/// `[data_selection]` too. What the parser makes of the line decides.
+fn is_selection_rule(line: &str) -> bool {
+    parse_fit_options(&[line.to_string()]).is_ok_and(|o| {
+        !(o.ignore_exprs.is_empty() && o.accept_exprs.is_empty() && o.ignore_subjects.is_empty())
+    })
+}
+
+/// The refusal `message` of a text whose first `before` lines are another file's, with the
+/// line it names counted in its own file.
+fn own_line_number(message: &str, before: usize) -> String {
+    let number = |rest: &str| rest.split(')').next()?.parse::<usize>().ok();
+    let Some((head, rest)) = message.split_once("(line ") else { return message.to_string() };
+    match number(rest).filter(|n| *n > before) {
+        Some(n) => format!("{head}(line {}{}", n - before, &rest[n.to_string().len()..]),
+        None => message.to_string(),
+    }
 }
 
 /// Say in the message of `d` that its line is one of the model file.
@@ -398,10 +434,11 @@ impl RunSpec {
         let path = self.path.as_path();
         let (_, _, blocks) = read_structure(path, spec_text)?;
         let spec_headers = headers(&blocks);
-        let mut text = without_blocks(&self.model_text, leave_out);
+        let mut text = without_rules(&self.model_text, leave_out);
         let model_lines = text.lines().count();
         text.push_str(&blocks);
         let mut parsed = parse_full_model_source(&text, &self.model_path).map_err(|e| {
+            let e = own_line_number(&e, model_lines);
             let (block, line) = locate_in_spec(&blocks, &e);
             let mut d = super::validation::parse_error_to_diagnostic(&e);
             d.block = block.or(d.block);
@@ -412,12 +449,12 @@ impl RunSpec {
             parsed.block_lines.insert(name.clone(), *line);
         }
         if spec_headers.iter().any(|(n, ..)| n == "data") {
-            let lines = edit(&blocks)?.block_lines("data");
-            let (data, _) = parse_data_block(&lines).map_err(EngineError::uncoded)?;
+            let (data, _) =
+                parse_data_block(&block_lines(&blocks, "data")).map_err(EngineError::uncoded)?;
             let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
             parsed.data_path = data.map(|d| resolve_against(&d, dir));
         }
-        self.left_out = left_out_rules(&self.model_text, spec_text, leave_out)?;
+        self.left_out = left_out_rules(&self.model_text, spec_text, leave_out);
         self.parsed = parsed;
         self.text = text;
         self.without = leave_out;
@@ -477,17 +514,27 @@ impl RunSpec {
         Err(refuse(&self.path, None, crate::entry_refusals::run_spec_diag(None, message)))
     }
 
-    /// The policy a run of the `[simulation]` design does not apply: refused in a run spec,
-    /// which has no other use for it, a note for a model file.
-    pub(super) fn unused_policy(&self) -> Result<Option<String>, EngineError> {
+    /// Notes on the blocks a run of the `[simulation]` design does not read. A policy is
+    /// refused in a run spec, which has no other use for it, and a note for a model file.
+    pub(super) fn unused_by_design(&self) -> Result<Vec<String>, EngineError> {
         if self.spec.is_some() {
             self.refuse_policy()?;
         }
-        Ok(self.parsed.adaptive_dosing.is_some().then(|| {
-            "[simulation]: the simulated design gets the block's own dose; the model file's \
-             `[adaptive_dosing]` policy is not applied"
-                .to_string()
-        }))
+        let mut notes = Vec::new();
+        if self.parsed.adaptive_dosing.is_some() {
+            notes.push(
+                "[simulation]: the simulated design gets the block's own dose; the model file's \
+                 `[adaptive_dosing]` policy is not applied"
+                    .to_string(),
+            );
+        }
+        for block in DATASET_BLOCKS.into_iter().filter(|block| self.spec_has(block)) {
+            notes.push(format!(
+                "[simulation]: the simulated design makes its own subjects; the run spec's \
+                 `[{block}]` is not read"
+            ));
+        }
+        Ok(notes)
     }
 
     fn missing_policy(&self) -> EngineError {
@@ -581,7 +628,7 @@ impl RunSpec {
 
         let new_data = new_data.map(String::as_str);
         if data.is_some() || policy.is_some() {
-            warnings.extend(self.unused_design_keys()?);
+            warnings.extend(self.unused_design_keys());
             warnings.extend(self.left_out.iter().cloned());
         }
         if data.is_none() && self.spec_has("data") && self.model_names_data()? {
@@ -620,30 +667,29 @@ impl RunSpec {
     }
 
     fn model_names_data(&self) -> Result<bool, EngineError> {
-        let lines = edit(&self.model_text)?.block_lines("data");
+        let lines = block_lines(&self.model_text, "data");
         Ok(parse_data_block(&lines).map_err(EngineError::uncoded)?.0.is_some())
     }
 
     /// The `[simulation]` keys that describe a synthetic design.
-    pub(super) fn design_keys(&self) -> Result<Vec<String>, EngineError> {
-        let lines = edit(&self.text)?.block_lines("simulation");
-        Ok(lines
+    pub(super) fn design_keys(&self) -> Vec<String> {
+        block_lines(&self.text, "simulation")
             .iter()
             .filter_map(|l| Some(l.split_once('=')?.0.trim()))
             .filter(|key| !RunOptions::KEYS.contains(key))
             .map(|key| format!("`{key}`"))
-            .collect())
+            .collect()
     }
 
     /// The design keys, which a run on a dataset does not read.
-    fn unused_design_keys(&self) -> Result<Option<String>, EngineError> {
-        let unused = self.design_keys()?;
-        Ok((!unused.is_empty()).then(|| {
+    fn unused_design_keys(&self) -> Option<String> {
+        let unused = self.design_keys();
+        (!unused.is_empty()).then(|| {
             format!(
                 "[simulation]: a run on a dataset takes its subjects from there and does not read {}",
                 unused.join(", ")
             )
-        }))
+        })
     }
 
     /// The file with everything written in (see [`RunRecord::resolved_text`]). It is the run
@@ -676,7 +722,7 @@ impl RunSpec {
                 set(RUN_SPEC_MODEL_BLOCK, "path", &model)?;
             }
             None => {
-                let priors = edit(&self.text)?.block_lines("priors");
+                let priors = block_lines(&self.text, "priors");
                 if !priors.is_empty() {
                     let from = parse_priors_block(&priors).map_err(EngineError::uncoded)?;
                     let from = resolve_against(&from, self.model_path.parent());
@@ -724,15 +770,19 @@ impl RunSpec {
     }
 }
 
-/// `text` with the lines of `blocks` emptied, so the others keep their line numbers.
-fn without_blocks(text: &str, blocks: &[&str]) -> String {
-    let mut inside = false;
+/// `text` with the lines of the dataset `blocks` emptied, so the others keep their line
+/// numbers. The selection rules of `[fit_options]` go with `[data_selection]`.
+fn without_rules(text: &str, blocks: &[&str]) -> String {
+    let mut block = String::new();
     let mut out = String::with_capacity(text.len() + 1);
     for line in text.lines() {
-        if let Some((name, _)) = block_header(strip_line_comment(line).trim()) {
-            inside = blocks.contains(&name.as_str());
+        let code = strip_line_comment(line).trim();
+        if let Some((name, _)) = block_header(code) {
+            block = name;
         }
-        if !inside {
+        let rule =
+            block == "fit_options" && blocks.contains(&"data_selection") && is_selection_rule(code);
+        if !(rule || blocks.contains(&block.as_str())) {
             out.push_str(line);
         }
         out.push('\n');
@@ -742,28 +792,38 @@ fn without_blocks(text: &str, blocks: &[&str]) -> String {
 
 /// One note per block of `blocks` with a rule the model file states and the run spec does not
 /// repeat. The dataset's path is no rule: another one replaces it by design.
-fn left_out_rules(model: &str, spec: &str, blocks: &[&str]) -> Result<Vec<String>, EngineError> {
-    let (model, spec) = (edit(model)?, edit(spec)?);
+fn left_out_rules(model: &str, spec: &str, blocks: &[&str]) -> Vec<String> {
     let squeezed = |line: &str| line.split_whitespace().collect::<String>();
+    let is_path = |line: &str| {
+        line.split_once('=').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("path"))
+    };
     let mut notes = Vec::new();
     for block in blocks {
-        let repeated: Vec<String> = spec.block_lines(block).iter().map(|l| squeezed(l)).collect();
-        let rules: Vec<String> = model
-            .block_lines(block)
-            .into_iter()
-            .filter(|l| *block != "data" || l.split('=').next().map(str::trim) != Some("path"))
-            .filter(|l| !repeated.contains(&squeezed(l)))
-            .map(|l| format!("`{l}`"))
-            .collect();
-        if !rules.is_empty() {
-            notes.push(format!(
-                "the run does not use the model file's `[{block}]`, which describes the model's \
-                 own data: {}. To keep a line, repeat it in the run spec's `[{block}]`",
-                rules.join(", ")
-            ));
+        let repeated: Vec<String> = block_lines(spec, block).iter().map(|l| squeezed(l)).collect();
+        let mut note = |what: &str, lines: Vec<String>| {
+            let rules: Vec<String> = lines
+                .into_iter()
+                .filter(|l| !repeated.contains(&squeezed(l)))
+                .map(|l| format!("`{l}`"))
+                .collect();
+            if !rules.is_empty() {
+                notes.push(format!(
+                    "the run does not use {what}, which describes the model's own data: {}. To \
+                     keep a line, repeat it in the run spec's `[{block}]`",
+                    rules.join(", ")
+                ));
+            }
+        };
+        let mut lines = block_lines(model, block);
+        lines.retain(|l| *block != "data" || !is_path(l));
+        note(&format!("the model file's `[{block}]`"), lines);
+        if *block == "data_selection" {
+            let mut lines = block_lines(model, "fit_options");
+            lines.retain(|l| is_selection_rule(l));
+            note("the data selection in the model file's `[fit_options]`", lines);
         }
     }
-    Ok(notes)
+    notes
 }
 
 /// Why the resolved run cannot be written as a file.
@@ -776,7 +836,7 @@ fn arm_labels_text((adaptive, reference): &(String, String)) -> String {
     format!("[\"{adaptive}\", \"{reference}\"]")
 }
 
-/// `text` for reading or editing block by block. It parsed, so it has a block.
+/// `text` for editing block by block. It parsed, so it has a block.
 fn edit(text: &str) -> Result<ModelText, EngineError> {
     ModelText::parse(text).map_err(EngineError::uncoded)
 }
