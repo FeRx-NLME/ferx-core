@@ -627,6 +627,20 @@ fn a_check_reports_the_refusals_of_a_run() {
     let [found] = &report.diagnostics[..] else { panic!("{report:?}") };
     assert!(found.message.contains("`model foo` (line 4) is inside"), "{}", found.message);
 
+    // A selection that leaves no subject, with a policy and without: that alone, not what no
+    // subject is left to carry. One subject is enough.
+    for policy in [POLICY, ""] {
+        let files = Files::new(&MODEL.replace("V  = TVV", "V  = TVV * WT / 70"));
+        for (ids, want) in [("1, 2", Some(("E_NO_SCORED_OBSERVATIONS", Some(5)))), ("1", None)] {
+            let rule = format!("[data_selection]\n  ignore_subjects = [{ids}]\n");
+            let path = files.spec(&format!("{HEAD}{rule}{policy}"));
+            let report = validate_model_file(path.to_str().unwrap(), None);
+            let errors = report.diagnostics.iter().filter(|d| d.is_error());
+            let errors: Vec<_> = errors.map(|d| (d.code.as_str(), d.line)).collect();
+            assert_eq!(errors, Vec::from_iter(want), "{report:?}");
+        }
+    }
+
     // A note of the run is a warning of the check.
     let path = files.spec(&format!("{HEAD}{POLICY}[simulation]\n  times = [1]\n"));
     let report = validate_model_file(path.to_str().unwrap(), None);
@@ -1119,6 +1133,49 @@ fn a_run_that_cannot_be_written_still_runs() {
     let (run, result) = run(one, &data);
     assert_eq!(run.record.resolved_text, None);
     assert!(!result.warnings.join("|").contains("resolved spec"), "{:?}", result.warnings);
+}
+
+/// Every simulation refuses a dataset its selection emptied, by the rule `ferx check` has. A
+/// population the caller made empty is simulated as before.
+#[test]
+fn a_selection_that_leaves_no_subject_is_refused() {
+    let files = Files::new(MODEL);
+    let mut spec = load(&files, POLICY);
+    let run = spec.resolve_adaptive(&RunArguments::default()).unwrap();
+    let read = |ids: &[&str]| {
+        let mut opts = FitOptions::default();
+        opts.ignore_subjects = ids.iter().map(|id| id.to_string()).collect();
+        let filter = crate::api::run::build_selection_filter(&opts).unwrap();
+        crate::api::run::read_population_for_simulation(
+            &spec.parsed.model,
+            &spec.parsed.covariate_decls,
+            run.data.as_deref().unwrap(),
+            None,
+            None,
+            filter.as_ref(),
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let model = &spec.parsed.model;
+    let policy = spec.parsed.adaptive_dosing.as_ref().unwrap();
+    let inputs = AdaptiveInputs::new(&model.default_params);
+    let adaptive = |p: &Population| simulate_adaptive_run(&run, model, p, &inputs, policy);
+    let fixed = |p: &Population| crate::simulate_with_seed(model, p, &model.default_params, 1, 7);
+
+    let mut empty = read(&["1", "2"]);
+    assert!(empty.subjects.is_empty());
+    for err in [adaptive(&empty).unwrap_err(), fixed(&empty).unwrap_err()] {
+        assert_eq!(err.code(), Some("E_NO_SCORED_OBSERVATIONS"), "{err}");
+        assert!(err.to_string().contains("it removed all 2"), "{err}");
+    }
+    let one = read(&["1"]);
+    assert_eq!(one.subjects.len(), 1);
+    assert!(!adaptive(&one).unwrap().ledger.is_empty() && !fixed(&one).unwrap().is_empty());
+    // No subject to begin with: the selection removed none.
+    empty.exclusions.as_mut().unwrap().excluded_subject_ids.clear();
+    assert!(fixed(&empty).unwrap().is_empty());
 }
 
 /// An adaptive run says which `[simulation]` keys it does not read.

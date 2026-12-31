@@ -1855,6 +1855,10 @@ fn analytical_closed_form_dispatched(model: &CompiledModel) -> bool {
 pub(crate) fn check_simulation_data(
     model: &CompiledModel, population: &Population,
 ) -> Vec<Diagnostic> {
+    // Alone, as `fit()` has it (#3190): the checks below would report symptoms of it.
+    if let Some(d) = emptied_by_selection(population) {
+        return vec![d];
+    }
     let mut diags = check_unbound_theta_levels(model, UnboundLevelsEntry::Simulate);
     diags.extend(check_covariate_model_bound(model));
     diags.extend(check_covariate_levels(model, population));
@@ -1872,6 +1876,20 @@ pub(crate) fn check_simulation_data(
     diags.extend(check_theta_gather_indices(model, population));
     diags.extend(check_residual_magnitude(model, population));
     diags
+}
+
+/// A data selection that leaves no subject: a simulation of it is an empty result that looks
+/// like an answer (#948). A population that is empty for another reason is the caller's own.
+fn emptied_by_selection(population: &Population) -> Option<Diagnostic> {
+    let x = population.exclusions.as_ref()?;
+    (population.subjects.is_empty() && !x.excluded_subject_ids.is_empty()).then(|| {
+        let message = format!(
+            "the data selection leaves no subject to simulate: it removed all {}. Check its \
+             `ignore` / `accept` / `ignore_subjects` rules.",
+            x.excluded_subject_ids.len()
+        );
+        Diagnostic::error("E_NO_SCORED_OBSERVATIONS", message).with_block("data_selection")
+    })
 }
 
 /// All data-dependent *fatal* compatibility checks between a compiled model and

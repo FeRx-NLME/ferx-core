@@ -2733,4 +2733,8 @@ fn set_option_edits_the_line_the_parser_reads() {
         "[simulation]\n  seed = 1\n  seed = 9  # last wins\n  n_sim = 3\n\n[data]\n  path = a b.csv\n"
     );
     assert!(text.set_option("data", "path", "a#b.csv").unwrap_err().contains("comment marker"));
+    // `[data]` reads `PATH` too, and its last line wins.
+    let mut text = ModelText::parse("[data]\n  path = a.csv\n  PATH = b.csv\n").unwrap();
+    text.set_option("data", "path", "c.csv").unwrap();
+    assert_eq!(text.render(), "[data]\n  path = a.csv\n  PATH = c.csv\n");
 }
