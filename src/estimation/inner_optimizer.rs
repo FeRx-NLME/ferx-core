@@ -4311,15 +4311,22 @@ fn find_ebe_iov_seeded(
         None => eta_init,
     };
     let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
-    if warm.is_none() && model.frem_config.is_some() {
-        // A cold start has each FREM η at its covariate row's own value; see [`cold_eta_seed`].
-        let seed = cold_eta_seed(model, subject, params, n_eta);
-        x.iter_mut().zip(&seed).for_each(|(x, s)| *x += s);
-    }
     // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
     let joint = warm.is_some_and(|w| w.len() == n_flat);
     let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
+    // A cold start, the outer loop's all-zero placeholder included, has each FREM η at its
+    // covariate row's own value; see [`cold_eta_seed`]. All zeros without FREM.
+    let cold_seed = cold_eta_seed(model, subject, params, n_eta);
+    if !warm_start {
+        x.iter_mut().zip(&cold_seed).for_each(|(x, s)| *x += s);
+    }
+    // The cold point the recoveries below restart from: the prior mode under that seed, κ = 0.
+    let cold_point = || {
+        let mut cold = vec![0.0; n_flat];
+        cold.iter_mut().zip(mu.iter().zip(&cold_seed)).for_each(|(c, (m, s))| *c = m + s);
+        cold
+    };
     #[cfg(test)]
     with_recording(|r| {
         r.starts.push(IovStart {
@@ -4826,8 +4833,7 @@ fn find_ebe_iov_seeded(
     let bfgs_converged = primary.converged();
     let (nm_converged, mut used_fallback) = if !bfgs_converged {
         let partial = x.clone();
-        let mut cold = vec![0.0; n_flat];
-        cold[..n_eta].copy_from_slice(&mu);
+        let cold = cold_point();
         if skip_ode_iov_nm_fallback(model) {
             (false, false)
         } else {
@@ -5033,8 +5039,7 @@ fn find_ebe_iov_seeded(
     if !skip_ode_iov_nm_fallback(model)
         && iov_prior_maha(&x, &mu, n_eta, n_kappa, k_occasions, nested, params) > runaway_limit
     {
-        let mut seed = vec![0.0; n_flat];
-        seed[..n_eta].copy_from_slice(&mu);
+        let seed = cold_point();
         // Certified on stationarity, polish held inside the runaway limit (#1527).
         let (cold, cold_ok) = cert.nelder_mead_recover(&obj, seed, &|p| {
             iov_prior_maha(p, &mu, n_eta, n_kappa, k_occasions, nested, params) <= runaway_limit
