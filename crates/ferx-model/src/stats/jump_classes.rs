@@ -1313,7 +1313,13 @@ impl JumpClasses {
             // this narrow holds nothing.
             places.dedup_by(|next, last| {
                 let one = next.a - last.b < 1e-12 * sd;
-                last.b = if one { next.b } else { last.b };
+                if one {
+                    last.b = next.b;
+                }
+                // The name of what follows is that of a search that missed the equality.
+                if one && next.k == last.k {
+                    last.to = next.to;
+                }
                 one
             });
             Ok(places)
