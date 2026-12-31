@@ -1,4 +1,6 @@
 pub mod agq;
+#[cfg(test)]
+mod jump_axes_tests;
 pub(crate) use ferx_model::estimation::gauss_hermite;
 // `pub(crate)` like `covariance`: every item is an internal detail of the covariance step, and
 // nothing outside the crate has a reason to name them. Keeping it out of the public API also
@@ -50,6 +52,7 @@ pub(crate) mod profile;
 pub mod run_covariance;
 pub mod run_sir;
 pub mod saem;
+pub(crate) mod saem_balanced;
 pub mod saem_conddist;
 pub(crate) mod saem_hmc;
 pub(crate) mod saem_imh;

@@ -2492,6 +2492,7 @@ pub ferx_model::types::CompiledModel::gradient_method: ferx_model::types::Gradie
 pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
 pub ferx_model::types::CompiledModel::indiv_param_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::indiv_param_partials: ferx_model::parser::model_parser::IndivParamPartials
+pub ferx_model::types::CompiledModel::jump_sources: core::option::Option<ferx_model::parser::jump_sources::JumpSources>
 pub ferx_model::types::CompiledModel::kappa_densities: alloc::vec::Vec<ferx_model::stats::eta_density::EtaDensity>
 pub ferx_model::types::CompiledModel::kappa_distributions: alloc::vec::Vec<core::option::Option<ferx_model::types::EtaDistribution>>
 pub ferx_model::types::CompiledModel::kappa_init_as_sd: alloc::vec::Vec<bool>
@@ -2499,7 +2500,6 @@ pub ferx_model::types::CompiledModel::kappa_mu_refs: std::collections::hash::map
 pub ferx_model::types::CompiledModel::kappa_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::kappa_param_types: alloc::vec::Vec<ferx_model::types::EtaParamType>
 pub ferx_model::types::CompiledModel::kappa_weights: alloc::vec::Vec<core::option::Option<ferx_model::types::KappaWeight>>
-pub ferx_model::types::CompiledModel::likelihood_may_jump: bool
 pub ferx_model::types::CompiledModel::log_transform: bool
 pub ferx_model::types::CompiledModel::mixture: core::option::Option<ferx_model::types::MixtureSpec>
 pub ferx_model::types::CompiledModel::mu_refs: std::collections::hash::map::HashMap<alloc::string::String, ferx_model::types::MuRef>
@@ -2576,6 +2576,8 @@ pub fn ferx_model::types::CompiledModel::sync_ode_solver_opts(&mut self, opts: &
 pub fn ferx_model::types::CompiledModel::theta_blocks(&self) -> &ferx_model::parser::model_parser::ThetaBlocks
 pub fn ferx_model::types::CompiledModel::tte_cmts(&self) -> alloc::vec::Vec<usize>
 pub fn ferx_model::types::CompiledModel::uses_closed_form_ltbs_inner(&self) -> bool
+impl ferx_model::types::CompiledModel
+pub fn ferx_model::types::CompiledModel::jump_axes(&self, subject: &ferx_model::types::Subject) -> alloc::vec::Vec<bool>
 impl core::fmt::Debug for ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct ferx_model::types::CondDist
