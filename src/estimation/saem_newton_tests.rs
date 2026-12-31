@@ -488,6 +488,7 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
         draws: vec![],
         outer: Default::default(),
         curves: vec![],
+        balanced: vec![],
         blocks: vec![vec![]],
     };
     (newton, at)
