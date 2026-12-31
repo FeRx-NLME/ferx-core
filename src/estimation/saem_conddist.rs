@@ -35,7 +35,6 @@ use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::stats::convergence::ess_bulk;
-use crate::stats::eta_density::edge_kind;
 use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 use crate::types::EtaDistribution;
 use crate::types::*;
@@ -205,6 +204,43 @@ pub fn run_conditional_distribution(
     conditional_distribution(model, population, params, None, warm_etas, warm_kappas, options).0
 }
 
+/// Distribution-based η-shrinkage: 1 - sampleSD_i(cond_mean[i][j]) / √Ω_jj.
+// Uses the N−1 sample SD of the per-subject conditional means (matches the
+// `var()` convention saemix uses for its shrinkage). NaN with < 2 subjects.
+pub(crate) fn shrinkage(
+    model: &CompiledModel, params: &ModelParameters, maps: &[Option<EtaDistribution>],
+    cond_mean: &[Vec<f64>],
+) -> Vec<f64> {
+    let n_subjects = cond_mean.len();
+    (0..cond_mean.first().map_or(0, Vec::len))
+        .map(|j| {
+            if n_subjects < 2 {
+                return f64::NAN;
+            }
+            // Return NaN for degenerate Ω_jj — parity with mode-based shrinkage_eta, which
+            // for a mixture also reads the base Ω.
+            if params.omega.matrix[(j, j)] < SAEM_OMEGA_DIAG_FLOOR {
+                return f64::NAN;
+            }
+            let m: f64 = cond_mean.iter().map(|cm| cm[j]).sum::<f64>() / n_subjects as f64;
+            let var: f64 = cond_mean.iter().map(|cm| (cm[j] - m).powi(2)).sum::<f64>()
+                / (n_subjects - 1) as f64;
+            // A `density` ETA's means are effects: against the effect's prior SD (NaN
+            // where it has none in closed form).
+            let omega_sd = match maps.get(j).and_then(Option::as_ref) {
+                Some(d) => crate::stats::eta_density::effect_sd(
+                    d,
+                    params.omega.matrix[(j, j)],
+                    model,
+                    &params.theta,
+                ),
+                None => params.omega.matrix[(j, j)].sqrt(),
+            };
+            1.0 - var.sqrt() / omega_sd
+        })
+        .collect()
+}
+
 /// [`run_conditional_distribution`] and its warnings. `mixest`: a mixture's most likely class per
 /// subject, in which the subject is sampled, as its mode is reported.
 pub(crate) fn conditional_distribution(
@@ -284,7 +320,7 @@ pub(crate) fn conditional_distribution(
 
             let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
             // A density with a positive edge keeps the walk, as in the fit.
-            if options.saem_kernel == SaemKernel::Hmc && edge_kind(model).is_none() {
+            if options.saem_kernel == SaemKernel::Hmc {
                 let warm = levels::chain_z(model, subject, &eta, &kappas);
                 let schedule = schedule.as_ref();
                 if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
@@ -448,36 +484,7 @@ pub(crate) fn conditional_distribution(
     let cond_sd: Vec<Vec<f64>> = results.iter().map(|r| r.sd.clone()).collect();
     let samples: Vec<Vec<Vec<f64>>> = results.into_iter().map(|r| r.samples).collect();
 
-    // Distribution-based η-shrinkage: 1 - sampleSD_i(cond_mean[i][j]) / √Ω_jj.
-    // Uses the N−1 sample SD of the per-subject conditional means (matches the
-    // `var()` convention saemix uses for its shrinkage). NaN with < 2 subjects.
-    let shrinkage: Vec<f64> = (0..n_eta)
-        .map(|j| {
-            if n_subjects < 2 {
-                return f64::NAN;
-            }
-            // Return NaN for degenerate Ω_jj — parity with mode-based shrinkage_eta, which
-            // for a mixture also reads the base Ω.
-            if params.omega.matrix[(j, j)] < SAEM_OMEGA_DIAG_FLOOR {
-                return f64::NAN;
-            }
-            let m: f64 = cond_mean.iter().map(|cm| cm[j]).sum::<f64>() / n_subjects as f64;
-            let var: f64 = cond_mean.iter().map(|cm| (cm[j] - m).powi(2)).sum::<f64>()
-                / (n_subjects - 1) as f64;
-            // A `density` ETA's means are effects: against the effect's prior SD (NaN
-            // where it has none in closed form).
-            let omega_sd = match maps.get(j).and_then(Option::as_ref) {
-                Some(d) => crate::stats::eta_density::effect_sd(
-                    d,
-                    params.omega.matrix[(j, j)],
-                    model,
-                    &params.theta,
-                ),
-                None => params.omega.matrix[(j, j)].sqrt(),
-            };
-            1.0 - var.sqrt() / omega_sd
-        })
-        .collect();
+    let shrinkage = shrinkage(model, params, &maps, &cond_mean);
 
     (CondDist { cond_mean, cond_sd, samples, shrinkage, nsamp, burnin }, warnings)
 }
@@ -727,42 +734,6 @@ mod tests {
         assert_eq!(without.samples, run(&subject, SaemKernel::RandomWalk).samples);
     }
 
-    /// A density that ends where it is positive is sampled by the walk under `saem_kernel = hmc`
-    /// too, as the fit samples it.
-    #[test]
-    fn a_density_with_a_positive_edge_keeps_the_walk() {
-        let model = crate::parser::model_parser::parse_model_string(
-            "[parameters]\n  theta TVCL(0.5, 0.01, 100.0)\n  theta TVV(10.0, 0.1, 500.0)\n  \
-             omega ETA_CL ~ 0.09 density uniform\n  sigma ADD ~ 0.5 (sd)\n\
-             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n\
-             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ additive(ADD)\n",
-        )
-        .expect("the model parses");
-        let population = Population {
-            subjects: vec![one_subject()],
-            covariate_names: Vec::new(),
-            dv_column: "DV".into(),
-            input_columns: vec![],
-            exclusions: None,
-            warnings: vec![],
-        };
-        let run = |kernel: SaemKernel| {
-            let opts = FitOptions {
-                saem_kernel: kernel,
-                saem_conddist_nsamp: 50,
-                saem_conddist_keep_samples: true,
-                saem_seed: Some(5),
-                ..Default::default()
-            };
-            let (params, warm) = (&model.default_params, [DVector::zeros(1)]);
-            run_conditional_distribution(&model, &population, params, &warm, &[Vec::new()], &opts)
-                .samples
-        };
-        assert_eq!(run(SaemKernel::Hmc), run(SaemKernel::RandomWalk));
-    }
-
-    /// A mixture's subject is sampled in its class, under both kernels, against quadrature with
-    /// that class's Ω and σ; a chain that mixes raises no warning, also at the default 200 draws.
     /// The residual error leaves the prior its say: under the base Ω the posterior is half as wide.
     #[test]
     fn mixture_subject_is_sampled_in_its_class_and_few_draws_warn() {

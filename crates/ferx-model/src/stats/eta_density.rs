@@ -1839,18 +1839,25 @@ pub fn fit_refusal(
     // A kink or an edge under a method whose reported objective reads the prior's curvature
     // at the EBE: the FOCE family, Laplace, VI's Laplace objective, and SAEM under
     // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
-    // FOCEI and Laplace run on the twin in normal scores.
+    // all but FOCE and GN run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
-    // VI's Gaussian guide draws outside a bounded support; it runs on the twin.
-    if options.method_chain().contains(&M::Vi)
-        && bounded_latent(model)
-        && !matches!(model.normal_scores, Some(Ok(_)))
-    {
-        return Some(
-            "`method = vi` reads a bounded `density` random effect as a function of a standard \
-             normal score, which this model does not admit. Fit it with `method = saem`"
-                .to_string(),
-        );
+    // VI's Gaussian guide draws outside a bounded support, and a positive edge gives SAEM and
+    // the importance samplers no score for its width: both run on the twin.
+    let needs_twin = options.method_chain().into_iter().find(|m| match m {
+        M::Vi => bounded_latent(model),
+        M::Saem | M::Imp | M::Impmap => edge_kind(model).is_some(),
+        _ => false,
+    });
+    if let Some(m) = needs_twin.filter(|_| !matches!(model.normal_scores, Some(Ok(_)))) {
+        return Some(format!(
+            "`method = {}` reads a `density` random effect with this support as a function of a \
+             standard normal score, which this model does not admit: {}",
+            m.label(),
+            match &model.normal_scores {
+                Some(Err(why)) => why.as_str(),
+                _ => "its shape may leave the range the model file declares",
+            }
+        ));
     }
     if let Some((k, eta)) = kink_kind(model, params) {
         let no_twin = match &model.normal_scores {
@@ -1860,7 +1867,7 @@ pub fn fit_refusal(
         };
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
-                M::FoceI | M::Laplace | M::Vi if no_twin.is_none() => return None,
+                M::FoceI | M::Laplace | M::Vi | M::Saem if no_twin.is_none() => return None,
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its
                 // Hessian only places the nodes); Laplace at one node is the curvature.
                 M::Laplace if options.agq_eval_only && options.n_agq > 1 => return None,
@@ -1886,8 +1893,7 @@ pub fn fit_refusal(
                 match no_twin {
                     None =>
                         "Fit it with `method = focei` or `laplace`, which read the effect as a \
-                             function of a standard normal score, or with `imp`, `saem` (with \
-                             `saem_ofv = saem`, `imp` or `agq`) or `bayes`"
+                             function of a standard normal score, or with `imp`, `saem` or `bayes`"
                             .to_string(),
                     Some(why) => format!(
                         "FOCEI and Laplace would read the effect as a function of a standard \

@@ -353,8 +353,8 @@ The per-kind check against reconverged finite differences of the objective is in
 - **SAEM / MCEM**: a density group's ω and shape θ have no sufficient
   statistic, so they move by Fisher scoring on their exact score, one step per
   SAEM iteration (NONMEM's rule for such parameters) and to convergence per
-  MCEM iteration. Gaussian ETAs keep their closed form. Where the density is
-  positive at its edge SAEM takes [another score](#edge-score).
+  MCEM iteration. Gaussian ETAs keep their closed form. A density
+  positive at its edge runs [on its normal score](#normal-scores).
 - **Bayes**: the η and θ moves score the exact prior (so the shape θs are
   sampled against it). A density group's Ω block has no conjugate update, so it
   moves by a Metropolis step on its log-Cholesky factor, under the marginal the
@@ -374,63 +374,28 @@ A density ETA is not mu-referenced, with one exception: `density lognormal`
 that Gaussian ETA, mu-referencing and every closed form included, and reports
 `lognormal` as its distribution.
 
-### The width of a density that ends where it is positive {#edge-score}
+### Densities that run on their normal score {#normal-scores}
 
-The edge of `uniform`, `arcsine`, `pareto`, `gpd` or `loguniform` moves with its
-parameter $\psi$ (ω, or the shape θ). EM then fails: a $\psi$ that puts a draw outside
-has likelihood zero, so the width can only shrink. For a uniform on $(-a, a)$ the
-score of the prior in $\ln a$ is $-1$ for every draw. The failure is known (Punzo
-and Bagnato, arXiv 2006.12180, section 3.2 and appendix D, who leave EM for ECME).
+Some densities are fitted as a function of a standard normal score $z$,
+$\eta = F^{-1}(\Phi(z); \psi)$ (the probability integral transform; Nelson et al.
+2006, Liu and Yu 2008). The prior of $z$ is normal and has no edge; $\psi$ (ω and
+the shape θs) sits in the data term, where it is estimated like a θ without a
+random effect. Estimates, ω, EBEs, shrinkage and the conditional distribution are
+reported on the effect's own scale.
 
-SAEM steps on the score of the marginal instead. With $F$ the distribution
-function, $p$ the density and $U$ the negative log-likelihood of the data, write
-$z = F^{-1}(u; \psi)$ with $u$ uniform. The support of $u$ is fixed, so
+| Method | Effects that run on their score |
+|---|---|
+| SAEM, IMP, IMPMAP | `uniform`, `arcsine`, `loguniform`, `pareto`, `gpd` |
+| VI | those and every other density with a bounded support |
+| FOCEI, Laplace | those with a kink or an edge |
 
-$$\partial_\psi \ln p(y) = -E[w\,\partial_z U], \qquad w = \partial_\psi F^{-1}(u; \psi) = -\partial_\psi F / p.$$
+A positive edge moves with $\psi$, so on the effect's own scale EM can only shrink
+the width: a $\psi$ that puts one draw outside has likelihood zero (Punzo and
+Bagnato, arXiv 2006.12180, appendix D).
 
-This is noisy where the data say much, and it is needed only near an edge. For any
-$h$ that is zero at the edges, integration by parts leaves no boundary term, and
-with $\partial_z(w p) = -\partial_\psi p$
-
-$$\partial_\psi \ln p(y) = E\big[h\,\partial_\psi \ln p - w\,\{(1-h)\,\partial_z U + h'\}\big].$$
-
-$h$ is one except over the last standard deviation of the subject's own earlier draws
-before an edge, where it falls to zero. The information is the sum of the outer
-products, averaged as elsewhere, but without the present draws: one beside the edge has a large
-score and would shorten its own step. A step is at most half a unit of $\ln a$ (of the logit of a
-shape), and shorter where it would leave every draw outside. A draw that the new edge
-leaves outside is put back where it was between the edges. We
-found no earlier use of this form.
-
-A `gpd` needs a long run: with 60 subjects it ended 12 −2 log L units above the best
-after 400 iterations and 0.3 after 2,000. Its upper edge fixes the largest parameter
-value, so the typical value and ω can only move together. A start far from the
-estimate also takes time. SAEM warns that a width was still moving when, over the
-second half of the averaging phase, the mean score is at least 10 (5 % more or less
-width then changes −2 log L by one) and ten times its standard error. The warning
-does not see the slow `gpd`, and with few subjects some fits stay a few units above the
-best without it (7 of 480 with 3 to 12 subjects more than 3, at most 5.3). Compare a
-second seed.
-
-SAEM cannot do this for the margin of a copula, a density cut by `truncated`, or a
-model without gradients. It then warns, by name, that the width is unreliable. IMP and IMPMAP report the
-second moment of their draws as ω for a density with a bounded support, which is not
-its estimate: near it for a uniform, far off for a `gpd` (0.66 for 0.2 on one data
-set). VI stops on such an effect with an
-objective that is not finite. A form without
-an edge, which AGQ fits too, is a fixed uniform on (0, 1) with its width as a θ:
-
-```
-[parameters]
-  theta TVCL(4.0, 0.1, 100.0)
-  theta MU(0.5, 0.01, 0.99) FIX
-  theta WIDTH(0.4, 0.01, 3.0)
-  omega ETA_CL ~ 0.0833333 FIX density beta(MU)
-
-[individual_parameters]
-  S  = ETA_CL
-  CL = TVCL * exp(WIDTH * (2 * S - 1))
-```
+SAEM samples such a model with `saem_kernel = hmc`, which moves the widths
+together with the effects, and says so. A `saem_kernel` set to `rw` or `imh` is
+kept, with a warning: the widths then move slowly.
 
 ## Reporting
 
@@ -516,11 +481,12 @@ eta_effect_quantiles, eta_effects}` give the rest.
 Seven kinds have a kink or a hard edge where their density is still positive:
 `laplace` and `symtriangular` (the peak), `uniform`, `arcsine`, `loguniform`
 and `pareto` (the edges), and `gpd` (its upper edge for ω < 1). A method whose
-reported objective reads the prior's curvature at the EBE gets a curvature that
-does not exist at a kink and cannot see an edge. So these kinds are
-**refused** with `E_DENSITY_UNSUPPORTED`, naming the ETA, under FOCE, FOCEI, the
-Gauss–Newton pair, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
-`saem_ofv = focei`. They run under:
+reported objective reads the prior's curvature at the EBE cannot use them as
+written, so FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
+`saem_ofv = focei` read them [on their normal score](#normal-scores). FOCE and the
+Gauss–Newton pair refuse them with `E_DENSITY_UNSUPPORTED`, as does any method
+for the rare model that has no score form (the message says why). They also run
+under:
 
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`
   (`ofv_type: importance_sampling` in the YAML), not the final Laplace pass an

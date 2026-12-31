@@ -354,7 +354,7 @@ impl NormalScores {
     }
 
     /// The twin's index of the model's θ `k`.
-    fn theta(&self, k: usize) -> usize {
+    pub fn theta(&self, k: usize) -> usize {
         k + if k < self.first { 0 } else { self.n }
     }
 
