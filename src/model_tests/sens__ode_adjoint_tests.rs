@@ -3236,7 +3236,9 @@ const FREM_PROP: (&str, &str) = ("DV ~ proportional(PROP_ERR)", "  sigma PROP_ER
 /// at the second.
 fn frem_iov_subject(model: &CompiledModel, rows: &[(u16, f64)]) -> Subject {
     let pk = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0];
-    let mut times = vec![0.0; rows.len()];
+    // The first record at time 0, the rest at t = 5 with drug present, where the PK
+    // prediction they must not read has a κ slope.
+    let mut times: Vec<f64> = (0..rows.len()).map(|j| if j == 0 { 0.0 } else { 5.0 }).collect();
     times.extend(pk);
     let doses = vec![
         DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
@@ -3259,14 +3261,25 @@ fn frem_iov_subject(model: &CompiledModel, rows: &[(u16, f64)]) -> Subject {
     for (j, r) in rows.iter().enumerate() {
         s.observations[j] = r.1;
     }
+    sort_rows_by_time(&mut s);
     s
 }
 
-/// The exact outer gradient, inner gradient and covariance Hessian of a FREM subject with
-/// occasion effects against reconverged / central differences: ODE and closed form, a
-/// covariate missing and one repeated, and combined error with `iiv_on_ruv`.
-#[test]
-fn frem_with_kappa_derivatives_match_fd() {
+/// Put a fixture's covariate records into time order among its PK rows.
+fn sort_rows_by_time(s: &mut Subject) {
+    let mut order: Vec<usize> = (0..s.obs_times.len()).collect();
+    order.sort_by(|&a, &b| s.obs_times[a].total_cmp(&s.obs_times[b]));
+    s.obs_times = order.iter().map(|&j| s.obs_times[j]).collect();
+    s.observations = order.iter().map(|&j| s.observations[j]).collect();
+    s.fremtype = order.iter().map(|&j| s.fremtype[j]).collect();
+    s.occasions = order.iter().map(|&j| s.occasions[j]).collect();
+}
+
+/// The exact gradients of a FREM subject with occasion effects against reconverged / central
+/// differences: closed form, ODE (a covariate missing, one repeated), combined error with
+/// `iiv_on_ruv`, and transit absorption. `curvature` adds the quadrature gradients and the
+/// covariance Hessians, whose oracles take minutes.
+fn frem_with_kappa_parity(curvature: bool) {
     let ruv = "  omega ETA_RUV ~ 0.04\n";
     let combined = (
         "DV ~ combined(PROP_ERR, ADD_ERR)\n  iiv_on_ruv = ETA_RUV",
@@ -3285,10 +3298,6 @@ fn frem_with_kappa_derivatives_match_fd() {
         assert!(recorder_in_scope(&model) && outer_model_in_scope(&model));
         let s = frem_iov_subject(&model, rows);
         let outer = iov_parity(&model, &s, true);
-        let (hess, _) = hessian_gaps_for(&model, &s, Objective::Focei);
-        let (laplace_h, _) = hessian_gaps_for(&model, &s, Objective::Agq { n_agq: 1, exact: true });
-        let laplace = fd_oracle_agq(&model, &s, 1, true);
-        let agq = fd_oracle_agq(&model, &s, 3, true);
         // The inner gradient and Hessian against differences of the inner objective.
         let p = moved_params(&model);
         let b: Vec<f64> = (0..model.n_eta + 2 * model.n_kappa)
@@ -3336,22 +3345,33 @@ fn frem_with_kappa_derivatives_match_fd() {
                 inner_h = inner_h.max((h[(j, k)] - fd).abs() / (1.0 + fd.abs()));
             }
         }
-        eprintln!(
-            "{name}: outer {outer:.2e}, laplace {laplace:.2e}, agq3 {agq:.2e}, cov {hess:.2e}, \
-             laplace cov {laplace_h:.2e}, inner {inner:.2e}, inner H {inner_h:.2e}"
-        );
-        for (what, v, tol) in [
-            ("outer", outer, 1e-6),
-            ("laplace", laplace, 1e-6),
-            ("agq", agq, 1e-6),
-            ("cov", hess, 1e-4),
-            ("laplace cov", laplace_h, 1e-4),
-            ("inner", inner, 1e-6),
-            ("inner H", inner_h, 1e-6),
-        ] {
+        let mut gaps =
+            vec![("outer", outer, 1e-6), ("inner", inner, 1e-6), ("inner H", inner_h, 1e-6)];
+        if curvature {
+            let laplace = Objective::Agq { n_agq: 1, exact: true };
+            gaps.extend([
+                ("cov", hessian_gaps_for(&model, &s, Objective::Focei).0, 1e-4),
+                ("laplace cov", hessian_gaps_for(&model, &s, laplace).0, 1e-4),
+                ("laplace", fd_oracle_agq(&model, &s, 1, true), 1e-6),
+                ("agq", fd_oracle_agq(&model, &s, 3, true), 1e-6),
+            ]);
+        }
+        for (what, v, tol) in gaps {
+            eprintln!("{name} {what}: {v:.2e}");
             assert!(v < tol, "{name} {what}: {v:.2e}");
         }
     }
+}
+
+#[test]
+fn frem_with_kappa_derivatives_match_fd() {
+    frem_with_kappa_parity(false);
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn frem_with_kappa_quadrature_and_covariance_match_fd() {
+    frem_with_kappa_parity(true);
 }
 
 /// The search and the route report run the analytic inner gradient for such a subject.
@@ -3369,6 +3389,130 @@ fn a_frem_subject_with_kappa_searches_analytically() {
     let p = &model.default_params;
     assert!(analytic_iov_inner_supported(&model, &s, p));
     assert!(iov_inner_subject_route(&model, &s, &p.theta).is_some());
+}
+
+/// Closed-form absorption with FREM and κ keeps the analytic walk (#3829), not the ODE twin.
+#[test]
+fn frem_with_kappa_on_closed_form_absorption_takes_the_walk() {
+    let (error, sigmas) = ("transit DV ~ proportional(PROP_ERR)", FREM_PROP.1);
+    let model = frem_iov_model(false, error, sigmas, "");
+    let s = frem_iov_subject(&model, &[(100, 84.0), (200, 31.0)]);
+    assert!(crate::sens::provider::absorption_walk_sens_in_scope(&model, &s));
+}
+
+/// The outer loop's first evaluation hands the search an all-zero placeholder, which is a
+/// cold start: the covariate η begin at their rows, as with no start at all (#3829).
+#[test]
+fn a_placeholder_start_of_a_frem_occasion_search_is_the_cold_start() {
+    use crate::estimation::inner_optimizer::find_ebe;
+    let model = frem_iov_model(false, FREM_PROP.0, FREM_PROP.1, "");
+    let s = frem_iov_subject(&model, &[(100, 84.0), (200, 31.0)]);
+    let zeros = vec![0.0; model.n_eta];
+    let at = |start| find_ebe(&model, &s, &model.default_params, 200, 1e-5, start, None, 0);
+    let (cold, placeholder) = (at(None), at(Some(&zeros[..])));
+    assert_eq!(cold.eta, placeholder.eta);
+    assert_eq!(cold.kappas, placeholder.kappas);
+}
+
+/// A subject with covariate rows and an event record: the joint marginal scores the rows at
+/// `EPSCOV²`, with and without occasion effects. A hazard free of η adds the same event term
+/// whether or not there are covariate rows; an η-dependent one checks the outer gradient.
+#[cfg(feature = "survival")]
+#[test]
+fn frem_rows_keep_their_variance_beside_an_event_record() {
+    use crate::types::{EventType, ObsRecord};
+    let model = |iov: bool, hazard: &str| {
+        let kappa = if iov { "  kappa KAPPA_CL ~ 0.03\n" } else { "" };
+        let (plus, occ) = if iov { (" + KAPPA_CL", "  iov_column = OCC\n") } else { ("", "") };
+        tight(
+            parse_model_string(&format!(
+                "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+                 theta TV_WT(72.0, 1.0, 500.0)\n  theta TVLAM(0.05, 0.001, 10.0)\n  \
+                 block_omega (ETA_CL, ETA_WT_FREM) = [\n    0.09,\n    1.2, 111.56\n  ]\n{kappa}  \
+                 sigma PROP_ERR ~ 0.1 (sd)\n  sigma EPSCOV ~ 0.30 (sd)\n[individual_parameters]\n  \
+                 CL = TVCL * exp(ETA_CL{plus})\n  V = TVV\n[structural_model]\n  \
+                 pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+                 [event_model]\n  cmt = 3\n  family = exponential\n  scale = {hazard}\n\
+                 [fit_options]\n{occ}  frem_predictions = TV_WT/ETA_WT_FREM:100\n  \
+                 frem_sigma = EPSCOV\n"
+            ))
+            .unwrap(),
+        )
+    };
+    let subject = |iov: bool, rows: &[f64], event: bool| {
+        let pk = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0];
+        let mut times = vec![0.0; rows.len()];
+        times.extend(pk);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let mut s = subject_shell(doses, &times);
+        if iov {
+            s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
+            s.dose_occasions = vec![1, 2];
+        } else {
+            s.dose_occasions = vec![1, 1];
+        }
+        s.fremtype = rows.iter().map(|_| 100).chain(pk.iter().map(|_| 0)).collect();
+        s.observations = rows.iter().copied().chain([3.1, 2.2, 0.9, 3.6, 2.4, 1.3]).collect();
+        if event {
+            let event_type = EventType::Exact;
+            s.obs_records =
+                vec![ObsRecord::Event { time: 15.0, event_type, entry_time: 0.0, cmt: 3 }];
+        }
+        s
+    };
+    let rows = [84.0, 83.0];
+    for iov in [false, true] {
+        let flat = model(iov, "TVLAM");
+        let added = |r: &[f64]| {
+            frem_objective(&flat, &subject(iov, r, true), true)
+                - frem_objective(&flat, &subject(iov, r, false), true)
+        };
+        let (with_rows, without) = (added(&rows), added(&[]));
+        assert!(with_rows.is_finite() && without.abs() > 0.1 && without.abs() < 1e3);
+        eprintln!("iov {iov}: event term {with_rows} vs {without}");
+        assert!((with_rows - without).abs() < 1e-7, "iov {iov}: {with_rows} vs {without}");
+
+        // Rows alone: the Gaussian closed form plus that event term.
+        let (r, wwt, s2) = ([12.0f64, 11.0], 111.56, 0.09);
+        let (sum, sq) = (r[0] + r[1], r[0] * r[0] + r[1] * r[1]);
+        let closed = 0.5
+            * ((sq - wwt * sum * sum / (s2 + 2.0 * wwt)) / s2
+                + 2.0 * f64::ln(s2)
+                + f64::ln(1.0 + 2.0 * wwt / s2));
+        let mut alone = subject(iov, &rows, true);
+        alone.obs_times.truncate(2);
+        alone.observations.truncate(2);
+        alone.fremtype.truncate(2);
+        alone.obs_cmts.truncate(2);
+        alone.cens.truncate(2);
+        alone.occasions.truncate(2);
+        let got = frem_objective(&flat, &alone, true);
+        assert!((got - closed - without).abs() < 1e-7 * closed.abs(), "iov {iov}: {got}");
+
+        // Each row's own term, as the non-finite-objective report reads it.
+        let s = subject(iov, &rows, true);
+        let p = &flat.default_params;
+        let preds: Vec<f64> = s.observations.iter().map(|_| 72.0).collect();
+        let terms = crate::stats::likelihood::conditional_obs_neg2ll_terms(
+            &flat,
+            &s,
+            &p.theta,
+            &preds,
+            &[0.0, 0.0],
+            &p.sigma.values,
+            flat.residual_cov_at(p),
+        );
+        let want = (84.0f64 - 72.0).powi(2) / 0.09 + 0.09f64.ln();
+        assert!((terms[0] - want).abs() < 1e-9 * want, "iov {iov}: {} vs {want}", terms[0]);
+
+        let tied = model(iov, "TVLAM * exp(0.5 * ETA_CL)");
+        let w = fd_oracle(&tied, &subject(iov, &rows, true), true);
+        eprintln!("iov {iov}: outer gradient {w:.2e}");
+        assert!(w < 5e-5, "iov {iov}: {w:.2e}");
+    }
 }
 
 /// The subject objective at the model's own parameters, the mode re-found.
@@ -3424,7 +3568,8 @@ fn frem_with_kappa_marginal_reduces_to_known_values() {
     let subject = |frem_rows: &[f64], pk: bool, occasions: bool| {
         let pk_times: &[f64] = if pk { &[1.0, 4.0, 10.0, 13.0, 16.0, 22.0] } else { &[] };
         let pk_dv = [3.1, 2.2, 0.9, 3.6, 2.4, 1.3];
-        let mut times = vec![0.0; frem_rows.len()];
+        let mut times: Vec<f64> =
+            (0..frem_rows.len()).map(|j| if j == 0 { 0.0 } else { 5.0 }).collect();
         times.extend_from_slice(pk_times);
         let doses = vec![
             DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
@@ -3440,6 +3585,7 @@ fn frem_with_kappa_marginal_reduces_to_known_values() {
         s.fremtype = frem_rows.iter().map(|_| 100).chain(pk_times.iter().map(|_| 0)).collect();
         s.observations =
             frem_rows.iter().copied().chain(pk_dv.iter().copied().take(pk_times.len())).collect();
+        sort_rows_by_time(&mut s);
         s
     };
     let closed = |rows: &[f64]| {
