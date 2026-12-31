@@ -139,6 +139,94 @@ fn the_orbit_keeps_every_mean_across_a_jump() {
     assert!(mean[8].abs() > 2e-2, "the fixture shows no jump: {mean:?}");
 }
 
+/// Two effects can move a jump, a lag's and a scale's, under a correlated Ω: by random points of
+/// the prior every correction keeps its mean, and σ takes the average over the two effects, not
+/// their sum, which would have the same mean and more noise.
+#[test]
+fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
+    use crate::estimation::saem_balanced::Balanced;
+    let text = MODEL
+        .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
+        .replace(
+            "  omega ETA_CL ~ 0.09\n  omega ETA_V ~ 0.05\n",
+            "  block_omega (ETA_CL, ETA_V, ETA_LAG) = [0.09, 0.03, 0.05, 0.05, 0.02, 0.09]\n",
+        )
+        .replace(
+            "  V  = TVV * exp(ETA_V)",
+            "  V  = TVV * exp(ETA_V)\n  ALAG = TVLAG * exp(ETA_LAG)",
+        )
+        .replace(
+            "pk one_cpt_iv(cl=CL, v=V)",
+            "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)\n[scaling]\n  \
+             obs_scale = if (ETA_V > 0.05) 1.3 else 1.0",
+        )
+        .replace("  sigma PROP ~ 0.04\n  sigma ADD ~ 0.02\n", "  sigma ADD ~ 1.0\n")
+        .replace("DV ~ combined(PROP, ADD)", "DV ~ additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let mut s = subject();
+    s.obs_times = vec![1.0, 1.2, 1.45, 8.0];
+    s.observations = vec![0.5, 2.0, 4.0, 1.6];
+    s.obs_cmts = vec![1; 4];
+    s.cens = vec![0; 4];
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let jumps = jumping_axes(&model, &s);
+    assert_eq!(jumps, [false, true, true]);
+    let both = Balanced::new(&at, &jumps, &target).expect("balanced");
+    let one = [[false, true, false], [false, false, true]]
+        .map(|j| Balanced::new(&at, &j, &target).expect("balanced"));
+    let lowest = target.nll(&at.mode);
+    let correct = |b: &Balanced, z: &[f64], g: &[f64]| {
+        let score = b.score(&at, z, g, &target, &[0]).expect("a score");
+        b.correct(z.to_vec(), score, 0.7)
+    };
+    let (mut mass, mut mean, mut plain, mut apart) = (0.0, [0.0; 13], 0.0, 0.0f64);
+    for i in 0..1 << 16 {
+        // A Kronecker sequence under the prior, weighted by the likelihood.
+        let x = DVector::from_fn(3, |j, _| {
+            let a = [0.8191725133961645, 0.6710436067037893, 0.5497004779019703][j];
+            crate::estimation::importance_sampling::inv_normal_cdf((a * (i as f64 + 0.5)).fract())
+        });
+        let z: Vec<f64> = (&p.omega.chol * x).iter().copied().collect();
+        let zv = DVector::from_column_slice(&z);
+        let w = (lowest - target.nll(&z) + 0.5 * zv.dot(&(&p.omega.inv * &zv))).exp();
+        if !(w > 1e-12) {
+            continue;
+        }
+        let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
+        let c = correct(&both, &z, &g);
+        if i % 997 == 0 {
+            let each = one.each_ref().map(|b| correct(b, &z, &g).sigma[0]);
+            apart = apart.max((c.sigma[0] - (each[0] + each[1]) / 2.0).abs());
+            assert!(apart.is_finite());
+            plain += (each[0] - each[1]).abs();
+        }
+        let (e, o, v) = (&c.mean, &c.outer, &c.virial);
+        let all = [
+            e[0],
+            e[1],
+            e[2],
+            o[(0, 0)],
+            o[(0, 1)],
+            o[(0, 2)],
+            o[(1, 1)],
+            o[(1, 2)],
+            o[(2, 2)],
+            v[0],
+            v[1],
+            v[2],
+            c.sigma[0],
+        ];
+        mass += w;
+        mean.iter_mut().zip(all).for_each(|(m, f)| *m += w * f);
+    }
+    let mean: Vec<f64> = mean.iter().map(|m| m / mass).collect();
+    println!("ORBIT2 means {mean:?} apart {apart:e} spread {plain:e}");
+    assert!(mean.iter().all(|m| m.abs() < 1e-2), "{mean:?}");
+    assert!(plain > 1e-3 && apart < 1e-9, "sigma is not the average: {apart} beside {plain}");
+}
+
 /// The same for the score in every `ln σ`, under each residual error: no code of the correction
 /// knows which one it is.
 #[test]

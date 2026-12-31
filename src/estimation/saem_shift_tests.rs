@@ -877,20 +877,31 @@ fn no_joint_step_where_the_likelihood_can_jump() {
         ))
         .expect("parses")
     };
+    let lagged = "ALAG = TVLAG * exp(ETA_X)";
     let cases = [
-        ("an effect on the lag", "ALAG = TVLAG * exp(ETA_X)", "", false),
+        ("an effect on the lag", lagged, "", false, 0.0),
+        ("the same before an infusion", lagged, "", true, 50.0),
         (
             "a condition",
             "ALAG = TVLAG",
             "[scaling]\n  obs_scale = if (ETA_X > 0) 1.2 else 1.0\n",
             false,
+            0.0,
         ),
-        ("no effect on the lag", "ALAG = TVLAG", "[scaling]\n  obs_scale = exp(ETA_X)\n", true),
+        (
+            "no effect on the lag",
+            "ALAG = TVLAG",
+            "[scaling]\n  obs_scale = exp(ETA_X)\n",
+            true,
+            0.0,
+        ),
     ];
-    for (what, lag, scale, stepped) in cases {
+    for (what, lag, scale, stepped, rate) in cases {
         let model = of(lag, scale);
+        let mut subject = one_subject(&[0.5, 1.5, 4.0], &[1.0, 3.0, 2.0]);
+        subject.doses = vec![DoseEvent::new(0.0, 100.0, 1, rate, false, 0.0)];
         let population = Population {
-            subjects: vec![one_subject(&[0.5, 1.5, 4.0], &[1.0, 3.0, 2.0])],
+            subjects: vec![subject],
             covariate_names: vec![],
             dv_column: "DV".into(),
             input_columns: vec![],

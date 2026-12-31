@@ -276,7 +276,8 @@ impl ShiftStep<'_> {
         // effect, `E[∂_z]` is not zero, and a θ that moves its place has a term of its own. A
         // subject's own θ-score alone would serve the first and not the second, which no flag
         // tells apart per θ.
-        let jumps = |s| model.jump_axes(s).contains(&true);
+        let jumps =
+            |s: &Subject| !crate::estimation::saem_newton::jumping_axes(model, s).is_empty();
         if self.population.subjects.iter().any(jumps) {
             return Err(NoStep::NoResponse);
         }
