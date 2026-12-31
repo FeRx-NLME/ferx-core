@@ -3,10 +3,10 @@
 use super::*;
 use crate::diagnostics::{first_error, EngineError};
 use crate::estimation::inner_optimizer::EbeVariance;
-use crate::estimation::normal_scores;
 use crate::estimation::outer_optimizer::optimize_population;
 use crate::estimation::parameterization::theta_packs_log;
 use crate::estimation::saem;
+use crate::estimation::{jump_classes, normal_scores};
 use crate::pk;
 use ferx_model::dist::{Distribution, StandardNormal};
 #[allow(unused_imports)]
@@ -2120,6 +2120,8 @@ fn fit_inner(
     let mut result: Option<crate::estimation::outer_optimizer::OuterResult> = None;
     // The last estimating stage's own result where it ran on the twin in normal scores.
     let mut twin_run = None;
+    // Whether that stage summed over the intervals between the likelihood's jumps.
+    let mut jumps_split = false;
     let mut accumulated_warnings: Vec<String> = model.parse_warnings.clone();
     accumulated_warnings.extend(pre_run_warnings);
     // Data-reader warnings (W_ADDL_MISSING_II, W_IOV_OCC_MISSING, W_MISSING_DV,
@@ -2549,6 +2551,14 @@ fn fit_inner(
             (Some(s), Some(p)) => (&s.model, p),
             _ => (model, &stage_params),
         };
+        // A stage whose terms are normal at a mode sums over the intervals between the jumps.
+        let split = jump_classes::of_stage(run_model, population, run_params, method)
+            .unwrap_or_else(|why| {
+                accumulated_warnings.push(jump_classes::left_warning(&why));
+                None
+            });
+        jumps_split = split.is_some();
+        let run_params = split.as_ref().unwrap_or(run_params);
         // A density with a kink or an edge (#2669 review, finding 1): the covariance step
         // differentiates the FOCE/FOCEI/AGQ objective, which reads a prior curvature such a
         // kind does not have, and SIR's proposal is that step's matrix. Skipped, with the
@@ -2900,10 +2910,14 @@ fn fit_inner(
             }),
         };
         twin_run = scores.map(|s| (s, normal_scores::kept(&stage_result)));
-        let stage_result = match scores {
+        let mut stage_result = match scores {
             Some(s) => normal_scores::lift(s, stage_result, &stage_params),
             None => stage_result,
         };
+        if split.is_some() {
+            stage_result.params.mixture = None;
+            stage_result.mixture_posteriors = None;
+        }
 
         let stage_cov_secs = stage_result.covariance_wall_time_secs;
         method_wall_times_secs
@@ -3206,6 +3220,10 @@ fn fit_inner(
         for (own, twin) in subjects.iter_mut().zip(scored) {
             own.ofv_contribution = twin.ofv_contribution;
         }
+    }
+    if jumps_split {
+        let at = objective_stage_opts.as_ref().unwrap_or(options);
+        jump_classes::rescore(model, population, &result.params, at, &mut subjects);
     }
     result.warnings.extend(ss_notes);
     let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();

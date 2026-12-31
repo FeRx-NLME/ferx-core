@@ -759,6 +759,12 @@ pub(crate) fn assemble_score_cross_product(
     options: &FitOptions, free_idx: &[usize],
     schedules: Option<&crate::estimation::mixture::ScheduleCache>,
 ) -> Result<(DMatrix<f64>, usize), String> {
+    if crate::estimation::jump_classes::active(template) {
+        let rows = crate::estimation::jump_classes::score_rows(
+            model, population, template, x_hat, options,
+        );
+        return Ok(score_cross_product_of(&rows, free_idx));
+    }
     let n_subj = population.subjects.len();
     let quadrature_options = options.agq_nodes().map(|_| FitOptions {
         inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),

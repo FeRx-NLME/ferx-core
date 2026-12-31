@@ -558,7 +558,7 @@ impl NormalScores {
 const SCORE_REACH: f64 = 37.0;
 
 /// The packed coordinates of `p`, in order.
-fn coords(p: &ModelParameters) -> Vec<PackedCoord> {
+pub(crate) fn coords(p: &ModelParameters) -> Vec<PackedCoord> {
     use crate::types::ParameterKind as K;
     let overrides = p.mixture.iter().flat_map(|m| {
         let omega = m.omega_override_addr.iter().map(|&(c, e)| (K::Omega, e, c + 1));

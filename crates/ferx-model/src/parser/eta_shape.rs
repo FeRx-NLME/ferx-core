@@ -30,6 +30,9 @@ pub(crate) enum ShapeKind {
     ///
     /// [`BinOp::Args`]: crate::parser::model_parser::BinOp::Args
     Quantile(Quantile),
+    /// A score cut to an interval (`stats::jump_classes`), written by the parser alone:
+    /// `[x, A, B]`, and with `given` the shift of both ends by the scores before it.
+    Interval { given: bool },
 }
 
 impl ShapeKind {
@@ -44,6 +47,7 @@ impl ShapeKind {
             ShapeKind::TDist => "tdist",
             ShapeKind::JohnDraper => "johndraper",
             ShapeKind::Quantile(q) => q.kind.name(),
+            ShapeKind::Interval { .. } => "interval",
         }
     }
 
@@ -51,6 +55,7 @@ impl ShapeKind {
     pub(crate) fn arity(self) -> usize {
         match self {
             ShapeKind::Quantile(q) => q.arity(),
+            ShapeKind::Interval { given } => 3 + usize::from(given),
             _ => 2,
         }
     }
@@ -70,7 +75,9 @@ impl ShapeKind {
             ShapeKind::BoxCox => (0.01, -3.0, 3.0),
             ShapeKind::TDist => (80.0, 3.0, 100.0),
             ShapeKind::JohnDraper => (1.0, -3.0, 3.0),
-            ShapeKind::Quantile(_) => unreachable!("no model file names it"),
+            ShapeKind::Quantile(_) | ShapeKind::Interval { .. } => {
+                unreachable!("no model file names it")
+            }
         }
     }
 
@@ -109,6 +116,7 @@ pub(crate) fn shape_g<T: PkNum>(kind: ShapeKind, args: &[T]) -> T {
     let (eta, s) = (args[0], args[1]);
     match kind {
         ShapeKind::Quantile(q) => q.value(args),
+        ShapeKind::Interval { .. } => crate::stats::jump_classes::interval_score(args),
         ShapeKind::BoxCox => expm1_over(eta, s),
         // η·(1 + (η²+1)/(4ν) + (5η⁴+16η²+3)/(96ν²) + (3η⁶+19η⁴+17η²−15)/(384ν³)).
         ShapeKind::TDist => {

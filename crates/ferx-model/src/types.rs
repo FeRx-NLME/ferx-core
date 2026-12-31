@@ -5887,6 +5887,9 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// What the sum over the intervals between the likelihood's jumps needs
+    /// (`stats::jump_classes`), or why there is none; `None` where no random effect moves a jump.
+    pub jump_classes: Option<Result<Box<crate::stats::jump_classes::JumpClasses>, String>>,
     /// What [`Self::jump_axes`] reads; `None` says that every random effect may move a jump.
     pub jump_sources: Option<crate::parser::jump_sources::JumpSources>,
     /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
@@ -6555,6 +6558,9 @@ impl CompiledModel {
         }
         if let Some(Ok(scores)) = self.normal_scores.as_mut() {
             scores.model.sync_ode_solver_opts(opts);
+        }
+        if let Some(Ok(classes)) = self.jump_classes.as_mut() {
+            classes.twin.sync_ode_solver_opts(opts);
         }
     }
 

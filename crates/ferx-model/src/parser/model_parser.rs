@@ -11,8 +11,8 @@ use crate::sim::adaptive::{
     AdaptiveRoute, AdaptiveRule, Comparison, DecisionCovariates, DoseKnowledge, DoseStep,
     DoseValue, IntervalStep,
 };
-use crate::stats::normal_scores;
 use crate::stats::residual_error::FOp;
+use crate::stats::{jump_classes, normal_scores};
 use crate::types::*;
 use regex::Regex;
 use std::collections::HashMap;
@@ -4843,6 +4843,8 @@ pub struct ParseBindings {
     pub model_dir: Option<std::path::PathBuf>,
     /// Compile the model's twin in normal scores (`stats::normal_scores`), not the model.
     pub normal_scores: bool,
+    /// Compile the model's twin over these random effects' intervals (`stats::jump_classes`).
+    pub jump_effects: Vec<usize>,
 }
 
 /// The data-derived bindings a compiled model was parsed with (#1621).
@@ -4908,6 +4910,8 @@ enum ScoreTwin {
     Wanted,
     /// This parse is the twin's: its scores, and its first θ of its own.
     Of(Vec<normal_scores::Score>, usize),
+    /// This parse is the twin's over intervals.
+    Intervals(jump_classes::Layout),
 }
 
 impl ScoreTwin {
@@ -4923,11 +4927,11 @@ impl ScoreTwin {
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
 ) -> Result<ParsedModel, String> {
-    let (mut parsed, twin) = parse_model_or_twin(content, bindings)?;
+    let (mut parsed, twin, switches) = parse_model_or_twin(content, bindings)?;
     if matches!(twin, ScoreTwin::Wanted) {
         let of_twin = ParseBindings { normal_scores: true, ..bindings.clone() };
         let of = &parsed.model;
-        let built = parse_model_or_twin(content, &of_twin).and_then(|(p, twin)| match twin {
+        let built = parse_model_or_twin(content, &of_twin).and_then(|(p, twin, _)| match twin {
             ScoreTwin::Of(s, first) => {
                 Ok(Box::new(normal_scores::NormalScores::new(p.model, s, first, of)))
             }
@@ -4935,12 +4939,38 @@ pub fn parse_full_model_with(
         });
         parsed.model.normal_scores = Some(built);
     }
+    if let Some(switches) = switches {
+        let effects = match &parsed.model.jump_sources {
+            Some(s) => s.effects(),
+            None => (0..parsed.model.n_eta).collect(),
+        };
+        let model = &parsed.model;
+        let effects_only = effects.iter().all(|&k| k < model.n_eta);
+        if !effects.is_empty() {
+            let of_twin = ParseBindings { jump_effects: effects, ..bindings.clone() };
+            let beside = [
+                (!effects_only, "it moves with a KAPPA"),
+                (model.has_densities(), "the model gives a random effect a density"),
+                (model.mixture.is_some(), "the model has a [mixture]"),
+            ];
+            let built = match beside.iter().find(|b| b.0) {
+                Some((_, why)) => Err(why.to_string()),
+                None => parse_model_or_twin(content, &of_twin).and_then(|(p, t, _)| match t {
+                    ScoreTwin::Intervals(l) => {
+                        Ok(Box::new(jump_classes::JumpClasses::new(p.model, l, switches)))
+                    }
+                    _ => Err("no twin over intervals".to_string()),
+                }),
+            };
+            parsed.model.jump_classes = Some(built);
+        }
+    }
     Ok(parsed)
 }
 
 fn parse_model_or_twin(
     content: &str, bindings: &ParseBindings,
-) -> Result<(ParsedModel, ScoreTwin), String> {
+) -> Result<(ParsedModel, ScoreTwin, Option<jump_classes::Switches>), String> {
     let level_bindings = &bindings.levels;
     let mut extracted = extract_blocks(content)?;
     // A deprecated block (`[initial_values]`) is a warning, not an error (#2913):
@@ -5079,6 +5109,22 @@ fn parse_model_or_twin(
         })?;
         twin = ScoreTwin::Of(scores, first);
     }
+    if !bindings.jump_effects.is_empty() {
+        twin = ScoreTwin::Intervals(jump_classes::to_scores(
+            &mut thetas,
+            &mut omegas,
+            &mut block_omegas,
+            &eta_names_bsv,
+            &bindings.jump_effects,
+        ));
+        if let ScoreTwin::Intervals(layout) = &twin {
+            eta_densities.extend(layout.density());
+        }
+    }
+    let _effect_reads = EffectReadScope::enter(match &twin {
+        ScoreTwin::Intervals(layout) => layout.reads(),
+        _ => HashMap::new(),
+    });
     let scores = twin.scores();
     // Install the θ level table for the remainder of this parse so a
     // gather (`PLACEBO[IDX]`) resolves identically in every block that parses
@@ -6164,7 +6210,7 @@ fn parse_model_or_twin(
             std::iter::repeat_n(BINARY_READOUT, binary_readouts.len())
                 .chain(count_readouts.iter().map(|(label, _)| *label))
                 .collect();
-        let mut readout = readout;
+        let mut readout = readout.clone();
         for e in binary_readouts.iter().chain(count_readouts.iter().map(|(_, e)| e)) {
             readout.push(e.clone());
             readout_with_states.push(e.clone());
@@ -6274,6 +6320,38 @@ fn parse_model_or_twin(
             collect_read_identifiers(ty, &reading_lines(ty, lines), &mut read_outside_error_model);
         }
     }
+    // The arguments of the switches a random effect can move (`stats::jump_classes`).
+    let switches = if bindings.jump_effects.is_empty() && !bindings.normal_scores {
+        let mut readouts = readout.clone();
+        for lines in blocks.get("scaling") {
+            readouts.extend(
+                scaling_key_exprs(lines, "obs_scale", &theta_names, &eta_names, &indiv_var_names)
+                    .map_err(|e| retarget_scaling_diag(is_algebraic, e))?
+                    .into_iter()
+                    .map(|(_, e)| e),
+            );
+        }
+        let (stmts, found) = jump_classes::with_switches(&indiv_stmts, &readouts);
+        let names: Vec<String> =
+            indiv_var_names.iter().cloned().chain(found.iter().map(|f| f.0.clone())).collect();
+        let program = build_pk_param_fn(
+            stmts,
+            &HashMap::new(),
+            &names,
+            &[],
+            &[],
+            &[],
+            &HashSet::new(),
+            thetas.len(),
+            n_eta_extended_for_partials,
+            #[cfg(feature = "nn")]
+            &[],
+        )?
+        .3;
+        Some(jump_classes::Switches::new(program, &found, indiv_var_names.len()))
+    } else {
+        None
+    };
     let (pk_param_fn, referenced_covariates, mut indiv_param_partials, indiv_param_program) =
         build_pk_param_fn(
             indiv_stmts.clone(),
@@ -6589,7 +6667,8 @@ fn parse_model_or_twin(
     let outside_idents = identifiers_of_blocks(&extracted, OUTSIDE_READER_BLOCKS);
     let mut density_shape_thetas = HashSet::new();
     // The twin reads its densities' θs in the model by design.
-    if !bindings.normal_scores && !(eta_densities.is_empty() && kappa_densities.is_empty()) {
+    let twin_parse = bindings.normal_scores || !bindings.jump_effects.is_empty();
+    if !twin_parse && !(eta_densities.is_empty() && kappa_densities.is_empty()) {
         let mut data_thetas = HashSet::new();
         collect_theta_eta_in_stmts(&indiv_stmts, &mut data_thetas, &mut HashSet::new());
         for &idx in eta_densities.iter().chain(&kappa_densities).flat_map(|d| &d.shape_thetas) {
@@ -7090,6 +7169,7 @@ fn parse_model_or_twin(
             .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
+        jump_classes: None,
         jump_sources: None, // set below, once every block is read
         eta_params,
         eta_param_info,
@@ -8587,7 +8667,7 @@ fn parse_model_or_twin(
         block_lines: extracted.block_lines.clone(),
         bindings: bindings.clone(),
     };
-    Ok((parsed, twin))
+    Ok((parsed, twin, switches))
 }
 
 // ── [derived] and [output] block parsers ────────────────────────────────────
@@ -26852,6 +26932,26 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// What a random effect's name reads, where it is not the effect itself.
+    static EFFECT_READS: std::cell::RefCell<HashMap<usize, Expression>> = Default::default();
+}
+
+/// RAII guard installing [`EFFECT_READS`].
+struct EffectReadScope(HashMap<usize, Expression>);
+
+impl EffectReadScope {
+    fn enter(reads: HashMap<usize, Expression>) -> Self {
+        EffectReadScope(EFFECT_READS.with(|c| c.replace(reads)))
+    }
+}
+
+impl Drop for EffectReadScope {
+    fn drop(&mut self) {
+        EFFECT_READS.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+    }
+}
+
 /// RAII guard installing the active vector-θ table and gather-use log
 /// (panic-safe). Both are restored on drop so a nested parse — the absorption
 /// ODE-equivalent source is compiled inside the primary parse — cannot leak its
@@ -36789,16 +36889,20 @@ pub fn differentiate_with_chain(
             // ∂h(l; r) = ∂h/∂η · l' + ∂h/∂s · r', the partials being the kernel's
             // own (`ShapeOut::DEta` / `DShape`). A partial node is a first
             // derivative already, and nothing differentiates twice.
-            BinOp::Shape(kind @ ShapeKind::Quantile(_), ShapeOut::Value) => (0..)
-                .zip(std::iter::once(&**l).chain(shape_args(r)))
-                .fold(Expression::Literal(0.0), |sum, (k, arg)| {
+            BinOp::Shape(
+                kind @ (ShapeKind::Quantile(_) | ShapeKind::Interval { .. }),
+                ShapeOut::Value,
+            ) => (0..).zip(std::iter::once(&**l).chain(shape_args(r))).fold(
+                Expression::Literal(0.0),
+                |sum, (k, arg)| {
                     let part = BinOp::Shape(
                         *kind,
                         if k == 0 { ShapeOut::DEta } else { ShapeOut::DArg(k) },
                     );
                     let part = Expression::BinOp(l.clone(), part, r.clone());
                     add(sum, mul(part, differentiate_with_chain(arg, axis, chain)))
-                }),
+                },
+            ),
             BinOp::Args => unreachable!("differentiate: an argument list has no value"),
             BinOp::Shape(kind, ShapeOut::Value) => {
                 let part = |out| Expression::BinOp(l.clone(), BinOp::Shape(*kind, out), r.clone());
@@ -38418,7 +38522,8 @@ pub fn parse_atom(
 
             // Check if it's an eta
             if let Some(idx) = ctx.eta_names.iter().position(|n| n == name) {
-                return Ok((Expression::Eta(idx), pos + 1));
+                let read = EFFECT_READS.with(|r| r.borrow().get(&idx).cloned());
+                return Ok((read.unwrap_or(Expression::Eta(idx)), pos + 1));
             }
 
             // Previously-assigned local variable (e.g. earlier lines of

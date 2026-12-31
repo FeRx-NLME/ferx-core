@@ -1,5 +1,6 @@
 pub mod convergence;
 pub mod eta_density;
+pub mod jump_classes;
 pub mod km;
 pub mod likelihood;
 pub mod nested_levels;

@@ -31,6 +31,7 @@ use crate::estimation::inner_optimizer::{
     build_schedule_cache, find_ebe_cached, find_ebe_for_stage_with_prev, EbeResult, InnerLoopStats,
     PrevEtas,
 };
+use crate::estimation::jump_classes;
 use crate::estimation::parameterization::{
     fd_theta_step_floors, pack_params, pack_with_bounds, packed_segments, theta_packs_log,
     unpack_params, PackedBounds,
@@ -364,15 +365,127 @@ pub(crate) fn hoisted_schedules(
     options.agq_nodes().map(|_| build_schedule_cache(model, population))
 }
 
+/// The quadrature stage's settings: nodes, anchor, inner policy and the schedule cache.
+pub(crate) type Quadrature<'a> = (
+    usize,
+    crate::types::HessianAnchor,
+    crate::estimation::inner_optimizer::InnerSolvePolicy,
+    &'a ScheduleCache,
+);
+
+/// [`Quadrature`] of a Laplace or AGQ stage.
+pub(crate) fn quadrature<'a>(
+    model: &CompiledModel, options: &FitOptions, schedules: Option<&'a ScheduleCache>,
+) -> Option<Quadrature<'a>> {
+    options.agq_nodes().map(|n_nodes| {
+        let policy =
+            crate::estimation::outer_optimizer::agq_inner_solve_policy(model, options, false)
+                .with_prev_etas(PrevEtas::Solved);
+        let schedules = schedules.expect("a quadrature evaluation has a schedule cache");
+        (n_nodes, options.hessian_anchor(), policy, schedules)
+    })
+}
+
+/// One subject's solve at the parameters `cp` and its objective there; `quad` with the
+/// subject's index, for a quadrature stage.
+pub(crate) fn class_term(
+    model: &CompiledModel, subject: &crate::types::Subject, cp: &ModelParameters,
+    warm: Option<&[f64]>, options: &FitOptions, quad: Option<(&Quadrature<'_>, usize)>,
+) -> (f64, EbeResult) {
+    let interaction = options.interaction;
+    let mut ebe = if let Some(((_, _, policy, schedules), i)) = &quad {
+        find_ebe_cached(
+            model,
+            subject,
+            cp,
+            options.inner_maxiter,
+            options.inner_tol,
+            warm,
+            None,
+            options.inner_restarts,
+            schedules[*i].as_ref(),
+            *policy,
+        )
+    } else {
+        find_ebe_for_stage_with_prev(
+            model,
+            subject,
+            cp,
+            options.inner_maxiter,
+            options.inner_tol,
+            warm,
+            None,
+            options.inner_restarts,
+            options,
+            // An earlier pass's class modes, an exactly-zero one included.
+            PrevEtas::Solved,
+        )
+    };
+    // Inter-occasion variability (#985): `find_ebe` already routes to the
+    // IOV inner solve when `n_kappa > 0` (each class carries the shared base
+    // `omega_iov`, since `class_params` only swaps Ω/Σ), so `ebe.kappas` are
+    // the per-occasion κ̂ for this class. The outer marginal must then use the
+    // IOV FOCE nll, which augments the marginal with the κ prior + κ columns.
+    // We key the branch on `cp.omega_iov`, the exact field the IOV nll unwraps
+    // — the same predicate `mixture_gradient` gates on — so the two paths can
+    // never disagree on scope, and no `expect`/unwrap can fire on a
+    // present-`n_kappa`-but-absent-`omega_iov` model. It self-reduces to
+    // `foce_subject_nll` when `omega_iov` is absent, keeping a non-IOV mixture
+    // on the byte-identical legacy call.
+    let nll = if let Some(((n_nodes, anchor, _, schedules), i)) = &quad {
+        let work = (ebe.terminal_hessian.take(), ebe.nll);
+        crate::estimation::agq::agq_subject_term_with_work(
+            model,
+            subject,
+            cp,
+            ebe.eta.as_slice(),
+            &ebe.kappas,
+            *n_nodes,
+            *anchor,
+            schedules[*i].as_ref(),
+            Some(&work),
+        )
+    } else if let Some(omega_iov) = cp.omega_iov.as_ref() {
+        foce_subject_nll_iov_cov(
+            model,
+            subject,
+            &cp.theta,
+            &ebe.eta,
+            &ebe.h_matrix,
+            &cp.omega,
+            &cp.sigma.values,
+            model.residual_cov_at(cp),
+            interaction,
+            &ebe.kappas,
+            omega_iov,
+        )
+    } else {
+        foce_subject_nll_cov(
+            model,
+            subject,
+            &cp.theta,
+            &ebe.eta,
+            &ebe.h_matrix,
+            &cp.omega,
+            &cp.sigma.values,
+            model.residual_cov_at(cp),
+            interaction,
+        )
+    };
+    (nll, ebe)
+}
+
 fn mixture_ofv_impl(
     model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
     warm: Option<&[Vec<DVector<f64>>]>, hoisted: Option<&ScheduleCache>,
 ) -> (MixtureEval, MixtureClassModes) {
-    let spec = model.mixture.as_ref().expect("mixture_ofv on a non-mixture model");
     let mp = params.mixture.as_ref().expect("mixture_ofv with no MixtureParams");
+    if mp.omega.len() == 1 {
+        return jump_classes::ofv(model, population, params, options, warm, hoisted);
+    }
+    let spec = model.mixture.as_ref().expect("mixture_ofv on a non-mixture model");
     let k = mp.omega.len();
     let n = population.subjects.len();
-    let interaction = options.interaction;
     #[cfg(test)]
     MIXTURE_OFV_INNER_TOLS.with(|t| t.borrow_mut().push(options.inner_tol));
 
@@ -397,14 +510,7 @@ fn mixture_ofv_impl(
     // exact Hessian). FOCE/FOCEI keep the historical solve and score untouched.
     let built = (options.agq_nodes().is_some() && hoisted.is_none())
         .then(|| build_schedule_cache(model, population));
-    let quad = options.agq_nodes().map(|n_nodes| {
-        let policy =
-            crate::estimation::outer_optimizer::agq_inner_solve_policy(model, options, false)
-                .with_prev_etas(PrevEtas::Solved);
-        let schedules =
-            hoisted.or(built.as_deref()).expect("a quadrature evaluation has a schedule cache");
-        (n_nodes, options.hessian_anchor(), policy, schedules)
-    });
+    let quad = quadrature(model, options, hoisted.or(built.as_deref()));
 
     for cls in 0..k {
         let cp = class_params(params, cls);
@@ -416,86 +522,7 @@ fn mixture_ofv_impl(
             let subject = &population.subjects[i];
             let warm_i =
                 warm.and_then(|w| w.get(cls)).and_then(|wc| wc.get(i)).map(|e| e.as_slice());
-            let mut ebe = if let Some((_, _, policy, schedules)) = &quad {
-                find_ebe_cached(
-                    model,
-                    subject,
-                    &cp,
-                    options.inner_maxiter,
-                    options.inner_tol,
-                    warm_i,
-                    None,
-                    options.inner_restarts,
-                    schedules[i].as_ref(),
-                    *policy,
-                )
-            } else {
-                find_ebe_for_stage_with_prev(
-                    model,
-                    subject,
-                    &cp,
-                    options.inner_maxiter,
-                    options.inner_tol,
-                    warm_i,
-                    None,
-                    options.inner_restarts,
-                    options,
-                    // An earlier pass's class modes, an exactly-zero one included.
-                    PrevEtas::Solved,
-                )
-            };
-            // Inter-occasion variability (#985): `find_ebe` already routes to the
-            // IOV inner solve when `n_kappa > 0` (each class carries the shared base
-            // `omega_iov`, since `class_params` only swaps Ω/Σ), so `ebe.kappas` are
-            // the per-occasion κ̂ for this class. The outer marginal must then use the
-            // IOV FOCE nll, which augments the marginal with the κ prior + κ columns.
-            // We key the branch on `cp.omega_iov`, the exact field the IOV nll unwraps
-            // — the same predicate `mixture_gradient` gates on — so the two paths can
-            // never disagree on scope, and no `expect`/unwrap can fire on a
-            // present-`n_kappa`-but-absent-`omega_iov` model. It self-reduces to
-            // `foce_subject_nll` when `omega_iov` is absent, keeping a non-IOV mixture
-            // on the byte-identical legacy call.
-            let nll = if let Some((n_nodes, anchor, _, schedules)) = &quad {
-                let work = (ebe.terminal_hessian.take(), ebe.nll);
-                crate::estimation::agq::agq_subject_term_with_work(
-                    model,
-                    subject,
-                    &cp,
-                    ebe.eta.as_slice(),
-                    &ebe.kappas,
-                    *n_nodes,
-                    *anchor,
-                    schedules[i].as_ref(),
-                    Some(&work),
-                )
-            } else if let Some(omega_iov) = cp.omega_iov.as_ref() {
-                foce_subject_nll_iov_cov(
-                    model,
-                    subject,
-                    &cp.theta,
-                    &ebe.eta,
-                    &ebe.h_matrix,
-                    &cp.omega,
-                    &cp.sigma.values,
-                    model.residual_cov_at(&cp),
-                    interaction,
-                    &ebe.kappas,
-                    omega_iov,
-                )
-            } else {
-                foce_subject_nll_cov(
-                    model,
-                    subject,
-                    &cp.theta,
-                    &ebe.eta,
-                    &ebe.h_matrix,
-                    &cp.omega,
-                    &cp.sigma.values,
-                    model.residual_cov_at(&cp),
-                    interaction,
-                )
-            };
-            (nll, ebe)
+            class_term(model, subject, &cp, warm_i, options, quad.as_ref().map(|q| (q, i)))
         };
         // The quadrature class term is the single population's, parallel over subjects; the
         // results come back in subject order, so everything downstream reduces as the serial
@@ -643,13 +670,7 @@ pub(crate) fn mixture_gradient_with_modes(
 ) -> Option<Vec<f64>> {
     let rows =
         mixture_subject_gradients(model, population, params, options, eval, modes, None, |f| f())?;
-    let mut grad = vec![0.0f64; packed_segments(params).total()];
-    for row in &rows {
-        for (g, v) in grad.iter_mut().zip(row) {
-            *g += 2.0 * v;
-        }
-    }
-    Some(grad)
+    Some(summed_ofv_gradient(&rows, packed_segments(params).total()))
 }
 
 /// [`mixture_gradient_with_modes`] that **salvages** a declined (subject × class) term
@@ -675,6 +696,16 @@ pub(crate) fn mixture_gradient_salvaged(
     eval: &MixtureEval, modes: Option<&MixtureClassModes>,
     declines: &crate::estimation::outer_optimizer::OuterFdDeclineLog,
 ) -> Vec<f64> {
+    if jump_classes::active(params) {
+        let declined = |i| {
+            declines.record(i);
+            declines.record_reconverged(i);
+        };
+        let rows = jump_classes::subject_gradients(
+            model, population, params, options, eval, modes, declined,
+        );
+        return summed_ofv_gradient(&rows, packed_segments(params).total());
+    }
     let salvage = |d: DeclinedTerm<'_>| {
         let subject = &population.subjects[d.subject];
         declines.record(d.subject);
@@ -716,8 +747,13 @@ pub(crate) fn mixture_gradient_salvaged(
         |f| f(),
     )
     .expect("a mixture model's params carry the mixture (the caller holds a `MixtureEval`)");
-    let mut grad = vec![0.0f64; packed_segments(params).total()];
-    for row in &rows {
+    summed_ofv_gradient(&rows, packed_segments(params).total())
+}
+
+/// The OFV's gradient over `n` coordinates from the subjects' own, in subject order.
+fn summed_ofv_gradient(rows: &[Vec<f64>], n: usize) -> Vec<f64> {
+    let mut grad = vec![0.0f64; n];
+    for row in rows {
         for (g, v) in grad.iter_mut().zip(row) {
             *g += 2.0 * v;
         }
@@ -791,6 +827,12 @@ pub(crate) fn mixture_subject_gradients(
     each: impl Fn(&dyn Fn() -> Option<Vec<f64>>) -> Option<Vec<f64>> + Sync,
 ) -> Option<Vec<Vec<f64>>> {
     use crate::sens::ode_provider::adjoint::PackedPoint;
+    if jump_classes::active(params) {
+        let none = |_| ();
+        return Some(jump_classes::subject_gradients(
+            model, population, params, options, eval, modes, none,
+        ));
+    }
     let spec = model.mixture.as_ref()?;
     let mp = params.mixture.as_ref()?;
     let iov = needs_class_modes(params);
@@ -1019,6 +1061,9 @@ pub(crate) fn mixture_cov_hessian(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
     options: &FitOptions, schedules: Option<&ScheduleCache>,
 ) -> Option<DMatrix<f64>> {
+    if jump_classes::active(template) {
+        return Some(jump_classes::hessian(model, population, template, x_hat, options));
+    }
     let params = unpack_params(x_hat, template);
     let n = packed_segments(&params).total();
     if x_hat.len() != n || params.mixture.is_none() {
@@ -1035,7 +1080,7 @@ pub(crate) fn mixture_cov_hessian(
 
 /// The covariance step's options: the inner tolerance every exact mixture derivative
 /// re-solves its modes at.
-fn cov_score_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
+pub(crate) fn cov_score_options(model: &CompiledModel, options: &FitOptions) -> FitOptions {
     FitOptions {
         inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
         ..options.clone()

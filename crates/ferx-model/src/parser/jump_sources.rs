@@ -153,6 +153,13 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags), clock })
 }
 
+impl JumpSources {
+    /// The random effects that can move a jump of some subject's likelihood.
+    pub(crate) fn effects(&self) -> Vec<usize> {
+        (0..self.lags.len()).filter(|&k| self.conditions[k] || self.lags[k]).collect()
+    }
+}
+
 impl CompiledModel {
     /// Per entry of the stacked effects `[η, κ₁..κ_K]`, the occasions in
     /// [`iov_occasion_groups`](crate::stats::likelihood::iov_occasion_groups) order, whether it

@@ -228,7 +228,7 @@ pub(super) fn latent_neg2_logpdf<T: PkNum>(kind: DensityKind, z: T, w: T, s: &[T
     let pos = |lp: T| -> T { c::<T>(-2.0) * (lp + z) };
     match kind {
         K::StudentT => unreachable!("the t is scored over its block"),
-        K::Copula => unreachable!("a copula is scored over its block"),
+        K::Copula | K::Interval => unreachable!("a copula is scored over its block"),
         K::Normal => z * z / w + w.ln() + ln2pi,
         K::Logistic => {
             let sc = (c::<T>(3.0) * w).sqrt() * c(1.0 / PI);
@@ -541,7 +541,7 @@ pub(super) fn sample_eta(kind: DensityKind, w: f64, s: &[f64], rng: &mut impl ra
     }
     match kind {
         K::StudentT => unreachable!("the t is drawn over its block"),
-        K::Copula => unreachable!("a copula is drawn over its block"),
+        K::Copula | K::Interval => unreachable!("a copula is drawn over its block"),
         K::Normal => {
             let n: f64 = StandardNormal.sample(rng);
             w.sqrt() * n
@@ -895,7 +895,13 @@ pub(super) fn ln_ncx2_asymptotic<T: PkNum>(y: T, k: T, lam: T) -> T {
 pub(super) fn effect_moments(kind: DensityKind, w: f64, s: &[f64]) -> Option<(f64, f64)> {
     use DensityKind as K;
     match kind {
-        K::Cauchy | K::Levy | K::LogitNormal | K::Kolmogorov | K::LogUniform | K::Copula => None,
+        K::Cauchy
+        | K::Levy
+        | K::LogitNormal
+        | K::Kolmogorov
+        | K::LogUniform
+        | K::Copula
+        | K::Interval => None,
         // Scale² ω: Var = ω ν / (ν − 2), for ν > 2.
         K::StudentT => {
             let nu = *s.first()?;
@@ -954,7 +960,7 @@ pub(crate) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Optio
     // Asked in the arms on (0, ∞) only: a latent on ℝ crosses 0 during an EBE search.
     let pos = || x.br_cmp_c(B::Gt, 0.0);
     Some(match kind {
-        K::Copula => return None,
+        K::Copula | K::Interval => return None,
         K::Normal => normal_cdf_g(x / w.sqrt()),
         K::StudentT => {
             let nu = s[0];

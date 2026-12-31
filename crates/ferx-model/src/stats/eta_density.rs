@@ -138,6 +138,9 @@ pub enum DensityKind {
     /// (`EtaDensity::margins`); Ω's diagonal holds the margins' variances, its
     /// correlations the copula's.
     Copula,
+    /// The factor `Π P_o` beside standard normal effects cut to intervals
+    /// ([`super::jump_classes`]); no model file names it, and it is not in [`Self::ALL`].
+    Interval,
 }
 
 /// How the model reads a latent `z`: `η = m(z)`.
@@ -295,6 +298,7 @@ impl DensityKind {
             LogitNormal => &["logitnormal"],
             Normal => &["normal", "normalcanon"],
             Copula => &["copula"],
+            Interval => &["interval"],
         }
     }
 
@@ -862,6 +866,11 @@ fn group_correction_g<T: PkNum>(
     d: &EtaDensity, eta: &[T], oi: &impl Fn(usize, usize) -> T, theta: &impl Fn(usize) -> T,
 ) -> T {
     let c = |v: f64| T::from_f64(v);
+    if d.kind == DensityKind::Interval {
+        let x: Vec<T> = d.etas.iter().map(|&a| eta[a]).collect();
+        let p: Vec<T> = d.shape_thetas.iter().map(|&k| theta(k)).collect();
+        return c(-2.0) * super::jump_classes::ln_mass_given(&x, &p);
+    }
     let ln_2pi = c(std::f64::consts::TAU.pln());
     let mut q = c(0.0);
     for &a in &d.etas {
