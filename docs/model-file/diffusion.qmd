@@ -218,7 +218,7 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | `[scaling]` or a log-transform-both-sides error model with `[diffusion]` | Parse-time error |
 | Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
 | Inter-occasion `kappa` terms, `bloq_method = m3`, or a FREM covariate model with `[diffusion]` | Hard error before the fit (`E_SDE_INCOMPATIBLE`): the filter reads one parameter set per subject and conditions on Gaussian records only |
-| `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
+| `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation, and the gradient in it is exact |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |
 | Negative lower bound, `lower >= upper`, or initial value outside `(lower, upper)` | Parse-time error |

@@ -1442,6 +1442,8 @@ struct CoupledR<T> {
     blk: RBlocks,
     p: Vec<Vec<T>>,
     slopes: Option<[Vec<Vec<T>>; 2]>,
+    /// An SDE's filter variance per row, on `R`'s diagonal: no part of the residual scale.
+    p_obs: Vec<T>,
     res: Vec<T>,
     z: Vec<T>,
     log_det: T,
@@ -1449,11 +1451,8 @@ struct CoupledR<T> {
 
 impl<T: PkNum> CoupledR<T> {
     /// At the live variance, or at FOCE's `frozen` predictions without the residual scale.
-    /// `None` under an SDE (its filter's variances are not `R`'s).
+    /// Under an SDE `R` adds the filter's variances (`f[n + j]`) on the diagonal.
     fn new(ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>) -> Option<Self> {
-        if ctx.sde {
-            return None;
-        }
         let zero = T::from_f64(0.0);
         let n = ctx.n();
         let vf = frozen.unwrap_or(f);
@@ -1461,8 +1460,9 @@ impl<T: PkNum> CoupledR<T> {
         let rows: Vec<_> = (0..n).map(|j| ctx.covariance_row(j, vf[j], scale, p)).collect();
         let mut r = vec![vec![zero; n]; n];
         let mut u = r.clone();
+        let p_obs: Vec<T> = (0..n).map(|j| ctx.extra(f, j)).collect();
         for j in 0..n {
-            r[j][j] = rows[j][0].v;
+            r[j][j] = rows[j][0].v + p_obs[j];
             u[j][j] = T::from_f64(0.5) * rows[j][0].g[0];
         }
         let slots: Vec<_> = (0..n).map(|j| ctx.loading_slots(j)).collect();
@@ -1510,7 +1510,7 @@ impl<T: PkNum> CoupledR<T> {
             });
             [u, w]
         });
-        Some(CoupledR { blk, p: pm, slopes, res, z, log_det })
+        Some(CoupledR { blk, p: pm, slopes, p_obs, res, z, log_det })
     }
 
     fn quad(&self) -> T {
@@ -1519,11 +1519,12 @@ impl<T: PkNum> CoupledR<T> {
 
     /// `H̃` beside `base` (`Ω⁻¹` and a density's curvature): `GᵀPG`, and with `interaction`
     /// `½·tr(P·∂_aR·P·∂_bR) = [Gᵀ(W∘Wᵀ + P∘(WUᵀ))G]_ab`. The residual scale's `∂R/∂η_r = 2R`
-    /// adds `2n` at `rr` and `2·Σ_m W_mm·G_m` to its row and column.
+    /// adds `2·tr(P·R₀·P·R₀)` at `rr` and `2·Σ_m (U·P·R₀·P)_mm·G_m` to its row and column,
+    /// `R₀ = R − diag(p_obs)` (`2n` and `W_mm` without an SDE).
     fn curvature(&self, base: &mut [Vec<T>], g: &[Vec<T>], rr: Option<usize>, interaction: bool) {
         let (one, two) = (T::from_f64(1.0), T::from_f64(2.0));
         let blk = &self.blk;
-        let (n, nn) = (g.len(), base.len());
+        let (n, nn) = (blk.len(), base.len());
         let slopes = self.slopes.as_ref().filter(|_| interaction);
         let half = in_blocks(blk, |i, j| {
             let p = self.p[i][j];
@@ -1554,9 +1555,21 @@ impl<T: PkNum> CoupledR<T> {
             }
         }
         if let (Some(r), Some([_, w])) = (rr, slopes) {
-            base[r][r] = base[r][r] + T::from_f64(2.0 * n as f64);
+            // `P·R₀ = I − P·diag(p_obs)`.
+            let (p, pobs) = (&self.p, &self.p_obs);
+            let pr0 = in_blocks(blk, |i, j| T::from_f64((i == j) as u8 as f64) - p[i][j] * pobs[j]);
+            let c: Vec<T> = (0..n)
+                .map(|m| {
+                    let off = blk.rows(m).iter().map(|&j| (one, w[m][j] * pobs[j], p[j][m]));
+                    w[m][m] - wsum3(0.0, off)
+                })
+                .collect();
+            for i in 0..n {
+                let tr = blk.rows(i).iter().map(|&j| (two, pr0[i][j], pr0[j][i]));
+                base[r][r] = base[r][r] + wsum3(0.0, tr);
+            }
             for k in 0..nn {
-                let e = wsum3(0.0, (0..n).map(|m| (two, w[m][m], g[m][k])));
+                let e = wsum3(0.0, (0..n).map(|m| (two, c[m], g[m][k])));
                 base[r][k] = base[r][k] + e;
                 base[k][r] = base[k][r] + e;
             }
@@ -1574,8 +1587,18 @@ impl<T: PkNum> CoupledR<T> {
                 *s = *s - self.z[m] * wsum3(0.0, uz) + w[m][m];
             }
             if let Some(r) = ctx.model.residual_error_eta {
-                parts.q[r] = parts.q[r] + T::from_f64(self.z.len() as f64) - self.quad();
+                // `tr((P − z·zᵀ)·R₀)`.
+                let filter = self.p_obs.iter().enumerate();
+                let filter = filter.map(|(m, &v)| (one, v, self.p[m][m] - self.z[m] * self.z[m]));
+                parts.q[r] = parts.q[r] + T::from_f64(self.z.len() as f64)
+                    - self.quad()
+                    - wsum3(0.0, filter);
             }
+        }
+        if ctx.sde {
+            let half = T::from_f64(0.5);
+            let var = self.z.iter().enumerate();
+            parts.s.extend(var.map(|(m, &z)| half * (self.p[m][m] - z * z)));
         }
         parts.assemble(g)
     }

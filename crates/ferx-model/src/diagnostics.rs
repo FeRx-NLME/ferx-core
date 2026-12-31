@@ -207,6 +207,7 @@
 //! | `W_MODELED_RATE_NONPOSITIVE` | a modeled infusion rate `R{n}` (RATE=-1) is at or below its `1e-8` floor at a dose record at the initial typical values (η = 0); the dose trickles in over a near-infinite duration |
 //! | `W_NN_WEIGHT_DIRECT_REFERENCE` | an expression reads a generated `[covariate_nn]` weight or bias θ directly; the analytic NN θ-gradient shortcut is disabled and every θ falls back to finite differences |
 //! | `E_THETA_LEVELS_UNBOUND` | a `theta NAME[...]` level block reached an entry point without being bound to data, so it has no levels and gathers NaN (#1064) |
+//! | `E_FREM_UNNAMED_FREMTYPE` | the data of a FREM model has a `FREMTYPE > 0` that `frem_predictions` does not name; it would be scored as a concentration (#3832). Block `fit_options` |
 //! | `E_FREM_NON_GAUSSIAN_ENDPOINT` | FREM requested on a model that declares a non-Gaussian endpoint (`[event_model]` / `[binary_model]` / `[markov_model]`); FREM is Gaussian-only (#1199) |
 //! | `E_FREM_CASE_TWINS` | FREM conversion refused a case clash (#3533): a hand-built `FremFitInit` whose θ or η names hold two that differ only in case, or covariates whose upper-case names collide (`WT` and `wt` would both generate `TV_WT`). Raised by `prepare_frem()`, `generate_frem_model()` and `transform_dataset_for_frem()` |
 //! | `E_FREM_AMBIGUOUS_COLUMN` | a FREM covariate name that two data columns or two `[covariates]` declarations match only by case, none as written (`Wt` and `wT` read as `WT`; #3533). Raised by `prepare_frem()` and `transform_dataset_for_frem()` |

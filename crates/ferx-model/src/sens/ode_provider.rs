@@ -54,12 +54,6 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     let Some(program) = ode.rhs_program.as_ref() else {
         return false;
     };
-    // A gap clock's anchor (#3507) is written into its PK slot by the value walks only; the
-    // dual walks read the slot from the parameter program, where it is `0`, so the model takes
-    // finite differences until they carry it.
-    if !ode.gap_clocks().is_empty() {
-        return false;
-    }
     // An `init(...)` seeds the walks through its compiled program (`init_seed`); one without
     // it has no exact seed, so the model declines to the FD fallback.
     if ode.init_fn.is_some() && !program.has_init_program() {
@@ -3141,9 +3135,13 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // own arrival), so the non-init walk is byte-identical. The first event's own segment
     // `[start, t_event]` then integrates with that event's end-of-interval params, matching the
     // convention every other segment uses.
-    if ode.init_fn.is_some() {
+    // A hazard accumulator accrues from that start and from nowhere else: earlier for a subject
+    // with event rows only (0, not its first event), and later than a `TENTRY` before the first
+    // record, which reads `H = 0` (#1223).
+    let hazard = !ode.chz_state_slots.is_empty();
+    if hazard || ode.init_fn.is_some() {
         let start = crate::ode::predictions::subject_integration_start(subject);
-        if start.is_finite() && tf(start).br_cmp(Lt, cur_t) {
+        if start.is_finite() && (hazard || tf(start).br_cmp(Lt, cur_t)) {
             cur_t = tf(start);
         }
     }
@@ -3512,6 +3510,17 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         }
     };
 
+    // Gap clocks (#3507): each one's slot, its record times ascending, and how many of them lie
+    // at or before the current segment's start.
+    let mut gaps: Vec<(usize, Vec<f64>, usize)> = ode
+        .gap_clocks()
+        .iter()
+        .map(|g| {
+            let times = crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
+            (g.slot, times, 0)
+        })
+        .collect();
+
     for p in 0..tl.len() {
         let (t_event, kind, idx) = tl[p];
         // Segment `[cur_t, t_event]` uses the params evaluated at the RECORD that
@@ -3522,6 +3531,24 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             (Some(d), _) => d,
             (None, K_RESET) => last_params,
             (None, _) => next_record_params[p].map(&params_at).unwrap_or(last_params),
+        };
+        // The anchors are data, written over the program's `0` as `write_segment_clocks` does.
+        let clocked: Vec<T>;
+        let params: &[T] = if gaps.is_empty() {
+            params
+        } else {
+            let mut ps = params.to_vec();
+            for (slot, times, seen) in &mut gaps {
+                while times.get(*seen).is_some_and(|&t| tf(t).br_cmp(Le, cur_t)) {
+                    *seen += 1;
+                }
+                ps[*slot] = T::from_f64(
+                    seen.checked_sub(1)
+                        .map_or(0.0, |i| times[i] - subject.segment_time_offset(cur_t)),
+                );
+            }
+            clocked = ps;
+            &clocked
         };
         if t_event.br_cmp(Gt, cur_t) {
             // The segment's `TAD` anchor over every steady-state dose, at the segment start: the
