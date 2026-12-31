@@ -51,6 +51,7 @@ pub(crate) mod profile;
 pub mod run_covariance;
 pub mod run_sir;
 pub mod saem;
+pub(crate) mod saem_balanced;
 pub mod saem_conddist;
 pub(crate) mod saem_hmc;
 pub(crate) mod saem_imh;
