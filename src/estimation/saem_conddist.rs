@@ -727,12 +727,13 @@ mod tests {
 
     /// A mixture's subject is sampled in its class, under both kernels, against quadrature with
     /// that class's Ω and σ; a chain that mixes raises no warning, also at the default 200 draws.
+    /// The residual error leaves the prior its say: under the base Ω the posterior is half as wide.
     #[test]
     fn mixture_subject_is_sampled_in_its_class_and_few_draws_warn() {
         let model = crate::parser::model_parser::parse_model_string(
             "[parameters]\n  theta TVCL1(0.5, 0.01, 100.0)\n  theta TVCL2(2.0, 0.01, 100.0)\n  \
              theta TVV(10.0, 0.1, 500.0)\n  theta MIXL(0.0, -10.0, 10.0)\n  omega ETA_CL ~ 0.02\n  \
-             sigma ADD ~ 0.1 (sd)\n[mixture]\n  nsub = 2\n  logit(1) = MIXL\n  \
+             sigma ADD ~ 1.5 (sd)\n[mixture]\n  nsub = 2\n  logit(1) = MIXL\n  \
              omega(2) ETA_CL ~ 0.3\n[individual_parameters]\n  \
              CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)\n  V = TVV\n\
              [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ additive(ADD)\n",

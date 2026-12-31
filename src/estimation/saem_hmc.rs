@@ -49,7 +49,7 @@ use crate::pk::EventPkParams;
 use crate::stats::eta_density::{self, EtaDensity};
 use crate::stats::likelihood::{
     individual_nll_into_with_schedule_cov, individual_nll_iov_with_scratch_and_schedule,
-    obs_nll_subject_from_preds,
+    obs_nll_subject_from_preds, SUBJECT_SENTINEL_NLL,
 };
 use crate::stats::stacked_layout::StackedLayout;
 use crate::types::{CompiledModel, FitOptions, ModelParameters, OmegaMatrix, Subject};
@@ -87,15 +87,19 @@ impl Posterior {
             return None;
         }
         let curvature = |z: &[f64]| Self::curvature(model, subject, params, z);
-        let followed = warm.and_then(|warm| {
-            let target = Target::at(model, subject, params, schedule, false);
+        let target = Target::at(model, subject, params, schedule, false);
+        let inside = |z: &[f64]| target.prior(z).0.is_finite();
+        // Gauss–Newton's end is a mode where it settles inside the support: it can step over the
+        // edge of a density and settle there.
+        let follow = |from: &[f64]| {
             let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
-            let prior = prior_precision(model, params, subject, warm.len());
-            gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)
-        });
-        let (mode, h) = match followed {
-            Some((mode, h, true)) => (mode, h),
-            _ => {
+            let prior = prior_precision(model, params, subject, from.len());
+            gn_map_refine(&gradient, &curvature, from, &prior, IMH_GN_MAX_STEPS)
+        };
+        let settled = |end: &(Vec<f64>, DMatrix<f64>, bool)| end.2 && inside(&end.0);
+        let (mode, h, _) = match warm.and_then(follow).filter(settled) {
+            Some(found) => found,
+            None => {
                 let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
                 #[rustfmt::skip]
                 let ebe = match warm {
@@ -111,13 +115,21 @@ impl Posterior {
                     ),
                 };
                 let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
-                let mode: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
-                let mode = levels::compact(model, subject, mode);
-                if ebe.hard_reject || !mode.iter().all(|v| v.is_finite()) {
+                let found: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
+                let found = levels::compact(model, subject, found);
+                if ebe.hard_reject || !inside(&found) {
                     return None;
                 }
-                let h = curvature(&mode)?;
-                (mode, h)
+                // A search that stopped short of its own tolerance has not found the mode, unless
+                // the support holds it back: Gauss–Newton then leaves the support from its end.
+                let followed = if ebe.converged { None } else { Some(follow(&found)?) };
+                match followed {
+                    Some(end) if inside(&end.0) => Some(end).filter(settled)?,
+                    _ => {
+                        let h = curvature(&found)?;
+                        (found, h, true)
+                    }
+                }
             }
         };
         let l = h.cholesky()?.inverse().cholesky()?.l();
@@ -151,6 +163,26 @@ impl Posterior {
     pub(crate) fn log_det(&self) -> f64 {
         self.l.diagonal().iter().map(|d| d.pln()).sum()
     }
+}
+
+/// Whether a chain can be at a point of this value: not where the density is zero, or the model
+/// has none, which some routes score with a large number.
+pub(crate) fn possible(nll: f64) -> bool {
+    nll < SUBJECT_SENTINEL_NLL
+}
+
+/// Where a chain starts again that parameters have moved out of its support, with its value: the
+/// mode, sought anew where they have moved past that too.
+pub(crate) fn restart(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, at: &mut Option<Posterior>,
+    schedule: Option<&EventSchedule>, options: &FitOptions,
+) -> Option<(Vec<f64>, f64)> {
+    let nll = |p: &Posterior| Target::at(model, subject, params, schedule, false).nll(&p.mode);
+    if !possible(nll(at.as_ref()?)) {
+        *at = Posterior::at(model, subject, params, None, schedule, options);
+    }
+    let p = at.as_ref()?;
+    Some((p.mode.clone(), nll(p))).filter(|v| possible(v.1))
 }
 
 /// The precision of the prior of the chain's `z`, `n` long.

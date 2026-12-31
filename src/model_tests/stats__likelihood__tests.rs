@@ -660,6 +660,24 @@ fn test_iov_group_informed_reads_reset_rows() {
     assert_eq!(iov_group_informed(&subj, true, false), vec![true, true, false, false]);
 }
 
+/// #3829: an occasion holding FREM covariate rows only reads its κ nowhere (their
+/// prediction is θ + η), so it does not count in κ shrinkage.
+#[test]
+fn test_iov_group_informed_ignores_frem_covariate_rows() {
+    let mut subj = make_simple_subject();
+    let first = subj.occasions[0];
+    subj.occasions[0] = 7;
+    let at = |s: &Subject| {
+        let ids: Vec<u32> = iov_occasion_groups(s).iter().map(|g| g.0).collect();
+        iov_group_informed(s, true, false)[ids.iter().position(|&o| o == 7).unwrap()]
+    };
+    assert_ne!(first, 7);
+    assert!(at(&subj), "a concentration row informs its occasion");
+    subj.fremtype = vec![0; subj.observations.len()];
+    subj.fremtype[0] = 100;
+    assert!(!at(&subj), "a covariate row does not");
+}
+
 /// #1153 review r1 #1: `iov_group_informed_for` lets a reset inform its group only on an
 /// ODE model with an `init(...)`. A closed-form model's reset reads no κ (its
 /// `[initial_conditions]` re-seed is the BSV-only `t = 0` amount, #3140) and an
