@@ -1188,6 +1188,9 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn lognormal_eta_chain(&self) -> Option<bool>;
     fn lognormal_eta_chain_mut(&mut self) -> &mut Option<bool>;
     fn mu_fold(&self) -> &MuFoldSpec;
+    fn beside_phi(&self) -> &std::collections::HashSet<String>;
+    fn beside_phi_mut(&mut self) -> &mut std::collections::HashSet<String>;
+    fn withheld_thetas(&self) -> &std::collections::HashSet<String>;
     fn exclusive_etas(&self) -> &[usize];
     fn exclusive_etas_mut(&mut self) -> &mut Vec<usize>;
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec;
@@ -1245,6 +1248,15 @@ impl IndivParamPartialsFields for IndivParamPartials {
     }
     fn mu_fold(&self) -> &MuFoldSpec {
         &self.mu_fold
+    }
+    fn beside_phi(&self) -> &std::collections::HashSet<String> {
+        &self.beside_phi
+    }
+    fn beside_phi_mut(&mut self) -> &mut std::collections::HashSet<String> {
+        &mut self.beside_phi
+    }
+    fn withheld_thetas(&self) -> &std::collections::HashSet<String> {
+        &self.withheld_thetas
     }
     fn exclusive_etas(&self) -> &[usize] {
         &self.exclusive_etas

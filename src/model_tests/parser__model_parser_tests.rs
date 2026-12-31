@@ -36161,20 +36161,15 @@ fn a_later_one_line_additive_mu_ref_clears_the_class_aware_entry() {
         "via a local"
     );
     assert_eq!(class_anchors(&via_local, "ETA_CL"), None, "via a local");
-    // (ii) The later line's θ also reaches the model through `V`, which the structural
-    // model reads: `mu_refs` drops it, so the class-aware entry must stay. Dies under:
-    // the mixture scan's `outside_idents` emptied.
+    // (ii) The later line replaces the first, so the data read neither class θ through it even
+    // where that line is no mu-reference.
     let shared = mixture_model_with_indiv(
         2,
         "  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)\n  \
          CL = TVCL3 + 0.1 * WT + ETA_CL\n  V = TVV + 0 * TVCL3",
     );
     assert!(!shared.mu_refs.contains_key("ETA_CL"), "θ read elsewhere");
-    assert_eq!(
-        class_anchors(&shared, "ETA_CL"),
-        Some(vec!["TVCL1".to_string(), "TVCL2".to_string()]),
-        "θ read elsewhere"
-    );
+    assert_eq!(class_anchors(&shared, "ETA_CL"), None, "the line is dead");
 }
 
 /// T2 control (#2544): the exclusivity gate is for the BSV M-step and leaves
@@ -36235,7 +36230,7 @@ fn the_not_mu_referenced_advice_over_the_additive_input_space() {
             "two-term, theta read elsewhere",
             "  E0 = TVE0 + ETA_E0\n  BASE = E0 + PLACEBO\n  ETAX_USE = ETA_X",
             " + 0 * TVE0",
-            "That THETA and that ETA must reach the model only through that line",
+            "In every form the THETA and the ETA must reach the model only through that line",
         ),
     ];
     for (label, indiv, extra, says) in rows {

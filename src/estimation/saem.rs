@@ -1,4 +1,5 @@
-pub(crate) use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
+pub(crate) use crate::estimation::covariate_mu_ref::thetas_beside_dropped_groups;
+use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
@@ -881,6 +882,24 @@ fn damp_mstep(cur: &mut [f64], new: &[f64], gamma: f64) {
     }
     for (c, &n) in cur.iter_mut().zip(new.iter()) {
         *c += gamma * (n - *c);
+    }
+}
+
+/// [`damp_mstep`] for θ, except that the `withheld` ones move by `averaged` toward the maximiser.
+///
+/// A θ that only the data term sees has no sufficient statistic: SAEM asks for the maximiser of
+/// the SA average of the draws' log-likelihoods, and the maximiser of one draw, taken whole, keeps
+/// that draw's Monte-Carlo noise in the estimate. `θ_k = θ_{k−1} + γ_k (θ̂_k − θ_{k−1})` averages
+/// it, as `γ·mean(η)` does in the closed form these θ had. Its fixed point `E[θ̂] = θ` is off the
+/// score's `E[s] = 0` by `O(1/N)` subjects, against a standard error of `O(1/√N)`
+/// (`mstep_solver = score_sa` has none, where the likelihood has a closed-form information).
+fn damp_mstep_theta(cur: &mut [f64], new: &[f64], gamma: f64, withheld: &[usize], averaged: f64) {
+    let held: Vec<f64> = withheld.iter().map(|&t| cur[t]).collect();
+    damp_mstep(cur, new, gamma);
+    if averaged < 1.0 {
+        for (&t, from) in withheld.iter().zip(held) {
+            cur[t] = from + averaged * (new[t] - from);
+        }
     }
 }
 
@@ -3939,6 +3958,16 @@ pub(crate) fn packed_scale_is_mu(transform: MuTransform, packs_log: bool) -> boo
     matches!((transform, packs_log), (MuTransform::Log, true) | (MuTransform::Logit, false))
 }
 
+/// The mu-reference of an η, if a closed-form step may use it: the step holds `φ`, so the data
+/// must read θ and η through it alone. The only reader of `mu_refs` in the estimators
+/// (`closed_form_steps_read_mu_refs_through_one_accessor`).
+pub(crate) fn closed_form_mu_ref<'a>(
+    model: &'a CompiledModel, eta_name: &str,
+) -> Option<&'a crate::types::MuRef> {
+    let beside = model.indiv_param_partials.beside_phi();
+    model.mu_refs.get(eta_name).filter(|_| !beside.contains(eta_name))
+}
+
 /// Split the model's mu-ref anchors into the closed-form-eligible pairs and the
 /// ones that have to fall back to the numerical M-step.
 ///
@@ -3979,7 +4008,7 @@ pub(crate) fn classify_mu_ref_pairs(model: &CompiledModel, theta_lower: &[f64]) 
     // (#918 review).
     let mut declared: Vec<(usize, usize, bool, MuTransform)> = Vec::new();
     for (eta_idx, eta_name) in model.eta_names.iter().enumerate() {
-        let Some(mu_ref) = model.mu_refs.get(eta_name) else {
+        let Some(mu_ref) = closed_form_mu_ref(model, eta_name) else {
             continue;
         };
         let Some(theta_idx) = model.theta_names.iter().position(|n| n == &mu_ref.theta_name) else {
@@ -4114,7 +4143,7 @@ pub(crate) fn get_mixture_mu_ref_pairs(model: &CompiledModel) -> Vec<MixtureMuRe
                 &mut out,
                 MixtureMuRefPair { eta_idx, theta_idx, transform: MuTransform::Log },
             );
-        } else if let Some(mu_ref) = model.mu_refs.get(eta_name) {
+        } else if let Some(mu_ref) = closed_form_mu_ref(model, eta_name) {
             if !matches!(mu_ref.transform, MuTransform::Log | MuTransform::Logit) {
                 continue;
             }
@@ -5637,15 +5666,30 @@ pub fn run_saem(
         crate::estimation::covariate_mu_ref::group_etas(&cov_mu_groups);
     let cov_group_thetas: Vec<usize> =
         cov_mu_groups.iter().flat_map(|g| g.theta_idx.iter().copied()).collect();
-    let mu_ref_pairs: Vec<(usize, usize)> =
-        mu_ref_pairs.into_iter().filter(|(_t, e)| !cov_group_etas.contains(e)).collect();
+    // A θ that a group this run does not take reads has no closed form either.
+    let beside_groups = thetas_beside_dropped_groups(model, &cov_mu_groups);
+    // The θ a closed form would have averaged over the run: see `damp_mstep_theta`.
+    let withheld: Vec<usize> = (0..n_theta)
+        .filter(|t| {
+            let parsed =
+                model.indiv_param_partials.withheld_thetas().contains(&model.theta_names[*t]);
+            let by_group = beside_groups.contains(t) && mu_ref_pairs.iter().any(|p| p.0 == *t);
+            options.mu_referencing && (parsed || by_group)
+        })
+        .collect();
+    let mu_ref_pairs: Vec<(usize, usize)> = mu_ref_pairs
+        .into_iter()
+        .filter(|(t, e)| !cov_group_etas.contains(e) && !beside_groups.contains(t))
+        .collect();
     let dropped_identity: Vec<usize> =
         dropped_identity.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
     let dropped_log_packed_logit: Vec<usize> =
         dropped_log_packed_logit.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
 
     let mix_split = if saem_mix.is_some() && options.mu_referencing {
-        classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask)
+        let mut split = classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask);
+        split.eligible.retain(|p| p.theta_idx.iter().all(|t| !beside_groups.contains(t)));
+        split
     } else {
         MixtureMuRefPairs {
             eligible: Vec::new(),
@@ -7750,7 +7794,13 @@ pub fn run_saem(
                             Some(&newton_tally),
                             &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
-                        damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
+                        damp_mstep_theta(
+                            &mut log_theta,
+                            &theta_new,
+                            gamma_mstep,
+                            &withheld,
+                            gamma.min(gamma_mstep),
+                        );
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
                     }
                 }
@@ -7876,7 +7926,13 @@ pub fn run_saem(
                     Some(&newton_tally),
                     &|_| None,
                 );
-                damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
+                damp_mstep_theta(
+                    &mut log_theta,
+                    &theta_new,
+                    gamma_mstep,
+                    &withheld,
+                    gamma.min(gamma_mstep),
+                );
                 damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
             } else {
                 // mu_referencing = false (or a mixture whose class thetas could not
@@ -7945,7 +8001,13 @@ pub fn run_saem(
                             Some(&newton_tally),
                             &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
-                        damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
+                        damp_mstep_theta(
+                            &mut log_theta,
+                            &theta_new,
+                            gamma_mstep,
+                            &withheld,
+                            gamma.min(gamma_mstep),
+                        );
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
                     }
                 }
@@ -12098,6 +12160,18 @@ DV ~ additive(EPS)
     /// and mean(eta) ≠ 0 must move log_theta in the right direction *without*
     /// pinning at the bound. We exercise the closed-form formula directly:
     /// `log_theta_new = log_theta_old + γ · mean(eta)`.
+    /// A θ whose closed form was withheld moves by the SA gain toward the draw's maximiser; the
+    /// others take the step they took before.
+    #[test]
+    fn a_withheld_theta_is_averaged_and_the_others_are_not() {
+        let mut theta = [1.0, 2.0, 3.0];
+        damp_mstep_theta(&mut theta, &[2.0, 4.0, 6.0], 1.0, &[1], 0.25);
+        assert_eq!(theta, [2.0, 2.5, 6.0]);
+        // At gain 1 (exploration) it is the assignment, to the bit.
+        damp_mstep_theta(&mut theta, &[0.1, 0.7, 0.3], 1.0, &[1], 1.0);
+        assert_eq!(theta, [0.1, 0.7, 0.3]);
+    }
+
     #[test]
     fn closed_form_mu_ref_mstep_is_bounded_and_signed_correctly() {
         // Simulate post-MH state: 5 subjects, eta_mean = +0.4 (population CL

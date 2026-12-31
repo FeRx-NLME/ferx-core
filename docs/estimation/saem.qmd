@@ -514,6 +514,37 @@ The packing rule cuts both ways, and a mismatch is reported rather than silently
 
 A theta that anchors **more than one** eta (`F1 = inv_logit(LOGIT_F + ETA_F1)` *and* `F2 = inv_logit(LOGIT_F + ETA_F2)`, or the lognormal `CL = TVP*exp(ETA_CL)` / `V = TVP*exp(ETA_V)`) is also routed to the numerical M-step with an advisory: the closed form shifts a packed theta by one eta mean and pins it, and no single such shift is the joint maximiser. Give each eta its own typical value to get the closed-form update.
 
+#### Where the data read θ or η beside the parameter {#saem-mstep-through-phi}
+
+The closed-form step holds $\phi = g(\theta) + \eta$ and moves $\theta$. That is the
+likelihood's score only if the data read $\theta$ and $\eta$ through $\phi$ alone, under every
+link. So in everything the data are computed from, each must enter the anchoring term once and
+nothing else. These lines give up the mu-reference of `V = TVV * exp(ETA_V)`:
+
+- a block outside `[individual_parameters]` reading either (`obs_scale = exp(ETA_V)`,
+  `obs_scale = TVV`, an error or event model);
+- a second use in the block (`V = V * exp(0.5 * ETA_V)`, `V = V + 0.1 * TVV`, a second parameter
+  `Q = THQ * exp(0.5 * ETA_V)` that the model reads, or the same within the line);
+- a condition on it (`if (ETA_V > 0)`);
+- a multi-θ typical value that reads the θ and takes no covariate group step: one a later line
+  overwrites or a branch changes, or one the run declines (negligible variance, a clash with
+  another anchor, a mixture).
+
+These keep it: a use through the parameter itself (`obs_scale = V`, `KE = CL / V`,
+`if (SEX == 1) { V = V * 1.2 }`), the same term written out again
+(`scale = TVLAMBDA * exp(ETA_LAMBDA)` in `[event_model]`), and a line the data do not read
+(`ET2 = ETA_V` for an output column). Such a θ takes the numerical M-step under SAEM, IMP and
+IMPMAP. Bayes draws it by the random walk with its shift move; its conjugate step still draws
+the other typical values.
+
+Under SAEM the numerical M-step gives such a θ the maximiser of the current draw, and the
+closed form it replaces averaged over the draws. So this θ is averaged too:
+$\theta_k = \theta_{k-1} + \gamma_k(\hat\theta_k - \theta_{k-1})$ with the usual SA step
+$\gamma_k$ (1 during exploration, where nothing changes). Its fixed point is
+$\mathrm{E}[\hat\theta] = \theta$, which differs from the likelihood's by a term of order
+$1/N$ in the number of subjects; `mstep_solver = score_sa` solves the score equation itself
+where the error model has a closed-form information. Other θ are stepped as before.
+
 #### Additive mu-references {#saem-mstep-additive}
 
 An additive typical value, `E0 = TVE0 + ETA_E0`, has $g = \mathrm{id}$, so its mu is

@@ -999,9 +999,10 @@ fn a_group_read_elsewhere_keeps_no_solve() {
         "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n\
          [scaling]\n  obs_scale = V",
     );
-    for text in [branch("TH_WT > 0.6"), branch("ETA_CL > 0"), dose] {
+    for (text, groups) in [(branch("TH_WT > 0.6"), 1), (branch("ETA_CL > 0"), 0), (dose, 1)] {
         let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
-        assert_eq!(model.covariate_mu_refs.len(), 1, "{text}");
+        assert_eq!(model.covariate_mu_refs.len(), groups, "{text}");
+
         let fit = fit_hmc(&model, population.subjects.clone(), &["WT"]);
         assert!(fit.theta.iter().all(|t| t.is_finite()), "{text}: {:?}", fit.theta);
     }
