@@ -245,9 +245,10 @@ fn two_common_parts_match_the_general_integral() {
 /// What one evaluation of each order costs (printed).
 #[test]
 fn the_cost_of_the_derivatives() {
-    for (two, m) in [(0.0, 3usize), (0.0, 5), (0.0, 10), (1.0, 8)] {
+    // One process, two, and three variables of any correlations.
+    for (two, m) in [(0.0, 2usize), (3.0, 3), (0.0, 5), (0.0, 10), (1.0, 8)] {
         let mut x: Vec<f64> = (0..m).map(|i| -1.0 - 0.1 * i as f64).collect();
-        x.extend(vec![0.6; m - 1]);
+        x.extend(if two == 3.0 { vec![0.6, 0.36, 0.6] } else { vec![0.6; m - 1] });
         if two == 1.0 {
             x.extend(vec![0.1; m - 1]);
         }
@@ -256,8 +257,9 @@ fn the_cost_of_the_derivatives() {
                 let mut args = vec![order as f64, k as f64, two, m as f64, 0.0, 0.0, x[0]];
                 (0..=k).for_each(|_| args.extend(&x));
                 let t = std::time::Instant::now();
-                let n = ln_orthant_tensor(&args).len();
-                println!("two {two}, m {m}, S_{k}, order {order}: {n} entries, {:?}", t.elapsed());
+                let n = (0..20).map(|_| ln_orthant_tensor(&args).len()).max().unwrap();
+                let each = t.elapsed() / 20;
+                println!("two {two}, m {m}, S_{k}, order {order}: {n} entries, {each:.1?}");
             }
         }
     }

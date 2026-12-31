@@ -1754,7 +1754,8 @@ fn censored_l_with<T: PkNum>(
             let own = (0..given.len()).fold(dot(&z, &z), |s, i| s + two * lg[i][i].ln());
             let own =
                 run.rows.iter().zip(&sd).filter(|(&j, _)| ctx.held(j)).fold(own, |s, (_, sd)| {
-                    s - two * sd.ln() + T::from_f64((2.0 * std::f64::consts::PI).ln())
+                    s - two * sd.ln()
+                        + T::from_f64(crate::math::PortableMath::pln(2.0 * std::f64::consts::PI))
                 });
             l = l - two * ln_p(run.structure, &limits, &rest) - own;
             continue;

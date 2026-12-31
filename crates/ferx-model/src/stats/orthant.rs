@@ -5,7 +5,7 @@
 //! Each structure is an iterated one-dimensional quadrature (own choice of the rules and of their
 //! node counts, measured in the tests): the forward recursion of one Markov process or of two,
 //! the integral over the common part of an equicorrelated vector (Dunnett and Sobel 1955,
-//! *Biometrika* 42:258), or the plain nested integral of three variables.
+//! *Biometrika* 42:258), or the nested integral of two or three variables ([`Few`]).
 //!
 //! **Derivatives.** The kernels need them along few directions, not over the rows. The family
 //! `S_k(x; d_1, …, d_k) = Dᵏ ln Pr(x)[d_1, …, d_k]` is closed under differentiation along `ẋ, ḋ`:
@@ -14,8 +14,10 @@
 //! its derivative tensors at them, in the Taylor polynomial of `y − ŷ`, `ŷ` the arguments' values
 //! ([`taylor`]). `y − ŷ` is zero in value and carries the derivatives of `y`.
 
+use crate::math::PortableMath;
 use crate::sens::jet::DualT;
-use crate::sens::num::{BranchCmp, HostFn, JetFn, NonRecRead, PkNum};
+use crate::sens::num::{BranchCmp, ByGradient, HostFn, JetFn, NonRecRead, PkNum};
+use crate::stats::special::log_normal_cdf;
 
 /// How the `m` limits are correlated, and with it the arguments after them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -246,18 +248,14 @@ impl Of {
 
     fn mixed0<T: PkNum>(&self, x: &[T], _: &[&[T]], sweep: bool) -> (T, Vec<T>) {
         match self.structure {
+            Structure::Recursion { observed: 0, two: false } if self.m == 2 => few(x, sweep),
             Structure::Recursion { observed, two } => recursion(self.m, observed, two, x, sweep),
             Structure::Common => common(&x[..self.m], x[self.m], sweep),
             Structure::TwoCommon { observed } => {
                 let (z, r) = x.split_at(self.m);
                 two_common(z, &r[..self.m], r[self.m], observed, sweep)
             }
-            Structure::Three if !sweep => (three(x), Vec::new()),
-            Structure::Three => {
-                let mut by = Vec::with_capacity(x.len());
-                let value = lanes(x, |x| three(x), &mut by);
-                (value, by)
-            }
+            Structure::Three => few(x, sweep),
         }
     }
 
@@ -308,19 +306,6 @@ fn seeds<T: PkNum>(x: &[T], start: usize) -> Vec<DualT<LANES, T>> {
     x.iter().enumerate().map(lift).collect()
 }
 
-/// `f(x)`, and its first derivatives into `by`, a few lanes at a time.
-fn lanes<T: PkNum>(
-    x: &[T], f: impl Fn(&[DualT<LANES, T>]) -> DualT<LANES, T>, by: &mut Vec<T>,
-) -> T {
-    let mut value = T::from_f64(f64::NAN);
-    for start in (0..x.len()).step_by(LANES) {
-        let v = f(&seeds(x, start));
-        value = v.v;
-        by.extend(v.g.iter().take(x.len() - start));
-    }
-    value
-}
-
 /// `−2 ln` of the density an integration range leaves out, relative to its largest.
 const TAIL: f64 = 50.0;
 
@@ -360,14 +345,6 @@ fn rule<T: PkNum>(low: T, high: T, scale: f64, graded: bool) -> Vec<(T, T)> {
     let width = high - low;
     let at = |[t, w]: [f64; 2]| (low + width * T::from_f64(t), width * T::from_f64(w));
     unit_rule(width.plain() / scale, graded).into_iter().map(at).collect()
-}
-
-fn min_of<T: PkNum>(a: T, b: T) -> T {
-    if a.br_cmp(BranchCmp::Lt, b) {
-        a
-    } else {
-        b
-    }
 }
 
 /// The nodes of one row of a [`recursion`], each with its weight, and what both gain with the
@@ -458,7 +435,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         (vec![0.0], 1.0)
     };
     let (n_h, dims) = (across.len(), if two { 2.0 } else { 1.0 });
-    let norm = (2.0 * std::f64::consts::PI).powf(-0.5 * dims);
+    let norm = (2.0 * std::f64::consts::PI).ppowf(-0.5 * dims);
     let turned: Vec<[T; 2]> = match two {
         true => turn.iter().map(|&t| [t.cos(), t.sin()]).collect(),
         false => vec![[one, zero]; m - 1],
@@ -491,7 +468,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
                 [0.0; 2]
             };
             let nodes = grid[i].at.iter().flat_map(|e| across.iter().map(move |h| (e[0], h)));
-            nodes.map(|(e, h)| (slope[0] * (e.plain() - top[i][0]) + slope[1] * h).exp()).collect()
+            nodes.map(|(e, h)| (slope[0] * (e.plain() - top[i][0]) + slope[1] * h).pexp()).collect()
         })
         .collect();
     // The means of `(e, h)` after a step.
@@ -661,7 +638,7 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
 fn chain_mode(m: usize, observed: u128, two: bool, x: &[f64]) -> Vec<[f64; 3]> {
     let (z, rest) = x.split_at(m);
     let (r, turn) = rest.split_at(m - 1);
-    let turn = |i: usize| if two { turn[i].sin_cos() } else { (0.0, 1.0) };
+    let turn = |i: usize| if two { turn[i].psin_cos() } else { (0.0, 1.0) };
     let precision = |i: usize| 1.0 / (1.0 - r[i] * r[i]);
     let seen = |i: usize| observed >> i & 1 == 1;
     let start = |i: usize| [if seen(i) { z[i] } else { z[i].min(0.0) }, 0.0, 0.0];
@@ -821,7 +798,7 @@ fn common<T: PkNum>(b: &[T], r: T, sweep: bool) -> (T, Vec<T>) {
     for (u, w) in rule(c(top + edge(-1.0)), c(top + edge(1.0)), scale, false) {
         means.add(&of, [u, c(0.0)], shift, w, sweep);
     }
-    let value = shift + means.sum.ln() - c(0.5 * (2.0 * std::f64::consts::PI).ln());
+    let value = shift + means.sum.ln() - c(0.5 * (2.0 * std::f64::consts::PI).pln());
     if !sweep {
         return (value, Vec::new());
     }
@@ -838,7 +815,7 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
     type D2 = DualT<1, DualT<2, f64>>;
     let c = T::from_f64;
     let r = if r.plain() < 1e-12 { r + c(1e-12) } else { r };
-    let ln_2pi = (2.0 * std::f64::consts::PI).ln();
+    let ln_2pi = (2.0 * std::f64::consts::PI).pln();
     let own = (c(1.0) - r).sqrt();
     let frame: Vec<[T; 2]> =
         angle.iter().map(|&t| [r.sqrt() * t.cos(), r.sqrt() * t.sin()]).collect();
@@ -921,7 +898,7 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
     }
     let area = STEP * STEP * factor[0][0] * factor[1][1];
     let seen = observed.count_ones() as f64;
-    let value = shift + means.sum.ln() + c(area.ln() - ln_2pi - 0.5 * seen * ln_2pi);
+    let value = shift + means.sum.ln() + c(area.pln() - ln_2pi - 0.5 * seen * ln_2pi);
     if !sweep {
         return (value, Vec::new());
     }
@@ -931,34 +908,90 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
     (value, by)
 }
 
-/// The nested integral over `z_1` and `z_2 | z_1`, `z_3` given both in closed form.
-fn three<T: PkNum>(x: &[T]) -> T {
-    let (b, [r12, r13, r23]) = ([x[0], x[1], x[2]], [x[3], x[4], x[5]]);
-    let c = T::from_f64;
-    let (one, half) = (c(1.0), c(0.5));
-    let s2 = (one - r12 * r12).sqrt();
-    let l32 = (r23 - r12 * r13) / s2;
-    let s3 = (one - r13 * r13 - l32 * l32).sqrt();
-    let scale = s2.plain().min(s3.plain());
-    let end = |b: T| (min_of(b, c(0.0)), min_of(b, c(TAIL.sqrt())));
-    // `ln φ` relative to its value at the top of the range.
-    let ln_phi = |z: T, top: T| half * (top * top - z * z);
-    let (top, high) = end(b[0]);
-    let mut sum = c(0.0);
-    let mut shift = None;
-    for (z, w) in rule(high - (high - top) - c(TAIL.sqrt()), high, scale, true) {
-        let limit = (b[1] - r12 * z) / s2;
-        let (top2, high2) = end(limit);
-        let base = ln_phi(z, top) - half * top2 * top2;
-        for (e, v) in rule(top2 - c(TAIL.sqrt()), high2, scale, true) {
-            let last = ((b[2] - r13 * z - l32 * e) / s3).jet_unary(JetFn::LogNormCdf);
-            let ln = base + ln_phi(e, top2) + last;
+/// `ln Pr` of two or three variables from their limits and correlations `(1,2), (1,3), (2,3)`,
+/// with its gradient when `sweep` asks for it.
+fn few<T: PkNum>(x: &[T], sweep: bool) -> (T, Vec<T>) {
+    let value = T::by_gradient(&Few, x);
+    (value, if sweep { Few.gradient(x, value) } else { Vec::new() })
+}
+
+/// The function of [`few`]. Its derivative in a limit is that variable's density there times the
+/// probability of the others given it, and in a correlation the density of the two at their
+/// limits times that of the third given them (Plackett 1954, *Biometrika* 41:351): integrals of
+/// one variable less, whose derivatives go the same way.
+struct Few;
+
+impl ByGradient for Few {
+    /// The integral over the first variable of the density times the probability of the others
+    /// given it.
+    fn value(&self, x: &[f64]) -> f64 {
+        let (b, given, scale): (f64, Box<dyn Fn(f64) -> f64>, f64) = match *x {
+            [b, b2, r] => {
+                let s = (1.0 - r * r).sqrt();
+                (b, Box::new(move |z| log_normal_cdf((b2 - r * z) / s)), s)
+            }
+            [b, b2, b3, r12, r13, r23] => {
+                let (s2, s3) = ((1.0 - r12 * r12).sqrt(), (1.0 - r13 * r13).sqrt());
+                let r = (r23 - r12 * r13) / (s2 * s3);
+                let given = move |z| Few.value(&[(b2 - r12 * z) / s2, (b3 - r13 * z) / s3, r]);
+                (b, Box::new(given), s2.min(s3))
+            }
+            _ => return f64::NAN,
+        };
+        let (top, high) = (b.min(0.0), b.min(TAIL.sqrt()));
+        let mut sum = 0.0;
+        let mut shift = None;
+        for (z, w) in rule(top - TAIL.sqrt(), high, scale, true) {
+            let ln = 0.5 * (top * top - z * z) + given(z);
             let shift = *shift.get_or_insert(ln);
-            sum = sum + w * v * (ln - shift).exp();
+            sum += w * (ln - shift).pexp();
         }
+        let shift = shift.unwrap_or(f64::NAN);
+        shift + sum.pln() - 0.5 * top * top - 0.5 * (2.0 * std::f64::consts::PI).pln()
     }
-    let shift = shift.unwrap_or(c(f64::NAN));
-    shift + sum.ln() - half * top * top - c((2.0 * std::f64::consts::PI).ln())
+
+    fn gradient<T: PkNum>(&self, x: &[T], value: T) -> Vec<T> {
+        let c = T::from_f64;
+        let (one, half) = (c(1.0), c(0.5));
+        let ln_2pi = c((2.0 * std::f64::consts::PI).pln());
+        let ln_cdf = |x: T| x.jet_unary(JetFn::LogNormCdf);
+        // The log density of two variables at `a` and `b` with the correlation `r`.
+        let pair = |a: T, b: T, r: T| {
+            let v = one - r * r;
+            -half * (a * a - c(2.0) * r * a * b + b * b) / v - ln_2pi - half * v.ln()
+        };
+        let ln = match *x {
+            [b1, b2, r] => {
+                let s = (one - r * r).sqrt();
+                let limit = |b: T, other: T| -half * (b * b + ln_2pi) + ln_cdf((other - r * b) / s);
+                vec![limit(b1, b2), limit(b2, b1), pair(b1, b2, r)]
+            }
+            [b1, b2, b3, r12, r13, r23] => {
+                let limit = |b: T, [b2, b3]: [T; 2], [r2, r3, r23]: [T; 3]| {
+                    let (s2, s3) = ((one - r2 * r2).sqrt(), (one - r3 * r3).sqrt());
+                    let given =
+                        [(b2 - r2 * b) / s2, (b3 - r3 * b) / s3, (r23 - r2 * r3) / (s2 * s3)];
+                    -half * (b * b + ln_2pi) + T::by_gradient(&Few, &given)
+                };
+                let det = one - r12 * r12 - r13 * r13 - r23 * r23 + c(2.0) * r12 * r13 * r23;
+                let third = |[a, b]: [T; 2], other: T, [r, ra, rb]: [T; 3]| {
+                    let v = one - r * r;
+                    let mean = ((ra - r * rb) * a + (rb - r * ra) * b) / v;
+                    pair(a, b, r) + ln_cdf((other - mean) / (det / v).sqrt())
+                };
+                vec![
+                    limit(b1, [b2, b3], [r12, r13, r23]),
+                    limit(b2, [b1, b3], [r12, r23, r13]),
+                    limit(b3, [b1, b2], [r13, r23, r12]),
+                    third([b1, b2], b3, [r12, r13, r23]),
+                    third([b1, b3], b2, [r13, r12, r23]),
+                    third([b2, b3], b1, [r23, r12, r13]),
+                ]
+            }
+            _ => vec![c(f64::NAN); x.len()],
+        };
+        ln.into_iter().map(|ln| (ln - value).exp()).collect()
+    }
 }
 
 #[cfg(test)]

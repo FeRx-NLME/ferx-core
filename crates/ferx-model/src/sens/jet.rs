@@ -240,6 +240,14 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
     ) -> Self {
         crate::stats::orthant::dual(structure, m, x, along)
     }
+    fn by_gradient<F: crate::sens::num::ByGradient>(f: &F, x: &[Self]) -> Self {
+        let base: Vec<B> = x.iter().map(|x| x.v).collect();
+        let v = B::by_gradient(f, &base);
+        let by = f.gradient(&base, v);
+        let along =
+            |l: usize| by.iter().zip(x).fold(B::from_f64(0.0), |s, (&by, x)| s + by * x.g[l]);
+        DualT { v, g: std::array::from_fn(along) }
+    }
     /// `f` on the base with its tangent factor `f′` on the base: exact to the base's order,
     /// with no value read (a recording base records both, #2786).
     #[inline]

@@ -182,6 +182,14 @@ impl HostFn {
     }
 }
 
+/// A function of several numbers whose gradient has a closed formula ([`PkNum::by_gradient`]).
+pub trait ByGradient {
+    /// The function on plain numbers.
+    fn value(&self, x: &[f64]) -> f64;
+    /// Its gradient at `x`, where it has the value `value`.
+    fn gradient<T: PkNum>(&self, x: &[T], value: T) -> Vec<T>;
+}
+
 /// A scalar function given by its own jet: value and first four derivatives at a point
 /// (`JetFn::jet`). A recording type (#2786) records `f(x)` as one primitive whose `k`-th
 /// derivative is the jet's entry `k`; every other type lifts the jet ([`PkNum::jet_unary`]).
@@ -498,6 +506,12 @@ pub trait PkNum:
         structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
     ) -> Self {
         crate::stats::orthant::taylor(structure, m, x, along)
+    }
+    /// `f(x)` of a function given by its value on plain numbers and the formula of its gradient
+    /// ([`ByGradient`]): a dual number takes the value and the gradient on its base, so the value
+    /// is computed once whatever the order. `NaN` on every other type.
+    fn by_gradient<F: ByGradient>(_f: &F, _x: &[Self]) -> Self {
+        Self::from_f64(f64::NAN)
     }
     /// `f(self)` for a function given by its jet ([`JetFn`]): the jet lifted, on every type
     /// but a recording one (#2786), which records one primitive.
@@ -1022,6 +1036,9 @@ impl NonRecording for f64 {
 
 impl PkNum for f64 {
     const SECOND_ORDER: bool = false;
+    fn by_gradient<F: ByGradient>(f: &F, x: &[f64]) -> f64 {
+        f.value(x)
+    }
     /// Order 0 alone, one accumulator: the bits of `exprel_derivs`'s entry 0 whatever the
     /// orders asked (`exprel_k_is_exprel_derivs_order_for_order`), and a value has no jet.
     #[inline]
