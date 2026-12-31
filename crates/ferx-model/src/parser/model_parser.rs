@@ -10230,8 +10230,8 @@ fn resolve_eta_densities(
                 d.line
             ));
         }
-        // `normal` is the default Gaussian: no density group.
-        if kind == DensityKind::Normal {
+        // `normal` is the default Gaussian: no density group, unless it is truncated.
+        if kind == DensityKind::Normal && trunc_args.is_none() {
             continue;
         }
         // A copula's margins, named per ETA and put in declaration order, and their shape
@@ -35886,7 +35886,7 @@ impl IndivParamProgram {
     /// length is `indiv_param_names[i]` (#1356, pinned by
     /// `indiv_param_values_are_var_slot_ordered`). A slot the mask does not cover reads
     /// `true` — a missing answer must not look like "time-free" to a gate.
-    #[cfg(feature = "markov")]
+    #[cfg(any(feature = "survival", feature = "markov"))]
     pub(crate) fn params_reading_time(&self) -> Vec<bool> {
         let mask = compute_time_dependent_mask(&self.stmts, self.n_vars);
         (0..self.n_top_level_vars).map(|i| mask.get(i).copied().unwrap_or(true)).collect()
