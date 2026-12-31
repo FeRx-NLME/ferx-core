@@ -840,3 +840,24 @@ fn the_score_holds_for_records_without_a_residual() {
         Subject { covariates: [("DOSE".to_string(), 1.0)].into_iter().collect(), ..states };
     check_the_score_removing("Markov", &dtmm, states, &["A_AS", "B_DOSE", "A_SA"], 1.01);
 }
+
+/// A θ that moves with an η has the information the η's prior holds on it, and nothing else. A
+/// density with a kink has no curvature beside it, which is not its information: the response and the
+/// gain are those of a normal prior.
+#[test]
+fn a_kinked_prior_informs_the_theta_that_moves_with_it() {
+    let (_, population) = exponent_fixture();
+    let subject = &population.subjects[3];
+    let declared = EXPONENT_MODEL.lines().find(|l| l.contains("omega ETA_CL")).expect("an ETA");
+    let of = |density: &str| {
+        let text = EXPONENT_MODEL.replace(declared, &format!("{declared}{density}"));
+        let model = parse_model_string(&text).expect("parses");
+        let params = &model.default_params;
+        let chain = [params.theta[0]];
+        Response::at(&model, subject, params, &[0.1, -0.05], &vec![0], &chain).expect("a response")
+    };
+    let (normal, laplace) = (of(""), of(" density laplace"));
+    assert!(normal.gain[(0, 0)] > 1.0, "premise: {}", normal.gain);
+    assert!((&laplace.gain - &normal.gain).amax() < 1e-9 * normal.gain.amax(), "{}", laplace.gain);
+    assert!((&laplace.a - &normal.a).amax() < 1e-9, "{}", laplace.a);
+}

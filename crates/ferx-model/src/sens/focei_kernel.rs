@@ -356,6 +356,12 @@ impl<'a> LikCtx<'a> {
         }
     }
 
+    /// The same with every random effect's prior taken as normal, whatever its density.
+    pub fn with_normal_prior(mut self) -> Self {
+        self.densities = Default::default();
+        self
+    }
+
     /// The entries `R` couples two rows at, `None` where the subject's residual blocks are
     /// missing.
     pub(crate) fn coupled_entries(&self) -> Option<&[(usize, usize, Coupling)]> {

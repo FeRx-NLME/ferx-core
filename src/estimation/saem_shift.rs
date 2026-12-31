@@ -83,7 +83,9 @@ impl Response {
         let (f, g) = Self::rows(model, subject, &params.theta, eta, cols, chain)?;
         let (ne, nk) = (eta.len(), cols.len());
         // FOCEI's expected information over (η, κ), for every residual model, at once: κ has no
-        // prior, so its block of Ω⁻¹ is zero.
+        // prior, so its block of Ω⁻¹ is zero. That of η's prior is Ω⁻¹ whatever its density: the
+        // curvature of one with a kink is zero beside it, and would leave a θ that moves with such
+        // an η without information.
         let mut inv = vec![vec![0.0; ne + nk]; ne + nk];
         let prior = prior_precision(model, params, subject, ne);
         for (a, row) in inv.iter_mut().enumerate().take(ne) {
@@ -95,7 +97,7 @@ impl Response {
         let pv = ParT::of_with_omega(model, subject, params, omega);
         let mut at = eta.to_vec();
         at.resize(ne + nk, 0.0);
-        let ctx = LikCtx::new(model, subject, params);
+        let ctx = LikCtx::new(model, subject, params).with_normal_prior();
         let info = focei_information(&ctx, &f, &g, &at, &pv)?;
         let mut c = DMatrix::from_fn(ne + nk, ne + nk, |a, b| info[a][b]);
         // A FREM covariate row predicts `θ + η`, which the recorded rows do not hold.
