@@ -1873,11 +1873,13 @@ draws in `{model}-conddist-samples.csv` when retained.
 of one chain. Their error falls as `SD / √ESS`, where ESS, the effective number
 of draws, is below `conddist_nsamp` when successive draws are correlated. The
 pass estimates each subject's bulk ESS (rank-normalised, chain split in two,
-Geyer's initial sequence; the smallest over the η, never above
-`conddist_nsamp`) and warns with the number of subjects below 400, the level of
-Vehtari et al. (2021). The default 200 draws cannot reach it: raise
-`conddist_nsamp` (2,000 or more) where single subjects matter. For R-hat or the
-ESS of the SD, keep the draws (`conddist_keep_samples = true`).
+Geyer's initial sequence; the smallest over the random effects, occasion effects
+included, never above `conddist_nsamp`) and warns when a subject's falls below
+10 % of `conddist_nsamp`, the limit of shinystan and bayesplot (Gabry et al.
+2019), naming the number of subjects and the smallest ESS. No warning does not
+mean a small error: at the default 200 draws the error is about `SD / 14` at
+best. Raise `conddist_nsamp` (2,000 or more) where single subjects matter. For
+R-hat or the ESS of the SD, keep the draws (`conddist_keep_samples = true`).
 
 - **`saem_kernel = rw` (default) and `imh`**: the random-walk kernels of the
   E-step (block, componentwise, and per occasion), their step sizes adapted during

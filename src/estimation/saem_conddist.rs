@@ -61,13 +61,13 @@ struct SubjResult {
     mean: Vec<f64>,
     sd: Vec<f64>,
     samples: Vec<Vec<f64>>,
-    /// Bulk effective number of draws, the smallest over the η.
+    /// Bulk effective number of draws, the smallest over the η and κ.
     ess: f64,
 }
 
-/// The effective number of draws under which a subject is warned about: 400 (Vehtari et al.
-/// 2021, "Rank-normalization, folding, and localization", §4).
-const MIN_ESS: f64 = 400.0;
+/// The share of the draws below which a subject's effective number of draws is warned about:
+/// the `neff / N < 0.1` of shinystan and bayesplot (Gabry et al. 2019).
+const MIN_ESS_RATIO: f64 = 0.1;
 
 /// Welford's online mean and variance over the retained draws, on the effect scale: a
 /// `density` ETA's draw is reported as the effect `m(z)` the model reads (#2669).
@@ -78,6 +78,8 @@ struct Draws<'a> {
     count: usize,
     samples: Vec<Vec<f64>>,
     keep: bool,
+    /// The occasion effects of the draws, stacked: only their ESS is taken.
+    kappas: Vec<Vec<f64>>,
 }
 
 impl<'a> Draws<'a> {
@@ -89,10 +91,13 @@ impl<'a> Draws<'a> {
             count: 0,
             samples: Vec::with_capacity(nsamp),
             keep,
+            kappas: Vec::with_capacity(nsamp),
         }
     }
 
+    /// `eta` may carry the occasion effects behind its `n_eta` values.
     fn push(&mut self, eta: &[f64]) {
+        self.kappas.push(eta[self.mean.len()..].to_vec());
         self.count += 1;
         let inv = 1.0 / self.count as f64;
         let x: Vec<f64> = (0..self.mean.len())
@@ -109,18 +114,27 @@ impl<'a> Draws<'a> {
         self.samples.push(x);
     }
 
-    /// `varies[j]`: η_j has a variance, so a chain that does not move in it is stuck.
+    /// `varies[j]`: coordinate j of `[η, κ₁..κ_K]` has a variance, so a chain that does not
+    /// move in it is stuck.
     fn finish(self, varies: &[bool]) -> SubjResult {
         // Split the chain in two, so that a drift counts against it.
-        let ess = (0..self.mean.len())
-            .filter(|&j| varies[j])
-            .map(|j| {
-                let x: Vec<f64> = self.samples.iter().map(|s| s[j]).collect();
-                if x.iter().all(|&v| v == x[0]) {
-                    return 0.0;
-                }
-                let half = x.len() / 2;
-                ess_bulk(&[x[..half].to_vec(), x[x.len() - half..].to_vec()])
+        let ess_of = |x: Vec<f64>| {
+            if x.iter().all(|&v| v == x[0]) {
+                return 0.0;
+            }
+            let half = x.len() / 2;
+            ess_bulk(&[x[..half].to_vec(), x[x.len() - half..].to_vec()])
+        };
+        let n_eta = self.mean.len();
+        let n_kappa = self.kappas.first().map_or(0, Vec::len);
+        let ess = (0..n_eta + n_kappa)
+            .filter(|&j| match j.checked_sub(n_eta) {
+                None => varies[j],
+                Some(k) => varies[n_eta + k % (varies.len() - n_eta)],
+            })
+            .map(|j| match j.checked_sub(n_eta) {
+                None => ess_of(self.samples.iter().map(|s| s[j]).collect()),
+                Some(k) => ess_of(self.kappas.iter().map(|s| s[k]).collect()),
             })
             .fold(f64::INFINITY, f64::min);
         let n = self.count;
@@ -132,6 +146,22 @@ impl<'a> Draws<'a> {
         let samples = if self.keep { self.samples } else { Vec::new() };
         SubjResult { mean: self.mean, sd, samples, ess }
     }
+}
+
+/// Names the subjects whose chain mixes too slowly, from each one's smallest ESS.
+fn ess_warning(ess: impl ExactSizeIterator<Item = f64>, nsamp: usize) -> Vec<String> {
+    let (n_subjects, min_ess) = (ess.len(), MIN_ESS_RATIO * nsamp as f64);
+    let slow: Vec<f64> = ess.filter(|&e| e < min_ess).collect();
+    if slow.is_empty() {
+        return Vec::new();
+    }
+    let (n, smallest) = (slow.len(), slow.iter().copied().fold(f64::INFINITY, f64::min));
+    vec![format!(
+        "SAEM conditional-distribution pass: in {n} of {n_subjects} subjects the effective number \
+         of draws is below 10% of conddist_nsamp = {nsamp} (bulk ESS, the smallest over the \
+         random effects; the smallest of all is {smallest:.0}), so their conditional mean and SD \
+         are less reliable than the number of draws suggests. Raise conddist_nsamp."
+    )]
 }
 
 /// `saem_kernel = hmc`: `burnin` transitions, then one `draws` per transition. `false`, with
@@ -153,7 +183,7 @@ fn hmc_chain(
             return false;
         }
         if sweep >= burnin {
-            draws.push(&chain.z[..model.n_eta]);
+            draws.push(&chain.z);
         }
     }
     true
@@ -211,8 +241,11 @@ pub(crate) fn conditional_distribution(
         let n_classes = params.mixture.as_ref().map_or(0, |m| m.omega.len());
         (0..n_classes).map(|c| class_params(params, c)).collect()
     });
-    let varies: Vec<bool> =
-        (0..n_eta).map(|j| params.omega.matrix[(j, j)] >= SAEM_OMEGA_DIAG_FLOOR).collect();
+    let variances = |o: &OmegaMatrix| -> Vec<bool> {
+        o.matrix.diagonal().iter().map(|&v| v >= SAEM_OMEGA_DIAG_FLOOR).collect()
+    };
+    let mut varies = variances(&params.omega);
+    varies.extend(params.omega_iov.as_ref().map(variances).unwrap_or_default());
 
     let results: Vec<SubjResult> =
         crate::par::map_init(population.subjects.len(), MhScratch::default, |mh_scratch, i| {
@@ -397,25 +430,15 @@ pub(crate) fn conditional_distribution(
                 }
 
                 if sweep >= burnin {
-                    draws.push(&eta);
+                    let stacked = eta.iter().chain(kappas.iter().flatten());
+                    draws.push(&stacked.copied().collect::<Vec<f64>>());
                 }
             }
 
             draws.finish(&varies)
         });
 
-    let slow = results.iter().filter(|r| r.ess < MIN_ESS).count();
-    let warnings = (slow > 0)
-        .then(|| {
-            format!(
-                "SAEM conditional-distribution pass: {slow} of {n_subjects} subjects have fewer \
-                 than {MIN_ESS} effective draws (bulk ESS, the smallest over their etas; Vehtari \
-                 et al. 2021), so their conditional mean and SD are not reliable. Raise \
-                 conddist_nsamp."
-            )
-        })
-        .into_iter()
-        .collect();
+    let warnings = ess_warning(results.iter().map(|r| r.ess), nsamp);
 
     let cond_mean: Vec<Vec<f64>> = results.iter().map(|r| r.mean.clone()).collect();
     let cond_sd: Vec<Vec<f64>> = results.iter().map(|r| r.sd.clone()).collect();
@@ -701,7 +724,7 @@ mod tests {
     }
 
     /// A mixture's subject is sampled in its class, under both kernels, against quadrature with
-    /// that class's Ω and σ; and too few draws are warned about.
+    /// that class's Ω and σ; a chain that mixes raises no warning, also at the default 200 draws.
     #[test]
     fn mixture_subject_is_sampled_in_its_class_and_few_draws_warn() {
         let model = crate::parser::model_parser::parse_model_string(
@@ -772,7 +795,28 @@ mod tests {
             assert!(warnings.is_empty(), "{warnings:?}");
             opts.saem_conddist_nsamp = 200;
             let (_, warnings) = run(&opts);
-            assert!(warnings[0].contains("1 of 1 subjects"), "{warnings:?}");
+            assert!(warnings.is_empty(), "{kernel:?}: {warnings:?}");
         }
+    }
+
+    /// The warning counts the occasion effects too: an occasion effect that does not move is
+    /// named although every η mixes.
+    #[test]
+    fn a_stuck_occasion_effect_is_warned_about() {
+        use rand::RngExt;
+        let mixing = |kappa_moves: bool| {
+            let mut draws = Draws::new(&[], 1, 200, false);
+            let mut rng = StdRng::seed_from_u64(3);
+            for _ in 0..200 {
+                let kappa = if kappa_moves { rng.random::<f64>() } else { 0.5 };
+                draws.push(&[rng.random::<f64>(), kappa]);
+            }
+            draws.finish(&[true, true]).ess
+        };
+        let (moving, stuck) = (mixing(true), mixing(false));
+        assert!(ess_warning([moving].into_iter(), 200).is_empty(), "{moving}");
+        let warnings = ess_warning([moving, stuck].into_iter(), 200);
+        assert!(warnings[0].contains("in 1 of 2 subjects"), "{warnings:?}");
+        assert!(warnings[0].contains("the smallest of all is 0"), "{warnings:?}");
     }
 }
