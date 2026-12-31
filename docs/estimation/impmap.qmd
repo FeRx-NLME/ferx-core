@@ -281,10 +281,11 @@ iteration. FOCEI does a similar cold-versus-warm check at its final estimates
 (#833).
 
 A mode that both starts miss can still be found by the iteration's own draws. Where one of
-them has a higher posterior density than the mode, the next iteration's search starts from that
-draw in place of the mode. This happens for example on a bolus with a lag time that carries a
-random effect, where the likelihood jumps. A subject whose draws never beat its mode is not
-affected.
+them has a higher posterior density than the mode, before the parameters are updated and after,
+the next iteration's search starts from that draw in place of the mode. This happens for example on
+a bolus with a lag time that carries a random effect, where the likelihood jumps. A subject whose
+draws never beat its mode is not affected. Mixture models, and FREM models on the Rao-Blackwell
+path (`frem_rao_blackwell`, the default), do not use their draws this way.
 
 ## Multi-start MAP (`impmap_mceta`)
 

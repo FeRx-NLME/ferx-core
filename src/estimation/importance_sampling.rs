@@ -1316,9 +1316,9 @@ pub(crate) struct SubjectDraws {
     /// Weighted second moment `Σₖ w̃ᵢₖ ηᵢₖ ηᵢₖᵀ` (d×d) — the per-subject Ω
     /// sufficient statistic.
     pub second_moment: DMatrix<f64>,
-    /// The draw of highest posterior density where that is above the proposal centre's: the
-    /// centre was not the highest mode, and IMPMAP's next search starts here.
-    pub higher: Option<Vec<f64>>,
+    /// The place in `etas` of the draw of highest posterior density; `None` where no draw has a
+    /// finite one, and on the Rao-Blackwell path.
+    pub highest: Option<usize>,
 }
 
 impl SubjectDraws {
@@ -1335,7 +1335,7 @@ impl SubjectDraws {
             weights: Vec::new(),
             mean: vec![0.0; n_eta],
             second_moment: DMatrix::zeros(n_eta, n_eta),
-            higher: None,
+            highest: None,
         }
     }
 }
@@ -1674,8 +1674,8 @@ pub(crate) fn subject_is_draws_frem_rb(
         }
     }
 
-    let higher = None;
-    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, higher })
+    let highest = None;
+    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, highest })
 }
 
 /// Draw `K` importance samples for one subject from a proposal centered at the
@@ -1915,7 +1915,7 @@ pub(crate) fn subject_is_draws_with(
             weights: Vec::new(),
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
-            higher: None,
+            highest: None,
         };
     };
 
@@ -1926,8 +1926,8 @@ pub(crate) fn subject_is_draws_with(
     let (mean, second_moment) = weighted_moments(&weights, &kept.flat, d);
     let etas: Vec<Vec<f64>> = kept.flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
 
-    let higher = kept.higher_than(eta_hat.as_slice(), obs_nll, omega_inv, scratch);
-    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, higher }
+    let highest = kept.highest.0.is_finite().then_some(kept.highest.1);
+    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, highest }
 }
 
 /// Weighted first and second moments `Σₖ w̃ₖ ηₖ` and `Σₖ w̃ₖ ηₖ ηₖᵀ` of draws stored flat,
