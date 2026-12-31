@@ -2690,7 +2690,7 @@ pub(crate) fn note_mstep_route(optimizer: usize) {
 }
 
 /// New predictions at a draw.
-fn draw_predictions(
+pub(super) fn draw_predictions(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
     kappas: Option<&[Vec<f64>]>, schedule: Option<&crate::pk::event_driven::EventSchedule>,
 ) -> Vec<f64> {
@@ -6941,23 +6941,34 @@ pub fn run_saem(
             let base = saem_state_to_params(&state, init_params, n_kappa);
             let class = |i: usize| saem_mix.as_ref().map(|m| m.classes[i]);
             let slot = |i: usize| class(i).unwrap_or(0) * n_subjects + i;
-            let curves = |i: usize, at: &Posterior| {
-                let _class =
+            // A subject's parameters, under its class of a mixture.
+            let with_class = |i: usize| {
+                let guard =
                     class(i).map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
                 let mut p = base.clone();
                 if let Some(c) = class(i) {
                     p.omega.clone_from(&class_omegas[c]);
                     p.sigma.values.clone_from(&class_sigmas[c]);
                 }
+                (guard, p)
+            };
+            let curves = |i: usize, at: &Posterior| {
+                let (_class, p) = with_class(i);
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 sigma_curves(model, subject, &p, at, &sigma_steps, schedule)
             };
-            newton.draw(&hmc.at, k > k1, slot, curves, |i| {
+            let draw = |i: usize| {
                 let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
                 let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
                 Some((z, kept.as_ref()?.0.clone()))
-            });
+            };
+            let target = |i: usize, f: &mut dyn FnMut(&Target)| {
+                let (_class, p) = with_class(i);
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                f(&Target::at(model, subject, &p, schedule, false));
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, draw, (&target, &sigma_steps));
         }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----

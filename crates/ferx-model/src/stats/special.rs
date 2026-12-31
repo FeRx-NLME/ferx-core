@@ -64,25 +64,22 @@ pub fn erfc(x: f64) -> f64 {
     1.0 - erf(x)
 }
 
-/// Standard normal CDF `Φ(z)`, to `f64` accuracy: [`normal_cdf_g`] at `T = f64` (the
-/// incomplete-gamma form, cancellation-free in both tails).
+/// Standard normal CDF `Φ(z) = ½·erfc(−z/√2)`, to `f64` accuracy in both tails, by `libm`'s
+/// rational `erfc`. [`normal_cdf_g`] is the same function through the incomplete gamma, whose
+/// series and fraction take many times the work; it serves the types that carry derivatives.
 ///
-/// Not `½·(1 + erf(z/√2))` over the A&S [`erf`]: that is off by up to ~1.5e-7, and the M3
-/// likelihood takes `log Φ` from here while its exact derivatives use `φ/Φ`
-/// ([`inv_mills`]) — the derivative of the *true* `Φ`. Over the approximation the kernel's
-/// gradient was the exact derivative of a different function from the one it scored (2e-5
-/// relative on an NN weight of a censored DCM subject, #2482); over the accurate `Φ` the
-/// value and its `φ/Φ` agree to rounding.
+/// Not over the A&S [`erf`]: that is off by up to ~1.5e-7, and the M3 likelihood takes `log Φ`
+/// from here while its exact derivatives use `φ/Φ` ([`inv_mills`]), the derivative of the
+/// *true* `Φ` (#2482).
 pub fn normal_cdf(z: f64) -> f64 {
-    normal_cdf_g(z)
+    0.5 * libm::erfc(-z * INV_SQRT_2)
 }
 
 /// Numerically stable log Φ(z).
 ///
 /// While Φ is representable (z > −37, Φ ≈ 6e−300 there) this is `ln Φ(z)` over the
-/// accurate [`normal_cdf`], which evaluates the lower tail as `½·Q(½, z²/2)` without
-/// cancellation. Below, Φ would underflow, so the asymptotic expansion of the Mills ratio
-/// takes over:
+/// accurate [`normal_cdf`], which evaluates the lower tail without cancellation. Below, Φ
+/// would underflow, so the asymptotic expansion of the Mills ratio takes over:
 ///
 ///   log Φ(z) ≈ log φ(z) + log(−1/z) + log(1 − 1/z² + 3/z⁴ − 15/z⁶)
 ///
@@ -276,8 +273,7 @@ pub fn mills_excess<T: PkNum>(t: T) -> T {
 }
 
 /// `Φ(x)` accurate in both tails and defined at `±∞` (#2603): the `pnorm` expression function
-/// and the probit link's `P(Y = 1)`. [`normal_cdf`] (incomplete-gamma form, no cancellation in
-/// either tail) down to `x = −37`; below it, `φ(x)/(t + a)` with `t = −x` and `a` the Mills
+/// and the probit link's `P(Y = 1)`. [`normal_cdf`] (no cancellation in either tail) down to `x = −37`; below it, `φ(x)/(t + a)` with `t = −x` and `a` the Mills
 /// continued fraction ([`mills_excess`]), so the value keeps its digits into the subnormals and
 /// reaches `0` only when `Φ` itself is below them (`−∞` gives `0`). The upper side is
 /// [`normal_cdf`] all the way out: `Φ` rounds to `1` from about `8.3`, and `normal_cdf(+∞) = 1`
@@ -1871,6 +1867,30 @@ pub mod tests {
         assert!((normal_cdf(-1.96) - 0.025).abs() < 1e-5);
     }
 
+    /// `Φ` against 50-digit values (Laplace fraction below −2, power series above), by both
+    /// implementations. Worst realised on a grid of 920 points over [−37, 9]: 1.8e-13 relative,
+    /// at the far end, where `z²/2` carries its rounding into the exponential.
+    #[test]
+    fn normal_cdf_is_accurate_in_both_tails() {
+        for (z, want) in [
+            (-37.0, 5.7255712225245771e-300),
+            (-20.0, 2.7536241186062337e-89),
+            (-10.0, 7.6198530241605255e-24),
+            (-5.0, 2.8665157187919391e-07),
+            (-2.0, 2.2750131948179209e-02),
+            (-1.0, 1.5865525393145705e-01),
+            (-0.001, 4.9960105778608893e-01),
+            (0.5, 6.9146246127401312e-01),
+            (3.0, 9.9865010196836990e-01),
+        ] {
+            for (name, got) in [("erfc", normal_cdf(z)), ("gamma", normal_cdf_g::<f64>(z))] {
+                assert!((got / want - 1.0).abs() < 4e-13, "{name}: Φ({z}) = {got:e}, not {want:e}");
+            }
+        }
+        // The upper tail is the lower one's complement, not a rounded 1.
+        assert!((1.0 - normal_cdf(7.0)) > 0.0);
+    }
+
     #[test]
     fn normal_inv_cdf_known_quantiles() {
         // Standard quantiles — Acklam's rational approximation, ~1.15e-9.
@@ -2889,9 +2909,6 @@ pub mod tests {
         assert!(normal_cdf(f64::NAN).is_nan());
         assert!(log_normal_cdf(f64::NAN).is_nan());
         assert!(pnorm(f64::NAN).is_nan());
-        // The finite tails are untouched (every finite argument below the square's
-        // overflow takes the iteration): the two values here are the pre-#2762 ones.
-        assert_eq!(normal_cdf(-37.0), 5.725_571_222_524_531_3e-300);
         assert_eq!(normal_cdf(9.0), 1.0);
         assert!(normal_cdf(7.0) < 1.0);
         // `pnorm` dropped its `x > 38 ⇒ 1` arm for `normal_cdf`: across the whole span that
