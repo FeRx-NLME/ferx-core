@@ -366,7 +366,9 @@ fn a_covariate_row_beside_occasions_has_its_curvature_and_its_mode() {
     for rows in [&mut rest.obs_times, &mut rest.observations] {
         rows.remove(0);
     }
-    (rest.obs_cmts.remove(0), rest.occasions.remove(0), rest.cens.remove(0));
+    rest.obs_cmts.remove(0);
+    rest.occasions.remove(0);
+    rest.cens.remove(0);
     rest.fremtype = vec![0; 3];
     let without = exact_htilde(&model, &rest, p, &z).expect("a curvature");
     let own = 1.0 / p.sigma.values[1].powi(2);
