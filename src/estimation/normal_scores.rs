@@ -20,6 +20,7 @@ pub(crate) fn of_stage<'m>(
 ) -> Option<&'m NormalScores> {
     let kink = || crate::stats::eta_density::kink_kind(model, params).is_some();
     let edge = || crate::stats::eta_density::edge_kind(model).is_some();
+    let jumps = || model.jumps.as_ref().is_some_and(|j| j.on_density(model));
     let needed = match method {
         // A quadrature evaluation integrates the prior as it is.
         EstimationMethod::Imp => !options.imp_eval_only && edge(),
@@ -27,9 +28,12 @@ pub(crate) fn of_stage<'m>(
         // Positive at its edge, a density's width has no score on the draws (Punzo and
         // Bagnato, arXiv 2006.12180); on the normal score it is a θ like another.
         EstimationMethod::Saem => edge() || (options.saem_ofv == SaemOfv::Focei && kink()),
-        EstimationMethod::FoceI => kink(),
+        // The sum over the intervals between a likelihood's jumps cuts a normal score.
+        EstimationMethod::FoceI => kink() || jumps(),
         // A quadrature evaluation integrates the prior as it is.
-        EstimationMethod::Laplace => !(options.agq_eval_only && options.n_agq > 1) && kink(),
+        EstimationMethod::Laplace => {
+            !(options.agq_eval_only && options.n_agq > 1) && (kink() || jumps())
+        }
         // VI's Gaussian guide draws outside a bounded support.
         EstimationMethod::Vi => {
             crate::stats::eta_density::bounded_latent(model)

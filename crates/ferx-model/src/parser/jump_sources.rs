@@ -14,6 +14,9 @@ use std::collections::{HashMap, HashSet};
 pub struct JumpSources {
     conditions: Vec<bool>,
     lags: Vec<bool>,
+    /// Those a condition or a step function reads in a block that the walk of the parsed
+    /// statements (`stats::jump_classes`) does not see.
+    elsewhere: bool,
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
     pub(crate) clock: bool,
 }
@@ -75,6 +78,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     // Per assigned name, what its lines read; and what the steps read.
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut switches = HashSet::new();
+    let mut elsewhere = HashSet::new();
     let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
@@ -97,7 +101,12 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
-            switch_names(statement, &mut switches)?;
+            let mut own = HashSet::new();
+            switch_names(statement, &mut own)?;
+            if !["individual_parameters", "odes", "scaling"].contains(&ty) {
+                elsewhere.extend(own.iter().cloned());
+            }
+            switches.extend(own);
             if let Some(at) = statement.iter().position(|t| *t == Token::Eq) {
                 let value: Vec<String> = read_names(&statement[at + 1..]).collect();
                 for name in read_names(&statement[..at]) {
@@ -150,7 +159,13 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             || model.pk_indices.get(*i) == Some(&PK_IDX_LAGTIME)
     });
     let lags = lags.map(|(_, p)| p.to_ascii_uppercase()).collect();
-    Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags), clock })
+    let elsewhere = effects_of(&elsewhere).contains(&true);
+    Some(JumpSources {
+        conditions: effects_of(&switches),
+        lags: effects_of(&lags),
+        elsewhere,
+        clock,
+    })
 }
 
 impl JumpSources {
@@ -161,6 +176,23 @@ impl JumpSources {
 }
 
 impl CompiledModel {
+    /// Why the walk of the parsed statements does not see every jump, where some random effect
+    /// can move one that it does not.
+    pub fn unread_jumps(&self) -> Option<&'static str> {
+        let Some(sources) = &self.jump_sources else {
+            return Some("a comparison stands outside an `if`");
+        };
+        if sources.elsewhere {
+            return Some(
+                "a condition or a step function outside [individual_parameters], [odes] and \
+                 [scaling] depends on a random effect",
+            );
+        }
+        // A network's outputs are not among what the switches' program can read.
+        (self.has_covariate_nn() && !sources.effects().is_empty())
+            .then_some("the model has a [covariate_nn]")
+    }
+
     /// Per entry of the stacked effects `[η, κ₁..κ_K]`, the occasions in
     /// [`iov_occasion_groups`](crate::stats::likelihood::iov_occasion_groups) order, whether it
     /// can move a jump of this subject's likelihood. Where that cannot be told, every entry.

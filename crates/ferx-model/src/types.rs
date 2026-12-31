@@ -6063,9 +6063,17 @@ impl AbsorptionOdeEquivalent {
     /// as a parse warning rather than failing the primary parse (#1008). The source contains
     /// no `pk one_cpt_transit`/…/`pk two_cpt_ig` line, so this parse cannot recurse into the
     /// desugar that produced it.
-    pub(crate) fn build(source: &str, normal_scores: bool) -> Result<Self, String> {
+    pub(crate) fn build(
+        source: &str, of: &crate::parser::model_parser::ParseBindings,
+    ) -> Result<Self, String> {
         use crate::parser::model_parser::{parse_full_model_with, ParseBindings};
-        let bindings = ParseBindings { normal_scores, ..ParseBindings::default() };
+        // A twin's equivalent is the equivalent's twin.
+        let bindings = ParseBindings {
+            normal_scores: of.normal_scores,
+            score_effects: of.score_effects.clone(),
+            jump_twin: of.jump_twin.clone(),
+            ..ParseBindings::default()
+        };
         let built = parse_full_model_with(source, &bindings)?.model;
         Ok(Self { built: Box::new(built) })
     }

@@ -3256,7 +3256,10 @@ fn fit_inner(
     if jumps_split {
         let at = objective_stage_opts.as_ref().unwrap_or(options);
         let classes = mixest_classes.as_deref();
-        jump_classes::rescore(model, population, &result.params, at, classes, &mut subjects);
+        let (model, on) = normal_scores::scored(model, twin_run.as_ref(), &result);
+        let left = jump_classes::rescore(model, population, &on.params, at, classes, &mut subjects);
+        let new = left.filter(|w| !result.warnings.contains(w));
+        result.warnings.extend(new);
     }
     result.warnings.extend(ss_notes);
     let subject_results_wall_time_secs = t_subject_results.elapsed().as_secs_f64();

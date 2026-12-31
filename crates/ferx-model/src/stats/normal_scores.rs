@@ -1,7 +1,7 @@
 //! A model whose random-effect densities have an edge or a kink, in normal scores: its *twin*.
 //!
 //! The density's prior is taken out of the objective and put into the model. The random effect
-//! becomes `η = Q(Φ(z); ω, shapes)` of a standard normal `z` ([`super::eta_density::quantile`]),
+//! becomes `η = Q(Φ(z); ω, shapes)` of a standard normal `z` (`super::eta_density::quantile`),
 //! the non-centred form of the hierarchy (Papaspiliopoulos et al. 2007, *Statist. Sci.* 22:59):
 //! `z ~ N(0, 1)`, fixed, and `ω` a θ of its own, named `OMEGA(ETA)`. An elliptical copula's
 //! `Ω` block becomes independent scores `e` and θs `c_ij`, `z_i = (Σ_{j<i} c_ij·e_j + e_i)/√(1 +
@@ -9,7 +9,7 @@
 //! keeps its density, over normal margins.
 //!
 //! Every estimator then sees an ordinary model. The parser compiles the twin beside the model
-//! ([`to_scores`]); a stage runs on it at [`NormalScores::lower`]ed parameters, and
+//! (`to_scores`); a stage runs on it at [`NormalScores::lower`]ed parameters, and
 //! [`NormalScores::lift`] and its neighbours bring back what it found, on the model's own
 //! latent scale and packing.
 
@@ -86,6 +86,8 @@ pub(crate) struct Declared<'a> {
     pub(crate) eta_densities: &'a mut Vec<EtaDensity>,
     pub(crate) kappa_densities: &'a mut Vec<EtaDensity>,
     pub(crate) class_omegas: &'a [MixtureClassOverride],
+    /// Effects, the κs after the etas, that are taken whatever their density.
+    pub(crate) always: &'a [usize],
 }
 
 /// Whether [`to_scores`] has anything to rewrite.
@@ -101,7 +103,9 @@ pub(crate) fn to_scores(d: Declared<'_>) -> Result<Vec<Score>, String> {
         [(false, d.eta_names, d.eta_densities), (true, &kappa_names[..], d.kappa_densities)]
     {
         for mut g in std::mem::take(groups) {
-            if !needs_scores(&g, d.thetas) {
+            let off = if kappa { d.eta_names.len() } else { 0 };
+            let always = g.etas.iter().any(|k| d.always.contains(&(off + k)));
+            if !always && !needs_scores(&g, d.thetas) {
                 groups.push(g);
                 continue;
             }

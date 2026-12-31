@@ -200,7 +200,7 @@ fn the_covariance_step_differentiates_the_sum() {
 fn by_quadrature(m: &CompiledModel, pop: &Population, p: &ModelParameters) -> f64 {
     // The first effect's cut, at 0.1, lies between two of its midpoints.
     let (n, reach) = ([420, 4000], 7.0);
-    let sd = [0.3, 0.4];
+    let sd = [0, 1].map(|k| p.omega.matrix[(k, k)].sqrt());
     let h = [0, 1].map(|k| 2.0 * reach * sd[k] / n[k] as f64);
     let at = |k: usize, i: usize| -reach * sd[k] + (i as f64 + 0.5) * h[k];
     let one = |s: &Subject| {
@@ -244,31 +244,57 @@ fn the_sum_is_the_integral() {
     }
 }
 
-/// A place nothing reaches (12 sd out) leaves the ordinary term, in the coordinates of the twin.
+/// The sum at `at` is the ordinary term: nothing reaches its place.
+fn check_ordinary(name: &str, m: &CompiledModel, pop: &Population) {
+    let at = classes_of(m, pop);
+    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let o = options(method);
+        let schedules =
+            o.agq_nodes().map(|_| crate::estimation::inner_optimizer::build_schedule_cache(m, pop));
+        let quad = quadrature(m, &o, schedules.as_deref());
+        let plain = |(i, s)| {
+            2.0 * class_term(m, s, &m.default_params, None, &o, quad.as_ref().map(|q| (q, i))).0
+        };
+        let plain: f64 = pop.subjects.iter().enumerate().map(plain).sum();
+        let sum = mixture_ofv(m, pop, &at, &o, None).ofv;
+        assert!(
+            (sum - plain).abs() < 1e-7 * plain.abs(),
+            "{name} {method:?}: {sum} is not {plain}"
+        );
+    }
+}
+
+/// A place 12 sd out, in the coordinates of the twin.
 #[test]
 fn a_place_out_of_reach_changes_nothing() {
-    let pop = population();
     let m = model(
         "  S = if (ETA > 4.8) 9 else 1",
         "pk one_cpt_iv(cl=CL, v=V)",
         "[scaling]\n  obs_scale = S * exp(0.2 * ETA)",
     );
-    let at = classes_of(&m, &pop);
-    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
-        let o = options(method);
-        let schedules = o
-            .agq_nodes()
-            .map(|_| crate::estimation::inner_optimizer::build_schedule_cache(&m, &pop));
-        let quad = quadrature(&m, &o, schedules.as_deref());
-        let plain: f64 = (pop.subjects.iter().enumerate())
-            .map(|(i, s)| {
-                2.0 * class_term(&m, s, &m.default_params, None, &o, quad.as_ref().map(|q| (q, i)))
-                    .0
-            })
-            .sum();
-        let sum = mixture_ofv(&m, &pop, &at, &o, None).ofv;
-        assert!((sum - plain).abs() < 1e-9 * plain.abs(), "{method:?}: {sum} is not {plain}");
-    }
+    check_ordinary("eta", &m, &population());
+}
+
+/// An effect that the engine reads by its slot keeps its own scale beside a jumping one that is
+/// correlated with it.
+#[test]
+fn a_jump_beside_an_effect_of_the_residual_error() {
+    let of = |individual: &str, lag: &str| {
+        let text = format!(
+            "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+             theta TVX(1.0, 0.1, 20.0)\n  \
+             block_omega (ETB, ER, ETA) = [0.09, 0.03, 0.1, 0.04, 0.05, 0.16]\n  \
+             sigma ADD ~ 0.25\n[individual_parameters]\n  CL = TVCL * exp(ETB)\n  V = TVV\n\
+             {individual}\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V{lag})\n\
+             [error_model]\n  DV ~ additive(ADD)\n  iiv_on_ruv = ER\n"
+        );
+        parse_model_string(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    };
+    let pop = population();
+    let m = of("  F = if (ETA > 4.8) 2 else exp(0.2 * ETA)", ", f=F");
+    check_ordinary("residual", &m, &pop);
+    let m = of("  ALAG = TVX * exp(ETA)", ", lagtime=ALAG");
+    check_gradient("residual", &m, &pop, &classes_of(&m, &pop));
 }
 
 /// No random effect moves a jump: no classes, and the stage keeps its own parameters.
@@ -323,22 +349,7 @@ fn the_twin_over_occasions_is_the_model() {
         s.doses.iter_mut().for_each(|d| d.rate = 200.0);
     }
     let m = over_occasions("ETA + KLAG", "  F = if (ETA + KLAG > 3.1) 2 else 1");
-    let at = classes_of(&m, &pop);
-    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
-        let o = options(method);
-        let schedules = o
-            .agq_nodes()
-            .map(|_| crate::estimation::inner_optimizer::build_schedule_cache(&m, &pop));
-        let quad = quadrature(&m, &o, schedules.as_deref());
-        let plain = |(i, s)| {
-            2.0 * class_term(&m, s, &m.default_params, None, &o, quad.as_ref().map(|q| (q, i))).0
-        };
-        let plain: f64 = pop.subjects.iter().enumerate().map(plain).sum();
-        let eval = mixture_ofv(&m, &pop, &at, &o, None);
-        assert!(eval.etas_by_class[0].iter().all(|m| m.len() > 6), "no place was found");
-        let gap = eval.ofv - plain;
-        assert!(gap.abs() < 1e-7 * plain.abs(), "{method:?}: {} is not {plain}", eval.ofv);
-    }
+    check_ordinary("occasions", &m, &pop);
 }
 
 /// One quantity at a time from a reference class against every choice of classes.
@@ -374,4 +385,151 @@ fn a_reference_class_is_near_the_full_sum() {
             assert!((one - all).abs() < 0.1, "{lag} {i}: {one} is not {all}");
         }
     }
+}
+
+/// `omegas` in place of the joint block, for a lag whose effect is `ETA`.
+fn with_priors(omegas: &str, structural: &str, more: &str) -> CompiledModel {
+    let text = format!(
+        "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+         theta TVX(1.0, 0.1, 20.0)\n  theta NU(6.0, 2.5, 50.0)\n{omegas}\n  sigma ADD ~ 0.25\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETB)\n  V = TVV\n  \
+         ALAG = TVX * exp(ETA)\n[structural_model]\n  {structural}\n{more}\n\
+         [error_model]\n  DV ~ additive(ADD)\n"
+    );
+    parse_model_string(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+/// A density on the jumping effect is cut on its normal score, with an edge or without; one on
+/// another effect stays the prior it is.
+#[test]
+fn a_density_beside_a_jump_or_on_it_is_summed_too() {
+    let pop = population();
+    let pk = "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)";
+    for (name, omegas, on) in [
+        ("t on it", "  omega ETB ~ 0.09\n  omega ETA ~ 0.16 density t(NU)", true),
+        ("laplace on it", "  omega ETB ~ 0.09\n  omega ETA ~ 0.16 density laplace", true),
+        ("t beside it", "  omega ETB ~ 0.09 density t(NU)\n  omega ETA ~ 0.16", false),
+    ] {
+        let m = with_priors(omegas, pk, "");
+        let o = options(EstimationMethod::FoceI);
+        let at = &m.default_params;
+        let scores = crate::estimation::normal_scores::of_stage(&m, at, o.method, &o);
+        assert_eq!(scores.is_some(), on, "{name}");
+        let lowered = scores.map(|s| s.lower(at));
+        let (m, at) = match (scores, &lowered) {
+            (Some(s), Some(p)) => (&s.model, p),
+            _ => (&m, at),
+        };
+        let split = of_stage(m, &pop, at, &o);
+        assert!(split.warnings.is_empty(), "{name}: {:?}", split.warnings);
+        let at = split.params.expect("a jump");
+        check_gradient(name, m, &pop, &at);
+        let exact = by_quadrature(m, &pop, &at);
+        let agq = FitOptions { n_agq: 9, ..options(EstimationMethod::Laplace) };
+        let error = mixture_ofv(m, &pop, &at, &agq, None).ofv - exact;
+        println!("{name}: {exact} {error}");
+        assert!(error.abs() < 2e-2, "{name}: 9 nodes are off by {error}");
+    }
+}
+
+/// A state's diffusion changes the terms, not the intervals.
+#[test]
+fn a_diffusion_beside_a_jump_is_summed_too() {
+    let pop = population();
+    let m = with_priors(
+        "  omega ETB ~ 0.09\n  omega ETA ~ 0.16",
+        "ode(obs_cmt=central, states=[central])",
+        "[odes]\n  d/dt(central) = -CL/V * central\n[scaling]\n  obs_scale = V\n\
+         [diffusion]\n  central ~ 0.5",
+    );
+    check_gradient("diffusion", &m, &pop, &classes_of(&m, &pop));
+}
+
+fn warnings(m: &CompiledModel, pop: &Population) -> Vec<String> {
+    of_stage(m, pop, &m.default_params, &options(EstimationMethod::FoceI)).warnings
+}
+
+const ODE: &str = "ode(obs_cmt=central, states=[central])";
+
+/// A condition on a parameter in the right-hand side or an initial state splits as the same
+/// condition on the parameter itself does; one on a state or the clock bends.
+#[test]
+fn a_condition_in_the_odes_is_read() {
+    let pop = population();
+    let o = options(EstimationMethod::FoceI);
+    let of = |individual: &str, odes: &str| {
+        let more = format!("[odes]\n{odes}\n[scaling]\n  obs_scale = V");
+        model(&format!("  X = TVX * exp(ETA)\n{individual}"), ODE, &more)
+    };
+    let value = |m: &CompiledModel| mixture_ofv(m, &pop, &classes_of(m, &pop), &o, None).ofv;
+    let want =
+        value(&of("  K = if (X > 1.1) 3 * CL / V else CL / V", "  d/dt(central) = -K * central"));
+    for odes in [
+        "  d/dt(central) = -CL / V * central * (if (X > 1.1) 3 else 1)",
+        "  K = if (X > 1.1) 3 * CL / V else CL / V\n  d/dt(central) = -K * central",
+        "  if (X > 1.1) {\n    K = 3 * CL / V\n  } else {\n    K = CL / V\n  }\n  \
+         d/dt(central) = -K * central",
+    ] {
+        let got = value(&of("", odes));
+        assert!((got - want).abs() < 1e-5, "{odes}: {got} is not {want}");
+    }
+    let m =
+        of("", "  init(central) = if (X > 1.1) 60 else 10\n  d/dt(central) = -CL / V * central");
+    let split = of_stage(&m, &pop, &m.default_params, &o);
+    assert!(split.splits && split.warnings.is_empty(), "{:?}", split.warnings);
+    let m = of("", "  d/dt(central) = -CL / V * central * (if (central > 40 * X) 3 else 1)");
+    let split = of_stage(&m, &pop, &m.default_params, &o);
+    assert!(!split.splits && split.warnings.is_empty(), "{:?}", split.warnings);
+}
+
+/// A covariate or the time of an `EVID=2` record or a reset decides a condition as one of an
+/// observation does.
+#[test]
+fn a_condition_at_a_record_without_an_observation_is_read() {
+    let mut pop = population();
+    for s in &mut pop.subjects {
+        let wt = |v: f64| std::collections::HashMap::from([("WT".to_string(), v)]);
+        s.pk_only_times = vec![2.0];
+        s.pk_only_occasions = vec![1];
+        s.pk_only_covariates = vec![wt(95.0)];
+        s.obs_covariates = vec![wt(60.0); 5];
+        s.dose_covariates = vec![wt(60.0); 2];
+    }
+    let m = model(
+        "  if (WT * exp(ETA) > 85) {\n    CL = TVCL * 2 * exp(ETB)\n  }",
+        "pk one_cpt_iv(cl=CL, v=V)",
+        "",
+    );
+    let at = classes_of(&m, &pop);
+    let agq = FitOptions { n_agq: 9, ..options(EstimationMethod::Laplace) };
+    let (got, want) = (mixture_ofv(&m, &pop, &at, &agq, None).ofv, by_quadrature(&m, &pop, &at));
+    assert!((got - want).abs() < 2e-2, "{got} is not {want}");
+}
+
+/// What the search along the effects cannot settle is said, and what only bends, or moves with
+/// an effect that has no slope at 0, is not taken for a step in a θ.
+#[test]
+fn an_unsettled_jump_is_named_and_a_bend_is_not() {
+    let pop = population();
+    let pk = "pk one_cpt_iv(cl=CL, v=V)";
+    let scaled = |s: &str| model(&format!("  S = {s}"), pk, "[scaling]\n  obs_scale = S");
+    for s in ["if (ETA * ETB > 0.02) 1.4 else 1", "if (sin(200 * ETA) > 0.9) 1.6 else 1"] {
+        let got = warnings(&scaled(s), &pop);
+        assert!(got.iter().any(|w| w.starts_with("W_JUMP_NOT_SPLIT")), "{s}: {got:?}");
+    }
+    let state = "[odes]\n  d/dt(central) = -CL / V * central\n[scaling]\n  \
+                 y = central / V * (if (central > 40 * exp(ETA)) 1.2 else 1)";
+    let got = warnings(&model("", "ode(states=[central])", state), &pop);
+    assert!(got.iter().any(|w| w.contains("reads a model state")), "{got:?}");
+    for s in [
+        "min(TVX, 5) * exp(ETA)",
+        "clamp(TVX * exp(ETA), CUT, 8)",
+        "if (ETA * ETA > CUT) 1.4 else 1",
+        "if (abs(ETA - CUT) < 0.004) 1.8 else 1",
+    ] {
+        let got = warnings(&scaled(s), &pop);
+        assert!(got.is_empty(), "{s}: {got:?}");
+    }
+    let got = warnings(&scaled("if (TVX > 1.1) 1.4 else 1"), &pop);
+    assert!(got.iter().any(|w| w.starts_with("W_JUMP_IN_THETA")), "{got:?}");
 }

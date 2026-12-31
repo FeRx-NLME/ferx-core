@@ -947,8 +947,11 @@ pub struct ferx_model::parser::model_parser::OdeOutputProgram
 pub struct ferx_model::parser::model_parser::OdeRhsProgram
 pub struct ferx_model::parser::model_parser::ParseBindings
 pub ferx_model::parser::model_parser::ParseBindings::covariate_stats: ferx_model::parser::covariate_model::CovariateStatBindings
+pub ferx_model::parser::model_parser::ParseBindings::jump_twin: core::option::Option<ferx_model::stats::jump_classes::JumpTwin>
 pub ferx_model::parser::model_parser::ParseBindings::levels: ferx_model::parser::model_parser::LevelBindings
 pub ferx_model::parser::model_parser::ParseBindings::model_dir: core::option::Option<std::path::PathBuf>
+pub ferx_model::parser::model_parser::ParseBindings::normal_scores: bool
+pub ferx_model::parser::model_parser::ParseBindings::score_effects: alloc::vec::Vec<usize>
 pub struct ferx_model::parser::model_parser::RuvMagDerivProgram
 pub struct ferx_model::parser::model_parser::ScaleDerivProgram
 pub struct ferx_model::parser::model_parser::ThetaBlocks
@@ -1288,6 +1291,7 @@ pub ferx_model::sens::num::BranchCmp::Ne
 impl ferx_model::sens::num::BranchCmp
 pub fn ferx_model::sens::num::BranchCmp::holds(self, a: f64, b: f64) -> bool
 #[non_exhaustive] pub enum ferx_model::sens::num::HostFn
+pub ferx_model::sens::num::HostFn::DensityQuantile
 pub ferx_model::sens::num::HostFn::FrechetShape
 pub ferx_model::sens::num::HostFn::LuFactor
 pub ferx_model::sens::num::HostFn::NakagamiShape
@@ -1304,6 +1308,7 @@ pub ferx_model::sens::num::JetFn::LnBesselK1
 pub ferx_model::sens::num::JetFn::LnGamma
 pub ferx_model::sens::num::JetFn::Lnrel
 pub ferx_model::sens::num::JetFn::LogNormCdf
+pub ferx_model::sens::num::JetFn::LogNormInvCdf
 pub ferx_model::sens::num::JetFn::Logistic
 pub ferx_model::sens::num::JetFn::NegLogNormCdf
 pub ferx_model::sens::num::JetFn::NormInvCdf
@@ -1709,6 +1714,7 @@ pub ferx_model::stats::eta_density::DensityKind::Gamma
 pub ferx_model::stats::eta_density::DensityKind::GeneralizedExtremeValue
 pub ferx_model::stats::eta_density::DensityKind::GeneralizedPareto
 pub ferx_model::stats::eta_density::DensityKind::Gumbel
+pub ferx_model::stats::eta_density::DensityKind::Interval
 pub ferx_model::stats::eta_density::DensityKind::InvGamma
 pub ferx_model::stats::eta_density::DensityKind::InverseGaussian
 pub ferx_model::stats::eta_density::DensityKind::Kolmogorov
@@ -2284,6 +2290,7 @@ pub enum ferx_model::types::RtteClock
 pub ferx_model::types::RtteClock::Forward
 pub ferx_model::types::RtteClock::Reset
 pub enum ferx_model::types::SaemKernel
+pub ferx_model::types::SaemKernel::Auto
 pub ferx_model::types::SaemKernel::Hmc
 pub ferx_model::types::SaemKernel::Imh
 pub ferx_model::types::SaemKernel::RandomWalk
@@ -2491,6 +2498,7 @@ pub ferx_model::types::CompiledModel::has_conditional_eta_params: bool
 pub ferx_model::types::CompiledModel::indiv_param_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::indiv_param_partials: ferx_model::parser::model_parser::IndivParamPartials
 pub ferx_model::types::CompiledModel::jump_sources: core::option::Option<ferx_model::parser::jump_sources::JumpSources>
+pub ferx_model::types::CompiledModel::jumps: core::option::Option<alloc::boxed::Box<ferx_model::stats::jump_classes::Jumps>>
 pub ferx_model::types::CompiledModel::kappa_densities: alloc::vec::Vec<ferx_model::stats::eta_density::EtaDensity>
 pub ferx_model::types::CompiledModel::kappa_distributions: alloc::vec::Vec<core::option::Option<ferx_model::types::EtaDistribution>>
 pub ferx_model::types::CompiledModel::kappa_init_as_sd: alloc::vec::Vec<bool>
@@ -2506,6 +2514,7 @@ pub ferx_model::types::CompiledModel::n_eta: usize
 pub ferx_model::types::CompiledModel::n_kappa: usize
 pub ferx_model::types::CompiledModel::n_theta: usize
 pub ferx_model::types::CompiledModel::name: alloc::string::String
+pub ferx_model::types::CompiledModel::normal_scores: core::option::Option<core::result::Result<alloc::boxed::Box<ferx_model::stats::normal_scores::NormalScores>, alloc::string::String>>
 pub ferx_model::types::CompiledModel::ode_spec: core::option::Option<ferx_model::ode::OdeSpec>
 pub ferx_model::types::CompiledModel::omega_init_as_sd: alloc::vec::Vec<bool>
 pub ferx_model::types::CompiledModel::output_columns: alloc::vec::Vec<alloc::string::String>

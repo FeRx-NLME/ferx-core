@@ -4,7 +4,7 @@
 //! `s = dᵀη` of the effects, the quantity compared, passes a place `c`. The places cut the line
 //! of `s` into intervals. Each is a *class*: with `η = M·z`, `z` standard normal and `z₁` the
 //! score of `s`, `z₁` is mapped into the interval `(A, B)` from a standard normal `x` by
-//! `Φ(z₁) = Φ(A) + (Φ(B) − Φ(A))·Φ(x)` ([`interval_score`]), the class has probability
+//! `Φ(z₁) = Φ(A) + (Φ(B) − Φ(A))·Φ(x)` (`interval_score`), the class has probability
 //! `Φ(B) − Φ(A)`, and the subject's likelihood is the sum over the classes. The integrand of
 //! each is smooth on the whole space. The coordinate and the map are those of preintegration
 //! (Griewank, Kuo, Leövey and Sloan 2018, *Math. Comput.* 87:1855) and of Genz (1992,
@@ -16,7 +16,7 @@
 //! the occasions' quantities are independent. With many occasions not every choice of intervals
 //! is summed: see `crate::estimation::jump_classes` of the engine.
 //!
-//! The parser compiles the model's *twin* beside it ([`to_scores`]): the effects read as `M·z`,
+//! The parser compiles the model's *twin* beside it (`to_scores`): the effects read as `M·z`,
 //! with `M` and the intervals' ends θs of the twin that every subject and class sets for itself
 //! ([`JumpClasses::lower`]). Every derivative then goes through the twin's ordinary θ gradient.
 
@@ -38,7 +38,7 @@ use crate::types::{
     CompiledModel, DoseEvent, ModelParameters, OmegaMatrix, PkModel, RateMode, Subject,
 };
 use nalgebra::{DMatrix, DVector};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// `Φ(±37)` is the last tail an `f64` holds: a score there is at infinity.
@@ -101,12 +101,12 @@ fn shifted<T: PkNum>(a: T, b: T, shift: T) -> [T; 2] {
 }
 
 /// `Σ ln P` over the intervals that wait for a score, at the standard normals `x` of the effects
-/// between subjects, the first `mapped` of them cut to intervals: the share of the class
+/// between subjects, those marked in `cut` cut to intervals: the share of the class
 /// probability that moves with `x`. `p` holds the parameters of [`ends`] of every interval.
-pub(crate) fn ln_mass_given<T: PkNum>(x: &[T], mapped: usize, p: &[T]) -> T {
+pub(crate) fn ln_mass_given<T: PkNum>(x: &[T], cut: &[DensityKind], p: &[T]) -> T {
     let (mut z, mut sum, mut rest) = (Vec::with_capacity(x.len()), T::from_f64(0.0), p);
     for (o, &x) in x.iter().enumerate() {
-        if o >= mapped {
+        if cut[o] != DensityKind::Interval {
             z.push(x);
             continue;
         }
@@ -143,6 +143,9 @@ struct Member {
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
     members: Vec<Member>,
+    /// How many, the first, keep their own scale and `Ω`: the engine reads them by their slot (a
+    /// FREM covariate's, the residual error's), and the others are taken given them.
+    raw: usize,
     /// How many are between subjects.
     between: usize,
     /// The twin's own θs, `first..first + n`.
@@ -150,7 +153,7 @@ pub(crate) struct Layout {
     n: usize,
     n_eta: usize,
     n_kappa: usize,
-    /// The occasions the twin has effects for, 0 without a κ.
+    /// The occasions the twin has effects for, 0 where no κ moves a jump: it keeps its κ then.
     occasions: usize,
 }
 
@@ -186,8 +189,11 @@ impl Layout {
         self.n = at - self.first;
     }
 
-    /// What the model reads where it names an effect.
-    pub(crate) fn reads(&self, eta_names: &[String], kappa_names: &[String]) -> HashMap<String, E> {
+    /// What the model reads where it names an effect. `shapes` holds the expressions of those
+    /// it reads through a density, in the model's own effects, the κs after the etas.
+    pub(crate) fn reads(
+        &self, eta_names: &[String], kappa_names: &[String], shapes: &HashMap<usize, E>,
+    ) -> HashMap<String, E> {
         let bin = |l: E, op: BinOp, r: E| E::BinOp(Box::new(l), op, Box::new(r));
         let sum = |terms: Vec<E>| terms.into_iter().reduce(|a, b| bin(a, BinOp::Add, b));
         let mut z: Vec<E> = Vec::new();
@@ -208,6 +214,7 @@ impl Layout {
         }
         let read = |slot: usize| match self.members.iter().position(|m| m.slot == slot) {
             None => E::Eta(slot),
+            Some(i) if i < self.raw => E::Eta(slot),
             Some(i) => {
                 let term = |(k, j): (usize, usize)| {
                     bin(E::Theta(self.members[i].row + k), BinOp::Mul, z[j].clone())
@@ -215,14 +222,21 @@ impl Layout {
                 sum(self.reads_of(i).into_iter().enumerate().map(term).collect()).expect("a score")
             }
         };
+        // The model's effect `k` in occasion `g`, its density's expression over the same.
+        let in_occasion =
+            |k: usize, g: usize| read(k + if k < self.n_eta { 0 } else { g * self.n_kappa });
+        let read = |k: usize, g: usize| match shapes.get(&k) {
+            Some(shape) => with_effects(shape, &|k| in_occasion(k, g)),
+            None => in_occasion(k, g),
+        };
         let etas = eta_names[..self.n_eta].iter().enumerate();
-        let mut out: HashMap<String, E> = etas.map(|(k, n)| (n.clone(), read(k))).collect();
-        for (k, name) in kappa_names.iter().enumerate() {
+        let mut out: HashMap<String, E> = etas.map(|(k, n)| (n.clone(), read(k, 0))).collect();
+        for (k, name) in kappa_names.iter().enumerate().filter(|_| self.occasions > 0) {
             // A record outside every occasion runs under κ = 0.
             let by_occasion = (0..self.occasions).rev().fold(E::Literal(0.0), |other, g| {
                 let here = E::Covariate(OCCASION.to_string());
                 let here = Condition::Compare(here, CmpOp::Eq, E::Literal((g + 1) as f64));
-                let own = read(self.n_eta + g * self.n_kappa + k);
+                let own = read(self.n_eta + k, g);
                 E::Conditional(Box::new(here), Box::new(own), Box::new(other))
             });
             out.insert(name.clone(), by_occasion);
@@ -241,17 +255,41 @@ impl Layout {
             etas: self.members[..self.between].iter().map(|m| m.slot).collect(),
             shape_thetas: (start..self.first + self.n).collect(),
             trunc: None,
-            // One for each effect between subjects that is cut to an interval.
-            margins: vec![DensityKind::Normal; (0..self.between).filter(cut).count()],
+            // Which of them are cut to an interval.
+            margins: (0..self.between)
+                .map(|i| if cut(&i) { DensityKind::Interval } else { DensityKind::Normal })
+                .collect(),
             log_anchors: vec![None; self.between],
             family: None,
         })
     }
 }
 
+/// `e` with every random effect replaced by `read`'s expression for it.
+fn with_effects(e: &E, read: &dyn Fn(usize) -> E) -> E {
+    let of = |e: &E| Box::new(with_effects(e, read));
+    match e {
+        E::Eta(k) => read(*k),
+        E::BinOp(l, op, r) => E::BinOp(of(l), *op, of(r)),
+        E::UnaryFn(f, x) => E::UnaryFn(f.clone(), of(x)),
+        // The rest of a density's expression: a θ, a number, or the variance of a class.
+        other => other.clone(),
+    }
+}
+
 /// The covariate a twin with occasions reads its κ by: the occasion's place among the subject's,
 /// from 1.
 const OCCASION: &str = "__ferx_occasion";
+
+/// The twin a parse is asked for ([`to_scores`]).
+#[derive(Debug, Clone, Default)]
+pub struct JumpTwin {
+    /// The random effects that move a jump, the κs after the etas.
+    pub effects: Vec<usize>,
+    /// The etas that the engine reads by their slot.
+    pub raw: Vec<usize>,
+    pub occasions: usize,
+}
 
 /// What the parser holds of the random effects, for [`to_scores`] to rewrite.
 pub(crate) struct Declared<'a> {
@@ -262,10 +300,12 @@ pub(crate) struct Declared<'a> {
     pub(crate) eta_names: &'a mut Vec<String>,
 }
 
-/// Rewrites the declarations into the twin's for `occasions`: each κ becomes one effect per
-/// occasion, `effects` and those a block joins them to are standard normal, and `M` and the
-/// intervals' ends are θs. `effects` counts the κs after the etas.
-pub(crate) fn to_scores(d: Declared<'_>, effects: &[usize], occasions: usize) -> Layout {
+/// Rewrites the declarations into the twin's: with occasions each κ becomes one effect per
+/// occasion, the effects that move a jump and those a block joins them to are standard normal,
+/// but for the raw ones, and `M` and the intervals' ends are θs.
+pub(crate) fn to_scores(d: Declared<'_>, asked: &JumpTwin) -> Layout {
+    let JumpTwin { effects, raw, occasions } = asked;
+    let occasions = *occasions;
     let (n_eta, n_kappa) = (d.eta_names.len(), d.kappas.names_ordered.len());
     let own = |name: &str, g: usize| format!("{name}@{}", g + 1);
     for g in 0..occasions {
@@ -282,7 +322,9 @@ pub(crate) fn to_scores(d: Declared<'_>, effects: &[usize], occasions: usize) ->
         }));
         d.eta_names.extend(d.kappas.names_ordered.iter().map(|n| own(n, g)));
     }
-    d.kappas.clear();
+    if occasions > 0 {
+        d.kappas.clear();
+    }
     let names = &d.eta_names[..];
     // The slots a block joins to `k`, and `k`.
     let joined = |k: usize| -> Vec<usize> {
@@ -294,9 +336,9 @@ pub(crate) fn to_scores(d: Declared<'_>, effects: &[usize], occasions: usize) ->
     let mut enter = |cut: Vec<usize>, occasion: Option<usize>| {
         let beside: Vec<usize> = cut.iter().flat_map(|&k| joined(k)).collect();
         let first = members.len();
-        for (slot, ends) in
-            cut.iter().map(|&k| (k, Some(0))).chain(beside.into_iter().map(|k| (k, None)))
-        {
+        let first_raw = beside.iter().copied().filter(|k| raw.contains(k)).map(|k| (k, None));
+        let cut = cut.iter().map(|&k| (k, Some(0)));
+        for (slot, ends) in first_raw.chain(cut).chain(beside.iter().map(|&k| (k, None))) {
             if members[first..].iter().all(|m| m.slot != slot) {
                 members.push(Member { slot, occasion, ends, row: 0 });
             }
@@ -319,7 +361,8 @@ pub(crate) fn to_scores(d: Declared<'_>, effects: &[usize], occasions: usize) ->
         (o.variance, o.fixed) = (1.0, true);
     }
     let first = d.thetas.len();
-    let mut layout = Layout { members, between, first, n: 0, n_eta, n_kappa, occasions };
+    let raw = members.iter().filter(|m| raw.contains(&m.slot)).count();
+    let mut layout = Layout { members, raw, between, first, n: 0, n_eta, n_kappa, occasions };
     layout.number();
     let mut init = vec![0.0; layout.n];
     for (i, m) in layout.members.iter().enumerate() {
@@ -353,44 +396,162 @@ pub struct Switches {
     /// The etas among its effects; the κs follow.
     n_eta: usize,
     switches: Vec<Switch>,
+    /// What the value in each of the program's slots reads: the model's parameters, then the
+    /// switches' arguments.
+    reads: Vec<Reads>,
+    /// The slots of the lag times.
+    lags: Vec<usize>,
+    /// A switch whose places the walk cannot give.
+    pub(crate) unsettled: Option<&'static str>,
+}
+
+/// The random effects and θs that a value depends on, whatever branches are taken.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Reads {
+    effects: BTreeSet<usize>,
+    thetas: BTreeSet<usize>,
+    names: BTreeSet<String>,
+    /// Whether it has a step of its own, and whether it reads the clock.
+    steps: bool,
+    time: bool,
+}
+
+impl Reads {
+    fn add(&mut self, e: &E) {
+        visit_expr_nodes(e, &mut |n| match n {
+            E::Eta(k) => self.effects.extend([*k]),
+            E::Theta(k) => self.thetas.extend([*k]),
+            E::Variable(v) => self.names.extend([v.clone()]),
+            E::Time => self.time = true,
+            _ => {
+                let mut own = Vec::new();
+                operands(n, &mut own);
+                self.steps |= !own.is_empty();
+            }
+        });
+    }
+
+    fn join(&mut self, other: &Reads) {
+        self.effects.extend(&other.effects);
+        self.thetas.extend(&other.thetas);
+        self.names.extend(other.names.iter().cloned());
+        self.steps |= other.steps;
+        self.time |= other.time;
+    }
+}
+
+/// What every assigned name reads by itself, under the conditions it is assigned in.
+fn table(stmts: &[Statement], under: &Reads, out: &mut HashMap<String, Reads>) {
+    for s in stmts {
+        match s {
+            Statement::Assign(name, e) => {
+                let own = out.entry(name.clone()).or_default();
+                own.join(under);
+                own.add(e);
+            }
+            Statement::If { branches, else_body } => {
+                let mut under = under.clone();
+                under.steps = true;
+                for (c, _) in branches {
+                    for_each_condition_operand(c, &mut |e| under.add(e));
+                }
+                for body in branches.iter().map(|b| &b.1).chain(else_body) {
+                    table(body, &under, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// All that `name` reads, through every name of `table`; `names` are then those on the way.
+fn closure(name: &str, table: &HashMap<String, Reads>) -> Reads {
+    let mut out = Reads::default();
+    out.names.insert(name.to_string());
+    let mut done = BTreeSet::new();
+    while let Some(next) = out.names.iter().find(|n| !done.contains(*n)).cloned() {
+        if let Some(own) = table.get(&next) {
+            out.join(own);
+        }
+        done.insert(next);
+    }
+    out
+}
+
+/// What [`with_switches`] makes of a model.
+pub(crate) struct Walk {
+    pub(crate) stmts: Vec<Statement>,
+    /// The names of the switches' arguments, and which are cut at integers.
+    pub(crate) found: Vec<(String, bool)>,
+    pub(crate) unsettled: Option<&'static str>,
+}
+
+/// The least and greatest arguments of nested `min` and `max`, which the parser writes as
+/// conditions.
+fn leaves<'e>(e: &'e E, out: &mut Vec<&'e E>) {
+    match e {
+        E::Conditional(_, a, b) if bends(e) => {
+            leaves(a, out);
+            leaves(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// Whether both arms of the conditional `e` agree where its comparison changes: a `min`, a
+/// `max` or a `clamp`.
+fn bends(e: &E) -> bool {
+    let E::Conditional(c, a, b) = e else { return false };
+    let Condition::Compare(l, _, r) = &**c else { return false };
+    let same = |x: &E, y: &E| format!("{x:?}") == format!("{y:?}");
+    let mut rest = Vec::new();
+    leaves(b, &mut rest);
+    let holds = |x: &E| rest.iter().any(|y| same(x, y));
+    (same(a, l) && holds(r)) || (same(a, r) && holds(l))
+}
+
+/// The arguments of the switches at the node `e` itself, and which are cut at integers.
+fn operands(e: &E, out: &mut Vec<(E, bool)>) {
+    let sub = |a: &E, b: E| E::BinOp(Box::new(a.clone()), BinOp::Sub, Box::new(b));
+    match e {
+        E::Conditional(c, _, _) if !bends(e) => comparisons(c, out),
+        E::UnaryFn(f, a) if f == "floor" || f == "ceil" => out.push(((**a).clone(), true)),
+        E::UnaryFn(f, a) if f == "round" => out.push((sub(a, E::Literal(0.5)), true)),
+        E::BinOp(a, BinOp::Mod, b) => out.push((E::BinOp(a.clone(), BinOp::Div, b.clone()), true)),
+        _ => {}
+    }
+}
+
+fn comparisons(c: &Condition, out: &mut Vec<(E, bool)>) {
+    match c {
+        Condition::Compare(l, _, r) => {
+            out.push((E::BinOp(Box::new(l.clone()), BinOp::Sub, Box::new(r.clone())), false))
+        }
+        Condition::And(a, b) | Condition::Or(a, b) => {
+            comparisons(a, out);
+            comparisons(b, out);
+        }
+        Condition::Not(a) => comparisons(a, out),
+        Condition::Present(_) => {}
+    }
 }
 
 /// `stmts` with every switch's argument assigned to a name of its own before the statement that
-/// branches on it, and those of `readouts` after them; the names, and which are cut at integers.
+/// branches on it, and after them those of `odes`, of the initial states `inits` and of
+/// `readouts`.
+///
+/// A condition of the right-hand side that reads a state or the clock moves the time at which
+/// the derivative changes, and the state, its integral, only bends: it is left out, with what
+/// is assigned under it. One of an initial state or a readout jumps, and is unsettled.
 pub(crate) fn with_switches(
-    stmts: &[Statement], readouts: &[E],
-) -> (Vec<Statement>, Vec<(String, bool)>) {
+    stmts: &[Statement], odes: &[Statement], inits: &[E], readouts: &[E],
+) -> Walk {
     let mut found: Vec<(String, bool)> = Vec::new();
     let mut assign = |e: E, integer: bool| {
         let name = format!("__ferx_switch_{}", found.len());
         found.push((name.clone(), integer));
         Statement::Assign(name, e)
     };
-    fn operands(e: &E, out: &mut Vec<(E, bool)>) {
-        let sub = |a: &E, b: E| E::BinOp(Box::new(a.clone()), BinOp::Sub, Box::new(b));
-        match e {
-            E::Conditional(c, _, _) => comparisons(c, out),
-            E::UnaryFn(f, a) if f == "floor" || f == "ceil" => out.push(((**a).clone(), true)),
-            E::UnaryFn(f, a) if f == "round" => out.push((sub(a, E::Literal(0.5)), true)),
-            E::BinOp(a, BinOp::Mod, b) => {
-                out.push((E::BinOp(a.clone(), BinOp::Div, b.clone()), true))
-            }
-            _ => {}
-        }
-    }
-    fn comparisons(c: &Condition, out: &mut Vec<(E, bool)>) {
-        match c {
-            Condition::Compare(l, _, r) => {
-                out.push((E::BinOp(Box::new(l.clone()), BinOp::Sub, Box::new(r.clone())), false))
-            }
-            Condition::And(a, b) | Condition::Or(a, b) => {
-                comparisons(a, out);
-                comparisons(b, out);
-            }
-            Condition::Not(a) => comparisons(a, out),
-            Condition::Present(_) => {}
-        }
-    }
     // The switches of an arm count whether or not it is taken: each arm is run for them ahead of
     // the `if`, and what it assigned put back.
     fn walk(stmts: &[Statement], assign: &mut dyn FnMut(E, bool) -> Statement) -> Vec<Statement> {
@@ -427,33 +588,127 @@ pub(crate) fn with_switches(
         }
         out
     }
-    let mut out = walk(stmts, &mut assign);
-    for e in readouts {
-        let mut args = Vec::new();
-        visit_expr_nodes(e, &mut |n| operands(n, &mut args));
-        out.extend(args.into_iter().map(|(e, integer)| assign(e, integer)));
+    /// `stmts` without what assigns or reads a name that `out` holds, and without derivatives.
+    fn without(stmts: Vec<Statement>, out: &dyn Fn(&str) -> bool) -> Vec<Statement> {
+        let clean = |s: Statement| match s {
+            Statement::Assign(name, e) => (!out(&name)).then_some(Statement::Assign(name, e)),
+            Statement::If { branches, else_body } => {
+                let mut read = Reads::default();
+                for (c, _) in &branches {
+                    for_each_condition_operand(c, &mut |e| read.add(e));
+                }
+                (!read.time && !read.names.iter().any(|n| out(n))).then(|| Statement::If {
+                    branches: branches.into_iter().map(|(c, b)| (c, without(b, out))).collect(),
+                    else_body: else_body.map(|b| without(b, out)),
+                })
+            }
+            _ => None,
+        };
+        stmts.into_iter().filter_map(clean).collect()
     }
-    (out, found)
+    let mut out = walk(stmts, &mut assign);
+    let model = assigned_vars_in_order(&out);
+    let ode = walk(odes, &mut assign);
+    let mut last = |exprs: &[E]| {
+        let mut args = Vec::new();
+        for e in exprs {
+            visit_expr_nodes(e, &mut |n| operands(n, &mut args));
+        }
+        args.into_iter().map(|(e, integer)| assign(e, integer)).collect::<Vec<_>>()
+    };
+    let (inits, readouts) = (last(inits), last(readouts));
+    let mut unsettled = None;
+    let mut own = HashMap::new();
+    table(&ode, &Reads::default(), &mut own);
+    // Outside what the program computes: a state, and in the right-hand side the clock.
+    let known = |n: &String| own.contains_key(n) || model.contains(n);
+    let moving = |n: &str| {
+        let all = closure(n, &own);
+        all.time || !all.names.iter().all(known)
+    };
+    let mut out_of_reach: Vec<String> = own.keys().filter(|n| moving(n)).cloned().collect();
+    for n in &out_of_reach {
+        // A step of a state's own under the switch: the switch can flip as a whole.
+        let through = closure(n, &own).names;
+        let step = |v: &String| v != n && own.get(v).is_some_and(|r| r.steps) && moving(v);
+        if n.starts_with("__ferx_switch_") && (own[n].steps || through.iter().any(step)) {
+            unsettled = Some("a condition in [odes] reads a value that steps with a state");
+        }
+    }
+    if own.keys().any(|n| model.contains(n)) {
+        unsettled = Some("[odes] assigns an individual parameter again");
+    }
+    out.extend(without(ode, &|n| out_of_reach.iter().any(|o| o == n)));
+    for s in inits.into_iter().chain(readouts) {
+        let Statement::Assign(name, e) = &s else { continue };
+        let mut read = Reads::default();
+        read.add(e);
+        if read.names.iter().all(|n| model.contains(n)) {
+            out.push(s);
+        } else {
+            unsettled = Some("a condition or a step function of a readout reads a model state");
+            out_of_reach.push(name.clone());
+        }
+    }
+    found.retain(|(n, _)| !out_of_reach.contains(n));
+    Walk { stmts: out, found, unsettled }
 }
 
 impl Switches {
-    /// `n_params`: how many of the program's names the model's own parameters are, first.
+    /// `params`: the program's first names, the model's own parameters, and which are lag times.
     pub(crate) fn new(
-        program: IndivParamProgram, n_eta: usize, found: &[(String, bool)], n_params: usize,
+        program: IndivParamProgram, n_eta: usize, walk: &Walk, params: &[(String, bool)],
     ) -> Self {
-        let slot =
-            |(i, &(_, integer)): (usize, &(String, bool))| Switch { slot: n_params + i, integer };
-        Switches { program, n_eta, switches: found.iter().enumerate().map(slot).collect() }
+        let mut own = HashMap::new();
+        table(&walk.stmts, &Reads::default(), &mut own);
+        let names = params.iter().map(|p| &p.0).chain(walk.found.iter().map(|f| &f.0));
+        let slot = |(i, &(_, integer)): (usize, &(String, bool))| Switch {
+            slot: params.len() + i,
+            integer,
+        };
+        Switches {
+            program,
+            n_eta,
+            switches: walk.found.iter().enumerate().map(slot).collect(),
+            reads: names.map(|n| closure(n, &own)).collect(),
+            lags: (0..params.len()).filter(|&i| params[i].1).collect(),
+            unsettled: walk.unsettled,
+        }
     }
 
-    /// The program's values of `look` at the effects `b`, the etas and then each occasion's κ.
+    /// The random effects that a switch or a lag time reads, the κs after the etas.
+    pub(crate) fn effects(&self) -> Vec<usize> {
+        let slots = self.switches.iter().map(|s| s.slot).chain(self.lags.iter().copied());
+        let all: BTreeSet<usize> = slots.flat_map(|s| self.reads[s].effects.clone()).collect();
+        all.into_iter().collect()
+    }
+
+    /// The slopes of the values behind the outcomes at `eta` along `direction`; 0 for an
+    /// arrival's.
+    fn along(&self, looks: &[Look<'_>], theta: &[f64], eta: &[f64], direction: &[f64]) -> Vec<f64> {
+        let theta: Vec<_> = theta.iter().map(|&v| DualT::<1, f64> { v, g: [0.0] }).collect();
+        let eta: Vec<_> = eta.iter().zip(direction).map(|(&v, &d)| DualT { v, g: [d] }).collect();
+        let of = |l: &Look<'_>| {
+            let slope = |(v, d): (DualT<1, f64>, &Decides)| match d {
+                Decides::Arrival(_) => 0.0,
+                _ => v.g[0],
+            };
+            self.values(l, &theta, &eta).into_iter().zip(&l.decides).map(slope).collect::<Vec<_>>()
+        };
+        looks.iter().flat_map(of).collect()
+    }
+
+    /// The program's values of `look` at the effects `b`, the etas and then each occasion's κ,
+    /// or the etas alone where no κ moves a switch.
     fn values<T: VmNum>(&self, look: &Look<'_>, theta: &[T], b: &[T]) -> Vec<T> {
         let _time = ModelTimeGuard::enter_if(self.program.reads_time_builtin(), look.time);
         let mut eta = b[..self.n_eta].to_vec();
         let n_kappa = self.program.n_eta_axis() - self.n_eta;
         match look.occasion {
-            Some(g) => eta.extend_from_slice(&b[self.n_eta + g * n_kappa..][..n_kappa]),
-            None => eta.resize(self.program.n_eta_axis(), T::from_f64(0.0)),
+            Some(g) if b.len() > self.n_eta => {
+                eta.extend_from_slice(&b[self.n_eta + g * n_kappa..][..n_kappa]);
+            }
+            _ => eta.resize(self.program.n_eta_axis(), T::from_f64(0.0)),
         }
         self.program.eval_var_slots_g(theta, &eta, look.covariates, &look.slots)
     }
@@ -536,9 +791,12 @@ impl Switches {
         let eta = vec![0.0; self.n_eta + n_kappa * kappa_group_count(model, subject)];
         let mut out = Vec::new();
         for k in 0..looks.iter().map(|l| l.slots.len()).sum() {
-            let slope = self.slope(&looks, k, &params.theta, &eta);
-            if slope[n..].iter().all(|v| *v == 0.0) {
-                out.extend((0..n).filter(|&k| slope[k] != 0.0 && !params.theta_fixed[k]));
+            let (look, at) = Self::look_of(&looks, k);
+            let read = &self.reads[look.slots[at]];
+            if read.effects.is_empty() {
+                let slope = self.slope(&looks, k, &params.theta, &eta);
+                let free = |k: &usize| *k < n && slope[*k] != 0.0 && !params.theta_fixed[*k];
+                out.extend(read.thetas.iter().copied().filter(free));
             }
         }
         out.sort_unstable();
@@ -567,11 +825,17 @@ impl Switches {
         let place = |label: Option<&u32>| labels.iter().position(|l| Some(l) == label);
         let varies = timed || subject.has_tv_covariates();
         let mut looks: Vec<Look<'a>> = if varies {
-            let at = |j: usize| {
-                let occasion = place(subject.occasions.get(j));
-                look(subject.obs_cov(j), subject.param_time_obs(j), occasion)
-            };
-            (0..subject.obs_times.len()).map(at).collect()
+            // Every record at which a parameter is evaluated; the doses follow.
+            let (s, by) = (subject, |of: &'a [u32], j: usize| place(of.get(j)));
+            let observed = (0..s.obs_times.len())
+                .map(|j| look(s.obs_cov(j), s.param_time_obs(j), by(&s.occasions, j)));
+            let others = (0..s.pk_only_times.len()).map(|j| {
+                look(s.pk_only_cov(j), s.param_time_pk_only(j), by(&s.pk_only_occasions, j))
+            });
+            let resets = s.reset_times.iter().enumerate();
+            let resets = resets
+                .map(|(j, &t)| look(s.reset_cov(j), s.param_time_at(t), by(&s.reset_occasions, j)));
+            observed.chain(others).chain(resets).collect()
         } else if labels.is_empty() {
             vec![look(&subject.covariates, 0.0, None)]
         } else {
@@ -610,6 +874,8 @@ struct Stretch {
 pub struct Coordinates {
     inverse: DMatrix<f64>,
     l: DMatrix<f64>,
+    /// `L` per unit of the raw members, whose scores are themselves.
+    by_raw: DMatrix<f64>,
     m: DMatrix<f64>,
     /// The stretches of the compared quantity of each score; one, the line, for a score of none.
     axes: Vec<Vec<Stretch>>,
@@ -695,11 +961,9 @@ impl std::fmt::Debug for Jumps {
 }
 
 impl Jumps {
-    pub(crate) fn new(
-        switches: Switches, effects: Vec<usize>, text: &str, bindings: &ParseBindings,
-    ) -> Self {
+    pub(crate) fn new(switches: Switches, text: &str, bindings: &ParseBindings) -> Self {
         let source = (text.to_string(), bindings.clone());
-        Jumps { switches, effects, source, twins: Mutex::default() }
+        Jumps { effects: switches.effects(), switches, source, twins: Mutex::default() }
     }
 
     /// The classes for `population`, whose subjects set how many occasions the twin holds;
@@ -707,9 +971,14 @@ impl Jumps {
     pub fn classes(
         &self, model: &CompiledModel, population: &[Subject],
     ) -> Option<Result<Arc<JumpClasses>, String>> {
+        if let Some(why) = self.switches.unsettled {
+            return Some(Err(why.to_string()));
+        }
         let concerned = || population.iter().any(|s| self.switches.concern(model, s));
         (!self.effects.is_empty() && concerned()).then_some(())?;
-        let occasions = population.iter().map(|s| kappa_group_count(model, s)).max().unwrap_or(0);
+        let by_kappa = self.effects.iter().any(|&k| k >= model.n_eta);
+        let occasions = population.iter().filter(|_| by_kappa).map(|s| kappa_group_count(model, s));
+        let occasions = occasions.max().unwrap_or(0);
         let mut twins = self.twins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, twin)) = twins.iter().find(|t| t.0 == occasions) {
             return Some(twin.clone());
@@ -719,32 +988,44 @@ impl Jumps {
         Some(twin)
     }
 
+    /// Whether an effect that moves a jump has a density of its own.
+    pub fn on_density(&self, model: &CompiledModel) -> bool {
+        let etas = model.eta_densities.iter().map(|d| (d, 0));
+        let mut all = etas.chain(model.kappa_densities.iter().map(|d| (d, model.n_eta)));
+        all.any(|(d, off)| d.etas.iter().any(|k| self.effects.contains(&(off + k))))
+    }
+
     /// Drop the twins: the model beside them has changed.
     pub(crate) fn forget(&mut self) {
         self.twins = Mutex::default();
     }
 
     fn compile(&self, model: &CompiledModel, occasions: usize) -> Result<JumpClasses, String> {
+        let weighted = model.kappa_weights.iter().any(Option::is_some);
         let beside = [
-            (model.has_densities(), "the model gives a random effect a density"),
-            (model.has_nested_levels(), "the model has nested levels"),
-            (model.kappa_weights.iter().any(Option::is_some), "a KAPPA carries a weight"),
-            (model.is_sde(), "the model has a [diffusion] block"),
+            (model.has_nested_levels(), "a KAPPA moves the jump, in a model with nested levels"),
+            (weighted, "a KAPPA moves the jump, in a model with a weighted KAPPA"),
         ];
-        if let Some((_, why)) = beside.iter().find(|b| b.0) {
+        if let Some((_, why)) = beside.iter().find(|b| b.0 && occasions > 0) {
             return Err(why.to_string());
         }
+        let frem = model.frem_config.iter().flat_map(|f| f.fremtype_to_indices.values());
+        let mut raw: Vec<usize> = frem.map(|i| i.1).chain(model.residual_error_eta).collect();
+        raw.sort_unstable();
+        if self.effects.iter().any(|k| raw.contains(k)) {
+            return Err(
+                "the residual error or a FREM covariate reads the effect that moves it".into()
+            );
+        }
         let bindings = ParseBindings {
-            jump_twin: Some((self.effects.clone(), occasions)),
+            jump_twin: Some(JumpTwin { effects: self.effects.clone(), raw, occasions }),
             ..self.source.1.clone()
         };
         let (mut twin, layout) = parse_jump_twin(&self.source.0, &bindings)?;
         let held = |k: usize| layout.members.iter().any(|m| m.slot == k);
-        if model.residual_error_eta.is_some_and(held) {
-            return Err("the residual error reads one of its random effects".into());
-        }
-        if model.frem_config.is_some() {
-            return Err("the model is a FREM".into());
+        let mut own = twin.eta_densities.iter().filter(|d| d.kind != DensityKind::Interval);
+        if own.any(|d| d.etas.iter().any(|&k| held(k))) || !twin.kappa_densities.is_empty() {
+            return Err("a density joins one of its random effects to others".into());
         }
         if let (Some(own), Some(of)) = (twin.ode_spec.as_mut(), &model.ode_spec) {
             own.solver_opts = of.solver_opts.clone();
@@ -802,7 +1083,7 @@ impl JumpClasses {
         let cut = c.axes[i].len() > 1;
         let ends = [at.lo, at.hi].map(|v| (v / own).clamp(-REACH, REACH));
         let weights =
-            (0..self.layout.waits_for(i)).map(|j| if cut { c.l[(i, j)] / own } else { 0.0 });
+            (0..self.layout.waits_for(i)).map(|j| if cut { c.by_raw[(i, j)] / own } else { 0.0 });
         ends.into_iter().chain(weights).collect()
     }
 
@@ -863,7 +1144,7 @@ impl JumpClasses {
         t.residual_correlation_fixed.clone_from(&p.residual_correlation_fixed);
         let mut omega = self.stacked(p, |m| m.matrix.clone());
         let mut free = self.stacked(p, |m| m.free_mask.map(|f| f64::from(u8::from(f))));
-        for m in &self.layout.members {
+        for m in &self.layout.members[self.layout.raw..] {
             for k in 0..omega.nrows() {
                 let own = f64::from(u8::from(k == m.slot));
                 (omega[(m.slot, k)], omega[(k, m.slot)]) = (own, own);
@@ -880,7 +1161,12 @@ impl JumpClasses {
         for (k, f) in t.omega_fixed[p.omega_fixed.len()..].iter_mut().enumerate() {
             *f = p.kappa_fixed[k % self.layout.n_kappa];
         }
-        self.layout.members.iter().for_each(|m| t.omega_fixed[m.slot] = true);
+        let own = &self.layout.members[self.layout.raw..];
+        own.iter().for_each(|m| t.omega_fixed[m.slot] = true);
+        if self.layout.occasions == 0 {
+            t.omega_iov.clone_from(&p.omega_iov);
+            t.kappa_fixed.clone_from(&p.kappa_fixed);
+        }
         t
     }
 
@@ -935,10 +1221,31 @@ impl JumpClasses {
                 let eta = self.among_all((e * s).as_slice());
                 self.switches.beyond(&looks, subject, change, theta, &eta)
             };
-            let seen: Vec<Vec<i64>> = grid.iter().map(|&s| on(s)).collect();
+            let mut seen: Vec<(f64, Vec<i64>)> = grid.iter().map(|&s| (s, on(s))).collect();
+            // A value that turns between two points can reach a place there and go back.
+            if !self.switches.switches.is_empty() {
+                let e = self.among_all(e.as_slice());
+                let slopes = |s: f64| {
+                    let eta: Vec<f64> = e.iter().map(|e| e * s).collect();
+                    self.switches.along(&looks, theta, &eta, &e)
+                };
+                let near: Vec<(f64, Vec<f64>)> =
+                    grid[1..grid.len() - 1].iter().map(|&s| (s, slopes(s))).collect();
+                for w in near.windows(2) {
+                    for k in (0..w[0].1.len()).filter(|&k| w[0].1[k] * w[1].1[k] < 0.0) {
+                        let (mut a, mut b) = (w[0].0, w[1].0);
+                        while b - a > 1e-9 * sd {
+                            let c = 0.5 * (a + b);
+                            *(if slopes(c)[k] * w[0].1[k] > 0.0 { &mut a } else { &mut b }) = c;
+                        }
+                        seen.push((a, on(a)));
+                    }
+                }
+                seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             let mut places = Vec::new();
-            for i in 1..grid.len() {
-                let (a, b) = ((grid[i - 1], &seen[i - 1][..]), (grid[i], &seen[i][..]));
+            for w in seen.windows(2) {
+                let (a, b) = ((w[0].0, &w[0].1[..]), (w[1].0, &w[1].1[..]));
                 split(&on, &beyond, f64::EPSILON * sd, a, b, &mut places);
             }
             if places.len() > MAX_PLACES {
@@ -989,7 +1296,7 @@ impl JumpClasses {
         }
         // `D`: per block of scores the normals that belong there, then the effects that
         // complete them.
-        let mut d: Vec<DVector<f64>> = Vec::with_capacity(n);
+        let mut d: Vec<DVector<f64>> = (0..self.layout.raw).map(unit).collect();
         let mut cut = vec![false; n];
         let mut start = 0;
         while start < n {
@@ -1063,7 +1370,58 @@ impl JumpClasses {
         }
         let by_axis =
             cut.iter().filter(|c| **c).count() > 1 && cut[self.layout.between..].contains(&true);
-        Ok(Coordinates { axes, m: &inverse * &l, l, inverse, by_axis })
+        let scale = self.scale(&l).try_inverse().expect("a Cholesky factor");
+        let by_raw = &l * scale;
+        Ok(Coordinates { axes, m: &inverse * &by_raw, by_raw, l, inverse, by_axis })
+    }
+
+    /// What takes the raw members from standard normals to their own scale, from the Cholesky
+    /// factor `l` or a change of it.
+    fn scale(&self, l: &DMatrix<f64>) -> DMatrix<f64> {
+        let (n, raw) = (l.nrows(), self.layout.raw);
+        let mut out = DMatrix::identity(n, n);
+        out.view_mut((0, 0), (raw, raw)).copy_from(&l.view((0, 0), (raw, raw)));
+        out
+    }
+
+    /// Whether every switch decides at draws of the prior as in the class each lies in: the check
+    /// on what the search along the effects did not see. `draws` are places in one sequence, so
+    /// that the subjects of a population look at different ones.
+    pub fn settled(
+        &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters, c: &Coordinates,
+        draws: std::ops::Range<usize>,
+    ) -> bool {
+        let looks = self.switches.looks(model, subject);
+        let at = |b: DVector<f64>| {
+            let eta = self.among_all(b.as_slice());
+            self.switches.outcomes(&looks, subject, &params.theta, &eta, &eta)
+        };
+        let n = c.axes.len();
+        // The additive sequence of the root of `x^{n+1} = x + 1`.
+        let root = (0..64).fold(2.0_f64, |x, _| (1.0 + x).powf(1.0 / (n as f64 + 1.0)));
+        let step: Vec<f64> = (0..n).map(|j| root.powi(-(j as i32) - 1)).collect();
+        let whole = |o: usize| c.l.row(o).norm();
+        let middle = |o: usize, a: &Stretch| match (a.lo.is_finite(), a.hi.is_finite()) {
+            (true, true) => 0.5 * (a.lo + a.hi),
+            (true, false) => a.lo + whole(o),
+            (false, true) => a.hi - whole(o),
+            (false, false) => 0.0,
+        };
+        let mut classes: HashMap<Vec<usize>, Vec<i64>> = HashMap::new();
+        for i in draws {
+            let u = |j: usize| (0.5 + (i + 1) as f64 * step[j]).fract().clamp(1e-12, 1.0 - 1e-12);
+            let z = DVector::from_fn(n, |j, _| crate::stats::special::normal_inv_cdf(u(j)));
+            let s = &c.l * z;
+            let class: Vec<usize> =
+                (0..n).map(|o| c.axes[o].iter().filter(|a| a.hi <= s[o]).count()).collect();
+            let own = classes.entry(class).or_insert_with_key(|class| {
+                at(&c.inverse * DVector::from_fn(n, |o, _| middle(o, &c.axes[o][class[o]])))
+            });
+            if at(&c.inverse * s) != *own {
+                return false;
+            }
+        }
+        true
     }
 
     /// The class of the stretches `at`.
@@ -1129,7 +1487,8 @@ impl JumpClasses {
             intervals.push((o, p, by));
         }
         // `L⁻¹Dᵀ`.
-        let back = c.m.clone().try_inverse().expect("a regular map");
+        let back = (&c.inverse * &c.l).try_inverse().expect("a regular map");
+        let unscale = self.scale(&c.l).try_inverse().expect("a Cholesky factor");
         // The slope in a coordinate that moves the members' `Ω` by `dw`.
         let through_omega = |dw: DMatrix<f64>| {
             // `dL = L·Φ(L⁻¹ dS L⁻ᵀ)`, `Φ` the lower triangle with half the diagonal.
@@ -1137,7 +1496,17 @@ impl JumpClasses {
             s.fill_upper_triangle(0.0, 1);
             (0..n).for_each(|a| s[(a, a)] *= 0.5);
             let dl = &c.l * s;
-            let mut sum = by_m.dot(&(&c.inverse * &dl));
+            // The raw members' own `Ω` is the twin's, and the others' rows are per unit of them.
+            let raw = self.layout.raw;
+            let mut change = DMatrix::zeros(n, n);
+            change.view_mut((0, 0), (raw, raw)).copy_from(&dl.view((0, 0), (raw, raw)));
+            let mut sum = 0.0;
+            for (i, j) in (0..raw).flat_map(|i| (0..=i).map(move |j| (i, j))) {
+                let by = read(PackedCoord::Omega(members[i].slot, members[j].slot));
+                sum += by * dl[(i, j)] / if i == j { c.l[(i, i)] } else { 1.0 };
+            }
+            let dl = (dl - &c.by_raw * change) * &unscale;
+            sum += by_m.dot(&(&c.inverse * &dl));
             for (o, p, by) in &intervals {
                 let own = c.l[(*o, *o)];
                 for (k, (p, by)) in p.iter().zip(by).enumerate() {
@@ -1178,7 +1547,7 @@ impl JumpClasses {
                 theta(self.theta(k)) + by_theta[k] * if log { params.theta[k] } else { 1.0 }
             }
             PackedCoord::Omega(i, j) => element(&params.omega, i, j, &[0]),
-            PackedCoord::Kappa(i, j) => {
+            PackedCoord::Kappa(i, j) if !occasions.is_empty() => {
                 let iov = params.omega_iov.as_ref().expect("a κ coordinate has its Ω");
                 element(iov, i, j, &occasions)
             }

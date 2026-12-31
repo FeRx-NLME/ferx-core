@@ -6,7 +6,7 @@
 //! each class of a `[mixture]` or in the one class of `MixtureParams` with `K = 1`, which no
 //! model file declares and which sends the outer loop there ([`of_stage`]).
 use crate::estimation::agq::SubjectScoreContext;
-use crate::estimation::inner_optimizer::{EbeResult, InnerLoopStats};
+use crate::estimation::inner_optimizer::EbeResult;
 use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
 use crate::estimation::parameterization::{
@@ -48,6 +48,9 @@ fn classes(
     model: &CompiledModel, population: &Population, options: &FitOptions,
 ) -> Option<Result<Arc<JumpClasses>, String>> {
     matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace).then_some(())?;
+    if let Some(why) = model.unread_jumps() {
+        return Some(Err(why.to_string()));
+    }
     model.jumps.as_ref()?.classes(model, &population.subjects)
 }
 
@@ -99,13 +102,34 @@ pub(crate) fn of_stage(
             return out;
         }
     };
-    let coordinates = |s: &Subject| twin.coordinates(model, s, params).err();
-    if let Some(why) = population.subjects.iter().find_map(coordinates) {
-        out.warnings.push(left_warning(&why));
-    }
+    out.warnings.extend(unsettled(&twin, model, population, params));
     out.params = parameters(params);
     out.splits = true;
     out
+}
+
+/// The warning where the intervals at `params` are not all there are: every subject's switches
+/// are compared with their classes at draws of the prior, 4,096 in all and at least 64 each.
+fn unsettled(
+    twin: &JumpClasses, model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Option<String> {
+    let n = population.subjects.len();
+    let draws = 64.max(4096 / n.max(1));
+    let of = |i: usize| {
+        let subject = &population.subjects[i];
+        match twin.coordinates(model, subject, params) {
+            Err(why) => Some(why),
+            Ok(c) => {
+                (!twin.settled(model, subject, params, &c, i * draws..(i + 1) * draws)).then(|| {
+                    "a condition changes where a search along the random effects did not \
+                          find it"
+                        .to_string()
+                })
+            }
+        }
+    };
+    let why = crate::par::map(n, of).into_iter().flatten().next();
+    why.map(|why| left_warning(&why))
 }
 
 /// `params` with the one class that stands for no `[mixture]`, `None` where they have their own.
@@ -215,20 +239,24 @@ impl<'a> Stage<'a> {
     /// `F = F_r − Σ_o ln Σ_k exp(−(F_{r, o→k} − F_r))`: exact where the quantities'
     /// contributions add. `r` is the lowest class of a coordinate search from cold, and stays
     /// that of `warm`, so that a run minimises one function.
+    ///
+    /// The first class is searched from cold, with its several starts; one without a mode of
+    /// its own starts at that of the lowest class so far, which has the same data to fit.
     fn solve(&self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>) -> Solved {
         let Twin { model, population, options, jumps, subjects } = self.twin;
         let own = &population.subjects[i];
         let Some(c) = self.coordinates(i) else {
-            let n = jumps.twin.n_eta;
-            let start = warm.filter(|w| w.len() <= n);
+            // The modes of classes are longer: each carries its objective and its stretches.
+            let start = warm.filter(|w| w.len() <= self.width(i));
             let quad = quad.map(|q| (q, i));
             let (nll, e) = class_term(model, own, self.params, start, options, quad);
             let class = Class { at: Vec::new(), ln_p: 0.0 };
-            let classes = vec![Own { class, f: nll, x: e.eta.clone(), e: Some(e) }];
+            let x = joint_warm_start(&e.eta, &e.kappas);
+            let classes = vec![Own { class, f: nll, x, e: Some(e) }];
             return Solved { c: None, classes, nll, weights: vec![1.0], best: 0 };
         };
         let subject = self.subject(i);
-        let known = warm.map_or_else(Vec::new, |w| self.classes_of(&c, w));
+        let known = warm.map_or_else(Vec::new, |w| self.classes_of(i, &c, w));
         let sizes = c.stretches();
         let lowest = known.iter().map(|k| k.f).fold(f64::INFINITY, f64::min);
         // The twin's subject is not the one the schedules were built for under a κ.
@@ -237,35 +265,39 @@ impl<'a> Stage<'a> {
             None => ((nodes, anchor, policy, schedules), i),
             Some(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
-        let search = |at: Vec<usize>, hold: bool| {
+        let search = |at: Vec<usize>, hold: bool, near: Option<DVector<f64>>| {
             let _plans = Self::plans(&c, &at);
             let held = known.iter().find(|k| k.at == at);
             if let Some(held) = held.filter(|h| hold && h.f - lowest > NOTHING) {
                 let x = DVector::from_column_slice(held.x);
                 return Own { class: jumps.class(&c, at), f: held.f, x, e: None };
             }
-            let start = held.map(|k| k.x);
+            let start = held.map(|k| k.x).or(near.as_ref().map(|x| x.as_slice()));
             let class = jumps.class(&c, at);
             let p = jumps.in_class(&self.lowered, &c, &class);
             let quad = quad.as_ref().map(|(q, i)| (q, *i));
             let (nll, e) = class_term(&jumps.twin, subject, &p, start, options, quad);
-            Own { f: nll - class.ln_p, class, x: e.eta.clone(), e: Some(e) }
+            let x = joint_warm_start(&e.eta, &e.kappas);
+            Own { f: nll - class.ln_p, class, x, e: Some(e) }
         };
-        let solve = |at: Vec<usize>| search(at, true);
-        let mut classes: Vec<Own> = Vec::new();
+        let mut r = known.first().map_or_else(|| c.middle(), |k| k.at.clone());
+        // A condition's places can leave the range they are looked for in.
+        r.iter_mut().zip(&sizes).for_each(|(k, n)| *k = (*k).min(n - 1));
+        let mut classes = vec![search(r.clone(), true, None)];
+        let solve = |classes: &mut Vec<Own>, at: Vec<usize>| {
+            if classes.iter().all(|c| c.class.at != at) {
+                let lowest = classes.iter().min_by(|a, b| a.f.total_cmp(&b.f));
+                classes.push(search(at, true, lowest.map(|c| c.x.clone())));
+            }
+        };
         if c.by_axis {
-            let mut r = known.first().map_or_else(|| c.middle(), |k| k.at.clone());
-            // A condition's places can leave the range they are looked for in.
-            r.iter_mut().zip(&sizes).for_each(|(k, n)| *k = (*k).min(n - 1));
             loop {
                 let mut lowest = r.clone();
                 for o in (0..sizes.len()).filter(|&o| sizes[o] > 1) {
                     for k in 0..sizes[o] {
                         let mut at = lowest.clone();
                         at[o] = k;
-                        if classes.iter().all(|c| c.class.at != at) {
-                            classes.push(solve(at));
-                        }
+                        solve(&mut classes, at);
                     }
                     let along =
                         |c: &&Own| (0..sizes.len()).all(|j| j == o || c.class.at[j] == lowest[j]);
@@ -288,14 +320,14 @@ impl<'a> Stage<'a> {
                 let longer = |a: Vec<usize>| (0..n).map(move |k| [&a[..], &[k]].concat());
                 at = at.into_iter().flat_map(longer).collect();
             }
-            classes.extend(at.into_iter().map(solve));
+            at.into_iter().for_each(|at| solve(&mut classes, at));
         }
         let lowest_of =
             |c: &[Own]| (0..c.len()).min_by(|&a, &b| c[a].f.total_cmp(&c[b].f)).expect("a class");
         let mut best = lowest_of(&classes);
         // One held from a point too far away is not what the subject reports.
         while classes[best].e.is_none() {
-            classes[best] = search(classes[best].class.at.clone(), false);
+            classes[best] = search(classes[best].class.at.clone(), false, None);
             best = lowest_of(&classes);
         }
         let f: Vec<f64> = classes.iter().map(|c| c.f).collect();
@@ -303,9 +335,16 @@ impl<'a> Stage<'a> {
         Solved { c: Some(c), classes, nll, weights, best }
     }
 
+    /// How many effects the mode of one of subject `i`'s terms has: the twin's, with the κ it
+    /// keeps.
+    fn width(&self, i: usize) -> usize {
+        let twin = &self.twin.jumps.twin;
+        twin.n_eta + twin.n_kappa * kappa_group_count(twin, self.subject(i))
+    }
+
     /// The classes in `modes` ([`Solved::modes`]); none for an ordinary term's mode.
-    fn classes_of<'m>(&self, c: &Coordinates, modes: &'m [f64]) -> Vec<Held<'m>> {
-        let n = self.twin.jumps.twin.n_eta;
+    fn classes_of<'m>(&self, i: usize, c: &Coordinates, modes: &'m [f64]) -> Vec<Held<'m>> {
+        let n = self.width(i);
         let class = |m: &'m [f64]| Held {
             f: m[0],
             x: &m[1..=n],
@@ -324,6 +363,7 @@ impl<'a> Stage<'a> {
     ) -> (f64, EbeResult, DVector<f64>) {
         let mut s = self.solve(i, warm, quad);
         let modes = s.modes();
+        let x = s.classes[s.best].x.clone();
         let counts = |k: usize| s.weights[k].abs() > 1e-6;
         let any = |f: fn(&EbeResult) -> bool| {
             (0..s.classes.len()).any(|k| counts(k) && s.classes[k].e.as_ref().is_some_and(f))
@@ -335,9 +375,10 @@ impl<'a> Stage<'a> {
         let mut e = e.expect("the lowest class was searched");
         if let Some(c) = &s.c {
             let model = self.twin.model;
-            let (b, jac) = self.twin.jumps.lift(c, &class, &e.eta);
+            let (b, jac) = self.twin.jumps.lift(c, &class, &x);
             let (n, n_kappa) = (model.n_eta, model.n_kappa);
-            let h = jac.try_inverse().filter(|_| e.h_matrix.ncols() == b.len());
+            let own = e.h_matrix.ncols().min(b.len());
+            let h = jac.view((0, 0), (own, own)).into_owned().try_inverse();
             e.h_matrix = h.map_or_else(|| e.h_matrix.clone(), |j| &e.h_matrix * j);
             e.h_matrix = e.h_matrix.columns(0, n.min(e.h_matrix.ncols())).into_owned();
             let groups = kappa_group_count(model, self.subject(i));
@@ -377,7 +418,7 @@ impl<'a> Stage<'a> {
         let Some(c) = self.coordinates(i) else {
             return term(model, own, self.params, modes.as_slice());
         };
-        let classes = self.classes_of(&c, modes.as_slice());
+        let classes = self.classes_of(i, &c, modes.as_slice());
         let f: Vec<f64> = classes.iter().map(|h| h.f).collect();
         let (_, weights) = combine(&f, &sums(&c, classes.iter().map(|h| &h.at[..])));
         let mut out = vec![0.0; pack_params(self.params).len()];
@@ -512,17 +553,17 @@ pub(crate) fn hessian(
 
 /// What the class of the lowest objective says of a subject whose likelihood jumps, over the
 /// results taken at its mode: the objective is the sum's, and CWRES are linearised in the
-/// coordinates of that class, whose prior is normal.
+/// coordinates of that class, whose prior is normal. The warning is [`unsettled`]'s.
 pub(crate) fn rescore(
     model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
     mixest: Option<&[usize]>, subjects: &mut [crate::types::SubjectResult],
-) {
+) -> Option<String> {
     let class_of = |i: usize| mixest.map_or(0, |m| m[i]);
     let parameters: Vec<ModelParameters> = match &params.mixture {
         Some(m) => (0..m.omega.len()).map(|k| class_params(params, k)).collect(),
         None => vec![params.clone()],
     };
-    let Some(twin) = Twin::of(model, population, options) else { return };
+    let twin = Twin::of(model, population, options)?;
     let _prints = twin.register();
     let stages: Vec<_> = parameters.iter().map(|p| Stage::new(&twin, p)).collect();
     let built = options
@@ -554,7 +595,7 @@ pub(crate) fn rescore(
             &p,
             std::slice::from_ref(&e.eta),
             std::slice::from_ref(&e.h_matrix),
-            &[],
+            std::slice::from_ref(&e.kappas),
             true,
             None,
             None,
@@ -567,6 +608,8 @@ pub(crate) fn rescore(
             (own.ofv_contribution, own.cwres) = (nll, cwres);
         }
     }
+    // At the estimates the places are others than at the start.
+    unsettled(&twin.jumps, model, population, params)
 }
 
 #[cfg(test)]

@@ -4843,9 +4843,11 @@ pub struct ParseBindings {
     pub model_dir: Option<std::path::PathBuf>,
     /// Compile the model's twin in normal scores (`stats::normal_scores`), not the model.
     pub normal_scores: bool,
-    /// Compile the model's twin over the intervals of these random effects, for this many
-    /// occasions (`stats::jump_classes`).
-    pub jump_twin: Option<(Vec<usize>, usize)>,
+    /// Random effects, the κs after the etas, that the twin in normal scores takes whatever
+    /// their density: those that move a jump.
+    pub score_effects: Vec<usize>,
+    /// Compile the model's twin over intervals (`stats::jump_classes`), not the model.
+    pub jump_twin: Option<jump_classes::JumpTwin>,
 }
 
 /// The data-derived bindings a compiled model was parsed with (#1621).
@@ -4911,8 +4913,15 @@ enum ScoreTwin {
     Wanted,
     /// This parse is the twin's: its scores, and its first θ of its own.
     Of(Vec<normal_scores::Score>, usize),
+}
+
+/// What a parse holds for the sum over a likelihood's jumps ([`jump_classes`]).
+enum JumpSide {
+    None,
+    /// The model's switches.
+    Of(jump_classes::Switches),
     /// This parse is the twin's over intervals.
-    Intervals(jump_classes::Layout),
+    Twin(jump_classes::Layout),
 }
 
 impl ScoreTwin {
@@ -4928,27 +4937,32 @@ impl ScoreTwin {
 pub fn parse_full_model_with(
     content: &str, bindings: &ParseBindings,
 ) -> Result<ParsedModel, String> {
-    let (mut parsed, twin, switches) = parse_model_or_twin(content, bindings)?;
-    if matches!(twin, ScoreTwin::Wanted) {
-        let of_twin = ParseBindings { normal_scores: true, ..bindings.clone() };
+    let (mut parsed, twin, jumps) = parse_model_or_twin(content, bindings)?;
+    let model = &parsed.model;
+    let jumps_of = |side: JumpSide, bindings: &ParseBindings| match side {
+        JumpSide::Of(switches) => {
+            Some(Box::new(jump_classes::Jumps::new(switches, content, bindings)))
+        }
+        _ => None,
+    };
+    let jumps = jumps_of(jumps, bindings);
+    let on_density = jumps.as_ref().is_some_and(|j| j.on_density(model));
+    if matches!(twin, ScoreTwin::Wanted) || on_density {
+        let taken = jumps.iter().filter(|_| on_density).flat_map(|j| j.effects.clone());
+        let score_effects = taken.collect();
+        let of_twin = ParseBindings { normal_scores: true, score_effects, ..bindings.clone() };
         let of = &parsed.model;
-        let built = parse_model_or_twin(content, &of_twin).and_then(|(p, twin, _)| match twin {
+        let built = parse_model_or_twin(content, &of_twin).and_then(|(p, twin, side)| match twin {
             ScoreTwin::Of(s, first) => {
-                Ok(Box::new(normal_scores::NormalScores::new(p.model, s, first, of)))
+                let mut scores = normal_scores::NormalScores::new(p.model, s, first, of);
+                scores.model.jumps = jumps_of(side, &of_twin);
+                Ok(Box::new(scores))
             }
             _ => Err("no twin in normal scores".to_string()),
         });
         parsed.model.normal_scores = Some(built);
     }
-    if let Some(switches) = switches {
-        let model = &parsed.model;
-        let effects = match &model.jump_sources {
-            Some(s) => s.effects(),
-            None => (0..model.n_eta + model.n_kappa).collect(),
-        };
-        let jumps = jump_classes::Jumps::new(switches, effects, content, bindings);
-        parsed.model.jumps = Some(Box::new(jumps));
-    }
+    parsed.model.jumps = jumps;
     Ok(parsed)
 }
 
@@ -4957,14 +4971,14 @@ pub(crate) fn parse_jump_twin(
     content: &str, bindings: &ParseBindings,
 ) -> Result<(CompiledModel, jump_classes::Layout), String> {
     match parse_model_or_twin(content, bindings)? {
-        (twin, ScoreTwin::Intervals(layout), _) => Ok((twin.model, layout)),
+        (twin, _, JumpSide::Twin(layout)) => Ok((twin.model, layout)),
         _ => Err("no twin over intervals".to_string()),
     }
 }
 
 fn parse_model_or_twin(
     content: &str, bindings: &ParseBindings,
-) -> Result<(ParsedModel, ScoreTwin, Option<jump_classes::Switches>), String> {
+) -> Result<(ParsedModel, ScoreTwin, JumpSide), String> {
     let level_bindings = &bindings.levels;
     let mut extracted = extract_blocks(content)?;
     // A deprecated block (`[initial_values]`) is a warning, not an error (#2913):
@@ -5100,11 +5114,13 @@ fn parse_model_or_twin(
             eta_densities: &mut eta_densities,
             kappa_densities: &mut kappa_densities,
             class_omegas: &class_omegas,
+            always: &bindings.score_effects,
         })?;
         twin = ScoreTwin::Of(scores, first);
     }
     let mut effect_reads = HashMap::new();
-    if let Some((effects, occasions)) = &bindings.jump_twin {
+    let mut jumps = JumpSide::None;
+    if let Some(asked) = &bindings.jump_twin {
         let kappa_names = kappa_info.names_ordered.clone();
         let declared = jump_classes::Declared {
             thetas: &mut thetas,
@@ -5113,10 +5129,12 @@ fn parse_model_or_twin(
             kappas: &mut kappa_info,
             eta_names: &mut eta_names_bsv,
         };
-        let layout = jump_classes::to_scores(declared, effects, *occasions);
-        effect_reads = layout.reads(&eta_names_bsv, &kappa_names);
+        let n_eta = declared.eta_names.len();
+        let shapes = twin.scores().iter().map(|s| s.read_expr(n_eta)).collect();
+        let layout = jump_classes::to_scores(declared, asked);
+        effect_reads = layout.reads(&eta_names_bsv, &kappa_names, &shapes);
         eta_densities.extend(layout.density());
-        twin = ScoreTwin::Intervals(layout);
+        jumps = JumpSide::Twin(layout);
     }
     let _effect_reads = EffectReadScope::enter(effect_reads);
     let scores = twin.scores();
@@ -5560,6 +5578,7 @@ fn parse_model_or_twin(
     // so it is refused, as a weighted kappa's is.
     // A κ is the leaf `Eta(n_eta + k)` here, so a κ group's slots are offset.
     let n_bsv = eta_names_bsv.len();
+    let own_effects = bindings.jump_twin.is_none();
     let density_maps: HashMap<usize, Expression> = eta_densities
         .iter()
         .map(|d| (d, 0))
@@ -5569,7 +5588,8 @@ fn parse_model_or_twin(
                 d.read_expr(i, Expression::Eta(off + k)).map(|e| (off + k, e))
             })
         })
-        .chain(scores.iter().map(|s| s.read_expr(n_bsv)))
+        // A twin over intervals has them in its effects' reads.
+        .chain(scores.iter().filter(|_| own_effects).map(|s| s.read_expr(n_bsv)))
         .collect();
     for d in &kappa_densities {
         for &k in &d.etas {
@@ -6316,7 +6336,7 @@ fn parse_model_or_twin(
     }
     // The arguments of the switches a random effect can move (`stats::jump_classes`).
     // A network's outputs are not among what its program can read.
-    let own = bindings.jump_twin.is_none() && !bindings.normal_scores;
+    let own = bindings.jump_twin.is_none();
     let switches = if own && nn_specs_for_ctx.is_empty() {
         let mut readouts = readout.clone();
         for lines in blocks.get("scaling") {
@@ -6327,21 +6347,30 @@ fn parse_model_or_twin(
                     .map(|(_, e)| e),
             );
         }
-        let (stmts, found) = jump_classes::with_switches(&indiv_stmts, &readouts);
+        let ode = match (blocks.get("odes"), &ode_spec) {
+            (Some(lines), Some(spec)) => {
+                ode_expressions(lines, &spec.state_names, &indiv_var_names, &ode_slot_map)
+            }
+            _ => Ok(Default::default()),
+        };
+        let (rhs, inits) = ode.as_ref().map_or((&[][..], &[][..]), |o| (&o.0[..], &o.1[..]));
+        let mut walk = jump_classes::with_switches(&indiv_stmts, rhs, inits, &readouts);
+        if ode.is_err() {
+            walk.unsettled = Some("its [odes] cannot be read for conditions");
+        }
         let is_lag =
             |name: &String| matches!(engine_dose_attr(name, is_algebraic), Some(DoseAttr::Lag));
-        let lagged = pk_param_map.keys().chain(&indiv_var_names).any(is_lag);
-        (lagged || !found.is_empty())
+        let mapped = |v: &String| pk_param_map.iter().any(|(key, name)| name == v && is_lag(key));
+        let params: Vec<(String, bool)> =
+            indiv_var_names.iter().map(|v| (v.clone(), is_lag(v) || mapped(v))).collect();
+        let lagged = params.iter().any(|p| p.1);
+        (lagged || !walk.found.is_empty() || walk.unsettled.is_some())
             .then(|| {
-                let names: Vec<String> = indiv_var_names
-                    .iter()
-                    .cloned()
-                    .chain(found.iter().map(|f| f.0.clone()))
-                    .collect();
+                let names = params.iter().map(|p| &p.0).chain(walk.found.iter().map(|f| &f.0));
                 let program = build_pk_param_fn(
-                    stmts,
+                    walk.stmts.clone(),
                     &HashMap::new(),
-                    &names,
+                    &names.cloned().collect::<Vec<_>>(),
                     &[],
                     &[],
                     &[],
@@ -6352,7 +6381,7 @@ fn parse_model_or_twin(
                     &[],
                 );
                 let program = program.ok()?.3;
-                Some(jump_classes::Switches::new(program, n_eta, &found, indiv_var_names.len()))
+                Some(jump_classes::Switches::new(program, n_eta, &walk, &params))
             })
             .flatten()
     } else {
@@ -8142,7 +8171,7 @@ fn parse_model_or_twin(
     // `check_absorption_flip_flop_no_twin`, which key on `absorption_ode_equivalent.is_none()` and
     // run on every entry point. The warning carries the twin parser's own message.
     if let Some(src) = absorption_ode_equivalent_src {
-        match crate::types::AbsorptionOdeEquivalent::build(&src, bindings.normal_scores) {
+        match crate::types::AbsorptionOdeEquivalent::build(&src, bindings) {
             Ok(eq) => model.absorption_ode_equivalent = Some(eq),
             Err(e) => model.parse_warnings.push(crate::types::absorption_twin_declined_warning(&e)),
         }
@@ -8679,7 +8708,7 @@ fn parse_model_or_twin(
         block_lines: extracted.block_lines.clone(),
         bindings: bindings.clone(),
     };
-    Ok((parsed, twin, switches))
+    Ok((parsed, twin, switches.map_or(jumps, JumpSide::Of)))
 }
 
 // ── [derived] and [output] block parsers ────────────────────────────────────
@@ -18895,6 +18924,30 @@ fn init_states<T: crate::sens::num::vm::VmNum>(
 
 /// [`build_ode_spec`]; with `switches`, the switch program of a model whose moving switches
 /// they are (`ode_switch::instrument`), `state_names` already extended by their hidden states.
+/// The statements of an `[odes]` block that parsed, without its absorption input rates, and the
+/// expressions of its `init(...)` lines.
+fn ode_expressions(
+    lines: &[String], state_names: &[String], indiv_param_names: &[String],
+    indiv_param_slots: &[usize],
+) -> Result<(Vec<Statement>, Vec<Expression>), String> {
+    let (inits, rhs): (Vec<&String>, Vec<&String>) =
+        lines.iter().partition(|l| parse_init_line(l).is_some());
+    let rhs: Vec<String> = rhs.into_iter().cloned().collect();
+    let (rhs, _) =
+        extract_input_rate_terms(&rhs, state_names, indiv_param_names, indiv_param_slots)?;
+    let text = rhs.join("\n");
+    let mut defined = [state_names, indiv_param_names].concat();
+    let init = |l: &&String| {
+        let (_, value) = parse_init_line(l).expect("an init line");
+        parse_scalar_expression(&value, ParseCtx::ode(&defined))
+    };
+    let inits = inits.iter().map(init).collect::<Result<_, _>>()?;
+    let first = parse_block_statements(&text, ParseCtx::ode(&defined), StatementMode::Ode)?;
+    defined.extend(assigned_vars_in_order(&first));
+    let stmts = parse_block_statements(&text, ParseCtx::ode(&defined), StatementMode::Ode)?;
+    Ok((stmts, inits))
+}
+
 pub fn build_ode_spec_with(
     lines: &[String], state_names: &[String], obs_cmt_name: Option<&str>,
     indiv_param_names: &[String], indiv_param_slots: &[usize], chz_state_slots: &[usize],
@@ -27690,7 +27743,7 @@ thread_local! {
     static JUMP_CLASS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Sets [`JUMP_CLASS`] until it drops.
+/// Sets the class whose plans this thread uses, until it drops.
 pub struct JumpClassGuard(usize);
 
 impl JumpClassGuard {

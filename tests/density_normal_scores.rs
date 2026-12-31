@@ -45,7 +45,9 @@ fn a_bounded_effect_runs_under_focei_and_in_a_chain() {
                 .unwrap_or_else(|e| panic!("{kind}, {methods:?}: {e}"));
             assert!(r.ofv.is_finite(), "{kind}, {methods:?}");
             let half = (r.omega[(0, 0)] * if kind == "uniform" { 3.0 } else { 2.0 }).sqrt();
-            let widest = r.subjects.iter().map(|s| s.eta[0].abs()).fold(0.0, f64::max);
+            assert!(r.subjects.iter().all(|s| s.eta[0].is_finite()), "{kind}, {methods:?}");
+            let sizes = r.subjects.iter().map(|s| s.eta[0].abs());
+            let widest = sizes.max_by(f64::total_cmp).expect("a subject");
             println!(
                 "{kind}, {methods:?}: {:.5}, omega {:?}, widest {widest:.4} of {half:.4}, SE {:?}",
                 r.ofv,
