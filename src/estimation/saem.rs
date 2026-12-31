@@ -28,7 +28,8 @@ use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_hmc::{
-    likeliest_class, possible, restart, transition, Chain, Chains, Posterior, Renewal, Target,
+    likeliest_class, possible, prior_precision, restart, transition, Chain, Chains, Posterior,
+    Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_newton::{sigma_curves, Newton};
@@ -6952,7 +6953,35 @@ pub fn run_saem(
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 sigma_curves(model, subject, &p, at, &sigma_steps, schedule)
             };
-            newton.draw(&hmc.at, k > k1, slot, curves, |i| {
+            // Ω moves far between renewals in the exploration only.
+            let follow =
+                k <= k1 && model.eta_densities.is_empty() && model.kappa_densities.is_empty();
+            let of_class: Vec<ModelParameters> = match (follow, class_omegas.as_slice()) {
+                (false, _) => Vec::new(),
+                (true, []) => vec![base.clone()],
+                (true, omegas) => {
+                    let of = |omega: &OmegaMatrix| {
+                        let mut p = base.clone();
+                        p.omega.clone_from(omega);
+                        p
+                    };
+                    omegas.iter().map(of).collect()
+                }
+            };
+            let precision = |c: usize, i: usize| {
+                let subject = &population.subjects[i];
+                prior_precision(model, &of_class[c], subject, levels::width(model, subject))
+            };
+            // Without occasions every subject has the same.
+            let shared: Vec<DMatrix<f64>> = match n_kappa {
+                0 => (0..of_class.len()).map(|c| precision(c, 0)).collect(),
+                _ => Vec::new(),
+            };
+            let prior = |i: usize| {
+                let c = class(i).unwrap_or(0);
+                follow.then(|| shared.get(c).cloned().unwrap_or_else(|| precision(c, i)))
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, prior, |i| {
                 let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
                 let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
@@ -6990,6 +7019,27 @@ pub fn run_saem(
             hmc.unchanged(Signer::ResidualEta, &[], &[kr], &log_theta, &state.etas);
         }
 
+        // The gain of each entry of the second moments: in the exploration larger where the
+        // corrections take off noise.
+        let mut gains = [n_eta, n_kappa].map(|n| DMatrix::from_element(n, n, gamma_omega));
+        if hmc.on && k > omega_burnin {
+            newton.measure(|i| {
+                let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                levels::chain_z(model, &population.subjects[i], eta, kappas)
+            });
+            let free = [Some(&init_params.omega), init_params.omega_iov.as_ref()];
+            for (level, omega) in free.into_iter().enumerate() {
+                let Some(omega) = omega else { continue };
+                let of = newton.gains(level, &omega.free_mask, gamma_omega);
+                if k <= k1 {
+                    gains[level] = of;
+                }
+            }
+        }
+        let average = |mean: &mut DMatrix<f64>, new: &DMatrix<f64>, gain: &DMatrix<f64>| {
+            mean.zip_zip_apply(new, gain, |s, new, g| *s = (1.0 - g) * *s + g * new);
+        };
+
         // Mixture with `omega(k)` overrides (#987 review): the base Ω statistic
         // must be built from the subjects that actually *share* the base entry —
         // pooling an override class's members biases the base toward the
@@ -7010,14 +7060,14 @@ pub fn run_saem(
                     .as_ref()
                     .is_none_or(|m| ![a, b].iter().any(|&j| m.overrides_eta(m.classes[i], j)))
             };
-            newton.average(gamma_omega, n_kappa, kept, &counts);
+            newton.average(&gains, kept, &counts);
         }
         if let Some((mean, counts)) = base_partitioned {
             for j in 0..n_eta {
                 for l in 0..n_eta {
                     if counts[(j, l)] > 0 {
-                        state.s2[(j, l)] =
-                            (1.0 - gamma_omega) * state.s2[(j, l)] + gamma_omega * mean[(j, l)];
+                        let g = gains[0][(j, l)];
+                        state.s2[(j, l)] = (1.0 - g) * state.s2[(j, l)] + g * mean[(j, l)];
                     }
                 }
             }
@@ -7029,7 +7079,7 @@ pub fn run_saem(
             }
             eta_outer /= n_subjects as f64;
 
-            state.s2 = (1.0 - gamma_omega) * &state.s2 + gamma_omega * &eta_outer;
+            average(&mut state.s2, &eta_outer, &gains[0]);
         }
 
         // Per-class Ω-override statistic: SA-updated on the *same* schedule as
@@ -7047,7 +7097,7 @@ pub fn run_saem(
         // Under nested levels each Ω_L averages over the groups of its level, not the cells.
         if n_kappa > 0 {
             let kappa_outer = kappa_second_moment(model, population, &state.etas, &state.kappas);
-            state.s2_iov = (1.0 - gamma_omega) * &state.s2_iov + gamma_omega * &kappa_outer;
+            average(&mut state.s2_iov, &kappa_outer, &gains[1]);
         }
 
         // ---- Step 3: M-step Omega (BSV + IOV) ----

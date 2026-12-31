@@ -103,6 +103,19 @@ have the means of $z$ and $zz^\top$ for every fixed $\hat z$, $H$ and $c$. On a 
 
 Which draws give $c$ was measured. With the present draw among them ω² of one effect came out 7.5 % too large in short runs on sparse data (300 subjects replicated eightfold, 40 seeds). For a $c$ that does not depend on the chain the correction has mean zero. A $c$ learned from the chain's earlier draws is correlated with the next one, which leaves a bias of the order of one over the number of draws. With all parameters held, over 250 draws, it was at most 0.5 % of any mean, ω² or σ² (sparse data, `tte_gompertz`, occasion effects, a 0.03 % assay error; 100 to 400 seeds), and below a quarter of the Monte Carlo SD that a fit without corrections has. Where the data say little about an effect EM multiplies it: 2.4 % (± 1.0) in that ω². From the exploration's draws alone it is 1.2 % (± 1.0), but such a $c$ cannot learn: in 1 of 400 fits of `tte_gompertz` a subject's exploration had missed a steep part of its posterior, and a few draws there took ω² nearly to zero.
 
+### In the exploration {#saem-hmc-exploration}
+
+The exploration averages ω² with a constant step $g$ and forgets its draws, but not their noise. Write $u = \ln\omega^2$, $\ell$ for the marginal log-likelihood of $N$ subjects and $v$ for the variance of the relative change that one iteration's statistic would make. To second order
+$$E[\Delta u] = g\,\frac{2}{N}\,\ell'(u) - \frac{g^2 v}{2}, \qquad v \propto \frac{1}{N}.$$
+$N$ cancels: the noise acts as a penalty on $u$, of the size $g \times$ noise, whatever the number of subjects. A variance that the data say little about drifts to zero, and a far start is slow to come in, since a direction with the share $j$ of the information closes its gap as $e^{-jg}$ per iteration.
+
+A correction that leaves the share $\rho$ of the noise makes the penalty $\rho$ times as large. So the draws are corrected here too, and the step for ω² is $\min(1, 0.1/\rho)$ where plain draws have 0.1: the same penalty, and a faster approach.
+
+- **ρ is measured** from how the squares $S$ and their corrections $C$ change from a draw to the next, over all subjects and all draws so far.
+- **How much of a correction is used.** Far from the solution it can add noise. It is taken with the regression's share $-\mathrm{Cov}(S,C)/\mathrm{Var}(C)$, between 0 and 1, from the same changes, in both phases. Then $\rho \le 1$ and the step is never below 0.1.
+- **A block of Ω** has one share and one step, the smallest of its effects', so that it stays a covariance.
+- **The mode and the curvature follow Ω.** They are renewed every five iterations, and Ω now moves far in between. With $D$ the change of $\Omega^{-1}$ since, they become $\hat z - (H+D)^{-1}D\hat z$ and $H + D$: exact for the prior's part, without a solve. With the old ones a falling ω² steepens the gradient, the correction overshoots, and ω² falls further; that took one variance of the 11-state model to zero.
+
 ### Which models {#saem-hmc-statistics-scope}
 
 All that the kernel serves, by the same formulas:

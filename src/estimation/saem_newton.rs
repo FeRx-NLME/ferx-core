@@ -32,7 +32,14 @@
 //! knows the residual error. A scoring step on it is linear in the draws, so its steps average as
 //! the statistics do.
 //!
-//! In the averaging phase only: before it the draws are forgotten anyway.
+//! In both phases. The exploration forgets its draws, but not their noise: with a constant gain the
+//! noise of ω² acts as a penalty on `ln ω²` of the size gain × variance, whatever the number of
+//! subjects, and a variance the data say little about drifts to zero. A correction that leaves the
+//! share ρ of the variance allows a gain `1/ρ` times as large for the same penalty.
+//!
+//! Between two renewals of the mode the exploration moves Ω far. `H` and `ẑ` follow it exactly in the
+//! prior: `H + ΔΩ⁻¹` and `ẑ − (H + ΔΩ⁻¹)⁻¹ΔΩ⁻¹ẑ`. With the old ones a falling ω² steepens `g`, the
+//! correction overshoots, and ω² falls further.
 
 use crate::estimation::saem_hmc::{Posterior, Target};
 use crate::estimation::saem_levels as levels;
@@ -41,11 +48,18 @@ use crate::types::{CompiledModel, ModelParameters, Subject};
 use ferx_model::internal::EtaDensityInternal as _;
 use nalgebra::{DMatrix, DVector};
 
-/// What the field `M·g` of a subject's corrections is made with: `M = H⁻¹`, and its rank. The one
-/// place that forms it. Zero rows and columns take a coordinate out: every identity here needs
+/// What a subject's corrections are made with: the centre `ẑ` and `M = H⁻¹`. The one place that
+/// forms them. Zero rows and columns of `M` take a coordinate out: every identity here needs
 /// `E[∂ⱼU] = 0` and `E[zᵢ∂ⱼU] = δᵢⱼ` for the `j` that `M` keeps, and nothing of the others.
-fn metric(at: &Posterior) -> (DMatrix<f64>, f64) {
-    (&at.l * at.l.transpose(), at.mode.len() as f64)
+/// `moved`: `H`, and what the prior's precision has grown by since.
+fn metric(
+    at: &Posterior, moved: Option<(&DMatrix<f64>, DMatrix<f64>)>,
+) -> (DVector<f64>, DMatrix<f64>) {
+    let mode = DVector::from_column_slice(&at.mode);
+    match moved.and_then(|(h, by)| Some(((h + &by).cholesky()?.inverse(), by))) {
+        Some((m, by)) => (&mode - &m * (by * &mode), m),
+        None => (mode, &at.l * at.l.transpose()),
+    }
 }
 
 /// The slope `b` and the curvature `A` in `z` of the score in one `σ²`, at the mode.
@@ -92,12 +106,13 @@ struct Correction {
 impl Correction {
     /// Of the draw `z`, `g` its gradient.
     fn of(
-        at: &Posterior, z: Vec<f64>, m: &DMatrix<f64>, g: &DVector<f64>, c: f64, curves: &[Curve],
+        (mode, m): &(DVector<f64>, DMatrix<f64>), z: Vec<f64>, g: &DVector<f64>, c: f64,
+        curves: &[Curve],
     ) -> Self {
         let step = m * g * c;
         let virial = DVector::from_fn(g.len(), |j, _| c * (1.0 - z[j] * g[j]));
-        let (z, mode) = (DVector::from_vec(z), DVector::from_column_slice(&at.mode));
-        let from_mode = &z - &mode;
+        let z = DVector::from_vec(z);
+        let from_mode = &z - mode;
         let sigma = curves
             .iter()
             .map(|(b, a)| 0.5 * (c * a.dot(m) - (a * &from_mode).dot(&step)) - b.dot(&step));
@@ -122,6 +137,27 @@ pub(crate) struct Newton {
     outer: [DMatrix<f64>; 2],
     /// Per posterior its [`sigma_curves`], since it was last renewed.
     curves: Vec<Option<Vec<Curve>>>,
+    /// Per posterior the prior's precision it was made with, and its curvature `H`.
+    made: Vec<Option<(DMatrix<f64>, DMatrix<f64>)>>,
+    /// Per subject the square of each coordinate of its last draw, and its correction.
+    last: Vec<Vec<(f64, f64)>>,
+    /// Per η and per κ the sums over the draws of `ΔS²`, `ΔS·ΔC` and `ΔC²`: how the squares `S` and
+    /// their corrections `C` changed from a draw to the next.
+    changes: [Vec<[f64; 3]>; 2],
+    /// The share of each correction of a second moment that is used.
+    used: [DMatrix<f64>; 2],
+}
+
+/// Per effect the smallest value of its block, over the `free` entries of Ω.
+fn of_block(mut v: Vec<f64>, free: &DMatrix<bool>) -> Vec<f64> {
+    let n = v.len();
+    for _ in 0..n {
+        for (a, b) in (0..n * n).map(|i| (i / n, i % n)).filter(|&at| free[at]) {
+            v[a] = v[a].min(v[b]);
+            v[b] = v[a];
+        }
+    }
+    v
 }
 
 impl Newton {
@@ -141,23 +177,87 @@ impl Newton {
             draws: Vec::new(),
             outer: Default::default(),
             curves: Vec::new(),
+            made: Vec::new(),
+            last: vec![Vec::new(); subjects.len()],
+            changes: [vec![[0.0; 3]; model.n_eta], vec![[0.0; 3]; model.n_kappa]],
+            used: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
         }
+    }
+
+    /// Take in the present draws `z(i)`: how their squares and the corrections changed.
+    pub(crate) fn measure(&mut self, z: impl Fn(usize) -> Vec<f64>) {
+        for i in 0..self.last.len() {
+            let of = |(j, z): (usize, f64)| (z * z, self.product(i, (j, j)));
+            let now: Vec<_> = z(i).into_iter().enumerate().map(of).collect();
+            let etas = (0..self.changes[0].len()).map(|j| (0, j, j));
+            let of_block = |(ks, at): &(Vec<usize>, usize)| {
+                let at = *at;
+                ks.clone().into_iter().enumerate().map(move |(a, k)| (1, k, at + a))
+            };
+            for (level, k, j) in etas.chain(self.blocks[i].iter().flat_map(of_block)) {
+                let (Some(was), Some(now)) = (self.last[i].get(j), now.get(j)) else { continue };
+                let (s, c) = (now.0 - was.0, now.1 - was.1);
+                let sums = &mut self.changes[level][k];
+                *sums = [sums[0] + s * s, sums[1] + s * c, sums[2] + c * c];
+            }
+            self.last[i] = now;
+        }
+    }
+
+    /// The gain of each entry of `level`'s second moment in the exploration, `cap` with plain draws:
+    /// `cap/ρ`, at most one, where the corrected squares have the share `ρ` of the plain ones'
+    /// variance. Far from the solution a correction can add noise, so each is used with the
+    /// regression's share `−Cov(S, C)/Var(C)` in `[0, 1]`, with which `ρ` is at most one. A block of Ω
+    /// has one share and one gain, the smallest of its effects': it stays a covariance.
+    pub(crate) fn gains(&mut self, level: usize, free: &DMatrix<bool>, cap: f64) -> DMatrix<f64> {
+        let changes = &self.changes[level];
+        let share = |&[_, sc, c]: &[f64; 3]| {
+            if c > 0.0 {
+                (-sc / c).clamp(0.0, 1.0)
+            } else {
+                1.0
+            }
+        };
+        let used = of_block(changes.iter().map(share).collect(), free);
+        let gain = |(&[s, sc, c], u): (&[f64; 3], &f64)| {
+            let left = (s + u * (2.0 * sc + u * c)).max(0.0);
+            if s > 0.0 {
+                (cap * s / left).min(1.0)
+            } else {
+                cap
+            }
+        };
+        let gains = of_block(changes.iter().zip(&used).map(gain).collect(), free);
+        let entries = |v: Vec<f64>| DMatrix::from_fn(v.len(), v.len(), |a, b| v[a].min(v[b]));
+        self.used[level] = entries(used);
+        entries(gains)
     }
 
     /// At new modes and curvatures.
     pub(crate) fn renew(&mut self) {
         self.curves.clear();
+        self.made.clear();
     }
 
     /// The draws `z` with the gradients at them, both at the parameters they were made with;
-    /// `averaging`: with their corrections, in place of setting the strength alone. A subject that
-    /// once has no gradient at its draw keeps plain statistics from then on: to leave out just
+    /// `averaging`: with that of σ's score too. `prior(i)`: the precision of subject `i`'s prior, where
+    /// Ω moves far between renewals. A subject that once has no gradient at its draw keeps plain statistics from then on: to leave out just
     /// those draws would be a choice by where the chain is.
     pub(crate) fn draw(
         &mut self, at: &[Option<Posterior>], averaging: bool, slot: impl Fn(usize) -> usize + Sync,
         curves: impl Fn(usize, &Posterior) -> Option<Vec<Curve>> + Sync,
+        prior: impl Fn(usize) -> Option<DMatrix<f64>> + Sync,
         draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync,
     ) {
+        self.made.resize_with(at.len(), || None);
+        for i in 0..self.smooth.len() {
+            if self.made[slot(i)].is_some() {
+                continue;
+            }
+            let Some(prior) = prior(i) else { continue };
+            let inverse = at[slot(i)].as_ref().and_then(|at| at.l.clone().try_inverse());
+            self.made[slot(i)] = inverse.map(|l| (prior, l.tr_mul(&l)));
+        }
         self.curves.resize_with(at.len(), || None);
         let new = crate::par::map(self.smooth.len(), |i| {
             let p = at[slot(i)].as_ref().filter(|_| averaging && self.smooth[i])?;
@@ -169,13 +269,14 @@ impl Newton {
         let made = crate::par::map(self.smooth.len(), |i| {
             let p = at[slot(i)].as_ref().filter(|_| self.smooth[i])?;
             let Some((z, g)) = draw(i) else { return Some(None) };
-            let (m, rank) = metric(p);
+            let moved = self.made[slot(i)].as_ref().zip(prior(i));
+            let centre = metric(p, moved.map(|((made, h), now)| (h, now - made)));
             let g = DVector::from_vec(g);
-            let steep = g.dot(&(&m * &g)) / rank;
+            let steep = g.dot(&(&centre.1 * &g)) / g.len() as f64;
             let (sum, n) = self.steep[i];
             let curves = self.curves[slot(i)].as_deref().unwrap_or_default();
-            let correct = || Correction::of(p, z, &m, &g, (n / sum).min(1.0), curves);
-            Some(Some((steep, (averaging && n > 0.0).then(correct))))
+            let correct = || Correction::of(&centre, z, &g, (n / sum).min(1.0), curves);
+            Some(Some((steep, (n > 0.0).then(correct))))
         });
         self.draws = vec![None; made.len()];
         for (i, made) in made.into_iter().enumerate() {
@@ -240,14 +341,14 @@ impl Newton {
         self.draws.iter().flatten().map(|c| c.virial[k] - c.outer[(k, k)] / omega).sum()
     }
 
-    /// Average the corrections of the second moments of η and, over its blocks, of κ with the step
-    /// `gamma`, as SAEM averages those: `kept` says whether subject `i` is in the entry `(a, b)` of
+    /// Average the corrections of the second moments of η and, over its blocks, of κ with the
+    /// steps `gamma`, as SAEM averages those: `kept` says whether subject `i` is in the entry `(a, b)` of
     /// η's, and `counts` how many are.
     pub(crate) fn average(
-        &mut self, gamma: f64, n_kappa: usize, kept: impl Fn(usize, usize, usize) -> bool,
+        &mut self, gamma: &[DMatrix<f64>; 2], kept: impl Fn(usize, usize, usize) -> bool,
         counts: &DMatrix<usize>,
     ) {
-        let n_eta = counts.nrows();
+        let (n_eta, n_kappa) = (counts.nrows(), gamma[1].nrows());
         let mut sums = [DMatrix::zeros(n_eta, n_eta), DMatrix::zeros(n_kappa, n_kappa)];
         let mut blocks = DMatrix::<f64>::zeros(n_kappa, n_kappa);
         for (i, c) in self.draws.iter().enumerate() {
@@ -272,9 +373,10 @@ impl Newton {
         }
         for (at, &n) in counts.iter().enumerate().filter(|(_, n)| **n > 0) {
             let mean = &mut self.outer[0][at];
-            *mean += gamma * (sums[0][at] / n as f64 - *mean);
+            *mean += gamma[0][at] * (self.used[0][at] * sums[0][at] / n as f64 - *mean);
         }
-        self.outer[1] = &self.outer[1] * (1.0 - gamma) + &sums[1] * gamma;
+        let sum = sums[1].component_mul(&self.used[1]);
+        self.outer[1] += (sum - &self.outer[1]).component_mul(&gamma[1]);
     }
 
     /// The averaged second moment `plain` of the η (`level` 0) or κ (1), corrected; as it is while
