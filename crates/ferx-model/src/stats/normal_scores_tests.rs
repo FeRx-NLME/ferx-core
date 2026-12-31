@@ -65,6 +65,25 @@ fn cases() -> Vec<CompiledModel> {
             "TVCL * exp(ETA_CL)",
         ),
         model(&format!("  omega ETA_CL ~ 10.0 density gpd\n{v}"), "TVCL * ETA_CL"),
+        // One side of a truncation open.
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -0.5, inf)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -inf, 0.8)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        // A mixture's own variance of the effect.
+        parse_model_string(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.1 density uniform\n  omega ETA_V ~ 0.04\n  sigma PROP ~ 0.02\n\
+             [individual_parameters]\n  CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else 2 * TVCL * \
+             exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n[structural_model]\n  pk one_cpt_iv(cl=CL, \
+             v=V)\n[error_model]\n  DV ~ proportional(PROP)\n[mixture]\n  nsub = 2\n  logit(1) \
+             = 0\n  omega(2) ETA_CL ~ 0.3\n",
+        )
+        .expect("parses"),
     ]
 }
 

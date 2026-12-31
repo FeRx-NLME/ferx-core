@@ -179,12 +179,6 @@ pub(crate) fn to_scores(d: Declared<'_>) -> Result<Vec<Score>, String> {
                         )
                     })
                     .collect();
-                if n > 1 && elliptical && !class_omegas.is_empty() {
-                    return Err(format!(
-                        "`{}` has a class variance inside a copula block",
-                        name(i)
-                    ));
-                }
                 let mut args: Vec<E> = shapes.iter().map(|&t| E::Theta(t)).collect();
                 let mut bound = |b: Bound| {
                     args.push(match b {
