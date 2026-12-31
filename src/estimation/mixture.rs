@@ -701,9 +701,8 @@ pub(crate) fn mixture_gradient_salvaged(
             declines.record(i);
             declines.record_reconverged(i);
         };
-        let rows = jump_classes::subject_gradients(
-            model, population, params, options, eval, modes, declined,
-        );
+        let rows =
+            jump_classes::subject_gradients(model, population, params, options, eval, declined);
         return summed_ofv_gradient(&rows, packed_segments(params).total());
     }
     let salvage = |d: DeclinedTerm<'_>| {
@@ -830,7 +829,7 @@ pub(crate) fn mixture_subject_gradients(
     if jump_classes::active(params) {
         let none = |_| ();
         return Some(jump_classes::subject_gradients(
-            model, population, params, options, eval, modes, none,
+            model, population, params, options, eval, none,
         ));
     }
     let spec = model.mixture.as_ref()?;

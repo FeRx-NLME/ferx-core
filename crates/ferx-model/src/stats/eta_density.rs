@@ -869,7 +869,7 @@ fn group_correction_g<T: PkNum>(
     if d.kind == DensityKind::Interval {
         let x: Vec<T> = d.etas.iter().map(|&a| eta[a]).collect();
         let p: Vec<T> = d.shape_thetas.iter().map(|&k| theta(k)).collect();
-        return c(-2.0) * super::jump_classes::ln_mass_given(&x, &p);
+        return c(-2.0) * super::jump_classes::ln_mass_given(&x, d.margins.len(), &p);
     }
     let ln_2pi = c(std::f64::consts::TAU.pln());
     let mut q = c(0.0);

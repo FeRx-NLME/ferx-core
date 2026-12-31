@@ -108,6 +108,7 @@ fn the_gradient_is_the_difference_of_the_objective() {
         let at = classes_of(&m, &pop);
         let _fit = kj::register(&m, &pop.subjects);
         let x = pack_params(&at);
+        let at = crate::estimation::parameterization::unpack_params(&x, &at);
         for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
             let o = options(method);
             let value = |x: &[f64]| {
@@ -137,7 +138,8 @@ fn the_gradient_is_the_difference_of_the_objective() {
 
 /// `−2 log L` of the population by a grid of midpoints over both effects.
 fn by_quadrature(m: &CompiledModel, pop: &Population, p: &ModelParameters) -> f64 {
-    let (n, reach) = ([400, 4000], 7.0);
+    // The first effect's cut, at 0.1, lies between two of its midpoints.
+    let (n, reach) = ([420, 4000], 7.0);
     let sd = [0.3, 0.4];
     let h = [0, 1].map(|k| 2.0 * reach * sd[k] / n[k] as f64);
     let at = |k: usize, i: usize| -reach * sd[k] + (i as f64 + 0.5) * h[k];
@@ -164,9 +166,7 @@ fn the_sum_is_the_integral() {
         "pk one_cpt_iv(cl=CL, v=V)",
         "[scaling]\n  obs_scale = S * exp(0.2 * ETA)",
     );
-    for (name, m) in
-        [("lag", lagged()), ("if", conditional()), ("floor", stepped()), ("none", nothing)]
-    {
+    for (name, m) in jumping().into_iter().chain([("none", nothing)]) {
         let at = classes_of(&m, &pop);
         let _fit = kj::register(&m, &pop.subjects);
         let exact = by_quadrature(&m, &pop, &at);
@@ -221,4 +221,126 @@ fn a_smooth_model_is_left_alone() {
             .map(|p| p.is_none()),
         Ok(true)
     );
+}
+
+/// Two occasions of one dose each; `lag` is the lag's exponent.
+fn over_occasions(lag: &str, more: &str) -> CompiledModel {
+    let text = format!(
+        "[parameters]\n  theta TVCL(3.0, 0.5, 30.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+         theta TVX(1.0, 0.1, 20.0)\n  block_omega (ETB, ETA) = [0.09, 0.04, 0.16]\n  \
+         block_kappa (KCL, KLAG) = [0.04, 0.02, 0.06]\n  sigma ADD ~ 0.25\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETB + KCL)\n  V = TVV\n  \
+         ALAG = TVX * exp({lag})\n{more}\n[structural_model]\n  \
+         pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)\n[scaling]\n  obs_scale = exp(0.2 * ETA)\n\
+         [error_model]\n  DV ~ additive(ADD)\n[fit_options]\n  iov_column = OCC\n"
+    );
+    parse_model_string(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+
+fn in_occasions(mut p: Population) -> Population {
+    for s in &mut p.subjects {
+        s.occasions = vec![1, 1, 1, 2, 2];
+        s.dose_occasions = vec![1, 2];
+    }
+    p
+}
+
+/// The gradient where a lag moves with the effects between subjects, of an occasion, or both:
+/// against differences, from one reference class.
+#[test]
+fn the_gradient_over_occasions_is_the_difference_of_the_objective() {
+    let pop = in_occasions(population());
+    for lag in ["ETA", "KLAG", "ETA + KLAG"] {
+        let m = over_occasions(lag, "");
+        let at = classes_of(&m, &pop);
+        let _fit = kj::register(&m, &pop.subjects);
+        let x = pack_params(&at);
+        let at = crate::estimation::parameterization::unpack_params(&x, &at);
+        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+            let o = options(method);
+            let eval = mixture_ofv(&m, &pop, &at, &o, None);
+            let value = |x: &[f64]| {
+                let p = crate::estimation::parameterization::unpack_params(x, &at);
+                mixture_ofv(&m, &pop, &p, &o, Some(&eval.etas_by_class)).ofv
+            };
+            let log = crate::estimation::outer_optimizer::OuterFdDeclineLog::new(2);
+            let g = mixture_outer_gradient(&m, &pop, &at, &x, &o, &eval, None, &log, None);
+            let fell = crate::estimation::outer_optimizer::outer_fd_fallback_warning(&pop, &log);
+            assert!(fell.is_none(), "{lag}: {fell:?}");
+            for k in 0..x.len() {
+                let h = 1e-4;
+                let step = |s: f64| {
+                    let mut x = x.clone();
+                    x[k] += s * h;
+                    value(&x)
+                };
+                let d = (8.0 * (step(1.0) - step(-1.0)) - (step(2.0) - step(-2.0))) / (12.0 * h);
+                let tol = 1e-6 * (1.0 + d.abs());
+                assert!((g[k] - d).abs() < tol, "{lag} {method:?} x[{k}]: {} is not {d}", g[k]);
+            }
+        }
+    }
+}
+
+/// A place out of reach leaves the ordinary term of the occasions' own engine: the twin reads
+/// each occasion's effects where that engine does.
+#[test]
+fn the_twin_over_occasions_is_the_model() {
+    let mut pop = in_occasions(population());
+    // The dose is there before every record, whatever its lag.
+    for s in &mut pop.subjects {
+        s.doses.iter_mut().for_each(|d| d.rate = 200.0);
+    }
+    let m = over_occasions("ETA + KLAG", "  F = if (ETA + KLAG > 3.1) 2 else 1");
+    let at = classes_of(&m, &pop);
+    for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let o = options(method);
+        let schedules = o
+            .agq_nodes()
+            .map(|_| crate::estimation::inner_optimizer::build_schedule_cache(&m, &pop));
+        let quad = quadrature(&m, &o, schedules.as_deref());
+        let plain = |(i, s)| {
+            2.0 * class_term(&m, s, &m.default_params, None, &o, quad.as_ref().map(|q| (q, i))).0
+        };
+        let plain: f64 = pop.subjects.iter().enumerate().map(plain).sum();
+        let eval = mixture_ofv(&m, &pop, &at, &o, None);
+        assert!(eval.pmix.iter().all(|p| p.len() > 1), "no place was found");
+        let gap = eval.ofv - plain;
+        assert!(gap.abs() < 1e-7 * plain.abs(), "{method:?}: {} is not {plain}", eval.ofv);
+    }
+}
+
+/// One quantity at a time from a reference class against every choice of classes.
+#[test]
+fn a_reference_class_is_near_the_full_sum() {
+    let pop = in_occasions(population());
+    let o = options(EstimationMethod::FoceI);
+    for lag in ["KLAG", "ETA + KLAG"] {
+        let m = over_occasions(lag, "");
+        let mut at = classes_of(&m, &pop);
+        // Records this noisy leave several classes open in both occasions.
+        at.sigma.values[0] = 2.0;
+        let stage = Stage::new(&m, &pop, &at, &o);
+        for i in 0..2 {
+            let one = stage.solve(i, None, None).nll;
+            let c = stage.coordinates(i).expect("a jump");
+            assert!(c.by_axis);
+            let sizes = c.stretches();
+            let mut at = vec![Vec::new()];
+            for &n in &sizes {
+                let longer = |a: Vec<usize>| (0..n).map(move |k| [&a[..], &[k]].concat());
+                at = at.into_iter().flat_map(longer).collect();
+            }
+            let subject = stage.jumps.subject(&pop.subjects[i]);
+            let f = |at: Vec<usize>| {
+                let class = stage.jumps.class(&c, at);
+                let p = stage.jumps.in_class(&stage.lowered, &c, &class);
+                class_term(&stage.jumps.twin, &subject, &p, None, &o, None).0 - class.ln_p
+            };
+            let f: Vec<f64> = at.into_iter().map(f).collect();
+            let all = combine(&f, &vec![Some(0); f.len()]).0;
+            println!("{lag} {i}: {one} against {all}");
+            assert!((one - all).abs() < 0.1, "{lag} {i}: {one} is not {all}");
+        }
+    }
 }

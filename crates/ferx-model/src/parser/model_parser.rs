@@ -4843,8 +4843,9 @@ pub struct ParseBindings {
     pub model_dir: Option<std::path::PathBuf>,
     /// Compile the model's twin in normal scores (`stats::normal_scores`), not the model.
     pub normal_scores: bool,
-    /// Compile the model's twin over these random effects' intervals (`stats::jump_classes`).
-    pub jump_effects: Vec<usize>,
+    /// Compile the model's twin over the intervals of these random effects, for this many
+    /// occasions (`stats::jump_classes`).
+    pub jump_twin: Option<(Vec<usize>, usize)>,
 }
 
 /// The data-derived bindings a compiled model was parsed with (#1621).
@@ -4940,32 +4941,25 @@ pub fn parse_full_model_with(
         parsed.model.normal_scores = Some(built);
     }
     if let Some(switches) = switches {
-        let effects = match &parsed.model.jump_sources {
-            Some(s) => s.effects(),
-            None => (0..parsed.model.n_eta).collect(),
-        };
         let model = &parsed.model;
-        let beside = [
-            (effects.iter().any(|&k| k >= model.n_eta), "it moves with a KAPPA"),
-            (model.has_densities(), "the model gives a random effect a density"),
-            (model.mixture.is_some(), "the model has a [mixture]"),
-        ];
-        let classes = (!effects.is_empty()).then(|| {
-            if let Some((_, why)) = beside.iter().find(|b| b.0) {
-                return Err(why.to_string());
-            }
-            let of_twin = ParseBindings { jump_effects: effects, ..bindings.clone() };
-            let (twin, layout, _) = parse_model_or_twin(content, &of_twin)?;
-            match layout {
-                ScoreTwin::Intervals(l) => {
-                    Ok(jump_classes::JumpClasses::new(twin.model, l, switches.clone()))
-                }
-                _ => Err("no twin over intervals".to_string()),
-            }
-        });
-        parsed.model.jumps = Some(Box::new(jump_classes::Jumps { switches, classes }));
+        let effects = match &model.jump_sources {
+            Some(s) => s.effects(),
+            None => (0..model.n_eta + model.n_kappa).collect(),
+        };
+        let jumps = jump_classes::Jumps::new(switches, effects, content, bindings);
+        parsed.model.jumps = Some(Box::new(jumps));
     }
     Ok(parsed)
+}
+
+/// The twin over intervals that `bindings.jump_twin` asks for.
+pub(crate) fn parse_jump_twin(
+    content: &str, bindings: &ParseBindings,
+) -> Result<(CompiledModel, jump_classes::Layout), String> {
+    match parse_model_or_twin(content, bindings)? {
+        (twin, ScoreTwin::Intervals(layout), _) => Ok((twin.model, layout)),
+        _ => Err("no twin over intervals".to_string()),
+    }
 }
 
 fn parse_model_or_twin(
@@ -5041,7 +5035,7 @@ fn parse_model_or_twin(
         mut block_omegas,
         sigmas,
         block_sigmas,
-        eta_names_bsv,
+        mut eta_names_bsv,
         mut kappa_info,
         mut vector_theta_decls,
         mut level_block_decls,
@@ -5109,22 +5103,22 @@ fn parse_model_or_twin(
         })?;
         twin = ScoreTwin::Of(scores, first);
     }
-    if !bindings.jump_effects.is_empty() {
-        twin = ScoreTwin::Intervals(jump_classes::to_scores(
-            &mut thetas,
-            &mut omegas,
-            &mut block_omegas,
-            &eta_names_bsv,
-            &bindings.jump_effects,
-        ));
-        if let ScoreTwin::Intervals(layout) = &twin {
-            eta_densities.extend(layout.density());
-        }
+    let mut effect_reads = HashMap::new();
+    if let Some((effects, occasions)) = &bindings.jump_twin {
+        let kappa_names = kappa_info.names_ordered.clone();
+        let declared = jump_classes::Declared {
+            thetas: &mut thetas,
+            omegas: &mut omegas,
+            blocks: &mut block_omegas,
+            kappas: &mut kappa_info,
+            eta_names: &mut eta_names_bsv,
+        };
+        let layout = jump_classes::to_scores(declared, effects, *occasions);
+        effect_reads = layout.reads(&eta_names_bsv, &kappa_names);
+        eta_densities.extend(layout.density());
+        twin = ScoreTwin::Intervals(layout);
     }
-    let _effect_reads = EffectReadScope::enter(match &twin {
-        ScoreTwin::Intervals(layout) => layout.reads(),
-        _ => HashMap::new(),
-    });
+    let _effect_reads = EffectReadScope::enter(effect_reads);
     let scores = twin.scores();
     // Install the θ level table for the remainder of this parse so a
     // gather (`PLACEBO[IDX]`) resolves identically in every block that parses
@@ -6322,7 +6316,7 @@ fn parse_model_or_twin(
     }
     // The arguments of the switches a random effect can move (`stats::jump_classes`).
     // A network's outputs are not among what its program can read.
-    let own = bindings.jump_effects.is_empty() && !bindings.normal_scores;
+    let own = bindings.jump_twin.is_none() && !bindings.normal_scores;
     let switches = if own && nn_specs_for_ctx.is_empty() {
         let mut readouts = readout.clone();
         for lines in blocks.get("scaling") {
@@ -6358,7 +6352,7 @@ fn parse_model_or_twin(
                     &[],
                 );
                 let program = program.ok()?.3;
-                Some(jump_classes::Switches::new(program, &found, indiv_var_names.len()))
+                Some(jump_classes::Switches::new(program, n_eta, &found, indiv_var_names.len()))
             })
             .flatten()
     } else {
@@ -6679,7 +6673,7 @@ fn parse_model_or_twin(
     let outside_idents = identifiers_of_blocks(&extracted, OUTSIDE_READER_BLOCKS);
     let mut density_shape_thetas = HashSet::new();
     // The twin reads its densities' θs in the model by design.
-    let twin_parse = bindings.normal_scores || !bindings.jump_effects.is_empty();
+    let twin_parse = bindings.normal_scores || bindings.jump_twin.is_some();
     if !twin_parse && !(eta_densities.is_empty() && kappa_densities.is_empty()) {
         let mut data_thetas = HashSet::new();
         collect_theta_eta_in_stmts(&indiv_stmts, &mut data_thetas, &mut HashSet::new());
@@ -9974,7 +9968,8 @@ fn check_density_reads<'a>(
 ) -> Result<(), String> {
     use crate::stats::eta_density::{DensityKind, DomainMap};
     let mut kinds: HashMap<usize, DensityKind> = HashMap::new();
-    for (d, off) in groups {
+    // A twin over intervals reads its effects through the interval by design.
+    for (d, off) in groups.filter(|(d, _)| d.kind != DensityKind::Interval) {
         for (i, &k) in d.etas.iter().enumerate() {
             let kind = if d.kind == DensityKind::Copula { d.margins[i] } else { d.kind };
             kinds.insert(off + k, kind);
@@ -20257,6 +20252,18 @@ pub struct ParsedKappas {
     levels: Vec<crate::types::LevelSpec>,
 }
 
+impl ParsedKappas {
+    /// No κ, and no level.
+    pub(crate) fn clear(&mut self) {
+        self.diagonal.clear();
+        self.block.clear();
+        self.names_ordered.clear();
+        self.weights.clear();
+        self.at.clear();
+        self.levels.clear();
+    }
+}
+
 /// Peel a trailing `at LEVEL` off a `kappa` / `block_kappa` declaration (#1082),
 /// returning the declaration without it and the level name. Only those two forms take
 /// the tail; any other line is returned unchanged.
@@ -26946,14 +26953,14 @@ thread_local! {
 
 thread_local! {
     /// What a random effect's name reads, where it is not the effect itself.
-    static EFFECT_READS: std::cell::RefCell<HashMap<usize, Expression>> = Default::default();
+    static EFFECT_READS: std::cell::RefCell<HashMap<String, Expression>> = Default::default();
 }
 
 /// RAII guard installing [`EFFECT_READS`].
-struct EffectReadScope(HashMap<usize, Expression>);
+struct EffectReadScope(HashMap<String, Expression>);
 
 impl EffectReadScope {
-    fn enter(reads: HashMap<usize, Expression>) -> Self {
+    fn enter(reads: HashMap<String, Expression>) -> Self {
         EffectReadScope(EFFECT_READS.with(|c| c.replace(reads)))
     }
 }
@@ -38532,10 +38539,14 @@ pub fn parse_atom(
                 return Ok((Expression::Theta(idx), pos + 1));
             }
 
+            // An effect that a twin over intervals reads through its scores, a κ among them.
+            if let Some(read) = EFFECT_READS.with(|r| r.borrow().get(name).cloned()) {
+                return Ok((read, pos + 1));
+            }
+
             // Check if it's an eta
             if let Some(idx) = ctx.eta_names.iter().position(|n| n == name) {
-                let read = EFFECT_READS.with(|r| r.borrow().get(&idx).cloned());
-                return Ok((read.unwrap_or(Expression::Eta(idx)), pos + 1));
+                return Ok((Expression::Eta(idx), pos + 1));
             }
 
             // Previously-assigned local variable (e.g. earlier lines of

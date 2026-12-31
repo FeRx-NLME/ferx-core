@@ -11,6 +11,11 @@
 //! *J. Comput. Graph. Stat.* 1:141) for a cut-off normal; several quantities are taken one
 //! after the other, as there, each on the interval that those before it leave.
 //!
+//! An occasion's effects are effects of their own in the twin, one set per occasion, which it
+//! reads by the record's occasion; the effects between subjects come first, so that given them
+//! the occasions' quantities are independent. With many occasions not every choice of intervals
+//! is summed: see `crate::estimation::jump_classes` of the engine.
+//!
 //! The parser compiles the model's *twin* beside it ([`to_scores`]): the effects read as `M·z`,
 //! with `M` and the intervals' ends θs of the twin that every subject and class sets for itself
 //! ([`JumpClasses::lower`]). Every derivative then goes through the twin's ordinary θ gradient.
@@ -19,19 +24,23 @@ use crate::estimation::parameterization::{theta_packs_log, PackedCoord};
 use crate::math::PortableMath;
 use crate::parser::eta_shape::{ShapeKind, ShapeOut};
 use crate::parser::model_parser::{
-    assigned_vars_in_order, for_each_condition_operand, visit_expr_nodes, visit_stmt_nodes, BinOp,
-    BlockOmegaSpec, Condition, Expression as E, IndivParamProgram, ModelTimeGuard, OmegaSpec,
-    Statement, ThetaSpec,
+    assigned_vars_in_order, for_each_condition_operand, parse_jump_twin, visit_expr_nodes,
+    visit_stmt_nodes, BinOp, BlockOmegaSpec, CmpOp, Condition, Expression as E, IndivParamProgram,
+    ModelTimeGuard, OmegaSpec, ParseBindings, ParsedKappas, Statement, ThetaSpec,
 };
 use crate::sens::jet::DualT;
 use crate::sens::num::{vm::VmNum, BranchCmp as B, JetFn, PkNum};
 use crate::stats::eta_density::{DensityKind, EtaDensity};
+use crate::stats::likelihood::iov_group_labels;
 use crate::stats::normal_scores::coords;
+use crate::stats::stacked_layout::{block_diag_stack, kappa_group_count};
 use crate::types::{
     CompiledModel, DoseEvent, ModelParameters, OmegaMatrix, PkModel, RateMode, Subject,
 };
 use nalgebra::{DMatrix, DVector};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// `Φ(±37)` is the last tail an `f64` holds: a score there is at infinity.
 const REACH: f64 = 37.0;
@@ -42,9 +51,6 @@ const LOOK: f64 = 7.0;
 /// The places of one compared quantity past which a likelihood is not split: each is a mode
 /// search per evaluation.
 const MAX_PLACES: usize = 1000;
-
-/// Why a likelihood is not summed over intervals: the places are not planes.
-const SEVERAL: &str = "a jump moves with several random effects, and not with one sum of them";
 
 /// `ln Φ(z)`.
 fn ln_phi<T: PkNum>(z: T) -> T {
@@ -82,12 +88,11 @@ pub(crate) fn interval_score<T: PkNum>(args: &[T]) -> T {
     side * T::select_if(B::Le, p, q, p, q).jet_unary(JetFn::LogNormInvCdf)
 }
 
-/// The interval of axis `o` once the scores `z` before it are known. `p` holds, per axis, its
-/// ends `A, B` and then the `o` weights of the earlier scores: `(A − Σ r·z, B − Σ r·z)`.
-fn ends<T: PkNum>(p: &[T], o: usize, z: &[T]) -> [T; 2] {
-    let at = axis_offset(o);
-    let shift = z.iter().zip(&p[at + 2..]).fold(T::from_f64(0.0), |s, (&z, &r)| s + r * z);
-    shifted(p[at], p[at + 1], shift)
+/// The interval `p = [A, B, r…]` once the scores `z` it waits for are known:
+/// `(A − Σ r·z, B − Σ r·z)`.
+fn ends<T: PkNum>(p: &[T], z: &[T]) -> [T; 2] {
+    let shift = z.iter().zip(&p[2..]).fold(T::from_f64(0.0), |s, (&z, &r)| s + r * z);
+    shifted(p[0], p[1], shift)
 }
 
 /// `(A − shift, B − shift)`, an end at infinity left there.
@@ -96,128 +101,242 @@ fn shifted<T: PkNum>(a: T, b: T, shift: T) -> [T; 2] {
     [cut(a, a.br_cmp_c(B::Le, -REACH)), cut(b, b.br_cmp_c(B::Ge, REACH))]
 }
 
-/// Where axis `o`'s parameters start.
-fn axis_offset(o: usize) -> usize {
-    2 * o + o * o.saturating_sub(1) / 2
-}
-
-/// `Σ ln P_o` of the axes after the first at the standard normals `x`: the share of the class
-/// probability that moves with the scores before each.
-pub(crate) fn ln_mass_given<T: PkNum>(x: &[T], p: &[T]) -> T {
-    let (mut z, mut sum) = (Vec::with_capacity(x.len()), T::from_f64(0.0));
+/// `Σ ln P` over the intervals that wait for a score, at the standard normals `x` of the effects
+/// between subjects, the first `mapped` of them cut to intervals: the share of the class
+/// probability that moves with `x`. `p` holds the parameters of [`ends`] of every interval.
+pub(crate) fn ln_mass_given<T: PkNum>(x: &[T], mapped: usize, p: &[T]) -> T {
+    let (mut z, mut sum, mut rest) = (Vec::with_capacity(x.len()), T::from_f64(0.0), p);
     for (o, &x) in x.iter().enumerate() {
-        let [a, b] = ends(p, o, &z);
+        if o >= mapped {
+            z.push(x);
+            continue;
+        }
+        let own;
+        (own, rest) = rest.split_at(2 + o);
+        let [a, b] = ends(own, &z);
         if o > 0 {
             sum = sum + ln_mass(a, b);
         }
         z.push(interval_score(&[x, a, b]));
     }
+    for own in rest.chunks(2 + z.len()) {
+        let [a, b] = ends(own, &z);
+        sum = sum + ln_mass(a, b);
+    }
     sum
 }
 
-/// The twin's reading of the effects `group`, the first `n_axes` of them mapped.
+/// One effect of the twin's that is read through scores.
+#[derive(Debug, Clone, Copy)]
+struct Member {
+    /// Its slot among the twin's effects.
+    slot: usize,
+    /// The occasion it belongs to; `None` between subjects.
+    occasion: Option<usize>,
+    /// Whether its score can be cut to an interval: the θ its parameters start at.
+    ends: Option<usize>,
+    /// The θ its row of `M` starts at.
+    row: usize,
+}
+
+/// The twin's reading of its effects: the members in the order of the scores, those between
+/// subjects first.
 #[derive(Debug, Clone)]
 pub(crate) struct Layout {
-    group: Vec<usize>,
-    n_axes: usize,
-    /// The twin's own θs: `M` by rows, then the axes' parameters ([`ends`]).
+    members: Vec<Member>,
+    /// How many are between subjects.
+    between: usize,
+    /// The twin's own θs, `first..first + n`.
     first: usize,
+    n: usize,
+    n_eta: usize,
+    n_kappa: usize,
+    /// The occasions the twin has effects for, 0 without a κ.
+    occasions: usize,
 }
 
 impl Layout {
-    fn m(&self, i: usize, j: usize) -> usize {
-        self.first + i * self.group.len() + j
+    /// The scores member `i` reads: those between subjects, and those of its occasion.
+    fn reads_of(&self, i: usize) -> Vec<usize> {
+        let own = self.members[i].occasion;
+        let seen = |j: &usize| *j < self.between || self.members[*j].occasion == own;
+        (0..self.members.len())
+            .filter(seen)
+            .filter(|j| own.is_some() || *j < self.between)
+            .collect()
     }
 
-    /// The θs of the axes' parameters.
-    fn axes(&self) -> std::ops::Range<usize> {
-        self.first + self.group.len().pow(2)..self.first + self.n()
+    /// The scores that the interval of member `i` waits for.
+    fn waits_for(&self, i: usize) -> usize {
+        i.min(self.between)
     }
 
-    fn n(&self) -> usize {
-        self.group.len().pow(2) + axis_offset(self.n_axes)
+    /// Its θs, from `at`: the rows of `M`, then the intervals' parameters.
+    fn number(&mut self) {
+        let mut at = self.first;
+        for i in 0..self.members.len() {
+            self.members[i].row = at;
+            at += self.reads_of(i).len();
+        }
+        for i in 0..self.members.len() {
+            if self.members[i].ends.is_some() {
+                self.members[i].ends = Some(at);
+                at += 2 + self.waits_for(i);
+            }
+        }
+        self.n = at - self.first;
     }
 
-    /// What the model reads where it names an effect, by the effect's slot.
-    pub(crate) fn reads(&self) -> HashMap<usize, E> {
+    /// What the model reads where it names an effect.
+    pub(crate) fn reads(&self, eta_names: &[String], kappa_names: &[String]) -> HashMap<String, E> {
         let bin = |l: E, op: BinOp, r: E| E::BinOp(Box::new(l), op, Box::new(r));
         let sum = |terms: Vec<E>| terms.into_iter().reduce(|a, b| bin(a, BinOp::Add, b));
         let mut z: Vec<E> = Vec::new();
-        for (o, &k) in self.group.iter().enumerate() {
-            let at = self.axes().start + axis_offset(o);
-            z.push(if o < self.n_axes {
-                let weigh = |(j, z): (usize, &E)| bin(E::Theta(at + 2 + j), BinOp::Mul, z.clone());
-                // The shift as one operand: the kernel leaves an end at infinity alone.
-                let shift = sum(z.iter().enumerate().map(weigh).collect());
-                let list = [Some(E::Theta(at)), Some(E::Theta(at + 1)), shift];
-                let list = list.into_iter().flatten().rev();
-                let list = list.reduce(|rest, first| bin(first, BinOp::Args, rest)).expect("ends");
-                let kind = ShapeKind::Interval { given: o > 0 };
-                bin(E::Eta(k), BinOp::Shape(kind, ShapeOut::Value), list)
-            } else {
-                E::Eta(k)
-            });
+        for (i, m) in self.members.iter().enumerate() {
+            let x = E::Eta(m.slot);
+            let Some(t) = m.ends else {
+                z.push(x);
+                continue;
+            };
+            let weigh = |j: usize| bin(E::Theta(t + 2 + j), BinOp::Mul, z[j].clone());
+            // The shift as one operand: the kernel leaves an end at infinity alone.
+            let shift = sum((0..self.waits_for(i)).map(weigh).collect());
+            let kind = ShapeKind::Interval { given: shift.is_some() };
+            let list = [Some(E::Theta(t)), Some(E::Theta(t + 1)), shift];
+            let list = list.into_iter().flatten().rev();
+            let list = list.reduce(|rest, first| bin(first, BinOp::Args, rest)).expect("ends");
+            z.push(bin(x, BinOp::Shape(kind, ShapeOut::Value), list));
         }
-        let row = |i: usize| {
-            let term = |(j, z): (usize, &E)| bin(E::Theta(self.m(i, j)), BinOp::Mul, z.clone());
-            sum(z.iter().enumerate().map(term).collect()).expect("a group has an effect")
+        let read = |slot: usize| match self.members.iter().position(|m| m.slot == slot) {
+            None => E::Eta(slot),
+            Some(i) => {
+                let term = |(k, j): (usize, usize)| {
+                    bin(E::Theta(self.members[i].row + k), BinOp::Mul, z[j].clone())
+                };
+                sum(self.reads_of(i).into_iter().enumerate().map(term).collect()).expect("a score")
+            }
         };
-        self.group.iter().enumerate().map(|(i, &k)| (k, row(i))).collect()
+        let etas = eta_names[..self.n_eta].iter().enumerate();
+        let mut out: HashMap<String, E> = etas.map(|(k, n)| (n.clone(), read(k))).collect();
+        for (k, name) in kappa_names.iter().enumerate() {
+            // A record outside every occasion runs under κ = 0.
+            let by_occasion = (0..self.occasions).rev().fold(E::Literal(0.0), |other, g| {
+                let here = E::Covariate(OCCASION.to_string());
+                let here = Condition::Compare(here, CmpOp::Eq, E::Literal((g + 1) as f64));
+                let own = read(self.n_eta + g * self.n_kappa + k);
+                E::Conditional(Box::new(here), Box::new(own), Box::new(other))
+            });
+            out.insert(name.clone(), by_occasion);
+        }
+        out
     }
 
-    /// The prior's factor beside the standard normal: [`ln_mass_given`], with several axes.
+    /// The prior's factor beside the standard normal ([`ln_mass_given`]), where an interval
+    /// waits for a score.
     pub(crate) fn density(&self) -> Option<EtaDensity> {
-        (self.n_axes > 1).then(|| EtaDensity {
+        let cut = |i: &usize| self.members[*i].ends.is_some();
+        let waiting = (0..self.members.len()).filter(cut).any(|i| self.waits_for(i) > 0);
+        let start = self.members.iter().find_map(|m| m.ends);
+        start.filter(|_| waiting).map(|start| EtaDensity {
             kind: DensityKind::Interval,
-            etas: self.group[..self.n_axes].to_vec(),
-            shape_thetas: self.axes().collect(),
+            etas: self.members[..self.between].iter().map(|m| m.slot).collect(),
+            shape_thetas: (start..self.first + self.n).collect(),
             trunc: None,
-            margins: Vec::new(),
-            log_anchors: vec![None; self.n_axes],
+            // One for each effect between subjects that is cut to an interval.
+            margins: vec![DensityKind::Normal; (0..self.between).filter(cut).count()],
+            log_anchors: vec![None; self.between],
             family: None,
         })
     }
 }
 
-/// Rewrites the declarations into the twin's: `effects`, and those a block joins them to, are
-/// standard normal, and `M`, `A`, `B` are θs.
-pub(crate) fn to_scores(
-    thetas: &mut Vec<ThetaSpec>, omegas: &mut [OmegaSpec], blocks: &mut [BlockOmegaSpec],
-    eta_names: &[String], effects: &[usize],
-) -> Layout {
-    let mut group = effects.to_vec();
-    for b in blocks.iter_mut() {
-        let slots: Vec<usize> =
-            (0..eta_names.len()).filter(|&k| b.names.contains(&eta_names[k])).collect();
-        if slots.iter().any(|k| effects.contains(k)) {
-            group.extend(slots.into_iter().filter(|k| !effects.contains(k)));
-            let n = b.names.len();
-            for (i, j) in (0..n).flat_map(|i| (0..=i).map(move |j| (i, j))) {
-                b.lower_triangle[i * (i + 1) / 2 + j] = f64::from(u8::from(i == j));
-            }
-            b.fixed = true;
-        }
+/// The covariate a twin with occasions reads its κ by: the occasion's place among the subject's,
+/// from 1.
+const OCCASION: &str = "__ferx_occasion";
+
+/// What the parser holds of the random effects, for [`to_scores`] to rewrite.
+pub(crate) struct Declared<'a> {
+    pub(crate) thetas: &'a mut Vec<ThetaSpec>,
+    pub(crate) omegas: &'a mut Vec<OmegaSpec>,
+    pub(crate) blocks: &'a mut Vec<BlockOmegaSpec>,
+    pub(crate) kappas: &'a mut ParsedKappas,
+    pub(crate) eta_names: &'a mut Vec<String>,
+}
+
+/// Rewrites the declarations into the twin's for `occasions`: each κ becomes one effect per
+/// occasion, `effects` and those a block joins them to are standard normal, and `M` and the
+/// intervals' ends are θs. `effects` counts the κs after the etas.
+pub(crate) fn to_scores(d: Declared<'_>, effects: &[usize], occasions: usize) -> Layout {
+    let (n_eta, n_kappa) = (d.eta_names.len(), d.kappas.names_ordered.len());
+    let own = |name: &str, g: usize| format!("{name}@{}", g + 1);
+    for g in 0..occasions {
+        d.omegas.extend(d.kappas.diagonal.iter().map(|k| OmegaSpec {
+            name: own(&k.name, g),
+            variance: k.variance,
+            fixed: k.fixed,
+            init_as_sd: false,
+        }));
+        d.blocks.extend(d.kappas.block.iter().map(|b| BlockOmegaSpec {
+            names: b.names.iter().map(|n| own(n, g)).collect(),
+            lower_triangle: b.lower_triangle.clone(),
+            fixed: b.fixed,
+        }));
+        d.eta_names.extend(d.kappas.names_ordered.iter().map(|n| own(n, g)));
     }
-    for o in omegas.iter_mut().filter(|o| effects.iter().any(|&k| eta_names[k] == o.name)) {
+    d.kappas.clear();
+    let names = &d.eta_names[..];
+    // The slots a block joins to `k`, and `k`.
+    let joined = |k: usize| -> Vec<usize> {
+        let block = d.blocks.iter().find(|b| b.names.contains(&names[k]));
+        let with = |i: &usize| *i == k || block.is_some_and(|b| b.names.contains(&names[*i]));
+        (0..names.len()).filter(with).collect()
+    };
+    let mut members: Vec<Member> = Vec::new();
+    let mut enter = |cut: Vec<usize>, occasion: Option<usize>| {
+        let beside: Vec<usize> = cut.iter().flat_map(|&k| joined(k)).collect();
+        let first = members.len();
+        for (slot, ends) in
+            cut.iter().map(|&k| (k, Some(0))).chain(beside.into_iter().map(|k| (k, None)))
+        {
+            if members[first..].iter().all(|m| m.slot != slot) {
+                members.push(Member { slot, occasion, ends, row: 0 });
+            }
+        }
+    };
+    enter(effects.iter().copied().filter(|&k| k < n_eta).collect(), None);
+    let kappas: Vec<usize> = effects.iter().filter_map(|&k| k.checked_sub(n_eta)).collect();
+    for g in 0..occasions {
+        enter(kappas.iter().map(|k| n_eta + g * n_kappa + k).collect(), Some(g));
+    }
+    let between = members.iter().filter(|m| m.occasion.is_none()).count();
+    let taken = |name: &String| members.iter().any(|m| names[m.slot] == *name);
+    for b in d.blocks.iter_mut().filter(|b| b.names.iter().any(taken)) {
+        for (i, j) in (0..b.names.len()).flat_map(|i| (0..=i).map(move |j| (i, j))) {
+            b.lower_triangle[i * (i + 1) / 2 + j] = f64::from(u8::from(i == j));
+        }
+        b.fixed = true;
+    }
+    for o in d.omegas.iter_mut().filter(|o| taken(&o.name)) {
         (o.variance, o.fixed) = (1.0, true);
     }
-    let layout = Layout { group, n_axes: effects.len(), first: thetas.len() };
-    let n = layout.group.len();
-    for t in 0..layout.n() {
-        let end = |o: usize| [-REACH, REACH].get((t - n * n).wrapping_sub(axis_offset(o)));
-        let init = if t < n * n {
-            f64::from(u8::from(t % (n + 1) == 0))
-        } else {
-            (0..layout.n_axes).find_map(end).copied().unwrap_or(0.0)
-        };
-        thetas.push(ThetaSpec {
-            name: format!("JUMP({t})"),
-            init,
-            lower: -1e20,
-            upper: 1e20,
-            fixed: false,
-        });
+    let first = d.thetas.len();
+    let mut layout = Layout { members, between, first, n: 0, n_eta, n_kappa, occasions };
+    layout.number();
+    let mut init = vec![0.0; layout.n];
+    for (i, m) in layout.members.iter().enumerate() {
+        let diagonal = layout.reads_of(i).iter().position(|&j| j == i).expect("its own score");
+        init[m.row + diagonal - first] = 1.0;
+        if let Some(t) = m.ends {
+            init[t - first..t - first + 2].copy_from_slice(&[-REACH, REACH]);
+        }
     }
+    d.thetas.extend(init.into_iter().enumerate().map(|(t, init)| ThetaSpec {
+        name: format!("JUMP({t})"),
+        init,
+        lower: -1e20,
+        upper: 1e20,
+        fixed: false,
+    }));
     layout
 }
 
@@ -232,6 +351,8 @@ struct Switch {
 #[derive(Debug, Clone)]
 pub struct Switches {
     program: IndivParamProgram,
+    /// The etas among its effects; the κs follow.
+    n_eta: usize,
     switches: Vec<Switch>,
 }
 
@@ -319,20 +440,26 @@ pub(crate) fn with_switches(
 impl Switches {
     /// `n_params`: how many of the program's names the model's own parameters are, first.
     pub(crate) fn new(
-        program: IndivParamProgram, found: &[(String, bool)], n_params: usize,
+        program: IndivParamProgram, n_eta: usize, found: &[(String, bool)], n_params: usize,
     ) -> Self {
         let slot =
             |(i, &(_, integer)): (usize, &(String, bool))| Switch { slot: n_params + i, integer };
-        Switches { program, switches: found.iter().enumerate().map(slot).collect() }
+        Switches { program, n_eta, switches: found.iter().enumerate().map(slot).collect() }
     }
 
-    /// The program's values of `look`.
-    fn values<T: VmNum>(&self, look: &Look<'_>, theta: &[T], eta: &[T]) -> Vec<T> {
+    /// The program's values of `look` at the effects `b`, the etas and then each occasion's κ.
+    fn values<T: VmNum>(&self, look: &Look<'_>, theta: &[T], b: &[T]) -> Vec<T> {
         let _time = ModelTimeGuard::enter_if(self.program.reads_time_builtin(), look.time);
-        self.program.eval_var_slots_g(theta, eta, look.covariates, &look.slots)
+        let mut eta = b[..self.n_eta].to_vec();
+        let n_kappa = self.program.n_eta_axis() - self.n_eta;
+        match look.occasion {
+            Some(g) => eta.extend_from_slice(&b[self.n_eta + g * n_kappa..][..n_kappa]),
+            None => eta.resize(self.program.n_eta_axis(), T::from_f64(0.0)),
+        }
+        self.program.eval_var_slots_g(theta, &eta, look.covariates, &look.slots)
     }
 
-    /// The gradient in `[θ, η]` of the value behind outcome `k`.
+    /// The gradient in `[θ, b]` of the value behind outcome `k`.
     fn slope(&self, looks: &[Look<'_>], k: usize, theta: &[f64], eta: &[f64]) -> Vec<f64> {
         let mut at = k;
         let look = looks.iter().find(|l| {
@@ -381,7 +508,8 @@ impl Switches {
     ) -> Vec<usize> {
         let looks = self.looks(model, subject);
         let n = params.theta.len();
-        let eta = vec![0.0; self.program.n_eta_axis()];
+        let n_kappa = self.program.n_eta_axis() - self.n_eta;
+        let eta = vec![0.0; self.n_eta + n_kappa * kappa_group_count(model, subject)];
         let mut out = Vec::new();
         for k in 0..looks.iter().map(|l| l.slots.len()).sum() {
             let slope = self.slope(&looks, k, &params.theta, &eta);
@@ -402,30 +530,40 @@ impl Switches {
     /// The runs of the switches' program that decide `subject`'s branches.
     fn looks<'a>(&self, model: &CompiledModel, subject: &'a Subject) -> Vec<Look<'a>> {
         let timed = self.program.reads_time_builtin();
-        let look = |covariates, time| Look {
+        let look = |covariates, time, occasion| Look {
             covariates,
             time,
+            occasion,
             slots: self.switches.iter().map(|s| s.slot).collect(),
             decides: (self.switches.iter())
                 .map(|s| if s.integer { Decides::Integer } else { Decides::Sign })
                 .collect(),
         };
+        let labels = if model.n_kappa > 0 { iov_group_labels(subject) } else { Vec::new() };
+        let place = |label: Option<&u32>| labels.iter().position(|l| Some(l) == label);
         let varies = timed || subject.has_tv_covariates();
-        let mut looks = vec![look(&subject.covariates, 0.0)];
-        if varies {
-            let n = subject.obs_times.len();
-            looks = (0..n).map(|j| look(subject.obs_cov(j), subject.param_time_obs(j))).collect();
-        }
+        let mut looks: Vec<Look<'a>> = if varies {
+            let at = |j: usize| {
+                let occasion = place(subject.occasions.get(j));
+                look(subject.obs_cov(j), subject.param_time_obs(j), occasion)
+            };
+            (0..subject.obs_times.len()).map(at).collect()
+        } else if labels.is_empty() {
+            vec![look(&subject.covariates, 0.0, None)]
+        } else {
+            (0..labels.len()).map(|g| look(&subject.covariates, 0.0, Some(g))).collect()
+        };
         let vars = model.indiv_param_partials.indiv_param_program.as_ref();
         let vars = vars.map_or(&[][..], |p| p.pk_var_slots());
         let map = model.active_dose_attr_map();
         for (j, d) in subject.doses.iter().enumerate() {
-            if varies {
-                looks.push(look(subject.dose_cov(j), subject.param_time_at(d.time)));
+            let occasion = place(subject.dose_occasions.get(j));
+            if varies || looks.iter().all(|l| l.occasion != occasion) {
+                looks.push(look(subject.dose_cov(j), subject.param_time_at(d.time), occasion));
             }
             let lag = map.lag_slot_for_dose(d).filter(|_| arrival_jumps(model, d));
             if let Some(var) = lag.and_then(|s| vars.iter().find(|v| v.0 == s)) {
-                let own = looks.last_mut().expect("a subject has a look");
+                let own = looks.iter_mut().rfind(|l| l.occasion == occasion).expect("just made");
                 own.slots.push(var.1);
                 own.decides.push(Decides::Arrival(d.time));
             }
@@ -443,20 +581,23 @@ struct Stretch {
     cuts: [Option<usize>; 2],
 }
 
-/// The coordinates of a subject's effects: `η = M·z`, `M = D⁻ᵀL` with `L` the Cholesky factor of
-/// `DᵀΩD`, `D`'s first columns the directions of the compared quantities.
+/// The coordinates of a subject's effects: `b = M·z`, `M = D⁻ᵀL` with `L` the Cholesky factor of
+/// `DᵀΩD`; the columns of `D` that belong to a compared quantity are its direction.
 pub struct Coordinates {
     inverse: DMatrix<f64>,
     l: DMatrix<f64>,
     m: DMatrix<f64>,
-    /// The stretches of each compared quantity.
+    /// The stretches of the compared quantity of each score; one, the line, for a score of none.
     axes: Vec<Vec<Stretch>>,
+    /// Whether several quantities are compared, one of them of an occasion.
+    pub by_axis: bool,
 }
 
 /// One class of a subject: a stretch of each compared quantity.
 pub struct Class {
-    at: Vec<usize>,
-    /// `ln P` of the first axis's stretch; those after it are in the twin's prior.
+    /// The stretch of each score.
+    pub at: Vec<usize>,
+    /// `ln P` of the stretches that wait for no score; the others' is in the twin's prior.
     pub ln_p: f64,
 }
 
@@ -504,17 +645,90 @@ fn arrival_jumps(model: &CompiledModel, d: &DoseEvent) -> bool {
 struct Look<'a> {
     covariates: &'a HashMap<String, f64>,
     time: f64,
+    /// Whose κ it runs under.
+    occasion: Option<usize>,
     slots: Vec<usize>,
     decides: Vec<Decides>,
 }
 
-/// What a model whose likelihood can jump in a random effect holds: its switches, and what the
-/// sum over their intervals needs, or why there is none.
-#[derive(Debug)]
+/// What a model whose likelihood can jump holds: its switches, the effects that move them, and
+/// what the sum over their intervals needs, compiled when a stage first asks.
 pub struct Jumps {
     pub switches: Switches,
+    /// The effects that move a jump, the κs after the etas.
+    pub(crate) effects: Vec<usize>,
+    /// The model's text and what it was parsed with.
+    source: (String, ParseBindings),
+    twins: Mutex<Vec<(usize, Twin)>>,
+}
+
+type Twin = Result<Arc<JumpClasses>, String>;
+
+impl std::fmt::Debug for Jumps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jumps").field("effects", &self.effects).finish_non_exhaustive()
+    }
+}
+
+impl Jumps {
+    pub(crate) fn new(
+        switches: Switches, effects: Vec<usize>, text: &str, bindings: &ParseBindings,
+    ) -> Self {
+        let source = (text.to_string(), bindings.clone());
+        Jumps { switches, effects, source, twins: Mutex::default() }
+    }
+
+    /// The classes for `population`, whose subjects set how many occasions the twin holds;
     /// `None` where no random effect moves a jump.
-    pub classes: Option<Result<JumpClasses, String>>,
+    pub fn classes(
+        &self, model: &CompiledModel, population: &[Subject],
+    ) -> Option<Result<Arc<JumpClasses>, String>> {
+        (!self.effects.is_empty()).then_some(())?;
+        let occasions = population.iter().map(|s| kappa_group_count(model, s)).max().unwrap_or(0);
+        let mut twins = self.twins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, twin)) = twins.iter().find(|t| t.0 == occasions) {
+            return Some(twin.clone());
+        }
+        let twin = self.compile(model, occasions).map(Arc::new);
+        twins.push((occasions, twin.clone()));
+        Some(twin)
+    }
+
+    /// The twins compiled so far.
+    pub(crate) fn twins(&self) -> Vec<Arc<JumpClasses>> {
+        let twins = self.twins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        twins.iter().filter_map(|t| t.1.clone().ok()).collect()
+    }
+
+    fn compile(&self, model: &CompiledModel, occasions: usize) -> Result<JumpClasses, String> {
+        let beside = [
+            (model.has_densities(), "the model gives a random effect a density"),
+            (model.mixture.is_some(), "the model has a [mixture]"),
+            (model.has_nested_levels(), "the model has nested levels"),
+            (model.kappa_weights.iter().any(Option::is_some), "a KAPPA carries a weight"),
+            (model.is_sde(), "the model has a [diffusion] block"),
+        ];
+        if let Some((_, why)) = beside.iter().find(|b| b.0) {
+            return Err(why.to_string());
+        }
+        let bindings = ParseBindings {
+            jump_twin: Some((self.effects.clone(), occasions)),
+            ..self.source.1.clone()
+        };
+        let (mut twin, layout) = parse_jump_twin(&self.source.0, &bindings)?;
+        let held = |k: usize| layout.members.iter().any(|m| m.slot == k);
+        if model.residual_error_eta.is_some_and(held) {
+            return Err("the residual error reads one of its random effects".into());
+        }
+        if model.frem_config.is_some() {
+            return Err("the model is a FREM".into());
+        }
+        if let (Some(own), Some(of)) = (twin.ode_spec.as_mut(), &model.ode_spec) {
+            own.solver_opts = of.solver_opts.clone();
+        }
+        twin.gradient_method = model.gradient_method;
+        Ok(JumpClasses { twin, layout, switches: self.switches.clone() })
+    }
 }
 
 /// What a model needs for its classes.
@@ -525,54 +739,89 @@ pub struct JumpClasses {
     switches: Switches,
 }
 
-impl JumpClasses {
-    pub(crate) fn new(twin: CompiledModel, layout: Layout, switches: Switches) -> Self {
-        JumpClasses { twin, layout, switches }
-    }
+/// Why a likelihood is not summed over intervals: the places are not planes.
+const SEVERAL: &str = "a jump moves with several random effects, and not with one sum of them";
 
+impl JumpClasses {
     /// The twin's index of the model's θ `k`.
     fn theta(&self, k: usize) -> usize {
-        k + if k < self.layout.first { 0 } else { self.layout.n() }
+        k + if k < self.layout.first { 0 } else { self.layout.n }
     }
 
-    /// The axes' parameters ([`ends`]) of `class`.
-    fn axis_parameters(&self, c: &Coordinates, class: &Class) -> Vec<f64> {
-        let mut p = Vec::with_capacity(axis_offset(self.layout.n_axes));
-        for o in 0..self.layout.n_axes {
-            let line = Stretch { lo: f64::NEG_INFINITY, hi: f64::INFINITY, cuts: [None; 2] };
-            let at = c.axes.get(o).map_or(line, |a| a[class.at[o]]);
-            let own = c.l[(o, o)];
-            p.extend([at.lo, at.hi].map(|v| (v / own).clamp(-REACH, REACH)));
-            p.extend((0..o).map(|j| if o < c.axes.len() { c.l[(o, j)] / own } else { 0.0 }));
+    fn members(&self) -> std::iter::Enumerate<std::slice::Iter<'_, Member>> {
+        self.layout.members.iter().enumerate()
+    }
+
+    /// `subject` as the twin reads it: every record with its occasion's place.
+    pub fn subject<'a>(&self, subject: &'a Subject) -> Cow<'a, Subject> {
+        if self.layout.occasions == 0 {
+            return Cow::Borrowed(subject);
         }
-        p
+        let labels = iov_group_labels(subject);
+        let mut own = subject.clone();
+        let mark = |maps: &mut Vec<HashMap<String, f64>>, of: &[u32], n: usize| {
+            maps.resize(n, subject.covariates.clone());
+            for (j, map) in maps.iter_mut().enumerate() {
+                let place = labels.iter().position(|l| Some(l) == of.get(j));
+                map.insert(OCCASION.to_string(), place.map_or(0.0, |g| (g + 1) as f64));
+            }
+        };
+        mark(&mut own.obs_covariates, &subject.occasions, subject.obs_times.len());
+        mark(&mut own.dose_covariates, &subject.dose_occasions, subject.doses.len());
+        mark(&mut own.pk_only_covariates, &subject.pk_only_occasions, subject.pk_only_times.len());
+        mark(&mut own.reset_covariates, &subject.reset_occasions, subject.reset_times.len());
+        own.covariates.insert(OCCASION.to_string(), 0.0);
+        Cow::Owned(own)
     }
 
-    /// The model's effects at the twin's `x` in `class`, and `∂η/∂x`.
-    pub fn lift_eta(
+    /// The parameters ([`ends`]) of member `i`'s interval in `class`.
+    fn interval(&self, c: &Coordinates, class: &Class, i: usize) -> Vec<f64> {
+        let (at, own) = (c.axes[i][class.at[i]], c.l[(i, i)]);
+        let cut = c.axes[i].len() > 1;
+        let ends = [at.lo, at.hi].map(|v| (v / own).clamp(-REACH, REACH));
+        let weights =
+            (0..self.layout.waits_for(i)).map(|j| if cut { c.l[(i, j)] / own } else { 0.0 });
+        ends.into_iter().chain(weights).collect()
+    }
+
+    /// The model's effects, the etas and then each occasion's κ, at the twin's `x` in `class`,
+    /// and `∂b/∂x`.
+    pub fn lift(
         &self, c: &Coordinates, class: &Class, x: &DVector<f64>,
     ) -> (DVector<f64>, DMatrix<f64>) {
-        let g = &self.layout.group;
         let constant = |v: f64| DualT::<1, f64> { v, g: [0.0] };
-        let p: Vec<_> = self.axis_parameters(c, class).into_iter().map(constant).collect();
-        let (mut eta, mut jac) = (x.clone(), DMatrix::identity(x.len(), x.len()));
-        for (k, &l) in g.iter().enumerate() {
-            let mut z = Vec::with_capacity(g.len());
-            for (o, &e) in g.iter().enumerate() {
-                let x = DualT { v: x[e], g: [f64::from(u8::from(o == k))] };
-                z.push(if o < self.layout.n_axes {
-                    let [a, b] = ends(&p, o, &z);
-                    interval_score(&[x, a, b])
-                } else {
-                    x
+        let (mut b, mut jac) = (x.clone(), DMatrix::identity(x.len(), x.len()));
+        for (k, by) in self.members() {
+            let mut z: Vec<DualT<1, f64>> = Vec::with_capacity(self.layout.members.len());
+            for (i, m) in self.members() {
+                let x = DualT { v: x[m.slot], g: [f64::from(u8::from(i == k))] };
+                let score = m.ends.map(|_| {
+                    let p: Vec<_> = self.interval(c, class, i).into_iter().map(constant).collect();
+                    let [lo, hi] = ends(&p, &z[..self.layout.waits_for(i)]);
+                    interval_score(&[x, lo, hi])
                 });
+                z.push(score.unwrap_or(x));
             }
-            for (i, &e) in g.iter().enumerate() {
-                eta[e] = z.iter().enumerate().map(|(j, z)| c.m[(i, j)] * z.v).sum();
-                jac[(e, l)] = z.iter().enumerate().map(|(j, z)| c.m[(i, j)] * z.g[0]).sum();
+            for (i, m) in self.members() {
+                b[m.slot] = z.iter().enumerate().map(|(j, z)| c.m[(i, j)] * z.v).sum();
+                jac[(m.slot, by.slot)] =
+                    z.iter().enumerate().map(|(j, z)| c.m[(i, j)] * z.g[0]).sum();
             }
         }
-        (eta, jac)
+        (b, jac)
+    }
+
+    /// `Ω` over the etas and each occasion's κ.
+    fn stacked(
+        &self, p: &ModelParameters, of: impl Fn(&OmegaMatrix) -> DMatrix<f64>,
+    ) -> DMatrix<f64> {
+        let between = of(&p.omega);
+        match &p.omega_iov {
+            Some(iov) if self.layout.occasions > 0 => {
+                block_diag_stack(&between, &of(iov), self.layout.occasions)
+            }
+            _ => between,
+        }
     }
 
     /// The twin's parameters, but for what [`Self::in_class`] sets.
@@ -585,27 +834,30 @@ impl JumpClasses {
             t.theta_upper[i] = p.theta_upper[k];
             t.theta_fixed[i] = p.theta_fixed[k];
         }
-        let g = &self.layout.group;
         t.sigma = p.sigma.clone();
         t.sigma_fixed.clone_from(&p.sigma_fixed);
         t.residual_correlations.clone_from(&p.residual_correlations);
         t.residual_correlation_fixed.clone_from(&p.residual_correlation_fixed);
-        let n = p.omega.dim();
-        let own = |i: usize, j: usize| g.contains(&i) || g.contains(&j);
-        t.omega = OmegaMatrix::from_matrix_with_mask(
-            DMatrix::from_fn(n, n, |i, j| match own(i, j) {
-                true => f64::from(u8::from(i == j)),
-                false => p.omega.matrix[(i, j)],
-            }),
-            p.omega.eta_names.clone(),
-            p.omega.diagonal,
-            DMatrix::from_fn(n, n, |i, j| p.omega.free_mask[(i, j)] && (i == j || !own(i, j))),
-        );
-        for (k, f) in t.omega_fixed.iter_mut().enumerate() {
-            *f = g.contains(&k) || p.omega_fixed[k];
+        let mut omega = self.stacked(p, |m| m.matrix.clone());
+        let mut free = self.stacked(p, |m| m.free_mask.map(|f| f64::from(u8::from(f))));
+        for m in &self.layout.members {
+            for k in 0..omega.nrows() {
+                let own = f64::from(u8::from(k == m.slot));
+                (omega[(m.slot, k)], omega[(k, m.slot)]) = (own, own);
+                (free[(m.slot, k)], free[(k, m.slot)]) = (own, own);
+            }
         }
-        t.omega_iov.clone_from(&p.omega_iov);
-        t.kappa_fixed.clone_from(&p.kappa_fixed);
+        let diagonal = p.omega.diagonal && p.omega_iov.as_ref().is_none_or(|m| m.diagonal);
+        let names = t.omega.eta_names.clone();
+        t.omega =
+            OmegaMatrix::from_matrix_with_mask(omega, names, diagonal, free.map(|f| f != 0.0));
+        for k in 0..p.omega_fixed.len() {
+            t.omega_fixed[k] = p.omega_fixed[k];
+        }
+        for (k, f) in t.omega_fixed[p.omega_fixed.len()..].iter_mut().enumerate() {
+            *f = p.kappa_fixed[k % self.layout.n_kappa];
+        }
+        self.layout.members.iter().for_each(|m| t.omega_fixed[m.slot] = true);
         t
     }
 
@@ -614,18 +866,22 @@ impl JumpClasses {
         &self, lowered: &ModelParameters, c: &Coordinates, class: &Class,
     ) -> ModelParameters {
         let mut t = lowered.clone();
-        let n = self.layout.group.len();
-        for (i, j) in (0..n).flat_map(|i| (0..n).map(move |j| (i, j))) {
-            t.theta[self.layout.m(i, j)] = c.m[(i, j)];
+        for (i, m) in self.members() {
+            for (k, j) in self.layout.reads_of(i).into_iter().enumerate() {
+                t.theta[m.row + k] = c.m[(i, j)];
+            }
+            if let Some(at) = m.ends {
+                let p = self.interval(c, class, i);
+                t.theta[at..at + p.len()].copy_from_slice(&p);
+            }
         }
-        t.theta[self.layout.axes()].copy_from_slice(&self.axis_parameters(c, class));
         t
     }
 
-    /// The group's effects `eta` among all the program reads, the others 0.
-    fn among_all(&self, eta: &[f64]) -> Vec<f64> {
-        let mut all = vec![0.0; self.switches.program.n_eta_axis()];
-        self.layout.group.iter().zip(eta).for_each(|(&k, &v)| all[k] = v);
+    /// The members' effects `own` among all of the subject's, the others 0.
+    fn among_all(&self, own: &[f64]) -> Vec<f64> {
+        let mut all = vec![0.0; self.layout.n_eta + self.layout.occasions * self.layout.n_kappa];
+        self.layout.members.iter().zip(own).for_each(|(m, &v)| all[m.slot] = v);
         all
     }
 
@@ -634,15 +890,16 @@ impl JumpClasses {
     pub fn coordinates(
         &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters,
     ) -> Result<Coordinates, String> {
-        let g = &self.layout.group;
-        let n = g.len();
+        let members = &self.layout.members;
+        let n = members.len();
         let theta = &params.theta;
         let looks = self.switches.looks(model, subject);
         let at = |eta: &[f64], near: &[f64]| {
             let (eta, near) = (self.among_all(eta), self.among_all(near));
             self.switches.outcomes(&looks, subject, theta, &eta, &near)
         };
-        let omega = DMatrix::from_fn(n, n, |i, j| params.omega.matrix[(g[i], g[j])]);
+        let all = self.stacked(params, |m| m.matrix.clone());
+        let omega = DMatrix::from_fn(n, n, |i, j| all[(members[i].slot, members[j].slot)]);
         // By the look of 33 points out to `LOOK` sd. A dose passes each record once: its places
         // are found wherever they are, from the ends of the line.
         let line = |e: &DVector<f64>, sd: f64| {
@@ -662,47 +919,68 @@ impl JumpClasses {
             }
             Ok(places)
         };
-        // The directions: a place's normal, where the axis of an effect meets it.
-        let mut normals: Vec<DVector<f64>> = Vec::new();
-        for o in 0..self.layout.n_axes {
-            let e = DVector::from_fn(n, |i, _| f64::from(u8::from(i == o)));
-            for (a, _, k) in line(&e, omega[(o, o)].sqrt())? {
-                let eta = self.among_all((&e * a).as_slice());
+        let unit = |i: usize| DVector::from_fn(n, |j, _| f64::from(u8::from(i == j)));
+        // The directions of the compared quantities: a place's normal, where the axis of an
+        // effect meets it. Those of an occasion's κ belong to it, the others lie between
+        // subjects.
+        let mut normals: Vec<(Option<usize>, DVector<f64>)> = Vec::new();
+        // One effect alone has to reach the places of a sum.
+        let together: f64 = (0..n).map(|i| omega[(i, i)].sqrt()).sum();
+        for (o, m) in self.members().filter(|(_, m)| m.ends.is_some()) {
+            for (a, _, k) in line(&unit(o), together)? {
+                let eta = self.among_all((unit(o) * a).as_slice());
                 let slope = &self.switches.slope(&looks, k, theta, &eta)[theta.len()..];
-                let normal = DVector::from_fn(n, |i, _| slope[g[i]]);
+                let normal =
+                    DVector::from_fn(n, |i, _| slope.get(members[i].slot).copied().unwrap_or(0.0));
                 let normal = &normal / normal[o];
                 if !normal.iter().all(|v| v.is_finite()) {
                     return Err("a switch has no slope at its place".into());
                 }
-                let known = |d: &DVector<f64>| {
+                let moves = |i: &usize| normal[*i] != 0.0;
+                let mut in_occasions: Vec<usize> =
+                    (0..n).filter(moves).filter_map(|i| members[i].occasion).collect();
+                in_occasions.dedup();
+                if in_occasions.len() > 1 {
+                    return Err("a jump moves with the effects of several occasions".into());
+                }
+                let known = |(_, d): &(Option<usize>, DVector<f64>)| {
                     // Parallel: the same up to a factor.
                     (d * (d.dot(&normal) / d.norm_squared()) - &normal).amax()
                         < 1e-6 * normal.amax()
                 };
                 if !normals.iter().any(known) {
-                    normals.push(normal);
+                    normals.push((in_occasions.first().copied().or(m.occasion), normal));
                 }
             }
         }
-        if normals.len() > n {
-            return Err(SEVERAL.into());
-        }
-        let n_axes = normals.len();
-        // `D`: the normals, then the effects that complete them.
-        let mut d = normals;
-        for i in (0..n).rev().chain(0..n) {
-            if d.len() == n {
-                break;
+        // `D`: per block of scores the normals that belong there, then the effects that
+        // complete them.
+        let mut d: Vec<DVector<f64>> = Vec::with_capacity(n);
+        let mut cut = vec![false; n];
+        let mut start = 0;
+        while start < n {
+            let block = members[start].occasion;
+            let end = start + members[start..].iter().take_while(|m| m.occasion == block).count();
+            for (_, normal) in normals.iter().filter(|(b, _)| *b == block) {
+                if d.len() == end || members[d.len()].ends.is_none() {
+                    return Err(SEVERAL.into());
+                }
+                cut[d.len()] = true;
+                d.push(normal.clone());
             }
-            let e = DVector::from_fn(n, |j, _| f64::from(u8::from(i == j)));
-            let with = DMatrix::from_columns(&[&d[..], &[e.clone()]].concat());
-            if with.svd(false, false).singular_values.min() > 1e-6 {
-                d.push(e);
+            for i in (start..end).rev() {
+                let with = DMatrix::from_columns(&[&d[..], &[unit(i)]].concat());
+                if d.len() < end && with.svd(false, false).singular_values.min() > 1e-6 {
+                    d.push(unit(i));
+                }
             }
+            if d.len() < end {
+                return Err("the jumps' quantities are not independent of one another".into());
+            }
+            start = end;
         }
         let d = DMatrix::from_columns(&d);
-        let inverse = (d.nrows() == d.ncols()).then(|| d.clone().try_inverse()).flatten();
-        let Some(inverse) = inverse else {
+        let Some(inverse) = d.clone().try_inverse() else {
             return Err("the jumps' quantities are not independent of one another".into());
         };
         let inverse = inverse.transpose();
@@ -710,10 +988,18 @@ impl JumpClasses {
             return Err("Omega is not positive definite".into());
         };
         let l = l.unpack();
-        let mut axes = Vec::with_capacity(n_axes);
-        for o in 0..n_axes {
-            let e = inverse.column(o).into_owned();
+        let mut axes = Vec::with_capacity(n);
+        for o in 0..n {
+            let whole = Stretch { lo: f64::NEG_INFINITY, hi: f64::INFINITY, cuts: [None; 2] };
+            if !cut[o] {
+                axes.push(vec![whole]);
+                continue;
+            }
             let sd = l.row(o).norm();
+            if (self.layout.waits_for(o)..o).any(|j| l[(o, j)].abs() > 1e-9 * sd) {
+                return Err("two correlated KAPPAs of one occasion each move a jump".into());
+            }
+            let e = inverse.column(o).into_owned();
             let places = line(&e, sd)?;
             // A place is one of the sum alone: it stays when the other effects move.
             for &(a, b, k) in &places {
@@ -732,34 +1018,32 @@ impl JumpClasses {
                     }
                 }
             }
-            let (mut lo, mut cut) = (f64::NEG_INFINITY, None);
-            let mut out = Vec::new();
-            let places = places.into_iter().map(|(a, b, k)| (a, b, Some(k)));
-            for (hi, next, k) in places.chain([(f64::INFINITY, f64::INFINITY, None)]) {
-                out.push(Stretch { lo, hi, cuts: [cut, k] });
-                (lo, cut) = (next, k);
+            let mut out = vec![whole];
+            for (a, b, k) in places {
+                let last = out.last_mut().expect("the line");
+                let next = Stretch { lo: b, hi: last.hi, cuts: [Some(k), None] };
+                (last.hi, last.cuts[1]) = (a, Some(k));
+                out.push(next);
             }
             axes.push(out);
         }
-        Ok(Coordinates { axes, m: &inverse * &l, l, inverse })
+        let by_axis =
+            cut.iter().filter(|c| **c).count() > 1 && cut[self.layout.between..].contains(&true);
+        Ok(Coordinates { axes, m: &inverse * &l, l, inverse, by_axis })
     }
 
-    /// The classes of the coordinates `c`: every choice of a stretch per axis.
-    pub fn classes(&self, c: &Coordinates) -> Vec<Class> {
-        let mut at = vec![Vec::new()];
-        for axis in &c.axes {
-            at = at
-                .into_iter()
-                .flat_map(|a| (0..axis.len()).map(move |k| [&a[..], &[k]].concat()))
-                .collect();
-        }
-        let class = |at: Vec<usize>| {
-            let mut class = Class { at, ln_p: 0.0 };
-            let p = self.axis_parameters(c, &class);
-            class.ln_p = ln_mass(p[0], p[1]);
-            class
-        };
-        at.into_iter().map(class).collect()
+    /// The class of the stretches `at`.
+    pub fn class(&self, c: &Coordinates, at: Vec<usize>) -> Class {
+        let mut class = Class { at, ln_p: 0.0 };
+        let free = |i: &usize| self.layout.waits_for(*i) == 0 && c.axes[*i].len() > 1;
+        class.ln_p = (0..c.axes.len())
+            .filter(free)
+            .map(|i| {
+                let p = self.interval(c, &class, i);
+                ln_mass(p[0], p[1])
+            })
+            .sum();
+        class
     }
 
     /// The gradient of `F − ln P` in the model's packed coordinates, from the twin's `g` of the
@@ -772,70 +1056,114 @@ impl JumpClasses {
         let of = coords(t);
         let read = |c: PackedCoord| of.iter().position(|o| *o == c).map_or(0.0, |i| g[i]);
         let theta = |k: usize| read(PackedCoord::Theta(k));
-        let group = &self.layout.group;
-        let n = group.len();
-        let own: Vec<f64> = self.layout.axes().map(|k| t.theta[k]).collect();
-        let mut by_axis: Vec<f64> = self.layout.axes().map(theta).collect();
-        // `∂ ln P/∂B = φ(B)/P`, `∂ ln P/∂A = −φ(A)/P` of the first axis.
-        let density =
-            |z: f64| (-0.5 * z * z - 0.5 * std::f64::consts::TAU.pln() - class.ln_p).pexp();
-        by_axis[0] += density(own[0]);
-        by_axis[1] -= density(own[1]);
-        let by_m = DMatrix::from_fn(n, n, |i, j| theta(self.layout.m(i, j)));
-        // A place moves with θ alone, along its axis.
-        let looks = self.switches.looks(model, subject);
-        let mut by_theta = vec![0.0; params.theta.len()];
-        for (o, axis) in c.axes.iter().enumerate() {
-            let at = axis[class.at[o]];
-            let e = c.inverse.column(o);
-            for (end, (place, cut)) in [at.lo, at.hi].into_iter().zip(at.cuts).enumerate() {
-                let Some(cut) = cut else { continue };
-                let by = by_axis[axis_offset(o) + end] / c.l[(o, o)];
-                if by != 0.0 {
-                    let eta = self.among_all((e * place).as_slice());
-                    let slope = self.switches.slope(&looks, cut, &params.theta, &eta);
-                    let (dt, de) = slope.split_at(params.theta.len());
-                    let along: f64 = group.iter().zip(e.iter()).map(|(&k, e)| de[k] * e).sum();
-                    by_theta.iter_mut().zip(dt).for_each(|(o, d)| *o -= by * d / along);
-                }
+        let members = &self.layout.members;
+        let n = members.len();
+        let mut by_m = DMatrix::zeros(n, n);
+        for (i, m) in self.members() {
+            for (k, j) in self.layout.reads_of(i).into_iter().enumerate() {
+                by_m[(i, j)] = theta(m.row + k);
             }
         }
-        let chol = &params.omega.chol;
+        // Each interval's parameters and the slopes in them. A place moves with θ alone, along
+        // its axis.
+        let looks = self.switches.looks(model, subject);
+        let mut by_theta = vec![0.0; params.theta.len()];
+        let mut intervals: Vec<(usize, Vec<f64>, Vec<f64>)> = Vec::new();
+        for (o, m) in self.members().filter(|(o, _)| c.axes[*o].len() > 1) {
+            let p = self.interval(c, class, o);
+            let from = m.ends.expect("a cut score has ends");
+            let mut by: Vec<f64> = (0..p.len()).map(|k| theta(from + k)).collect();
+            if self.layout.waits_for(o) == 0 {
+                // `∂ ln P/∂B = φ(B)/P`, `∂ ln P/∂A = −φ(A)/P`.
+                let ln_p = ln_mass(p[0], p[1]);
+                let density =
+                    |z: f64| (-0.5 * z * z - 0.5 * std::f64::consts::TAU.pln() - ln_p).pexp();
+                by[0] += density(p[0]);
+                by[1] -= density(p[1]);
+            }
+            let at = c.axes[o][class.at[o]];
+            let e = c.inverse.column(o);
+            for (by, (place, cut)) in by.iter().zip([at.lo, at.hi].into_iter().zip(at.cuts)) {
+                let Some(cut) = cut.filter(|_| *by != 0.0) else { continue };
+                let eta = self.among_all((e * place).as_slice());
+                let slope = self.switches.slope(&looks, cut, &params.theta, &eta);
+                let (dt, de) = slope.split_at(params.theta.len());
+                let along: f64 = members.iter().zip(e.iter()).map(|(m, e)| de[m.slot] * e).sum();
+                let by = by / c.l[(o, o)];
+                by_theta.iter_mut().zip(dt).for_each(|(o, d)| *o -= by * d / along);
+            }
+            intervals.push((o, p, by));
+        }
         // `L⁻¹Dᵀ`.
         let back = c.m.clone().try_inverse().expect("a regular map");
+        // The slope in a coordinate that moves the members' `Ω` by `dw`.
+        let through_omega = |dw: DMatrix<f64>| {
+            // `dL = L·Φ(L⁻¹ dS L⁻ᵀ)`, `Φ` the lower triangle with half the diagonal.
+            let mut s = &back * dw * back.transpose();
+            s.fill_upper_triangle(0.0, 1);
+            (0..n).for_each(|a| s[(a, a)] *= 0.5);
+            let dl = &c.l * s;
+            let mut sum = by_m.dot(&(&c.inverse * &dl));
+            for (o, p, by) in &intervals {
+                let own = c.l[(*o, *o)];
+                for (k, (p, by)) in p.iter().zip(by).enumerate() {
+                    let direct = k.checked_sub(2).map_or(0.0, |j| dl[(*o, j)]);
+                    sum += by * (direct - p * dl[(*o, *o)]) / own;
+                }
+            }
+            sum
+        };
+        // A Cholesky element of the `Ω` whose copies start at `starts`.
+        let element = |omega: &OmegaMatrix, i: usize, j: usize, starts: &[usize]| {
+            let own = |k: usize| members.iter().any(|m| m.slot == k);
+            if !own(starts[0] + i) {
+                return starts.iter().map(|s| read(PackedCoord::Omega(s + i, s + j))).sum();
+            }
+            let l = &omega.chol;
+            let mut d = DMatrix::zeros(l.nrows(), l.ncols());
+            d[(i, j)] = if i == j { l[(i, i)] } else { 1.0 };
+            let d = &d * l.transpose();
+            let at = |a: usize, b: usize| {
+                let inside = |s: &&usize| {
+                    let of = |k: usize| (**s..**s + l.nrows()).contains(&k);
+                    of(members[a].slot) && of(members[b].slot)
+                };
+                starts.iter().find(inside).map_or(0.0, |s| {
+                    let (a, b) = (members[a].slot - s, members[b].slot - s);
+                    d[(a, b)] + d[(b, a)]
+                })
+            };
+            through_omega(DMatrix::from_fn(n, n, at))
+        };
+        let occasions: Vec<usize> = (0..self.layout.occasions)
+            .map(|g| self.layout.n_eta + g * self.layout.n_kappa)
+            .collect();
         let one = |x: PackedCoord| match x {
             PackedCoord::Theta(k) => {
                 let log = theta_packs_log(params.theta_lower[k]);
                 theta(self.theta(k)) + by_theta[k] * if log { params.theta[k] } else { 1.0 }
             }
-            PackedCoord::Omega(i, j) if group.contains(&i) => {
-                // `dL = L·Φ(L⁻¹ dS L⁻ᵀ)`, `Φ` the lower triangle with half the diagonal.
-                let mut dw = DMatrix::zeros(chol.nrows(), chol.ncols());
-                dw[(i, j)] = if i == j { chol[(i, i)] } else { 1.0 };
-                let dw = &dw * chol.transpose();
-                let dw = DMatrix::from_fn(n, n, |a, b| {
-                    dw[(group[a], group[b])] + dw[(group[b], group[a])]
-                });
-                let mut s = &back * dw * back.transpose();
-                s.fill_upper_triangle(0.0, 1);
-                (0..n).for_each(|a| s[(a, a)] *= 0.5);
-                let dl = &c.l * s;
-                let mut sum = by_m.dot(&(&c.inverse * &dl));
-                for o in 0..c.axes.len() {
-                    let (at, l) = (axis_offset(o), c.l[(o, o)]);
-                    for end in 0..2 {
-                        sum -= by_axis[at + end] * own[at + end] * dl[(o, o)] / l;
-                    }
-                    for j in 0..o {
-                        let d = dl[(o, j)] - own[at + 2 + j] * dl[(o, o)];
-                        sum += by_axis[at + 2 + j] * d / l;
-                    }
-                }
-                sum
+            PackedCoord::Omega(i, j) => element(&params.omega, i, j, &[0]),
+            PackedCoord::Kappa(i, j) => {
+                let iov = params.omega_iov.as_ref().expect("a κ coordinate has its Ω");
+                element(iov, i, j, &occasions)
             }
             x => read(x),
         };
         coords(params).into_iter().map(one).collect()
+    }
+}
+
+impl Coordinates {
+    /// How many stretches each score's quantity has.
+    pub fn stretches(&self) -> Vec<usize> {
+        self.axes.iter().map(Vec::len).collect()
+    }
+
+    /// The stretch of each score that holds the middle of its line.
+    pub fn middle(&self) -> Vec<usize> {
+        let at = |a: &Vec<Stretch>| a.iter().position(|s| s.hi > 0.0).unwrap_or(0);
+        self.axes.iter().map(at).collect()
     }
 }
 

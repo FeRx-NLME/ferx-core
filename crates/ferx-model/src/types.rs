@@ -6559,9 +6559,6 @@ impl CompiledModel {
         if let Some(Ok(scores)) = self.normal_scores.as_mut() {
             scores.model.sync_ode_solver_opts(opts);
         }
-        if let Some(Some(Ok(classes))) = self.jumps.as_mut().map(|j| &mut j.classes) {
-            classes.twin.sync_ode_solver_opts(opts);
-        }
     }
 
     /// Returns true when the model has a `[diffusion]` block (SDE / EKF path).

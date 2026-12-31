@@ -573,6 +573,26 @@ The uncensored control isolates the censoring: it removes the ω² bias and the 
 
 Not yet measured: `iiv_on_ruv` with additive error (its censored cross terms mix observed and expected curvature the same way), and `focei` with `n_agq > 1`. SAEM's estimates are not affected. Under `saem_ofv = focei` its reported OFV is the FOCEI-M3 marginal and carries the same deficit, and the warning fires with an OFV-only message; the default `saem_ofv` (NONMEM's SAEM objective), `agq` and `imp` are not affected, unless their read-out fails and the fit falls back to the FOCE/Laplace OFV, which it reports in a separate warning. Under multiple endpoints the warning fires when any endpoint's variance depends on the prediction.
 
+## Where the Likelihood Jumps {#where-the-likelihood-jumps}
+
+A lag time with a random effect on a dose into the observed compartment, or an `if`, `floor`, `ceil`, `round` or `mod` on a random effect, makes a subject's likelihood jump: the prediction changes at once when the lag passes a record or the condition turns. FOCEI and Laplace put one normal curve on each subject, and across a jump that is wrong twice. The curve counts likelihood on the far side that is not there, and the objective itself steps as a parameter moves a jump across an estimate, so the optimizer stops early (Noack, Mogensen and Ivaturi, PAGE 2023, report the failure for lag times).
+
+ferx then splits the integral. The jumps cut the line of the quantity compared (the lag, or what the condition tests) into intervals. Each interval has its own estimate of the random effects and its own FOCEI, Laplace or quadrature term, and the subject's objective is
+
+$$-2\log L_i = -2 \log \sum_k e^{-F_k}.$$
+
+Inside an interval the effect is read through a standard normal, by $\Phi(z) = \Phi(A) + (\Phi(B)-\Phi(A))\,\Phi(x)$, so there is no edge left, and the interval's probability $\Phi(B)-\Phi(A)$ is part of $F_k$. This is the change of variable of preintegration (Griewank, Kuo, Leövey and Sloan 2018) and of Genz (1992) for normal probabilities. The combination with FOCEI and Laplace is our own. The objective is smooth in the parameters, and its gradient is exact.
+
+It applies to `method = focei`, `laplace` and its quadrature (`n_agq`), without a setting, and only to subjects whose likelihood can jump. The objective is not comparable with that of a program that puts one curve across the jumps.
+
+**What is reported.** EBEs, and with them η-shrinkage, are those of the interval with the lowest $F_k$; CWRES are linearised inside it; a subject's OFV contribution is the whole sum. The covariance step differences the exact gradient.
+
+**A lag before absorption does not count.** A dose into a depot only bends the prediction when it arrives. On the warfarin example with such a lag the intervals changed nothing in the estimates and cost about ten times as much, so these fits run as before.
+
+**Several quantities.** Two lags, or a lag and a condition, are taken together: every choice of intervals is summed. A lag with a κ has a quantity per occasion, and the choices multiply; there the sum is taken one occasion at a time from the subject's lowest choice, which is exact where the occasions do not interact.
+
+**What is not split.** The fit runs as before, with the warning `W_JUMP_NOT_SPLIT` and the reason, when a jump moves with several random effects other than through one weighted sum of them (`CL * 2 > V` is one, on the log scale), when there are more than 1,000 jumps, and beside a `[mixture]`, nested levels, FREM, `[diffusion]`, a weighted κ, or a `density` on a random effect. A condition on a model state is not seen, nor is one in a model with a `[covariate_nn]`. A parameter that moves a jump and has no random effect on it makes the likelihood a step function of that parameter: `W_JUMP_IN_THETA` names it.
+
 ## Optimizer Options
 
 The outer optimizer is configured independently of the estimation method. See **[Outer Optimizers](optimizers.qmd)** for a full description of all available algorithms (SLSQP, BOBYQA, trust-region, BFGS, L-BFGS, MMA) and guidance on when to use each.
