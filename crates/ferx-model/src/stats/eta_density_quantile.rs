@@ -70,8 +70,9 @@ fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -> T {
     let below = p.br_cmp(B::Lt, q);
     // An odd function of the score, from the smaller tail.
     let odd = |half: &dyn Fn(T) -> T| if below { -half(p) } else { half(q) };
-    // `ln q`, exact where `q → 1`.
+    // `ln q`, exact where `q → 1`, and `ln p`, exact where `p → 1`.
     let ln_q = || if below { kinds::ln1p_g(-p) } else { q.ln() };
+    let ln_p = || if below { p.ln() } else { kinds::ln1p_g(-q) };
     match kind {
         K::Normal => odd(&|m| -w.sqrt() * m.jet_unary(JetFn::NormInvCdf)),
         K::Laplace => odd(&|m| -(w * c(0.5)).sqrt() * (two * m).ln()),
@@ -86,6 +87,18 @@ fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -> T {
         K::GeneralizedPareto => {
             let xi = (c(1.0) - c(1.0) / w) * c(0.5);
             (c(1.0) - xi) * kinds::expm1_over(-ln_q(), xi)
+        }
+        K::Logistic => {
+            let sc = (c(3.0) * w).sqrt() * c(1.0 / std::f64::consts::PI);
+            odd(&|m| sc * (kinds::ln1p_g(-m) - m.ln()))
+        }
+        K::Gumbel => {
+            let beta = (c(6.0) * w).sqrt() * c(1.0 / std::f64::consts::PI);
+            -beta * ((-ln_p()).ln() + c(kinds::EULER_GAMMA))
+        }
+        K::GeneralizedExtremeValue => {
+            let (vr, m1) = kinds::gev_moments(s[0]);
+            (w / vr).sqrt() * (kinds::expm1_over(-(-ln_p()).ln(), s[0]) - m1)
         }
         _ => {
             let mut at = vec![c(kind as u8 as f64), p, q, w];

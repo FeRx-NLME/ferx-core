@@ -8,9 +8,10 @@
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::sir::SirResult;
 use crate::types::{
-    CompiledModel, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters, SaemKernel, SaemOfv,
-    ViFinalOfv,
+    CompiledModel, CovarianceMethod, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters,
+    SaemKernel, SaemOfv, ViFinalOfv,
 };
+use ferx_model::internal::*;
 use ferx_model::stats::normal_scores::NormalScores;
 use nalgebra::{DMatrix, DVector};
 
@@ -44,6 +45,23 @@ pub(crate) fn of_stage<'m>(
     };
     needed.then_some(())?;
     model.normal_scores.as_ref()?.as_ref().ok().map(|s| &**s)
+}
+
+/// A kink that stays on the normal score leaves the objective close to piecewise linear: its
+/// curvature sits in the kinks, which a Hessian at one point does not see. The information is
+/// still the variance of the score, so the covariance step of such a stage is the score cross
+/// product (`covariance_method = s`), and SIR's proposal with it. Returns the note to report.
+pub(crate) fn kink_covariance(
+    model: &CompiledModel, params: &ModelParameters, options: &mut FitOptions,
+) -> Option<String> {
+    let (kind, eta) = crate::stats::eta_density::inner_kink_kind(model, params)?;
+    options.covariance_method = CovarianceMethod::CrossProduct;
+    options.covariance_method_set = true;
+    Some(format!(
+        "standard errors use `covariance_method = s`: the `{}` density of `{eta}` has a kink, \
+         where a Hessian of the objective does not measure its curvature",
+        kind.name()
+    ))
 }
 
 /// The preceding stage's modes, on the twin's scores where this stage runs on the twin at `at`.
@@ -99,6 +117,9 @@ pub(crate) fn lift(
     let jac = scores.packed_jacobian(&result.params, like);
     let cov = |c: &Option<DMatrix<f64>>| c.as_ref().map(|c| &jac * c * jac.transpose());
     let params = scores.lift(&result.params, like);
+    for w in &mut result.warnings {
+        *w = in_model_names(scores, like.theta.len(), w);
+    }
     OuterResult {
         eta_hats,
         h_matrices,
@@ -113,6 +134,31 @@ pub(crate) fn lift(
         params,
         ..result
     }
+}
+
+/// A stage's message with the twin's own θs named as what they are in the model, which has
+/// `n_theta` of its own: `OMEGA(ETA)`, `OMEGA(ETA,class)` and `CORR(ETA_A,ETA_B)`.
+fn in_model_names(scores: &NormalScores, n_theta: usize, text: &str) -> String {
+    let own: Vec<usize> = (0..n_theta).map(|k| scores.theta(k)).collect();
+    let mut out = text.to_string();
+    for (i, name) in scores.model.theta_names.iter().enumerate() {
+        if own.contains(&i) {
+            continue;
+        }
+        let inner = |p: &str| name.strip_prefix(p).and_then(|n| n.strip_suffix(')'));
+        let said = if let Some(of) = inner("OMEGA(") {
+            match of.split_once(',') {
+                Some((eta, class)) => format!("the omega of {eta} in class {class}"),
+                None => format!("the omega of {of}"),
+            }
+        } else if let Some((a, b)) = inner("CORR(").and_then(|of| of.split_once(',')) {
+            format!("the correlation of {a} and {b}")
+        } else {
+            continue;
+        };
+        out = out.replace(name.as_str(), &said);
+    }
+    out
 }
 
 /// An IMP trace's rows as the model's. The standard-error row keeps the model's θs' entries.

@@ -97,3 +97,74 @@ fn a_bounded_effect_runs_under_vi() {
         }
     }
 }
+
+fn warfarin(
+    src: &str, file: &str, iov: Option<&str>,
+) -> (ferx_core::types::CompiledModel, ferx_core::types::Population) {
+    let parsed = parse_full_model(src).expect("parses");
+    let (pop, _) =
+        read_population_for(&parsed.model, &parsed.covariate_decls, file, None, iov, None, &[])
+            .expect("reads");
+    (parsed.model, pop)
+}
+
+fn short(method: EstimationMethod) -> FitOptions {
+    FitOptions {
+        method,
+        methods: vec![method],
+        interaction: true,
+        verbose: false,
+        ..FitOptions::default()
+    }
+}
+
+/// A kink stays in the objective on the normal score, so its covariance is the score cross
+/// product; an edge does not, and keeps the default.
+#[test]
+fn a_kinked_density_takes_its_covariance_from_the_scores() {
+    for (kind, scores) in [("laplace", true), ("uniform", false)] {
+        let (model, pop) = warfarin(&MODEL.replace("KIND", kind), "data/warfarin.csv", None);
+        let options = FitOptions { run_covariance_step: true, ..short(EstimationMethod::FoceI) };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &options).expect(kind);
+        let said = r.warnings.iter().any(|w| w.contains("`covariance_method = s`"));
+        let used = r.covariance_method == Some(ferx_core::types::CovarianceMethod::CrossProduct);
+        assert_eq!((said, used), (scores, scores), "{kind}: {:?}", r.warnings);
+    }
+}
+
+/// Occasion effects with an edge, flat (`iov_column`) and on two nested levels: fitted on the
+/// scores, reported on the effect's scale, and simulated from there.
+#[test]
+fn occasion_effects_with_an_edge_fit_and_simulate() {
+    let flat = MODEL
+        .replace("KIND", "gamma")
+        .replace("  sigma PROP", "  kappa K_CL ~ 0.04 density uniform\n  sigma PROP");
+    let flat = flat.replace("CL = TVCL * exp(ETA_CL)", "CL = TVCL * ETA_CL * exp(K_CL)")
+        + "[fit_options]\n  iov_column = OCC\n";
+    let nested = flat.replace("[fit_options]\n  iov_column = OCC\n", "").replace(
+        "  kappa K_CL ~ 0.04 density uniform\n",
+        "  level PER by OCC in ID\n  level DAY by OCC in PER\n  \
+             kappa K_CL ~ 0.04 density uniform at DAY\n",
+    );
+    for (label, src, iov) in [("flat", flat, Some("OCC")), ("nested", nested, None)] {
+        let (model, pop) = warfarin(&src, "data/warfarin_iov.csv", iov);
+        let options = FitOptions {
+            iov_column: iov.map(str::to_string),
+            run_covariance_step: false,
+            ..short(EstimationMethod::FoceI)
+        };
+        let r = ferx_core::fit(&model, &pop, &model.default_params, &options)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let half = (r.omega_iov.as_ref().expect("an IOV Ω")[(0, 0)] * 3.0).sqrt();
+        for k in r.ebe_kappas.iter().flatten() {
+            assert!(k[0].abs() <= half * (1.0 + 1e-9), "{label}: {} beyond {half}", k[0]);
+        }
+        let mut at = model.default_params.clone();
+        at.theta.clone_from(&r.theta);
+        let sim = ferx_core::simulate_with_seed(&model, &pop, &at, 1, 1).expect(label);
+        assert!(
+            !sim.is_empty() && sim.iter().all(|s| s.outcome.continuous_value().is_finite()),
+            "{label}"
+        );
+    }
+}
