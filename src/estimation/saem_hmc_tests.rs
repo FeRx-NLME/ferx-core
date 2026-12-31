@@ -5,7 +5,7 @@ use super::{
     likeliest_class, possible, restart, second_try, tolerance, transition, tried_again, Chain,
     Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
-use crate::estimation::inner_optimizer::find_ebe;
+use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
 use crate::estimation::saem::{mh_steps, MhScratch};
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
@@ -350,6 +350,38 @@ fn an_unsettled_step_is_not_a_mode() {
             assert!((got - want).abs() < 1e-2, "from {warm:?}: {got}, the mode {want}");
         }
     }
+}
+
+/// A search that stops short of its own tolerance has not found the mode: its end is followed
+/// until it settles, or is no posterior. The premise, that a search of so few iterations ends
+/// away from the mode uncertified, is checked on the search itself.
+#[test]
+fn a_search_that_stops_short_is_not_a_mode() {
+    let options = |inner_maxiter| FitOptions {
+        method: EstimationMethod::Saem,
+        inner_maxiter,
+        ..FitOptions::default()
+    };
+    let mut short = 0;
+    for (text, s) in [(MODEL, subject()), (IOV_MODEL, iov_subject())] {
+        let model = parse_model_string(text).expect("parses");
+        let p = &model.default_params;
+        let mode = Posterior::at(&model, &s, p, None, None, &options(200)).expect("served").mode;
+        let off = |z: &[f64]| z.iter().zip(&mode).map(|(a, b)| (a - b).abs()).sum::<f64>();
+        for iterations in 1..=3 {
+            let o = options(iterations);
+            let ebe = find_ebe_for_stage(&model, &s, p, iterations, o.inner_tol, None, None, 0, &o);
+            let end: Vec<f64> =
+                ebe.eta.iter().chain(ebe.kappas.iter().flat_map(|k| k.iter())).copied().collect();
+            println!("{iterations}: converged {}, {} from the mode", ebe.converged, off(&end));
+            short += usize::from(!ebe.converged && off(&end) > 0.05);
+            let o = FitOptions { inner_restarts: 0, ..o };
+            if let Some(at) = Posterior::at(&model, &s, p, None, None, &o) {
+                assert!(off(&at.mode) < 1e-2, "{:?} for the mode {mode:?}", at.mode);
+            }
+        }
+    }
+    assert!(short > 0, "no search stopped short: the test sees nothing");
 }
 
 /// Gauss-Newton can step over the edge of a density that vanishes there and settle outside, on the

@@ -89,15 +89,17 @@ impl Posterior {
         let curvature = |z: &[f64]| Self::curvature(model, subject, params, z);
         let target = Target::at(model, subject, params, schedule, false);
         let inside = |z: &[f64]| target.prior(z).0.is_finite();
-        let followed = warm.and_then(|warm| {
+        // Gauss–Newton's end is a mode where it settles inside the support: it can step over the
+        // edge of a density and settle there.
+        let follow = |from: &[f64]| {
             let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
-            let prior = prior_precision(model, params, subject, warm.len());
-            gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)
-        });
-        let (mode, h) = match followed {
-            // Gauss–Newton can step over the edge of a density's support and settle there.
-            Some((mode, h, true)) if inside(&mode) => (mode, h),
-            _ => {
+            let prior = prior_precision(model, params, subject, from.len());
+            gn_map_refine(&gradient, &curvature, from, &prior, IMH_GN_MAX_STEPS)
+        };
+        let settled = |end: &(Vec<f64>, DMatrix<f64>, bool)| end.2 && inside(&end.0);
+        let (mode, h, _) = match warm.and_then(follow).filter(settled) {
+            Some(found) => found,
+            None => {
                 let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
                 #[rustfmt::skip]
                 let ebe = match warm {
@@ -113,13 +115,21 @@ impl Posterior {
                     ),
                 };
                 let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
-                let mode: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
-                let mode = levels::compact(model, subject, mode);
-                if ebe.hard_reject || !inside(&mode) {
+                let found: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
+                let found = levels::compact(model, subject, found);
+                if ebe.hard_reject || !inside(&found) {
                     return None;
                 }
-                let h = curvature(&mode)?;
-                (mode, h)
+                // A search that stopped short of its own tolerance has not found the mode, unless
+                // the support holds it back: Gauss–Newton then leaves the support from its end.
+                let followed = if ebe.converged { None } else { Some(follow(&found)?) };
+                match followed {
+                    Some(end) if inside(&end.0) => Some(end).filter(settled)?,
+                    _ => {
+                        let h = curvature(&found)?;
+                        (found, h, true)
+                    }
+                }
             }
         };
         let l = h.cholesky()?.inverse().cholesky()?.l();
