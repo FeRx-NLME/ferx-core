@@ -9,6 +9,7 @@ use crate::estimation::agq::SubjectScoreContext;
 use crate::estimation::inner_optimizer::{
     analytic_eta_nll_gradient, analytic_eta_nll_gradient_iov, EbeResult,
 };
+use crate::estimation::jump_theta::Line;
 use crate::estimation::mixture::{class_params, class_term, quadrature, DeclinedTerm, Quadrature};
 use crate::estimation::outer_optimizer::{joint_warm_start, subject_reconverged_fd_gradient};
 use crate::estimation::parameterization::{
@@ -44,6 +45,8 @@ pub(crate) struct Split {
     /// Whether some subject's likelihood is summed over intervals.
     pub(crate) splits: bool,
     pub(crate) warnings: Vec<String>,
+    /// The intervals of a θ that moves a jump without a random effect.
+    pub(crate) line: Option<Line>,
 }
 
 /// The classes a stage of these options sums over for `population`, or why it has none.
@@ -94,8 +97,12 @@ pub(crate) fn of_stage(
     model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
 ) -> Split {
     let mut out = Split::default();
+    out.warnings.extend(across_warning(model, population, options.method));
     if matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
-        out.warnings.extend(step_warning(model, population, params));
+        out.line = Line::of(model, population, params);
+        if out.line.is_none() {
+            out.warnings.extend(step_warning(model, population, params));
+        }
     }
     let twin = match classes(model, population, options) {
         None => return out,
@@ -171,6 +178,44 @@ pub(crate) fn step_warning(
     })
 }
 
+/// The warning of a stage by another method that takes one normal approximation of a subject
+/// where its likelihood jumps in a random effect. An oral lag only bends it, and gives none.
+fn across_warning(
+    model: &CompiledModel, population: &Population, method: EstimationMethod,
+) -> Option<String> {
+    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, Vi};
+    matches!(method, Foce | FoceGn | FoceGnHybrid | Vi).then_some(())?;
+    let switches = model.jumps.as_ref().map(|j| &j.switches);
+    let why = model.unread_jumps().or(switches.and_then(|s| s.unsettled));
+    let moved = if let Some(why) = why {
+        format!("may jump in any of its random effects ({why})")
+    } else {
+        let switches = switches?;
+        let mut names: Vec<&str> = Vec::new();
+        for s in &population.subjects {
+            for (k, _) in switches.axes(model, s).iter().enumerate().filter(|a| *a.1) {
+                let name = match k.checked_sub(model.n_eta) {
+                    None => &model.eta_names[k],
+                    Some(k) => &model.kappa_names[k % model.n_kappa],
+                };
+                if !names.contains(&&name[..]) {
+                    names.push(name);
+                }
+            }
+        }
+        (!names.is_empty()).then_some(())?;
+        format!("jumps in {}", names.join(", "))
+    };
+    Some(format!(
+        "W_JUMP_NOT_SPLIT: the likelihood {moved}: a lag time on a dose, or a condition or a step \
+         function, moves there. {} takes one normal approximation of each subject across the \
+         jumps, and can stop far from the best fit. Use `method = focei` or `method = laplace`, \
+         which sum over the intervals between the jumps, or `method = saem` with \
+         `saem_kernel = hmc`, scored by `method = imp`.",
+        method.label()
+    ))
+}
+
 /// The warning of a FOCEI or Laplace stage that leaves a jump in the likelihood.
 pub(crate) fn left_warning(why: &str) -> String {
     format!(
@@ -243,8 +288,10 @@ impl<'a> Stage<'a> {
     /// contributions add. `r` is the lowest class of a coordinate search from cold, and stays
     /// that of `warm`, so that a run minimises one function.
     ///
-    /// The first class is searched from cold, with its several starts; one without a mode of
-    /// its own starts at that of the lowest class so far, which has the same data to fit.
+    /// From cold every class is searched with the inner search's own several starts (its Sobol
+    /// screen and its scan of the axes): a likelihood can dip twice inside one interval, in the
+    /// thin layer after an arrival. Between two points of a run a class starts at its last mode,
+    /// and one that is new at that of the lowest class so far.
     fn solve(&self, i: usize, warm: Option<&[f64]>, quad: Option<&Quadrature<'_>>) -> Solved {
         let Twin { model, population, options, jumps, subjects } = self.twin;
         let own = &population.subjects[i];
@@ -267,15 +314,16 @@ impl<'a> Stage<'a> {
             None => ((nodes, anchor, policy, schedules), i),
             Some(_) => ((nodes, anchor, policy, &none[..]), 0),
         });
-        // A class from the mode it had, or else from `near`, the lowest so far. Where modes are
-        // handed on, one that cannot count at these parameters is not searched ([`NOTHING`]).
+        // Where modes are handed on, a class that cannot count at these parameters is not searched
+        // ([`NOTHING`]).
         let search = |at: Vec<usize>, lowest: Option<&Own>| {
             let _plans = Self::plans(&c, &at);
             let held = known.iter().find(|k| k.at.as_ref() == Some(&at)).map(|k| k.x);
-            let start = held.or(lowest.map(|l| l.x.as_slice()));
+            let near = lowest.filter(|_| !known.is_empty()).map(|l| l.x.as_slice());
+            let start = held.or(near);
             let class = jumps.class(&c, at);
             let p = jumps.in_class(&self.lowered, &c, &class);
-            if let (Some(l), Some(x), false) = (lowest, start, known.is_empty()) {
+            if let (Some(l), Some(x)) = (lowest, start) {
                 let least = least(&jumps.twin, subject, &p, x);
                 if least.is_some_and(|f| f - class.ln_p - l.f > NOTHING) {
                     return Own { f: f64::MAX, class, x: DVector::from_column_slice(x), e: None };
@@ -446,8 +494,8 @@ const NOTHING: f64 = 20.0;
 /// `½ log|ΩH| ≥ 0`. `None` without a gradient.
 fn least(m: &CompiledModel, s: &Subject, p: &ModelParameters, x: &[f64]) -> Option<f64> {
     let (theta, omega, sigma) = (&p.theta, &p.omega, &p.sigma.values);
-    // The bound's prediction reads the declared correlations of `block_sigma`.
-    p.residual_correlations.is_empty().then_some(())?;
+    // The value below reads the declared correlations of `block_sigma`, not those of `p`.
+    (!m.residual_is_dense()).then_some(())?;
     let through = |o: &OmegaMatrix, g: &[f64]| {
         let g = DVector::from_column_slice(g);
         g.dot(&(&o.matrix * &g))

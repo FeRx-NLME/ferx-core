@@ -573,3 +573,26 @@ fn the_objective_does_not_depend_on_the_modes_it_starts_from() {
         }
     }
 }
+
+/// The methods that never split say so where the likelihood jumps: a lag before a bolus and a
+/// condition, and not a lag before absorption, which only bends it.
+#[test]
+fn a_method_that_does_not_split_names_the_effects() {
+    let pop = population();
+    let oral = "pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=ALAG)";
+    let oral = model("  KA = 1.2\n  ALAG = TVX * exp(ETA)", oral, "");
+    let smooth = model("", "pk one_cpt_iv(cl=CL, v=V)", "[scaling]\n  obs_scale = exp(ETA)");
+    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, Vi};
+    for method in [Foce, FoceGn, FoceGnHybrid, Vi] {
+        let of = |m: &CompiledModel| of_stage(m, &pop, &m.default_params, &options(method));
+        for m in [lagged(), conditional()] {
+            let split = of(&m);
+            assert!(!split.splits && split.params.is_none(), "{method:?} changed the stage");
+            assert_eq!(split.warnings.len(), 1, "{method:?}: {:?}", split.warnings);
+            assert!(split.warnings[0].contains("jumps in ETA:"), "{:?}", split.warnings);
+        }
+        for m in [&oral, &smooth] {
+            assert!(of(m).warnings.is_empty(), "{method:?}: {:?}", of(m).warnings);
+        }
+    }
+}

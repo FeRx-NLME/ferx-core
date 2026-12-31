@@ -49,7 +49,7 @@ const LOOK: f64 = 7.0;
 
 /// The places of one compared quantity past which a likelihood is not split: each is a mode
 /// search per evaluation.
-const MAX_PLACES: usize = 1000;
+pub const MAX_PLACES: usize = 1000;
 
 /// `ln Φ(z)`.
 fn ln_phi<T: PkNum>(z: T) -> T {
@@ -281,7 +281,7 @@ fn with_effects(e: &E, read: &dyn Fn(usize) -> E) -> E {
 /// from 1.
 const OCCASION: &str = "__ferx_occasion";
 
-/// The twin a parse is asked for ([`to_scores`]).
+/// The twin a parse is asked for (`to_scores`).
 #[derive(Debug, Clone, Default)]
 pub struct JumpTwin {
     /// The random effects that move a jump, the κs after the etas.
@@ -403,7 +403,7 @@ pub struct Switches {
     /// The slots of the lag times.
     lags: Vec<usize>,
     /// A switch whose places the walk cannot give.
-    pub(crate) unsettled: Option<&'static str>,
+    pub unsettled: Option<&'static str>,
 }
 
 /// The random effects and θs that a value depends on, whatever branches are taken.
@@ -802,6 +802,61 @@ impl Switches {
         }
         out.sort_unstable();
         out.dedup();
+        out
+    }
+
+    /// The places of θ `j` within its bounds where a jump of `subject`'s likelihood that no
+    /// random effect moves happens, each by its two sides.
+    pub fn theta_places(
+        &self, model: &CompiledModel, subject: &Subject, params: &ModelParameters, j: usize,
+    ) -> Vec<(f64, f64)> {
+        let looks = self.looks(model, subject);
+        let slots = looks.iter().flat_map(|l| &l.slots);
+        let own: Vec<bool> = slots
+            .map(|&s| self.reads[s].effects.is_empty() && self.reads[s].thetas.contains(&j))
+            .collect();
+        let n_kappa = self.program.n_eta_axis() - self.n_eta;
+        let eta = vec![0.0; self.n_eta + n_kappa * kappa_group_count(model, subject)];
+        let log = params.theta_lower[j] > 0.0;
+        let to = |s: f64| if log { s.pexp() } else { s };
+        let theta = |s: f64| {
+            let mut theta = params.theta.clone();
+            theta[j] = to(s);
+            theta
+        };
+        let at = |s: f64| {
+            let all = self.outcomes(&looks, subject, &theta(s), &eta, &eta);
+            all.iter().zip(&own).map(|(v, own)| if *own { *v } else { 0 }).collect::<Vec<_>>()
+        };
+        let beyond = |change: (usize, i64, i64), s: f64| {
+            self.beyond(&looks, subject, change, &theta(s), &eta)
+        };
+        let ends = [params.theta_lower[j], params.theta_upper[j]];
+        let [lo, hi] = ends.map(|v| if log { v.pln() } else { v });
+        let grid = (0..=32).map(|i| lo + (hi - lo) * f64::from(i) / 32.0);
+        let seen: Vec<(f64, Vec<i64>)> = grid.map(|s| (s, at(s))).collect();
+        let mut places = Vec::new();
+        for w in seen.windows(2) {
+            let (a, b) = ((w[0].0, &w[0].1[..]), (w[1].0, &w[1].1[..]));
+            split(&at, &beyond, f64::EPSILON * (hi - lo), a, b, &mut places);
+        }
+        places.iter().map(|p| (to(p.a), to(p.b))).collect()
+    }
+
+    /// Per entry of the stacked effects `[η, κ₁..κ_K]`, whether a switch or an arrival of
+    /// `subject` reads it. It says nothing of what the walk did not settle.
+    pub fn axes(&self, model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+        let n_kappa = self.program.n_eta_axis() - self.n_eta;
+        let mut out = vec![false; self.n_eta + n_kappa * kappa_group_count(model, subject)];
+        for look in self.looks(model, subject) {
+            for &k in look.slots.iter().flat_map(|&s| &self.reads[s].effects) {
+                match look.occasion {
+                    _ if k < self.n_eta => out[k] = true,
+                    Some(g) => out[k + g * n_kappa] = true,
+                    None => {}
+                }
+            }
+        }
         out
     }
 
@@ -1443,7 +1498,7 @@ impl JumpClasses {
         };
         let n = c.axes.len();
         // The additive sequence of the root of `x^{n+1} = x + 1`.
-        let root = (0..64).fold(2.0_f64, |x, _| (1.0 + x).powf(1.0 / (n as f64 + 1.0)));
+        let root = (0..64).fold(2.0_f64, |x, _| (1.0 + x).ppowf(1.0 / (n as f64 + 1.0)));
         let step: Vec<f64> = (0..n).map(|j| root.powi(-(j as i32) - 1)).collect();
         let whole = |o: usize| c.l.row(o).norm();
         let middle = |o: usize, a: &Stretch| match (a.lo.is_finite(), a.hi.is_finite()) {

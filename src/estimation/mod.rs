@@ -24,6 +24,7 @@ pub mod importance_sampling;
 pub(crate) mod inner_metric;
 pub mod inner_optimizer;
 pub(crate) mod jump_classes;
+pub(crate) mod jump_theta;
 pub(crate) mod mu_shift;
 pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;

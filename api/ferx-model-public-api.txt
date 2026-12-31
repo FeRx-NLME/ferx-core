@@ -2583,6 +2583,7 @@ pub fn ferx_model::types::CompiledModel::tte_cmts(&self) -> alloc::vec::Vec<usiz
 pub fn ferx_model::types::CompiledModel::uses_closed_form_ltbs_inner(&self) -> bool
 impl ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::jump_axes(&self, subject: &ferx_model::types::Subject) -> alloc::vec::Vec<bool>
+pub fn ferx_model::types::CompiledModel::unread_jumps(&self) -> core::option::Option<&'static str>
 impl core::fmt::Debug for ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct ferx_model::types::CondDist

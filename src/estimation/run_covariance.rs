@@ -300,6 +300,14 @@ fn run_covariance_resolved(
     };
     let split = jump_classes::of_stage(step_model, pop_ref, step_params, options);
     let step_params = split.params.as_ref().unwrap_or(step_params);
+    // A θ that moves a jump without a random effect is held, as the fit's own step holds it.
+    let step_theta = split.line.as_ref().map(|l| l.theta());
+    let held = step_theta.map(|k| {
+        let mut p = step_params.clone();
+        p.theta_fixed[k] = true;
+        p
+    });
+    let step_params = held.as_ref().unwrap_or(step_params);
     let (eta_hats, h_matrices, kappas) =
         reported_ebe_inputs(modes, step_model, pop_ref, step_params, options);
 
@@ -359,7 +367,7 @@ fn run_covariance_resolved(
     let held_at_bound = resolved.map(|r| r.pinned);
 
     // --- Build the refreshed FitResult ------------------------------------
-    let (se_theta, se_omega, se_sigma, se_kappa) =
+    let (mut se_theta, se_omega, se_sigma, se_kappa) =
         extract_standard_errors(&covariance_matrix, &params);
     let se_residual_correlations =
         crate::api::extract_residual_correlation_se(&covariance_matrix, &params);
@@ -375,6 +383,9 @@ fn run_covariance_resolved(
         out.theta.clone_from(&params.theta);
     }
     out.covariance_matrix = covariance_matrix;
+    if let Some(se) = se_theta.as_mut().zip(step_theta).and_then(|(se, k)| se.get_mut(k)) {
+        *se = f64::NAN;
+    }
     out.se_theta = se_theta;
     out.se_omega = se_omega;
     out.se_sigma = se_sigma;
