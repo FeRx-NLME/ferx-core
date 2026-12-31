@@ -6,7 +6,9 @@ use super::model_parser::{
     analytic_readout_state_names, every_block_body, strip_newlines_in_groups, tokenize,
     ExtractedBlocks, Token, OUTSIDE_READER_BLOCKS,
 };
-use crate::types::{CompiledModel, DoseAttr, RateMode, Subject, PK_IDX_LAGTIME};
+use crate::types::{
+    CompiledModel, DoseAttr, DoseEvent, PkModel, RateMode, Subject, PK_IDX_LAGTIME,
+};
 use std::collections::{HashMap, HashSet};
 
 /// The model's part of [`CompiledModel::jump_axes`]: one flag per η, then one per κ.
@@ -16,6 +18,22 @@ pub struct JumpSources {
     lags: Vec<bool>,
     /// Whether a block reads `TAD` or `TAFD`, which a lagged arrival restarts.
     clock: bool,
+    /// For [`CompiledModel::not_smooth`], which claims a jump only where it was traced: the
+    /// effects that were followed to a condition, and per lag time its name, its compartment
+    /// and the effects followed to it.
+    traced_conditions: Vec<bool>,
+    traced_lags: Vec<(String, usize, Vec<bool>)>,
+}
+
+/// Why a likelihood is not smooth in a random effect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotSmooth {
+    /// It jumps; otherwise its slope does.
+    pub jumps: bool,
+    /// The random effects that move the place.
+    pub effects: Vec<String>,
+    /// The lag time they are on; `None` for a condition or a rounding.
+    pub lag: Option<String>,
 }
 
 /// Where the likelihood can jump in the operand that follows. `min`, `max` and `abs` only bend.
@@ -75,6 +93,8 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     // Per assigned name, what its lines read; and what the steps read.
     let mut reads: HashMap<String, HashSet<String>> = HashMap::new();
     let mut switches = HashSet::new();
+    // Per statement, for what is claimed rather than feared.
+    let mut compared: Vec<HashSet<String>> = Vec::new();
     let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
@@ -97,7 +117,13 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         for statement in
             tokens.split(|t| matches!(t, Token::Newline | Token::LBrace | Token::RBrace))
         {
-            switch_names(statement, &mut switches)?;
+            let mut own = HashSet::new();
+            switch_names(statement, &mut own)?;
+            switches.extend(own.iter().cloned());
+            // In a right-hand side the clock passes the place: the state only bends.
+            if !(ty == "odes" && (own.contains("TIME") || own.contains("T"))) {
+                compared.push(own);
+            }
             if let Some(at) = statement.iter().position(|t| *t == Token::Eq) {
                 let value: Vec<String> = read_names(&statement[at + 1..]).collect();
                 for name in read_names(&statement[..at]) {
@@ -126,11 +152,11 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
         // The time since a dose moves with its lag.
         .filter(|n| n != "TAD" && n != "TAFD")
         .collect();
-    // The effects a set of names depends on: all of them once one is a state or unknown.
-    let effects_of = |from: &HashSet<String>| -> Vec<bool> {
+    // The effects a set of names is followed to, and whether every name was: a state is not.
+    let traced = |from: &HashSet<String>| -> (Vec<bool>, bool) {
         let mut out = vec![false; effects.len()];
         let mut todo: Vec<&String> = from.iter().collect();
-        let mut seen = HashSet::new();
+        let (mut seen, mut whole) = (HashSet::new(), true);
         while let Some(name) = todo.pop() {
             if !seen.insert(name) {
                 continue;
@@ -140,17 +166,41 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             } else if let Some(read) = reads.get(name).filter(|_| !states.contains(name)) {
                 todo.extend(read);
             } else if !data.contains(name) {
-                return vec![true; effects.len()];
+                whole = false;
             }
         }
-        out
+        (out, whole)
+    };
+    // All of them once one is a state or unknown.
+    let effects_of = |from: &HashSet<String>| match traced(from) {
+        (out, true) => out,
+        _ => vec![true; effects.len()],
     };
     let lags = model.indiv_param_names.iter().enumerate().filter(|(i, p)| {
         matches!(DoseAttr::from_indexed_name(p), Some((DoseAttr::Lag, _)))
             || model.pk_indices.get(*i) == Some(&PK_IDX_LAGTIME)
     });
-    let lags = lags.map(|(_, p)| p.to_ascii_uppercase()).collect();
-    Some(JumpSources { conditions: effects_of(&switches), lags: effects_of(&lags), clock })
+    let lags: Vec<&String> = lags.map(|(_, p)| p).collect();
+    let traced_lag = |p: &&String| {
+        let cmt = DoseAttr::from_indexed_name(p).map_or(1, |(_, cmt)| cmt);
+        (p.to_string(), cmt, traced(&HashSet::from([p.to_ascii_uppercase()])).0)
+    };
+    let traced_lags = lags.iter().map(traced_lag).collect();
+    let lags = lags.iter().map(|p| p.to_ascii_uppercase()).collect();
+    Some(JumpSources {
+        conditions: effects_of(&switches),
+        lags: effects_of(&lags),
+        clock,
+        // A statement that compares a state as well bends in `[odes]`, and is left out.
+        traced_conditions: compared.iter().map(&traced).filter(|t| t.1).fold(
+            vec![false; effects.len()],
+            |mut all, (own, _)| {
+                all.iter_mut().zip(own).for_each(|(a, o)| *a |= o);
+                all
+            },
+        ),
+        traced_lags,
+    })
 }
 
 impl CompiledModel {
@@ -175,5 +225,49 @@ impl CompiledModel {
         };
         let kappas = (0..occasions).flat_map(|_| n_eta..n_eta + n_kappa);
         (0..n_eta).chain(kappas).map(flag).collect()
+    }
+
+    /// Where the likelihood of `subjects` is known not to be smooth in a random effect: a jump
+    /// before a kink. Unlike [`Self::jump_axes`] it stays silent about what it could not follow,
+    /// such as a condition on a state.
+    pub fn not_smooth(&self, subjects: &[Subject]) -> Option<NotSmooth> {
+        let sources = self.jump_sources.as_ref()?;
+        let names = |on: &[bool]| -> Vec<String> {
+            let all = self.eta_names.iter().chain(&self.kappa_names).zip(on);
+            all.filter(|(_, on)| **on).map(|(n, _)| n.clone()).collect()
+        };
+        let lag = |jumps: bool| {
+            let mut lags = sources.traced_lags.iter().filter(|(_, _, on)| on.contains(&true));
+            let (name, _, on) = lags.find(|(_, cmt, _)| {
+                let mut doses = subjects.iter().flat_map(|s| &s.doses);
+                let own = |d: &DoseEvent| d.cmt_1based() == *cmt;
+                doses.any(|d| own(d) && (!jumps || sources.clock || self.bolus_is_read(d)))
+            })?;
+            Some(NotSmooth { jumps, effects: names(on), lag: Some(name.clone()) })
+        };
+        let switched = names(&sources.traced_conditions);
+        let switched = (!switched.is_empty()).then_some(NotSmooth {
+            jumps: true,
+            effects: switched,
+            lag: None,
+        });
+        lag(true).or(switched).or_else(|| lag(false))
+    }
+
+    /// Whether `d` is a bolus into a compartment that some observation reads: the prediction
+    /// jumps when it arrives.
+    fn bolus_is_read(&self, d: &DoseEvent) -> bool {
+        let k = d.cmt_1based() - 1;
+        let bolus = d.rate <= 0.0 && matches!(d.rate_mode, RateMode::Fixed);
+        bolus
+            && match (&self.ode_spec, &self.analytic_readout) {
+                (Some(ode), _) => ode.readout.reads_state(ode.readout_program.as_ref(), k),
+                (None, Some(r)) => r.readout.reads_state(r.program.as_ref(), k),
+                (None, None) => match self.pk_model {
+                    PkModel::OneCptIv | PkModel::TwoCptIv | PkModel::ThreeCptIv => k == 0,
+                    PkModel::OneCptOral | PkModel::TwoCptOral | PkModel::ThreeCptOral => k == 1,
+                    _ => false,
+                },
+            }
     }
 }

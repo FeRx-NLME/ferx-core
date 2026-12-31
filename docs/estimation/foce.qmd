@@ -105,6 +105,25 @@ The individual objective is minimised there, but the marginal is not smooth: its
 
 The stall escape does not run on every stall: not without an analytic inner gradient (under `gradient = fd`, or on a model outside its scope), where its gradient samples would carry the solver noise the stall stop tolerates, not on a model with no detected kink unless `inner_kick = true`, not on the multi-start's screen and twin-seed descents, and not once 25 escapes are spent. A subject the stop certifies at a raw $\lVert\nabla\rVert \ge 1$ in one of those cases, or whose escape samples were not finite, or where the escape skipped the check because the step into the stall started at a small gradient, is named in `W_EBE_NOT_STATIONARY` (#3205). An escape that finds no lower point certifies as before. The EBEs may then sit above their minima: with `gradient = fd` on the fixture of #3159, subject 17 ends 4.6e-3 from its minimum, against 4.2e-6 under the analytic gradient. At an estimating fit's end the warning follows the reported EBEs: a subject is named for a stall in the cold re-solve while its reported EBE is at that solve's mode, unless a final check gave it back the optimizer's EBE at that mode ([kink cold side](#inner-loop-kink-cold-side), #3578, #3588), and for one in the re-solve seeded at the optimizer's EBEs where that re-solve's EBE replaced the cold one; a stall in the optimizer's own EBEs is not tracked (#3560). Where the model supports an analytic inner gradient, refit without `gradient = fd` and with `inner_kick = true`; once the 25 escapes are spent, more cannot help. On a smooth model under `gradient = fd` the stall can be the gradient's noise rather than a kink: `mm_oral` under `gradient = fd` names 4 subjects.
 
+#### A likelihood that jumps {#likelihood-not-smooth}
+
+FOCE, FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI assume that a subject's likelihood is a smooth function of its random effects. It is not where a random effect moves
+
+- the lag time of a **bolus** into the observed compartment: the prediction jumps when the arrival passes a sample;
+- a **condition** or a rounding (`if`, `floor`, `ceil`, `round`) that reads the effect;
+- the lag time of an **absorbed or infused** dose: the prediction keeps its value there, but its slope jumps.
+
+`W_LIKELIHOOD_NOT_SMOOTH` names the effect and the lag time or condition. Distance of FOCEI from the best fit known, in exact −2 log L, on simulated data started at or near the true values:
+
+| Lag time with a random effect | Data sets | FOCEI above the best fit |
+|---|---|---|
+| bolus, one compartment, 32 or 40 subjects | 10 | 2 to 462 |
+| first-order absorption, `KA` 8 or 25 per hour, 60 subjects | 8 | 2 to 33 |
+
+Use `method = saem` and score the fit with [`imp`](importance-sampling.qmd), for example `method = [saem, imp]` with `imp_eval_only = true`. The standard errors that SAEM, IMP and IMPMAP report come from a FOCEI or Laplace objective, so on a likelihood that jumps they can be far off as well.
+
+The warning is silent where ferx could not follow what a condition compares.
+
 #### Where the residual variance is taken {#inner-loop-residual-variance}
 
 Under **FOCEI** (and Laplace/AGQ) $V_{ij} = V(f_{ij}(\eta_i))$, the variance at the
