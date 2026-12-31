@@ -2284,6 +2284,7 @@ pub enum ferx_model::types::RtteClock
 pub ferx_model::types::RtteClock::Forward
 pub ferx_model::types::RtteClock::Reset
 pub enum ferx_model::types::SaemKernel
+pub ferx_model::types::SaemKernel::Hmc
 pub ferx_model::types::SaemKernel::Imh
 pub ferx_model::types::SaemKernel::RandomWalk
 pub enum ferx_model::types::SaemMstepSolver

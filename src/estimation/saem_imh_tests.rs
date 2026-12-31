@@ -1297,10 +1297,10 @@ fn the_prior_ball_rejects_the_step_that_crosses_it() {
     let gradient_at = |e: &[f64]| Some(vec![e[0] - mode]);
     let curvature_at = |_: &[f64]| Some(DMatrix::from_element(1, 1, 1.0));
     let edge = GN_RUNAWAY_MAHA_PER_ETA.sqrt() - 1.0; // 9: one capped step lands at 12
-    let (eta, _) = gn_map_refine(&gradient_at, &curvature_at, &[edge], &omega, 5).unwrap();
+    let (eta, ..) = gn_map_refine(&gradient_at, &curvature_at, &[edge], &omega.inv, 5).unwrap();
     assert_eq!(eta, vec![edge], "the step out of the prior ball was taken");
 
-    let (eta, _) = gn_map_refine(&gradient_at, &curvature_at, &[0.0], &omega, 5).unwrap();
+    let (eta, ..) = gn_map_refine(&gradient_at, &curvature_at, &[0.0], &omega.inv, 5).unwrap();
     assert!(
         eta[0] > 0.0 && quad_form(&omega.inv, &eta) <= GN_RUNAWAY_MAHA_PER_ETA,
         "from inside the ball the search must step and stay inside: {eta:?}"

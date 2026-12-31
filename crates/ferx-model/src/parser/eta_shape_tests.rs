@@ -1316,6 +1316,33 @@ fn a_shaped_eta_beside_a_kappa_is_no_kappa_mu_reference() {
     }
 }
 
+/// One κ per level of a nested model (#3784): `exp(ETA_CL + K_PER + K_OCC)` keeps the BSV
+/// mu-reference, so SAEM's closed-form step moves TVCL. A shaped η in the same sum is still
+/// no reference. Dies under: only a two-term sum read.
+#[test]
+fn a_bsv_eta_followed_by_several_kappas_stays_the_reference() {
+    let model = |cl: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             omega ETA_CL ~ 0.09\n  level PER by PER in ID\n  level OCC by OCC in PER\n  \
+             kappa K_PER ~ 0.01 at PER\n  kappa K_OCC ~ 0.01 at OCC\n  sigma EPS ~ 0.01\n\n\
+             [individual_parameters]\n  CL = {cl}\n  V = TVV\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        ))
+        .unwrap()
+    };
+    for cl in [
+        "TVCL * exp(ETA_CL + K_PER + K_OCC)",
+        "TVCL * exp(K_PER + ETA_CL + K_OCC)",
+        "TVCL * exp(ETA_CL + K_PER + 0.5 * K_OCC)",
+    ] {
+        let m = model(cl);
+        assert!(m.mu_refs.contains_key("ETA_CL"), "{cl}: {:?}", m.mu_refs);
+        assert!(m.kappa_mu_refs.is_empty(), "{cl}: {:?}", m.kappa_mu_refs);
+    }
+}
+
 /// #1721 review r3, row 4: the guard above is keyed on the bare operand being a κ, not on
 /// index order, so a bare BSV η beside another BSV η stays the reference in either order, as
 /// on `main`. Dies under: the guard keyed on "the other operand reads a lower-indexed η"

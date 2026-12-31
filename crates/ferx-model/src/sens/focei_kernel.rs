@@ -356,6 +356,12 @@ impl<'a> LikCtx<'a> {
         }
     }
 
+    /// The same with every random effect's prior taken as normal, whatever its density.
+    pub fn with_normal_prior(mut self) -> Self {
+        self.densities = Default::default();
+        self
+    }
+
     /// The entries `R` couples two rows at, `None` where the subject's residual blocks are
     /// missing.
     pub(crate) fn coupled_entries(&self) -> Option<&[(usize, usize, Coupling)]> {
@@ -726,6 +732,23 @@ pub fn focei_htilde<T: PkNum>(
     Some(focei_parts(ctx, f, g, eta, p)?.2)
 }
 
+/// [`focei_htilde`] without its factorisation: the expected information of one subject over any
+/// directions `g` differentiates the predictions in, positive semidefinite (singular where a
+/// direction moves nothing). `eta` and Ω⁻¹ are as wide as `g`'s rows; a direction without a
+/// prior has zeros in Ω⁻¹.
+pub fn focei_information<T: PkNum>(
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
+) -> Option<Vec<Vec<T>>> {
+    let rr = ctx.model.residual_error_eta;
+    if ctx.dense() {
+        let r = CoupledR::new(ctx, f, eta, p, None)?;
+        let mut ht = prior_parts(ctx, eta, p).base;
+        r.curvature(&mut ht, g, rr, true);
+        return Some(ht);
+    }
+    Some(focei_row_parts(ctx, f, eta, p, None, true)?.curvature(g, rr))
+}
+
 /// `(F, ∇_η l, H̃)`.
 fn focei_parts<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
@@ -1033,9 +1056,17 @@ impl<T: PkNum> RowParts<T> {
     }
 
     /// `(F, ∇_η l, H̃)`; `None` where `H̃` is not positive definite.
-    fn reduce(self, g: &[Vec<T>], rr: Option<usize>) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
-        let (one, nn) = (T::from_f64(1.0), self.base.len());
-        let mut ht = self.base;
+    fn reduce(mut self, g: &[Vec<T>], rr: Option<usize>) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+        let ht = self.curvature(g, rr);
+        let ld = chol(&ht).map(|l| chol_logdet(&l))?;
+        Some((self.f0 + T::from_f64(0.5) * ld, self.grad.assemble(g), ht))
+    }
+
+    /// `H̃`, from `base` (which it takes) and the rows' weights.
+    fn curvature(&mut self, g: &[Vec<T>], rr: Option<usize>) -> Vec<Vec<T>> {
+        let one = T::from_f64(1.0);
+        let mut ht = std::mem::take(&mut self.base);
+        let nn = ht.len();
         let zero = T::from_f64(0.0);
         let own = |j: usize, k: usize| {
             if Some(k) == rr && !self.gamma.is_empty() {
@@ -1067,8 +1098,7 @@ impl<T: PkNum> RowParts<T> {
                 ht[b][a] = e;
             }
         }
-        let ld = chol(&ht).map(|l| chol_logdet(&l))?;
-        Some((self.f0 + T::from_f64(0.5) * ld, self.grad.assemble(g), ht))
+        ht
     }
 }
 

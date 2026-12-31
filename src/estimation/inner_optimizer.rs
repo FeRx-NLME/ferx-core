@@ -5952,7 +5952,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     };
 
     if solve.kept() && subject.obs_times.is_empty() {
-        solve.close(extras?, vec![0.0; model.n_eta], Vec::new(), Some(0.0), theta.len());
+        solve.close(extras?, vec![0.0; model.n_eta], Vec::new(), Some(0.0), sigma, theta.len());
         return Some(Vec::new());
     }
     // No Gaussian observations ⇒ no Gaussian data term and (for an endpoint-only fit) no PK
@@ -6027,7 +6027,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         });
         if solve.kept() {
             solve.rows = sens;
-            solve.close(extras?, result?, d_theta, None, theta.len());
+            solve.close(extras?, result?, d_theta, None, sigma, theta.len());
             return Some(Vec::new());
         }
         *recycle = sens;
@@ -6120,7 +6120,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     if solve.kept() {
         solve.rows = sens;
         let value = (!m3).then(|| 0.5 * data_rows.total());
-        solve.close(extras?, grad, d_theta, value, theta.len());
+        solve.close(extras?, grad, d_theta, value, sigma, theta.len());
         return Some(Vec::new());
     }
     // Prior: ∂/∂η ½ η'Ω⁻¹η = Ω⁻¹η, plus a density group's ½∇c (#1716).
@@ -6169,9 +6169,13 @@ pub(crate) struct PassExtras {
 pub(crate) enum Keep {
     #[default]
     Nothing,
+    /// The predictions with their `∂f/∂η`, one forward direction per effect.
+    Rows,
     /// The predictions with the forward itself: one reverse gives the derivatives in every effect
     /// and every θ.
     Tape,
+    /// [`Keep::Tape`] whose reverse is left for later: the value alone.
+    Value,
 }
 
 /// A subject's predictions at one `(θ, z)`, with what takes weights on them back to both, and the
@@ -6184,11 +6188,13 @@ pub(crate) struct Solve {
     tape: Option<Box<crate::sens::ode_provider::adjoint::ObsPull>>,
     /// The non-Gaussian records' term and its gradients in the η and in θ.
     events: Option<(f64, Vec<f64>, Vec<f64>)>,
+    /// The σ of the derivatives; `None` while they are left for later.
+    pub(crate) weighed: Option<Vec<f64>>,
     /// `None` where the pass does not score the rows (censored or correlated ones).
     pub(crate) data: Option<f64>,
     pub(crate) d_z: Vec<f64>,
-    /// In raw θ, through the predictions and the events. After a move of a mu-referenced θ still
-    /// that in every other one.
+    /// In raw θ, through the predictions and the events; empty for [`Keep::Rows`]. After a move of
+    /// a mu-referenced θ still that in every other one.
     pub(crate) d_theta: Vec<f64>,
 }
 
@@ -6249,7 +6255,7 @@ impl Solve {
         let served = if subject.obs_times.is_empty() {
             rows.clear();
             true
-        } else if keep == Keep::Tape {
+        } else if matches!(keep, Keep::Tape | Keep::Value) {
             tape = adj::exact_obs_values_kept(model, subject, layout, theta, eta, &mut rows)
                 .map(Box::new);
             tape.is_some()
@@ -6261,7 +6267,7 @@ impl Solve {
             return None;
         }
         let (d_z, d_theta) = (Vec::new(), Vec::new());
-        Some(Self { keep, rows, tape, events, data: None, d_z, d_theta })
+        Some(Self { keep, rows, tape, events, weighed: None, data: None, d_z, d_theta })
     }
 
     fn kept(&self) -> bool {
@@ -6288,28 +6294,39 @@ impl Solve {
     }
 
     /// Add `Σ_j w_j ∂row_j/∂z` over the kept weights to `grad`, and give the same in θ, by one
-    /// reverse; nothing without a tape.
+    /// reverse; nothing without a tape, or while the reverse is left for later.
     fn pull(&self, weights: &[f64], grad: &mut [f64]) -> Option<Vec<f64>> {
-        self.tape.as_ref().map_or(Some(Vec::new()), |tape| tape.pull(weights, grad))
+        match &self.tape {
+            Some(tape) if self.keep != Keep::Value => tape.pull(weights, grad),
+            _ => Some(Vec::new()),
+        }
     }
 
     /// End a kept pass: the data term's value (`rows`: the Gaussian rows' share) and derivatives
     /// (`d_z`, `d_theta`: likewise) with the events' added, and the solve into `extras`.
     fn close(
         mut self, extras: &mut PassExtras, mut d_z: Vec<f64>, mut d_theta: Vec<f64>,
-        rows: Option<f64>, n_theta: usize,
+        rows: Option<f64>, sigma: &[f64], n_theta: usize,
     ) {
         self.data = rows.map(|v| v + self.events.as_ref().map_or(0.0, |e| e.0));
-        if self.rows.is_empty() {
-            // Nothing predicted, so nothing taped.
-            d_theta = vec![0.0; n_theta];
+        if self.keep != Keep::Value {
+            if self.rows.is_empty() && self.keep == Keep::Tape {
+                // Nothing predicted, so nothing taped.
+                d_theta = vec![0.0; n_theta];
+            }
+            if let Some((_, d_eta, d_th)) = &self.events {
+                d_z.iter_mut().zip(d_eta).for_each(|(a, b)| *a += b);
+                d_theta.iter_mut().zip(d_th).for_each(|(a, b)| *a += b);
+            }
+            (self.d_z, self.d_theta) = (d_z, d_theta);
+            self.weighed = Some(sigma.to_vec());
         }
-        if let Some((_, d_eta, d_th)) = &self.events {
-            d_z.iter_mut().zip(d_eta).for_each(|(a, b)| *a += b);
-            d_theta.iter_mut().zip(d_th).for_each(|(a, b)| *a += b);
-        }
-        (self.d_z, self.d_theta) = (d_z, d_theta);
         extras.solve = Some(self);
+    }
+
+    /// The value of the non-Gaussian records' term.
+    pub(crate) fn events(&self) -> Option<f64> {
+        self.events.as_ref().map(|e| e.0)
     }
 
     /// The predictions.
@@ -6631,7 +6648,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_iov_frozen(
     );
     if solve.kept() && grad.is_some() {
         solve.rows = rows;
-        solve.close(extras?, data.d_z, data.d_theta, data.value, theta.len());
+        solve.close(extras?, data.d_z, data.d_theta, data.value, sigma, theta.len());
     } else {
         *obs_grad_recycle = rows;
     }

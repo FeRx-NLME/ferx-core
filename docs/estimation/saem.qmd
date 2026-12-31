@@ -63,7 +63,7 @@ $$
 p(\eta_i | y_i, \theta, \Omega, \sigma)
 $$
 
-Three samplers are available:
+Four samplers are available:
 
 #### Metropolis-Hastings (default, `n_leapfrog = 0`)
 
@@ -138,6 +138,63 @@ CPU is the SAEM stage's user+sys, 3 seeds on an uncontended lane at `--threads 2
 Busulfan's 7 is quoted as a bracket because the count it resolves to sits between
 two measured cells (6 → 4.40 s and 8 → 4.23 s, against 7.10 s at 20) whose costs
 differ by less than the run-to-run spread.
+
+#### HMC at the posterior's own scale (`saem_kernel = hmc`) {#saem-hmc}
+
+`saem_kernel = hmc` replaces the random walk by one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
+
+- **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
+- **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
+- **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a rejected trajectory whose acceptance was below 1/6 is tried again with a fifth of the step and five times the steps, each halved further, to a sixteenth at most, until the energy stays within ln 6 along the way.
+- **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
+- **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change. This holds under every residual model. `mstep_damping` caps the step, and `mstep_solver = score_sa` moves only σ and the θ the step has no curvature for.
+
+Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
+
+##### Scope, cost and measurements {#saem-hmc-scope}
+
+**Scope.** A [`density`](../model-file/random-effect-distributions.qmd) that ends where it is positive (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`, also as the margin of a copula) keeps a trajectory from moving at its edge; the random walk then samples the whole model, and the fit says so. A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
+
+**Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
+
+Gap in −2 log L to the best value over all fits of a model (median over 20 seeds for `hmc` and 20 to 40 for `rw`, scored by adaptive quadrature or importance sampling, with a fixed assay error by an integral that is exact in the absorption rate), and the instructions of a fit, at the default 150 + 250 iterations:
+
+| model | gap `rw` | gap `hmc` | within 0.5, `rw` / `hmc` | 10⁹ instructions, `rw` / `hmc` |
+|---|---|---|---|---|
+| warfarin, closed form / ODE | 0.01 / 0.01 | 0.00 / 0.00 | 40 of 40 / 20 of 20 | 0.8 / 0.4, 1.4 / 0.6 |
+| FREM, two covariates | 0.01 | 0.00 | 20 / 20 of 20 | 2.9 / 0.8 |
+| occasion effects | 0.66 | 0.10 | 17 of 40 / 20 of 20 | 3.2 / 0.8 |
+| FREM, two covariates, occasion effects | 1.8 | 0.10 | 0 / 19 of 20 | 45.6 / 4.9 |
+| two compartments, covariates | 0.55 | 0.05 | 19 of 40 / 19 of 20 | 3.3 / 2.1 |
+| power covariate effect | 0.42 | 0.01 | 21 of 40 / 20 of 20 | 5.5 / 2.6 |
+| `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 4.8 |
+| `emax_pkpd` | 62 | 0.02 | 1 / 20 of 20 | 4.5 / 0.7 |
+| fixed assay error 0.3 % | 0.25 | 0.19 | 14 / 17 of 20 | 1.4 / 1.4 |
+| fixed assay error 0.03 % | 4.6 | 0.14 | 1 / 17 of 20 | 1.4 / 1.6 |
+| sparse, 3 η | 2.5 | 1.8 | 0 / 0 of 20 | 15.7 / 8.4 |
+| 11-state ODE, 12 η | 3.7 | 2.2 | 0 / 0 of 20 | 47.8 / 10.6 |
+| `tte_gompertz`, events alone | 0.75 | 0.27 | 7 / 16 of 20 | 0.95 / 1.3 |
+| `rtte_weibull_reset`, events alone | 0.15 | 0.02 | 20 / 20 of 20 | 7.2 / 5.6 |
+| `pktte_joint`, PK and an event | 0.21 | 0.01 | 16 / 20 of 20 | 23.1 / 4.9 |
+| `count_nb`, counts | 0.48 | 0.01 | 10 / 20 of 20 | 13.3 / 3.8 |
+
+With a 0.3 % assay error 49 of 60 fits came within 0.5. Measured before the second try took its present form, which changed the fits of neither model beyond the noise: on 100 more seeds of the two-compartment model with covariates 94 fits came within 0.5, the largest gap 1.6, and on 35 more seeds of the 11-state model the two kernels were equal in quality (difference 0.14 [−0.48, 0.81]), `hmc` at a quarter of the work.
+
+##### Longer runs with `hmc` {#saem-hmc-run-length}
+
+The defaults are 150 + 250 iterations. Median gap in −2 log L to the best fit found, by `n_exploration` + `n_convergence`, over 6 seeds each, so small differences are within the noise:
+
+| model | 150 + 250 | 150 + 1000 | 400 + 1000 | 1000 + 250 | 1000 + 1000 |
+|---|---|---|---|---|---|
+| two compartments, covariates | 0.06 | 0.007 | 0.02 | 0.05 | 0.03 |
+| occasions | 0.09 | 0.03 | 0.03 | 0.10 | 0.02 |
+| sparse | 1.39 | 0.76 | 0.29 | 0.52 | 0.28 |
+| 11-state ODE, 12 subjects, 12 effects | 1.49 | 0.75 | 1.93 | 2.34 | 2.00 |
+
+- **For a final fit, lengthen `n_convergence` first.** 150 + 1000 is better on all four models, for 2.1 to 2.6 times the work.
+- **With sparse data, lengthen `n_exploration` as well.**
+- **With few subjects and many random effects, do not.** On the 11-state model small variances shrank towards zero in fits with a long exploration phase. The likely reason is that its step is 1, so nothing is averaged there; that is inferred from the phase in which it happens, not proven.
+- **`saem_step_exponent = 1`** (equal weights) came closer to the best on three simple covariate models at 2000 + 1000 iterations (mean gap 0.001 to 0.009 against 0.004 to 0.031, 8 seeds), but was worse than the default 0.6 on three of the four models above at 1000 + 1000.
 
 #### HMC (Hamiltonian Monte Carlo, `n_leapfrog > 0`)
 
@@ -757,6 +814,7 @@ estimates, so a negative difference is a better fit.
 | `imp_non_mu_ref` (IMP) | 14 θ | 0.23 | −1.5, −2.6 |
 | IMPMAP, σ only (3 models) | 1 | 0.39 to 0.54 | 0.000 |
 | SAEM, σ only, `rw` (8 models, 20 seeds) | 1 to 2 | 0.97 to 1.00 | none beyond the noise |
+| SAEM, σ only, `hmc` (13 models, 20 seeds) | 1 to 2 | 0.67 to 0.93 | within ±0.05 |
 | SAEM, 2 θ on an ODE model (`frac_ode`) | 3 | 1.14 | within ±1.3 |
 
 The gain on the multi-θ models is mostly BOBYQA's old budget, not Newton: BOBYQA spends
@@ -1060,7 +1118,9 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 `θ ← θ + γ_θ·(θ* − θ)` during exploration, with `γ_θ` capped at the value
 you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
-with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below:
+with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below.
+Under [`saem_kernel = hmc`](#saem-hmc) both cap the joint step of a θ without an
+ETA and the ETAs too.
 
 ```
 [fit_options]
@@ -1785,10 +1845,12 @@ already sampling each subject's full **conditional distribution**
 \\( p(\eta_i \mid y_i; \hat\theta) \\); the mode discards everything but its peak.
 
 Set `conddist = true` to run an opt-in post-fit pass that characterises that
-distribution. With the population parameters fixed at their converged values, the
-same MH kernels (block, componentwise, and the per-occasion kappa kernel for IOV)
-are re-run per subject — warm-started at the EBE mode — and the draws are
-*accumulated* rather than discarded. The pass reports, per subject:
+distribution. With the population parameters fixed at their converged values, one
+chain per subject is started at the EBE mode, sampled with the fit's kernel, and
+its draws are *accumulated* rather than discarded. In a mixture model a subject
+is sampled in its most likely class (MIXEST), the class of its reported mode, so
+its SD does not include the uncertainty about the class. The pass reports, per
+subject:
 
 - the **conditional mean** \\( \mathbb{E}[\eta_i \mid y_i] \\),
 - the **conditional SD** \\( \mathrm{sd}(\eta_i \mid y_i) \\),
@@ -1807,6 +1869,48 @@ conditional distribution are not shrinkage-biased.
 Results are exposed on `FitResult.cond_dist` and written by the CLI to
 `{model}-conddist.csv` (`ID, ETA, COND_MEAN, COND_SD, COND_MODE`), with the raw
 draws in `{model}-conddist-samples.csv` when retained.
+
+### Which kernel, and what the numbers mean {#conddist-kernel}
+
+`COND_MEAN` and `COND_SD` are Monte-Carlo estimates over `conddist_nsamp` draws
+of one chain. Their error falls as `SD / √ESS`, where ESS, the effective number
+of draws, is below `conddist_nsamp` when successive draws are correlated. The
+pass estimates each subject's bulk ESS (rank-normalised, chain split in two,
+Geyer's initial sequence; the smallest over the random effects, occasion effects
+included, never above `conddist_nsamp`) and warns when a subject's falls below
+10 % of `conddist_nsamp`, the limit of shinystan and bayesplot (Gabry et al.
+2019), naming the number of subjects and the smallest ESS. No warning does not
+mean a small error: at the default 200 draws the error is about `SD / 14` at
+best. Raise `conddist_nsamp` (2,000 or more) where single subjects matter. For
+R-hat or the ESS of the SD, keep the draws (`conddist_keep_samples = true`).
+
+- **`saem_kernel = rw` (default) and `imh`**: the random-walk kernels of the
+  E-step (block, componentwise, and per occasion), their step sizes adapted during
+  the burn-in.
+- **`saem_kernel = hmc`**: the Hamiltonian transition of the [hmc kernel](#saem-hmc),
+  scaled by the curvature at the subject's mode. Nothing is adapted, and the
+  draws are close to independent. A subject the kernel has no gradient for
+  gets the random walk.
+
+Use `hmc` when the mean or SD of single subjects matter, above all with precise
+assays or occasion effects, where the walk can stay far from the posterior.
+Measured against quadrature with 4,000 draws: the root-mean-square error of the
+conditional mean, in posterior SDs, and the sum over subjects of the smallest
+ESS over η per 10⁹ instructions of the pass.
+
+| Data | error, `rw` | error, `hmc` | ESS / 10⁹, `rw` | ESS / 10⁹, `hmc` |
+|---|---|---|---|---|
+| warfarin | 0.028 | 0.014 | 1,200 | 15,000 |
+| 2 samples per subject | 0.024 | 0.016 | 6,100 | 15,000 |
+| warfarin, 0.03 % assay error | 0.58 | 0.08 | 9 | 4,400 |
+| 2 occasions | 0.082 | 0.016 | 320 | 10,000 |
+
+One long tail stays hard. With the 0.03 % assay, subjects whose absorption rate
+is hardly determined have a thin, curved posterior; their ESS fell to 40 of 4,000
+under `hmc` (SD up to 33 % too small), and 100,000 draws brought the largest
+error down to 0.1 SD for the mean and 17 % for the SD. A low ESS on a subject is
+the sign to raise `conddist_nsamp`. Neither kernel crosses between well separated
+modes reliably.
 
 ### Validation against saemix and NONMEM
 

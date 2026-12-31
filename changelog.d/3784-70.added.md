@@ -1,0 +1,1 @@
+- Nested variability levels (more than one `level`) are now fitted with `method = saem`, with either sampler (#3784).

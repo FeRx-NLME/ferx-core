@@ -1087,6 +1087,8 @@ pub trait CovariateMuRefFields: sealed::Sealed + Sized {
     fn colliding_anchors(&self) -> &Vec<CovariateMuRef>;
     fn colliding_anchors_mut(&mut self) -> &mut Vec<CovariateMuRef>;
     fn eta_shared(&self) -> bool;
+    fn moves_predictions(&self) -> bool;
+    fn moves_predictions_mut(&mut self) -> &mut bool;
     fn eta_shared_mut(&mut self) -> &mut bool;
     fn read_outside_groups(&self) -> &Vec<String>;
     fn read_outside_groups_mut(&mut self) -> &mut Vec<String>;
@@ -1104,6 +1106,12 @@ impl CovariateMuRefFields for CovariateMuRef {
     }
     fn eta_shared(&self) -> bool {
         self.eta_shared
+    }
+    fn moves_predictions(&self) -> bool {
+        self.moves_predictions
+    }
+    fn moves_predictions_mut(&mut self) -> &mut bool {
+        &mut self.moves_predictions
     }
     fn eta_shared_mut(&mut self) -> &mut bool {
         &mut self.eta_shared
@@ -1180,6 +1188,8 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn lognormal_eta_chain(&self) -> Option<bool>;
     fn lognormal_eta_chain_mut(&mut self) -> &mut Option<bool>;
     fn mu_fold(&self) -> &MuFoldSpec;
+    fn exclusive_etas(&self) -> &[usize];
+    fn exclusive_etas_mut(&mut self) -> &mut Vec<usize>;
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec;
     fn mu_ref_owners(&self) -> &std::collections::BTreeMap<String, String>;
     fn mu_ref_owners_mut(&mut self) -> &mut std::collections::BTreeMap<String, String>;
@@ -1235,6 +1245,12 @@ impl IndivParamPartialsFields for IndivParamPartials {
     }
     fn mu_fold(&self) -> &MuFoldSpec {
         &self.mu_fold
+    }
+    fn exclusive_etas(&self) -> &[usize] {
+        &self.exclusive_etas
+    }
+    fn exclusive_etas_mut(&mut self) -> &mut Vec<usize> {
+        &mut self.exclusive_etas
     }
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec {
         &mut self.mu_fold

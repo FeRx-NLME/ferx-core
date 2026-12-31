@@ -1219,28 +1219,31 @@ mod tests {
         std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
         let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, Some("OCC")).unwrap();
 
-        let opts = crate::types::FitOptions {
-            method: crate::types::EstimationMethod::Saem,
-            saem_n_exploration: 20,
-            saem_n_convergence: 20,
-            saem_omega_burnin: 2,
-            saem_seed: Some(7),
-            run_covariance_step: false,
-            verbose: false,
-            iov_column: Some("OCC".to_string()),
-            ..Default::default()
-        };
+        for saem_kernel in [crate::types::SaemKernel::RandomWalk, crate::types::SaemKernel::Hmc] {
+            let opts = crate::types::FitOptions {
+                saem_kernel,
+                method: crate::types::EstimationMethod::Saem,
+                saem_n_exploration: 20,
+                saem_n_convergence: 20,
+                saem_omega_burnin: 2,
+                saem_seed: Some(7),
+                run_covariance_step: false,
+                verbose: false,
+                iov_column: Some("OCC".to_string()),
+                ..Default::default()
+            };
 
-        let res = crate::api::fit(&model, &pop, &model.default_params, &opts)
-            .expect("mixture + IOV SAEM fit");
-        let omega_iov = res.omega_iov.as_ref().expect("IOV model must report Omega_IOV");
-        let w = omega_iov[(0, 0)];
-        // Measured: 0.0065 with the class-aware sweep, 0.165 without it.
-        assert!(
-            w < 0.05,
-            "omega_IOV must not absorb the between-class CL ratio (got {w}); \
+            let res = crate::api::fit(&model, &pop, &model.default_params, &opts)
+                .expect("mixture + IOV SAEM fit");
+            let omega_iov = res.omega_iov.as_ref().expect("IOV model must report Omega_IOV");
+            let w = omega_iov[(0, 0)];
+            // Measured: 0.0065 with the class-aware sweep, 0.165 without it.
+            assert!(
+                w < 0.05,
+                "{saem_kernel:?}: omega_IOV must not absorb the between-class CL ratio (got {w}); \
              the kappa MH sweep is sampling outside the drawn class"
-        );
+            );
+        }
     }
 
     #[test]

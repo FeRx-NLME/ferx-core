@@ -1,0 +1,601 @@
+//! `saem_kernel = hmc`: one Hamiltonian Monte Carlo transition per chain and iteration, in the
+//! coordinates in which the subject's posterior is close to a unit normal.
+//!
+//! Each subject has one object, its conditional mode and the Gauss–Newton curvature `H` there
+//! ([`Posterior`]), a function of the data and the parameters alone. The chain starts at the mode
+//! (again at each renewal while Ω is held) and moves in `x`, `z = mode + L·x`, `L·Lᵀ = H⁻¹`,
+//! over `z = [η, κ₁..κ_K]`. However unequally the data inform the random effects, every direction
+//! of `x` then has about unit scale; under
+//! `Ω`'s factor instead, a transition costs the ratio of the widest to the narrowest
+//! posterior-to-prior standard deviation (Neal 2011, §4.2), 10⁴ for a FREM subject. Mode and
+//! curvature are the f-SAEM proposal's (Karimi, Lavielle & Moulines 2020, eq. 17), used as a
+//! metric.
+//!
+//! On a unit normal the leapfrog step `ε` turns `(x, p)` by the angle `a`, `cos a = 1 − ε²/2`, and
+//! conserves `|p|² + (1 − ε²/4)|x|²`, so nothing is adapted ([`Trajectory`]):
+//! - `n` steps of `ε = 2·sin(π/4n)` make a quarter turn, after which `x` no longer depends on
+//!   where it was.
+//! - The energy error is `ε²/8·(|x'|² − |x|²)`, normal with variance `d·ε⁴/16` in many dimensions
+//!   `d`, so the acceptance is about `2Φ(−√d·ε²/8)`. The most movement per gradient is at 0.651
+//!   (Beskos et al., arXiv 1001.4460, Theorem 4.1), which `n ≥ 0.826·d^¼` steps reach.
+//! - Our own choice: `n ≥ 2`, so that a posterior up to 2.2 times narrower than its curvature says
+//!   stays within the leapfrog's stability limit (`ε < 2` standard deviations, Neal §4.2).
+//! - Each transition draws its step from `ε·(1 ± 0.2)`, against near-periodic directions (Neal
+//!   §3.2, and the interval of his §3.3).
+//!
+//! Away from the mode the posterior can be far narrower than there, in a curved tail say, and
+//! there the step is unstable: a chain that gets in would stay for hundreds of iterations. So a
+//! rejected trajectory is tried again from the same start with a fifth of the step and five times
+//! the steps: delayed rejection (Modi, Barnett & Carpenter, arXiv 2110.00610, §3 and eq. 30–31).
+//! Two things about it are our own choice:
+//! - It runs only after an acceptance below 1/6. With the first try from its end it takes the
+//!   gradients of six first tries, so it pays only where a new first try is accepted less than
+//!   once in six; after an ordinary rejection it hardly ever succeeds.
+//! - It is one macro step of Tran, Kleppe & Bou-Rabee (arXiv 2610.16506, Algorithm 1): its steps
+//!   are halved, to a sixteenth at most, until the energy ranges over no more than ln 6 along the
+//!   trajectory, the error at which a trajectory is accepted once in six. A fifth of the step is
+//!   still too long where the curvature is 200 times the mode's.
+//!
+//! The parameters at an iteration fix `L` and `ε`, never the chain's state or its past, so each
+//! transition leaves that iteration's posterior invariant.
+//!
+//! Measured against the alternatives in `docs/estimation/saem-hmc.qmd`.
+
+use crate::estimation::inner_optimizer::{self as inner, Keep, Solve};
+use crate::estimation::saem_imh::{gn_map_refine, IMH_GN_MAX_STEPS};
+use crate::estimation::saem_levels as levels;
+use crate::pk::event_driven::EventSchedule;
+use crate::pk::EventPkParams;
+use crate::stats::eta_density::{self, EtaDensity};
+use crate::stats::likelihood::{
+    individual_nll_into_with_schedule_cov, individual_nll_iov_with_scratch_and_schedule,
+    obs_nll_subject_from_preds, SUBJECT_SENTINEL_NLL,
+};
+use crate::stats::stacked_layout::StackedLayout;
+use crate::types::{CompiledModel, FitOptions, ModelParameters, OmegaMatrix, Subject};
+use ferx_model::dist::StandardNormal;
+use ferx_model::internal::CompiledModelInternal as _;
+use ferx_model::math::PortableMath;
+use nalgebra::{DMatrix, DVector};
+use rand::{Rng, RngExt};
+use std::borrow::Cow;
+
+/// `N(mode, L·Lᵀ)`, the Laplace approximation of one subject's conditional of the chain's `z`
+/// ([`levels`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Posterior {
+    pub(crate) mode: Vec<f64>,
+    /// Lower Cholesky factor of `H⁻¹`.
+    pub(crate) l: DMatrix<f64>,
+    /// `false` where no mode was found ([`Self::around`]): `mode` is then where the chain stood
+    /// at a renewal of the exploration, not a point of zero gradient, and `l` the curvature's
+    /// there. Both are fixed through the averaging phase but for the joint step's shift.
+    pub(crate) laplace: bool,
+}
+
+impl Posterior {
+    /// At `params`, the mode followed from an earlier one (`warm`) by Gauss–Newton steps on the
+    /// curvature, by the full search where those do not settle. Without one it is the lowest that
+    /// FOCEI's cold multi-start finds: a chain does not leave the basin it starts in. `None` where
+    /// the engine has no curvature for the subject.
+    pub(crate) fn at(
+        model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: Option<&[f64]>,
+        schedule: Option<&EventSchedule>, options: &FitOptions,
+    ) -> Option<Self> {
+        #[cfg(test)]
+        if withheld("no posterior", &subject.id) {
+            return None;
+        }
+        let curvature = |z: &[f64]| Self::curvature(model, subject, params, z);
+        let target = Target::at(model, subject, params, schedule, false);
+        let inside = |z: &[f64]| target.prior(z).0.is_finite();
+        // Gauss–Newton's end is a mode where it settles inside the support: it can step over the
+        // edge of a density and settle there.
+        let follow = |from: &[f64]| {
+            let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
+            let prior = prior_precision(model, params, subject, from.len());
+            gn_map_refine(&gradient, &curvature, from, &prior, IMH_GN_MAX_STEPS)
+        };
+        let settled = |end: &(Vec<f64>, DMatrix<f64>, bool)| end.2 && inside(&end.0);
+        let (mode, h, _) = match warm.and_then(follow).filter(settled) {
+            Some(found) => found,
+            None => {
+                let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
+                #[rustfmt::skip]
+                let ebe = match warm {
+                    // Further than Gauss–Newton follows: the parameters jumped.
+                    Some(_) => inner::find_ebe_cached(
+                        model, subject, params, iterations, tol,
+                        warm.map(|z| levels::stacked(model, subject, z)).as_deref(), None, 0, schedule,
+                        inner::InnerSolvePolicy { init_is_warm: true, ..Default::default() },
+                    ),
+                    None => inner::find_ebe_for_stage(
+                        model, subject, params, iterations, tol, None, None,
+                        options.inner_restarts, options,
+                    ),
+                };
+                let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
+                let found: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
+                let found = levels::compact(model, subject, found);
+                if ebe.hard_reject || !inside(&found) {
+                    return None;
+                }
+                // A search that stopped short of its own tolerance has not found the mode, unless
+                // the support holds it back: Gauss–Newton then leaves the support from its end.
+                let followed = if ebe.converged { None } else { Some(follow(&found)?) };
+                match followed {
+                    Some(end) if inside(&end.0) => Some(end).filter(settled)?,
+                    _ => {
+                        let h = curvature(&found)?;
+                        (found, h, true)
+                    }
+                }
+            }
+        };
+        let l = h.cholesky()?.inverse().cholesky()?.l();
+        Some(Self { mode, l, laplace: true })
+    }
+
+    /// The scale of the curvature at the chain's state `z`, where [`Self::at`] finds no mode: the
+    /// Gauss–Newton curvature is positive definite at any point. A transition is exact for a
+    /// scale that does not depend on its state, so this one is for the exploration, and the
+    /// averaging phase keeps the last.
+    pub(crate) fn around(
+        model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: Vec<f64>,
+    ) -> Option<Self> {
+        let h = Self::curvature(model, subject, params, &z)?;
+        Some(Self { l: h.cholesky()?.inverse().cholesky()?.l(), mode: z, laplace: false })
+    }
+
+    fn curvature(
+        model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: &[f64],
+    ) -> Option<DMatrix<f64>> {
+        if subject.observations.is_empty() && subject.obs_records.is_empty() {
+            // Nothing observed: the posterior is the prior.
+            return Some(prior_precision(model, params, subject, z.len()));
+        }
+        let stacked = levels::stacked(model, subject, z);
+        crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &stacked)
+            .filter(|h| h.nrows() == z.len())
+    }
+
+    /// `ln |L|`: with the density at the mode, the Laplace value of the marginal.
+    pub(crate) fn log_det(&self) -> f64 {
+        self.l.diagonal().iter().map(|d| d.pln()).sum()
+    }
+}
+
+/// Whether a chain can be at a point of this value: not where the density is zero, or the model
+/// has none, which some routes score with a large number.
+pub(crate) fn possible(nll: f64) -> bool {
+    nll < SUBJECT_SENTINEL_NLL
+}
+
+/// Where a chain starts again that parameters have moved out of its support, with its value: the
+/// mode, sought anew where they have moved past that too.
+pub(crate) fn restart(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, at: &mut Option<Posterior>,
+    schedule: Option<&EventSchedule>, options: &FitOptions,
+) -> Option<(Vec<f64>, f64)> {
+    let nll = |p: &Posterior| Target::at(model, subject, params, schedule, false).nll(&p.mode);
+    if !possible(nll(at.as_ref()?)) {
+        *at = Posterior::at(model, subject, params, None, schedule, options);
+    }
+    let p = at.as_ref()?;
+    Some((p.mode.clone(), nll(p))).filter(|v| possible(v.1))
+}
+
+/// The precision of the prior of the chain's `z`, `n` long.
+pub(crate) fn prior_precision(
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, n: usize,
+) -> DMatrix<f64> {
+    levels::prior(model, params, subject, n).0
+}
+
+/// The likeliest class of a mixture's subject by the Laplace value of each class's marginal,
+/// `log_p` the classes' prior log probabilities and `at` each one's posterior with the NLL at its
+/// mode. `None` where no class has a posterior.
+pub(crate) fn likeliest_class(log_p: &[f64], at: &[Option<(Posterior, f64)>]) -> Option<usize> {
+    let evidence = |c: usize| at[c].as_ref().map(|(p, nll)| log_p[c] - nll + p.log_det());
+    (0..at.len())
+        .filter_map(|c| Some((evidence(c)?, c)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|v| v.1)
+}
+
+/// When mode and curvature are taken again: once Ω and σ, which with the data set the curvature,
+/// can have moved the whole way to their targets. Per iteration they go at most the share `gamma`
+/// of it. Our own rule; f-SAEM renews at every iteration, for 1.5 to 3.6 times the work of a fit
+/// and hardly better estimates.
+#[derive(Default)]
+pub(crate) struct Renewal {
+    moved: f64,
+}
+
+/// What a renewal does with the chains.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Chains {
+    /// They start at the mode: at first, and while Ω is held, when the first M-steps can carry θ,
+    /// and the posterior with it, further than a chain follows.
+    Start,
+    Stay,
+}
+
+impl Renewal {
+    pub(crate) fn due(&mut self, k: usize, gamma: f64, burnin: usize) -> Option<Chains> {
+        self.moved += gamma;
+        if k > 1 && self.moved < 1.0 - f64::EPSILON.sqrt() {
+            return None;
+        }
+        self.moved = 0.0;
+        Some(if k <= burnin.max(1) { Chains::Start } else { Chains::Stay })
+    }
+}
+
+/// One subject's `−log p(y, z)` and its gradient at fixed parameters.
+pub(crate) struct Target<'a> {
+    pub(crate) model: &'a CompiledModel,
+    pub(crate) subject: &'a Subject,
+    pub(crate) theta: &'a [f64],
+    pub(crate) omega: &'a OmegaMatrix,
+    pub(crate) omega_iov: Option<&'a OmegaMatrix>,
+    pub(crate) sigma: &'a [f64],
+    pub(crate) schedule: Option<&'a EventSchedule>,
+    /// The derivative in θ is wanted too.
+    pub(crate) theta_score: bool,
+}
+
+impl<'a> Target<'a> {
+    pub(crate) fn at(
+        model: &'a CompiledModel, subject: &'a Subject, params: &'a ModelParameters,
+        schedule: Option<&'a EventSchedule>, theta_score: bool,
+    ) -> Self {
+        Self {
+            model,
+            subject,
+            theta: &params.theta,
+            omega: &params.omega,
+            omega_iov: params.omega_iov.as_ref().filter(|_| model.n_kappa > 0),
+            sigma: &params.sigma.values,
+            schedule,
+            theta_score,
+        }
+    }
+
+    pub(crate) fn nll(&self, z: &[f64]) -> f64 {
+        let Self { model, subject, theta, omega, omega_iov, sigma, schedule, .. } = *self;
+        let z = levels::stacked(model, self.subject, z);
+        let (eta, kappas) = z.split_at(model.n_eta);
+        let mut pk = EventPkParams::default();
+        match omega_iov {
+            Some(iov) => {
+                let kappas: Vec<&[f64]> = kappas.chunks(model.n_kappa).collect();
+                #[rustfmt::skip]
+                let nll = individual_nll_iov_with_scratch_and_schedule(
+                    model, subject, theta, eta, &kappas, omega, Some(iov), sigma, &mut pk, schedule,
+                );
+                nll
+            }
+            None => {
+                let cov = model.residual_cov_theta(theta);
+                #[rustfmt::skip]
+                let nll = individual_nll_into_with_schedule_cov(
+                    model, subject, theta, eta, omega, sigma, cov, &mut pk, schedule,
+                );
+                nll
+            }
+        }
+    }
+
+    /// The value and the gradient at `z`: one solve and its derivatives. With the `kept` solve of
+    /// the same predictions no new one: its rows are weighed again, or, at the σ it was last
+    /// weighed with, only the prior is new. `None` where the engine has no gradient.
+    pub(crate) fn nll_gradient(&self, z: &[f64], kept: Option<Solve>) -> Option<Eval> {
+        #[cfg(test)]
+        if withheld("no gradient", &self.subject.id) {
+            return None;
+        }
+        // In a test build every fit checks every solve it uses again.
+        #[cfg(test)]
+        if let Some(kept) = &kept {
+            assert!(self.holds(z, kept), "a kept solve is not the one at the chain's state");
+        }
+        let magnitude = self.model.has_custom_ruv_magnitude();
+        let at_sigma = |s: &Solve| !magnitude && s.weighed.as_deref() == Some(self.sigma);
+        let solve = match kept {
+            Some(s) if at_sigma(&s) => s,
+            // A reverse costs about half a solve at any number of effects; the forward's own
+            // directions are cheaper while they and the value fit one vector of four.
+            kept if self.theta_score || z.len() > 3 => self.pass(z, Keep::Tape, kept)?,
+            kept => self.pass(z, Keep::Rows, kept)?,
+        };
+        let (prior, mut gradient) = self.prior(z);
+        gradient.iter_mut().zip(&solve.d_z).for_each(|(g, d)| *g += d);
+        let nll = solve.data? + prior;
+        gradient.iter().all(|v| v.is_finite()).then_some(Eval { nll, gradient, solve })
+    }
+
+    /// Whether `kept` has the predictions of a new solve at `z`.
+    pub(crate) fn holds(&self, z: &[f64], kept: &Solve) -> bool {
+        let all = |s: &Solve| s.preds().into_iter().chain(s.events()).collect::<Vec<_>>();
+        let near = |(a, b): (f64, f64)| (a - b).abs() <= f64::EPSILON.sqrt() * (a.abs() + b.abs());
+        self.pass(z, Keep::Value, None)
+            .is_some_and(|new| all(kept).into_iter().zip(all(&new)).all(near))
+    }
+
+    /// The value at `z`, its solve kept for [`Self::nll_gradient`]. Without one where the engine
+    /// has no gradient.
+    pub(crate) fn nll_kept(&self, z: &[f64]) -> (f64, Option<Solve>) {
+        match self.pass(z, Keep::Value, None) {
+            Some(s) => (s.data.unwrap_or(f64::NAN) + self.prior(z).0, Some(s)),
+            None => (self.nll(z), None),
+        }
+    }
+
+    fn pass(&self, z: &[f64], keep: Keep, solve: Option<Solve>) -> Option<Solve> {
+        let Self { model, subject, theta, omega, omega_iov, sigma, schedule, .. } = *self;
+        let mult = model.ruv_obs_mult(subject, theta);
+        let mut rows = Vec::new();
+        let mut work = [DVector::zeros(0), DVector::zeros(0)];
+        let [a, b] = &mut work;
+        let mut extras = inner::PassExtras { keep, solve, ..Default::default() };
+        #[rustfmt::skip]
+        match omega_iov {
+            Some(iov) => {
+                let layout = StackedLayout::sens_of_cached(model, subject)?;
+                inner::analytic_eta_nll_value_gradient_iov_frozen(
+                    model, subject, &layout, theta, &levels::stacked(model, subject, z), omega, iov, sigma, mult.as_deref(), None,
+                    &mut rows, model.residual_cov_theta(theta), Some(&mut extras),
+                )
+            }
+            None => inner::analytic_eta_nll_value_gradient_with_schedule(
+                model, subject, theta, z, omega, sigma, model.residual_cov_theta(theta), schedule,
+                mult.as_deref(), model.error_spec.obs_keys(subject).as_ref(), &mut rows,
+                a, b, None, Some(&mut extras),
+            ),
+        }?;
+        let mut solve = extras.solve?;
+        if solve.data.is_none() {
+            // Rows the pass does not score one by one.
+            let (eta, cov) = (&z[..model.n_eta], model.residual_cov_theta(theta));
+            let preds = solve.preds();
+            solve.data =
+                Some(obs_nll_subject_from_preds(model, subject, &preds, theta, sigma, cov, eta));
+        }
+        Some(solve)
+    }
+
+    /// `−log p(z)` and its gradient.
+    pub(crate) fn prior(&self, z: &[f64]) -> (f64, Vec<f64>) {
+        let n_eta = self.model.n_eta;
+        let (mut value, mut gradient) = (0.0, vec![0.0; z.len()]);
+        let mut block = |at: std::ops::Range<usize>,
+                         inv: &DMatrix<f64>,
+                         log_det: f64,
+                         densities: &[EtaDensity]| {
+            let (x, g) = (&z[at.clone()], &mut gradient[at]);
+            for (r, g) in g.iter_mut().enumerate() {
+                *g = x.iter().enumerate().map(|(c, x)| inv[(r, c)] * x).sum();
+                value += 0.5 * *g * x[r];
+            }
+            value += 0.5 * log_det;
+            if !densities.is_empty() {
+                value += 0.5 * eta_density::correction(densities, x, inv, self.theta);
+                eta_density::add_half_grad(densities, x, inv, self.theta, g);
+            }
+        };
+        block(0..n_eta, &self.omega.inv, self.omega.log_det, &self.model.eta_densities);
+        if let Some(iov) = self.omega_iov {
+            for (ks, at) in levels::kappa_blocks(self.model, self.subject, z.len()) {
+                let p = levels::block_prior(iov, &ks);
+                let densities = if ks.len() == self.model.n_kappa {
+                    Cow::Borrowed(&self.model.kappa_densities[..])
+                } else {
+                    // A density group lives wholly at one level.
+                    let mut all = eta_density::layout_groups(self.model, &[(ks.clone(), 0)]);
+                    Cow::Owned(all.split_off(self.model.eta_densities.len()))
+                };
+                block(at..at + ks.len(), &p.inv, p.log_det, &densities);
+            }
+        }
+        (value, gradient)
+    }
+}
+
+/// `−log p(y, z)` at a point, its gradient and the solve they come from.
+pub(crate) struct Eval {
+    pub(crate) nll: f64,
+    pub(crate) gradient: Vec<f64>,
+    pub(crate) solve: Solve,
+}
+
+/// Test hook: a subject called `<what> after <n> ..` is refused `what` after its first `n`
+/// requests, one called `<what> until <n> ..` at those, for the fits that have to do without it
+/// there. The rest of the name tells the tests apart.
+#[cfg(test)]
+pub(crate) fn withheld(what: &str, id: &str) -> bool {
+    static REQUESTS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let Some(rest) = id.strip_prefix(what) else { return false };
+    let after = rest.starts_with(" after ");
+    let Some(n) = rest.strip_prefix(" after ").or_else(|| rest.strip_prefix(" until ")) else {
+        return false;
+    };
+    let n: usize = n.split(' ').next().and_then(|n| n.parse().ok()).expect("a number");
+    let mut requests = REQUESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let made = requests.entry(id.to_string()).or_default();
+    *made += 1;
+    (*made > n) == after
+}
+
+/// The mean step and the number of steps of a quarter turn on a unit normal of `d` dimensions.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Trajectory {
+    pub(crate) step: f64,
+    pub(crate) steps: usize,
+}
+
+impl Trajectory {
+    pub(crate) fn unit_normal(d: usize) -> Self {
+        // 2Φ(−√d·ε²/8) = 0.651 at √d·ε² = 3.62, and ε ≈ π/2n.
+        let steps = ((0.826 * (d as f64).sqrt().sqrt()).ceil() as usize).max(2);
+        Self { step: 2.0 * (std::f64::consts::PI / (4 * steps) as f64).psin(), steps }
+    }
+}
+
+/// A chain's state: the point, its `−log p(y, z)`, and the gradient there with its solve; without
+/// these a transition takes all afresh.
+pub(crate) struct Chain {
+    pub(crate) z: Vec<f64>,
+    pub(crate) nll: f64,
+    pub(crate) at: Option<(Vec<f64>, Solve)>,
+}
+
+/// By how much a second try divides the step. From Modi et al.'s grid of 2, 5 and 10: with 2 a
+/// chain could still stay for hundreds of iterations where the curvature is 30 times the mode's.
+const RETRY: usize = 5;
+
+/// A point of phase space.
+struct Point {
+    z: DVector<f64>,
+    p: DVector<f64>,
+    at: Eval,
+}
+
+impl Point {
+    fn energy(&self) -> f64 {
+        self.at.nll + 0.5 * self.p.norm_squared()
+    }
+
+    /// The end of `steps` leapfrog steps, the momentum first multiplied by `flip`. `None` where a
+    /// gradient fails on the way, or once the energy has ranged over more than `within` among the
+    /// points so far, the start included.
+    fn leapfrog(
+        &self, flip: f64, l: &DMatrix<f64>, target: &Target<'_>, step: f64, steps: usize,
+        within: f64,
+    ) -> Option<Point> {
+        let pull = |g: &[f64]| l.tr_mul(&DVector::from_column_slice(g)) * (0.5 * step);
+        let (mut z, mut p) = (self.z.clone(), &self.p * flip);
+        let (mut low, mut high) = (self.energy(), self.energy());
+        let mut end = None;
+        for _ in 0..steps {
+            p -= pull(end.as_ref().map_or(&self.at.gradient, |e: &Eval| &e.gradient));
+            z += l * &p * step;
+            let at = target.nll_gradient(z.as_slice(), None)?;
+            p -= pull(&at.gradient);
+            let energy = at.nll + 0.5 * p.norm_squared();
+            // Written so that a NaN is out of range.
+            if !(energy - low <= within && high - energy <= within) {
+                return None;
+            }
+            (low, high) = (low.min(energy), high.max(energy));
+            end = Some(at);
+        }
+        Some(Point { z, p, at: end? })
+    }
+
+    /// The second try's trajectory, a macro step of Tran, Kleppe & Bou-Rabee (arXiv 2610.16506,
+    /// Algorithm 1): the first of `steps` leapfrog steps of `step`, each halved 0 to [`HALVINGS`]
+    /// times, on which the energy stays within [`tolerance`]. `None`, so no move, where none does,
+    /// and where fewer halvings would do from the end with the momentum reversed: the trajectory
+    /// back would then be another one. What is left is its own inverse and preserves volume.
+    fn refined(
+        &self, l: &DMatrix<f64>, target: &Target<'_>, step: f64, steps: usize,
+    ) -> Option<Point> {
+        let halved = |from: &Point, flip: f64, halvings: u32| {
+            let fine = 1_usize << halvings;
+            from.leapfrog(flip, l, target, step / fine as f64, steps * fine, tolerance())
+        };
+        let (halvings, end) = (0..=HALVINGS).find_map(|h| Some((h, halved(self, 1.0, h)?)))?;
+        (0..halvings).all(|h| halved(&end, -1.0, h).is_none()).then_some(end)
+    }
+}
+
+/// How often a step of the second try can be halved: to a sixteenth. Our choice: that step is
+/// stable up to 30,000 times the mode's curvature, and 340 times is the most we have seen.
+const HALVINGS: u32 = 4;
+
+/// The range of the energy a second try refines its steps to: that of a trajectory accepted once
+/// in `RETRY + 1`, the acceptance below which it runs ([`tried_again`]).
+fn tolerance() -> f64 {
+    ((RETRY + 1) as f64).pln()
+}
+
+/// The Metropolis probability of moving from energy `from` to `to`; an undefined end is refused.
+fn metropolis(from: f64, to: Option<&Point>) -> f64 {
+    let gain = to.map_or(f64::NEG_INFINITY, |t| from - t.energy());
+    if gain.is_nan() {
+        0.0
+    } else {
+        gain.min(0.0).pexp()
+    }
+}
+
+/// Whether a rejected trajectory of acceptance `accept` is tried again. A second try takes the
+/// gradients of `RETRY + 1` first ones, the look back included, so it pays only where a new first
+/// try is accepted less than once in as many. (After an ordinary rejection it hardly ever succeeds.)
+fn tried_again(accept: f64) -> bool {
+    accept < 1.0 / (RETRY + 1) as f64
+}
+
+/// The probability of accepting a second try from energy `from` to `to`, `accept` the acceptance
+/// of the first try and `back` that of the first try from the other end: each end is left with
+/// `1 − α` for the rejection, and nothing where it is not tried again (delayed rejection with a
+/// second stage that depends on the start alone: Tierney & Mira 1999, Green & Mira 2001).
+fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
+    if tried_again(back) {
+        (from - to).pexp() * (1.0 - back) / (1.0 - accept)
+    } else {
+        0.0
+    }
+}
+
+/// One transition; whether it moved. A trajectory whose acceptance is very low, so where the step
+/// is far too long, is tried again with steps as small as the energy asks for. `None`, with the
+/// chain as it was and nothing drawn, where the engine has no gradient at its state: another
+/// kernel has to serve it there.
+pub(crate) fn transition(
+    chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
+) -> Option<bool> {
+    let d = chain.z.len();
+    let at = match chain.at.take() {
+        Some((gradient, solve)) => Eval { nll: chain.nll, gradient, solve },
+        None => {
+            let at = target.nll_gradient(&chain.z, None)?;
+            chain.nll = at.nll;
+            at
+        }
+    };
+    let Trajectory { step, steps } = Trajectory::unit_normal(d);
+    let step = step * rng.random_range(0.8..1.2);
+    let start = Point {
+        z: DVector::from_column_slice(&chain.z),
+        p: DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal)),
+        at,
+    };
+    let first = start.leapfrog(1.0, l, target, step, steps, f64::INFINITY);
+    let accept = metropolis(start.energy(), first.as_ref());
+    let mut end = first.filter(|_| rng.random::<f64>() < accept);
+    if end.is_none() && tried_again(accept) {
+        let u = rng.random::<f64>();
+        end = start.refined(l, target, step / RETRY as f64, RETRY * steps).filter(|second| {
+            let (from, to) = (start.energy(), second.energy());
+            // A NaN is no `<`, so it rejects.
+            let passes = |back: f64| u < second_try(from, to, accept, back);
+            // What the first try from there, with the momentum reversed, would have done; not
+            // needed where the test fails whatever that is.
+            passes(0.0) && {
+                let back = second.leapfrog(-1.0, l, target, step, steps, f64::INFINITY);
+                passes(metropolis(to, back.as_ref()))
+            }
+        });
+    }
+    let moved = end.is_some();
+    let Point { z, at, .. } = end.unwrap_or(start);
+    *chain = Chain { z: z.as_slice().to_vec(), nll: at.nll, at: Some((at.gradient, at.solve)) };
+    Some(moved)
+}
+
+#[cfg(test)]
+#[path = "saem_hmc_tests.rs"]
+mod tests;

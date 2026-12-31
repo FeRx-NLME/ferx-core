@@ -1710,17 +1710,12 @@ fn saem_reported_objective(
             // n_η bound above does not see: cap the grid itself, as `check_agq_grid_iov` does
             // for an AGQ stage.
             if model.n_kappa > 0 {
-                let max_occ = population
+                let d = population
                     .subjects
                     .iter()
-                    .map(crate::stats::stacked_layout::group_count)
+                    .map(|s| crate::estimation::saem_levels::width(model, s))
                     .max()
                     .unwrap_or(0);
-                let d = crate::stats::stacked_layout::stacked_width(
-                    model.n_eta,
-                    model.n_kappa,
-                    max_occ,
-                );
                 let grid = crate::estimation::agq::grid_size(n_nodes, d);
                 if grid > crate::estimation::agq::MAX_AGQ_GRID {
                     return Err(format!(

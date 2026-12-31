@@ -40,11 +40,14 @@ use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::impmap::draw_obs_nll;
+use crate::estimation::saem_levels;
 use crate::pk::event_driven::EventSchedule;
 use crate::pk::{compute_predictions_with_tv_into, predict_iov, EventPkParams};
 use crate::stats::likelihood::{obs_nll_subject_into, obs_nll_subject_into_with_schedule};
 use crate::stats::special::ln_gamma;
-use crate::stats::stacked_layout::{kappa_offset, stacked_width};
+#[cfg(test)]
+use crate::stats::stacked_layout::stacked_width;
+use crate::stats::stacked_layout::{kappa_offset, StackedLayout};
 use crate::stats::util::{
     ess_from_weights, log_sum_exp2 as logsumexp2,
     log_sum_exp_normalised as logsumexp_with_normalised,
@@ -726,11 +729,20 @@ pub fn run_importance_sampling(
                 // present by the up-front check in this function.
                 let n_occ = crate::stats::stacked_layout::group_count(subject);
                 let n_iov = model.n_kappa;
-                let n_b = stacked_width(n_eta, n_iov, n_occ);
-                let prior = joint_priors
-                    .as_ref()
-                    .expect("omega_iov present for IOV model (checked in run_importance_sampling)")
-                    .get(n_occ);
+                let n_b = saem_levels::width(model, subject);
+                // Nested levels: the prior follows the subject's groups, not its cell count.
+                let nested = model.has_nested_levels().then(|| {
+                    let (inv, log_det) = saem_levels::prior(model, params, subject, n_b);
+                    let mixture = DefensiveMixture::new(&inv, n_b, defensive_alpha);
+                    (inv, log_det, mixture)
+                });
+                let (inv, log_det, mixture) = match &nested {
+                    Some((inv, log_det, mixture)) => (inv, *log_det, mixture.as_ref()),
+                    None => {
+                        let p = joint_priors.as_ref().expect("checked above").get(n_occ);
+                        (&p.inv, p.log_det, p.mixture.as_ref())
+                    }
+                };
 
                 // Build joint posterior Hessian via FD
                 let h_joint = compute_joint_posterior_hessian(
@@ -741,7 +753,7 @@ pub fn run_importance_sampling(
                     kap,
                     &params.sigma.values,
                     &h_matrices[i],
-                    &prior.inv,
+                    inv,
                     n_eta,
                     n_iov,
                     n_occ,
@@ -749,15 +761,8 @@ pub fn run_importance_sampling(
                 );
 
                 // Build joint mode vector [eta_hat, kappa_1, ..., kappa_K]
-                let mut mode_joint = vec![0.0_f64; n_b];
-                for j in 0..n_eta {
-                    mode_joint[j] = eta_hat[j];
-                }
-                for (k, kappa_occ) in kap.iter().enumerate() {
-                    for ki in 0..n_iov {
-                        mode_joint[kappa_offset(n_eta, n_iov, k) + ki] = kappa_occ[ki];
-                    }
-                }
+                let cells = eta_hat.iter().chain(kap.iter().flat_map(|k| k.iter()));
+                let mode_joint = saem_levels::compact(model, subject, cells.copied().collect());
 
                 // Adapt the proposal onto the posterior (#2653) when asked, then
                 // draw the readout from it. Either way the draws come from the
@@ -773,15 +778,15 @@ pub fn run_importance_sampling(
                         &obs_nll,
                         &DVector::from_row_slice(&mode_joint),
                         &h_joint,
-                        &prior.inv,
-                        prior.log_det,
+                        inv,
+                        log_det,
                         n_b,
                         pilot_k,
                         nu,
                         subj_seed,
                         scratch,
                         adapt_passes,
-                        prior.mixture.as_ref(),
+                        mixture,
                         cancel,
                     )
                 } else {
@@ -794,14 +799,14 @@ pub fn run_importance_sampling(
                     &params.sigma.values,
                     center.as_slice(),
                     &h_final,
-                    &prior.inv,
-                    prior.log_det,
+                    inv,
+                    log_det,
                     n_b,
                     k_samples,
                     nu,
                     subj_seed,
                     scratch,
-                    prior.mixture.as_ref(),
+                    mixture,
                 )
             } else {
                 // Non-IOV path: eta-only sampling
@@ -2099,7 +2104,7 @@ pub(crate) fn compute_joint_posterior_hessian(
     _scratch: &mut EventPkParams,
 ) -> DMatrix<f64> {
     let n_obs = subject.observations.len();
-    let n_b = stacked_width(n_eta, n_iov, n_occ);
+    let n_b = omega_joint_inv.nrows();
 
     if n_obs == 0 {
         // No observations: posterior = prior
@@ -2173,9 +2178,15 @@ pub(crate) fn compute_joint_posterior_hessian(
         let mut kap_perturbed: Vec<Vec<f64>> =
             kappas.iter().map(|k| k.as_slice().to_vec()).collect();
 
+        // Under nested levels the cells of a group share a column, which sums their parts.
+        let lay = model.has_nested_levels().then(|| {
+            StackedLayout::sens_of_cached(model, subject).expect("a fit assigns the level cells")
+        });
+        let nested = lay.as_ref().and_then(|l| l.nested());
         for k in 0..n_occ {
-            let col_base = kappa_offset(n_eta, n_iov, k);
             for ki in 0..n_iov {
+                let col = nested
+                    .map_or_else(|| kappa_offset(n_eta, n_iov, k) + ki, |n| n.compact_index(k, ki));
                 let orig = kap_perturbed[k][ki];
                 let step = EPS * (1.0 + orig.abs());
 
@@ -2194,7 +2205,7 @@ pub(crate) fn compute_joint_posterior_hessian(
 
                 let inv_2step = 1.0 / (2.0 * step);
                 for j in 0..n_obs {
-                    j_full[(j, col_base + ki)] = (preds_plus[j] - preds_minus[j]) * inv_2step;
+                    j_full[(j, col)] += (preds_plus[j] - preds_minus[j]) * inv_2step;
                 }
             }
         }

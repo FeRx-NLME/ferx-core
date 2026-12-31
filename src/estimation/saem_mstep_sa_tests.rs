@@ -195,6 +195,7 @@ fn maximiser_tallied(
         extra,
         optimizer,
         tally,
+        &|_| None,
     )
 }
 
@@ -2245,6 +2246,7 @@ fn a_bobyqa_mstep_with_a_zero_residual_optimum_stops_on_the_absolute_floor() {
         &[],
         Bobyqa,
         None,
+        &|_| None,
     );
     let evals = MSTEP_EVALS.with(|c| c.get());
     let budget = mstep_budget(1, 3, 2, Bobyqa, false);
@@ -2358,7 +2360,8 @@ fn the_sigma_rows_are_the_general_score() {
         let extra = [etas[5..].to_vec()];
         let kappas = vec![kappas.clone(); 5];
         let kappas = (model.n_kappa > 0).then_some(kappas.as_slice());
-        let rows = sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[]);
+        let rows =
+            sigma_rows(&model, &population, &p.theta, &etas[..5], kappas, &extra, &[], &|_| None);
         let free: Vec<usize> = (0..ns).collect();
         let got = rows.score(&sigma, &free, true);
         assert_eq!(rows.score(&sigma, &free, false).val, got.val);
@@ -2399,4 +2402,47 @@ fn the_sigma_rows_are_the_general_score() {
         }
         assert!(want.1.iter().all(|g| g.abs() > 1e-3), "premise: {label} has a σ without a score");
     }
+}
+
+/// The check of the kept solves compares only those a step signed for, counts a kind of step as
+/// checked only once something was compared, and after a difference nothing is kept or signed.
+#[test]
+fn the_audit_compares_what_was_signed_for() {
+    let model = no_eta_theta_model();
+    let population = declined_ode_population(2);
+    let etas = vec![vec![0.1; model.n_eta], vec![-0.1; model.n_eta]];
+    let theta = vec![0.0; model.default_params.theta.len()];
+    let fresh = || {
+        let solve = |i: usize| {
+            let params = &model.default_params;
+            let target = Target::at(&model, &population.subjects[i], params, None, false);
+            (vec![], target.nll_kept(&etas[i]).1.expect("a solve"))
+        };
+        let kept = (0..2).map(|i| Some(solve(i)).into()).collect();
+        Hmc { on: true, kept, holds: (theta.clone(), etas.clone()), ..Default::default() }
+    };
+    let moved = vec![1.0; theta.len()];
+    let mut hmc = fresh();
+    assert!(!hmc.unchecked());
+    hmc.unchanged(Signer::Shift, &[0], &[], &moved, &etas);
+    // Another θ moved too, and nobody signed for that: no solve is used, none is compared.
+    hmc.audit(&moved, &etas, |_, _| false);
+    assert!(hmc.unchecked() && !hmc.distrust);
+    // One chain whose η moved unsigned; the other is right.
+    let mut hmc = fresh();
+    hmc.unchanged(Signer::Shift, &[0], &[], &theta, &etas);
+    let one = vec![etas[0].clone(), vec![0.7; model.n_eta]];
+    hmc.audit(&theta, &one, |i, _| i == 0);
+    assert!(!hmc.unchecked() && !hmc.distrust && hmc.preds(0, &theta, &etas).is_some());
+    // The same kind is not checked again, another one is.
+    hmc.unchanged(Signer::Shift, &[0], &[], &theta, &etas);
+    assert!(!hmc.unchecked());
+    hmc.unchanged(Signer::Density, &[], &[], &theta, &etas);
+    assert!(!hmc.unchecked(), "nothing moved");
+    hmc.unchanged(Signer::Group, &[0], &[], &theta, &etas);
+    assert!(hmc.unchecked());
+    hmc.audit(&theta, &etas, |i, _| i == 0);
+    assert!(hmc.distrust && hmc.preds(0, &theta, &etas).is_none());
+    hmc.unchanged(Signer::Group, &[0], &[], &moved, &etas);
+    assert_eq!(hmc.holds.0, theta, "signed after a difference");
 }
