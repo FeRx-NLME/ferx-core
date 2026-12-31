@@ -4078,6 +4078,38 @@ pub(crate) fn run_covariance_step_inner(
     // can sit far from it. `fit_method` keeps the estimator that produced the point, which
     // `compute_covariance_for` needs for its own #1781 gate.
     let fit_method = options.method;
+    // SAEM takes its standard errors from its own likelihood, not from an objective.
+    if fit_method == crate::types::EstimationMethod::Saem {
+        match crate::estimation::saem_se::covariance_step(
+            x_hat, template, model, population, eta_hats, kappas, options,
+        ) {
+            Ok(mut out) => {
+                warnings.append(&mut out.warnings);
+                out.warnings = warnings;
+                return out;
+            }
+            Err(reason) => warnings.push(format!(
+                "SAEM standard errors: its own likelihood is not served for {reason}, so they \
+                 are taken from the {} objective.",
+                if matches!(
+                    cov_objective_route(
+                        fit_method,
+                        model.has_non_gaussian(),
+                        model.n_eta,
+                        template.mixture.is_some(),
+                        model.n_kappa > 0,
+                    ),
+                    CovObjectiveRoute::Quadrature { .. }
+                ) {
+                    "quadrature"
+                } else if options.interaction {
+                    "FOCEI"
+                } else {
+                    "FOCE"
+                }
+            )),
+        }
+    }
     let quadrature_options;
     let options = match cov_objective_route(
         fit_method,

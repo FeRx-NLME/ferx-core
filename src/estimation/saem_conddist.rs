@@ -166,30 +166,288 @@ fn ess_warning(ess: impl ExactSizeIterator<Item = f64>, nsamp: usize) -> Vec<Str
     )]
 }
 
-/// `saem_kernel = hmc`: `burnin` transitions, then one `draws` per transition. `false`, with
-/// nothing drawn from `rng`, where the engine has no curvature or gradient for the subject.
-#[allow(clippy::too_many_arguments)]
-fn hmc_chain(
-    model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: &[f64],
-    schedule: Option<&EventSchedule>, options: &FitOptions, rng: &mut StdRng, draws: &mut Draws,
-) -> bool {
-    let Some(p) = Posterior::at(model, subject, params, Some(warm), schedule, options) else {
-        return false;
-    };
-    let target = Target::at(model, subject, params, schedule, false);
-    let mut chain = Chain { z: p.mode.clone(), nll: f64::NAN, at: None };
-    let burnin = options.saem_conddist_burnin;
-    for sweep in 0..burnin + options.saem_conddist_nsamp.max(1) {
-        // A chain keeps its gradient, so only the first call can find none.
-        if transition(&mut chain, &p.l, &target, rng).is_none() {
-            return false;
+/// One subject's chain at fixed parameters under the kernel of the fit: the warm start and the
+/// burn-in come with the first [`Sampler::draw`], then one draw per call.
+pub(crate) struct Sampler<'a> {
+    model: &'a CompiledModel,
+    subject: &'a Subject,
+    params: &'a ModelParameters,
+    schedule: Option<EventSchedule>,
+    rng: StdRng,
+    warm: (Vec<f64>, Vec<Vec<f64>>),
+    n_mh_steps: usize,
+    n_cw_sweeps: usize,
+    /// Per-coordinate componentwise proposal SDs (√marginal variance), floored to match the
+    /// Ω diagonal floor.
+    cw_sd: Vec<f64>,
+    burnin: usize,
+    adapt_interval: usize,
+    sweep: usize,
+    kernel: Kernel,
+}
+
+enum Kernel {
+    Hmc(Chain, nalgebra::DMatrix<f64>),
+    Walk(Box<Walk>),
+}
+
+/// The random walk's state: the point, its NLL, the step scales and the acceptance counts of
+/// the current adaptation window.
+struct Walk {
+    eta: Vec<f64>,
+    kappas: Vec<Vec<f64>>,
+    nll: f64,
+    scratch: MhScratch,
+    step_block: f64,
+    step_cw: Vec<f64>,
+    step_kappa: f64,
+    acc_b: usize,
+    prop_b: usize,
+    acc_c: Vec<usize>,
+    prop_c: usize,
+    acc_k: usize,
+    prop_k: usize,
+}
+
+impl<'a> Sampler<'a> {
+    /// `params` are the subject's class's; `stream` keys the chain's random numbers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model: &'a CompiledModel, population: &'a Population, i: usize,
+        params: &'a ModelParameters, warm_eta: &DVector<f64>, warm_kappas: &[DVector<f64>],
+        options: &FitOptions, stream: u64,
+    ) -> Self {
+        let subject = &population.subjects[i];
+        let n_eta = model.n_eta;
+        let n_mh_steps = crate::estimation::saem::resolve_n_mh_steps(
+            options.saem_n_mh_steps,
+            population.n_obs(),
+            population.subjects.len(),
+            n_eta,
+        );
+        let burnin = options.saem_conddist_burnin;
+        let kappas = if model.n_kappa > 0 { warm_kappas } else { &[] };
+        let mut sampler = Self {
+            model,
+            subject,
+            params,
+            // The η-independent schedule, as in the SAEM E-step: built once, not per proposal.
+            schedule: crate::estimation::inner_optimizer::cacheable_schedule(model, subject),
+            rng: StdRng::seed_from_u64(crate::rng::stream_seed(
+                options.saem_seed.unwrap_or(12345),
+                &[stream, i as u64],
+            )),
+            warm: (
+                warm_eta.iter().copied().collect(),
+                kappas.iter().map(|k| k.iter().copied().collect()).collect(),
+            ),
+            n_mh_steps,
+            // Componentwise sweep count is the main loop's, by construction — the same
+            // helper, not a copy of its arithmetic.
+            n_cw_sweeps: crate::estimation::saem::componentwise_sweeps(n_mh_steps, n_eta),
+            cw_sd: (0..n_eta)
+                .map(|j| params.omega.matrix[(j, j)].max(SAEM_OMEGA_DIAG_FLOOR).sqrt())
+                .collect(),
+            burnin,
+            // Decouple from saem_adapt_interval: scale with burn-in so adaptation
+            // fires ~10 times regardless of the user's saem_adapt_interval setting.
+            // With the default burnin=20 this gives interval=2; with burnin=500 → 50
+            // (matching saem_adapt_interval's default, preserving validated behaviour).
+            adapt_interval: (burnin / 10).max(1),
+            sweep: 0,
+            kernel: Kernel::Walk(Box::new(Walk::new(n_eta))),
+        };
+        // A density with a positive edge keeps the walk, as in the fit.
+        if options.saem_kernel == SaemKernel::Hmc && edge_kind(model).is_none() {
+            let z = levels::chain_z(model, subject, &sampler.warm.0, &sampler.warm.1);
+            let schedule = sampler.schedule.as_ref();
+            if let Some(p) = Posterior::at(model, subject, params, Some(&z), schedule, options) {
+                let chain = Chain { z: p.mode.clone(), nll: f64::NAN, at: None };
+                sampler.kernel = Kernel::Hmc(chain, p.l);
+                return sampler;
+            }
         }
-        if sweep >= burnin {
+        sampler.start_walk();
+        sampler
+    }
+
+    /// Start the walk at the warm start, the EBE mode.
+    fn start_walk(&mut self) {
+        let (model, subject, params) = (self.model, self.subject, self.params);
+        let Kernel::Walk(w) = &mut self.kernel else { return };
+        let (omega, sigma, theta) = (&params.omega, &params.sigma.values, &params.theta);
+        // The η-independent NLL inputs and the proposal buffers are built here, not per proposal.
+        w.scratch.begin_subject(model, subject, theta, model.n_eta);
+        (w.eta, w.kappas) = self.warm.clone();
+        // Prior + observation likelihood: the baseline the MH acceptance ratio differences.
+        let iov = params.omega_iov.as_ref();
+        w.nll = if model.n_kappa > 0 {
+            individual_nll_iov(model, subject, theta, &w.eta, &w.kappas, omega, iov, sigma)
+        } else {
+            individual_nll(model, subject, theta, &w.eta, omega, sigma)
+        };
+    }
+
+    /// The next draw, the occasion effects stacked behind the η.
+    pub(crate) fn draw(&mut self) -> Vec<f64> {
+        while self.sweep < self.burnin {
+            self.step();
+        }
+        self.step();
+        match &self.kernel {
             // One κ vector per cell, as the random walk stores them.
-            draws.push(&levels::stacked(model, subject, &chain.z));
+            Kernel::Hmc(chain, _) => {
+                levels::stacked(self.model, self.subject, &chain.z).into_owned()
+            }
+            Kernel::Walk(w) => w.eta.iter().chain(w.kappas.iter().flatten()).copied().collect(),
         }
     }
-    true
+
+    fn step(&mut self) {
+        let (model, subject, params) = (self.model, self.subject, self.params);
+        if let Kernel::Hmc(chain, l) = &mut self.kernel {
+            let target = Target::at(model, subject, params, self.schedule.as_ref(), false);
+            // A chain keeps its gradient, so only the first call can find none, and nothing has
+            // been drawn then: the walk takes over.
+            if transition(chain, l, &target, &mut self.rng).is_some() {
+                self.sweep += 1;
+                return;
+            }
+            self.kernel = Kernel::Walk(Box::new(Walk::new(model.n_eta)));
+            self.start_walk();
+        }
+        let Kernel::Walk(w) = &mut self.kernel else { return };
+        let (theta, omega, sigma) = (&params.theta, &params.omega, &params.sigma.values);
+        let omega_iov_opt = params.omega_iov.as_ref();
+        let (n_eta, n_kappa) = (model.n_eta, model.n_kappa);
+        let (n_mh_steps, n_cw_sweeps) = (self.n_mh_steps, self.n_cw_sweeps);
+        // Kernel 1: block random-walk move (η | κ for IOV). The
+        // kappas tuple is rebuilt inline so the immutable borrow of
+        // `kappas` ends before the kappa kernel mutates it below.
+        let (nb, nll_b) = mh_steps(
+            &mut w.eta,
+            w.nll,
+            subject,
+            model,
+            theta,
+            omega,
+            sigma,
+            w.step_block,
+            None,
+            &mut self.rng,
+            n_mh_steps,
+            &mut w.scratch,
+            self.schedule.as_ref(),
+            omega_iov_opt.map(|iov| (w.kappas.as_slice(), iov)),
+        );
+        w.nll = nll_b;
+        w.acc_b += nb;
+        w.prop_b += n_mh_steps;
+
+        // Kernel 2: componentwise decorrelating sweep. Returns per-eta
+        // acceptance counts; the total-proposal count is ignored in favour
+        // of the per-eta `n_cw_sweeps` so each eta adapts on its own rate.
+        if n_cw_sweeps > 0 {
+            let (per_eta_nc, _n_prop_cw, nll_c) = mh_steps_componentwise(
+                &mut w.eta,
+                w.nll,
+                subject,
+                model,
+                theta,
+                omega,
+                sigma,
+                &w.step_cw,
+                &self.cw_sd,
+                &mut self.rng,
+                n_cw_sweeps,
+                &mut w.scratch,
+                self.schedule.as_ref(),
+                omega_iov_opt.map(|iov| (w.kappas.as_slice(), iov)),
+            );
+            w.nll = nll_c;
+            for j in 0..n_eta {
+                w.acc_c[j] += per_eta_nc[j];
+            }
+            w.prop_c += n_cw_sweeps;
+        }
+
+        // Kernel 3: per-occasion kappa move (IOV only).
+        if n_kappa > 0 {
+            if let Some(iov) = omega_iov_opt {
+                let (nk, pk, nll_k) = mh_kappa_steps(
+                    &mut w.kappas,
+                    w.nll,
+                    subject,
+                    model,
+                    theta,
+                    &w.eta,
+                    omega,
+                    iov,
+                    sigma,
+                    w.step_kappa,
+                    &mut self.rng,
+                    self.schedule.as_ref(),
+                    w.scratch.pk(),
+                );
+                w.nll = nll_k;
+                w.acc_k += nk;
+                w.prop_k += pk;
+            }
+        }
+
+        // Adapt step scales during burn-in only, then freeze so the
+        // retained draws come from a fixed (time-homogeneous) kernel.
+        if self.sweep < self.burnin && (self.sweep + 1) % self.adapt_interval == 0 {
+            adapt_scale(&mut w.step_block, w.acc_b, w.prop_b, 0.40);
+            w.acc_b = 0;
+            w.prop_b = 0;
+            if n_cw_sweeps > 0 {
+                // Per-eta adaptation toward the 1-D optimum (~0.44; Roberts
+                // & Rosenthal 2001), mirroring the main loop's componentwise
+                // adaptation including its 1e-6 floor (vs 0.01 for the block
+                // kernel) so near-deterministic etas aren't over-stepped.
+                for j in 0..n_eta {
+                    let rate = w.acc_c[j] as f64 / w.prop_c.max(1) as f64;
+                    if rate > 0.44 {
+                        w.step_cw[j] = (w.step_cw[j] * 1.1).min(5.0);
+                    } else {
+                        w.step_cw[j] = (w.step_cw[j] * 0.9).max(1e-6);
+                    }
+                    w.acc_c[j] = 0;
+                }
+                w.prop_c = 0;
+            }
+            if n_kappa > 0 {
+                adapt_scale(&mut w.step_kappa, w.acc_k, w.prop_k, 0.40);
+                w.acc_k = 0;
+                w.prop_k = 0;
+            }
+        }
+        self.sweep += 1;
+    }
+}
+
+impl Walk {
+    fn new(n_eta: usize) -> Self {
+        Self {
+            eta: Vec::new(),
+            kappas: Vec::new(),
+            nll: f64::NAN,
+            scratch: MhScratch::default(),
+            // Block init matches the main SAEM loop (0.3, not the block target 0.40).
+            // The componentwise kernel adapts a *per-eta* scale (one coordinate at a
+            // time), mirroring the main loop's `cw_step_scales[i]`.
+            step_block: 0.3,
+            step_cw: vec![1.0; n_eta],
+            step_kappa: 0.3,
+            acc_b: 0,
+            prop_b: 0,
+            acc_c: vec![0; n_eta],
+            prop_c: 0,
+            acc_k: 0,
+            prop_k: 0,
+        }
+    }
 }
 
 /// Run the conditional-distribution pass at fixed population parameters.
@@ -214,32 +472,11 @@ pub(crate) fn conditional_distribution(
 ) -> (CondDist, Vec<String>) {
     let n_subjects = population.subjects.len();
     let n_eta = model.n_eta;
-    let n_kappa = model.n_kappa;
     let maps = crate::stats::eta_density::model_effect_maps(model, &params.theta);
 
     let nsamp = options.saem_conddist_nsamp.max(1);
     let burnin = options.saem_conddist_burnin;
     let keep = options.saem_conddist_keep_samples;
-    let n_mh_steps = crate::estimation::saem::resolve_n_mh_steps(
-        options.saem_n_mh_steps,
-        population.n_obs(),
-        n_subjects,
-        n_eta,
-    );
-    // Decouple from saem_adapt_interval: scale with burn-in so adaptation
-    // fires ~10 times regardless of the user's saem_adapt_interval setting.
-    // With the default burnin=20 this gives interval=2; with burnin=500 → 50
-    // (matching saem_adapt_interval's default, preserving validated behaviour).
-    let adapt_interval = (burnin / 10).max(1);
-    let master_seed = options.saem_seed.unwrap_or(12345);
-
-    // Componentwise sweep count is the main loop's, by construction — the same
-    // helper, not a copy of its arithmetic.
-    let n_cw_sweeps = crate::estimation::saem::componentwise_sweeps(n_mh_steps, n_eta);
-
-    let omega_iov_opt = params.omega_iov.as_ref();
-    let theta = &params.theta;
-
     let by_class: Vec<ModelParameters> = mixest.map_or_else(Vec::new, |_| {
         let n_classes = params.mixture.as_ref().map_or(0, |m| m.omega.len());
         (0..n_classes).map(|c| class_params(params, c)).collect()
@@ -250,197 +487,21 @@ pub(crate) fn conditional_distribution(
     let mut varies = variances(&params.omega);
     varies.extend(params.omega_iov.as_ref().map(variances).unwrap_or_default());
 
-    let results: Vec<SubjResult> =
-        crate::par::map_init(population.subjects.len(), MhScratch::default, |mh_scratch, i| {
-            let subject = &population.subjects[i];
-            let class = mixest.map(|c| c[i]);
-            let _class = class.map(|c| MixtureClassGuard::enter(c + 1));
-            let params = class.map_or(params, |c| &by_class[c]);
-            let (omega, sigma) = (&params.omega, &params.sigma.values);
-            // Per-coordinate componentwise proposal SDs (√marginal variance), floored to
-            // match the Ω diagonal floor.
-            let cw_sd: Vec<f64> = (0..n_eta)
-                .map(|j| omega.matrix[(j, j)].max(SAEM_OMEGA_DIAG_FLOOR).sqrt())
-                .collect();
-            let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(
-                master_seed,
-                &[CONDDIST_STREAM_TAG, i as u64],
-            ));
-            // Same per-subject hoist as the SAEM E-step: the η-independent NLL
-            // inputs and the proposal buffers are rebuilt here, not per proposal.
-            mh_scratch.begin_subject(model, subject, theta, n_eta);
-            // Same once-per-subject schedule cache as the SAEM E-step. Here the
-            // conditional-distribution sweep visits each subject once, so this
-            // builds it once rather than once per proposal.
-            let schedule = crate::estimation::inner_optimizer::cacheable_schedule(model, subject);
-
-            // Warm-start the chain at the EBE mode.
-            let mut eta: Vec<f64> = warm_etas[i].iter().copied().collect();
-            let mut kappas: Vec<Vec<f64>> = if n_kappa > 0 {
-                warm_kappas[i].iter().map(|k| k.iter().copied().collect()).collect()
-            } else {
-                Vec::new()
-            };
-
-            let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
-            // A density with a positive edge keeps the walk, as in the fit.
-            if options.saem_kernel == SaemKernel::Hmc && edge_kind(model).is_none() {
-                let warm = levels::chain_z(model, subject, &eta, &kappas);
-                let schedule = schedule.as_ref();
-                if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
-                {
-                    return draws.finish(&varies);
-                }
-            }
-
-            // Initial posterior NLL at the warm start (prior + observation
-            // likelihood) — the baseline the MH acceptance ratio differences.
-            let mut nll = if n_kappa > 0 {
-                individual_nll_iov(
-                    model,
-                    subject,
-                    theta,
-                    &eta,
-                    &kappas,
-                    omega,
-                    omega_iov_opt,
-                    sigma,
-                )
-            } else {
-                individual_nll(model, subject, theta, &eta, omega, sigma)
-            };
-
-            // Per-subject adaptive step scales (block / componentwise / kappa).
-            // Block init matches the main SAEM loop (0.3, not the block target 0.40).
-            // The componentwise kernel adapts a *per-eta* scale (one coordinate at
-            // a time), mirroring the main loop's `cw_step_scales[i]` — each eta can
-            // reach its own optimal acceptance independently.
-            let mut step_block = 0.3_f64;
-            let mut step_cw = vec![1.0_f64; n_eta];
-            let mut step_kappa = 0.3_f64;
-
-            // Acceptance counters within the current adaptation window. The
-            // componentwise kernel tracks per-eta acceptance (each eta adapts
-            // independently); `prop_c` counts proposals *per eta* (every sweep
-            // proposes each eta exactly once).
-            let (mut acc_b, mut prop_b) = (0usize, 0usize);
-            let mut acc_c = vec![0usize; n_eta];
-            let mut prop_c = 0usize;
-            let (mut acc_k, mut prop_k) = (0usize, 0usize);
-
-            let total_sweeps = burnin + nsamp;
-            for sweep in 0..total_sweeps {
-                // Kernel 1: block random-walk move (η | κ for IOV). The
-                // kappas tuple is rebuilt inline so the immutable borrow of
-                // `kappas` ends before the kappa kernel mutates it below.
-                let (nb, nll_b) = mh_steps(
-                    &mut eta,
-                    nll,
-                    subject,
-                    model,
-                    theta,
-                    omega,
-                    sigma,
-                    step_block,
-                    None,
-                    &mut rng,
-                    n_mh_steps,
-                    mh_scratch,
-                    schedule.as_ref(),
-                    omega_iov_opt.map(|iov| (kappas.as_slice(), iov)),
-                );
-                nll = nll_b;
-                acc_b += nb;
-                prop_b += n_mh_steps;
-
-                // Kernel 2: componentwise decorrelating sweep. Returns per-eta
-                // acceptance counts; the total-proposal count is ignored in favour
-                // of the per-eta `n_cw_sweeps` so each eta adapts on its own rate.
-                if n_cw_sweeps > 0 {
-                    let (per_eta_nc, _n_prop_cw, nll_c) = mh_steps_componentwise(
-                        &mut eta,
-                        nll,
-                        subject,
-                        model,
-                        theta,
-                        omega,
-                        sigma,
-                        &step_cw,
-                        &cw_sd,
-                        &mut rng,
-                        n_cw_sweeps,
-                        mh_scratch,
-                        schedule.as_ref(),
-                        omega_iov_opt.map(|iov| (kappas.as_slice(), iov)),
-                    );
-                    nll = nll_c;
-                    for j in 0..n_eta {
-                        acc_c[j] += per_eta_nc[j];
-                    }
-                    prop_c += n_cw_sweeps;
-                }
-
-                // Kernel 3: per-occasion kappa move (IOV only).
-                if n_kappa > 0 {
-                    if let Some(iov) = omega_iov_opt {
-                        let (nk, pk, nll_k) = mh_kappa_steps(
-                            &mut kappas,
-                            nll,
-                            subject,
-                            model,
-                            theta,
-                            &eta,
-                            omega,
-                            iov,
-                            sigma,
-                            step_kappa,
-                            &mut rng,
-                            schedule.as_ref(),
-                            mh_scratch.pk(),
-                        );
-                        nll = nll_k;
-                        acc_k += nk;
-                        prop_k += pk;
-                    }
-                }
-
-                // Adapt step scales during burn-in only, then freeze so the
-                // retained draws come from a fixed (time-homogeneous) kernel.
-                if sweep < burnin && (sweep + 1) % adapt_interval == 0 {
-                    adapt_scale(&mut step_block, acc_b, prop_b, 0.40);
-                    acc_b = 0;
-                    prop_b = 0;
-                    if n_cw_sweeps > 0 {
-                        // Per-eta adaptation toward the 1-D optimum (~0.44; Roberts
-                        // & Rosenthal 2001), mirroring the main loop's componentwise
-                        // adaptation including its 1e-6 floor (vs 0.01 for the block
-                        // kernel) so near-deterministic etas aren't over-stepped.
-                        for j in 0..n_eta {
-                            let rate = acc_c[j] as f64 / prop_c.max(1) as f64;
-                            if rate > 0.44 {
-                                step_cw[j] = (step_cw[j] * 1.1).min(5.0);
-                            } else {
-                                step_cw[j] = (step_cw[j] * 0.9).max(1e-6);
-                            }
-                            acc_c[j] = 0;
-                        }
-                        prop_c = 0;
-                    }
-                    if n_kappa > 0 {
-                        adapt_scale(&mut step_kappa, acc_k, prop_k, 0.40);
-                        acc_k = 0;
-                        prop_k = 0;
-                    }
-                }
-
-                if sweep >= burnin {
-                    let stacked = eta.iter().chain(kappas.iter().flatten());
-                    draws.push(&stacked.copied().collect::<Vec<f64>>());
-                }
-            }
-
-            draws.finish(&varies)
-        });
+    let results: Vec<SubjResult> = crate::par::map(population.subjects.len(), |i| {
+        let class = mixest.map(|c| c[i]);
+        let _class = class.map(|c| MixtureClassGuard::enter(c + 1));
+        let params = class.map_or(params, |c| &by_class[c]);
+        let kappas = warm_kappas.get(i).map_or(&[][..], Vec::as_slice);
+        #[rustfmt::skip]
+        let mut chain = Sampler::new(
+            model, population, i, params, &warm_etas[i], kappas, options, CONDDIST_STREAM_TAG,
+        );
+        let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
+        for _ in 0..nsamp {
+            draws.push(&chain.draw());
+        }
+        draws.finish(&varies)
+    });
 
     let warnings = ess_warning(results.iter().map(|r| r.ess), nsamp);
 

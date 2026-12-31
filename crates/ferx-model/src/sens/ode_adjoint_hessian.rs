@@ -213,6 +213,33 @@ fn cov_hessian(
     hessian_with(&sc, subject, pt.template, pt.x, objective, sel)
 }
 
+/// Derivatives of one subject's `U = −log p(y, η)` at `η = z` (the stacked `[η, κ]` under
+/// IOV) along `dirs`: per direction a packed coordinate it moves (or none) and its η tangent.
+/// `∂U/∂u_a`, and with `second` also `∂²U/∂u_a∂u_b`. `None` outside the adjoint's scope.
+pub fn subject_joint_derivatives(
+    model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, z: &[f64],
+    dirs: &[(Option<usize>, Vec<f64>)], second: bool,
+) -> Option<(Vec<f64>, Option<DMatrix<f64>>)> {
+    let sc = super::scope(model, subject, pt, z)?;
+    let ctx = LikCtx::new(sc.model, subject, sc.params);
+    let so = stacked_omega(sc.model, subject, pt.template, sc.params, sc.width);
+    let plan = CovPlan::new(&ctx, &sc, subject, pt.template, pt.x, Objective::Joint, &so, None);
+    let dirs: Vec<Dir> =
+        dirs.iter().map(|(x, eta)| Dir { x: *x, z: None, eta: eta.clone() }).collect();
+    let (g, h) = if second {
+        let (g, h) = psi_along(&plan, &vec![0.0; sc.width], &dirs)?;
+        (g.as_slice().to_vec(), Some(h))
+    } else {
+        let run = plan.run(&[], 0)?;
+        let mut seed = vec![0.0; 1 + sc.width];
+        seed[0] = 1.0;
+        let row = plan.reverse(&run, &[seed])?.pop()?;
+        (dirs.iter().map(|d| plan.along(&row, d)).collect(), None)
+    };
+    let finite = g.iter().chain(h.iter().flat_map(|h| h.iter())).all(|v| v.is_finite());
+    finite.then_some((g, h))
+}
+
 /// The exact mode response `dη̂/dx` (one `n_eta`-vector, stacked `[η, κ]` under IOV, per
 /// packed coordinate) at the EBE `eta_hat` of `unpack_params(x)`: the EBE warm-start
 /// predictor's Jacobian (Almquist Eq. 48), FOCE's frozen-variance mode included.
@@ -250,7 +277,7 @@ fn subject_adjoint_eta_dx_at(
 pub fn cov_non_gaussian_served(model: &CompiledModel, objective: Objective) -> bool {
     cfg!(feature = "survival")
         && match objective {
-            Objective::Foce | Objective::Focei | Objective::Agq { .. } => true,
+            Objective::Foce | Objective::Focei | Objective::Agq { .. } | Objective::Joint => true,
         }
         && crate::estimation::inner_settings::non_gaussian_endpoints_served(model)
 }
@@ -434,7 +461,9 @@ fn psi_passes(
     lane: &mut impl FnMut(usize, f64, &dyn Fn(&Dir) -> f64),
 ) -> Option<()> {
     let n = plan.pn();
-    let width = pass_width(plan.structured(), dirs.len());
+    // The joint's kernel is its likelihood alone, which a wide pass does not grow (#2980).
+    let wide = plan.structured() || plan.objective == Objective::Joint;
+    let width = pass_width(wide, dirs.len());
     let l = 1 + width;
     plan.prepare(dirs);
     for (c, chunk) in dirs.chunks(width).enumerate() {
@@ -1026,6 +1055,7 @@ impl<'a> CovPlan<'a> {
             Objective::Foce => (0u8, 0),
             Objective::Focei => (1, 0),
             Objective::Agq { n_agq, exact } => (2 + exact as u8, n_agq),
+            Objective::Joint => (4, 0),
         };
         let variant = super::kernel::variant_of(&(
             6u8,
@@ -1323,7 +1353,7 @@ impl<'a> CovPlan<'a> {
         let lb = 1 + pn + nq;
         let (interaction, n_agq) = match self.objective {
             Objective::Foce => (false, 1),
-            Objective::Focei => (true, 1),
+            Objective::Focei | Objective::Joint => (true, 1),
             Objective::Agq { n_agq, .. } => (true, n_agq),
         };
         let has_ng = !subject.obs_records.is_empty();
@@ -1624,6 +1654,10 @@ impl<'a> CovPlan<'a> {
                         &p,
                     )?,
                 }
+            }
+            Objective::Joint => {
+                let q = ng.as_ref().map_or(c(0.0), |n| n.q);
+                (inner_l(ctx, &f, &eo, &p, None)? + q, vec![c(0.0); pn])
             }
             Objective::Agq { n_agq, exact } => {
                 // The anchor H_a — the exact Hessian over the predictions' (f, G, Q), or
