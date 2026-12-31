@@ -105,11 +105,26 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
         let back = t.lift(&low, p);
         assert!((&back.omega.matrix - &p.omega.matrix).amax() <= 1e-15, "{:?}", back.omega.matrix);
         assert_eq!(back.theta, p.theta);
-        for z in [[0.4, -0.7], [-1.6, 0.2], [2.1, 1.3]] {
+        for z in [
+            [0.4, -0.7],
+            [-1.6, 0.2],
+            [2.1, 1.3],
+            [6.0, -8.0],
+            [-6.0, 8.0],
+            [8.0, -6.0],
+            [-8.0, 6.0],
+        ] {
             let (latent, jac) = t.lift_eta(&low.theta, &DVector::from_row_slice(&z), false, 1);
             let back = t.lower_eta(&low.theta, &latent, false, 1);
-            let off = (back - DVector::from_row_slice(&z)).amax();
-            assert!(off <= 1e-12, "case {case} at {z:?}: the scores come back off by {off:e}");
+            // What rounding the latent leaves of the scores: its ulps through `∂z/∂latent`,
+            // large where an untruncated effect has all but reached its support's edge.
+            let ulps = latent.map(|x| 4.0 * f64::EPSILON * (1.0 + x.abs()));
+            let room = jac.clone().try_inverse().map(|j| j.abs() * ulps);
+            for k in 0..2 {
+                let off = (back[k] - z[k]).abs();
+                let bound = 1e-12 + room.as_ref().map_or(f64::INFINITY, |r| r[k]);
+                assert!(off <= bound, "case {case} at {z:?}: score {k} off by {off:e} > {bound:e}");
+            }
             let read = |m: &CompiledModel, th: &[f64], eta: &[f64]| -> PkParams {
                 (m.pk_param_fn)(th, eta, &HashMap::new(), 0.0)
             };
@@ -117,7 +132,8 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
             for k in 0..2 {
                 assert!((a.values[k] / b.values[k] - 1.0).abs() <= 1e-13, "{k}: {a:?} {b:?}");
             }
-            for j in 0..2 {
+            // Differences of the latent resolve its slope only away from the edges.
+            for j in (0..2).filter(|_| z.iter().all(|v| v.abs() < 3.0)) {
                 let at = |h: f64| {
                     let mut w = DVector::from_row_slice(&z);
                     w[j] += h;

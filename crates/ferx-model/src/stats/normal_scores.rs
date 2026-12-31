@@ -277,15 +277,13 @@ impl Score {
             E::Theta(t) => c(theta[*t]),
             _ => unreachable!("a quantile's argument is a θ or a number"),
         }));
-        let x = self.q.value(&args);
+        let (x, gaps) = self.q.value_and_gaps(&args);
         // The inverse of the map the model reads a latent through.
-        let bound = |k: usize| args[2 + self.q.kind.shapes().len() + k];
         use crate::stats::eta_density::DomainMap as D;
-        match (self.q.lo, self.q.hi) {
-            (true, true) => ((x - bound(0)) / (bound(1) - x)).ln(),
-            (true, false) => (x - bound(0)).ln(),
-            (false, true) => (bound(0) - x).ln(),
-            (false, false) => match self.q.kind.map() {
+        match gaps {
+            [Some(above), Some(below)] => above.ln() - below.ln(),
+            [Some(d), None] | [None, Some(d)] => d.ln(),
+            [None, None] => match self.q.kind.map() {
                 D::Identity => x,
                 D::Exp => x.ln(),
                 D::InvLogit => (x / (c(1.0) - x)).ln(),
