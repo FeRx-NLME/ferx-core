@@ -8700,6 +8700,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // A token arm ahead of the prose ones, whose "covariance step" arms read failure.
         (WarningSeverity::Warning, WarningCode::CovarianceStep)
     } else if lower.starts_with("w_density_foce_conditional")
+        // The same kind of finding: what the stage's objective is worth on this model.
+        || lower.starts_with("w_likelihood_not_smooth")
         || lower.starts_with("w_density_no_objective")
     {
         // #2669: what a density fit's objective is. Token arm ahead of the prose ones, whose
