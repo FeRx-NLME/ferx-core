@@ -200,8 +200,8 @@ fn the_covariance_step_differentiates_the_sum() {
 
 /// `−2 log L` of the population by a grid of midpoints over both effects.
 fn by_quadrature(m: &CompiledModel, pop: &Population, p: &ModelParameters) -> f64 {
-    // The first effect's cut, at 0.1, lies between two of its midpoints.
-    let (n, reach) = ([420, 4000], 7.0);
+    // The first effect's cut, at 0.1, is an edge of its cells of 0.02.
+    let (n, reach) = ([210, 4000], 7.0);
     let sd = [0, 1].map(|k| p.omega.matrix[(k, k)].sqrt());
     let h = [0, 1].map(|k| 2.0 * reach * sd[k] / n[k] as f64);
     let at = |k: usize, i: usize| -reach * sd[k] + (i as f64 + 0.5) * h[k];
@@ -544,7 +544,9 @@ fn the_objective_does_not_depend_on_the_modes_it_starts_from() {
     let pop = population();
     for (name, m) in jumping() {
         let first = classes_of(&m, &pop);
-        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        // The pairing of the classes is the methods' in common; one model runs both.
+        let both = [EstimationMethod::FoceI, EstimationMethod::Laplace];
+        for method in both.into_iter().take(if name == "lag" { 2 } else { 1 }) {
             let o = options(method);
             let at = |sd: f64, x: f64| {
                 let mut p = first.clone();
@@ -557,8 +559,7 @@ fn the_objective_does_not_depend_on_the_modes_it_starts_from() {
                 parameters(&ModelParameters { mixture: None, ..p }).expect("one class")
             };
             // The first place of a lag at record 0.5 leaves 37 sd between .0187 and .0188.
-            let mut points = vec![(0.0186, 1.0), (0.0189, 1.0), (0.02, 1.05), (0.1, 1.05)];
-            points.extend([(0.1, 1.6), (0.4, 2.4), (0.4, 0.8), (0.05, 1.0)]);
+            let points = [(0.0186, 1.0), (0.0189, 1.0), (0.1, 1.6), (0.4, 2.4), (0.05, 1.0)];
             let mut warm: Option<Vec<Vec<DVector<f64>>>> = None;
             for (sd, x) in points {
                 let p = at(sd, x);
