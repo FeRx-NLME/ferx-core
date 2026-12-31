@@ -172,8 +172,8 @@ rows are scored as without them: prediction `θ + η` of the covariate, variance
 `EPSCOV²`, no occasion effect and no `iiv_on_ruv` scale, so the occasion label of a
 `FREMTYPE` record does not matter. `focei`, `laplace`, FOCEI quadrature (`n_agq`),
 `gn`, `saem`, `vi` and `imp` run such a model. A stage without interaction (`foce`, or
-`gn` with `interaction = false`, or `saem`, `imp` or `vi` with `interaction = false`) is refused
-before the fit with `E_IOV_FREM_METHOD`.
+`gn` with `interaction = false`, or `saem`, `imp`, `bayes` or `vi` with `interaction = false`, an
+option of the R and Rust APIs) is refused before the fit with `E_IOV_FREM_METHOD`.
 
 The FOCEI marginal is checked against three reductions: one occasion merged into the
 η, the covariate rows alone (a closed form), and the closed form of the covariate rows

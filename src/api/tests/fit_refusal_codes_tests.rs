@@ -410,14 +410,18 @@ fn frem_beside_kappa_without_interaction_is_refused() {
     let foce_src = src.replace("method           = focei", "method           = foce");
     assert!(check_codes(&foce_src).contains(&"E_IOV_FREM_METHOD".to_string()));
     assert!(!check_codes(&src).contains(&"E_IOV_FREM_METHOD".to_string()));
-    // The Monte-Carlo and VI stages end on the same marginal under `interaction = false`.
-    for method in ["saem", "imp", "vi"] {
-        let at = |flag: &str| {
-            let stage = format!("method           = {method}{flag}");
-            check_codes(&src.replace("method           = focei", &stage))
+    // The Monte-Carlo, Bayes and VI stages end on the same marginal when the API turns
+    // interaction off (there is no model-file key for it).
+    use EstimationMethod::{Bayes, Imp, Saem, Vi};
+    for method in [Saem, Imp, Bayes, Vi] {
+        let at = |interaction| {
+            let opts = FitOptions { method, interaction, ..FitOptions::default() };
+            crate::api::validation::check_iov_frem(&model, &opts)
+                .iter()
+                .any(|d| d.code == "E_IOV_FREM_METHOD")
         };
-        assert!(at("\n  interaction      = false").contains(&"E_IOV_FREM_METHOD".to_string()));
-        assert!(!at("").contains(&"E_IOV_FREM_METHOD".to_string()), "{method}");
+        assert!(at(false), "{method:?}");
+        assert!(!at(true), "{method:?}");
     }
 }
 
