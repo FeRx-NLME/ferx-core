@@ -45,7 +45,9 @@ use crate::pk::event_driven::EventSchedule;
 use crate::pk::{compute_predictions_with_tv_into, predict_iov, EventPkParams};
 use crate::stats::likelihood::{obs_nll_subject_into, obs_nll_subject_into_with_schedule};
 use crate::stats::special::ln_gamma;
-use crate::stats::stacked_layout::{kappa_offset, stacked_width, StackedLayout};
+#[cfg(test)]
+use crate::stats::stacked_layout::stacked_width;
+use crate::stats::stacked_layout::{kappa_offset, StackedLayout};
 use crate::stats::util::{
     ess_from_weights, log_sum_exp2 as logsumexp2,
     log_sum_exp_normalised as logsumexp_with_normalised,

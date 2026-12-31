@@ -850,7 +850,6 @@ fn agq_population_nll_impl(
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
         let subject = &population.subjects[i];
         let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let subject = &population.subjects[i];
         let stack = Stack::new(model, params, subj_kappas.len()).on_axes(model, subject, params);
         let cells = stack_mode(eta_hats[i].as_slice(), subj_kappas);
         let b_hat = saem_levels::compact(model, subject, cells);
