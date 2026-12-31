@@ -19,10 +19,10 @@ fn lagged(start: f64) -> CompiledModel {
 fn population() -> Population {
     let times = [0.5, 1.0, 1.7, 3.0, 5.0];
     let subject = |i: usize| {
-        let cl = 3.0 * (0.2 * [-1.2, -0.6, -0.1, 0.2, 0.7, 1.1][i]).exp();
+        let cl = 3.0 * (0.2 * [-1.2_f64, -0.6, -0.1, 0.2, 0.7, 1.1][i]).exp();
         let noise = |j: usize| 0.2 * [0.4, -0.7, 0.1, -0.3, 0.6][(i + j) % 5];
         let at = |j: usize| {
-            let t = times[j] - 1.3;
+            let t: f64 = times[j] - 1.3;
             if t < 0.0 {
                 0.0
             } else {
