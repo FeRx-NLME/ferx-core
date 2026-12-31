@@ -1373,7 +1373,7 @@ fn one_subject_on_the_random_walk_does_not_stop_the_joint_step() {
     let fit = fit_hmc(&model, subjects, &["WT"]);
     assert_eq!(fit.saem_n_subjects_hmc, Some(29));
     // From 0.4. With an error of 0.03 % the walk hardly moves that subject, and where it stands
-    // shifts the estimate: over five seeds 0.59 to 0.78, and 0.67 to 0.78 before the exploration
+    // shifts the estimate: over five seeds 0.62 to 0.77, and 0.67 to 0.78 before the exploration
     // corrected its draws; 0.765 with every subject on hmc.
     assert!((fit.theta[2] - 0.7).abs() < 0.15, "the exponent is {}", fit.theta[2]);
     assert!(warns(&fit, "1 of 30 subjects have no gradient"), "{:?}", fit.warnings);

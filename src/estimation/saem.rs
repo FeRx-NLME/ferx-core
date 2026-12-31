@@ -6966,18 +6966,17 @@ pub fn run_saem(
                     omegas.iter().map(of).collect()
                 }
             };
-            let precision = |c: usize, i: usize| {
-                let subject = &population.subjects[i];
-                prior_precision(model, &of_class[c], subject, levels::width(model, subject))
+            let precision = |c: usize, i: usize, n: usize| {
+                prior_precision(model, &of_class[c], &population.subjects[i], n)
             };
             // Without occasions every subject has the same.
             let shared: Vec<DMatrix<f64>> = match n_kappa {
-                0 => (0..of_class.len()).map(|c| precision(c, 0)).collect(),
+                0 => (0..of_class.len()).map(|c| precision(c, 0, n_eta)).collect(),
                 _ => Vec::new(),
             };
-            let prior = |i: usize| {
+            let prior = |i: usize, n: usize| {
                 let c = class(i).unwrap_or(0);
-                follow.then(|| shared.get(c).cloned().unwrap_or_else(|| precision(c, i)))
+                follow.then(|| shared.get(c).cloned().unwrap_or_else(|| precision(c, i, n)))
             };
             newton.draw(&hmc.at, k > k1, slot, curves, prior, |i| {
                 let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);

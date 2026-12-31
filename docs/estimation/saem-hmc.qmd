@@ -133,7 +133,7 @@ The posterior of a subject can have a long flat tail, which a chain takes some 1
 - **How to recognise it.** The ω² of two parameters rise together late in the averaging, and another seed ends at a lower −2LL.
 - **What to do.** Fit with another seed, or with a longer averaging phase (`n_convergence`), which helps in proportion.
 
-In `examples/two_cpt_oral_cov.ferx` three of 30 subjects were caught there, with the volume and the absorption rate falling together. Their tails hold 2 to 20 % of the probability. With all parameters held, 1 to 4 % of the chains of such a subject spend more than half of 250 iterations in it. Two of 60 default fits ended 0.7 and 1.5 above the best for this reason. Longer trajectories and an added independence draw did not cure it.
+In `examples/two_cpt_oral_cov.ferx` three of 30 subjects were caught there, with the volume and the absorption rate falling together. Their tails hold 2 to 20 % of the probability. With all parameters held, 1 to 4 % of the chains of such a subject spend more than half of 250 iterations in it. Of 140 default fits 18 ended more than 0.1 above the best and 3 more than 1, the largest 2.1; the two that were traced had such chains. Longer trajectories and an added independence draw did not cure it.
 
 ### Which models {#saem-hmc-statistics-scope}
 

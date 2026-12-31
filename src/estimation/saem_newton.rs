@@ -282,14 +282,14 @@ impl Newton {
     }
 
     /// The draws `z` with the gradients at them, both at the parameters they were made with;
-    /// `averaging`: with that of σ's score too. `prior(i)`: the present precision of subject `i`'s
+    /// `averaging`: with that of σ's score too. `prior(i, n)`: the present precision of subject `i`'s
     /// prior, none where a random effect is not normal. A subject that once has no gradient at its
     /// draw keeps plain statistics from then on: to leave out just those draws would be a choice by
     /// where the chain is.
     pub(crate) fn draw(
         &mut self, at: &[Option<Posterior>], averaging: bool, slot: impl Fn(usize) -> usize + Sync,
         curves: impl Fn(usize, &Posterior) -> Option<Vec<Curve>> + Sync,
-        prior: impl Fn(usize) -> Option<DMatrix<f64>> + Sync,
+        prior: impl Fn(usize, usize) -> Option<DMatrix<f64>> + Sync,
         draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync,
     ) {
         self.curves.resize_with(at.len(), || None);
@@ -303,7 +303,7 @@ impl Newton {
         let made = crate::par::map(self.smooth.len(), |i| {
             let p = at[slot(i)].as_ref().filter(|_| self.smooth[i])?;
             let Some((z, g)) = draw(i) else { return Some(None) };
-            let centre = metric(p, prior(i));
+            let centre = metric(p, prior(i, p.mode.len()));
             let g = DVector::from_vec(g);
             let steep = g.dot(&(&centre.1 * &g)) / g.len() as f64;
             let (sum, n) = self.steep[i];

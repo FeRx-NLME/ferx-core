@@ -354,7 +354,7 @@ fn the_sigma_step_has_no_scale_of_its_own_near_the_floor() {
 fn a_subject_that_lost_its_gradient_stays_plain() {
     let (mut newton, at) = one(1.0, 0.0);
     let mut draw = |made: Option<(Vec<f64>, Vec<f64>)>| {
-        newton.draw(&at, true, |i| i, |_, _| None, |_| None, |_| made.clone());
+        newton.draw(&at, true, |i| i, |_, _| None, |_, _| None, |_| made.clone());
         newton.means(&[vec![0.0]])[0][0]
     };
     let made = |z: f64| Some((vec![z], vec![z]));
@@ -449,7 +449,14 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
 fn a_draw_is_not_in_its_own_coefficient() {
     let (mut newton, at) = one(1.0, 0.0);
     let mut mean = |g: f64, averaging: bool| {
-        newton.draw(&at, averaging, |i| i, |_, _| None, |_| None, |_| Some((vec![0.0], vec![g])));
+        newton.draw(
+            &at,
+            averaging,
+            |i| i,
+            |_, _| None,
+            |_, _| None,
+            |_| Some((vec![0.0], vec![g])),
+        );
         newton.means(&[vec![0.0]])[0][0]
     };
     assert_eq!(mean(2.0, true), 0.0, "no draw before it");
@@ -458,7 +465,7 @@ fn a_draw_is_not_in_its_own_coefficient() {
     assert_eq!(mean(1.0, true), -3.0 / 108.0);
     let (mut newton, at) = one(1.0, 0.0);
     for g in [0.5, 2.0] {
-        newton.draw(&at, true, |i| i, |_, _| None, |_| None, |_| Some((vec![0.0], vec![g])));
+        newton.draw(&at, true, |i| i, |_, _| None, |_, _| None, |_| Some((vec![0.0], vec![g])));
     }
     assert_eq!(newton.means(&[vec![0.0]])[0][0], -2.0, "never above one, four here");
 }
@@ -478,7 +485,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             false,
             |i| i,
             |_, _| None,
-            |_| None,
+            |_, _| None,
             |_| Some((vec![mode + sd * white], vec![white / sd])),
         );
     }
@@ -491,7 +498,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             true,
             |i| i,
             |_, _| None,
-            |_| None,
+            |_, _| None,
             |_| Some((vec![0.75 * side], vec![10.0 * side / sd])),
         );
         newton.average(
@@ -919,15 +926,15 @@ fn a_small_omega_takes_whole_steps_at_once() {
     for white in [1.9, -0.3, 1.1] {
         let slope = white / sd * (1.0 + 0.02 * white);
         let draw = |_| Some((vec![sd * white], vec![slope]));
-        newton.draw(&at, false, |i| i, |_, _| None, |_| None, draw);
+        newton.draw(&at, false, |i| i, |_, _| None, |_, _| None, draw);
         newton.measure(|_| vec![sd * white]);
     }
     let gain = newton.gains(0, &DMatrix::from_element(1, 1, true), 0.1, false)[(0, 0)];
     assert_eq!(gain, 1.0);
 }
 
-/// One draw of `one` with the square `s` and, where it has one, the correction `c`.
-fn drawn(newton: &mut Newton, s: f64, c: Option<f64>) -> impl Fn(usize) -> Vec<f64> {
+/// The present draw of `one` has the correction `c` of its square, or none.
+fn corrected(newton: &mut Newton, c: Option<f64>) {
     let zero = DVector::zeros(1);
     newton.draws = vec![c.map(|c| Correction {
         mean: zero.clone(),
@@ -936,7 +943,6 @@ fn drawn(newton: &mut Newton, s: f64, c: Option<f64>) -> impl Fn(usize) -> Vec<f
         virial: zero,
         to_c: 0.5,
     })];
-    move |_| vec![s.sqrt()]
 }
 
 /// A gain does not know the draw it is for.
@@ -945,8 +951,10 @@ fn a_gain_is_made_before_its_draw_is_measured() {
     let (mut newton, _) = one(1.0, 0.0);
     let free = DMatrix::from_element(1, 1, true);
     let mut gain = |s: f64, c: f64| {
-        let z = drawn(&mut newton, s, Some(c));
-        newton.gains_before([Some(&free), None], 0.1, false, z)[0].take().expect("η's")[(0, 0)]
+        corrected(&mut newton, Some(c));
+        newton.gains_before([Some(&free), None], 0.1, false, |_| vec![s.sqrt()])[0]
+            .take()
+            .expect("η's")[(0, 0)]
     };
     assert_eq!([gain(1.0, 0.0), gain(2.0, -0.5)], [0.1, 0.1], "no change before them");
     let of_one = gain(9.0, 7.0);
@@ -960,9 +968,9 @@ fn a_gain_is_made_before_its_draw_is_measured() {
 fn a_first_correction_is_no_change() {
     let (mut newton, _) = one(1.0, 0.0);
     let free = DMatrix::from_element(1, 1, true);
-    for (s, c) in [(1.0, None), (4.0, None), (1.0, Some(-0.8)), (9.0, None)] {
-        let z = drawn(&mut newton, s, c);
-        newton.measure(z);
+    for (s, c) in [(1.0_f64, None), (4.0, None), (1.0, Some(-0.8)), (9.0, None)] {
+        corrected(&mut newton, c);
+        newton.measure(|_| vec![s.sqrt()]);
     }
     assert_eq!(newton.changes[0], [[9.0, 0.0, 0.0]]);
     assert_eq!(newton.gains(0, &free, 0.1, false)[(0, 0)], 0.1);
@@ -979,7 +987,7 @@ fn a_block_goes_on_with_what_was_measured_in_it() {
     assert_eq!(newton.gains(0, &free, 0.1, false), DMatrix::from_element(2, 2, 0.1));
     let after = newton.gains(0, &free, 1.0, true);
     assert!((after - DMatrix::from_element(2, 2, 0.1 / 0.75_f64.sqrt())).amax() < 1e-12);
-    drawn(&mut newton, 1.0, Some(-0.4));
+    corrected(&mut newton, Some(-0.4));
     assert_eq!((newton.square(0, 0), newton.product(0, (0, 0))), (-0.2, -0.4));
 }
 
@@ -996,7 +1004,7 @@ fn a_falling_omega_does_not_hide_what_the_correction_takes_off() {
         // Squares of 0.6 and 1.4 times ω², on both sides.
         let z = [0.6, 1.4, 1.4, 0.6][k as usize % 4] * omega;
         let z = z.sqrt() * [1.0, -1.0][k as usize % 2];
-        let prior = |_| Some(DMatrix::from_element(1, 1, 1.0 / omega));
+        let prior = |_, _| Some(DMatrix::from_element(1, 1, 1.0 / omega));
         newton.draw(&at, false, |i| i, |_, _| None, prior, |_| Some((vec![z], vec![z / omega])));
         newton.measure(|_| vec![z]);
     }
