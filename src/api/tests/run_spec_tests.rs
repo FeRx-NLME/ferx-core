@@ -1136,7 +1136,7 @@ fn a_run_that_cannot_be_written_still_runs() {
 }
 
 /// Every simulation refuses a dataset its selection emptied, by the rule `ferx check` has. A
-/// population the caller made empty is simulated as before.
+/// population that was empty without the selection is simulated as before.
 #[test]
 fn a_selection_that_leaves_no_subject_is_refused() {
     let files = Files::new(MODEL);
@@ -1168,7 +1168,7 @@ fn a_selection_that_leaves_no_subject_is_refused() {
     assert!(empty.subjects.is_empty());
     for err in [adaptive(&empty).unwrap_err(), fixed(&empty).unwrap_err()] {
         assert_eq!(err.code(), Some("E_NO_SCORED_OBSERVATIONS"), "{err}");
-        assert!(err.to_string().contains("it removed all 2"), "{err}");
+        assert!(err.to_string().contains("it removed 2 subject(s)"), "{err}");
     }
     let one = read(&["1"]);
     assert_eq!(one.subjects.len(), 1);

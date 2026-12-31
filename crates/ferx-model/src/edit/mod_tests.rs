@@ -2737,4 +2737,8 @@ fn set_option_edits_the_line_the_parser_reads() {
     let mut text = ModelText::parse("[data]\n  path = a.csv\n  PATH = b.csv\n").unwrap();
     text.set_option("data", "path", "c.csv").unwrap();
     assert_eq!(text.render(), "[data]\n  path = a.csv\n  PATH = c.csv\n");
+    // So does `[priors]` its `FROM_FIT`, and it refuses a second one.
+    let mut text = ModelText::parse("[priors]\n  FROM_FIT = a.fitrx\n").unwrap();
+    text.set_option("priors", "from_fit", "b.fitrx").unwrap();
+    assert_eq!(text.render(), "[priors]\n  FROM_FIT = b.fitrx\n");
 }

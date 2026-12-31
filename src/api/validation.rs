@@ -1879,12 +1879,13 @@ pub(crate) fn check_simulation_data(
 }
 
 /// A data selection that leaves no subject: a simulation of it is an empty result that looks
-/// like an answer (#948). A population that is empty for another reason is the caller's own.
+/// like an answer (#948). A population from which the
+/// selection removed no subject is the caller's own.
 fn emptied_by_selection(population: &Population) -> Option<Diagnostic> {
     let x = population.exclusions.as_ref()?;
     (population.subjects.is_empty() && !x.excluded_subject_ids.is_empty()).then(|| {
         let message = format!(
-            "the data selection leaves no subject to simulate: it removed all {}. Check its \
+            "the data selection leaves no subject to simulate: it removed {} subject(s). Check its \
              `ignore` / `accept` / `ignore_subjects` rules.",
             x.excluded_subject_ids.len()
         );

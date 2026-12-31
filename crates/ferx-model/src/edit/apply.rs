@@ -1582,8 +1582,8 @@ pub fn set_block_option(
              is stripped when the line is read back — the option would be truncated"
         ));
     }
-    // `[data]` and `[priors]` read their keys in any case. The other blocks refuse another
-    // spelling, so a match there is never a second key.
+    // `[data]` reads `path`, and `[priors]` `from_fit`, in any case. Not for a key that holds a
+    // name: `[simulation]` reads `covariate WT` and `covariate wt` as two.
     let states_key =
         |c: &str| c.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key));
     match text.body_indices(block).into_iter().rev().find(|i| states_key(text.code(*i))) {
