@@ -422,7 +422,9 @@ fn proposal_from_moments(draws: &PilotMoments, k: usize) -> Option<(DVector<f64>
 /// the next pass goes on from there.
 ///
 /// The pilots only choose the proposal. The marginal is read from draws of a stream of their
-/// own ([`pilot_seed`]), independent of the choice, so its estimate stays unbiased.
+/// own ([`pilot_seed`]), independent of the choice, so the likelihood's estimate stays
+/// unbiased (`-2 log` of it reads high where effective draws are few). A pass with enough
+/// effective draws around a lower mode is not recognised and moves nothing.
 ///
 /// The covariance is used as the Student-t *scale*, a little wider than the
 /// posterior, which suits a proposal. It is not capped at Ω as in the MCEM
@@ -516,7 +518,7 @@ pub(crate) fn marginal_reliability_warning(r: &ImportanceSamplingResult) -> Opti
     Some(format!(
         "IMP: the marginal −2 log L is unreliable: the worst subject has {worst:.1} effective \
          draws of K = {}. With so few, the marginal tends to read high and its MC SE \
-         understates the error. The likely cause is a mode of the posterior that the proposal \
+         understates the error. A possible cause is a mode of the posterior that the proposal \
          misses, as with two modes or where the likelihood jumps in a lag time. {fix}",
         r.n_samples
     ))

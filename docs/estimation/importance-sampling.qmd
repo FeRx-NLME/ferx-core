@@ -346,8 +346,10 @@ pembrolizumab), and the worst-subject ESS / K rises on all but warfarin
 
 If the worst subject ends with fewer than 10 effective draws, the fit adds a
 warning to `FitResult.warnings`: the marginal tends to read high and the MC SE
-understates the error. The likely cause is a posterior mode that the proposal
-misses. Raise `imp_samples`, so that the pilot passes find it, compare two values of
+understates the error. A possible cause is a posterior mode that the proposal
+misses. Only a pilot pass with too few effective draws moves the proposal: one with
+enough of them around a lower mode does not notice the higher one, and then there is no
+warning. Raise `imp_samples`, so that the pilot passes find it, compare two values of
 `imp_seed`, and turn adaptation back on if it was off.
 
 ## Algorithm
