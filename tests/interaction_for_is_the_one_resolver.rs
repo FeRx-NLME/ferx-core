@@ -48,12 +48,13 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "src/api/fit.rs",
-        10,
+        11,
         "the stage loop resolves `stage_opts.interaction` through `interaction_for` (the \
          density FOCE-conditional warning reads that resolved flag, #2669); the \
          `post_opts` shadow resolves it for the post-fit block, so every later \
          `options.interaction` there is the resolved flag; the `saem_ofv = agq` readout \
-         passes its flag to `interaction_for(Laplace, ..)` (#2973)",
+         passes its flag to `interaction_for(Laplace, ..)` (#2973); the subject objectives of \
+         a run on a density's twin read the post-fit flag as the model's own do (#1716)",
     ),
     (
         "src/api/validation.rs",

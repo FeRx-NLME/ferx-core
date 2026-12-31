@@ -6339,13 +6339,12 @@ fn parse_model_or_twin(
     let own = bindings.jump_twin.is_none();
     let switches = if own && nn_specs_for_ctx.is_empty() {
         let mut readouts = readout.clone();
-        for lines in blocks.get("scaling") {
-            readouts.extend(
-                scaling_key_exprs(lines, "obs_scale", &theta_names, &eta_names, &indiv_var_names)
-                    .map_err(|e| retarget_scaling_diag(is_algebraic, e))?
-                    .into_iter()
-                    .map(|(_, e)| e),
-            );
+        // A line that does not parse is reported where the block is read.
+        for (_, e) in blocks.get("scaling").iter().flat_map(|lines| {
+            scaling_key_exprs(lines, "obs_scale", &theta_names, &eta_names, &indiv_var_names)
+                .unwrap_or_default()
+        }) {
+            readouts.push(e);
         }
         let ode = match (blocks.get("odes"), &ode_spec) {
             (Some(lines), Some(spec)) => {

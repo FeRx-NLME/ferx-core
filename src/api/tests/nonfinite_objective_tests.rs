@@ -961,9 +961,10 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         ("src/estimation/trust_region.rs", (1, 1)),
         // The `ofv` it publishes, and the bound it minimised where that is `NaN` by design.
         ("src/estimation/vi/run.rs", (1, 2)),
-        // Two synthetic evaluation-only `OuterResult`s (the AGQ readout and
-        // standalone `imp_eval_only`) plus the one `FitResult` fit() publishes.
-        ("src/api/fit.rs", (3, 3)),
+        // The synthetic `OuterResult` of a standalone `imp_eval_only` and the one `FitResult`
+        // fit() publishes. The third gate is that of the AGQ readout, whose result
+        // `evaluated_at` builds and which takes the gated verdict by assignment.
+        ("src/api/fit.rs", (2, 3)),
         // `nonfinite_objective_warning` is defined here and is the fit()-level gate.
         ("src/api/postfit.rs", (0, 1)),
         // Checkpoint restore: `converged: w.converged` copies a verdict a previous

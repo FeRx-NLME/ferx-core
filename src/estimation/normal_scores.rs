@@ -8,7 +8,8 @@
 use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::sir::SirResult;
 use crate::types::{
-    CompiledModel, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters, SaemOfv, ViFinalOfv,
+    CompiledModel, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters, SaemKernel, SaemOfv,
+    ViFinalOfv,
 };
 use ferx_model::stats::normal_scores::NormalScores;
 use nalgebra::{DMatrix, DVector};
@@ -22,12 +23,16 @@ pub(crate) fn of_stage<'m>(
     let edge = || crate::stats::eta_density::edge_kind(model).is_some();
     let jumps = || model.jumps.as_ref().is_some_and(|j| j.on_density(model));
     let needed = match method {
+        // Positive at its edge, a density's width has no score on the draws (Punzo and
+        // Bagnato, arXiv 2006.12180); on the normal score it is a θ like another. SAEM's
+        // random walk moves such a θ slowly, and keeps the effect's scale and its edge step.
         // A quadrature evaluation integrates the prior as it is.
         EstimationMethod::Imp => !options.imp_eval_only && edge(),
         EstimationMethod::Impmap => edge(),
-        // Positive at its edge, a density's width has no score on the draws (Punzo and
-        // Bagnato, arXiv 2006.12180); on the normal score it is a θ like another.
-        EstimationMethod::Saem => edge() || (options.saem_ofv == SaemOfv::Focei && kink()),
+        EstimationMethod::Saem => {
+            options.saem_kernel == SaemKernel::Hmc
+                && (edge() || (options.saem_ofv == SaemOfv::Focei && kink()))
+        }
         // The sum over the intervals between a likelihood's jumps cuts a normal score.
         EstimationMethod::FoceI => kink() || jumps(),
         // A quadrature evaluation integrates the prior as it is.

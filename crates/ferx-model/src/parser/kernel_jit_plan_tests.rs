@@ -2571,7 +2571,8 @@ fn every_jet_function_is_the_same_in_a_plan_as_in_its_table() {
             let at = 0.7;
             let want = f.jet(at)[k as usize];
             let got = run2(|e| vec![e[0].jet_k(f, k)], [at, at], [at, at])[0][0];
-            if want.is_nan() {
+            // 0.7 is outside the domain of a function of a log probability: `NaN`, or an end.
+            if want.is_nan() || (want.is_infinite() && got == want) {
                 continue;
             }
             close(got, want, &format!("{f:?} order {k}"));

@@ -4,6 +4,7 @@ use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
 use crate::estimation::covariate_mu_ref::GroupStepInput;
+use crate::estimation::eta_density_mstep::{fade, DensityMstep};
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
     obs_nll_subject_score_iov, sigma_nll, sigma_score_info, SigmaRows,
@@ -33,6 +34,7 @@ use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_newton::{sigma_curves, Newton};
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
+use crate::stats::eta_density::EtaDensity;
 use crate::stats::likelihood::{
     individual_nll, individual_nll_iov, individual_nll_iov_with_scratch_and_schedule,
     individual_nll_prepared, is_usable_subject_nll, IndividualNllPrep, IndividualNllScratch,
@@ -4568,7 +4570,12 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 /// that condition so the banner reflects what will actually run.
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
-    if options.saem_kernel == crate::types::SaemKernel::Hmc {
+    if let Some((kind, eta)) = hmc_edge(model, options) {
+        format!(
+            "Metropolis-Hastings random walk (saem_kernel = hmc: {eta} has density {})",
+            kind.name()
+        )
+    } else if options.saem_kernel == crate::types::SaemKernel::Hmc {
         "Hamiltonian Monte Carlo at each subject's posterior scale".to_string()
     } else if saem_uses_hmc(model, options) {
         format!("HMC ({n_leapfrog} leapfrog steps, Dual2 analytic gradients)")
@@ -4605,6 +4612,16 @@ pub(crate) fn saem_sampler_summary_for(
             imh_knobs(options).0.min_obs_per_eta
         ),
     }
+}
+
+/// The random effect that keeps `saem_kernel = hmc` from a model, with its density: one that ends
+/// where it is positive. The curvature that scales a trajectory says nothing of an edge, so a chain
+/// pressed against one hardly moves, and the step that moves θ with every η leaves the edge out.
+fn hmc_edge(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<(crate::stats::eta_density::DensityKind, String)> {
+    (options.saem_kernel == crate::types::SaemKernel::Hmc)
+        .then(|| crate::stats::eta_density::edge_kind(model))?
 }
 
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
@@ -5165,8 +5182,16 @@ pub fn run_saem(
         }
     };
 
+    let edge = hmc_edge(model, options);
+    if let Some((kind, eta)) = &edge {
+        warnings.push(format!(
+            "SAEM: {eta} has density {}, which ends where it is positive. saem_kernel = hmc hardly \
+             moves at such an edge; the random walk sampled all effects instead",
+            kind.name()
+        ));
+    }
     let asked = options.saem_kernel == crate::types::SaemKernel::Hmc;
-    let mut hmc = Hmc { on: asked, ..Default::default() };
+    let mut hmc = Hmc { on: asked && edge.is_none(), ..Default::default() };
     if n_leapfrog > 0 && !using_hmc && !hmc.on {
         // Keep the substring "HMC is unavailable" in both arms — `classify_warning`
         // keys on it to tag this as an Info/gradient_fallback warning.
@@ -6039,6 +6064,11 @@ pub fn run_saem(
     // with a free intercept.
     let mut group_eta_rest = vec![0.0f64; n_eta];
     // The averaged statistics, corrected.
+    // Per coordinate of a chain whose random effects have edges: its draws' number, mean and sum of
+    // squared deviations.
+    let edged = crate::stats::eta_density::edge_kind(model).is_some();
+    let of = |s: &Subject| vec![(0.0, 0.0, 0.0); if edged { levels::width(model, s) } else { 0 }];
+    let mut spread: Vec<Vec<(f64, f64, f64)>> = population.subjects.iter().map(of).collect();
     let mut newton = Newton::new(model, if hmc.on { &population.subjects } else { &[] });
     let sigma_steps: Vec<usize> = (0..n_sigma).filter(|&s| sigma_free[s]).collect();
 
@@ -7181,6 +7211,34 @@ pub fn run_saem(
         if k > omega_burnin {
             let mut theta_nat: Vec<f64> =
                 (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+            let classes = saem_mix.as_ref().map(|m| m.classes.clone()).unwrap_or_default();
+            // Per κ block of all subjects (`for_kappa_groups`), whose it is, its κ and its start.
+            let of = |i: usize| {
+                let subject = &population.subjects[i];
+                let blocks = levels::kappa_blocks(model, subject, levels::width(model, subject));
+                blocks.into_iter().map(move |(ks, from)| (i, ks, from))
+            };
+            let kappa_of: Vec<(usize, Vec<usize>, usize)> = match &kappa_density_mstep {
+                Some(_) => (0..n_subjects).flat_map(of).collect(),
+                None => Vec::new(),
+            };
+            let params = saem_state_to_params(&state, init_params, n_kappa);
+            let pull = |i: usize, at: usize, edge: (f64, f64)| {
+                let subject = &population.subjects[i];
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                // `h` falls over an SD of the subject's earlier draws.
+                let (n, _, squares) = spread[i][at];
+                let var =
+                    if squares > 0.0 { squares / (n - 1.0) } else { (edge.1 - edge.0).min(1.0) };
+                let (h, dh) = fade(&z[at..=at], &DMatrix::from_element(1, 1, var), &[edge]);
+                if h == 1.0 {
+                    return Some((h, 0.0));
+                }
+                let class = classes.get(i).map(|c| c + 1);
+                let _class = class.map(crate::parser::model_parser::MixtureClassGuard::enter);
+                let target = Target::at(model, subject, &params, schedules[i].as_ref(), false);
+                Some((h, (1.0 - h) * target.nll_gradient(&z, None)?.solve.d_z[at] + dh[0]))
+            };
             if let Some(dm) = density_mstep.as_mut() {
                 // A `[mixture]` class override on a density ETA: the base step draws only on
                 // subjects whose class keeps the base Ω, and each override class steps its
@@ -7199,6 +7257,8 @@ pub fn run_saem(
                     dm.sa_step(
                         model,
                         &state.etas,
+                        &|_, _| true,
+                        &pull,
                         &mut state.omega_mat,
                         &mut theta_nat,
                         gamma_omega,
@@ -7207,13 +7267,14 @@ pub fn run_saem(
                     // A group's base step leaves out only the classes that override one of
                     // its own ETAs (#2669 review, finding 9).
                     let classes = &mix.classes;
-                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
+                    let keep = |d: &EtaDensity, i: usize| {
                         !over.iter().any(|&(oc, j)| oc == classes[i] && d.etas().contains(&j))
                     };
-                    dm.sa_step_where(
+                    dm.sa_step(
                         model,
                         &state.etas,
                         &keep,
+                        &pull,
                         &mut state.omega_mat,
                         &mut theta_nat,
                         gamma_omega,
@@ -7233,44 +7294,74 @@ pub fn run_saem(
                                 )
                             });
                             let Some(st) = st.as_mut() else { continue };
-                            let members: Vec<Vec<f64>> = state
-                                .etas
-                                .iter()
-                                .zip(&mix.classes)
-                                .filter(|(_, cl)| **cl == c)
-                                .map(|(e, _)| e.clone())
-                                .collect();
+                            let of: Vec<usize> =
+                                (0..n_subjects).filter(|&i| mix.classes[i] == c).collect();
+                            let members: Vec<_> =
+                                of.iter().map(|&i| state.etas[i].clone()).collect();
                             if members.is_empty() {
                                 continue;
                             }
                             let mut tmp = state.omega_mat.clone();
                             tmp[(j, j)] = mix.s2_diag[c][j];
                             let mut th = theta_nat.clone();
-                            st.sa_step(model, &members, &mut tmp, &mut th, gamma_omega);
+                            #[rustfmt::skip]
+                            st.sa_step(
+                                model, &members, &|_, _| true,
+                                &|r, a, e| pull(of[r], a, e), &mut tmp, &mut th, gamma_omega,
+                            );
                             mix.s2_diag[c][j] = tmp[(j, j)];
                         }
                     }
                 }
             }
             if let Some(dm) = kappa_density_mstep.as_mut() {
-                if let Some(nested) = model.nested_levels() {
-                    // One draw per group, read by the densities of its level alone.
-                    let (mut draws, mut level) = (Vec::new(), Vec::new());
-                    for_kappa_groups(model, population, &state.etas, &state.kappas, |ks, v| {
-                        let mut draw = vec![0.0; n_kappa];
-                        ks.iter().zip(v).for_each(|(&k, &v)| draw[k] = v);
-                        draws.push(draw);
-                        level.push(nested.kappa_level[ks[0]]);
-                    });
-                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
-                        level[i] == nested.kappa_level[d.etas()[0]]
-                    };
-                    let omega = &mut state.omega_iov_mat;
-                    dm.sa_step_where(model, &draws, &keep, omega, &mut theta_nat, gamma_omega);
-                } else {
-                    let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
-                    let omega = &mut state.omega_iov_mat;
-                    dm.sa_step(model, &kdraws, omega, &mut theta_nat, gamma_omega);
+                // One draw per block, read by the densities of its κ alone.
+                let (mut draws, mut own) = (Vec::new(), Vec::new());
+                for_kappa_groups(model, population, &state.etas, &state.kappas, |ks, v| {
+                    let mut draw = vec![0.0; n_kappa];
+                    ks.iter().zip(v).for_each(|(&k, &v)| draw[k] = v);
+                    draws.push(draw);
+                    own.push(ks.to_vec());
+                });
+                let keep = |d: &EtaDensity, r: usize| own[r].contains(&d.etas()[0]);
+                #[rustfmt::skip]
+                dm.sa_step(
+                    model, &draws, &keep,
+                    &|r, a, e| {
+                        let (i, ks, from) = &kappa_of[r];
+                        pull(*i, from + ks.iter().position(|&k| k == a)?, e)
+                    },
+                    &mut state.omega_iov_mat, &mut theta_nat, gamma_omega,
+                );
+            }
+            for i in (0..n_subjects).filter(|_| edged) {
+                let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+                // Seen by the next step only (Welford).
+                let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
+                for ((n, mean, squares), z) in spread[i].iter_mut().zip(z) {
+                    let d = z - *mean;
+                    *n += 1.0;
+                    *mean += d / *n;
+                    *squares += d * (z - *mean);
+                }
+                let class = classes.get(i).copied().unwrap_or(0);
+                let base =
+                    |d: &EtaDensity| !class_density_msteps.contains_key(&(class, d.etas()[0]));
+                let steps = class_density_msteps.iter().filter(|(k, _)| k.0 == class);
+                steps.filter_map(|s| s.1.as_ref()).for_each(|s| s.carry(eta, &|_| true));
+                density_mstep.iter().for_each(|s| s.carry(eta, &base));
+                for kappa in kappas.iter_mut() {
+                    kappa_density_mstep.iter().for_each(|s| s.carry(kappa, &|_| true));
+                }
+                // In a test build every fit checks that no draw is left outside.
+                #[cfg(test)]
+                if classes.is_empty() {
+                    let mut params = saem_state_to_params(&state, init_params, n_kappa);
+                    params.theta.clone_from(&theta_nat);
+                    let subject = &population.subjects[i];
+                    let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                    let value = Target::at(model, subject, &params, None, false).prior(&z).0;
+                    assert!(value.is_finite(), "iteration {k}: subject {i} is outside, at {z:?}");
                 }
             }
             for &t in &density_owned_thetas {
@@ -8590,6 +8681,27 @@ pub fn run_saem(
                  compare with saem_kernel = rw"
             ));
         }
+    }
+    let of_eta: Vec<_> =
+        density_mstep.iter().chain(class_density_msteps.values().flatten()).collect();
+    let named = |of: &dyn Fn(&DensityMstep) -> Vec<usize>| {
+        let etas = of_eta.iter().flat_map(|s| of(s)).map(|e| model.eta_names[e].as_str());
+        let kappas = kappa_density_mstep.iter().flat_map(of).map(|e| model.kappa_names[e].as_str());
+        let names: std::collections::BTreeSet<_> = etas.chain(kappas).collect();
+        (!names.is_empty()).then(|| Vec::from_iter(names).join(", "))
+    };
+    if let Some(names) = named(&|s| s.unreliable().collect()) {
+        warnings.push(format!(
+            "SAEM: the estimated width of {names} is unreliable, too narrow as a rule. The support of \
+             its density ends where that width puts the edge, and SAEM can follow an edge only for \
+             an effect of its own density in a model with gradients. Compare with another method"
+        ));
+    }
+    if let Some(names) = named(&|s| s.moving().collect()) {
+        warnings.push(format!(
+            "SAEM: the width of {names} was still moving when the run ended. Run longer (n_exploration, \
+             n_convergence) or start closer to the estimate"
+        ));
     }
 
     let saem_n_subjects_hmc =
