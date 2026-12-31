@@ -591,6 +591,8 @@ It applies to `method = focei`, `laplace` and its quadrature (`n_agq`), without 
 
 **Several quantities.** Two lags, or a lag and a condition, are taken together: every choice of intervals is summed. A lag with a κ has a quantity per occasion, and the choices multiply; there the sum is taken one occasion at a time from the subject's lowest choice, which is exact where the occasions do not interact. In a `[mixture]` each class sums over its own intervals.
 
+**Time.** Each interval that can count has its own search for the random effects. A lag with a random effect per subject costs a few seconds on 40 subjects; one per occasion took 46 s on 40 subjects with 3 occasions, and a lag with a random effect in a model with two [nested levels](../model-file/iov.qmd#nested-levels) more than 160 s on 20 subjects with 4 days, one thread each.
+
 ### What is not split {#jumps-not-split}
 
 FOCE without interaction, the Gauss-Newton methods and VI never split; on a model that jumps in a random effect they give `W_JUMP_NOT_SPLIT` and name the effects.
