@@ -1607,6 +1607,7 @@ fn both_kernels_sample_a_nested_posterior() {
 /// additive error, so FOCEI's marginal is exact: it is the reference and the score. `ET` has no
 /// random effect, so hmc moves it together with every draw.
 #[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn saem_reaches_the_exact_nested_marginal() {
     let text = NESTED_MODEL
         .replace("  level STUDY", "  omega ETA ~ 4.0\n  level STUDY")
