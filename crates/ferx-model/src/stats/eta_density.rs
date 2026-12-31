@@ -1534,10 +1534,14 @@ fn sample_truncated(
 /// `F⁻¹(u)` of a univariate kind at the random effect's scale, by bisection on its CDF in
 /// a bracket that widens until it holds `u`.
 fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
-    let cdf = |x: f64| kinds::eta_cdf::<f64>(kind, x, w, s).unwrap_or(f64::NAN);
+    // On `(0, ∞)` the search is on `ln x`: a lower-tail quantile of a wide gamma is far below
+    // any fixed bracket.
+    let log = kind.map() == DomainMap::Exp;
+    let at = |x: f64| if log { x.pexp() } else { x };
+    let cdf = |x: f64| kinds::eta_cdf::<f64>(kind, at(x), w, s).unwrap_or(f64::NAN);
     let (mut a, mut b) = match kind.map() {
         DomainMap::Identity => (-w.sqrt(), w.sqrt()),
-        DomainMap::Exp => (1e-12, 1.0),
+        DomainMap::Exp => (f64::MIN_POSITIVE.pln(), 0.0),
         DomainMap::InvLogit => (1e-15, 1.0 - 1e-15),
     };
     if kind.map() == DomainMap::Identity {
@@ -1545,7 +1549,11 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
             a -= 2.0 * (b - a);
         }
     }
-    if kind.map() != DomainMap::InvLogit {
+    if log {
+        while b < 700.0 && cdf(b) < u {
+            b += 10.0;
+        }
+    } else if kind.map() == DomainMap::Identity {
         while cdf(b) < u {
             b += 2.0 * (b - a);
         }
@@ -1558,7 +1566,7 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
             b = m;
         }
     }
-    0.5 * (a + b)
+    at(0.5 * (a + b))
 }
 
 /// Draw the BSV latents shared by simulation and the NPDE reference.

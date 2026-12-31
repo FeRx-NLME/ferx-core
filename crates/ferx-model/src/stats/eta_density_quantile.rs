@@ -8,7 +8,7 @@
 //! [`HostFn`]) and three Newton steps over `T`, whose jets are those of the implicit function
 //! `∂Q/∂ψ = −(∂F/∂ψ)/f`, as [`super::kinds`]' implied shapes do.
 
-use super::{kinds, DensityKind};
+use super::{kinds, DensityKind, DomainMap};
 use crate::sens::num::{BranchCmp as B, HostFn, JetFn, PkNum};
 
 /// Which quantile function: the kind, which truncation bounds the arguments end with, and
@@ -32,6 +32,30 @@ impl Quantile {
 
     /// The random effect at score `args[0]`; `NaN` where the parameters admit no distribution.
     pub(crate) fn value<T: PkNum>(self, args: &[T]) -> T {
+        self.parts(args).map_or_else(|| T::from_f64(f64::NAN), |(x, _)| x)
+    }
+
+    /// The effect at `args`, and its distances `x − lo` and `hi − x` to a truncation's bounds,
+    /// each positive and to full relative precision however close the effect is to the bound.
+    pub(crate) fn value_and_gaps<T: PkNum>(self, args: &[T]) -> (T, [Option<T>; 2]) {
+        let nan = T::from_f64(f64::NAN);
+        let Some((x, bounds)) = self.parts(args) else {
+            return (nan, [self.lo.then_some(nan), self.hi.then_some(nan)]);
+        };
+        let (w, s) = (args[1], &args[2..2 + self.kind.shapes().len()]);
+        let gap = |side: usize| {
+            bounds[side].map(|(b, mass)| {
+                let inward = T::from_f64(if side == 0 { 1.0 } else { -1.0 });
+                gap(self.kind, b, inward, mass, x, w, s)
+            })
+        };
+        (x, [gap(0), gap(1)])
+    }
+
+    /// The effect, and for each bound its value and the probability mass between it and the
+    /// effect.
+    #[allow(clippy::type_complexity)]
+    fn parts<T: PkNum>(self, args: &[T]) -> Option<(T, [Option<(T, T)>; 2])> {
         let c = T::from_f64;
         let (z, w) = (args[0], args[1]);
         let (s, tail) = args[2..].split_at(self.kind.shapes().len());
@@ -52,14 +76,41 @@ impl Quantile {
             None => Some(c(open)),
         };
         let (Some([p, q]), Some(below), Some(upto)) = (score, cdf(lo, 0.0), cdf(hi, 1.0)) else {
-            return c(f64::NAN);
+            return None;
         };
         if !(self.lo || self.hi) {
-            return of_tails(self.kind, p, q, w, s);
+            return Some((of_tails(self.kind, p, q, w, s), [None, None]));
         }
         let mass = upto - below;
-        of_tails(self.kind, below + p * mass, (c(1.0) - upto) + q * mass, w, s)
+        let x = of_tails(self.kind, below + p * mass, (c(1.0) - upto) + q * mass, w, s);
+        Some((x, [lo.map(|b| (b, p * mass)), hi.map(|b| (b, q * mass))]))
     }
+}
+
+/// The distance from the bound `b` to the effect `x`, `mass` of the density lying between them.
+/// Subtracting keeps `ε·|b|/d` of relative precision. That is enough down to `d = 10⁻³ ℓ`, `ℓ`
+/// the length the density varies over: its SD, and on `(0, ∞)` also `b`, the distance to the
+/// edge where it may be singular. Closer in, `d` is the root of `d·f̄ = mass`, `f̄` the
+/// two-point Gauss mean of the density over the interval (error `(d/ℓ)⁴`), by fixed point from
+/// `mass / f(b)`.
+fn gap<T: PkNum>(kind: DensityKind, b: T, inward: T, mass: T, x: T, w: T, s: &[T]) -> T {
+    let c = T::from_f64;
+    let direct = inward * (x - b);
+    let pdf = |t: T| kinds::eta_log_pdf(kind, b + inward * t, w, s).exp();
+    let at_bound = pdf(c(0.0));
+    // A bound on the density's own edge, where it is zero or unbounded, has no such root.
+    let usable = at_bound.br_cmp(B::Gt, c(0.0)) && at_bound.br_cmp(B::Lt, c(f64::MAX));
+    let sd = w.sqrt();
+    let length = if kind.map() == DomainMap::Exp && b.br_cmp(B::Lt, sd) { b } else { sd };
+    if direct.br_cmp(B::Gt, c(1e-3) * length) || !usable {
+        return direct;
+    }
+    let node = 0.5 / 3f64.sqrt();
+    let mut d = mass / at_bound;
+    for _ in 0..4 {
+        d = mass / ((pdf(d * c(0.5 - node)) + pdf(d * c(0.5 + node))) * c(0.5));
+    }
+    d
 }
 
 /// `Q` at `P(η ≤ x) = p`, `P(η > x) = q`.
@@ -100,6 +151,9 @@ pub(super) fn of_tails<T: PkNum>(kind: DensityKind, p: T, q: T, w: T, s: &[T]) -
             let (vr, m1) = kinds::gev_moments(s[0]);
             (w / vr).sqrt() * (kinds::expm1_over(-(-ln_p()).ln(), s[0]) - m1)
         }
+        // A symmetric kind's upper half is its lower one mirrored: `F − p` near `p = 1` has
+        // none of the digits the tail `q` carries.
+        _ if kind.symmetric() && q.br_cmp(B::Lt, p) => -of_tails(kind, q, p, w, s),
         _ => {
             let mut at = vec![c(kind as u8 as f64), p, q, w];
             at.extend_from_slice(s);

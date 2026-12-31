@@ -3327,6 +3327,20 @@ pub struct PerCmtReadout {
 }
 
 impl OdeReadout {
+    /// Whether some observation reads the amount in state `k` (0-based) as it is; `uniform` is a
+    /// [`Self::Single`]'s own program. A readout without a program counts as reading it.
+    pub(crate) fn reads_state(
+        &self, uniform: Option<&crate::parser::model_parser::OdeOutputProgram>, k: usize,
+    ) -> bool {
+        match self {
+            OdeReadout::ObsCmt(i) => *i == k,
+            OdeReadout::Single(_) => uniform.is_none_or(|p| p.references_state(k)),
+            OdeReadout::PerCmt(m) => {
+                m.values().any(|r| r.program.as_ref().is_none_or(|p| p.references_state(k)))
+            }
+        }
+    }
+
     /// Evaluate the readout at one observation given the compartment `state` vector, the flat
     /// PK-parameter slice, θ/η, the covariate snapshot, the observation's 1-based CMT, and the
     /// observation `time`. Shared by the ODE predictor ([`read_observable`]) and the analytic Form C path

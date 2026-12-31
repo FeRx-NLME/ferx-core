@@ -65,6 +65,33 @@ fn cases() -> Vec<CompiledModel> {
             "TVCL * exp(ETA_CL)",
         ),
         model(&format!("  omega ETA_CL ~ 10.0 density gpd\n{v}"), "TVCL * ETA_CL"),
+        // One side of a truncation open.
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -0.5, inf)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        model(
+            &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -inf, 0.8)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        // Bounds that are θs.
+        model(
+            &format!(
+                "  theta LO(-0.5, FIX)\n  theta HI(0.8, FIX)\n  omega ETA_CL ~ 0.2 density \
+                 truncated(laplace, LO, HI)\n{v}"
+            ),
+            "TVCL * exp(ETA_CL)",
+        ),
+        // A mixture's own variance of the effect.
+        parse_model_string(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.1 density uniform\n  omega ETA_V ~ 0.04\n  sigma PROP ~ 0.02\n\
+             [individual_parameters]\n  CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else 2 * TVCL * \
+             exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n[structural_model]\n  pk one_cpt_iv(cl=CL, \
+             v=V)\n[error_model]\n  DV ~ proportional(PROP)\n[mixture]\n  nsub = 2\n  logit(1) \
+             = 0\n  omega(2) ETA_CL ~ 0.3\n",
+        )
+        .expect("parses"),
     ]
 }
 
@@ -78,7 +105,7 @@ fn a_smooth_model_has_no_twin() {
 /// `lift ∘ lower` is the identity, and the twin at `z` is the model at the lifted latent.
 #[test]
 fn the_twin_is_the_model_at_the_lifted_latent() {
-    for m in cases() {
+    for (case, m) in cases().into_iter().enumerate() {
         let t = twin(&m);
         let p = &m.default_params;
         let low = t.lower(p);
@@ -86,10 +113,26 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
         let back = t.lift(&low, p);
         assert!((&back.omega.matrix - &p.omega.matrix).amax() <= 1e-15, "{:?}", back.omega.matrix);
         assert_eq!(back.theta, p.theta);
-        for z in [[0.4, -0.7], [-1.6, 0.2], [2.1, 1.3]] {
+        for z in [
+            [0.4, -0.7],
+            [-1.6, 0.2],
+            [2.1, 1.3],
+            [6.0, -8.0],
+            [-6.0, 8.0],
+            [8.0, -6.0],
+            [-8.0, 6.0],
+        ] {
             let (latent, jac) = t.lift_eta(&low.theta, &DVector::from_row_slice(&z), false, 1);
             let back = t.lower_eta(&low.theta, &latent, false, 1);
-            assert!((back - DVector::from_row_slice(&z)).amax() <= 1e-12, "{z:?}");
+            // What rounding the latent leaves of the scores: its ulps through `∂z/∂latent`,
+            // large where an untruncated effect has all but reached its support's edge.
+            let ulps = latent.map(|x| 4.0 * f64::EPSILON * (1.0 + x.abs()));
+            let room = jac.clone().try_inverse().map(|j| j.abs() * ulps);
+            for k in 0..2 {
+                let off = (back[k] - z[k]).abs();
+                let bound = 1e-12 + room.as_ref().map_or(f64::INFINITY, |r| r[k]);
+                assert!(off <= bound, "case {case} at {z:?}: score {k} off by {off:e} > {bound:e}");
+            }
             let read = |m: &CompiledModel, th: &[f64], eta: &[f64]| -> PkParams {
                 (m.pk_param_fn)(th, eta, &HashMap::new(), 0.0)
             };
@@ -97,7 +140,8 @@ fn the_twin_is_the_model_at_the_lifted_latent() {
             for k in 0..2 {
                 assert!((a.values[k] / b.values[k] - 1.0).abs() <= 1e-13, "{k}: {a:?} {b:?}");
             }
-            for j in 0..2 {
+            // Differences of the latent resolve its slope only away from the edges.
+            for j in (0..2).filter(|_| z.iter().all(|v| v.abs() < 3.0)) {
                 let at = |h: f64| {
                     let mut w = DVector::from_row_slice(&z);
                     w[j] += h;

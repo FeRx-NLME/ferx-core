@@ -122,3 +122,29 @@ fn both_tails_are_resolved_far_out() {
         assert!(slope(12.0) > slope(9.0) && slope(12.0).is_finite(), "{kind:?}");
     }
 }
+
+/// A wide gamma's lower tail lies far below any fixed bracket of its root.
+#[test]
+fn the_lower_tail_of_a_wide_gamma_is_found() {
+    let w = 5.0;
+    let x = plain(DensityKind::Gamma).value(&[-4.0, w]);
+    assert!(x > 0.0 && x < 1e-12, "{x:e}");
+    let f = kinds::eta_cdf(DensityKind::Gamma, x, w, &[]).expect("a CDF");
+    assert!((f / normal_cdf(-4.0) - 1.0).abs() < 1e-10, "{x:e}: {f:e}");
+}
+
+/// The distance to a bound beside a density's singular edge: it holds the mass it should, both
+/// where it is far longer than the bound's own distance to the edge and far shorter.
+#[test]
+fn a_gap_beside_a_singular_edge_holds_its_mass() {
+    let (w, lo) = (2.0, 1e-5);
+    let q = Quantile { kind: DensityKind::Gamma, lo: true, hi: false, t_score: false };
+    let cdf = |x: f64| kinds::eta_cdf(DensityKind::Gamma, x, w, &[]).expect("a CDF");
+    for z in [-6.0, -3.0, -2.0] {
+        let (_, gaps) = q.value_and_gaps(&[z, w, lo]);
+        let d = gaps[0].expect("a lower bound");
+        let mass = normal_cdf(z) * (1.0 - cdf(lo));
+        let off = (cdf(lo + d) - cdf(lo)) / mass - 1.0;
+        assert!(off.abs() < 1e-8, "z = {z}: d = {d:e}, mass off by {off:e}");
+    }
+}

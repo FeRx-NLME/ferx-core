@@ -1020,8 +1020,9 @@ pub(crate) fn eta_cdf<T: PkNum>(kind: DensityKind, x: T, w: T, s: &[T]) -> Optio
                 };
                 half + half * integral * (-(one + ip).ln_gamma()).exp()
             } else {
-                let g = half * regularized_gamma_p(ip, (p * u.ln()).exp());
-                by_sign(half + g, half - g)
+                // The smaller tail itself, so that it keeps its digits far out.
+                let tail = half * regularized_gamma_q(ip, (p * u.ln()).exp());
+                by_sign(one - tail, tail)
             }
         }
         K::GeneralizedExtremeValue => {

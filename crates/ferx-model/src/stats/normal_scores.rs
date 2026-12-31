@@ -179,12 +179,6 @@ pub(crate) fn to_scores(d: Declared<'_>) -> Result<Vec<Score>, String> {
                         )
                     })
                     .collect();
-                if n > 1 && elliptical && !class_omegas.is_empty() {
-                    return Err(format!(
-                        "`{}` has a class variance inside a copula block",
-                        name(i)
-                    ));
-                }
                 let mut args: Vec<E> = shapes.iter().map(|&t| E::Theta(t)).collect();
                 let mut bound = |b: Bound| {
                     args.push(match b {
@@ -283,15 +277,13 @@ impl Score {
             E::Theta(t) => c(theta[*t]),
             _ => unreachable!("a quantile's argument is a θ or a number"),
         }));
-        let x = self.q.value(&args);
+        let (x, gaps) = self.q.value_and_gaps(&args);
         // The inverse of the map the model reads a latent through.
-        let bound = |k: usize| args[2 + self.q.kind.shapes().len() + k];
         use crate::stats::eta_density::DomainMap as D;
-        match (self.q.lo, self.q.hi) {
-            (true, true) => ((x - bound(0)) / (bound(1) - x)).ln(),
-            (true, false) => (x - bound(0)).ln(),
-            (false, true) => (bound(0) - x).ln(),
-            (false, false) => match self.q.kind.map() {
+        match gaps {
+            [Some(above), Some(below)] => above.ln() - below.ln(),
+            [Some(d), None] | [None, Some(d)] => d.ln(),
+            [None, None] => match self.q.kind.map() {
                 D::Identity => x,
                 D::Exp => x.ln(),
                 D::InvLogit => (x / (c(1.0) - x)).ln(),
@@ -481,8 +473,10 @@ impl NormalScores {
     ) -> DVector<f64> {
         let mut z = eta.clone();
         self.of(kappa).for_each(|s| z[s.slot] = 0.0);
-        // Each effect is an increasing function of its own score and those before it.
+        // Each effect is increasing in its own score. So is its latent, but under an upper bound
+        // alone, where it is `ln(hi − x)`.
         for s in self.of(kappa) {
+            let up = s.q.lo || !s.q.hi;
             let at = |v: f64| {
                 let mut z = z.clone();
                 z[s.slot] = v;
@@ -491,7 +485,7 @@ impl NormalScores {
             let (mut a, mut b) = (-SCORE_REACH, SCORE_REACH);
             for _ in 0..60 {
                 let m = 0.5 * (a + b);
-                if at(m) < eta[s.slot] {
+                if (at(m) < eta[s.slot]) == up {
                     a = m;
                 } else {
                     b = m;
