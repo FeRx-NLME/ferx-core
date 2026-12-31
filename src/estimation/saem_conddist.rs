@@ -2,8 +2,11 @@
 //!
 //! After the SAEM population parameters (θ̂, Ω̂, σ̂) are fixed, this pass
 //! characterises each subject's *conditional distribution* of the random
-//! effects `p(η_i | y_i; θ̂)` — not just its mode. It re-runs the same
-//! Metropolis-Hastings kernels the SAEM E-step uses (`mh_steps`,
+//! effects `p(η_i | y_i; θ̂)` — not just its mode. It samples with the kernel of
+//! the fit. Under `saem_kernel = hmc` that is one chain of [`transition`]s in the
+//! coordinates of the subject's [`Posterior`] at the final parameters, started at
+//! its mode; nothing is adapted. Otherwise, and for a subject without a
+//! gradient, it re-runs the same Metropolis-Hastings kernels the SAEM E-step uses (`mh_steps`,
 //! `mh_steps_componentwise`, and `mh_kappa_steps` for IOV), warm-started at the
 //! EBE mode, and *accumulates* the draws instead of discarding all but the
 //! latest. From the accumulated chain it reports the conditional mean, the
@@ -23,10 +26,16 @@
 //! relationships. Samples from the conditional distribution are not shrinkage-
 //! biased and are the preferred basis for those diagnostics.
 
+use crate::estimation::mixture::class_params;
 use crate::estimation::saem::{
     mh_kappa_steps, mh_steps, mh_steps_componentwise, MhScratch, SAEM_OMEGA_DIAG_FLOOR,
 };
+use crate::estimation::saem_hmc::{transition, Chain, Posterior, Target};
+use crate::parser::model_parser::MixtureClassGuard;
+use crate::pk::event_driven::EventSchedule;
+use crate::stats::convergence::ess_bulk;
 use crate::stats::likelihood::{individual_nll, individual_nll_iov};
+use crate::types::EtaDistribution;
 use crate::types::*;
 use nalgebra::DVector;
 use rand::rngs::StdRng;
@@ -47,6 +56,139 @@ fn adapt_scale(scale: &mut f64, accepted: usize, proposed: usize, target: f64) {
     }
 }
 
+/// One subject's accumulated conditional distribution.
+struct SubjResult {
+    mean: Vec<f64>,
+    sd: Vec<f64>,
+    samples: Vec<Vec<f64>>,
+    /// Bulk effective number of draws, the smallest over the η and κ.
+    ess: f64,
+}
+
+/// The share of the draws below which a subject's effective number of draws is warned about:
+/// the `neff / N < 0.1` of shinystan and bayesplot (Gabry et al. 2019).
+const MIN_ESS_RATIO: f64 = 0.1;
+
+/// Welford's online mean and variance over the retained draws, on the effect scale: a
+/// `density` ETA's draw is reported as the effect `m(z)` the model reads (#2669).
+struct Draws<'a> {
+    maps: &'a [Option<EtaDistribution>],
+    mean: Vec<f64>,
+    m2: Vec<f64>,
+    count: usize,
+    samples: Vec<Vec<f64>>,
+    keep: bool,
+    /// The occasion effects of the draws, stacked: only their ESS is taken.
+    kappas: Vec<Vec<f64>>,
+}
+
+impl<'a> Draws<'a> {
+    fn new(maps: &'a [Option<EtaDistribution>], n_eta: usize, nsamp: usize, keep: bool) -> Self {
+        Self {
+            maps,
+            mean: vec![0.0; n_eta],
+            m2: vec![0.0; n_eta],
+            count: 0,
+            samples: Vec::with_capacity(nsamp),
+            keep,
+            kappas: Vec::with_capacity(nsamp),
+        }
+    }
+
+    /// `eta` may carry the occasion effects behind its `n_eta` values.
+    fn push(&mut self, eta: &[f64]) {
+        self.kappas.push(eta[self.mean.len()..].to_vec());
+        self.count += 1;
+        let inv = 1.0 / self.count as f64;
+        let x: Vec<f64> = (0..self.mean.len())
+            .map(|j| match self.maps.get(j).and_then(Option::as_ref) {
+                Some(d) => crate::stats::eta_density::effect_of_latent(d, eta[j]),
+                None => eta[j],
+            })
+            .collect();
+        for j in 0..x.len() {
+            let d = x[j] - self.mean[j];
+            self.mean[j] += d * inv;
+            self.m2[j] += d * (x[j] - self.mean[j]);
+        }
+        self.samples.push(x);
+    }
+
+    /// `varies[j]`: coordinate j of `[η, κ₁..κ_K]` has a variance, so a chain that does not
+    /// move in it is stuck.
+    fn finish(self, varies: &[bool]) -> SubjResult {
+        // Split the chain in two, so that a drift counts against it.
+        let ess_of = |x: Vec<f64>| {
+            if x.iter().all(|&v| v == x[0]) {
+                return 0.0;
+            }
+            let half = x.len() / 2;
+            ess_bulk(&[x[..half].to_vec(), x[x.len() - half..].to_vec()])
+        };
+        let n_eta = self.mean.len();
+        let n_kappa = self.kappas.first().map_or(0, Vec::len);
+        let ess = (0..n_eta + n_kappa)
+            .filter(|&j| match j.checked_sub(n_eta) {
+                None => varies[j],
+                Some(k) => varies[n_eta + k % (varies.len() - n_eta)],
+            })
+            .map(|j| match j.checked_sub(n_eta) {
+                None => ess_of(self.samples.iter().map(|s| s[j]).collect()),
+                Some(k) => ess_of(self.kappas.iter().map(|s| s[k]).collect()),
+            })
+            .fold(f64::INFINITY, f64::min);
+        let n = self.count;
+        let sd = self
+            .m2
+            .iter()
+            .map(|m2| if n > 1 { (m2 / (n - 1) as f64).sqrt() } else { 0.0 })
+            .collect();
+        let samples = if self.keep { self.samples } else { Vec::new() };
+        SubjResult { mean: self.mean, sd, samples, ess }
+    }
+}
+
+/// Names the subjects whose chain mixes too slowly, from each one's smallest ESS.
+fn ess_warning(ess: impl ExactSizeIterator<Item = f64>, nsamp: usize) -> Vec<String> {
+    let (n_subjects, min_ess) = (ess.len(), MIN_ESS_RATIO * nsamp as f64);
+    let slow: Vec<f64> = ess.filter(|&e| e < min_ess).collect();
+    if slow.is_empty() {
+        return Vec::new();
+    }
+    let (n, smallest) = (slow.len(), slow.iter().copied().fold(f64::INFINITY, f64::min));
+    vec![format!(
+        "SAEM conditional-distribution pass: in {n} of {n_subjects} subjects the effective number \
+         of draws is below 10% of conddist_nsamp = {nsamp} (bulk ESS, the smallest over the \
+         random effects; the smallest of all is {smallest:.0}), so their conditional mean and SD \
+         are less reliable than the number of draws suggests. Raise conddist_nsamp."
+    )]
+}
+
+/// `saem_kernel = hmc`: `burnin` transitions, then one `draws` per transition. `false`, with
+/// nothing drawn from `rng`, where the engine has no curvature or gradient for the subject.
+#[allow(clippy::too_many_arguments)]
+fn hmc_chain(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: &[f64],
+    schedule: Option<&EventSchedule>, options: &FitOptions, rng: &mut StdRng, draws: &mut Draws,
+) -> bool {
+    let Some(p) = Posterior::at(model, subject, params, Some(warm), schedule, options) else {
+        return false;
+    };
+    let target = Target::at(model, subject, params, schedule, false);
+    let mut chain = Chain { z: p.mode.clone(), nll: f64::NAN, at: None };
+    let burnin = options.saem_conddist_burnin;
+    for sweep in 0..burnin + options.saem_conddist_nsamp.max(1) {
+        // A chain keeps its gradient, so only the first call can find none.
+        if transition(&mut chain, &p.l, &target, rng).is_none() {
+            return false;
+        }
+        if sweep >= burnin {
+            draws.push(&chain.z);
+        }
+    }
+    true
+}
+
 /// Run the conditional-distribution pass at fixed population parameters.
 ///
 /// `params` must carry the converged θ̂/Ω̂/σ̂ (and Ω̂_iov for IOV models).
@@ -57,6 +199,16 @@ pub fn run_conditional_distribution(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> CondDist {
+    conditional_distribution(model, population, params, None, warm_etas, warm_kappas, options).0
+}
+
+/// [`run_conditional_distribution`] and its warnings. `mixest`: a mixture's most likely class per
+/// subject, in which the subject is sampled, as its mode is reported.
+pub(crate) fn conditional_distribution(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    mixest: Option<&[usize]>, warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>],
+    options: &FitOptions,
+) -> (CondDist, Vec<String>) {
     let n_subjects = population.subjects.len();
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -82,26 +234,31 @@ pub fn run_conditional_distribution(
     // helper, not a copy of its arithmetic.
     let n_cw_sweeps = crate::estimation::saem::componentwise_sweeps(n_mh_steps, n_eta);
 
-    let omega = &params.omega;
     let omega_iov_opt = params.omega_iov.as_ref();
     let theta = &params.theta;
-    let sigma = &params.sigma.values;
 
-    // Per-coordinate componentwise proposal SDs (√marginal variance), shared
-    // across subjects and floored to match the Ω diagonal floor.
-    let cw_sd: Vec<f64> =
-        (0..n_eta).map(|j| omega.matrix[(j, j)].max(SAEM_OMEGA_DIAG_FLOOR).sqrt()).collect();
-
-    /// One subject's accumulated conditional distribution.
-    struct SubjResult {
-        mean: Vec<f64>,
-        sd: Vec<f64>,
-        samples: Vec<Vec<f64>>,
-    }
+    let by_class: Vec<ModelParameters> = mixest.map_or_else(Vec::new, |_| {
+        let n_classes = params.mixture.as_ref().map_or(0, |m| m.omega.len());
+        (0..n_classes).map(|c| class_params(params, c)).collect()
+    });
+    let variances = |o: &OmegaMatrix| -> Vec<bool> {
+        o.matrix.diagonal().iter().map(|&v| v >= SAEM_OMEGA_DIAG_FLOOR).collect()
+    };
+    let mut varies = variances(&params.omega);
+    varies.extend(params.omega_iov.as_ref().map(variances).unwrap_or_default());
 
     let results: Vec<SubjResult> =
         crate::par::map_init(population.subjects.len(), MhScratch::default, |mh_scratch, i| {
             let subject = &population.subjects[i];
+            let class = mixest.map(|c| c[i]);
+            let _class = class.map(|c| MixtureClassGuard::enter(c + 1));
+            let params = class.map_or(params, |c| &by_class[c]);
+            let (omega, sigma) = (&params.omega, &params.sigma.values);
+            // Per-coordinate componentwise proposal SDs (√marginal variance), floored to
+            // match the Ω diagonal floor.
+            let cw_sd: Vec<f64> = (0..n_eta)
+                .map(|j| omega.matrix[(j, j)].max(SAEM_OMEGA_DIAG_FLOOR).sqrt())
+                .collect();
             let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(
                 master_seed,
                 &[CONDDIST_STREAM_TAG, i as u64],
@@ -121,6 +278,16 @@ pub fn run_conditional_distribution(
             } else {
                 Vec::new()
             };
+
+            let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
+            if options.saem_kernel == SaemKernel::Hmc {
+                let warm: Vec<f64> = eta.iter().chain(kappas.iter().flatten()).copied().collect();
+                let schedule = schedule.as_ref();
+                if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
+                {
+                    return draws.finish(&varies);
+                }
+            }
 
             // Initial posterior NLL at the warm start (prior + observation
             // likelihood) — the baseline the MH acceptance ratio differences.
@@ -147,13 +314,6 @@ pub fn run_conditional_distribution(
             let mut step_block = 0.3_f64;
             let mut step_cw = vec![1.0_f64; n_eta];
             let mut step_kappa = 0.3_f64;
-
-            // Welford online mean/variance accumulators over retained draws.
-            let mut mean = vec![0.0_f64; n_eta];
-            let mut m2 = vec![0.0_f64; n_eta];
-            let mut count = 0_usize;
-            let mut samples: Vec<Vec<f64>> =
-                if keep { Vec::with_capacity(nsamp) } else { Vec::new() };
 
             // Acceptance counters within the current adaptation window. The
             // componentwise kernel tracks per-eta acceptance (each eta adapts
@@ -269,34 +429,16 @@ pub fn run_conditional_distribution(
                     }
                 }
 
-                // Accumulate after burn-in (Welford), on the effect scale: a `density`
-                // ETA's draw is reported as the effect `m(z)` the model reads (#2669).
                 if sweep >= burnin {
-                    count += 1;
-                    let inv = 1.0 / count as f64;
-                    let x: Vec<f64> = (0..n_eta)
-                        .map(|j| match maps.get(j).and_then(Option::as_ref) {
-                            Some(d) => crate::stats::eta_density::effect_of_latent(d, eta[j]),
-                            None => eta[j],
-                        })
-                        .collect();
-                    for j in 0..n_eta {
-                        let d = x[j] - mean[j];
-                        mean[j] += d * inv;
-                        m2[j] += d * (x[j] - mean[j]);
-                    }
-                    if keep {
-                        samples.push(x);
-                    }
+                    let stacked = eta.iter().chain(kappas.iter().flatten());
+                    draws.push(&stacked.copied().collect::<Vec<f64>>());
                 }
             }
 
-            let sd: Vec<f64> = (0..n_eta)
-                .map(|j| if count > 1 { (m2[j] / (count - 1) as f64).sqrt() } else { 0.0 })
-                .collect();
-
-            SubjResult { mean, sd, samples }
+            draws.finish(&varies)
         });
+
+    let warnings = ess_warning(results.iter().map(|r| r.ess), nsamp);
 
     let cond_mean: Vec<Vec<f64>> = results.iter().map(|r| r.mean.clone()).collect();
     let cond_sd: Vec<Vec<f64>> = results.iter().map(|r| r.sd.clone()).collect();
@@ -310,8 +452,9 @@ pub fn run_conditional_distribution(
             if n_subjects < 2 {
                 return f64::NAN;
             }
-            // Return NaN for degenerate Ω_jj — parity with mode-based shrinkage_eta.
-            if omega.matrix[(j, j)] < SAEM_OMEGA_DIAG_FLOOR {
+            // Return NaN for degenerate Ω_jj — parity with mode-based shrinkage_eta, which
+            // for a mixture also reads the base Ω.
+            if params.omega.matrix[(j, j)] < SAEM_OMEGA_DIAG_FLOOR {
                 return f64::NAN;
             }
             let m: f64 = cond_mean.iter().map(|cm| cm[j]).sum::<f64>() / n_subjects as f64;
@@ -322,24 +465,24 @@ pub fn run_conditional_distribution(
             let omega_sd = match maps.get(j).and_then(Option::as_ref) {
                 Some(d) => crate::stats::eta_density::effect_sd(
                     d,
-                    omega.matrix[(j, j)],
+                    params.omega.matrix[(j, j)],
                     model,
                     &params.theta,
                 ),
-                None => omega.matrix[(j, j)].sqrt(),
+                None => params.omega.matrix[(j, j)].sqrt(),
             };
             1.0 - var.sqrt() / omega_sd
         })
         .collect();
 
-    CondDist { cond_mean, cond_sd, samples, shrinkage, nsamp, burnin }
+    (CondDist { cond_mean, cond_sd, samples, shrinkage, nsamp, burnin }, warnings)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::test_helpers::analytical_model;
-    use crate::types::{DoseEvent, GradientMethod};
+    use crate::types::{DoseEvent, GradientMethod, SaemKernel};
 
     fn one_subject() -> Subject {
         Subject {
@@ -511,5 +654,169 @@ mod tests {
         );
         assert_eq!(cd2.samples[0].len(), 100, "expected nsamp retained draws");
         assert_eq!(cd2.samples[0][0].len(), model.n_eta);
+    }
+
+    /// Under `saem_kernel = hmc` the pass samples with hmc's transition: its mean and SD are
+    /// those of quadrature on a sparse subject, and a subject without a gradient gets the
+    /// walk's draws bit for bit.
+    #[test]
+    fn hmc_draws_match_quadrature_and_the_walk_serves_without_a_gradient() {
+        let model = crate::types::test_helpers::parsed_analytical_model(GradientMethod::Auto);
+        let params = model.default_params.clone();
+        let mut subject = one_subject();
+        subject.obs_times = vec![4.0, 12.0];
+        subject.observations = vec![3.0, 1.5];
+        subject.obs_cmts = vec![1, 1];
+        subject.cens = vec![0, 0];
+        let run = |subject: &Subject, kernel: SaemKernel| {
+            let population = Population {
+                subjects: vec![subject.clone()],
+                covariate_names: Vec::new(),
+                dv_column: "DV".into(),
+                input_columns: vec![],
+                exclusions: None,
+                warnings: vec![],
+            };
+            let opts = FitOptions {
+                saem_kernel: kernel,
+                saem_conddist_nsamp: 4000,
+                saem_conddist_keep_samples: true,
+                saem_seed: Some(5),
+                ..Default::default()
+            };
+            run_conditional_distribution(
+                &model,
+                &population,
+                &params,
+                &[DVector::zeros(1)],
+                &[Vec::new()],
+                &opts,
+            )
+        };
+
+        // The posterior on a grid.
+        let grid: Vec<(f64, f64)> = (-4000..=4000)
+            .map(|k| {
+                let e = k as f64 * 5e-4;
+                let (theta, sigma) = (&params.theta, &params.sigma.values);
+                (e, individual_nll(&model, &subject, theta, &[e], &params.omega, sigma))
+            })
+            .collect();
+        // nan-ok: a NaN weight makes the moments NaN, which fails the bounds below.
+        let low = grid.iter().fold(f64::INFINITY, |a, g| a.min(g.1));
+        let moment = |f: &dyn Fn(f64) -> f64| {
+            grid.iter().map(|&(e, nll)| f(e) * (low - nll).exp()).sum::<f64>()
+        };
+        let mass = moment(&|_| 1.0);
+        let mean = moment(&|e| e) / mass;
+        let sd = (moment(&|e| (e - mean).powi(2)) / mass).sqrt();
+
+        let hmc = run(&subject, SaemKernel::Hmc);
+        let walk = run(&subject, SaemKernel::RandomWalk);
+        assert_ne!(hmc.samples, walk.samples, "hmc served by the walk");
+        let (dm, ds) = ((hmc.cond_mean[0][0] - mean) / sd, hmc.cond_sd[0][0] / sd - 1.0);
+        println!("mean {mean} sd {sd}: errors {dm} (in SD) and {ds} (relative)");
+        assert!(dm.abs() < 0.06 && ds.abs() < 0.05, "{dm} {ds}");
+
+        subject.id = "no gradient after 0 conddist".into();
+        let without = run(&subject, SaemKernel::Hmc);
+        assert_eq!(without.samples, run(&subject, SaemKernel::RandomWalk).samples);
+    }
+
+    /// A mixture's subject is sampled in its class, under both kernels, against quadrature with
+    /// that class's Ω and σ; a chain that mixes raises no warning, also at the default 200 draws.
+    #[test]
+    fn mixture_subject_is_sampled_in_its_class_and_few_draws_warn() {
+        let model = crate::parser::model_parser::parse_model_string(
+            "[parameters]\n  theta TVCL1(0.5, 0.01, 100.0)\n  theta TVCL2(2.0, 0.01, 100.0)\n  \
+             theta TVV(10.0, 0.1, 500.0)\n  theta MIXL(0.0, -10.0, 10.0)\n  omega ETA_CL ~ 0.02\n  \
+             sigma ADD ~ 0.1 (sd)\n[mixture]\n  nsub = 2\n  logit(1) = MIXL\n  \
+             omega(2) ETA_CL ~ 0.3\n[individual_parameters]\n  \
+             CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)\n  V = TVV\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ additive(ADD)\n",
+        )
+        .expect("mixture model parses");
+        let params = model.default_params.clone();
+        let mut subject = one_subject();
+        subject.obs_times = vec![2.0, 6.0];
+        subject.observations = vec![6.5, 3.0];
+        subject.obs_cmts = vec![1, 1];
+        subject.cens = vec![0, 0];
+        let population = Population {
+            subjects: vec![subject.clone()],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+
+        let class = class_params(&params, 1);
+        let _class = MixtureClassGuard::enter(2);
+        let grid: Vec<(f64, f64)> = (-6000..=6000)
+            .map(|k| {
+                let e = k as f64 * 5e-4;
+                let sigma = &class.sigma.values;
+                (e, individual_nll(&model, &subject, &class.theta, &[e], &class.omega, sigma))
+            })
+            .collect();
+        drop(_class);
+        // nan-ok: a NaN weight makes the moments NaN, which fails the bounds below.
+        let low = grid.iter().fold(f64::INFINITY, |a, g| a.min(g.1));
+        let moment = |f: &dyn Fn(f64) -> f64| {
+            grid.iter().map(|&(e, nll)| f(e) * (low - nll).exp()).sum::<f64>()
+        };
+        let mass = moment(&|_| 1.0);
+        let mean = moment(&|e| e) / mass;
+        let sd = (moment(&|e| (e - mean).powi(2)) / mass).sqrt();
+
+        for kernel in [SaemKernel::Hmc, SaemKernel::RandomWalk] {
+            let mut opts = FitOptions {
+                saem_kernel: kernel,
+                saem_conddist_nsamp: 20_000,
+                saem_seed: Some(5),
+                ..Default::default()
+            };
+            let run = |opts: &FitOptions| {
+                conditional_distribution(
+                    &model,
+                    &population,
+                    &params,
+                    Some(&[1]),
+                    &[DVector::zeros(1)],
+                    &[Vec::new()],
+                    opts,
+                )
+            };
+            let (cd, warnings) = run(&opts);
+            let (dm, ds) = ((cd.cond_mean[0][0] - mean) / sd, cd.cond_sd[0][0] / sd - 1.0);
+            println!("{kernel:?}: mean {mean} sd {sd}: errors {dm} {ds}");
+            assert!(dm.abs() < 0.08 && ds.abs() < 0.06, "{kernel:?}: {dm} {ds}");
+            assert!(warnings.is_empty(), "{warnings:?}");
+            opts.saem_conddist_nsamp = 200;
+            let (_, warnings) = run(&opts);
+            assert!(warnings.is_empty(), "{kernel:?}: {warnings:?}");
+        }
+    }
+
+    /// The warning counts the occasion effects too: an occasion effect that does not move is
+    /// named although every η mixes.
+    #[test]
+    fn a_stuck_occasion_effect_is_warned_about() {
+        use rand::RngExt;
+        let mixing = |kappa_moves: bool| {
+            let mut draws = Draws::new(&[], 1, 200, false);
+            let mut rng = StdRng::seed_from_u64(3);
+            for _ in 0..200 {
+                let kappa = if kappa_moves { rng.random::<f64>() } else { 0.5 };
+                draws.push(&[rng.random::<f64>(), kappa]);
+            }
+            draws.finish(&[true, true]).ess
+        };
+        let (moving, stuck) = (mixing(true), mixing(false));
+        assert!(ess_warning([moving].into_iter(), 200).is_empty(), "{moving}");
+        let warnings = ess_warning([moving, stuck].into_iter(), 200);
+        assert!(warnings[0].contains("in 1 of 2 subjects"), "{warnings:?}");
+        assert!(warnings[0].contains("the smallest of all is 0"), "{warnings:?}");
     }
 }

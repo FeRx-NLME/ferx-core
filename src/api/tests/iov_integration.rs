@@ -1238,11 +1238,11 @@ fn test_check_model_options_block_sigma_rejects_unsupported_methods() {
     }
 
     model.n_kappa = 1;
-    let saem = fast_opts(EstimationMethod::Saem, Optimizer::Bobyqa, false);
-    assert!(super::check_model_options(&model, &saem)
+    let imp = fast_opts(EstimationMethod::Imp, Optimizer::Bobyqa, false);
+    assert!(super::check_model_options(&model, &imp)
         .iter()
         .any(|d| d.code == "E_BLOCK_SIGMA_IOV_UNSUPPORTED"));
-    // #979: FOCE/FOCEI fit the combination.
+    // #979: FOCE/FOCEI and SAEM fit the combination.
     let focei = fast_opts(EstimationMethod::FoceI, Optimizer::Bobyqa, false);
     assert!(!super::check_model_options(&model, &focei)
         .iter()
@@ -1953,13 +1953,12 @@ fn test_check_model_options_block_sigma_iov_scope() {
     };
     let iov_diag = |opts: &FitOptions| iov_diag_of(&model, opts);
 
-    for method in [EstimationMethod::Foce, EstimationMethod::FoceI] {
+    for method in [EstimationMethod::Foce, EstimationMethod::FoceI, EstimationMethod::Saem] {
         let opts = fast_opts(method, Optimizer::Bobyqa, false);
         assert!(iov_diag(&opts).is_none(), "block_sigma + IOV must be accepted for {method:?}");
     }
 
     for (method, label) in [
-        (EstimationMethod::Saem, "method = saem"),
         (EstimationMethod::Imp, "method = imp"),
         (EstimationMethod::Laplace, "method = laplace"),
         (EstimationMethod::Vi, "method = vi"),
@@ -1969,16 +1968,16 @@ fn test_check_model_options_block_sigma_iov_scope() {
             .unwrap_or_else(|| panic!("expected E_BLOCK_SIGMA_IOV_UNSUPPORTED for {method:?}"));
         assert!(d.is_error());
         assert!(d.message.contains("inter-occasion"), "{}", d.message);
-        assert!(d.message.contains("foce and focei only"), "{}", d.message);
+        assert!(d.message.contains("foce, focei and saem only"), "{}", d.message);
         assert!(d.message.contains(label), "{method:?}: {}", d.message);
         assert_eq!(d.block.as_deref(), Some("fit_options"));
     }
 
     // A FOCEI stage chained after an accepted one still refuses the later stage.
     let mut chained = fast_opts(EstimationMethod::FoceI, Optimizer::Bobyqa, false);
-    chained.methods = vec![EstimationMethod::FoceI, EstimationMethod::Saem];
-    let d = iov_diag(&chained).expect("a SAEM stage in the chain must be refused");
-    assert!(d.message.contains("method = saem"), "{}", d.message);
+    chained.methods = vec![EstimationMethod::FoceI, EstimationMethod::Imp];
+    let d = iov_diag(&chained).expect("an IMP stage in the chain must be refused");
+    assert!(d.message.contains("method = imp"), "{}", d.message);
 
     let mut agq = fast_opts(EstimationMethod::FoceI, Optimizer::Bobyqa, false);
     agq.n_agq = 3;

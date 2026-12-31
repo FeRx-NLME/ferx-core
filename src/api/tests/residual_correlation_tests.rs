@@ -78,34 +78,77 @@ fn focei() -> FitOptions {
     FitOptions { method: crate::types::EstimationMethod::FoceI, ..FitOptions::default() }
 }
 
-/// The method gate, both sides: `foce` and `focei` pass, `saem` (and a chain that
+/// The method gate, both sides: `foce`, `focei` and `saem` pass, `imp` (and a chain that
 /// reaches it) is refused, naming the method and the supported set.
 #[test]
 fn scope_names_an_unsupported_method_and_the_supported_set() {
     let s = src("cs", "(0.3, -0.4, 0.95)", "", "");
-    for m in [crate::types::EstimationMethod::Foce, crate::types::EstimationMethod::FoceI] {
+    use crate::types::EstimationMethod::{Foce, FoceI, Imp, Saem};
+    for m in [Foce, FoceI, Saem] {
         let opts = FitOptions { method: m, ..FitOptions::default() };
         assert!(with_code(&scope_for(&s, &opts), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
     }
-    let saem = FitOptions { method: crate::types::EstimationMethod::Saem, ..FitOptions::default() };
-    let d = scope_for(&s, &saem);
+    let imp = FitOptions { method: Imp, ..FitOptions::default() };
+    let d = scope_for(&s, &imp);
     let msg = one(&d, "E_RESIDUAL_CORRELATION_SCOPE");
     assert!(
-        msg.contains("`correlation cs(RHO) by ARM` is not supported with method = saem."),
+        msg.contains("`correlation cs(RHO) by ARM` is not supported with method = imp."),
         "{msg}"
     );
     assert!(
-        msg.contains("A residual correlation is fitted by method = foce and focei only."),
+        msg.contains("A residual correlation is fitted by method = foce, focei and saem only."),
         "{msg}"
     );
     // The block_sigma refusal must not speak for a `correlation` line.
     assert!(d.iter().all(|x| !x.code.starts_with("E_BLOCK_SIGMA")), "{d:#?}");
-    // A chain that ends in a supported method but passes through saem is refused too.
-    let chain = FitOptions {
-        methods: vec![crate::types::EstimationMethod::Saem, crate::types::EstimationMethod::FoceI],
-        ..FitOptions::default()
+    // A chain that ends in a supported method but passes through imp is refused too.
+    let chain = FitOptions { methods: vec![Imp, FoceI], ..FitOptions::default() };
+    assert!(one(&scope_for(&s, &chain), "E_RESIDUAL_CORRELATION_SCOPE").contains("imp"));
+}
+
+/// SAEM's M-step score has `ρ`'s derivative: the dense data term's, against differences.
+#[test]
+fn saem_mstep_score_moves_rho() {
+    use crate::estimation::fixed_eta_gradient::obs_nll_subject_grad;
+    let m = model("ar1", "(0.3, -0.4, 0.95)");
+    let mut s = population(&[&[(1.0, 1.0), (1.0, 2.0), (1.0, 4.0), (2.0, 6.0), (2.0, 8.0)]])
+        .subjects
+        .remove(0);
+    s.doses = vec![crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    s.observations = vec![9.0, 7.5, 7.0, 4.5, 4.6];
+    s.obs_rgroup = vec![1, 1, 1, 2, 2];
+    let p = &m.default_params;
+    let (theta, sigma, eta) = (&p.theta, &p.sigma.values, [0.1]);
+    let (n_theta, n_sigma) = (theta.len(), sigma.len());
+    let mut scratch = crate::pk::EventPkParams::default();
+    let logs = vec![false; n_theta];
+    let (lower, upper) = (vec![-1e9; n_theta + n_sigma], vec![1e9; n_theta + n_sigma]);
+    let mut score = |theta: &[f64]| {
+        obs_nll_subject_grad(
+            &m,
+            &s,
+            theta,
+            sigma,
+            &eta,
+            &logs,
+            &lower,
+            &upper,
+            n_theta,
+            n_sigma,
+            &mut scratch,
+        )
     };
-    assert!(one(&scope_for(&s, &chain), "E_RESIDUAL_CORRELATION_SCOPE").contains("saem"));
+    let rho = m.residual_serial.as_ref().expect("a correlation line").rho_theta;
+    let (value, grad) = score(theta);
+    let h = 1e-6;
+    let at = |d: f64| {
+        let mut t = theta.clone();
+        t[rho] += d;
+        t
+    };
+    let fd = (score(&at(h)).0 - score(&at(-h)).0) / (2.0 * h);
+    assert!(value.is_finite() && fd.is_finite() && fd.abs() > 1e-3, "{value} {fd}");
+    assert!((grad[rho] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "{} vs {fd}", grad[rho]);
 }
 
 /// `n_agq > 1` turns FOCEI into adaptive quadrature, which is out of scope.

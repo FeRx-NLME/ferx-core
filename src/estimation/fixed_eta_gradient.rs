@@ -317,6 +317,19 @@ fn obs_nll_subject_iov_from_preds(
     eta: &[f64],
 ) -> f64 {
     use crate::stats::likelihood::m3_logcdf;
+    if model.residual_is_dense() {
+        // A `block_sigma` pairs rows: the one-level data term, on these predictions.
+        let cov = model.residual_cov_theta(theta);
+        return crate::stats::likelihood::obs_nll_subject_from_preds(
+            model,
+            subject,
+            preds,
+            theta,
+            sigma_values,
+            cov,
+            eta,
+        );
+    }
     let m3 = matches!(model.bloq_in_force(), BloqMethod::M3);
     let errors = RowErrors::new(model, subject, theta, eta);
     let frem = errors.frem(sigma_values);
@@ -519,11 +532,9 @@ pub(crate) fn obs_nll_subject_score_iov(
     memo: Option<MemoSlot<'_>>, schedule: Option<&crate::pk::event_driven::EventSchedule>,
 ) -> (f64, Vec<f64>, Option<Vec<f64>>) {
     let n = n_theta + n_sigma;
-    // IOV + block_sigma is fitted by FOCE/FOCEI only (#979); the estimators that reach
-    // this path are refused it up front (E_BLOCK_SIGMA_IOV_UNSUPPORTED), so
-    // `residual_correlations` is never set here — only M3 (and TTE, under the
-    // `survival` feature) need the full-FD fallback.
-    let fd_all = matches!(model.bloq_in_force(), BloqMethod::M3);
+    // M3, a dense `R` (`block_sigma`, fitted here by SAEM) and, under the `survival`
+    // feature, TTE are not the per-row chain below: they take the whole-NLL branch.
+    let fd_all = matches!(model.bloq_in_force(), BloqMethod::M3) || model.residual_is_dense();
     // Non-Gaussian endpoints take this whole-NLL branch too: the per-prediction chain below
     // is Gaussian-only and would zero the hazard parameters' gradients, while the exact
     // score adds the records' own term.

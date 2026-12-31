@@ -336,7 +336,8 @@ fn iiv_on_ruv_with_a_dense_r_refuses_only_what_each_half_refuses() {
 
     let serial = twin("triple");
     assert_eq!(errors(&serial), Vec::<String>::new());
-    for m in ["saem", "imp", "laplace", "vi"] {
+    assert_eq!(errors(&with_method(&serial, "saem")), Vec::<String>::new());
+    for m in ["imp", "laplace", "vi"] {
         assert_eq!(errors(&with_method(&serial, m)), ["E_RESIDUAL_CORRELATION_SCOPE"], "{m}");
     }
     assert_eq!(errors(&with_method(&serial, "foce")), ["E_IIV_ON_RUV_METHOD"]);

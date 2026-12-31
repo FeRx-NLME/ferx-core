@@ -5328,13 +5328,18 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         }
         // #979: FOCE/FOCEI score an IOV subject's dense `R` through the stacked `[η, κ]`
         // marginal (`foce_subject_nll_iov_cov`) and its EBE search (`find_ebe_iov`), both
-        // at the live ρ. The other estimators' IOV data terms (SAEM's M-step and E-step,
-        // IMP's importance weights, VI's ELBO) and AGQ's IOV grid score `R` row-wise, so
-        // the combination stays refused there — the scope a `correlation` line has.
+        // at the live ρ. SAEM's E- and M-step score it at the declared ρ, as without
+        // occasions. The other estimators' IOV data terms (IMP's importance weights, VI's
+        // ELBO) and AGQ's IOV grid score `R` row-wise, so the combination stays refused there.
         if model.n_kappa > 0 {
             let refused = chain
                 .iter()
-                .find(|m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
+                .find(|m| {
+                    !matches!(
+                        m,
+                        EstimationMethod::Foce | EstimationMethod::FoceI | EstimationMethod::Saem
+                    )
+                })
                 .map(|m| format!("method = {}", m.label().to_lowercase()))
                 .or_else(|| (options.n_agq > 1).then(|| format!("n_agq = {}", options.n_agq)));
             if let Some(what) = refused {
@@ -5343,8 +5348,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                         "E_BLOCK_SIGMA_IOV_UNSUPPORTED",
                         format!(
                             "block_sigma correlated residual errors with inter-occasion \
-                             variability (κ / [iov]) are fitted by method = foce and focei \
-                             only, and this fit uses {what}."
+                             variability (κ / [iov]) are fitted by method = foce, focei and \
+                             saem only, and this fit uses {what}."
                         ),
                     )
                     .with_block("fit_options"),
@@ -5513,7 +5518,8 @@ pub(crate) fn residual_correlation_line(model: &CompiledModel) -> Option<String>
     Some(format!("correlation {}({rho}) by {}", serial.kind.keyword(), serial.by.join(", ")))
 }
 
-/// Phase-1 scope of a `correlation` line (#1081): FOCE and FOCEI only, and none
+/// Scope of a `correlation` line (#1081): FOCE, FOCEI and SAEM (whose M-step moves `ρ` as the
+/// θ it is, by the dense data term's exact score), and none
 /// of the features whose objective does not take the dense `R` or whose analytic
 /// θ path has no `∂R/∂ρ`. One code, `E_RESIDUAL_CORRELATION_SCOPE`, naming the
 /// offending method or feature.
@@ -5528,15 +5534,15 @@ fn residual_correlation_scope(
             "E_RESIDUAL_CORRELATION_SCOPE",
             format!(
                 "`{line}` is not supported with {what}. A residual correlation is fitted by \
-                 method = foce and focei only."
+                 method = foce, focei and saem only."
             ),
         )
         .with_block("fit_options")
     };
     let mut diags = Vec::new();
-    if let Some(m) =
-        chain.iter().find(|m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
-    {
+    if let Some(m) = chain.iter().find(|m| {
+        !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI | EstimationMethod::Saem)
+    }) {
         diags.push(scope(format!("method = {}", m.label().to_lowercase())));
     } else if options.n_agq > 1 {
         diags.push(scope(format!("n_agq = {}", options.n_agq)));

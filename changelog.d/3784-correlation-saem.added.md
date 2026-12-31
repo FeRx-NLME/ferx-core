@@ -1,0 +1,1 @@
+- `method = saem` now fits residual `correlation ... by` lines (`ar1`, `cs`, `car1`), estimating the correlation in its M-step (#3784).

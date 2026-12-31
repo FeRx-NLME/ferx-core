@@ -112,10 +112,11 @@ is handed.
 
 ## Scope
 
-The line is fitted by `method = foce` and `focei` only. Refused, each with
+The line is fitted by `method = foce`, `focei` and `saem`. SAEM estimates `ρ`
+in its numerical M-step, as a θ without a random effect. Refused, each with
 `E_RESIDUAL_CORRELATION_SCOPE` naming the method or feature:
 
-- every other method (`saem`, `imp`, `impmap`, `laplace`, `vi`, `gn`, `bayes`,
+- every other method (`imp`, `impmap`, `laplace`, `vi`, `gn`, `bayes`,
   and a chain that passes through one), and `n_agq > 1`;
 - `bloq_method = m3`, FREM, time-to-event / binary / categorical / Markov
   endpoints, `[mixture]`, and SDE (`[diffusion]`) models.
@@ -200,8 +201,8 @@ This is the NONMEM model with one `EPS` shared within a group through `L2` and a
   iiv_on_ruv = ETA_RUV
 ```
 
-`iiv_on_ruv` needs an interaction method and a `correlation` line needs `foce` or
-`focei`, so the combination is fitted by `method = focei` only: `foce` refuses with
+`iiv_on_ruv` needs an interaction method and a `correlation` line needs `foce`,
+`focei` or `saem`, so the combination is fitted by `method = focei` or `saem`: `foce` refuses with
 `E_IIV_ON_RUV_METHOD`, and the other methods with `E_RESIDUAL_CORRELATION_SCOPE`.
 `kappa` and nested levels compose with it. Both loops and the covariance step stay
 exact and analytic. CWRES and NPDE use the scaled `R`, and IWRES divides by the

@@ -1,0 +1,1 @@
+- `method = saem` now fits correlated residuals (`block_sigma`) with inter-occasion variability, holding the correlation at its declaration (#3784).

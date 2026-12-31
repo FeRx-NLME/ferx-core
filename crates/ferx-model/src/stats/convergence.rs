@@ -121,13 +121,13 @@ pub fn effective_sample_size(chains: &[Vec<f64>]) -> f64 {
     }
 
     // Combined autocorrelation at each lag: ρ_t = 1 − (W − mean_m acov_m(t)) / var⁺.
+    // Only the lags the truncation below reaches: all of them cost `n²`.
     let max_lag = n - 1;
-    let mut rho = vec![0.0_f64; max_lag + 1];
-    for (t, rho_t) in rho.iter_mut().enumerate() {
+    let rho = |t: usize| {
         let mean_acov: f64 =
             chains.iter().zip(&means).map(|(c, &mu)| autocov(c, t, mu)).sum::<f64>() / m as f64;
-        *rho_t = 1.0 - (w - mean_acov) / var_plus;
-    }
+        1.0 - (w - mean_acov) / var_plus
+    };
 
     // Geyer initial-positive sequence: sum paired autocorrelations Ρ_k =
     // ρ_{2k} + ρ_{2k+1} while positive, enforcing a monotone non-increasing cap.
@@ -135,7 +135,7 @@ pub fn effective_sample_size(chains: &[Vec<f64>]) -> f64 {
     let mut prev_pair = f64::INFINITY;
     let mut k = 1;
     while 2 * k < max_lag {
-        let mut pair = rho[2 * k] + rho[2 * k + 1];
+        let mut pair = rho(2 * k) + rho(2 * k + 1);
         if pair < 0.0 {
             break;
         }
@@ -148,7 +148,7 @@ pub fn effective_sample_size(chains: &[Vec<f64>]) -> f64 {
         k += 1;
     }
     // ρ_1 is added once (the k=0 pair's ρ_1 half); include it explicitly.
-    tau += 2.0 * rho[1].max(0.0);
+    tau += 2.0 * rho(1).max(0.0);
 
     let ess = (m * n) as f64 / tau.max(1.0);
     ess.min((m * n) as f64)
