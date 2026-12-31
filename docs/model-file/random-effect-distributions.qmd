@@ -543,7 +543,8 @@ written, so FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
 `saem_ofv = focei` under `saem_kernel = hmc` read them
 [on their normal score](#normal-scores). FOCE, the Gauss–Newton pair and
 `saem_ofv = focei` under the random walk refuse them with `E_DENSITY_UNSUPPORTED`, as does any method
-for the rare model that has no score form (the message says why). They also run
+for the rare model that has no score form (the message says why). IMP and IMPMAP
+refuse such a model too for a density positive at its edge. They also run
 under:
 
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`
@@ -555,9 +556,14 @@ under:
   omitted.
 - **Bayes**, whose posterior intervals need no curvature.
 
-The covariance step (and SIR, whose proposal is that step's matrix)
-differentiates the FOCE/Laplace objective, so it is skipped for these kinds
-with `W_DENSITY_NO_COVARIANCE`; fit with `method = bayes` for intervals.
+The covariance step (and SIR, whose proposal is that step's matrix) on a stage
+that does not run on the normal score is skipped for these kinds with
+`W_DENSITY_NO_COVARIANCE`; fit with `method = bayes` for intervals. A stage on
+the normal score runs it. There a kink that is not at an edge (`laplace`,
+`symtriangular`, `pgeneralizedgaussian` with a shape below 2) stays in the
+objective, whose curvature then sits in the kinks and is not seen by a Hessian
+at one point: standard errors use `covariance_method = s`, the variance of the
+score, whatever was asked, and the fit says so.
 
 ## Validation
 

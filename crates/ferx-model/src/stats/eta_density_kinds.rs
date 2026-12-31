@@ -31,7 +31,7 @@ use crate::sens::num::{BranchCmp as B, HostFn, JetFn, PkNum};
 
 /// Euler–Mascheroni γ.
 #[allow(clippy::approx_constant)]
-const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
+pub(super) const EULER_GAMMA: f64 = 0.577_215_664_901_532_9;
 const PI: f64 = std::f64::consts::PI;
 
 fn c<T: PkNum>(v: f64) -> T {
@@ -164,7 +164,7 @@ fn nakagami_m<T: PkNum>(w: T) -> Option<T> {
 /// `(Γ(1 − 2ξ) − Γ(1 − ξ)²)/ξ²` and `(Γ(1 − ξ) − 1)/ξ`, exact through ξ = 0, for the GEV.
 /// Away from 0 the closed forms; within `|ξ| < 0.05` their series in
 /// `L(x) = lnΓ(1 − x) = γx + Σ_{k≥2} ζ(k)xᵏ/k`.
-fn gev_moments<T: PkNum>(xi: T) -> (T, T) {
+pub(super) fn gev_moments<T: PkNum>(xi: T) -> (T, T) {
     if !xi.br_abs_lt(0.05) {
         let one = c::<T>(1.0);
         let g1 = (one - xi).ln_gamma().exp();

@@ -2549,6 +2549,13 @@ fn fit_inner(
         // density has none.
         let scores = normal_scores::of_stage(model, &stage_params, method, &stage_opts);
         let lowered = scores.map(|s| s.lower(&stage_params));
+        if scores.is_some() && (stage_opts.run_covariance_step || stage_opts.sir) {
+            if let Some(note) =
+                normal_scores::kink_covariance(model, &stage_params, &mut stage_opts)
+            {
+                accumulated_warnings.push(note);
+            }
+        }
         let keep_samples = stage_opts.saem_conddist_keep_samples;
         if let (Some(_), EstimationMethod::Saem) = (scores, method) {
             stage_opts.saem_conddist_keep_samples = true;
@@ -2622,6 +2629,8 @@ fn fit_inner(
                     eta_hats,
                     h_matrices,
                     kappas,
+                    // Not a verdict yet: the standalone arm below gates one.
+                    converged: false,
                     ..OuterResult::from_params(run_params.clone())
                 }
             };
@@ -2647,8 +2656,8 @@ fn fit_inner(
                             &mut converged,
                             evaluated.ofv,
                         );
-                    evaluated.converged = converged;
-                    evaluated.warnings = gate_warning.into_iter().collect();
+                    let warnings = gate_warning.into_iter().collect();
+                    let evaluated = OuterResult { converged, warnings, ..evaluated };
                     twin_run = scores.map(|s| (s, normal_scores::kept(&evaluated)));
                     result = Some(match scores {
                         Some(s) => normal_scores::lift(s, evaluated, &stage_params),
@@ -3215,6 +3224,8 @@ fn fit_inner(
         .as_ref()
         .filter(|_| mixest_classes.is_none())
         .and_then(|o| Some((o.agq_nodes()?, o.hessian_anchor())));
+    // Resolved above (`post_opts`), and read once for both subject passes.
+    let interaction = options.interaction;
     let t_subject_results = std::time::Instant::now();
     // Read before the pass, which counts its own.
     let unfinished_during_fit = crate::ode::solver::unfinished_solves_of_run();
@@ -3227,7 +3238,7 @@ fn fit_inner(
             &result.eta_hats,
             &result.h_matrices,
             &result.kappas,
-            options.interaction,
+            interaction,
             mixest_classes.as_deref(),
             agq_term,
             ode_model,
@@ -3241,7 +3252,7 @@ fn fit_inner(
             &on.eta_hats,
             &on.h_matrices,
             &on.kappas,
-            options.interaction,
+            interaction,
             mixest_classes.as_deref(),
             agq_term,
             false,

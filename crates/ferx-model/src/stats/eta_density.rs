@@ -1681,6 +1681,21 @@ pub fn redraw_latents(
 pub fn kink_kind(
     model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
 ) -> Option<(DensityKind, String)> {
+    kind_where(model, params, DensityKind::has_kink_or_edge)
+}
+
+/// The first kind of [`kink_kind`] whose support does not end where it is positive: a kink that
+/// stays in the objective on the normal score, where the curvature sits in it.
+pub fn inner_kink_kind(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+) -> Option<(DensityKind, String)> {
+    kind_where(model, params, |k| k.has_kink_or_edge() && !k.has_edge())
+}
+
+fn kind_where(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+    kinked: impl Fn(DensityKind) -> bool,
+) -> Option<(DensityKind, String)> {
     let bsv = model.eta_densities.iter().map(|d| (d, &model.eta_names));
     let iov = model.kappa_densities.iter().map(|d| (d, &model.kappa_names));
     for (d, names) in bsv.chain(iov) {
@@ -1693,7 +1708,7 @@ pub fn kink_kind(
                     || (!params.theta_fixed.get(p).copied().unwrap_or(false)
                         && params.theta_lower.get(p).is_some_and(|&lo| lo < 2.0))
             };
-            if k.has_kink_or_edge() || pgg_can_be_singular {
+            if kinked(k) || pgg_can_be_singular {
                 return Some((k, names.get(e).cloned().unwrap_or_default()));
             }
             if d.kind == DensityKind::Copula {
@@ -1841,6 +1856,22 @@ pub fn fit_refusal(
     // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
     // all but FOCE, GN and SAEM's random walk run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
+    // IMP and IMPMAP estimate the width of a positive edge on the twin only: on the effect's
+    // own scale they would report the second moment of their draws.
+    let imp = options.method_chain().iter().any(|m| match m {
+        M::Imp => !options.imp_eval_only,
+        M::Impmap => true,
+        _ => false,
+    });
+    if let Some((kind, eta)) = edge_kind(model).filter(|_| imp) {
+        if !matches!(model.normal_scores, Some(Ok(_))) {
+            return Some(format!(
+                "`method = imp` and `impmap` cannot estimate the width of the `{}` density of \
+                 `{eta}` in this model, which admits no normal score. Fit it with `method = saem`",
+                kind.name()
+            ));
+        }
+    }
     // VI's Gaussian guide draws outside a bounded support; it runs on the twin.
     if options.method_chain().contains(&M::Vi)
         && bounded_latent(model)
