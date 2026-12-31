@@ -111,9 +111,9 @@ FOCE, FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI assume that a subject's
 
 - the lag time of a **bolus** into the observed compartment: the prediction jumps when the arrival passes a sample;
 - a **condition** or a rounding (`if`, `floor`, `ceil`, `round`) that reads the effect;
-- the lag time of an **absorbed or infused** dose, or the modeled **duration or rate** (`D{n}`, `R{n}`) of an infusion: the prediction keeps its value there, but its slope jumps.
+- the lag time of an **absorbed or infused** dose, the modeled **duration or rate** (`D{n}`, `R{n}`) of an infusion, or in `[odes]` the `lag=` of `first_order(...)` and `zero_order(...)` and the `dur=` of `zero_order(...)`: the prediction keeps its value there, but its slope jumps.
 
-`W_LIKELIHOOD_NOT_SMOOTH` names the effect and the lag time or condition. Distance of FOCEI from the best fit known, in exact −2 log L, on simulated data started at or near the true values:
+`W_LIKELIHOOD_NOT_SMOOTH` names the effect and the lag time, duration or rate, or says that it is a condition. In a chain it speaks of the last stage that estimates; of a trailing `agq_eval_only` stage it says that its OFV is in doubt. Distance of FOCEI from the best fit known, in exact −2 log L, on simulated data, one start per fit at or near the true values:
 
 | Lag time with a random effect | Data sets | FOCEI above the best fit |
 |---|---|---|
@@ -122,7 +122,9 @@ FOCE, FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI assume that a subject's
 
 Use `method = saem` and score the fit with [`imp`](importance-sampling.qmd), for example `method = [saem, imp]` with `imp_eval_only = true`. The standard errors that SAEM, IMP and IMPMAP report come from a FOCEI or Laplace objective, so on a likelihood that jumps they can be far off as well.
 
-**Not covered**, so silent although the likelihood may not be smooth: a condition that ferx cannot follow to its random effects, such as one that compares a model state; a model with a block that ferx cannot read for this purpose, for example one that uses `mod`; and a random effect on the bioavailability of an infusion with a given rate, which moves its end.
+**Not covered**, so silent although the likelihood may not be smooth: a condition that ferx cannot follow to its random effects, such as one that compares a model state; a model with a block that ferx cannot read for this purpose, for example one that uses `mod`; a random effect on the bioavailability of an infusion with a given rate, which moves its end; and a `lag=` on a `weibull(...)` input.
+
+**A false alarm** is possible: a condition that no value of the effect can change. `if (X > 0)` is recognised when `X` is log-normal, other such guards are not; and of a name that is assigned twice, both assignments count.
 
 #### Where the residual variance is taken {#inner-loop-residual-variance}
 

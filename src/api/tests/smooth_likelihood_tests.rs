@@ -58,8 +58,12 @@ fn every_method_that_assumes_a_smooth_likelihood_warns_of_a_jump() {
         assert!(got.starts_with(start), "{got}");
         assert!(got.contains(&format!("{} assumes", method.label())), "{got}");
         assert!(got.contains("can be far off. Use method = saem"), "{got}");
-        // The stage counts wherever it stands in the chain.
+        assert_eq!(got.contains("the OFV"), method != Vi, "VI reports none: {got}");
+        // The last stage that estimates is the one that counts.
         assert!(said(&m, &pop, &[Saem, method]).is_some_and(|w| w.contains("Use method = saem")));
+        let after = said(&m, &pop, &[method, Saem]).expect("SAEM's standard errors");
+        assert!(after.contains("The estimates of SAEM allow"), "{after}");
+        assert!(!after.contains("Use method = saem"), "{after}");
     }
     for method in [Saem, Imp, Impmap] {
         let got = said(&m, &pop, &[method]).expect("its standard errors");
@@ -71,12 +75,70 @@ fn every_method_that_assumes_a_smooth_likelihood_warns_of_a_jump() {
     assert_eq!(said(&m, &pop, &[Bayes]), None);
 }
 
+/// A trailing evaluation gives the OFV, not the estimates.
+#[test]
+fn a_trailing_evaluation_is_only_an_ofv() {
+    let (m, pop) = (model(LAG, IV), population(0.0));
+    let options = |methods: &[EstimationMethod]| FitOptions {
+        methods: methods.to_vec(),
+        run_covariance_step: false,
+        agq_eval_only: true,
+        imp_eval_only: true,
+        ..Default::default()
+    };
+    let said = |methods| check_smooth_likelihood(&m, &pop, &options(methods)).map(|d| d.message);
+    for chain in [&[Saem, Laplace][..], &[Laplace]] {
+        let got = said(chain).expect("the OFV");
+        assert!(got.contains("The OFV is evaluated by"), "{got}");
+        assert!(!got.contains("estimates") && !got.contains("standard errors"), "{got}");
+    }
+    assert_eq!(said(&[Saem, Imp]), None);
+    assert_eq!(said(&[FoceI, Saem, Imp]), None);
+    let got = said(&[FoceI, Imp]).expect("FOCEI's estimates");
+    assert!(got.contains("the estimates and the standard errors can be far off"), "{got}");
+}
+
+/// `lag=` and `dur=` of a built-in input: each arrival or end steps its rate. A dose that such an
+/// input takes is no bolus, and a transit input rises smoothly.
+#[test]
+fn a_built_in_input_has_a_kink() {
+    let ode = |input: &str| {
+        format!(
+            "ode(obs_cmt=central, states=[central])\n[odes]\n  \
+             d/dt(central) = {input} - CL / V * central"
+        )
+    };
+    let (x, pop) = ("  KA = 2\n  X = TVLAG * exp(ETA_LAG)", population(0.0));
+    for (input, what) in [
+        ("first_order(ka=KA, lag=X)", "the lag time X of an absorbed"),
+        ("zero_order(dur=X)", "the duration X of an infusion or a zero-order input"),
+        ("zero_order(dur=KA, lag=X)", "the lag time X of an absorbed"),
+    ] {
+        let got = said(&model(x, &ode(input)), &pop, &[FoceI]).expect(input);
+        assert!(got.contains(what) && got.contains("has a kink"), "{got}");
+    }
+    let lagged = x.replace("X =", "ALAG1 =");
+    let got = said(&model(&lagged, &ode("first_order(ka=KA)")), &pop, &[FoceI]).expect("a lag");
+    assert!(got.contains("ALAG1 of an absorbed") && got.contains("has a kink"), "{got}");
+    for (individual, input) in [
+        (x, "transit(n=KA, mtt=TVLAG, lag=X)"),
+        (&lagged, "transit(n=KA, mtt=TVLAG)"),
+        (x, "first_order(ka=X)"),
+    ] {
+        let (individual, input) = (format!("{individual}\n  M = 1"), input.replace("TVLAG", "M"));
+        assert_eq!(said(&model(&individual, &ode(&input)), &pop, &[FoceI]), None, "{input}");
+    }
+    let mut elsewhere = population(0.0);
+    elsewhere.subjects[0].doses.clear();
+    assert_eq!(said(&model(x, &ode("zero_order(dur=X)")), &elsewhere, &[FoceI]), None);
+}
+
 #[test]
 fn an_absorbed_or_infused_dose_has_a_kink() {
     for (m, pop) in [(model(LAG, ORAL), population(0.0)), (model(LAG, IV), population(50.0))] {
         let got = said(&m, &pop, &[FoceI]).expect("a warning");
         assert!(got.contains("ALAG of an absorbed or infused dose"), "{got}");
-        assert!(got.contains("has a kink") && got.contains("fast absorption"), "{got}");
+        assert!(got.contains("has a kink"), "{got}");
         assert_eq!(said(&m, &pop, &[Saem]), None, "only a jump is said of standard errors");
     }
 }
@@ -93,9 +155,8 @@ fn a_modeled_duration_or_rate_has_a_kink() {
         assert_eq!(said(&m, &pop, &[FoceI]), None, "a bolus does not read {name}");
         pop.subjects[0].doses[0].rate_mode = mode;
         let got = said(&m, &pop, &[FoceI]).expect("a warning");
-        let what =
-            format!("ETA_LAG moves the {word} {name} of an infusion, so the likelihood has a kink");
-        assert!(got.contains(&what) && !got.contains("absorption"), "{got}");
+        let what = format!("ETA_LAG moves the {word} {name} of an infusion");
+        assert!(got.contains(&what) && got.contains("has a kink"), "{got}");
     }
 }
 
@@ -121,7 +182,13 @@ fn a_condition_names_its_effect() {
     }
     let both = model("  F = if (ETA_CL + ETA_LAG > 0.1) 1.4 else 1", iv);
     let got = said(&both, &pop, &[FoceI]).expect("a warning");
-    assert!(got.contains("ETA_CL, ETA_LAG move a condition"), "{got}");
+    assert!(got.contains("ETA_CL, ETA_LAG move a condition or a rounding, so"), "{got}");
+    let lag = model(
+        &format!("{LAG}\n  F = if (ETA_CL > 0.1) 1.4 else 1"),
+        "pk one_cpt_iv(cl=CL, v=V, f=F, lagtime=ALAG)",
+    );
+    let got = said(&lag, &pop, &[FoceI]).expect("a warning");
+    assert!(got.contains("ALAG of a bolus dose, among others, so"), "{got}");
 }
 
 /// No random effect at the place, a function that only bends, or no dose that the lag delays.
@@ -134,6 +201,17 @@ fn a_smooth_likelihood_is_left_alone() {
     quiet(model("  ALAG = TVLAG", IV), &pop);
     quiet(model("  F = if (TVLAG > 2) 1.4 else exp(ETA_LAG)", iv), &pop);
     quiet(model("  F = max(0.1, exp(ETA_LAG))", iv), &pop);
+    // The sign of a log-normal parameter is fixed; any other bound is not.
+    let guard = |bound: &str| {
+        let x = "  X = TVLAG * exp(ETA_LAG)";
+        model(&format!("{x}\n  F = if (X > {bound}) X else 0.001"), iv)
+    };
+    quiet(guard("0"), &pop);
+    assert!(said(&guard("1"), &pop, &[FoceI]).is_some());
+    // A condition that no prediction reads.
+    quiet(model("  F = 1\n  GRP = if (ETA_CL > 0) 1 else 0", iv), &pop);
+    let through = model("  GRP = if (ETA_CL > 0) 1 else 0\n  F = 1 + GRP", iv);
+    assert!(said(&through, &pop, &[FoceI]).is_some());
     // A state, or the clock in a right-hand side, passes its place on the way: a bend.
     for rate in ["if (central > 40 * ALAGX) 0.5 else 1", "if (TIME > ALAG) 0.5 else 1"] {
         let ode = format!(
