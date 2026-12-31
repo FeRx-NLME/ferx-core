@@ -8,7 +8,7 @@
 //! [`HostFn`]) and three Newton steps over `T`, whose jets are those of the implicit function
 //! `∂Q/∂ψ = −(∂F/∂ψ)/f`, as [`super::kinds`]' implied shapes do.
 
-use super::{kinds, DensityKind};
+use super::{kinds, DensityKind, DomainMap};
 use crate::sens::num::{BranchCmp as B, HostFn, JetFn, PkNum};
 
 /// Which quantile function: the kind, which truncation bounds the arguments end with, and
@@ -88,9 +88,11 @@ impl Quantile {
 }
 
 /// The distance from the bound `b` to the effect `x`, `mass` of the density lying between them.
-/// Subtracting keeps `ε·|b|/d` of relative precision, enough down to `d = 10⁻³` SD; closer in,
-/// `d` is the root of `d·f̄ = mass`, `f̄` the two-point Gauss mean of the density over the
-/// interval (error `(d/SD)⁴`), by fixed point from `mass / f(b)`.
+/// Subtracting keeps `ε·|b|/d` of relative precision. That is enough down to `d = 10⁻³ ℓ`, `ℓ`
+/// the length the density varies over: its SD, and on `(0, ∞)` also `b`, the distance to the
+/// edge where it may be singular. Closer in, `d` is the root of `d·f̄ = mass`, `f̄` the
+/// two-point Gauss mean of the density over the interval (error `(d/ℓ)⁴`), by fixed point from
+/// `mass / f(b)`.
 fn gap<T: PkNum>(kind: DensityKind, b: T, inward: T, mass: T, x: T, w: T, s: &[T]) -> T {
     let c = T::from_f64;
     let direct = inward * (x - b);
@@ -98,7 +100,9 @@ fn gap<T: PkNum>(kind: DensityKind, b: T, inward: T, mass: T, x: T, w: T, s: &[T
     let at_bound = pdf(c(0.0));
     // A bound on the density's own edge, where it is zero or unbounded, has no such root.
     let usable = at_bound.br_cmp(B::Gt, c(0.0)) && at_bound.br_cmp(B::Lt, c(f64::MAX));
-    if direct.br_cmp(B::Gt, c(1e-3) * w.sqrt()) || !usable {
+    let sd = w.sqrt();
+    let length = if kind.map() == DomainMap::Exp && b.br_cmp(B::Lt, sd) { b } else { sd };
+    if direct.br_cmp(B::Gt, c(1e-3) * length) || !usable {
         return direct;
     }
     let node = 0.5 / 3f64.sqrt();

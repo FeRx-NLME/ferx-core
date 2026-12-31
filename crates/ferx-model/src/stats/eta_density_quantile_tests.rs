@@ -122,3 +122,13 @@ fn both_tails_are_resolved_far_out() {
         assert!(slope(12.0) > slope(9.0) && slope(12.0).is_finite(), "{kind:?}");
     }
 }
+
+/// A wide gamma's lower tail lies far below any fixed bracket of its root.
+#[test]
+fn the_lower_tail_of_a_wide_gamma_is_found() {
+    let w = 5.0;
+    let x = plain(DensityKind::Gamma).value(&[-4.0, w]);
+    assert!(x > 0.0 && x < 1e-12, "{x:e}");
+    let f = kinds::eta_cdf(DensityKind::Gamma, x, w, &[]).expect("a CDF");
+    assert!((f / normal_cdf(-4.0) - 1.0).abs() < 1e-10, "{x:e}: {f:e}");
+}

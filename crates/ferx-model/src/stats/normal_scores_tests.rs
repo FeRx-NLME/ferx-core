@@ -74,6 +74,14 @@ fn cases() -> Vec<CompiledModel> {
             &format!("  omega ETA_CL ~ 0.2 density truncated(laplace, -inf, 0.8)\n{v}"),
             "TVCL * exp(ETA_CL)",
         ),
+        // Bounds that are θs, the lower one beside the gamma density's singular edge.
+        model(
+            &format!(
+                "  theta LO(0.00001, 0.000001, 0.5)\n  theta HI(3.0, 1.0, 10.0)\n  \
+                 omega ETA_CL ~ 2.0 density truncated(gamma, LO, HI)\n{v}"
+            ),
+            "TVCL * ETA_CL",
+        ),
         // A mixture's own variance of the effect.
         parse_model_string(
             "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n  \
