@@ -2497,6 +2497,7 @@ pub ferx_model::types::CompiledModel::kappa_mu_refs: std::collections::hash::map
 pub ferx_model::types::CompiledModel::kappa_names: alloc::vec::Vec<alloc::string::String>
 pub ferx_model::types::CompiledModel::kappa_param_types: alloc::vec::Vec<ferx_model::types::EtaParamType>
 pub ferx_model::types::CompiledModel::kappa_weights: alloc::vec::Vec<core::option::Option<ferx_model::types::KappaWeight>>
+pub ferx_model::types::CompiledModel::likelihood_may_jump: bool
 pub ferx_model::types::CompiledModel::log_transform: bool
 pub ferx_model::types::CompiledModel::mixture: core::option::Option<ferx_model::types::MixtureSpec>
 pub ferx_model::types::CompiledModel::mu_refs: std::collections::hash::map::HashMap<alloc::string::String, ferx_model::types::MuRef>

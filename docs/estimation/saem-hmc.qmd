@@ -87,6 +87,39 @@ A plain second try does not free every chain. With a fixed assay error of 0.03 %
 
 While a step adapts it depends on the chain's past, and the draws are not exactly from the posterior. SAEM estimates from them, so the adaptation has to end early: run through a long exploration phase, dual averaging without the second try was 3.2 worse on sparse data; frozen after 150 transitions it is not worse there, with the second try or without. With one event per subject it is worse in short runs (150 + 250, 20 seeds): 0.41 [0.13, 0.69] on `tte_gompertz` and 0.58 [0.46, 0.70] on `tte_weibull`. While the step adapts the draws spread too little (on a unit normal with one effect their variance is 0.90), and where the data say little about an effect ω² follows them. Learned from 20 transitions the loss is 0.12 [−0.03, 0.34] and 0.16 [0.01, 0.31]. The fixed step is exact from the first iteration.
 
+## The averaged statistics {#saem-hmc-statistics}
+
+Each draw $z$ comes with the gradient $g$ of $U = -\log p(y,z)$. Under the posterior $E[g] = 0$ and, by parts, $E[(z-\hat z)g^\top] = I$. With $n = H^{-1}g$ the statistics
+$$z - c\,n,\qquad zz^\top + c\left(H^{-1} - \tfrac12\left[n(z+\hat z)^\top + (z+\hat z)n^\top\right]\right)$$
+have the means of $z$ and $zz^\top$ for every fixed $\hat z$, $H$ and $c$. On a normal posterior with $c = 1$ neither varies.
+
+| Part | Source |
+|---|---|
+| The gradient as a control variate | Assaraf and Caffarel 1999 (*Phys. Rev. Lett.* 83:4682); Mira, Solgi and Imparato 2013 (*Stat. Comput.* 23:653), whose quadratic form (section 4) this is, here with the coefficients of the curvature at the mode. We found no earlier use for SAEM's statistics in a short search |
+| Strength $c = d/\overline{\lvert L^\top g\rvert^2}$, one number per subject, at most 1 | The least variance, since $E[x^\top L^\top g] = d$. With $c = 1$ throughout, a draw in a tail much narrower than the mode can take a variance below zero |
+| The mean over the subject's earlier draws | An adaptive control variate: Kim and Henderson 2004 (*Winter Simulation Conference*), first procedure. The literature also takes the strength from a first stage (Mira et al.) or from the same samples (Dellaportas and Kontoyiannis 2012; South and Sutton 2024), which is biased for few samples |
+| Ω corrected only while it stays a covariance | Our choice. The corrections are averaged apart, and the averages decide |
+| Plain statistics where the likelihood may jump | Mira et al., Proposition 1: the identity needs the density to vanish at a boundary |
+
+Which draws give $c$ was measured. With the present draw among them ω² of one effect came out 7.5 % too large in short runs on sparse data (300 subjects replicated eightfold, 40 seeds). For a $c$ that does not depend on the chain the correction has mean zero. A $c$ learned from the chain's earlier draws is correlated with the next one, which leaves a bias of the order of one over the number of draws. With all parameters held, over 250 draws, it was at most 0.5 % of any mean, ω² or σ² (sparse data, `tte_gompertz`, occasion effects, a 0.03 % assay error; 100 to 400 seeds), and below a quarter of the Monte Carlo SD that a fit without corrections has. Where the data say little about an effect EM multiplies it: 2.4 % (± 1.0) in that ω². From the exploration's draws alone it is 1.2 % (± 1.0), but such a $c$ cannot learn: in 1 of 400 fits of `tte_gompertz` a subject's exploration had missed a steep part of its posterior, and a few draws there took ω² nearly to zero.
+
+### Which models {#saem-hmc-statistics-scope}
+
+All that the kernel serves, by the same formulas:
+
+- *Mixtures:* given the class a subject is in, its draw comes from that class's posterior, so the gradient, the mode and the curvature are the class's.
+- *Random effects of other distributions:* the identities need only that the density has a gradient and vanishes at the ends of its support. The draws' part in θ, Ω of the normal effects and σ is corrected. A density's own ω and shape keep their plain step: correcting it brought a fit 0.01 to 0.02 closer, for up to 60 % more work.
+- *`iiv_on_ruv`:* the mean that moves from the random effect into σ at each iteration is the corrected one.
+- *`saem_px`:* the slope in the scale of η is $\sum_i z_{ij}(g_{ij} - z_{ij}/\omega_j^2)$, corrected with $E[z_jg_j] = 1$ and the correction of $z_j^2$.
+
+**Where the statistics stay plain.** A subject whose likelihood may jump in a random effect: any condition, `floor`, `ceil`, `round` or `mod` in a block that reaches the likelihood, whatever it reads; one on a random effect in `[individual_parameters]`; and a random effect that moves a dose in time, such as a lag. A subject the random walk serves, which includes every model with a density that does not vanish at the edge of its support (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`). A model with a density cut by `truncated`, which HMC serves. And a subject whose draw once came without a gradient, from then on: leaving out just those draws would be a choice by where the chain is. With an additive effect, `CL = TVCL + ETA_CL` or `CL = TVCL * (1 + ETA_CL)`, the posterior ends where the parameter reaches zero, which is not seen as a jump. By quadrature on a one-compartment subject $E[g]$ is then off by at most 0.004 posterior SD where the SD of the random effect is a third of the typical value, and by up to 0.045 where it is half.
+
+### σ, for every residual error {#saem-hmc-statistics-sigma}
+
+σ has no average that all of them share, so its statistic is the score of the data in the variance, $S = \partial U/\partial\sigma^2$, and
+$$S - c\left(b^\top n + \tfrac12(z-\hat z)^\top A\,n - \tfrac12\mathrm{tr}(AH^{-1})\right)$$
+has the mean of $S$ for every fixed $b$ and $A$. The slope and the curvature of $S$ at the mode leave the least variance, and they are what $\nabla U$ and $H$ change by with $\sigma^2$, so nothing depends on which residual error it is. In the averaging phase σ takes one Fisher scoring step per iteration on this score, in the variances and within the bounds, with SAEM's step size. A step is halved until the draws' own objective, corrected in the same way, does not rise. That is a safeguard and not part of the estimate: the information is that of independent rows, which is far off for strongly correlated errors, and with a correlation of 0.95 the first steps without it took σ to its floor. A σ that no row has keeps its value. The step is linear in the draws, so the steps average; the maximizer of each iteration's draw, which it replaces, is not. For one σ of an additive or proportional error it is the average of the mean squared residuals. By quadrature over posteriors that are not normal the mean of $S$ is kept to $10^{-6}$ SD and 6 to 49 % of its variance is left, for additive, proportional, combined, log-transformed, censored (M3), θ-dependent, correlated and serially correlated errors, a random effect on σ and two endpoints.
+
 ## A θ without a random effect {#saem-hmc-theta}
 
 Write $\kappa$ for such θ (on the scale they are estimated on), $\bar\kappa$ for their current value and $\ell_i(\eta,\kappa) = \log p(y_i,\eta;\kappa)$.

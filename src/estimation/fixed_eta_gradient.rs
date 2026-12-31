@@ -231,6 +231,54 @@ impl<'a> SigmaRows<'a> {
     }
 }
 
+/// Whether a subject's rows are scored one by one, each observed.
+fn by_row(model: &CompiledModel) -> bool {
+    !matches!(model.bloq_in_force(), BloqMethod::M3) && !model.residual_is_dense()
+}
+
+/// The part of a subject's `−log p(y | η)` that σ is in, at the predictions, for every residual
+/// error.
+pub(crate) fn sigma_nll(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &[f64],
+    sigma: &[f64],
+) -> f64 {
+    if by_row(model) {
+        let errors = RowErrors::new(model, subject, theta, eta);
+        let draws = vec![(subject.observations.as_slice(), preds.to_vec(), errors)];
+        return SigmaRows { draws }.score(sigma, &[], false).val;
+    }
+    let cov = model.residual_cov_theta(theta);
+    obs_nll_subject_from_preds(model, subject, preds, theta, sigma, cov, eta)
+}
+
+/// A subject's score in `ln σ` of the `free` ones at `z = [η, κ…]`, for every residual error, and
+/// the scale of a step on it: the expected information of its rows as if each were observed and
+/// independent. A step's fixed point is where the score is zero, whatever the scale, and
+/// `sigma_scoring_step` shortens one that is too long.
+pub(crate) fn sigma_score_info(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], z: &[f64], preds: &[f64],
+    sigma: &[f64], free: &[usize],
+) -> ValueGradInfo {
+    let eta = &z[..model.n_eta];
+    let exact = (!by_row(model)).then(|| match exact_data_score(model, subject, theta, sigma, z) {
+        Some((_, _, d)) => free.iter().map(|&k| sigma[k] * d[k]).collect(),
+        None => {
+            let nll = |k: usize, by: f64| {
+                let mut sigma = sigma.to_vec();
+                sigma[k] *= by;
+                sigma_nll(model, subject, theta, eta, preds, &sigma)
+            };
+            let h = 1e-5;
+            free.iter().map(|&k| (nll(k, 1.0 + h) - nll(k, 1.0 - h)) / (2.0 * h)).collect()
+        }
+    });
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let rows = SigmaRows { draws: vec![(subject.observations.as_slice(), preds.to_vec(), errors)] };
+    let mut out = rows.score(sigma, free, true);
+    out.grad = exact.unwrap_or(out.grad);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // IOV-aware observation NLL for M-step (no priors, per-occasion predictions)
 // ---------------------------------------------------------------------------

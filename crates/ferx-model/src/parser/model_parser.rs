@@ -6073,6 +6073,7 @@ pub fn parse_full_model_with(
         &indiv_var_names,
     );
     // #3210: turns the inner stall escape on by default.
+    let likelihood_may_jump = likelihood_may_jump(&extracted, &indiv_stmts, &states);
     let prediction_has_kink = prediction_has_kink(&indiv_stmts, &readout, &states);
     if !level_block_decls.is_empty() || vector_theta_decls.iter().any(|d| d.profiled) {
         let mut readout_with_states = states.readout(&readout, blocks.contains_key("scaling"));
@@ -7011,6 +7012,7 @@ pub fn parse_full_model_with(
             .collect(), // more pushed below
         has_conditional_eta_params: false,
         prediction_has_kink,
+        likelihood_may_jump,
         eta_params,
         eta_param_info,
         kappa_param_types,
@@ -27960,6 +27962,27 @@ fn prediction_has_kink(stmts: &[Statement], readout: &[Expression], states: &Sta
     conditions(stmts, &mut conds);
     conds.into_iter().any(cond_tainted)
         || assigns.iter().map(|(_, e)| *e).chain(readout).any(kinked)
+}
+
+/// Whether the likelihood may jump in a random effect, as far as the text says: any condition or
+/// step function in a block that reaches it ([`OUTSIDE_READER_BLOCKS`], which every new block has to
+/// be sorted into or out of), whatever it reads. In `[individual_parameters]`, where covariates are
+/// switched on, one that depends on a random effect, or any `mod`.
+fn likelihood_may_jump(
+    extracted: &ExtractedBlocks, indiv_stmts: &[Statement], states: &StateInputs,
+) -> bool {
+    let steps = |ty: &str| match ty {
+        "individual_parameters" => &["mod"][..],
+        ty if OUTSIDE_READER_BLOCKS.contains(&ty) => {
+            &["if", "when", "floor", "ceil", "round", "mod"]
+        }
+        _ => &[],
+    };
+    prediction_has_kink(indiv_stmts, &[], states)
+        || every_block_body(extracted).any(|(ty, _, lines)| {
+            let mut words = lines.iter().flat_map(|l| l.split(|c: char| !c.is_alphanumeric()));
+            words.any(|w| steps(ty).iter().any(|step| w.eq_ignore_ascii_case(step)))
+        })
 }
 
 /// The name a readout leaf takes for "some state" when `y` is a state by

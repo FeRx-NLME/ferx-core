@@ -6,7 +6,7 @@ use ferx_model::math::PortableMath;
 use crate::estimation::covariate_mu_ref::GroupStepInput;
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
-    obs_nll_subject_score_iov, SigmaRows,
+    obs_nll_subject_score_iov, sigma_nll, sigma_score_info, SigmaRows,
 };
 /// SAEM (Stochastic Approximation EM) for NLME population parameter estimation.
 ///
@@ -20,7 +20,7 @@ use crate::estimation::fixed_eta_gradient::{
 ///                                   is the classical 1/(k−K1), #3433)
 use crate::estimation::inner_optimizer::Solve;
 use crate::estimation::mstep_newton::{
-    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally,
+    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally, ValueGradInfo,
 };
 use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
@@ -30,6 +30,7 @@ use crate::estimation::saem_hmc::{
     likeliest_class, possible, restart, transition, Chain, Chains, Posterior, Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
+use crate::estimation::saem_newton::{sigma_curves, Newton};
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{
@@ -2686,6 +2687,24 @@ pub(crate) fn note_mstep_route(optimizer: usize) {
     });
 }
 
+/// New predictions at a draw.
+fn draw_predictions(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    kappas: Option<&[Vec<f64>]>, schedule: Option<&crate::pk::event_driven::EventSchedule>,
+) -> Vec<f64> {
+    let mut pk = EventPkParams::default();
+    #[rustfmt::skip]
+    let preds = match kappas {
+        Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
+            model, subject, theta, eta, k, &mut pk, schedule,
+        ),
+        None => crate::pk::compute_predictions_with_tv_into_with_schedule(
+            model, subject, theta, eta, &mut pk, schedule,
+        ),
+    };
+    preds
+}
+
 /// The rows a σ-only step scores, at `etas` and the `extra` draws: the predictions the E-step
 /// `kept` at `etas`, or new ones.
 #[allow(clippy::too_many_arguments)]
@@ -2700,30 +2719,62 @@ fn sigma_rows<'a>(
         let eta = if r < n { &etas[i] } else { &extra[r / n - 1][i] };
         let kept = (r < n).then(|| kept(i)).flatten();
         let preds = kept.unwrap_or_else(|| {
-            let mut scratch = EventPkParams::default();
             let schedule = schedules.get(i).and_then(|s| s.as_ref());
-            match kappas {
-                Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
-                    model,
-                    subject,
-                    theta,
-                    eta,
-                    &k[i],
-                    &mut scratch,
-                    schedule,
-                ),
-                None => crate::pk::compute_predictions_with_tv_into_with_schedule(
-                    model,
-                    subject,
-                    theta,
-                    eta,
-                    &mut scratch,
-                    schedule,
-                ),
-            }
+            draw_predictions(model, subject, theta, eta, kappas.map(|k| k[i].as_slice()), schedule)
         });
         (subject, eta.as_slice(), preds)
     })
+}
+
+/// The step of σ in the averaging phase, for every residual error: scoring in the variances with
+/// the share `gamma`, from the sum over the subjects of the corrected scores and the information in
+/// `ln σ` of the `free` ones, within the bounds. It is linear in the score, so over the iterations
+/// the draws average; a maximizer per iteration is not, and its mean is off. For one σ of an
+/// additive or a proportional error it is the average of the mean squared residuals. It is halved
+/// until `value`, what the score is the slope of, does not rise: whatever is wrong with the
+/// information, no step makes the draws' own objective worse.
+pub(super) fn sigma_scoring_step(
+    log_sigma: &mut [f64], (lower, upper): (&[f64], &[f64]), free: &[usize], sum: &ValueGradInfo,
+    gamma: f64, value: &dyn Fn(&[f64]) -> f64,
+) {
+    let m = free.len();
+    // In `x = (σ² − σ²_now)·√I`, `I` the information on `σ²` alone, so that no σ near its floor
+    // has a scale of its own.
+    let now: Vec<f64> = free.iter().map(|&k| (2.0 * log_sigma[k]).pexp()).collect();
+    let root = |a: usize| (sum.info[a * m + a].sqrt() / (2.0 * now[a])).max(f64::MIN_POSITIVE);
+    let bound = |b: &[f64]| -> Vec<f64> {
+        (0..m).map(|a| ((2.0 * b[free[a]]).pexp() - now[a]) * root(a)).collect()
+    };
+    let (low, high) = (bound(lower), bound(upper));
+    // A σ that no row has keeps its value.
+    let scale = |a: usize| match sum.info[a * m + a] > 0.0 {
+        true => 1.0 / (2.0 * now[a] * root(a)),
+        false => 0.0,
+    };
+    let info: Vec<f64> = (0..m * m).map(|i| sum.info[i] * scale(i / m) * scale(i % m)).collect();
+    let linear: Vec<f64> = (0..m).map(|a| gamma * sum.grad[a] * scale(a)).collect();
+    let at = |x: &[f64]| {
+        let bent: Vec<f64> = (0..m).map(|a| (0..m).map(|b| info[a * m + b] * x[b]).sum()).collect();
+        let val = (0..m).map(|a| x[a] * (linear[a] + 0.5 * bent[a])).sum();
+        let grad = (0..m).map(|a| linear[a] + bent[a]).collect();
+        ValueGradInfo { val, grad, info: info.clone() }
+    };
+    let mut x = vec![0.0; m];
+    newton_solve(&mut x, &low, &high, 50, f64::EPSILON, |x| at(x).val, |x| Some(at(x)), None);
+    let to = |share: f64| {
+        let mut to = log_sigma.to_vec();
+        for (a, &k) in free.iter().enumerate().filter(|(a, _)| x[*a] != 0.0) {
+            let next = now[a] + share * x[a] / root(a);
+            to[k] = (0.5 * next.max(f64::MIN_POSITIVE).pln()).clamp(lower[k], upper[k]);
+        }
+        to
+    };
+    let before = value(log_sigma);
+    let shares = (0..30).map(|k| 0.5f64.powi(k));
+    let found = shares.map(to).find(|to| value(to) <= before);
+    if let Some(found) = found {
+        log_sigma.copy_from_slice(&found);
+    }
 }
 
 /// A subject's predictions at its current draw, where the E-step kept them.
@@ -2797,6 +2848,9 @@ fn theta_sigma_mstep_light(
             .collect()
     };
 
+    if (0..n).all(|i| lower[i] >= upper[i]) {
+        return (x[..n_theta].to_vec(), x[n_theta..].to_vec());
+    }
     let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
     let free: Vec<usize> =
         (0..n_sigma).filter(|&k| lower[n_theta + k] < upper[n_theta + k]).collect();
@@ -3504,14 +3558,12 @@ fn ruv_recenter_allowed(
 /// shift; when none absorb (every RUV σ FIXed) this is a no-op and the mean is
 /// left in η_RUV, since a FIXed σ already pins the mean (no degeneracy).
 fn recenter_ruv_eta(
-    etas: &mut [Vec<f64>], kr: usize, log_sigma: &mut [f64], sigma_vals: &mut [f64],
+    etas: &mut [Vec<f64>], (kr, mean): (usize, f64), log_sigma: &mut [f64], sigma_vals: &mut [f64],
     absorb_sigma: &[bool],
 ) -> f64 {
-    let n = etas.len();
-    if n == 0 || !absorb_sigma.iter().any(|&a| a) {
+    if etas.is_empty() || !absorb_sigma.iter().any(|&a| a) {
         return 0.0;
     }
-    let mean = etas.iter().map(|e| e[kr]).sum::<f64>() / n as f64;
     for e in etas.iter_mut() {
         e[kr] -= mean;
     }
@@ -6009,6 +6061,9 @@ pub fn run_saem(
     // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
     // with a free intercept.
     let mut group_eta_rest = vec![0.0f64; n_eta];
+    // The averaged statistics, corrected.
+    let mut newton = Newton::new(model, if hmc.on { &population.subjects } else { &[] });
+    let sigma_steps: Vec<usize> = (0..n_sigma).filter(|&s| sigma_free[s]).collect();
 
     // Per-subject `EventSchedule` cache, built once for the whole fit.
     //
@@ -6206,6 +6261,7 @@ pub fn run_saem(
                 hmc.moves = vec![0; n_subjects];
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+            newton.renew();
         }
 
         // No transition starts where the density is zero.
@@ -6874,6 +6930,28 @@ pub fn run_saem(
         }
         state.steps_since_adapt += 1;
         hmc.solved(&log_theta, &state.etas);
+        if hmc.on && k > omega_burnin {
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let class = |i: usize| saem_mix.as_ref().map(|m| m.classes[i]);
+            let slot = |i: usize| class(i).unwrap_or(0) * n_subjects + i;
+            let curves = |i: usize, at: &Posterior| {
+                let _class =
+                    class(i).map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
+                let mut p = base.clone();
+                if let Some(c) = class(i) {
+                    p.omega.clone_from(&class_omegas[c]);
+                    p.sigma.values.clone_from(&class_sigmas[c]);
+                }
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                sigma_curves(model, subject, &p, at, &sigma_steps, schedule)
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, |i| {
+                let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
+                Some((z, kept.as_ref()?.0.clone()))
+            });
+        }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
         // #904: re-center the iiv_on_ruv η to zero mean, absorbing the shift into
@@ -6891,9 +6969,12 @@ pub fn run_saem(
         // leave R only partially rescaled and break the exact-invariance guarantee
         // (it also already partially pins the mean — no full degeneracy).
         if let (true, Some(kr)) = (ruv_recenter_ok, model.residual_error_eta) {
+            let drawn = newton.means(&state.etas);
+            let by = drawn.iter().map(|e| e[kr]).sum::<f64>() / n_subjects as f64;
+            newton.recentred(kr, by);
             recenter_ruv_eta(
                 &mut state.etas,
-                kr,
+                (kr, by),
                 &mut log_sigma,
                 &mut state.sigma_vals,
                 &ruv_sigma_absorb,
@@ -6912,6 +6993,18 @@ pub fn run_saem(
             .filter(|m| !m.mp.omega_override_addr.is_empty())
             .map(|m| m.base_eta_outer(&state.etas, n_eta));
 
+        if hmc.on && k > omega_burnin {
+            let counts = match &base_partitioned {
+                Some((_, counts)) => counts.clone(),
+                None => DMatrix::from_element(n_eta, n_eta, n_subjects),
+            };
+            let kept = |i: usize, a: usize, b: usize| {
+                saem_mix
+                    .as_ref()
+                    .is_none_or(|m| ![a, b].iter().any(|&j| m.overrides_eta(m.classes[i], j)))
+            };
+            newton.average(gamma_omega, n_kappa, kept, &counts);
+        }
         if let Some((mean, counts)) = base_partitioned {
             for j in 0..n_eta {
                 for l in 0..n_eta {
@@ -6938,7 +7031,7 @@ pub fn run_saem(
         // single-iteration class mean. `omega_stat_active` is what gates whether
         // `sync_base` *applies* it, mirroring the base Ω's burn-in gate below.
         if let Some(mix) = saem_mix.as_mut() {
-            mix.mstep_omega_overrides(&state.etas, gamma_omega);
+            mix.mstep_omega_overrides(&state.etas, |i, j| newton.product(i, (j, j)), gamma_omega);
             mix.omega_stat_active = k > omega_burnin;
         }
 
@@ -6988,9 +7081,14 @@ pub fn run_saem(
                 };
                 let h = PX_LOG_SCALE_H;
                 let (f_minus, f0, f_plus) = (data_nll(-h), data_nll(0.0), data_nll(h));
+                // The slope is `(f₊ − f₋)/2h`.
+                let added = h * newton.scale_slope(j, omega_k.matrix[(j, j)]);
+                let curvature = &mut px_curvature[n];
+                let (f_minus, f_plus) = (f_minus - added, f_plus + added);
                 if let Some(log_a) =
-                    px_log_scale_step(f_minus, f0, f_plus, h, &mut px_curvature[n], gamma_omega)
+                    px_log_scale_step(f_minus, f0, f_plus, h, curvature, gamma_omega)
                 {
+                    newton.rescaled(j, (gamma_omega * log_a).pexp());
                     px_rescale_eta(
                         &mut state.etas,
                         &mut extra_eta_draws,
@@ -7008,7 +7106,8 @@ pub fn run_saem(
             // breaks positive-definiteness once the free-block diagonals shrink
             // during the exploration phase.
             let previous_omega = density_mstep.as_ref().map(|_| state.omega_mat.clone());
-            state.omega_mat.copy_from(&state.s2);
+            let free = &init_params.omega.free_mask;
+            state.omega_mat.copy_from(&newton.second_moment(0, &state.s2, free));
             // Zero structurally-absent off-diagonals. `s2 = (1/N) Σ ηη^T` always
             // produces a dense matrix; entries that aren't free parameters
             // (standalone etas, or etas from different `block_omega` declarations)
@@ -7063,7 +7162,8 @@ pub fn run_saem(
                 if let Some(omega_iov_ref) = init_params.omega_iov.as_ref() {
                     let previous_omega =
                         kappa_density_mstep.as_ref().map(|_| state.omega_iov_mat.clone());
-                    state.omega_iov_mat.copy_from(&state.s2_iov);
+                    let free = &omega_iov_ref.free_mask;
+                    state.omega_iov_mat.copy_from(&newton.second_moment(1, &state.s2_iov, free));
                     // Zero structurally-absent off-diagonals.
                     for i in 0..n_kappa {
                         for j in 0..n_kappa {
@@ -7282,6 +7382,12 @@ pub fn run_saem(
             };
             let gamma_sigma =
                 sigma_mstep_sa_steps(gamma, gamma_mstep, k <= k1, sigma_se.as_deref(), n_sigma);
+            // Under `hmc` σ has a step of its own in the averaging phase, at the end.
+            let own_sigma_step = hmc.on && k > k1 && !sigma_steps.is_empty();
+            let sigma_bounds = (log_sigma_lower.as_slice(), log_sigma_upper.as_slice());
+            let held = log_sigma.clone();
+            let (log_sigma_lower, log_sigma_upper) =
+                if own_sigma_step { (held.as_slice(), held.as_slice()) } else { sigma_bounds };
             // Use a few more iterations after exploration, when the M-step is
             // expected to settle rather than find its basin.
             let mstep_maxiter = if k <= k1 { 3 } else { 5 };
@@ -7318,9 +7424,9 @@ pub fn run_saem(
                 let moving = |t: usize| !init_params.theta_fixed.get(t).copied().unwrap_or(false);
                 let steps = {
                     let n = state.etas.len() as f64;
-                    let mut mean: Vec<f64> = (0..n_eta)
-                        .map(|j| state.etas.iter().map(|e| e[j]).sum::<f64>() / n)
-                        .collect();
+                    let etas = newton.means(&state.etas);
+                    let mut mean: Vec<f64> =
+                        (0..n_eta).map(|j| etas.iter().map(|e| e[j]).sum::<f64>() / n).collect();
                     for &e in &cov_group_etas {
                         mean[e] = group_eta_rest[e];
                     }
@@ -7391,6 +7497,11 @@ pub fn run_saem(
                     let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.pexp()).collect();
                     for (gi, group) in cov_mu_groups.iter().enumerate() {
                         let theta_now = unpack_all(&log_theta);
+                        // The exact step is quadratic in η: it needs each draw's mean alone.
+                        let etas = match group.needs_data_term {
+                            true => state.etas.clone(),
+                            false => newton.means(&state.etas),
+                        };
                         let solved = {
                             let input = GroupStepInput {
                                 theta: &theta_now,
@@ -7399,7 +7510,7 @@ pub fn run_saem(
                                 theta_fixed: &init_params.theta_fixed,
                                 theta_packs_log: &theta_packs_log_mask,
                                 omega: &state.omega_mat,
-                                etas: &state.etas,
+                                etas: &etas,
                             };
                             if group.needs_data_term {
                                 let etas_now = &state.etas;
@@ -7432,7 +7543,7 @@ pub fn run_saem(
                             &theta_now,
                             solved.as_ref().unwrap_or(&theta_now),
                             population,
-                            &state.etas,
+                            &etas,
                             &mut group_eta_rest,
                         );
                         // Pinning happens below, inside this `Some` arm, so a
@@ -7600,11 +7711,12 @@ pub fn run_saem(
                     .collect();
                 let omegas: Vec<&DMatrix<f64>> =
                     (0..mix.n_classes).map(|c| &mix.class_omega(c).matrix).collect();
+                let drawn = newton.means(&state.etas);
                 let steps = mixture_mu_shifts(
                     &mix_mu_ref_pairs,
                     &init_params.theta_fixed,
                     &resp,
-                    |i, _c| state.etas[i].as_slice(),
+                    |i, _c| drawn[i].as_slice(),
                     &omegas,
                     &room,
                 );
@@ -7758,7 +7870,67 @@ pub fn run_saem(
                 }
             }
 
-            if let Some(residual_model) = scalar_residual_model {
+            if own_sigma_step {
+                let theta: Vec<f64> = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+                let sigma: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
+                let m = sigma_steps.len();
+                let class = |i: usize| saem_mix.as_ref().map(|m| m.classes[i]);
+                let enter = |i: usize| {
+                    let enter = crate::parser::model_parser::MixtureClassGuard::enter;
+                    class(i).map(|c| enter(c + 1))
+                };
+                let over = |i: usize| class(i).map_or(&[][..], |c| &mix_sigma_over[c]);
+                let own = |i: usize, sigma: &[f64]| {
+                    class_sigma_subst(sigma, over(i)).unwrap_or_else(|| sigma.to_vec())
+                };
+                let per = crate::par::map(n_subjects, |i| {
+                    let (_class, sigma) = (enter(i), own(i, &sigma));
+                    let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                    let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                    let preds = hmc.preds(i, &log_theta, &state.etas).unwrap_or_else(|| {
+                        let kappas = (n_kappa > 0).then_some(kappas.as_slice());
+                        draw_predictions(model, subject, &theta, eta, kappas, schedule)
+                    });
+                    // The predictions' own: κ per occasion, or per cell of nested levels.
+                    let z: Vec<f64> = eta.iter().chain(kappas.iter().flatten()).copied().collect();
+                    #[rustfmt::skip]
+                    let mut s =
+                        sigma_score_info(model, subject, &theta, &z, &preds, &sigma, &sigma_steps);
+                    for ((s, c), &k) in s.grad.iter_mut().zip(newton.sigma(i)).zip(&sigma_steps) {
+                        *s += c * 2.0 * sigma[k] * sigma[k];
+                    }
+                    // A class's own σ is held.
+                    for a in (0..m).filter(|&a| over(i).iter().any(|o| o.0 == sigma_steps[a])) {
+                        s.grad[a] = 0.0;
+                        (0..m).for_each(|b| (s.info[a * m + b], s.info[b * m + a]) = (0.0, 0.0));
+                    }
+                    s.grad.iter().chain(&s.info).all(|v| v.is_finite()).then_some((s, preds))
+                });
+                let mut sum =
+                    ValueGradInfo { val: 0.0, grad: vec![0.0; m], info: vec![0.0; m * m] };
+                for (s, _) in per.iter().flatten() {
+                    sum.grad.iter_mut().zip(&s.grad).for_each(|(a, b)| *a += b);
+                    sum.info.iter_mut().zip(&s.info).for_each(|(a, b)| *a += b);
+                }
+                // The draws' objective, and the corrections, which are linear in the variances.
+                let value = |log_sigma: &[f64]| -> f64 {
+                    let to: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
+                    let of = crate::par::map(n_subjects, |i| {
+                        let Some((_, preds)) = &per[i] else { return 0.0 };
+                        let (_class, now, to) = (enter(i), own(i, &sigma), own(i, &to));
+                        let (subject, eta) = (&population.subjects[i], &state.etas[i]);
+                        let by = |k: usize| to[k] * to[k] - now[k] * now[k];
+                        let added = newton.sigma(i).iter().zip(&sigma_steps);
+                        added.map(|(c, &k)| c * by(k)).sum::<f64>()
+                            + sigma_nll(model, subject, &theta, eta, preds, &to)
+                    });
+                    of.iter().sum()
+                };
+                #[rustfmt::skip]
+                sigma_scoring_step(
+                    &mut log_sigma, sigma_bounds, &sigma_steps, &sum, gamma, &value,
+                );
+            } else if let Some(residual_model) = scalar_residual_model {
                 // The only θ updates this gate permits are FIXed or
                 // log-mu-referenced shifts paired with eta re-centering, so the
                 // current latent individual predictions remain the complete-data
@@ -12377,7 +12549,8 @@ DV ~ additive(EPS)
 
         let mut log_sigma = vec![sd0.ln()];
         let mut sigma_vals = vec![sd0];
-        let removed = recenter_ruv_eta(&mut etas, kr, &mut log_sigma, &mut sigma_vals, &[true]);
+        let removed =
+            recenter_ruv_eta(&mut etas, (kr, mean_in), &mut log_sigma, &mut sigma_vals, &[true]);
 
         // Removed exactly the mean; η_RUV now zero-mean.
         assert!((removed - mean_in).abs() < 1e-12);
@@ -12418,7 +12591,8 @@ DV ~ additive(EPS)
         let mut etas = vec![vec![0.5], vec![-0.1]];
         let mut log_sigma = vec![0.2_f64.ln()];
         let mut sigma_vals = vec![0.2];
-        let removed = recenter_ruv_eta(&mut etas, 0, &mut log_sigma, &mut sigma_vals, &[false]);
+        let removed =
+            recenter_ruv_eta(&mut etas, (0, 0.2), &mut log_sigma, &mut sigma_vals, &[false]);
         assert_eq!(removed, 0.0);
         assert_eq!(etas, vec![vec![0.5], vec![-0.1]]);
         assert_eq!(sigma_vals, vec![0.2]);

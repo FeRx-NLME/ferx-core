@@ -5884,6 +5884,11 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// False only where the model text rules out that a random effect makes the likelihood jump:
+    /// no condition and no `floor`, `ceil`, `round` or `mod` in a block that reaches it, none on a
+    /// random effect in `[individual_parameters]`. Dose times are not in it
+    /// ([`Self::random_effect_moves_a_dose_time`]). SAEM's corrected statistics need this.
+    pub likelihood_may_jump: bool,
     /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
     pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
