@@ -814,6 +814,23 @@ impl Switches {
         out
     }
 
+    /// Per entry of the stacked effects `[η, κ₁..κ_K]`, whether a switch or an arrival of
+    /// `subject` reads it. It says nothing of what the walk did not settle.
+    pub fn axes(&self, model: &CompiledModel, subject: &Subject) -> Vec<bool> {
+        let n_kappa = self.program.n_eta_axis() - self.n_eta;
+        let mut out = vec![false; self.n_eta + n_kappa * kappa_group_count(model, subject)];
+        for look in self.looks(model, subject) {
+            for &k in look.slots.iter().flat_map(|&s| &self.reads[s].effects) {
+                match look.occasion {
+                    _ if k < self.n_eta => out[k] = true,
+                    Some(g) => out[k + g * n_kappa] = true,
+                    None => {}
+                }
+            }
+        }
+        out
+    }
+
     /// Whether some switch or arrival can make `subject`'s likelihood jump.
     pub fn concern(&self, model: &CompiledModel, subject: &Subject) -> bool {
         self.looks(model, subject).iter().any(|l| !l.slots.is_empty())
