@@ -57,6 +57,12 @@ fn cases() -> Vec<CompiledModel> {
              density laplace\n  copula (ETA_CL, ETA_V) ~ clayton(TH)\n",
             "TVCL * exp(ETA_CL)",
         ),
+        // Shapes far from the usual ones: a cusp, and a variance ten times the typical value's.
+        model(
+            &format!("  omega ETA_CL ~ 0.1 density pgeneralizedgaussian(0.4)\n{v}"),
+            "TVCL * exp(ETA_CL)",
+        ),
+        model(&format!("  omega ETA_CL ~ 10.0 density gpd\n{v}"), "TVCL * ETA_CL"),
     ]
 }
 

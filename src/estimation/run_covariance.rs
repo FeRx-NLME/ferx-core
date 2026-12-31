@@ -289,6 +289,10 @@ fn run_covariance_resolved(
     //
     // A fit that ran on the twin in normal scores is differentiated there.
     let scores = normal_scores::of_stage(model_ref, &params, options.method, options);
+    let mut own = options.clone();
+    let kink_note =
+        scores.and_then(|_| normal_scores::kink_covariance(model_ref, &params, &mut own));
+    let options = &own;
     let twin = scores.map(|s| {
         let at = s.lower(&params);
         let modes = normal_scores::lower_modes(s, fit, &at);
@@ -414,6 +418,7 @@ fn run_covariance_resolved(
             && !w.contains(crate::estimation::cov_diagnostics::NON_STATIONARY_OPTIMUM_TOKEN)
     });
     out.warnings.extend(new_warnings);
+    out.warnings.extend(kink_note.filter(|note| !fit.warnings.contains(note)));
     out.newton_decrement = newton_decrement;
     crate::estimation::covariance::demote_non_stationary_optimum(
         non_stationary_optimum,

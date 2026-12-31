@@ -226,6 +226,8 @@ fn every_published_covariance_matrix_is_written_with_its_estimator() {
         // Every estimator exit that ran a covariance step publishes it with its estimator.
         ("src/estimation/gauss_newton.rs", (2, 2)),
         ("src/estimation/impmap.rs", (2, 2)),
+        // A normal-score stage lifted to the model's scale, and the copy of it on the twin.
+        ("src/estimation/normal_scores.rs", (2, 2)),
         // `OuterResult::from_params`, the NLopt exit, the built-in-BFGS exit, the
         // `outer_maxiter = 0` evaluation exit, and `optimize_nlopt`'s one covariance step on
         // the attempt it reports (#1564), and a verified warm start that reports the unmoved
