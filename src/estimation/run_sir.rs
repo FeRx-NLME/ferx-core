@@ -310,13 +310,13 @@ fn run_sir_resolved(
     let twin_cov = scores
         .zip(at.as_ref())
         .and_then(|(s, at)| normal_scores::lower_covariance(s, cov, at, &params));
-    let split = jump_classes::of_stage(model_ref, pop_ref, &params, options);
+    let (split, _) = jump_classes::for_standard_errors(model_ref, pop_ref, &params, options);
     let keep = options.sir_keep_samples;
     let sir_options = FitOptions { sir_keep_samples: keep || scores.is_some(), ..options.clone() };
     let sir = crate::estimation::sir::run_sir_core_coded(
         scores.map_or(model_ref, |s| &s.model),
         pop_ref,
-        split.params.as_ref().or(at.as_ref()).unwrap_or(&params),
+        split.as_ref().or(at.as_ref()).unwrap_or(&params),
         &warm,
         twin_cov.as_ref().unwrap_or(cov),
         // The data OFV (#254): `run_sir_core` adds the prior penalty itself, so the

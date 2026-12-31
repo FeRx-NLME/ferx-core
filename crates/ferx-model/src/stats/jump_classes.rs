@@ -383,6 +383,9 @@ pub(crate) fn to_scores(d: Declared<'_>, asked: &JumpTwin) -> Layout {
     layout
 }
 
+/// The outcome of a switch without a value.
+const NOWHERE: i64 = i64::MIN;
+
 /// A value whose sign, or whose integer part, decides a branch.
 #[derive(Debug, Clone, Copy)]
 struct Switch {
@@ -543,9 +546,10 @@ fn comparisons(c: &Condition, out: &mut Vec<(E, bool)>) {
 ///
 /// A condition of the right-hand side that reads a state or the clock moves the time at which
 /// the derivative changes, and the state, its integral, only bends: it is left out, with what
-/// is assigned under it. One of an initial state or a readout jumps, and is unsettled.
+/// is assigned under it. One of an initial state or a readout jumps, and is unsettled;
+/// a readout names the `states` as it does a covariate.
 pub(crate) fn with_switches(
-    stmts: &[Statement], odes: &[Statement], inits: &[E], readouts: &[E],
+    stmts: &[Statement], odes: &[Statement], inits: &[E], readouts: &[E], states: &[String],
 ) -> Walk {
     let mut found: Vec<(String, bool)> = Vec::new();
     let mut assign = |e: E, integer: bool| {
@@ -644,7 +648,11 @@ pub(crate) fn with_switches(
         let Statement::Assign(name, e) = &s else { continue };
         let mut read = Reads::default();
         read.add(e);
-        if read.names.iter().all(|n| model.contains(n)) {
+        let mut state = false;
+        visit_expr_nodes(e, &mut |n| {
+            state |= matches!(n, E::Covariate(c) if states.contains(c));
+        });
+        if !state && read.names.iter().all(|n| model.contains(n)) {
             out.push(s);
         } else {
             unsettled = Some("a condition or a step function of a readout reads a model state");
@@ -763,7 +771,8 @@ impl Switches {
         &self, looks: &[Look<'_>], subject: &Subject, theta: &[f64], eta: &[f64], near: &[f64],
     ) -> Vec<i64> {
         let outcome = |v: f64, d: Decides| match d {
-            Decides::Sign => v.partial_cmp(&0.0).map_or(2, |o| o as i64),
+            _ if v.is_nan() => NOWHERE,
+            Decides::Sign => v.partial_cmp(&0.0).map_or(NOWHERE, |o| o as i64),
             Decides::Integer => v.floor() as i64,
             Decides::Arrival(at) => {
                 subject.obs_times.iter().filter(|&&t| at + v <= t).count() as i64
@@ -1307,6 +1316,8 @@ impl JumpClasses {
                 self.switches.beyond(&looks, subject, change, theta, &eta)
             };
             let mut seen: Vec<(f64, Vec<i64>)> = grid.iter().map(|&s| (s, on(s))).collect();
+            // A density's quantile ends before 37 sd do: its last point is no place.
+            seen.retain(|s| !s.1.contains(&NOWHERE));
             // A value that turns between two points can reach a place there and go back.
             if !self.switches.switches.is_empty() {
                 let e = self.among_all(e.as_slice());

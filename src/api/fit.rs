@@ -3564,7 +3564,8 @@ fn fit_inner(
     // does from the stored fit and the fallback below does, so an IOV draw does not restart
     // κ at 0 (#2261).
     let (scored_model, scored) = normal_scores::scored(model, twin_run.as_ref(), &result);
-    let split = jumps_split.then(|| jump_classes::parameters(&scored.params)).flatten();
+    let (split, _) =
+        jump_classes::for_standard_errors(scored_model, population, &scored.params, &sir_opts);
     let scored_params = split.as_ref().unwrap_or(&scored.params);
     let sir_warm =
         crate::estimation::outer_optimizer::joint_warm_starts(&scored.eta_hats, &scored.kappas);

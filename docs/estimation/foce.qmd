@@ -585,7 +585,7 @@ Inside an interval the effect is read through a standard normal, by $\Phi(z) = \
 
 It applies to `method = focei`, `laplace` and its quadrature (`n_agq`), without a setting, and only to subjects whose likelihood can jump. The objective is not comparable with that of a program that puts one curve across the jumps.
 
-**What is reported.** EBEs, and with them η-shrinkage, are those of the interval with the lowest $F_k$; CWRES are linearised inside it; a subject's OFV contribution is the whole sum. The covariance step differences the exact gradient.
+**What is reported.** EBEs, and with them η-shrinkage, are those of the interval with the lowest $F_k$; CWRES are linearised inside it; a subject's OFV contribution is the whole sum. The covariance step takes the exact second derivatives of the sum, and differences the exact gradient under a `[mixture]`. The standard errors after SAEM, IMP, IMPMAP and VI do not use the sum: on a model that jumps they ignore the jumps, with `W_JUMP_NOT_SPLIT`.
 
 **A lag before absorption does not count.** A dose into a depot only bends the prediction when it arrives. On the warfarin example with such a lag the intervals changed nothing in the estimates and cost about ten times as much, so these fits run as before.
 

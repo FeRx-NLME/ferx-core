@@ -6352,8 +6352,13 @@ fn parse_model_or_twin(
             }
             _ => Ok(Default::default()),
         };
+        let states = match &ode_spec {
+            Some(spec) => spec.state_names.clone(),
+            None if is_algebraic => Vec::new(),
+            None => analytic_readout_state_names(pk_model).0,
+        };
         let (rhs, inits) = ode.as_ref().map_or((&[][..], &[][..]), |o| (&o.0[..], &o.1[..]));
-        let mut walk = jump_classes::with_switches(&indiv_stmts, rhs, inits, &readouts);
+        let mut walk = jump_classes::with_switches(&indiv_stmts, rhs, inits, &readouts, &states);
         if ode.is_err() {
             walk.unsettled = Some("its [odes] cannot be read for conditions");
         }

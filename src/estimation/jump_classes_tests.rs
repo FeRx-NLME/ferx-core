@@ -437,12 +437,13 @@ fn a_density_beside_a_jump_or_on_it_is_summed_too() {
 /// A state's diffusion changes the terms, not the intervals.
 #[test]
 fn a_diffusion_beside_a_jump_is_summed_too() {
-    let pop = population();
+    let mut pop = population();
+    // The amount is the observation: a readout is not scaled under a diffusion.
+    pop.subjects.iter_mut().flat_map(|s| &mut s.doses).for_each(|d| d.amt = 5.0);
     let m = with_priors(
         "  omega ETB ~ 0.09\n  omega ETA ~ 0.16",
         "ode(obs_cmt=central, states=[central])",
-        "[odes]\n  d/dt(central) = -CL/V * central\n[scaling]\n  obs_scale = V\n\
-         [diffusion]\n  central ~ 0.5",
+        "[odes]\n  d/dt(central) = -CL/V * central\n[diffusion]\n  central ~ 0.5",
     );
     check_gradient("diffusion", &m, &pop, &classes_of(&m, &pop));
 }
@@ -664,4 +665,53 @@ fn too_many_parts_are_refused() {
     );
     let got = warnings(&m, &population());
     assert!(got.iter().any(|w| w.contains("more than 1000 parts")), "{got:?}");
+}
+
+/// The exact R against differences of the exact gradient: one quantity, two that are
+/// correlated, and one per occasion from a reference class.
+#[test]
+fn the_exact_hessian_is_the_difference_of_the_gradient() {
+    let (one, split) = (population(), in_occasions(population()));
+    let both = over_occasions("ETA + KLAG", "");
+    for (name, m, pop) in
+        [("lag", lagged(), &one), ("two", two(), &one), ("occasions", both, &split)]
+    {
+        let at = classes_of(&m, pop);
+        let _fit = kj::register(&m, &pop.subjects);
+        let x = pack_params(&at);
+        for method in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+            let o = options(method);
+            let exact = exact_hessian(&m, pop, &at, &x, &o).expect("every term is served");
+            let want = differenced_hessian(&m, pop, &at, &x, &o);
+            for j in 0..x.len() {
+                for k in 0..x.len() {
+                    let (got, d) = (exact[(j, k)], want[(j, k)]);
+                    let tol = 1e-4 * (1.0 + d.abs());
+                    assert!(
+                        (got - d).abs() < tol,
+                        "{name} {method:?} R[{j},{k}]: {got} is not {d}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The covariance step after FOCEI is the sum's; after SAEM, IMP, IMPMAP or VI it is not, and
+/// says that it ignores the jump.
+#[test]
+fn standard_errors_that_ignore_a_jump_say_so() {
+    let (m, pop) = (lagged(), population());
+    let smooth = model("", "pk one_cpt_iv(cl=CL, v=V)", "[scaling]\n  obs_scale = exp(ETA)");
+    use EstimationMethod::{FoceI, Imp, Impmap, Saem, Vi};
+    for method in [Saem, Imp, Impmap, Vi, FoceI] {
+        let of =
+            |m: &CompiledModel| for_standard_errors(m, &pop, &m.default_params, &options(method));
+        let (at, said) = of(&m);
+        assert_eq!(at.is_some(), method == FoceI, "{method:?}");
+        let ignores = said.as_ref().is_some_and(|w| w.contains("ignore") && w.contains("ETA"));
+        assert_eq!(ignores, method != FoceI, "{method:?}: {said:?}");
+        let (at, said) = of(&smooth);
+        assert!(at.is_none() && said.is_none(), "{method:?}: {said:?}");
+    }
 }

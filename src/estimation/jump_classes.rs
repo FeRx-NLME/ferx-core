@@ -88,6 +88,29 @@ pub(crate) fn splits(model: &CompiledModel, population: &Population, options: &F
     classes(model, population, options).is_some_and(|c| c.is_ok())
 }
 
+/// The parameters at which a covariance step or SIR scores a FOCEI or Laplace fit by the sum
+/// over intervals; `None` where they are as they should be. The warning is for the methods whose
+/// standard errors are the curvature of an objective that is not theirs and does not see a jump.
+pub(crate) fn for_standard_errors(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
+) -> (Option<ModelParameters>, Option<String>) {
+    use EstimationMethod::{Imp, Impmap, Saem, Vi};
+    if splits(model, population, options) {
+        return (parameters(params), None);
+    }
+    let other = matches!(options.method, Saem | Imp | Impmap | Vi);
+    let moved = other.then(|| jumps_in(model, population)).flatten();
+    let warning = moved.map(|moved| {
+        format!(
+            "W_JUMP_NOT_SPLIT: the standard errors ignore that the likelihood {moved}. They are \
+             the curvature of a FOCEI or Laplace objective that takes one normal approximation of \
+             each subject across the jumps, also where the estimates of {} are right.",
+            options.method.label()
+        )
+    });
+    (None, warning)
+}
+
 /// Whether, and at which parameters, a stage sums over the intervals between the jumps of its
 /// subjects' likelihoods, with what it leaves in them.
 pub(crate) fn of_stage(
@@ -95,11 +118,12 @@ pub(crate) fn of_stage(
 ) -> Split {
     let mut out = Split::default();
     out.warnings.extend(across_warning(model, population, options.method));
-    if matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
-        out.line = Line::of(model, population, params);
-        if out.line.is_none() {
-            out.warnings.extend(step_warning(model, population, params));
-        }
+    if !matches!(options.method, EstimationMethod::FoceI | EstimationMethod::Laplace) {
+        return out;
+    }
+    out.line = Line::of(model, population, params);
+    if out.line.is_none() {
+        out.warnings.extend(step_warning(model, population, params));
     }
     let twin = match classes(model, population, options) {
         None => return out,
@@ -175,6 +199,30 @@ pub(crate) fn step_warning(
     })
 }
 
+/// The random effects in which a likelihood of `population` jumps, for a sentence that begins
+/// "the likelihood"; `None` for a smooth one.
+fn jumps_in(model: &CompiledModel, population: &Population) -> Option<String> {
+    let switches = model.jumps.as_ref().map(|j| &j.switches);
+    let why = model.unread_jumps().or(switches.and_then(|s| s.unsettled));
+    if let Some(why) = why {
+        return Some(format!("may jump in any of its random effects ({why})"));
+    }
+    let switches = switches?;
+    let mut names: Vec<&str> = Vec::new();
+    for s in &population.subjects {
+        for (k, _) in switches.axes(model, s).iter().enumerate().filter(|a| *a.1) {
+            let name = match k.checked_sub(model.n_eta) {
+                None => &model.eta_names[k],
+                Some(k) => &model.kappa_names[k % model.n_kappa],
+            };
+            if !names.contains(&&name[..]) {
+                names.push(name);
+            }
+        }
+    }
+    (!names.is_empty()).then(|| format!("jumps in {}", names.join(", ")))
+}
+
 /// The warning of a stage by another method that takes one normal approximation of a subject
 /// where its likelihood jumps in a random effect. An oral lag only bends it, and gives none.
 fn across_warning(
@@ -182,27 +230,7 @@ fn across_warning(
 ) -> Option<String> {
     use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, Vi};
     matches!(method, Foce | FoceGn | FoceGnHybrid | Vi).then_some(())?;
-    let switches = model.jumps.as_ref().map(|j| &j.switches);
-    let why = model.unread_jumps().or(switches.and_then(|s| s.unsettled));
-    let moved = if let Some(why) = why {
-        format!("may jump in any of its random effects ({why})")
-    } else {
-        let switches = switches?;
-        let mut names: Vec<&str> = Vec::new();
-        for s in &population.subjects {
-            for (k, _) in switches.axes(model, s).iter().enumerate().filter(|a| *a.1) {
-                let name = match k.checked_sub(model.n_eta) {
-                    None => &model.eta_names[k],
-                    Some(k) => &model.kappa_names[k % model.n_kappa],
-                };
-                if !names.contains(&&name[..]) {
-                    names.push(name);
-                }
-            }
-        }
-        (!names.is_empty()).then_some(())?;
-        format!("jumps in {}", names.join(", "))
-    };
+    let moved = jumps_in(model, population)?;
     Some(format!(
         "W_JUMP_NOT_SPLIT: the likelihood {moved}: a lag time on a dose, or a condition or a step \
          function, moves there. {} takes one normal approximation of each subject across the \
@@ -432,6 +460,17 @@ impl<'a> Stage<'a> {
         (s.nll, e, modes)
     }
 
+    /// [`JumpClasses::pull_back`] of the twin's gradient `g`, for subject `i`'s class of these
+    /// `names` at the stage's parameters.
+    fn chain(&self, i: usize, names: &[f64], g: &[f64]) -> Option<Vec<f64>> {
+        let Twin { model, population, jumps, .. } = self.twin;
+        let c = self.coordinates(i)?;
+        let class = jumps.class(&c, c.named(names)?);
+        let p = jumps.in_class(&self.lowered, &c, &class);
+        let own = &population.subjects[i];
+        Some(jumps.pull_back(model, own, self.params, &c, &class, &p, g))
+    }
+
     /// Subject `i`'s `∂F/∂x = Σ w_k ∂(F_k − ln P_k)/∂x` over the packed layout of the stage's
     /// parameters, at its `modes`; and whether every term was exact. One the adjoint declines is
     /// differenced on the twin, its interval's ends included.
@@ -605,9 +644,138 @@ pub(crate) fn score_rows(
     gradients_at(model, population, template, x, &options, None).1
 }
 
-/// The covariance step's `∂²OFV/∂x²`: central differences of the exact gradient, the modes
-/// solved again at every step.
+/// The covariance step's `∂²OFV/∂x²`, exact where [`exact_hessian`] serves every term.
 pub(crate) fn hessian(
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
+    options: &FitOptions,
+) -> DMatrix<f64> {
+    exact_hessian(model, population, template, x, options)
+        .unwrap_or_else(|| differenced_hessian(model, population, template, x, options))
+}
+
+/// The exact `∂²OFV/∂x²`. With a subject's `F = F_r − Σ_o ln Σ_k p`-form of [`combine`], its
+/// weights `w_k` and the shares `p_k` within each sum,
+///
+/// `∇²F = Σ_k w_k ∇²F_k − Σ_o [Σ_k p_k ∇F_k ∇F_kᵀ − (Σ_k p_k ∇F_k)(Σ_k p_k ∇F_k)ᵀ]`.
+///
+/// `∇²F_k` is the adjoint's exact Hessian of the class on the twin, its mode's movement
+/// included, carried to the model's coordinates `x` by the chain `t(x)` of
+/// [`JumpClasses::pull_back`]: `Jᵀ∇²J` by that map's linear part on both sides, and
+/// `Σ_m (∂F_k/∂t_m) ∇²t_m` as the difference of the map at a fixed gradient, which solves
+/// nothing. `None` under a `[mixture]` or where the adjoint declines a term.
+fn exact_hessian(
+    model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
+    options: &FitOptions,
+) -> Option<DMatrix<f64>> {
+    use crate::sens::ode_provider::adjoint::subject_adjoint_cov_hessian_with_gradient_at as exact;
+    let at = |x: &[f64]| class_params(&unpack_params(x, template), 0);
+    if template.mixture.as_ref().is_some_and(|m| m.omega.len() > 1)
+        || !options.analytic_cov_hessian
+        || crate::types::GradientMethod::forced_fd(model)
+    {
+        return None;
+    }
+    let options = &crate::estimation::mixture::cov_score_options(model, options);
+    let objective = crate::estimation::covariance::cov_objective(options);
+    let twin = Twin::of(model, population, options)?;
+    let _prints = twin.register();
+    let one = ModelParameters { mixture: None, ..template.clone() };
+    let start = parameters(&unpack_params(x, &one))?;
+    let modes = crate::estimation::mixture::mixture_ofv(model, population, &start, options, None);
+    let modes = &modes.etas_by_class[0];
+    let here = at(x);
+    let stage = Stage::new(&twin, &here);
+    let floor = fd_step_floors(template, model);
+    let held = packed_fixed_mask(template);
+    let free: Vec<usize> = (0..x.len()).filter(|&k| !held[k]).collect();
+    // The stages a step to either side of `x`, for the second derivatives of the chain.
+    let sides: Vec<(f64, [ModelParameters; 2])> = (free.iter())
+        .map(|&k| {
+            let step = fd_step(1e-4, x[k], floor[k]);
+            let side = |s: f64| {
+                let mut x = x.to_vec();
+                x[k] += s * step;
+                at(&x)
+            };
+            (step, [side(1.0), side(-1.0)])
+        })
+        .collect();
+    let sides: Vec<(f64, [Stage<'_>; 2])> =
+        sides.iter().map(|(h, p)| (*h, [0, 1].map(|s| Stage::new(&twin, &p[s])))).collect();
+    let n = x.len();
+    let of = |i: usize| -> Option<DMatrix<f64>> {
+        let own = &population.subjects[i];
+        let mode = modes[i].as_slice();
+        let solved = |m: &CompiledModel, s: &Subject, p: &ModelParameters, mode: &[f64]| {
+            let x = pack_params(p);
+            let (h, g) = exact(m, s, &PackedPoint::new(p, &x)?, mode, objective)?;
+            Some((h, g?))
+        };
+        let Some(c) = stage.coordinates(i) else {
+            return solved(model, own, &here, mode).map(|s| s.0);
+        };
+        let classes: Vec<(f64, Vec<usize>, &[f64])> = (stage.classes_of(i, &c, mode).into_iter())
+            .filter_map(|h| Some((h.f, h.at?, h.x)))
+            .collect();
+        let f: Vec<f64> = classes.iter().map(|c| c.0).collect();
+        let sums = sums(&c, classes.iter().map(|c| &c.1[..]));
+        let (_, weights) = combine(&f, &sums);
+        let mut out = DMatrix::zeros(n, n);
+        let mut gradients = vec![DVector::zeros(n); classes.len()];
+        for (k, (_, stretches, mode)) in classes.iter().enumerate() {
+            if weights[k].abs() <= f64::EPSILON {
+                continue;
+            }
+            let _plans = Stage::plans(&c, stretches);
+            let names = c.names(stretches);
+            let class = twin.jumps.class(&c, stretches.clone());
+            let p = twin.jumps.in_class(&stage.lowered, &c, &class);
+            let (h, g) = solved(&twin.jumps.twin, stage.subject(i), &p, mode)?;
+            gradients[k] = DVector::from_vec(stage.chain(i, &names, &g)?);
+            let still = DVector::from_vec(stage.chain(i, &names, &vec![0.0; g.len()])?);
+            let through =
+                |g: Vec<f64>| Some(DVector::from_vec(stage.chain(i, &names, &g)?) - &still);
+            let columns = (0..g.len()).map(|m| through(h.column(m).iter().copied().collect()));
+            let half = DMatrix::from_columns(&columns.collect::<Option<Vec<_>>>()?);
+            let rows = (0..n).map(|a| through(half.row(a).iter().copied().collect()));
+            let mut own = DMatrix::from_columns(&rows.collect::<Option<Vec<_>>>()?);
+            for (&a, (step, side)) in free.iter().zip(&sides) {
+                let up = DVector::from_vec(side[0].chain(i, &names, &g)?);
+                let down = DVector::from_vec(side[1].chain(i, &names, &g)?);
+                let mut column = own.column_mut(a);
+                column += (up - down) / (2.0 * step);
+            }
+            out += own * weights[k];
+        }
+        let mut all: Vec<usize> = sums.iter().flatten().copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        for o in all {
+            let of: Vec<usize> = (0..f.len()).filter(|&k| k == 0 || sums[k] == Some(o)).collect();
+            let low = of.iter().map(|&k| f[k]).fold(f64::INFINITY, f64::min);
+            let shares: Vec<f64> = of.iter().map(|&k| (low - f[k]).pexp()).collect();
+            let total: f64 = shares.iter().sum();
+            let mut mean = DVector::zeros(n);
+            for (&k, share) in of.iter().zip(&shares) {
+                let (g, p) = (&gradients[k], share / total);
+                out -= g * g.transpose() * p;
+                mean += g * p;
+            }
+            out += &mean * mean.transpose();
+        }
+        Some(out)
+    };
+    let mut sum = DMatrix::zeros(n, n);
+    for h in crate::par::map(population.subjects.len(), of) {
+        sum += h? * 2.0;
+    }
+    let t = sum.transpose();
+    let out = (sum + t) * 0.5;
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+/// The same by central differences of the exact gradient, the modes solved again at every step.
+fn differenced_hessian(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x: &[f64],
     options: &FitOptions,
 ) -> DMatrix<f64> {

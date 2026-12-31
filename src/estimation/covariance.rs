@@ -4061,6 +4061,12 @@ pub(crate) fn run_covariance_step_inner(
         eprintln!("{m}");
     }
     let mut warnings = Vec::new();
+    // A likelihood that jumps in a random effect has its curvature in the sum over the intervals
+    // between the jumps, after SAEM or IMP as after FOCEI.
+    let (split, unsplit) =
+        crate::estimation::jump_classes::for_standard_errors(model, population, template, options);
+    let template = split.as_ref().unwrap_or(template);
+    warnings.extend(unsplit);
     // #1064: route away from the FD-of-OFV `R` matrix when the problem is too
     // large for it. The decision is a pure function so it can be unit-tested
     // without standing up a several-hundred-parameter fit.
