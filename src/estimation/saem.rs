@@ -260,6 +260,9 @@ thread_local! {
     pub(crate) static LAST_IMH_SNAPSHOT:
         std::cell::Cell<Option<crate::estimation::saem_imh::ImhSnapshot>> =
         const { std::cell::Cell::new(None) };
+    /// The posteriors of `saem_kernel = hmc` without a mode at the end of the last [`run_saem`]
+    /// on this thread.
+    pub(crate) static LAST_WITHOUT_MODE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Every scale of the random walk at the end of the last [`run_saem`] on this thread: per
     /// subject the block scale, the occasion scale and each η's componentwise scale.
     pub(crate) static LAST_WALK_SCALES: std::cell::RefCell<Vec<Vec<f64>>> =
@@ -6083,22 +6086,25 @@ pub fn run_saem(
                 let _class = (!by_class.is_empty())
                     .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
                 let params = by_class.get(class).unwrap_or(&base);
-                let old = hmc.at.get(c).and_then(Option::as_ref);
-                if old.is_none() && chains == Chains::Stay {
-                    // Not found from any start of the burn-in.
-                    return None;
-                }
+                // A mode is followed from one that was found, and looked for again at every
+                // renewal where none was; until then the curvature at the chain's state stands
+                // in, and the random walk where there is none either.
+                let old = hmc.at.get(c).and_then(Option::as_ref).filter(|p| p.laplace);
                 let subject = &population.subjects[i];
                 let schedule = schedules[i].as_ref();
                 let warm = old.map(|p| p.mode.as_slice());
                 let new = Posterior::at(model, subject, params, warm, schedule, options)
-                    .or_else(|| old.cloned())?;
+                    .or_else(|| old.cloned())
+                    .or_else(|| {
+                        let z = stacked(&state.etas[i], &state.kappas[i]);
+                        Posterior::around(model, subject, params, z)
+                    })?;
                 if chains == Chains::Stay {
                     return Some((new, 0.0));
                 }
-                // The random walk serves a subject without a gradient at its mode.
                 let target = Target::at(model, subject, params, schedule, hmc.joint);
-                let nll = target.nll_gradient(&new.mode, None)?.nll;
+                let nll = target.nll_gradient(&new.mode, None).map(|at| at.nll);
+                let nll = nll.unwrap_or_else(|| target.nll(&new.mode));
                 Some((new, nll))
             });
             if chains == Chains::Start {
@@ -8090,6 +8096,8 @@ pub fn run_saem(
     LAST_IMH_SNAPSHOT.with(|c| c.set(Some(imh_counters.snapshot())));
     #[cfg(test)]
     LAST_BLOCK_STEP_SCALES.with(|c| c.replace(state.step_scales.clone()));
+    #[cfg(test)]
+    LAST_WITHOUT_MODE.with(|c| c.set(hmc.at.iter().flatten().filter(|p| !p.laplace).count()));
     #[cfg(test)]
     LAST_WALK_SCALES.with(|c| {
         let of = |i: usize| {

@@ -25,6 +25,7 @@ define $z = \hat z + Lx$. The posterior of $x$ is close to a unit normal, on whi
 | Second try only after an acceptance below 1/6 | Our choice, derived [below](#saem-hmc-second-try). That a second stage may depend on the first is Tierney and Mira 1999 and Green and Mira 2001 |
 | Second try's steps halved where the energy asks for it | The macro step of Tran, Kleppe and Bou-Rabee 2026 (arXiv 2610.16506, Algorithm 1), which is the step within an orbit of WALNUTS (Bou-Rabee, Carpenter, Kleppe and Liu, arXiv 2506.18746). Its use as the second stage of a delayed rejection, the tolerance ln 6 and the limit of four halvings are our choice |
 | Renewal of mode and curvature | Our choice: when the Robbins-Monro steps of σ since the last one sum to one |
+| A subject whose mode is not found | The Gauss-Newton curvature at the chain's state, positive definite at any point, until a renewal finds the mode. Any fixed positive definite scale leaves the target invariant (Neal 2011, §4.1). Our choice; on the prior's scale, $\mathrm{chol}(\Omega)$, such a chain stood still through the averaging phase of a test fit |
 | θ without a random effect | Conditional augmentation: van Dyk and Meng 2001, §2, after Meng and van Dyk 1997. Its use for a θ without a random effect in SAEM is ours |
 
 ## Alternatives measured {#saem-hmc-alternatives}

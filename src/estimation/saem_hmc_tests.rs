@@ -243,7 +243,7 @@ fn the_renewals_of_a_default_run() {
 fn the_likeliest_class_counts_the_width_of_its_posterior() {
     let of = |sd: f64, nll: f64| {
         let l = DMatrix::from_diagonal_element(2, 2, sd);
-        Some((Posterior { mode: vec![0.0; 2], l }, nll))
+        Some((Posterior { mode: vec![0.0; 2], l, laplace: true }, nll))
     };
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
@@ -904,10 +904,35 @@ fn an_unknown_reader_is_found_at_the_first_signed_step() {
 }
 
 /// The kernel reproduces the posterior's exact moments, by quadrature, on nonlinear models: over
-/// two η, and jointly over an η and two occasions' κ.
+/// two η, jointly over an η and two occasions' κ, and with a covariate row, a residual η, a
+/// density that is not normal, a censored row and log-transformed data.
 #[test]
 fn hmc_samples_the_exact_posterior() {
-    for (label, model, s) in [("eta", MODEL, subject()), ("iov", IOV_MODEL, iov_subject())] {
+    let covariate = Subject {
+        fremtype: vec![100, 0, 0, 0],
+        observations: vec![78.0, 2.0, 4.6, 1.2],
+        occasions: vec![1; 4],
+        dose_occasions: vec![1; 2],
+        ..iov_subject()
+    };
+    let residual_eta = MODEL
+        .replace("  sigma PROP", "  omega ETA_R ~ 0.04\n  sigma PROP")
+        .replace("proportional(PROP)", "proportional(PROP)\n  iiv_on_ruv = ETA_R");
+    let density = MODEL
+        .replace("  omega ETA_CL", "  theta NU(5.0, 3.0, 100.0) FIX\n  omega ETA_CL")
+        .replace("omega ETA_V ~ 0.05", "omega ETA_V ~ 0.05 density t(NU)");
+    let censored = MODEL.to_string() + "\n[fit_options]\n  bloq_method = m3\n";
+    let logged = MODEL.replace("proportional(PROP)", "log_additive(PROP)");
+    let in_logs = Subject { observations: vec![4.1_f64.ln(), 1.6_f64.ln()], ..subject() };
+    for (label, model, s) in [
+        ("eta", MODEL, subject()),
+        ("iov", IOV_MODEL, iov_subject()),
+        ("a covariate row beside an occasion", FREM_IOV_MODEL, covariate),
+        ("a residual η", &residual_eta, subject()),
+        ("a t density", &density, subject()),
+        ("a censored row", &censored, Subject { cens: vec![0, 1], ..subject() }),
+        ("log-transformed data", &logged, in_logs),
+    ] {
         let model = parse_model_string(model).expect("parses");
         let p = &model.default_params;
         let target = target(&model, &s, p);
@@ -1066,11 +1091,47 @@ const FREM_MODEL: &str = r"
   frem_sigma = EPSCOV
 ";
 
+/// A covariate row whose η covaries with clearance's, in a model with an occasion effect.
+const FREM_IOV_MODEL: &str = r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0) FIX
+  theta TV_WT(70.0, 1.0, 200.0)
+  block_omega (ETA_CL, ETA_WT) = [0.09, 1.5, 100.0]
+  kappa K_CL ~ 0.04
+  sigma PROP ~ 0.04
+  sigma COV ~ 5.0 (sd)
+
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + K_CL)
+  V  = TVV
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+
+[error_model]
+  DV ~ proportional(PROP)
+
+[fit_options]
+  frem_predictions = TV_WT/ETA_WT:100
+  frem_sigma = COV
+";
+
 /// A FREM model: the covariate η is known to 10⁻⁴ of its prior's sd. Scaled by Ω no chain moves,
-/// and the residual error takes up part of the spread between subjects.
+/// and the residual error takes up part of the spread between subjects. With an occasion effect
+/// too every subject is served as without.
 #[test]
 fn a_frem_fit_keeps_its_pk_variability() {
-    let model = parse_model_string(FREM_MODEL).expect("parses");
+    let occasions = FREM_MODEL
+        .replace("  sigma PROP", "  kappa K_CL ~ 0.01\n  sigma PROP")
+        .replace("exp(ETA_CL)", "exp(ETA_CL + K_CL)");
+    for (text, occasions) in [(FREM_MODEL, false), (&occasions, true)] {
+        a_frem_fit(text, occasions);
+    }
+}
+
+fn a_frem_fit(text: &str, occasions: bool) {
+    let model = parse_model_string(text).expect("parses");
     let n = 20;
     let subjects: Vec<Subject> = (0..n)
         .map(|i| {
@@ -1092,6 +1153,8 @@ fn a_frem_fit_keeps_its_pk_variability() {
                 obs_cmts: vec![1; 6],
                 cens: vec![0; 6],
                 fremtype: vec![100, 0, 0, 0, 0, 0],
+                occasions: if occasions { vec![1, 1, 1, 2, 2, 2] } else { vec![] },
+                dose_occasions: if occasions { vec![1] } else { vec![] },
                 obs_times,
                 observations,
                 ..Default::default()
@@ -1099,6 +1162,8 @@ fn a_frem_fit_keeps_its_pk_variability() {
         })
         .collect();
     let fit = fit_hmc(&model, subjects, &[]);
+    assert_eq!(fit.saem_n_subjects_hmc, Some(n), "occasions: {occasions}");
+    assert!(!warns(&fit, "no gradient"), "{:?}", fit.warnings);
     assert!(fit.sigma[0] < 0.05, "the PK residual error is {}", fit.sigma[0]);
     // Uniform on ±0.5 and ±0.35: variances 0.083 and 0.041.
     for (d, want) in [(0, 0.083), (1, 0.041)] {
@@ -1202,6 +1267,30 @@ fn a_subject_that_loses_its_gradient_walks() {
     assert!((fit.theta[2] - 0.75).abs() < 0.05, "the exponent is {}", fit.theta[2]);
 }
 
+/// SAEM itself, on this thread, for what it leaves there to read.
+fn saem_here(
+    model: &CompiledModel, subjects: Vec<Subject>, rule: ScaleAdaptation,
+) -> crate::estimation::outer_optimizer::OuterResult {
+    let population = Population {
+        subjects,
+        covariate_names: vec!["WT".into()],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        saem_scale_adaptation: rule,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    crate::estimation::saem::run_saem(model, &population, &model.default_params, &options)
+        .expect("fits")
+}
+
 /// The scales of the random walk answer to the walk alone: at the end of a fit they are those of
 /// its start (block, occasions, each η's own) for every subject hmc served throughout, and
 /// adapted for the one that lost its gradient on the way. Under either rule of adaptation.
@@ -1210,30 +1299,31 @@ fn hmc_leaves_the_scales_of_the_walk_alone() {
     for (rule, name) in [(ScaleAdaptation::Interval, "a"), (ScaleAdaptation::RobbinsMonro, "b")] {
         let id = format!("no gradient after 400 for the scales {name}");
         let (model, subjects) = occasions_with(&id);
-        let population = Population {
-            subjects,
-            covariate_names: vec!["WT".into()],
-            dv_column: "DV".into(),
-            input_columns: vec![],
-            exclusions: None,
-            warnings: vec![],
-        };
-        let options = FitOptions {
-            method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
-            saem_scale_adaptation: rule,
-            run_covariance_step: false,
-            verbose: false,
-            ..FitOptions::default()
-        };
-        crate::estimation::saem::run_saem(&model, &population, &model.default_params, &options)
-            .expect("fits");
+        saem_here(&model, subjects, rule);
         let scales = crate::estimation::saem::LAST_WALK_SCALES.with(|c| c.borrow().clone());
         assert_eq!(scales.len(), 30);
         for (i, scale) in scales.iter().enumerate() {
             let first = scale == &[0.3, 0.3, 1.0, 1.0];
             assert_eq!(first, i != 4, "{rule:?}, subject {i}: {scale:?}");
         }
+    }
+}
+
+/// A subject whose mode is not found is served on the curvature at its chain's state, and asked
+/// again at every renewal: one that never has a mode ends the fit without, one that has none
+/// until after the renewals of the burn-in does not. Either way its chain moves as the others'.
+#[test]
+fn a_subject_without_a_mode_is_served_at_its_state() {
+    for (id, left) in [("no posterior after 0", 1), ("no posterior until 6", 0)] {
+        let (model, mut population) = crate::estimation::saem_shift::tests::exponent_fixture();
+        population.subjects[4].id = id.into();
+        let fit = saem_here(&model, population.subjects, ScaleAdaptation::default());
+        assert_eq!(fit.saem_n_subjects_hmc, Some(30), "{id}");
+        assert_eq!(crate::estimation::saem::LAST_WITHOUT_MODE.with(|c| c.get()), left, "{id}");
+        let warns = |text: &str| fit.warnings.iter().any(|w| w.contains(text));
+        assert!(!warns("no gradient") && !warns("did not move"), "{:?}", fit.warnings);
+        let exponent = fit.params.theta[2];
+        assert!((exponent - 0.75).abs() < 0.03, "{id}: the exponent is {exponent}");
     }
 }
 

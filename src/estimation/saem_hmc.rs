@@ -64,6 +64,9 @@ pub(crate) struct Posterior {
     pub(crate) mode: Vec<f64>,
     /// Lower Cholesky factor of `H⁻¹`.
     pub(crate) l: DMatrix<f64>,
+    /// `false` where no mode was found: `mode` is then the chain's state at the renewal and `l`
+    /// the curvature's there ([`Self::around`]).
+    pub(crate) laplace: bool,
 }
 
 impl Posterior {
@@ -75,14 +78,11 @@ impl Posterior {
         model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: Option<&[f64]>,
         schedule: Option<&EventSchedule>, options: &FitOptions,
     ) -> Option<Self> {
-        let curvature = |z: &[f64]| {
-            if subject.observations.is_empty() && subject.obs_records.is_empty() {
-                // Nothing observed: the posterior is the prior.
-                return Some(prior_precision(model, params, z.len()));
-            }
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, z)
-                .filter(|h| h.nrows() == z.len())
-        };
+        #[cfg(test)]
+        if withheld("no posterior", &subject.id) {
+            return None;
+        }
+        let curvature = |z: &[f64]| Self::curvature(model, subject, params, z);
         let followed = warm.and_then(|warm| {
             let target = Target::at(model, subject, params, schedule, false);
             let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
@@ -115,7 +115,28 @@ impl Posterior {
             }
         };
         let l = h.cholesky()?.inverse().cholesky()?.l();
-        Some(Self { mode, l })
+        Some(Self { mode, l, laplace: true })
+    }
+
+    /// The scale of the curvature at the chain's state `z`, where [`Self::at`] finds no mode: a
+    /// transition is exact for any scale fixed before it, and the Gauss–Newton curvature is
+    /// positive definite at any point.
+    pub(crate) fn around(
+        model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: Vec<f64>,
+    ) -> Option<Self> {
+        let h = Self::curvature(model, subject, params, &z)?;
+        Some(Self { l: h.cholesky()?.inverse().cholesky()?.l(), mode: z, laplace: false })
+    }
+
+    fn curvature(
+        model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: &[f64],
+    ) -> Option<DMatrix<f64>> {
+        if subject.observations.is_empty() && subject.obs_records.is_empty() {
+            // Nothing observed: the posterior is the prior.
+            return Some(prior_precision(model, params, z.len()));
+        }
+        crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, z)
+            .filter(|h| h.nrows() == z.len())
     }
 
     /// `ln |L|`: with the density at the mode, the Laplace value of the marginal.
@@ -347,20 +368,23 @@ pub(crate) struct Eval {
     pub(crate) solve: Solve,
 }
 
-/// Test hook: a subject called `<what> after <n> ..` is refused `what` from its `n`-th request
-/// on, for the fits that have to do without it there. The rest of the name tells the tests apart.
+/// Test hook: a subject called `<what> after <n> ..` is refused `what` after its first `n`
+/// requests, one called `<what> until <n> ..` at those, for the fits that have to do without it
+/// there. The rest of the name tells the tests apart.
 #[cfg(test)]
 pub(crate) fn withheld(what: &str, id: &str) -> bool {
     static REQUESTS: std::sync::Mutex<std::collections::BTreeMap<String, usize>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let Some(n) = id.strip_prefix(what).and_then(|rest| rest.strip_prefix(" after ")) else {
+    let Some(rest) = id.strip_prefix(what) else { return false };
+    let after = rest.starts_with(" after ");
+    let Some(n) = rest.strip_prefix(" after ").or_else(|| rest.strip_prefix(" until ")) else {
         return false;
     };
     let n: usize = n.split(' ').next().and_then(|n| n.parse().ok()).expect("a number");
     let mut requests = REQUESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let made = requests.entry(id.to_string()).or_default();
     *made += 1;
-    *made > n
+    (*made > n) == after
 }
 
 /// The mean step and the number of steps of a quarter turn on a unit normal of `d` dimensions.
