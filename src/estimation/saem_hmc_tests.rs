@@ -1603,12 +1603,9 @@ fn both_kernels_sample_a_nested_posterior() {
     assert_moments("rw", &draws, &mean, &cov);
 }
 
-/// SAEM fits a nested model with either kernel. The model is linear in its random effects with
-/// additive error, so FOCEI's marginal is exact: it is the reference and the score. `ET` has no
-/// random effect, so hmc moves it together with every draw.
-#[test]
-#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn saem_reaches_the_exact_nested_marginal() {
+/// [`NESTED_MODEL`] made linear in its random effects with additive error, so that FOCEI's
+/// marginal is exact, and data of 20 subjects drawn from it.
+fn nested_additive() -> (CompiledModel, Population) {
     let text = NESTED_MODEL
         .replace("  level STUDY", "  omega ETA ~ 4.0\n  level STUDY")
         .replace("kappa K_ST ~ 0.09", "kappa K_ST ~ 2.0")
@@ -1638,14 +1635,43 @@ fn saem_reaches_the_exact_nested_marginal() {
         path.to_str().unwrap(),
         usize::MAX,
     );
-    let fit = |params: &ModelParameters, options: FitOptions| {
-        let options = FitOptions { run_covariance_step: false, verbose: false, ..options };
-        crate::fit(&model, &pop, params, &options).expect("fits")
-    };
+    (model, pop)
+}
+
+fn quiet_fit(
+    model: &CompiledModel, pop: &Population, p: &ModelParameters, o: FitOptions,
+) -> crate::FitResult {
+    let o = FitOptions { run_covariance_step: false, verbose: false, ..o };
+    crate::fit(model, pop, p, &o).expect("fits")
+}
+
+/// The exact −2 log L at a fit's estimates: FOCEI evaluated there.
+fn exact_at(model: &CompiledModel, pop: &Population, got: &crate::FitResult) -> f64 {
+    let mut p = model.default_params.clone();
+    p.theta = got.theta.clone();
+    p.omega = OmegaMatrix::from_matrix(got.omega.clone(), p.omega.eta_names.clone(), true);
+    let names = p.omega_iov.as_ref().expect("has one").eta_names.clone();
+    let diag = got.omega_iov.as_ref().expect("fitted").diagonal();
+    p.omega_iov = Some(OmegaMatrix::from_diagonal(diag.as_slice(), names));
+    p.sigma.values = got.sigma.clone();
+    let o =
+        FitOptions { method: EstimationMethod::FoceI, outer_maxiter: 0, ..FitOptions::default() };
+    quiet_fit(model, pop, &p, o).ofv
+}
+
+/// SAEM fits a nested model with either kernel. The model is linear in its random effects with
+/// additive error, so FOCEI's marginal is exact: it is the reference and the score. `ET` has no
+/// random effect, so hmc moves it together with every draw.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn saem_reaches_the_exact_nested_marginal() {
+    let (model, pop) = nested_additive();
     let focei = FitOptions { method: EstimationMethod::FoceI, ..FitOptions::default() };
-    let best = fit(&model.default_params, focei.clone());
+    let best = quiet_fit(&model, &pop, &model.default_params, focei);
     for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
-        let got = fit(
+        let got = quiet_fit(
+            &model,
+            &pop,
             &model.default_params,
             FitOptions {
                 method: EstimationMethod::Saem,
@@ -1659,16 +1685,33 @@ fn saem_reaches_the_exact_nested_marginal() {
             "{kernel:?}: {:?}",
             got.warnings
         );
-        let mut p = model.default_params.clone();
-        p.theta = got.theta.clone();
-        p.omega = OmegaMatrix::from_matrix(got.omega.clone(), p.omega.eta_names.clone(), true);
-        let names = p.omega_iov.as_ref().expect("has one").eta_names.clone();
-        let diag = got.omega_iov.as_ref().expect("fitted").diagonal();
-        p.omega_iov = Some(OmegaMatrix::from_diagonal(diag.as_slice(), names));
-        p.sigma.values = got.sigma.clone();
-        let at = fit(&p, FitOptions { outer_maxiter: 0, ..focei.clone() });
-        let excess = at.ofv - best.ofv;
+        let excess = exact_at(&model, &pop, &got) - best.ofv;
         println!("{kernel:?}: {excess:.3} above the exact optimum {:.3}", best.ofv);
         assert!(excess > -1e-3 && excess < 8.0, "{kernel:?}: {excess}");
+    }
+}
+
+/// SAEM's importance-sampled and quadrature objectives of a nested model integrate over one κ
+/// block per group: both reach the exact value at the estimates, the quadrature of a Gaussian
+/// integrand to round-off.
+#[test]
+fn saem_readouts_integrate_the_nested_groups() {
+    let (model, pop) = nested_additive();
+    for (ofv, tol) in [(SaemOfv::Agq, 1e-5), (SaemOfv::Imp, 0.5)] {
+        let o = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_n_exploration: 5,
+            saem_n_convergence: 5,
+            saem_seed: Some(1),
+            saem_ofv: ofv,
+            saem_ofv_nodes: 3,
+            ..FitOptions::default()
+        };
+        let got = quiet_fit(&model, &pop, &model.default_params, o);
+        let readout = got.saem_objective.as_ref().expect("a SAEM objective");
+        assert_eq!(readout.kind, ofv, "{:?}", got.warnings);
+        let want = exact_at(&model, &pop, &got);
+        println!("{ofv:?}: {} against {want}, se {:?}", got.ofv, readout.mc_standard_error);
+        assert!((got.ofv - want).abs() < tol, "{ofv:?}: {} against {want}", got.ofv);
     }
 }

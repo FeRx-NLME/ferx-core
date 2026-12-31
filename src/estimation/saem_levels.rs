@@ -5,10 +5,11 @@
 //! and the predictions hold one κ vector per occasion (per level cell), so cells of one group
 //! agree. Without nested levels the two are the same numbers in the same order.
 
-use crate::stats::stacked_layout::StackedLayout;
-use crate::types::{CompiledModel, OmegaMatrix, Subject};
+use crate::stats::stacked_layout::{group_count, stacked_width, StackedLayout};
+use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Subject};
 use ferx_model::internal::CompiledModelInternal as _;
 use ferx_model::math::PortableMath;
+use nalgebra::DMatrix;
 use std::borrow::Cow;
 
 /// The layout of a subject of a model with nested levels, `None` without them.
@@ -73,7 +74,7 @@ pub(crate) fn kappa_blocks(
 /// The prior of a block of the κs `ks`: Ω_iov itself where they are all of them, else its rows
 /// and columns (no `block_kappa` spans two levels, so these invert on their own).
 pub(crate) struct BlockPrior<'a> {
-    pub(crate) inv: Cow<'a, nalgebra::DMatrix<f64>>,
+    pub(crate) inv: Cow<'a, DMatrix<f64>>,
     pub(crate) log_det: f64,
 }
 
@@ -85,4 +86,29 @@ pub(crate) fn block_prior<'a>(iov: &'a OmegaMatrix, ks: &[usize]) -> BlockPrior<
         inv: Cow::Owned(iov.inv.select_rows(ks).select_columns(ks)),
         log_det: ks.iter().map(|&k| 2.0 * iov.chol[(k, k)].pln()).sum(),
     }
+}
+
+/// The length of a subject's `z`.
+pub(crate) fn width(model: &CompiledModel, subject: &Subject) -> usize {
+    match nested(model, subject) {
+        Some(lay) => lay.n_axes(),
+        None => stacked_width(model.n_eta, model.n_kappa, group_count(subject)),
+    }
+}
+
+/// Precision and log-determinant of the prior of a `z` of length `n`: Ω, then each κ block's.
+pub(crate) fn prior(
+    model: &CompiledModel, params: &ModelParameters, subject: &Subject, n: usize,
+) -> (DMatrix<f64>, f64) {
+    let n_eta = model.n_eta;
+    let mut inv = DMatrix::zeros(n, n);
+    inv.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.inv);
+    let mut log_det = params.omega.log_det;
+    for (ks, at) in kappa_blocks(model, subject, n) {
+        let iov = params.omega_iov.as_ref().expect("occasion effects have an Ω");
+        let block = block_prior(iov, &ks);
+        inv.view_mut((at, at), (ks.len(), ks.len())).copy_from(&*block.inv);
+        log_det += block.log_det;
+    }
+    (inv, log_det)
 }

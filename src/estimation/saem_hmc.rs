@@ -135,15 +135,7 @@ impl Posterior {
 pub(crate) fn prior_precision(
     model: &CompiledModel, params: &ModelParameters, subject: &Subject, n: usize,
 ) -> DMatrix<f64> {
-    let n_eta = model.n_eta;
-    let mut inv = DMatrix::zeros(n, n);
-    inv.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.inv);
-    for (ks, at) in levels::kappa_blocks(model, subject, n) {
-        let iov = params.omega_iov.as_ref().expect("occasion effects have an Ω");
-        let block = levels::block_prior(iov, &ks);
-        inv.view_mut((at, at), (ks.len(), ks.len())).copy_from(&*block.inv);
-    }
-    inv
+    levels::prior(model, params, subject, n).0
 }
 
 /// The likeliest class of a mixture's subject by the Laplace value of each class's marginal,

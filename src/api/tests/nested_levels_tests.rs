@@ -437,12 +437,11 @@ fn only_foce_focei_and_saem_fit_a_nested_model() {
             "{msg}"
         );
     }
-    // SAEM's quadrature and importance-sampled objectives lay κ out per level cell.
-    for (ofv, label) in [(SaemOfv::Imp, "saem_ofv = imp"), (SaemOfv::Agq, "saem_ofv = agq")] {
+    // SAEM's objectives integrate over the groups, so none is refused.
+    for ofv in [SaemOfv::Imp, SaemOfv::Agq] {
         let o = FitOptions { saem_ofv: ofv, ..options(EstimationMethod::Saem) };
-        let msg = code_in(&check_model_options(&m, &o), "E_NESTED_LEVEL_METHOD_UNSUPPORTED")
-            .unwrap_or_else(|| panic!("{label} not refused"));
-        assert!(msg.starts_with(label), "{msg}");
+        let got = check_model_options(&m, &o);
+        assert!(got.iter().all(|d| d.code != "E_NESTED_LEVEL_METHOD_UNSUPPORTED"), "{ofv:?}");
     }
     let agq = FitOptions { n_agq: 3, ..options(EstimationMethod::FoceI) };
     let msg = code_in(&check_model_options(&m, &agq), "E_NESTED_LEVEL_METHOD_UNSUPPORTED").unwrap();
