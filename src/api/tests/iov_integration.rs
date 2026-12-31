@@ -1272,12 +1272,11 @@ fn test_check_model_options_block_sigma_sde_rejected_for_saem_not_foce() {
         .any(|d| d.code == "E_BLOCK_SIGMA_SDE_UNSUPPORTED"));
 }
 
-// The block_sigma + TTE rejection is blanket (every method): the TTE Laplace
-// path accumulates R diagonally and cannot carry the cross-endpoint
-// covariance, so it must be rejected for FOCE as well as SAEM (PR #557).
+// FOCEI and Laplace score the event terms beside the dense `R`; the others' TTE paths
+// accumulate R diagonally and would drop the cross-endpoint covariance (PR #557).
 #[cfg(feature = "survival")]
 #[test]
-fn test_check_model_options_block_sigma_tte_rejected_all_methods() {
+fn test_check_model_options_block_sigma_tte_scope() {
     let mut model = crate::types::test_helpers::analytical_model(crate::types::GradientMethod::Fd);
     model.residual_correlations =
         vec![crate::types::ResidualCorrelation { sigma_i: 0, sigma_j: 1, rho: 0.5 }];
@@ -1295,14 +1294,17 @@ fn test_check_model_options_block_sigma_tte_rejected_all_methods() {
         },
     );
 
-    for method in [EstimationMethod::Saem, EstimationMethod::Foce] {
+    for (method, refused) in [
+        (EstimationMethod::Saem, true),
+        (EstimationMethod::Foce, true),
+        (EstimationMethod::FoceI, false),
+        (EstimationMethod::Laplace, false),
+    ] {
         let opts = fast_opts(method, Optimizer::Bobyqa, false);
-        assert!(
-            super::check_model_options(&model, &opts)
-                .iter()
-                .any(|d| d.code == "E_BLOCK_SIGMA_TTE_UNSUPPORTED"),
-            "TTE + block_sigma must be rejected for {method:?}"
-        );
+        let found = super::check_model_options(&model, &opts)
+            .iter()
+            .any(|d| d.code == "E_BLOCK_SIGMA_TTE_UNSUPPORTED");
+        assert_eq!(found, refused, "{method:?}");
     }
 }
 
@@ -1938,8 +1940,8 @@ fn test_emit_correlated_residual_rows_magnitude_and_scale_paths() {
     assert!(results.iter().all(|r| r.outcome.continuous_value().is_finite()));
 }
 
-/// #979: block_sigma + IOV is fitted by FOCE and FOCEI (single node), and refused for
-/// every other estimator and for `n_agq > 1`, whose IOV objectives score `R` row-wise.
+/// #979: block_sigma + IOV is fitted by FOCE, FOCEI and Laplace, and refused for every other
+/// estimator, whose IOV objectives score `R` row-wise.
 /// The message names what refused the fit, so each arm is asserted on its own text.
 #[test]
 fn test_check_model_options_block_sigma_iov_scope() {
@@ -1953,22 +1955,21 @@ fn test_check_model_options_block_sigma_iov_scope() {
     };
     let iov_diag = |opts: &FitOptions| iov_diag_of(&model, opts);
 
-    for method in [EstimationMethod::Foce, EstimationMethod::FoceI, EstimationMethod::Saem] {
+    use EstimationMethod::{Foce, FoceI, Laplace, Saem};
+    for method in [Foce, FoceI, Laplace, Saem] {
         let opts = fast_opts(method, Optimizer::Bobyqa, false);
         assert!(iov_diag(&opts).is_none(), "block_sigma + IOV must be accepted for {method:?}");
     }
 
-    for (method, label) in [
-        (EstimationMethod::Imp, "method = imp"),
-        (EstimationMethod::Laplace, "method = laplace"),
-        (EstimationMethod::Vi, "method = vi"),
-    ] {
+    for (method, label) in
+        [(EstimationMethod::Imp, "method = imp"), (EstimationMethod::Vi, "method = vi")]
+    {
         let opts = fast_opts(method, Optimizer::Bobyqa, false);
         let d = iov_diag(&opts)
             .unwrap_or_else(|| panic!("expected E_BLOCK_SIGMA_IOV_UNSUPPORTED for {method:?}"));
         assert!(d.is_error());
         assert!(d.message.contains("inter-occasion"), "{}", d.message);
-        assert!(d.message.contains("foce, focei and saem only"), "{}", d.message);
+        assert!(d.message.contains("foce, focei, laplace and saem only"), "{}", d.message);
         assert!(d.message.contains(label), "{method:?}: {}", d.message);
         assert_eq!(d.block.as_deref(), Some("fit_options"));
     }
@@ -1981,8 +1982,7 @@ fn test_check_model_options_block_sigma_iov_scope() {
 
     let mut agq = fast_opts(EstimationMethod::FoceI, Optimizer::Bobyqa, false);
     agq.n_agq = 3;
-    let d = iov_diag(&agq).expect("FOCEI with n_agq > 1 must be refused");
-    assert!(d.message.contains("n_agq = 3"), "{}", d.message);
+    assert!(iov_diag(&agq).is_none(), "FOCEI with n_agq > 1 is accepted");
 
     // Without κ nothing is refused for any of the above.
     let mut no_kappa = make_iov_model();

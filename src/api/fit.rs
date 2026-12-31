@@ -1618,8 +1618,22 @@ fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
         "W_DENSITY_NO_COVARIANCE: covariance step and SIR skipped: `{eta}` follows `density \
          {kind}`, which has a kink or an edge where its density is positive. The covariance \
          step differentiates the FOCE/Laplace objective, which reads a prior curvature this \
-         kind does not have, so its standard errors would not be valid. Fit with `method = \
-         bayes` for posterior intervals."
+         kind does not have, so its standard errors would not be valid. End with `method = \
+         focei` or `laplace`, which run it in normal scores, or fit with `method = bayes` for \
+         posterior intervals."
+    )
+}
+
+/// The warning for standard errors taken from an objective with a kink of its own: where a
+/// subject's mode crosses the peak of its density, the approximation's log-determinant jumps in
+/// slope, and an optimum can sit there. The exact marginal is smooth.
+fn density_kink_covariance_warning(kind: &str, eta: &str) -> String {
+    format!(
+        "W_DENSITY_KINK_COVARIANCE: `{eta}` follows `density {kind}`, which has a kink at its \
+         peak. The FOCEI and Laplace objectives then change slope where a subject's mode crosses \
+         it, and the standard errors of parameters that move the mode can be far too large or \
+         too small. Set `n_agq` (15 or more with few random effects) for standard errors of the \
+         integrated likelihood, which is smooth."
     )
 }
 
@@ -2563,6 +2577,16 @@ fn fit_inner(
                 stage_opts.sir = false;
                 if !accumulated_warnings.iter().any(|w| w.starts_with("W_DENSITY_NO_COVARIANCE")) {
                     accumulated_warnings.push(density_no_covariance_warning(k.name(), &eta));
+                }
+            }
+        }
+        let kinked = |k: &str| matches!(k, "laplace" | "symtriangular" | "pgg");
+        if scores.is_some() && stage_opts.run_covariance_step && stage_opts.n_agq <= 1 {
+            let kink = crate::stats::eta_density::kink_kind(model, &stage_params);
+            if let Some((k, eta)) = kink.filter(|(k, _)| kinked(k.name())) {
+                let warning = density_kink_covariance_warning(k.name(), &eta);
+                if !accumulated_warnings.contains(&warning) {
+                    accumulated_warnings.push(warning);
                 }
             }
         }

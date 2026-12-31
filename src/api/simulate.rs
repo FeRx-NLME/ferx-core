@@ -5,9 +5,7 @@ use crate::api::adaptive_inputs::SuppliedSubject;
 use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
 use crate::propensity_match::MatchMethod;
-use crate::stats::residual_error::{
-    compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
-};
+use crate::stats::residual_error::r_matrix_maybe_scaled;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
@@ -1280,19 +1278,11 @@ fn emit_subject_rows<R: rand::Rng>(
     // multivariate residual vector from the dense `R` that estimation already
     // builds (`compute_r_matrix_with_correlations`), so the simulated data
     // reproduces the fitted covariance instead of independent per-row draws.
-    // FREM covariate pseudo-observations don't participate in the correlation
-    // (mirrors the `has_frem_rows` gate in
-    // `stats/likelihood.rs::individual_nll_into_with_schedule`). That gate also
-    // carries a `!has_censored_m3` term we deliberately drop here: it exists so
-    // the likelihood's M3 BLOQ integral falls back to the scalar path, whereas
     // simulate() draws the residual first and applies censoring afterwards, so a
-    // to-be-censored row should still be drawn from the correlated R. (A
-    // `block_sigma` + M3 model is rejected at fit by `check_model_options`
-    // regardless, so the two paths can only differ on an unfitted fixed model.)
-    let has_frem_rows = subject.fremtype.iter().any(|&ft| ft > 0);
+    // to-be-censored row is drawn from the correlated R too.
     // The **live** correlations (#847), resolved once in `draw_correlations`.
     let draw_correlations = draw_correlations(model, params);
-    if draw_correlations.is_dense() && !has_frem_rows && !ipreds.is_empty() {
+    if draw_correlations.is_dense() && !ipreds.is_empty() {
         emit_correlated_residual_rows(
             model,
             subject,
@@ -1431,10 +1421,11 @@ struct DrawnPrediction {
 pub(crate) fn draw_correlations<'a>(
     model: &'a CompiledModel, params: &'a ModelParameters,
 ) -> crate::stats::residual_error::ResidualCov<'a> {
-    if model.residual_cov_at(params).is_dense() {
-        model.residual_cov_at(params)
+    let live = model.residual_draw_cov(&params.residual_correlations, &params.theta);
+    if live.is_dense() {
+        live
     } else {
-        model.residual_cov_theta(&params.theta)
+        model.residual_draw_cov(&model.residual_correlations, &params.theta)
     }
 }
 
@@ -1459,38 +1450,24 @@ pub(crate) fn correlated_residual_draw<R: rand::Rng>(
     let err_keys = model.error_spec.obs_keys(subject);
     // A `correlation` line's blocks are the subject's `obs_rgroup`: assigned once per
     // call by `simulate_inner_with_draw`, and by `fitted_population` for NPDE (#1081).
-    let obs_rgroup: &[u32] = &subject.obs_rgroup;
-    let mut r = match ruv_mult {
-        Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
-            &model.error_spec,
-            ipreds,
-            err_keys.as_ref(),
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            obs_rgroup,
-            sigma_values,
-            residual_cov,
-            mult,
-        ),
-        None => compute_r_matrix_with_correlations_cov(
-            &model.error_spec,
-            ipreds,
-            err_keys.as_ref(),
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            obs_rgroup,
-            sigma_values,
-            residual_cov,
-        ),
-    };
+    let mut r = r_matrix_maybe_scaled(
+        &model.error_spec,
+        ipreds,
+        err_keys.as_ref(),
+        subject,
+        sigma_values,
+        residual_cov,
+        ruv_mult,
+    );
     if ruv_scale != 1.0 {
         r *= ruv_scale;
     }
     let n = ipreds.len();
+    // A FREM pseudo-observation has its own variance, independent of the residuals.
+    for j in (0..n).filter(|&j| subject.fremtype.get(j).is_some_and(|&t| t > 0)) {
+        r[(j, j)] =
+            model.sim_residual_variance(subject, j, ipreds[j], sigma_values, &[], 1.0, None);
+    }
     // z ~ N(0, Iₙ); the correlated residual is a matrix square-root factor of R
     // times z (`Cov(F·z) = F·Fᵀ = R`).
     let z = DVector::from_iterator(n, (0..n).map(|_| rng.sample(normal)));

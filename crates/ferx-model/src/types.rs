@@ -7184,6 +7184,18 @@ impl CompiledModel {
     pub(crate) fn residual_cov_with<'a>(
         &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
     ) -> crate::stats::residual_error::ResidualCov<'a> {
+        // An SDE model's filter conditions each row on those before it, its `correlation` line
+        // included (`ekf_rows`): the rows it leaves to score are independent.
+        match self.is_sde() {
+            true => crate::stats::residual_error::ResidualCov { pairs, serial: None },
+            false => self.residual_draw_cov(pairs, theta),
+        }
+    }
+
+    /// The covariance of the residual errors themselves, which a simulation draws.
+    pub fn residual_draw_cov<'a>(
+        &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
+    ) -> crate::stats::residual_error::ResidualCov<'a> {
         let serial = self.residual_serial.as_ref().map(|s| {
             crate::stats::residual_error::SerialCov {
                 kind: s.kind,

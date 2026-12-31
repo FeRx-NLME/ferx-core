@@ -22,8 +22,8 @@ use super::*;
 use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::Tr;
 use crate::sens::focei_kernel::{
-    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, prior_parts, GradParts,
-    MarginalRows, NonGauss, RowParts,
+    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, GradParts, MarginalRows,
+    NonGauss, RowParts,
 };
 use coupled::{Coupled, CoupledBar};
 use kernel::Leaf;
@@ -439,12 +439,9 @@ pub(super) fn objective_run(
     let marginal = !at.interaction && at.ng.is_none() && ctx.densities.is_empty();
     // Without random effects there is no matrix step to take out. `coupled`'s closed form has no
     // row for an SDE's filter variance: such a coupled subject is recorded whole.
-    if whole || n == 0 || (ctx.sde && ctx.couples()) {
+    // The censored rows of a correlated residual are one term in all of them, recorded with it.
+    if whole || n == 0 || (ctx.sde && ctx.couples()) || (!marginal && ctx.joint()) {
         return recorded_whole(kind, model, subject, at, grad_l, inp, run);
-    }
-    // A non-Gaussian subject's rows are scored one by one only.
-    if ctx.dense() && at.ng.is_some() {
-        return None;
     }
     let mut g = vec![0.0; n_rows * n];
     for (j, row) in g.chunks_exact_mut(n.max(1)).enumerate() {
@@ -470,14 +467,21 @@ pub(super) fn objective_run(
         (f0, var)
     });
     let entries = if marginal { Vec::new() } else { base_entries(ctx, at.so, n, at.ng) };
-    let quant: Vec<usize> = (0..n_obs).filter(|&j| !ctx.marginal_censored(j)).collect();
     let rr = model.residual_error_eta;
     // The marginal keeps a coupling covariance also beside censored rows; `∇_η l` does not.
     let couples = if marginal { ctx.couples() } else { ctx.dense() };
+    if marginal && couples && (0..n_obs).any(|j| ctx.frem_row(j).is_some()) {
+        return None;
+    }
     let coupled = match couples {
-        true => Some(Coupled::new(ctx, at.pv, |j| !ctx.marginal_censored(j))?),
+        true => Some(Coupled::new(ctx, at.pv, |j| {
+            !ctx.marginal_censored(j) && ctx.frem_row(j).is_none()
+        })?),
         false => None,
     };
+    let quant: Vec<usize> = (0..n_obs)
+        .filter(|&j| !ctx.marginal_censored(j) && !(couples && ctx.frem_row(j).is_some()))
+        .collect();
     let rows_f = CoupledRows { live: !marginal, slopes: at.interaction };
     let rows_l = CoupledRows { live: at.fpop.is_none(), slopes: at.fpop.is_none() };
     let n_ruv = if at.interaction && rr.is_some() { 2 * n_obs } else { 0 };
@@ -527,7 +531,8 @@ pub(super) fn objective_run(
                 None
             }
             None if couples => {
-                let RowParts { f0, base, grad, .. } = prior_parts(ctx, &e, &p);
+                let RowParts { f0, base, grad, .. } =
+                    focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), at.interaction)?;
                 out.push(f0);
                 out.extend(rows_f.record(ctx, &quant, &f, &e, &p));
                 out.extend(listed(&base, &entries)?);
@@ -547,7 +552,12 @@ pub(super) fn objective_run(
             if rows_l != rows_f {
                 out.extend(rows_l.record(ctx, &quant, p0.as_ref().unwrap_or(&f), &e, &p));
             }
-            out.extend(conditional.unwrap_or_else(|| prior_parts(ctx, &e, &p).grad).q);
+            let own = match (&p0, conditional) {
+                (Some(fz), _) => frozen_grad_parts(ctx, &f, &e, &p, fz)?,
+                (None, Some(grad)) => grad,
+                (None, None) => focei_row_parts(ctx, &f, &e, &p, None, true)?.grad,
+            };
+            out.extend(own.q);
         } else if grad_l {
             let GradParts { s, q } = match (&p0, conditional) {
                 // FOCE's EBE is the frozen-variance objective's stationary point (#1722).

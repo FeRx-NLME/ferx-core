@@ -1701,6 +1701,32 @@ pub(crate) fn coupled_entries(
     Some(out)
 }
 
+/// The covariance of two rows' residuals under a `correlation` line, over a number type: what the
+/// filter of an SDE model conditions a later record's residual with. `loadings(j, f)` are row
+/// `j`'s σ loadings at the prediction `f`. `None` without a line or a subject's residual blocks.
+pub(crate) fn serial_covariance_g<'a, T: crate::sens::num::PkNum + 'a>(
+    model: &crate::types::CompiledModel, subject: &Subject, sigma: &'a [T], rho: T, scale: T,
+    loadings: impl Fn(usize, T) -> Vec<(usize, T)> + 'a,
+) -> Option<impl Fn(usize, T, usize, T) -> T + 'a> {
+    let n = subject.obs_times.len();
+    let pairs = serial_pairs_shape(
+        model.residual_serial.as_ref()?.kind,
+        &subject.obs_rgroup,
+        &subject.obs_times,
+        &subject.obs_raw_times,
+        n,
+    )?;
+    let shapes: std::collections::HashMap<(usize, usize), SerialShape> =
+        pairs.into_iter().map(|(j, k, shape)| ((j, k), shape)).collect();
+    Some(move |j: usize, fj: T, k: usize, fk: T| match shapes.get(&(j.min(k), j.max(k))) {
+        None => T::from_f64(0.0),
+        Some(shape) => {
+            let shared = same_slot_covariance(&loadings(j, fj), &loadings(k, fk), sigma);
+            shape.coefficient(rho) * shared * scale
+        }
+    })
+}
+
 /// Do observations `j` and `k` share at least one `block_sigma` cross
 /// correlation, judged purely from which sigma slots their loadings occupy?
 ///
@@ -1833,6 +1859,10 @@ pub fn residual_groups(model: &crate::types::CompiledModel, subject: &Subject) -
     let mut keys: Vec<Vec<u64>> = Vec::new();
     (0..subject.obs_times.len())
         .map(|j| {
+            // A FREM pseudo-observation is a covariate's value, with no residual of the model's.
+            if subject.fremtype.get(j).is_some_and(|&t| t > 0) {
+                return 0;
+            }
             let cov = subject.obs_cov(j);
             let key: Option<Vec<u64>> = match level {
                 Some((levels, l)) => crate::stats::nested_levels::label_path(levels, cov)
@@ -2287,6 +2317,11 @@ pub fn r_matrix_maybe_scaled(
     error_spec: &ErrorSpec, preds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, ruv_mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
+    if let Some(r) = on_pk_rows(preds, err_keys, subject, ruv_mult, |f, k, s, m| {
+        r_matrix_maybe_scaled(error_spec, f, k, s, sigma_values, cov, m)
+    }) {
+        return r;
+    }
     match ruv_mult {
         Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
             error_spec,
@@ -2314,6 +2349,38 @@ pub fn r_matrix_maybe_scaled(
             cov,
         ),
     }
+}
+
+/// `matrix` over the subject's rows without its FREM pseudo-observations, whose rows and columns
+/// are zero: the caller adds their own variance to the diagonal. `None` without any.
+fn on_pk_rows(
+    preds: &[f64], err_keys: &[usize], subject: &Subject, mult: Option<&[Vec<f64>]>,
+    matrix: impl FnOnce(&[f64], &[usize], &Subject, Option<&[Vec<f64>]>) -> DMatrix<f64>,
+) -> Option<DMatrix<f64>> {
+    let frem = |j: usize| subject.fremtype.get(j).is_some_and(|&t| t > 0);
+    let n = preds.len();
+    if !(0..n).any(frem) {
+        return None;
+    }
+    let rows: Vec<usize> = (0..n).filter(|&j| !frem(j)).collect();
+    fn of<T: Clone>(rows: &[usize], v: &[T]) -> Vec<T> {
+        rows.iter().filter_map(|&j| v.get(j).cloned()).collect()
+    }
+    let own = Subject {
+        obs_times: of(&rows, &subject.obs_times),
+        obs_raw_times: of(&rows, &subject.obs_raw_times),
+        occasions: of(&rows, &subject.occasions),
+        obs_l2: of(&rows, &subject.obs_l2),
+        obs_rgroup: of(&rows, &subject.obs_rgroup),
+        ..Default::default()
+    };
+    let mult = mult.map(|m| of(&rows, m));
+    let small = matrix(&of(&rows, preds), &of(&rows, err_keys), &own, mult.as_deref());
+    let mut out = DMatrix::zeros(n, n);
+    for (a, &j) in rows.iter().enumerate() {
+        rows.iter().enumerate().for_each(|(b, &k)| out[(j, k)] = small[(a, b)]);
+    }
+    Some(out)
 }
 
 /// `∂R/∂f_m` matrices of the dense residual covariance built by
@@ -2391,10 +2458,15 @@ pub fn compute_dr_df_matrices_cov(
 /// `U`, the `∂R/∂f_m` family in one matrix: `∂R/∂f_m = e_m·u_mᵀ + u_m·e_mᵀ`, `u_m` its row `m`.
 /// `f_m` moves only row and column `m` of `R`, so `U_mj = ∂R_mj/∂f_m`, half of it at `j = m`.
 /// NaN when the residual blocks of a `correlation` line are missing.
-pub(crate) fn row_slopes_cov(
+pub fn row_slopes_cov(
     error_spec: &ErrorSpec, ipreds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
+    if let Some(u) = on_pk_rows(ipreds, err_keys, subject, mult, |f, k, s, m| {
+        row_slopes_cov(error_spec, f, k, s, sigma_values, cov, m)
+    }) {
+        return u;
+    }
     let n = ipreds.len();
     let mut u = DMatrix::<f64>::zeros(n, n);
     let ok = visit_dr_df_cov(
