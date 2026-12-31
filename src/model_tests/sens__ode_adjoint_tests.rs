@@ -11860,6 +11860,43 @@ fn sde_coupled_fixtures() -> [(&'static str, (CompiledModel, Subject)); 3] {
     ]
 }
 
+/// Which σ an SDE row of each endpoint takes: the two-endpoint fixture's objective against the
+/// block likelihood written out at the filter's `(f, p)` (σ_prop 0.1, σ_add 0.2, covariance
+/// 0.004).
+#[test]
+fn sde_per_cmt_rows_take_their_endpoints_sigma() {
+    let [_, _, (_, (model, s))] = sde_coupled_fixtures();
+    let p = &model.default_params;
+    let eta = [0.08, -0.06, 0.1];
+    let (f, pv) = crate::stats::likelihood::ekf_rows(
+        &model,
+        &s,
+        &p.theta,
+        &eta,
+        &p.sigma.values,
+        &p.residual_correlations,
+        None,
+    );
+    let e = nalgebra::DVector::from_column_slice(&eta);
+    let mut want = e.dot(&(&p.omega.inv * &e)) + p.omega.log_det;
+    for j in (0..s.observations.len()).step_by(2) {
+        let (a, b, c) = (0.01 * f[j] * f[j] + pv[j], 0.04 + pv[j + 1], 0.004 * f[j]);
+        let (r, q) = (s.observations[j] - f[j], s.observations[j + 1] - f[j + 1]);
+        let det = a * b - c * c;
+        want += (b * r * r - 2.0 * c * r * q + a * q * q) / det + det.ln();
+    }
+    let got = crate::stats::likelihood::individual_nll(
+        &model,
+        &s,
+        &p.theta,
+        &eta,
+        &p.omega,
+        &p.sigma.values,
+    );
+    eprintln!("sde per-CMT: {got} vs {}", 0.5 * want);
+    assert!((got - 0.5 * want).abs() < 1e-10 * want.abs(), "{got} vs {}", 0.5 * want);
+}
+
 /// The coupled fixtures' outer gradient at a `ρ` other than the declared one (the filter reads
 /// the live value), in the default tier: against the reconverged difference of production.
 #[test]
