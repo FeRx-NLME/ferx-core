@@ -147,11 +147,11 @@ differ by less than the run-to-run spread.
 - **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
 - **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a rejected trajectory whose acceptance was below 1/6 is tried again with a fifth of the step and five times the steps, each halved further, to a sixteenth at most, until the energy stays within ln 6 along the way.
 - **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
-- **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change.
+- **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change. This holds under every residual model. `mstep_damping` caps the step, and `mstep_solver = score_sa` moves only σ and the θ the step has no curvature for.
 
 Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
 
-**Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. Where its chain has no gradient, a subject takes the walk for that iteration. With a correlated (`block_sigma`) or log-transformed residual a θ without a random effect keeps the plain M-step, and the fit says so. `mstep_solver = score_sa` moves the same θ alone and is refused together with `hmc`. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
+**Scope.** A subject without observations takes part with its prior. The random walk serves a subject the AD engine has no gradient or curvature for, or whose mode is not found in the burn-in: FREM rows in a model with occasion effects, and a point where the model has no finite value. The fit names their number; `saem_n_subjects_hmc` counts the others. Where its chain has no gradient, a subject takes the walk for that iteration. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
 **Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
 
@@ -1116,8 +1116,8 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
 with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below.
-Under [`saem_kernel = hmc`](#saem-hmc) neither the option nor that default
-reaches θ, only σ: a θ without an ETA moves together with the ETAs there.
+Under [`saem_kernel = hmc`](#saem-hmc) both cap the joint step of a θ without an
+ETA and the ETAs too.
 
 ```
 [fit_options]

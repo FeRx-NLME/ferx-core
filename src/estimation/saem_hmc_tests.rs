@@ -1107,25 +1107,28 @@ fn a_frem_fit_keeps_its_pk_variability() {
     }
 }
 
-/// `mstep_damping` does not reach the joint step of θ and η, and a fit that sets it says so.
+/// `mstep_damping` caps the joint step of θ and η in exploration as it caps the numerical M-step:
+/// held near zero, the exponent stays at its start.
 #[test]
-fn damping_that_does_not_reach_theta_is_named() {
+fn damping_reaches_the_joint_step() {
     let (model, population) = crate::estimation::saem_shift::tests::exponent_fixture();
-    for damping in [Some(0.03), None] {
+    let exponent = |damping| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
             saem_kernel: SaemKernel::Hmc,
             saem_mstep_damping: damping,
-            saem_n_exploration: 5,
-            saem_n_convergence: 2,
+            saem_n_exploration: 20,
+            saem_n_convergence: 0,
             run_covariance_step: false,
             verbose: false,
             ..FitOptions::default()
         };
         let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
-        let named = warns(&fit, "`mstep_damping` damps only sigma");
-        assert_eq!(named, damping.is_some(), "{:?}", fit.warnings);
-    }
+        fit.theta[2]
+    };
+    let (held, free) = (exponent(Some(1e-6)), exponent(None));
+    assert!((held - 0.4).abs() < 0.01, "held: BWT {held}");
+    assert!((free - 0.75).abs() < 0.05, "free: BWT {free}");
 }
 
 /// A θ without a random effect, through a fit: with the plain M-step it has hardly left its start
@@ -1368,26 +1371,28 @@ fn the_joint_step_averages() {
     assert!(sd < 0.01, "sd over seeds {sd}: {estimates:?}");
 }
 
-/// The averaged score moves the same θ alone, so the two are refused together, by the check too.
+/// `mstep_solver = score_sa` beside the joint step: the step owns the θ it has a gain for, the
+/// averaged score moves σ. The exponent reaches the value the data were made with.
 #[test]
-fn hmc_refuses_the_averaged_score() {
-    let model = parse_model_string(MODEL).expect("parses");
-    let options = FitOptions {
-        method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
-        saem_mstep_solver: SaemMstepSolver::ScoreSa,
-        ..FitOptions::default()
-    };
-    let population = Population {
-        subjects: vec![subject(); 4],
-        covariate_names: vec![],
-        dv_column: "DV".into(),
-        input_columns: vec![],
-        exclusions: None,
-        warnings: vec![],
-    };
-    let e = crate::fit(&model, &population, &model.default_params, &options).unwrap_err();
-    assert!(e.to_string().contains("mstep_solver = score_sa"), "{e}");
+fn the_averaged_score_moves_what_the_joint_step_does_not_own() {
+    let (model, population) = crate::estimation::saem_shift::tests::exponent_fixture();
+    for mu_referencing in [true, false] {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: SaemKernel::Hmc,
+            saem_mstep_solver: SaemMstepSolver::ScoreSa,
+            mu_referencing,
+            saem_n_exploration: 30,
+            saem_n_convergence: 30,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        assert!((fit.theta[2] - 0.75).abs() < 0.05, "BWT {}", fit.theta[2]);
+        // Noise-free data: σ falls from its start.
+        assert!(fit.sigma[0] < 0.02, "sigma {}", fit.sigma[0]);
+    }
 }
 
 /// A subject the engine has no curvature for keeps the random walk, and the fit says so: here
