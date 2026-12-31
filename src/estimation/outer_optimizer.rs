@@ -2121,7 +2121,11 @@ pub(crate) fn adopt_polished_modes(
         return;
     }
     let unpacked = unpack_params(x, init_params);
-    let (theta, sigma) = (&unpacked.theta, &unpacked.sigma.values);
+    let theta = &unpacked.theta;
+    let sigma = crate::sens::ode_provider::adjoint::filter_sigma(
+        &unpacked.sigma.values,
+        &unpacked.residual_correlations,
+    );
     let n_eta = model.n_eta;
     for (i, stacked) in polished.iter().enumerate() {
         let Some(stacked) = stacked else { continue };
@@ -2133,7 +2137,7 @@ pub(crate) fn adopt_polished_modes(
             model,
             &population.subjects[i],
             theta,
-            sigma,
+            &sigma,
             stacked,
         ) else {
             continue;
@@ -10964,7 +10968,10 @@ pub(crate) fn is_structural_decline(
         model,
         subject,
         &init_params.theta,
-        &init_params.sigma.values,
+        &crate::sens::ode_provider::adjoint::filter_sigma(
+            &init_params.sigma.values,
+            &init_params.residual_correlations,
+        ),
         eta_hat,
     )
     .is_none()

@@ -213,7 +213,10 @@ pub(crate) fn iov_inner_subject_route(
         model,
         subject,
         theta,
-        &model.default_params.sigma.values,
+        &crate::sens::ode_provider::adjoint::filter_sigma(
+            &model.default_params.sigma.values,
+            &model.default_params.residual_correlations,
+        ),
         &stacked,
     )
 }
@@ -369,10 +372,7 @@ pub(crate) fn fd_fallback_warning_skipping(
             ));
         }
         if n_shape > 0 {
-            reasons.push(format!(
-                "{n_shape} have a shape no analytic recorder serves, e.g. an SDE or a \
-                 per-CMT `obs_scale`"
-            ));
+            reasons.push(format!("{n_shape} have a shape no analytic recorder serves"));
         }
         let reason_text = reasons.join("; ");
         Some(format!(
@@ -434,8 +434,11 @@ fn subject_inner_runs_fd(
         return false;
     }
     // A scope probe: an SDE recording reads σ, whose value does not change what records.
-    let sigma = &model.default_params.sigma.values;
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, sigma, eta).is_none()
+    let p = &model.default_params;
+    let sigma =
+        crate::sens::ode_provider::adjoint::filter_sigma(&p.sigma.values, &p.residual_correlations);
+    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, &sigma, eta)
+        .is_none()
 }
 
 fn iov_fd_fallback_warning(
@@ -729,7 +732,11 @@ fn analytic_inner_seed_hessian(
         let hint = std::mem::take(obs_grad_recycle);
         let _ = (schedule, hint);
         // An SDE subject's EKF variance rows follow its predictions.
-        let sigma = model.is_sde().then_some(params.sigma.values.as_slice());
+        let filter = crate::sens::ode_provider::adjoint::filter_sigma(
+            &params.sigma.values,
+            &params.residual_correlations,
+        );
+        let sigma: Option<&[f64]> = model.is_sde().then_some(&filter);
         if let Some(rows) = crate::sens::ode_provider::adjoint::exact_obs_grads_in(
             model,
             subject,
@@ -863,7 +870,16 @@ pub(crate) fn analytic_terminal_work(
     // `∂f/∂η` and the exact Hessian from one tape-free recording each.
     use crate::sens::ode_provider::adjoint::{exact_eta_jacobian, exact_inner_hessian};
     let (mut jac, h) = (
-        exact_eta_jacobian(model, subject, &params.theta, &params.sigma.values, eta)?,
+        exact_eta_jacobian(
+            model,
+            subject,
+            &params.theta,
+            &crate::sens::ode_provider::adjoint::filter_sigma(
+                &params.sigma.values,
+                &params.residual_correlations,
+            ),
+            eta,
+        )?,
         exact_inner_hessian(model, subject, params, eta)?,
     );
     if jac.nrows() != subject.obs_times.len() {
@@ -4117,7 +4133,10 @@ fn ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
-                &params.sigma.values,
+                &crate::sens::ode_provider::adjoint::filter_sigma(
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                ),
                 eta,
             )
             .filter(|rows| rows.len() == subject.obs_times.len())
@@ -4144,7 +4163,10 @@ fn ebe_h_matrix(
                     model,
                     subject,
                     &params.theta,
-                    &params.sigma.values,
+                    &crate::sens::ode_provider::adjoint::filter_sigma(
+                        &params.sigma.values,
+                        &params.residual_correlations,
+                    ),
                     eta,
                 )
             })
@@ -5197,7 +5219,10 @@ fn iov_ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
-                &params.sigma.values,
+                &crate::sens::ode_provider::adjoint::filter_sigma(
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                ),
                 &stacked_hat,
             )
         })
@@ -5935,8 +5960,17 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // iterations), handed back below on every exit.
     let _ = cached_schedule;
     let recycle = obs_grad_recycle;
-    let mut solve =
-        Solve::open(model, subject, None, theta, sigma, eta, extras.as_deref_mut(), recycle)?;
+    let mut solve = Solve::open(
+        model,
+        subject,
+        None,
+        theta,
+        sigma,
+        eta,
+        residual_cov.pairs,
+        extras.as_deref_mut(),
+        recycle,
+    )?;
     // CTMM (#759): exact, via `∂Q/∂(θ,η)` over `Dual2` chained through the Van Loan Fréchet
     // derivative of `expm`. The objective's `2×` on the data term and the outer `½` cancel,
     // so this enters at 1× — the same scale `ctmm_subject_eta_grad` returns.
@@ -6254,7 +6288,7 @@ impl Solve {
     fn open(
         model: &CompiledModel, subject: &Subject,
         layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], sigma: &[f64],
-        eta: &[f64], extras: Option<&mut PassExtras>,
+        eta: &[f64], pairs: &[crate::types::ResidualCorrelation], extras: Option<&mut PassExtras>,
         recycle: &mut Vec<crate::sens::provider::ObsGrad>,
     ) -> Option<Self> {
         use crate::sens::ode_provider::adjoint as adj;
@@ -6276,7 +6310,8 @@ impl Solve {
             Keep::Nothing => std::mem::take(recycle),
             _ => SPARE_ROWS.with(|s| s.borrow_mut().pop()).unwrap_or_default(),
         };
-        let sde = model.is_sde().then_some(sigma);
+        let filter = crate::sens::ode_provider::adjoint::filter_sigma(sigma, pairs);
+        let sde: Option<&[f64]> = model.is_sde().then_some(&filter);
         let mut tape = None;
         let served = if subject.obs_times.is_empty() {
             rows.clear();
@@ -6637,6 +6672,8 @@ pub(crate) fn analytic_eta_nll_value_gradient_iov_frozen(
         theta,
         sigma,
         stacked_true,
+        // An SDE model has no IOV.
+        &[],
         extras.as_deref_mut(),
         obs_grad_recycle,
     )?;

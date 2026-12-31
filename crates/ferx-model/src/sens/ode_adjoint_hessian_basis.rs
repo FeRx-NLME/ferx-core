@@ -591,10 +591,13 @@ impl CovPlan<'_> {
                 } else if i < n_th + self.nz {
                     f64::from(u8::from(dirs.get(a).and_then(|d| d.z) == Some(i - n_th)))
                 } else {
-                    let k = i - n_th - self.nz;
-                    let s0 = packed_segments(self.template).sigma_start();
-                    if dirs.get(a).and_then(|d| d.x) == Some(s0 + k) {
-                        self.sc.params.sigma.values[k]
+                    let (x, d1, _) = super::filter_sigma_chain(
+                        self.template,
+                        &self.sc.params,
+                        i - n_th - self.nz,
+                    );
+                    if dirs.get(a).and_then(|d| d.x) == Some(x) {
+                        d1
                     } else {
                         0.0
                     }
@@ -611,8 +614,9 @@ impl CovPlan<'_> {
         } else if i < n_th + self.nz {
             m.z[i - n_th]
         } else {
-            let s0 = packed_segments(self.template).sigma_start();
-            m.x.get(s0 + i - n_th - self.nz).copied().unwrap_or(false)
+            let k = i - n_th - self.nz;
+            let (x, ..) = super::filter_sigma_chain(self.template, &self.sc.params, k);
+            m.x.get(x).copied().unwrap_or(false)
         }
     }
 
@@ -823,7 +827,7 @@ impl CovPlan<'_> {
         let eta = &self.sc.eta[..pn];
         let mut params = self.pred_values();
         if key == PlanKey::Var {
-            params.extend_from_slice(&self.sc.params.sigma.values);
+            params.extend_from_slice(&self.filter_sigma());
         }
         let mut pin = vec![0.0; np * l];
         for i in 0..np.min(params.len()) {
@@ -1171,8 +1175,6 @@ impl CovPlan<'_> {
             curv + gnv + corr
         };
         let n_th = self.th.len();
-        let s0 = packed_segments(self.template).sigma_start();
-        let sigma = self.sc.params.sigma.values.as_slice();
         for (a, row) in rows.iter_mut().enumerate().take(kt) {
             for i in 0..b.n_par {
                 let (pv, pa) = (ba.g[b.n_eta + i], tan(a, Input::Param(i)));
@@ -1185,9 +1187,10 @@ impl CovPlan<'_> {
                     row[self.nx + (i - n_th)] += pa;
                 } else {
                     let k = i - n_th - self.nz;
-                    row[s0 + k] += pa * sigma[k];
-                    if r.dir_x[a] == Some(s0 + k) {
-                        row[s0 + k] += pv * sigma[k];
+                    let (x, d1, d2) = super::filter_sigma_chain(self.template, &self.sc.params, k);
+                    row[x] += pa * d1;
+                    if r.dir_x[a] == Some(x) {
+                        row[x] += pv * d2;
                     }
                 }
             }
