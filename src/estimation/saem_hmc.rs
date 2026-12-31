@@ -49,7 +49,7 @@ use crate::pk::EventPkParams;
 use crate::stats::eta_density::{self, EtaDensity};
 use crate::stats::likelihood::{
     individual_nll_into_with_schedule_cov, individual_nll_iov_with_scratch_and_schedule,
-    obs_nll_subject_from_preds,
+    obs_nll_subject_from_preds, SUBJECT_SENTINEL_NLL,
 };
 use crate::stats::stacked_layout::StackedLayout;
 use crate::types::{CompiledModel, FitOptions, ModelParameters, OmegaMatrix, Subject};
@@ -87,14 +87,16 @@ impl Posterior {
             return None;
         }
         let curvature = |z: &[f64]| Self::curvature(model, subject, params, z);
+        let target = Target::at(model, subject, params, schedule, false);
+        let inside = |z: &[f64]| target.prior(z).0.is_finite();
         let followed = warm.and_then(|warm| {
-            let target = Target::at(model, subject, params, schedule, false);
             let gradient = |z: &[f64]| target.nll_gradient(z, None).map(|v| v.gradient);
             let prior = prior_precision(model, params, subject, warm.len());
             gn_map_refine(&gradient, &curvature, warm, &prior, IMH_GN_MAX_STEPS)
         });
         let (mode, h) = match followed {
-            Some((mode, h, true)) => (mode, h),
+            // Gauss–Newton can step over the edge of a density's support and settle there.
+            Some((mode, h, true)) if inside(&mode) => (mode, h),
             _ => {
                 let (iterations, tol) = (options.inner_maxiter, options.inner_tol);
                 #[rustfmt::skip]
@@ -113,7 +115,7 @@ impl Posterior {
                 let kappas = ebe.kappas.iter().flat_map(|k| k.iter());
                 let mode: Vec<f64> = ebe.eta.iter().chain(kappas).copied().collect();
                 let mode = levels::compact(model, subject, mode);
-                if ebe.hard_reject || !mode.iter().all(|v| v.is_finite()) {
+                if ebe.hard_reject || !inside(&mode) {
                     return None;
                 }
                 let h = curvature(&mode)?;
@@ -151,6 +153,26 @@ impl Posterior {
     pub(crate) fn log_det(&self) -> f64 {
         self.l.diagonal().iter().map(|d| d.pln()).sum()
     }
+}
+
+/// Whether a chain can be at a point of this value: not where the density is zero, or the model
+/// has none, which some routes score with a large number.
+pub(crate) fn possible(nll: f64) -> bool {
+    nll < SUBJECT_SENTINEL_NLL
+}
+
+/// Where a chain starts again that parameters have moved out of its support, with its value: the
+/// mode, sought anew where they have moved past that too.
+pub(crate) fn restart(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, at: &mut Option<Posterior>,
+    schedule: Option<&EventSchedule>, options: &FitOptions,
+) -> Option<(Vec<f64>, f64)> {
+    let nll = |p: &Posterior| Target::at(model, subject, params, schedule, false).nll(&p.mode);
+    if !possible(nll(at.as_ref()?)) {
+        *at = Posterior::at(model, subject, params, None, schedule, options);
+    }
+    let p = at.as_ref()?;
+    Some((p.mode.clone(), nll(p))).filter(|v| possible(v.1))
 }
 
 /// The precision of the prior of the chain's `z`, `n` long.

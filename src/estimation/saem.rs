@@ -27,7 +27,7 @@ use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_hmc::{
-    likeliest_class, transition, Chain, Chains, Posterior, Renewal, Target,
+    likeliest_class, possible, restart, transition, Chain, Chains, Posterior, Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_shift::ShiftStep;
@@ -4513,7 +4513,12 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 /// that condition so the banner reflects what will actually run.
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
-    if options.saem_kernel == crate::types::SaemKernel::Hmc {
+    if let Some((kind, eta)) = hmc_edge(model, options) {
+        format!(
+            "Metropolis-Hastings random walk (saem_kernel = hmc: {eta} has density {})",
+            kind.name()
+        )
+    } else if options.saem_kernel == crate::types::SaemKernel::Hmc {
         "Hamiltonian Monte Carlo at each subject's posterior scale".to_string()
     } else if saem_uses_hmc(model, options) {
         format!("HMC ({n_leapfrog} leapfrog steps, Dual2 analytic gradients)")
@@ -4552,6 +4557,16 @@ pub(crate) fn saem_sampler_summary_for(
     }
 }
 
+/// The random effect that keeps `saem_kernel = hmc` from a model, with its density: one that ends
+/// where it is positive. The curvature that scales a trajectory says nothing of an edge, so a chain
+/// pressed against one hardly moves, and the step that moves θ with every η leaves the edge out.
+fn hmc_edge(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<(crate::stats::eta_density::DensityKind, String)> {
+    (options.saem_kernel == crate::types::SaemKernel::Hmc)
+        .then(|| crate::stats::eta_density::edge_kind(model))?
+}
+
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -4577,6 +4592,8 @@ struct Hmc {
     unscored: usize,
     /// Each chain's moves in the averaging phase, by this kernel or the random walk.
     moves: Vec<usize>,
+    /// How often in that phase a chain was put back at its mode from outside its support.
+    restarts: usize,
 }
 
 /// What says that it left the predictions as they are.
@@ -5106,8 +5123,16 @@ pub fn run_saem(
         }
     };
 
-    let mut hmc =
-        Hmc { on: options.saem_kernel == crate::types::SaemKernel::Hmc, ..Default::default() };
+    let edge = hmc_edge(model, options);
+    if let Some((kind, eta)) = &edge {
+        warnings.push(format!(
+            "SAEM: {eta} has density {}, which ends where it is positive. saem_kernel = hmc hardly \
+             moves at such an edge; the random walk sampled all effects instead",
+            kind.name()
+        ));
+    }
+    let asked = options.saem_kernel == crate::types::SaemKernel::Hmc;
+    let mut hmc = Hmc { on: asked && edge.is_none(), ..Default::default() };
     if n_leapfrog > 0 && !using_hmc && !hmc.on {
         // Keep the substring "HMC is unavailable" in both arms — `classify_warning`
         // keys on it to tag this as an Info/gradient_fallback warning.
@@ -6109,17 +6134,17 @@ pub fn run_saem(
 
         // ---- `saem_kernel = hmc`: the posteriors its transitions are scaled by ----
         let due = hmc.on.then(|| hmc.renewal.due(k, gamma.min(SIGMA_SA_MAX_STEP), omega_burnin));
+        let by_class = |base: &ModelParameters| -> Vec<ModelParameters> {
+            let of = |(omega, sigma): (&OmegaMatrix, &Vec<f64>)| {
+                let mut p = ModelParameters { omega: omega.clone(), ..base.clone() };
+                p.sigma.values.clone_from(sigma);
+                p
+            };
+            class_omegas.iter().zip(&class_sigmas).map(of).collect()
+        };
         if let Some(chains) = due.flatten() {
             let base = saem_state_to_params(&state, init_params, n_kappa);
-            let by_class: Vec<ModelParameters> = class_omegas
-                .iter()
-                .zip(&class_sigmas)
-                .map(|(omega, sigma)| {
-                    let mut p = ModelParameters { omega: omega.clone(), ..base.clone() };
-                    p.sigma.values.clone_from(sigma);
-                    p
-                })
-                .collect();
+            let by_class = by_class(&base);
             let n_classes = by_class.len().max(1);
             let at = crate::par::map(n_classes * n_subjects, |c| {
                 let (class, i) = (c / n_subjects, c % n_subjects);
@@ -6176,6 +6201,27 @@ pub fn run_saem(
                 hmc.moves = vec![0; n_subjects];
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+        }
+
+        // No transition starts where the density is zero.
+        for i in 0..n_subjects {
+            if !hmc.on || possible(state.nll_cache[i]) {
+                continue;
+            }
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let class = saem_mix.as_ref().map(|m| m.classes[i]);
+            let _class =
+                class.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
+            let params = class.map_or_else(|| base.clone(), |c| by_class(&base)[c].clone());
+            let at = &mut hmc.at[class.unwrap_or(0) * n_subjects + i];
+            let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+            let Some((z, nll)) = restart(model, subject, &params, at, schedule, options) else {
+                continue;
+            };
+            levels::set_state(model, subject, &z, &mut state.etas[i], &mut state.kappas[i]);
+            state.nll_cache[i] = nll;
+            hmc.kept[i] = Default::default();
+            hmc.restarts += usize::from(k > k1);
         }
 
         // ---- Step 1: MH simulation (parallelized) ----
@@ -8371,6 +8417,13 @@ pub fn run_saem(
             warnings.push(format!(
                 "SAEM: {without} of {n_subjects} subjects have no gradient or curvature from the \
                  AD engine and were sampled by the random walk instead of saem_kernel = hmc"
+            ));
+        }
+        if hmc.restarts > 0 {
+            warnings.push(format!(
+                "SAEM: {} times in the averaging phase a chain was outside the support of its \
+                 random effects after a step of the parameters and was put back at its mode",
+                hmc.restarts
             ));
         }
         let still = count(&|i| k2 > 0 && hmc_subjects[i] && hmc.moves.get(i) == Some(&0));

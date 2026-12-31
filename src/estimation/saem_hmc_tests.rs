@@ -2,10 +2,11 @@
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
 use super::{
-    likeliest_class, second_try, tolerance, transition, tried_again, Chain, Chains, Point,
-    Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
+    likeliest_class, possible, restart, second_try, tolerance, transition, tried_again, Chain,
+    Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
 use crate::estimation::inner_optimizer::find_ebe;
+use crate::estimation::saem::{mh_steps, MhScratch};
 use crate::parser::model_parser::parse_model_string;
 use crate::types::*;
 use ferx_model::dist::StandardNormal;
@@ -348,6 +349,109 @@ fn an_unsettled_step_is_not_a_mode() {
         for (got, want) in at(Some(&warm)).iter().zip(&mode) {
             assert!((got - want).abs() < 1e-2, "from {warm:?}: {got}, the mode {want}");
         }
+    }
+}
+
+/// Gauss-Newton can step over the edge of a density that vanishes there and settle outside, on the
+/// data's own optimum. That is not taken for the mode.
+#[test]
+fn a_mode_is_inside_the_support_of_a_density() {
+    for kind in ["symtriangular", "epanechnikov", "semicircle"] {
+        let text = MODEL.replace("ETA_CL ~ 0.09", &format!("ETA_CL ~ 0.09 density {kind}"));
+        let model = parse_model_string(&text).expect(kind);
+        let (mut s, p) = (subject(), &model.default_params);
+        for cl in [5.0, 7.0, 9.0] {
+            s.observations = s.obs_times.iter().map(|t| 5.0 * (-cl / 20.0 * t).exp()).collect();
+            let target = target(&model, &s, p);
+            let at = |warm: Option<&[f64]>| {
+                Posterior::at(&model, &s, p, warm, None, &FitOptions::default()).expect(kind).mode
+            };
+            // From all over the support, as where the mode was before the parameters moved.
+            for i in 0..60 {
+                let warm = [-0.55 + 0.1 * (i % 12) as f64, -0.6 + 0.3 * (i / 12) as f64];
+                let mode = at(Some(&warm));
+                assert!(possible(target.nll(&mode)), "{kind}, {cl}, from {warm:?}: {mode:?}");
+            }
+        }
+    }
+}
+
+/// A chain that is outside the support, here with its mode, is put back in one go and then samples
+/// the posterior: the moments of two effects, by quadrature, with `hmc` and, for a density that
+/// ends where it is positive, with the random walk.
+#[test]
+fn a_chain_outside_the_support_comes_back() {
+    for (kind, reach) in [("semicircle", 4.0), ("uniform", 3.0)] {
+        let text = MODEL.replace("ETA_CL ~ 0.09", &format!("ETA_CL ~ 0.09 density {kind}"));
+        let model = parse_model_string(&text).expect(kind);
+        let (mut s, p) = (subject(), &model.default_params);
+        // The data's optimum is at the edge.
+        s.observations = s.obs_times.iter().map(|t| 5.0 * (-0.27 * t).exp()).collect();
+        let target = target(&model, &s, p);
+        let edge = (reach * 0.09f64).sqrt();
+        let (mut mass, mut mean) = (0.0, vec![0.0; 2]);
+        let mut second = DMatrix::<f64>::zeros(2, 2);
+        let (n, lowest) = (400, target.nll(&[0.8 * edge, 0.0]));
+        for i in 0..n * n {
+            let unit = |i: usize| -1.0 + 2.0 * (i as f64 + 0.5) / n as f64;
+            let z = [edge * unit(i % n), 1.5 * unit(i / n)];
+            let w = (lowest - target.nll(&z)).exp();
+            mass += w;
+            for a in 0..2 {
+                mean[a] += w * z[a];
+                (0..2).for_each(|b| second[(a, b)] += w * z[a] * z[b]);
+            }
+        }
+        mean.iter_mut().for_each(|m| *m /= mass);
+        let cov = DMatrix::from_fn(2, 2, |a, b| second[(a, b)] / mass - mean[a] * mean[b]);
+
+        let far = vec![edge + 0.2, 0.0];
+        assert!(!possible(target.nll(&far)), "{kind}: premise");
+        let mut rng = StdRng::seed_from_u64(3784);
+        let mut at = Some(Posterior { mode: far, l: DMatrix::identity(2, 2), laplace: true });
+        let options = FitOptions::default();
+        let (mut z, mut nll) = restart(&model, &s, p, &mut at, None, &options).expect("a mode");
+        assert!(possible(nll) && z[0].abs() <= edge, "{kind}: put at {z:?}");
+        let draws: Vec<Vec<f64>> = if kind == "semicircle" {
+            let l = at.expect("a posterior").l;
+            let mut chain = Chain { nll, z, at: None };
+            let mut next = || {
+                transition(&mut chain, &l, &target, &mut rng);
+                chain.z.clone()
+            };
+            (0..160_000).map(|_| next()).collect()
+        } else {
+            let mut scratch = MhScratch::default();
+            scratch.begin_subject(&model, &s, &p.theta, 2);
+            let mut next = || {
+                nll = mh_steps(
+                    &mut z,
+                    nll,
+                    &s,
+                    &model,
+                    &p.theta,
+                    &p.omega,
+                    &p.sigma.values,
+                    0.5,
+                    None,
+                    &mut rng,
+                    8,
+                    &mut scratch,
+                    None,
+                    None,
+                )
+                .1;
+                z.clone()
+            };
+            (0..160_000).map(|_| next()).collect()
+        };
+        for part in draws.chunks(40_000) {
+            let n = part.len() as f64;
+            let m = part.iter().map(|z| z[0]).sum::<f64>() / n;
+            let v = part.iter().map(|z| (z[0] - m).powi(2)).sum::<f64>() / n;
+            println!("BACK {kind}: mean {m:.4} of {:.4}, variance {:.3}", mean[0], v / cov[(0, 0)]);
+        }
+        assert_moments(kind, &draws, &mean, &cov);
     }
 }
 
@@ -1819,5 +1923,60 @@ fn saem_readouts_integrate_the_nested_groups() {
         let want = exact_at(&model, &pop, &got);
         println!("{ofv:?}: {} against {want}, se {:?}", got.ofv, readout.mc_standard_error);
         assert!((got.ofv - want).abs() < tol, "{ofv:?}: {} against {want}", got.ofv);
+    }
+}
+
+/// A chain hardly moves at the edge of a density that ends where it is positive: the random walk
+/// serves the whole model, as `saem_kernel = rw` does, and the fit names the effect. A kink, or a
+/// density that vanishes at its edge, stays with `hmc`.
+#[test]
+fn a_density_with_an_edge_takes_the_random_walk() {
+    let of = |kind: &str| MODEL.replace("ETA_CL ~ 0.09", &format!("ETA_CL ~ 0.09 density {kind}"));
+    let block =
+        "block_omega (ETA_CL, ETA_V) = [0.09, 0.02, 0.05] density copula(ETA_CL = uniform, \
+                 ETA_V = logistic)";
+    let copula = MODEL.replace("omega ETA_CL ~ 0.09", block).replace("  omega ETA_V ~ 0.05\n", "");
+    let kappa = IOV_MODEL.replace("KAPPA_CL ~ 0.04", "KAPPA_CL ~ 0.04 density uniform");
+    for (label, text, walks) in [
+        ("uniform", of("uniform"), Some("ETA_CL")),
+        ("laplace", of("laplace"), None),
+        ("copula", copula, Some("ETA_CL")),
+        ("occasions", kappa, Some("KAPPA_CL")),
+        ("epanechnikov", of("epanechnikov"), None),
+    ] {
+        let model = parse_model_string(&text).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let subjects = || -> Vec<Subject> {
+            let one = |i: usize| {
+                let mut s = if model.n_kappa > 0 { iov_subject() } else { subject() };
+                s.id = format!("{i}");
+                s.observations.iter_mut().for_each(|y| *y *= 0.8 + 0.1 * i as f64);
+                s
+            };
+            (0..5).map(one).collect()
+        };
+        let fit = |kernel| {
+            let population = Population {
+                subjects: subjects(),
+                covariate_names: vec![],
+                dv_column: "DV".into(),
+                input_columns: vec![],
+                exclusions: None,
+                warnings: vec![],
+            };
+            let options = FitOptions {
+                method: EstimationMethod::Saem,
+                saem_kernel: kernel,
+                run_covariance_step: false,
+                verbose: false,
+                ..FitOptions::default()
+            };
+            crate::fit(&model, &population, &model.default_params, &options).expect(label)
+        };
+        let hmc = fit(SaemKernel::Hmc);
+        let named = |eta: &str| format!("SAEM: {eta} has density");
+        assert_eq!(walks.is_some_and(|eta| warns(&hmc, &named(eta))), walks.is_some(), "{label}");
+        let same = hmc.theta == fit(SaemKernel::RandomWalk).theta;
+        assert_eq!(same, walks.is_some(), "{label}");
+        assert_eq!(hmc.saem_n_subjects_hmc, walks.map_or(Some(5), |_| None), "{label}");
     }
 }

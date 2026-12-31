@@ -323,11 +323,13 @@ impl DensityKind {
     /// IMP, SAEM (under its own objectives), Bayes and VI (unless `vi_final_ofv =
     /// laplace`) score it exactly.
     pub(crate) fn has_kink_or_edge(self) -> bool {
+        self.has_edge() || matches!(self, DensityKind::Laplace | DensityKind::SymTriangular)
+    }
+
+    /// Whether its support ends where its density is still positive.
+    pub(crate) fn has_edge(self) -> bool {
         use DensityKind::*;
-        matches!(
-            self,
-            Laplace | SymTriangular | Uniform | Arcsine | LogUniform | Pareto | GeneralizedPareto
-        )
+        matches!(self, Uniform | Arcsine | LogUniform | Pareto | GeneralizedPareto)
     }
 
     /// Whether a block of several ETAs can follow it: the multivariate t, the
@@ -1666,6 +1668,18 @@ pub fn kink_kind(
         }
     }
     None
+}
+
+/// The first kind whose support ends where its density is positive (`DensityKind::has_edge`), BSV
+/// and κ, copula margins included, with the name of the random effect that follows it.
+pub fn edge_kind(model: &crate::types::CompiledModel) -> Option<(DensityKind, String)> {
+    let bsv = model.eta_densities.iter().map(|d| (d, &model.eta_names));
+    let iov = model.kappa_densities.iter().map(|d| (d, &model.kappa_names));
+    bsv.chain(iov).find_map(|(d, names)| {
+        let kinds = if d.margins.is_empty() { vec![d.kind] } else { d.margins.clone() };
+        let i = kinds.iter().position(|k| k.has_edge())?;
+        Some((kinds[i], names[d.etas[i]].clone()))
+    })
 }
 
 /// Which summary of its individual parameter each typical-value θ is (#2669), from the
