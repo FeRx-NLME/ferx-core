@@ -12,14 +12,18 @@
 //!
 //! In `(s, z − γ(s))` it changes `s` alone and has the Jacobian one: an independence step that
 //! leaves the posterior as it is for every curve and every `q` that do not depend on the draw. A bad
-//! one costs acceptance.
+//! one costs acceptance. This is Metropolis within Gibbs with a tabulated proposal (Ritter & Tanner
+//! 1992), in a cycle with the kernel (Tierney 1994), and a case of Kitagawa & Kuang, arXiv
+//! 2511.12847, section 2: a kernel on the level sets of any map, here `z − γ(s)`, that is reversible
+//! for the conditional law.
 //!
 //! **Who gets it.** A transition of the kernel moves about one unit along the ridge, in the metric of
 //! the curvature `H`. By the diffusion limit the squares `f = s²` then have the correlation time
 //! `τ = 2∫(F²/q)(dl/ds)² ds / ∫f²q ds`, `f` centred, `F` the integral of `fq` and `l` that length:
 //! one on a normal posterior. A subject has the move where `τ` is above the iterations between two
-//! renewals in the exploration: a chain should forget within the time the parameters may move.
-//! The pairing with a followed ridge and this test are our own derivation.
+//! renewals in the exploration: a chain should forget within the time the parameters may move. That is
+//! a choice of budget; by cost per effective draw the bound would be 2 to 2.5. How the ridge is
+//! followed and this test are our own.
 
 use crate::estimation::saem_hmc::{possible, Chain, Posterior, Target};
 use crate::estimation::saem_newton::jumping_axes;

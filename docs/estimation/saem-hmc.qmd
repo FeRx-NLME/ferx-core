@@ -140,7 +140,9 @@ In the coordinates $(s,\ z-\gamma(s))$ it changes $s$ alone and has the Jacobian
 $$\tau = 2\int \frac{F^2}{q}\left(\frac{dl}{ds}\right)^2 ds \Big/ \int \bar f^2 q\, ds,\qquad F(s) = \int_{-\infty}^{s} \bar f q,$$
 with $\bar f$ the centred $f$ and $q$ normalised; on a normal posterior $\tau = 1$. A subject has the move where $\tau$ is above 5, the iterations between two renewals of the exploration: a chain should forget within the time in which the parameters may move. The check runs at the first renewal after the burn-in and at the first of the averaging. It draws no random number, and a subject without a ridge keeps its draws bit for bit. Left out are subjects whose likelihood jumps, since following the mode needs a smooth $U$, and those without a mode, whose scale is taken at the draw.
 
-Independence steps in transformed coordinates are standard. The pairing with a followed ridge and the test by $\tau$ are our own derivation; we have not searched for an earlier use.
+**The value 5 is a choice of budget, not a theorem:** forget within the time between two renewals. A rule by cost per effective draw would switch the move on above 2 to 2.5. On `examples/two_cpt_oral_cov.ferx` (ten default fits, two looks at 30 subjects each) 219 of 600 looks were above 5; above 3.4 it would be 22 more, above 10 it would be 14 fewer.
+
+**What it is.** Textbook parts, put together. With $s = v^\top(z-\hat z)$ and $r = z - \gamma(s)$ the move updates $s$ and holds $r$: a Metropolis-within-Gibbs step whose proposal is tabulated, as in the griddy Gibbs sampler (Ritter and Tanner 1992, *JASA* 87:861), but made exact by the acceptance. It is a special case of a published frame: a kernel on the level set of any measurable map $\chi$ that is reversible for the conditional law there leaves the posterior exact (Kitagawa and Kuang, *Identification-aware MCMC*, arXiv 2511.12847, section 2), here with $\chi(z) = z - \gamma(v^\top(z-\hat z))$. The kernel and this move one after the other are a cycle of two such kernels (Tierney 1994, *Ann. Stat.* 22:1701). **Ours** is how the ridge is found, followed from the mode by predictor and corrector with one held curvature, and the test of who needs it; a literature search found no earlier use of either.
 
 **Measured** on the dataset of `examples/two_cpt_oral_cov.ferx` with the default schedule, mean gap in −2LL to the best value, 100 seeds that no decision had used:
 
@@ -153,6 +155,22 @@ Independence steps in transformed coordinates are standard. The pairing with a f
 For the three subjects with such a tail the correlation time of $\eta_{KA}^2$ is 1.2 to 1.4 with the move. Looking for a ridge costs every fit some 11 gradients per subject, twice: 1.3 to 4.1 % of the default schedule on seven models, less in longer runs. The look cannot stop where nothing near the mode suggests a tail: subject 17 of this dataset has a second peak behind a wall, with less than 0.1 % of the probability, and a chain that came into it stayed to the end.
 
 **Limits.** One direction, the softest at the mode. With occasion effects that usually misses the tail: occasions that are alike share the softest direction among them, a mixture along which each moves only part of the way, and the tail looks short. On a subject with two alike occasions $\tau$ was 10.6 along one occasion's effects and 4.7 or 2.9 along the mixtures. Such a subject mostly keeps the kernel alone; the chain is exact, but slow in the tail. A peak off that ridge, or on it behind a wall higher than 25 in $-\ln p$, is not found. What a user sees then is two ω² that are too large together, and another seed that gives a lower −2LL; run a second seed, or a longer averaging phase.
+
+### Other cures for a flat tail {#saem-hmc-flat-tail-others}
+
+Measured on `examples/two_cpt_oral_cov.ferx`. Correlation time of $\eta_{KA}^2$, in transitions, of the three subjects with the tail, all parameters held, each move added to the kernel (600 chains of 500 transitions in a prototype; above 50 the values are rough):
+
+| added to the kernel | work per transition | correlation times |
+|---|---|---|
+| nothing | | 78, 167, 153 |
+| four draws from the prior | 4 values | 109, 186, 67 |
+| four elliptical slice steps | about 35 values | 30, 118, 87 |
+| a Student-t draw at the mode | 1 value | 43, 142, 157 |
+| i-SIR, prior and Student-t, 16 proposals | 15 values | 48, 159, 78 |
+| multinomial HMC over 32 steps, in its place | 32 gradients | 20, 28, 58 |
+| the move along the ridge | 1 value and gradient | 1.3, 1.7, 1.1 |
+
+Proposals that do not know the ridge fail because the posterior is tiny in the prior: prior draws were accepted in at most 0.5 % of the tries. WALNUTS as the kernel, in whole fits with an earlier version of `hmc`'s statistics, ended 0.067 above the best on average over 20 seeds (largest 0.30) at 1.69 times the work, and up to 1.67 above in long runs.
 
 ### Which models {#saem-hmc-statistics-scope}
 
