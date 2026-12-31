@@ -68,11 +68,13 @@ pub enum HostFn {
     /// The quantile of a random-effect density (`eta_density::quantile`), refined as
     /// [`Self::WeibullShape`].
     DensityQuantile,
+    /// The derivatives of one order of a normal orthant probability's log (`stats::orthant`).
+    LnOrthant,
 }
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 7] = [
+    pub(crate) const ALL: [HostFn; 8] = [
         HostFn::Spectral,
         HostFn::LuFactor,
         HostFn::RemEuclid,
@@ -80,6 +82,7 @@ impl HostFn {
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
         HostFn::DensityQuantile,
+        HostFn::LnOrthant,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
@@ -92,10 +95,19 @@ impl HostFn {
             HostFn::FrechetShape => 4,
             HostFn::NakagamiShape => 5,
             HostFn::DensityQuantile => 6,
+            HostFn::LnOrthant => 7,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
         Self::ALL[i as usize]
+    }
+    /// How many results a call has that enter the value of what reads them with weight zero, so
+    /// that a recording need not run it: a derivative tensor (`stats::orthant`).
+    pub(crate) fn only_for_derivatives(self, args: &[f64]) -> Option<usize> {
+        match self {
+            HostFn::LnOrthant => crate::stats::orthant::tensor_len(args),
+            _ => None,
+        }
     }
     /// Run the analysis on `args`' values into `out` — or reuse the result of the same
     /// analysis on the same bits: one point's generator is analysed by its `f64` prediction and
@@ -161,6 +173,10 @@ impl HostFn {
             HostFn::DensityQuantile => {
                 out.clear();
                 out.push(crate::stats::eta_density::quantile::quantile_root(args));
+            }
+            HostFn::LnOrthant => {
+                out.clear();
+                out.extend(crate::stats::orthant::ln_orthant_tensor(args));
             }
         }
     }
@@ -476,6 +492,13 @@ pub trait PkNum:
     /// derivative flows through them). A recording type (#2786) records a call that runs `f`
     /// again on every evaluation.
     fn host(f: HostFn, args: &[Self]) -> Vec<Self>;
+    /// `Dᵏ ln Pr(x)[along…]` of a normal orthant probability (`stats::orthant`), `k` the number
+    /// of directions.
+    fn ln_orthant(
+        structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
+    ) -> Self {
+        crate::stats::orthant::taylor(structure, m, x, along)
+    }
     /// `f(self)` for a function given by its jet ([`JetFn`]): the jet lifted, on every type
     /// but a recording one (#2786), which records one primitive.
     fn jet_unary(self, f: JetFn) -> Self;

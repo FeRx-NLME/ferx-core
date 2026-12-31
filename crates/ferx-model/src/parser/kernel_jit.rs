@@ -878,8 +878,12 @@ impl Tr {
     fn host_call(f: crate::sens::num::HostFn, args: &[Self]) -> Vec<Self> {
         let vals: Vec<f64> = args.iter().map(|x| x.v).collect();
         let mut out = Vec::new();
-        f.run(&vals, &mut out);
-        if args.iter().all(|x| !x.dep) {
+        let constant = args.iter().all(|x| !x.dep);
+        match f.only_for_derivatives(&vals).filter(|_| !constant) {
+            Some(n) => out = vec![0.0; n],
+            None => f.run(&vals, &mut out),
+        }
+        if constant {
             return out.into_iter().map(Self::k).collect();
         }
         for x in args {

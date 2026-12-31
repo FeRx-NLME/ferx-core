@@ -1,0 +1,242 @@
+use super::*;
+
+const CHAIN: Structure = Structure::Recursion { observed: 0, two: false };
+const PAIR: Structure = Structure::Recursion { observed: 0, two: true };
+
+/// The plain nested integral of a chain or an equicorrelated vector on a fine uniform grid.
+fn brute(
+    b: &[f64], span: f64, transition: &dyn Fn(f64, f64) -> f64, start: &dyn Fn(f64) -> f64,
+) -> f64 {
+    const N: usize = 3000;
+    // Simpson's nodes below the limit, over what the density there spans.
+    let grid = |high: f64| -> Vec<(f64, f64)> {
+        let (low, high) = (high.min(0.0) - span, high.min(9.0));
+        let h = (high - low) / N as f64;
+        let w = |i: usize| {
+            if i == 0 || i == N {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            }
+        };
+        (0..=N).map(|i| (low + h * i as f64, w(i) * h / 3.0)).collect()
+    };
+    let mut at = grid(b[0]);
+    let mut f: Vec<f64> = at.iter().map(|&(z, w)| w * start(z)).collect();
+    let mut log = 0.0;
+    for &b in &b[1..] {
+        let total: f64 = f.iter().sum();
+        log += total.ln();
+        let next = grid(b);
+        let sum = |y: f64| -> f64 {
+            at.iter().zip(&f).map(|(&(z, _), f)| f / total * transition(y, z)).sum()
+        };
+        f = next.iter().map(|&(y, w)| w * sum(y)).collect();
+        at = next;
+    }
+    log + f.iter().sum::<f64>().ln()
+}
+
+fn normal(x: f64, sd: f64) -> f64 {
+    (-0.5 * (x / sd).powi(2)).exp() / (sd * (2.0 * std::f64::consts::PI).sqrt())
+}
+
+/// `−2 ln Pr` to 1e-6 for runs of up to 20 limits, from the deep tail to above the median.
+#[test]
+fn a_chain_matches_a_fine_grid() {
+    let mut worst = 0.0f64;
+    for m in [2, 3, 7, 20] {
+        for r in [-0.6, 0.0, 0.4, 0.8, 0.95] {
+            for (from, to) in [(-6.0, -6.0), (-1.0, -1.0), (0.3, 0.3), (2.0, -4.0), (-3.0, 1.5)] {
+                let b: Vec<f64> =
+                    (0..m).map(|i| from + (to - from) * i as f64 / (m - 1) as f64).collect();
+                let s = (1.0f64 - r * r).sqrt();
+                // A negative correlation falls off fast below a deep limit.
+                let span = if r < 0.0 && from < -4.0 { 2.5 } else { 11.0 };
+                let want = brute(&b, span, &|y, z| normal(y - r * z, s), &|z| normal(z, 1.0));
+                let got = ln_orthant(CHAIN, &b, &vec![r; m - 1]);
+                let gap = 2.0 * (got - want).abs();
+                assert!(gap <= 1e-6, "m {m}, r {r}, {from} to {to}: {got} against {want}");
+                worst = worst.max(gap);
+            }
+        }
+    }
+    println!("chain: {worst:.1e}");
+}
+
+/// Two equal correlations, or a third of the product form, are chains and common parts alike.
+#[test]
+fn the_structures_agree_where_they_meet() {
+    for b in [[-5.0, -4.0, -6.0], [-1.0, 0.2, 0.6], [1.5, -2.0, -0.4]] {
+        for r in [0.0, 0.3, 0.8, 0.95] {
+            let chain = ln_orthant(CHAIN, &b, &[r, r]);
+            let three = ln_orthant(Structure::Three, &b, &[r, r * r, r]);
+            assert!((chain - three).abs() <= 5e-7, "{b:?}, {r}: {chain} against {three}");
+            let common = ln_orthant(Structure::Common, &b, &[r]);
+            let three = ln_orthant(Structure::Three, &b, &[r, r, r]);
+            assert!((common - three).abs() <= 5e-7, "{b:?}, {r}: {common} against {three}");
+            let two = ln_orthant(Structure::Common, &b[..2], &[r]);
+            let chain = ln_orthant(CHAIN, &b[..2], &[r]);
+            assert!((two - chain).abs() <= 5e-7, "{b:?}, {r}: {two} against {chain}");
+        }
+    }
+    let independent = ln_orthant(Structure::Common, &[-1.0; 20], &[0.0]);
+    let one = ln_orthant(CHAIN, &[-1.0], &[]);
+    assert!((independent - 20.0 * one).abs() <= 1e-9, "{independent} against {}", 20.0 * one);
+}
+
+/// Every `S_k` and each order of its tensors: the derivatives of `ln Pr` along one line to the
+/// fourth order, by nested duals (`S_k`) and by one dual over a plain number (the reverse sweep),
+/// against differences of the order below.
+#[test]
+fn the_derivatives_are_those_of_the_value() {
+    let seen = Structure::Recursion { observed: 0b00101, two: true };
+    let cases = [
+        (CHAIN, 4, vec![-2.0, -0.3, 0.8, -1.1, 0.6, 0.35, 0.8]),
+        (CHAIN, 3, vec![-0.5, 0.4, -1.2, -0.5, 0.3]),
+        (PAIR, 3, vec![-0.5, 0.4, -1.2, 0.5, 0.3, 0.2, -0.4]),
+        (seen, 5, vec![-0.5, 0.4, -1.2, 0.3, -0.8, 0.5, 0.3, 0.6, 0.4, 0.2, -0.4, 0.1, 0.3]),
+        (Structure::Common, 4, vec![-2.0, -0.3, 0.8, -1.1, 0.4]),
+        (Structure::Three, 3, vec![-1.0, 0.4, -0.7, 0.5, 0.2, -0.3]),
+        (
+            Structure::TwoCommon { observed: 0b0010 },
+            4,
+            vec![-1.0, 0.4, -0.7, 0.2, 0.3, 0.6, 0.1, 0.4, 0.5],
+        ),
+    ];
+    for (structure, m, x) in cases {
+        type D<T> = DualT<1, T>;
+        let line = [0.7, -0.4, 0.9, 0.3, 0.05, -0.08, 0.03, 0.06, 0.02, 0.5, -0.3, 0.2, 0.4];
+        let along: Vec<f64> = line[..x.len()].to_vec();
+        let at = |t: f64| -> Vec<f64> { x.iter().zip(&along).map(|(x, a)| x + t * a).collect() };
+        let s = |k: usize, t: f64| f64::ln_orthant(structure, m, &at(t), &vec![along.clone(); k]);
+        let h = 1e-3;
+        for k in 0..3 {
+            let d = |h: f64| (s(k, h) - s(k, -h)) / (2.0 * h);
+            let fd = (4.0 * d(h) - d(2.0 * h)) / 3.0;
+            // `S_{k+1}`, and the dual of `S_k` along the line, directions held.
+            let up = s(k + 1, 0.0);
+            let lift = |x: &[f64], g: &[f64]| -> Vec<D<f64>> {
+                x.iter().zip(g).map(|(&v, &g)| D { v, g: [g] }).collect()
+            };
+            let zeros = vec![0.0; along.len()];
+            let dirs = vec![lift(&along, &zeros); k];
+            let dual = D::<f64>::ln_orthant(structure, m, &lift(&x, &along), &dirs).g[0];
+            assert_eq!(up.to_bits(), dual.to_bits(), "{structure:?}, {k}");
+            // The reverse sweep's gradient along the line.
+            let y: Vec<f64> = x.iter().chain(along.repeat(k).iter()).copied().collect();
+            let by = Of { structure, m, k }.mixed(&y, true).1;
+            let swept: f64 = by.iter().zip(&along).map(|(b, a)| b * a).sum();
+            for (what, got) in [("S", up), ("sweep", swept)] {
+                let gap = (got - fd).abs() / (1.0 + fd.abs());
+                assert!(gap <= 1e-7, "{structure:?}, order {}, {what}: {got} against {fd}", k + 1);
+            }
+            // The second-order tensor along the line.
+            let (order, two) =
+                ([2.0, k as f64], matches!(structure, Structure::Recursion { two: true, .. }));
+            let (code, bits) = match structure {
+                Structure::Recursion { observed, .. } => (f64::from(two as u8), observed as f64),
+                Structure::Common => (2.0, 0.0),
+                Structure::Three => (3.0, 0.0),
+                Structure::TwoCommon { observed } => (4.0, observed as f64),
+            };
+            let head = [order[0], order[1], code, m as f64, bits, 0.0];
+            let c = ln_orthant_tensor(&[&head[..], &y[..1], &y].concat());
+            assert_eq!(Some(c.len()), tensor_len(&[&head[..], &y[..1], &y].concat()));
+            let d: Vec<f64> = along.iter().copied().chain(vec![0.0; along.len() * k]).collect();
+            let second = 2.0 * horner(&d, 0, 2, &mut c.into_iter()).expect("all entries");
+            let want = s(k + 2, 0.0);
+            let gap = (second - want).abs() / (1.0 + want.abs());
+            assert!(k == 2 || gap <= 1e-9, "{structure:?}, tensor on S_{k}: {second}, {want}");
+        }
+    }
+}
+
+/// Two processes against the nested integral of three rows, and with a quantified row between.
+#[test]
+fn two_processes_match_the_general_integral() {
+    for (b, angle, r) in [
+        ([-1.0, 0.4, -0.7], [0.2, 0.5, 1.1], [0.6, 0.4]),
+        ([-3.0, -2.0, -2.5], [0.1, 0.05, 0.3], [0.9, 0.8]),
+        ([0.5, 1.0, -0.2], [1.2, 0.1, 1.3], [0.3, 0.7]),
+    ] {
+        let turn = [angle[1] - angle[0], angle[2] - angle[1]];
+        let cor = |r: f64, a: f64| r * a.cos();
+        let c = [cor(r[0], turn[0]), cor(r[0] * r[1], turn[0] + turn[1]), cor(r[1], turn[1])];
+        let rest = [r[0], r[1], turn[0], turn[1]];
+        let got = ln_orthant(PAIR, &b, &rest);
+        let want = ln_orthant(Structure::Three, &b, &c);
+        println!("two processes: {:.1e}", 2.0 * (got - want));
+        assert!((got - want).abs() <= 2.5e-7, "{b:?}: {got} against {want}");
+        // The middle row quantified: its density times two rows' probability given it.
+        let seen = Structure::Recursion { observed: 0b010, two: true };
+        let got = ln_orthant(seen, &b, &rest);
+        let sd = |c: f64| (1.0 - c * c).sqrt();
+        let (s1, s3) = (sd(c[0]), sd(c[2]));
+        let limits = [(b[0] - c[0] * b[1]) / s1, (b[2] - c[2] * b[1]) / s3];
+        let given = ln_orthant(CHAIN, &limits, &[(c[1] - c[0] * c[2]) / (s1 * s3)]);
+        let want = given - 0.5 * (b[1] * b[1] + (2.0 * std::f64::consts::PI).ln());
+        assert!((got - want).abs() <= 2.5e-7, "{b:?}, seen: {got} against {want}");
+    }
+}
+
+/// Without turns the second process integrates out, whatever is observed.
+#[test]
+fn two_processes_without_turns_are_one() {
+    let (z, r) = ([-0.4, 0.3, -1.5, -0.8, 1.2, -2.0], [0.4, 0.4, 0.7, 0.2, 0.9]);
+    let rest: Vec<f64> = r.iter().copied().chain([0.0; 5]).collect();
+    for observed in [0, 0b000001, 0b010010, 0b111000] {
+        let two = ln_orthant(Structure::Recursion { observed, two: true }, &z, &rest);
+        let one = ln_orthant(Structure::Recursion { observed, two: false }, &z, &r);
+        println!("{observed:b}: {:.1e}", 2.0 * (two - one));
+        assert!((two - one).abs() <= 1e-7, "{observed:b}: {two} against {one}");
+    }
+}
+
+/// Two common parts against the nested integral of three rows, and with a quantified one.
+#[test]
+fn two_common_parts_match_the_general_integral() {
+    for (b, t, r) in [
+        ([-1.0, 0.4, -0.7], [0.2, 0.5, 1.1], 0.5f64),
+        ([-4.0, -3.0, -3.5], [0.1, 0.05, 0.3], 0.9),
+        ([0.5, 1.0, -0.2], [1.2, 0.1 + std::f64::consts::PI, 1.3], 0.3),
+    ] {
+        let cor = |i: usize, j: usize| r * f64::cos(t[i] - t[j]);
+        let c = [cor(0, 1), cor(0, 2), cor(1, 2)];
+        let rest = [t[0], t[1], t[2], r];
+        let got = ln_orthant(Structure::TwoCommon { observed: 0 }, &b, &rest);
+        let want = ln_orthant(Structure::Three, &b, &c);
+        println!("two common parts: {:.1e}", 2.0 * (got - want));
+        assert!((got - want).abs() <= 2.5e-7, "{b:?}: {got} against {want}");
+        let got = ln_orthant(Structure::TwoCommon { observed: 0b010 }, &b, &rest);
+        let sd = |c: f64| (1.0 - c * c).sqrt();
+        let (s1, s3) = (sd(c[0]), sd(c[2]));
+        let limits = [(b[0] - c[0] * b[1]) / s1, (b[2] - c[2] * b[1]) / s3];
+        let given = ln_orthant(CHAIN, &limits, &[(c[1] - c[0] * c[2]) / (s1 * s3)]);
+        let want = given - 0.5 * (b[1] * b[1] + (2.0 * std::f64::consts::PI).ln());
+        assert!((got - want).abs() <= 2.5e-7, "{b:?}, seen: {got} against {want}");
+    }
+}
+
+/// What one evaluation of each order costs (printed).
+#[test]
+fn the_cost_of_the_derivatives() {
+    for (two, m) in [(0.0, 3usize), (0.0, 5), (0.0, 10), (1.0, 8)] {
+        let mut x: Vec<f64> = (0..m).map(|i| -1.0 - 0.1 * i as f64).collect();
+        x.extend(vec![0.6; m - 1]);
+        if two == 1.0 {
+            x.extend(vec![0.1; m - 1]);
+        }
+        for k in 0..=2 {
+            for order in 0..=2 {
+                let mut args = vec![order as f64, k as f64, two, m as f64, 0.0, 0.0, x[0]];
+                (0..=k).for_each(|_| args.extend(&x));
+                let t = std::time::Instant::now();
+                let n = ln_orthant_tensor(&args).len();
+                println!("two {two}, m {m}, S_{k}, order {order}: {n} entries, {:?}", t.elapsed());
+            }
+        }
+    }
+}

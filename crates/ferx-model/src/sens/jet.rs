@@ -235,6 +235,11 @@ impl<const N: usize, B: crate::sens::num::NonRecording> crate::sens::num::NonRec
 impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
     const SECOND_ORDER: bool = false;
     const JET_ORDER: usize = B::JET_ORDER + 1;
+    fn ln_orthant(
+        structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
+    ) -> Self {
+        crate::stats::orthant::dual(structure, m, x, along)
+    }
     /// `f` on the base with its tangent factor `f′` on the base: exact to the base's order,
     /// with no value read (a recording base records both, #2786).
     #[inline]
