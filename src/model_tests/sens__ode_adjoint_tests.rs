@@ -12484,9 +12484,7 @@ fn sde_window_model(theta: &str, omega: &str, indiv: &str, central: &str) -> Com
 const SDE_CENTRAL: &str = "KA * depot / V - (CL / V) * central";
 
 /// Records both sides of each window end (about 2.25 h after the doses at 0 and 12), every
-/// 0.4 h across the range the window end takes at the EBE and the AGQ nodes, so the window
-/// end's Riccati sub-intervals stay below `RICCATI_DT_MAX` and the `f64` filter's sub-step
-/// count — a jump in the objective — does not change inside a difference quotient.
+/// 0.4 h across the range the window end takes at the EBE and the AGQ nodes.
 const SDE_WINDOW_TIMES: [f64; 17] =
     [0.25, 0.5, 1.2, 1.6, 2.0, 2.4, 2.8, 3.2, 6.0, 12.5, 13.2, 13.6, 14.0, 14.4, 14.8, 15.2, 24.0];
 

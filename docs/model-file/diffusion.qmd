@@ -26,8 +26,9 @@ where `dW` is a vector of independent Wiener increments.  The diagonal entries
 **diffusion variances** declared in `[diffusion]`.
 
 ferx-core estimates the diffusion variances with a continuous-discrete Extended Kalman
-Filter (EKF). Between records the state mean follows the ODE and its covariance `P` the
-Riccati equation; at each observation the filter predicts it, scores the innovation, and
+Filter (EKF). Between records the state mean and its covariance `P` (the Riccati equation)
+are integrated together, as one system under the ODE solver's tolerances
+([Tornøe et al., 2005](https://doi.org/10.1007/s11095-005-5269-5)); at each observation the filter predicts it, scores the innovation, and
 conditions on it:
 
 ```
@@ -276,10 +277,11 @@ sentinel. A right-hand side reading neither builtin was never affected.
 
 ### Steady-state records are equilibrated {#sde-steady-state}
 
-An `SS=1` record is equilibrated on the EKF path the way the ODE path's nonlinear run-in
-does it: from an empty state, cycles of *(dose; integrate `II`)* are expanded until the
-filter's **mean and covariance** both stop moving, or the cycle cap is spent — in which
-case the same non-convergence warning the ODE run-in raises is attached to the fit. Both
+An `SS=1` record starts the filter at the periodic steady state of its **mean and
+covariance** under cycles of *(dose; integrate `II`)*. The state is solved for, not
+approached dose by dose, so it is reached however slow the elimination; where that solve
+does not converge the pulse train is expanded until it stops moving or the cycle cap is
+spent, with the same non-convergence warning the ODE run-in raises. Both
 halves matter. The covariance at the record is the stationary Riccati value rather than
 zero (on `dA/dt = −k·A` that is `q / 2k` exactly), and on a nonlinear right-hand side the
 Riccati Jacobian is linearised along the *steady-state* mean, whose phase a one-dose mean
