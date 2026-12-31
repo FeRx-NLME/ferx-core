@@ -126,7 +126,7 @@ with which one draw moves ω² no further than a plain one, and the penalty is $
 
 An exploration of a few iterations measures ρ badly. With 25 iterations, of which 20 are the burn-in, 12 subjects from a start ten times too high end 0.08 further from the best than with plain draws in the exploration.
 
-A subject whose likelihood jumps in a random effect keeps plain draws in the exploration; its [average over four points](#saem-hmc-statistics-scope) belongs to the averaging phase.
+A subject whose likelihood jumps in a random effect takes its [average over four points](#saem-hmc-statistics-scope) here as well.
 
 ### A chain in a flat tail {#saem-hmc-flat-tail}
 
@@ -155,6 +155,27 @@ has the posterior mean of $t(z_j)$, whatever jumps $p$ has, provided $p$ lives w
 $J$, the effects with a jump, is read off the model's text, on the safe side. An effect is in it if a condition, `floor`, `ceil` or `round` reads it, directly or through other parameters, or, for a subject with a bolus, if a lag does. Where a condition reads something ferx cannot tie to single effects (a model state, `TAD`, a comparison outside an `if`, any `mod`), every effect is in $J$. Where a block reads `TAD` or `TAFD`, which restart when a lagged dose arrives, a lag counts for every subject. A lag on a dose that is absorbed first only bends the likelihood and is still counted; the average is exact there too. Steps made by arithmetic, such as `ETA / abs(ETA)`, are not seen.
 
 On three simulated models with a jump (20 seeds, 150 + 250 iterations), the gap in $-2\log L$ to the best fit found went from .287 to .135 (a lagged bolus), from .283 to .235 (a condition in the scale) and from .166 to .149 (a second lag model, within noise) against the earlier correction along the other effects alone, at 1.12 to 1.21 times the work. Where the data say little about an ω² (the lag's in the second model, along which $-2\log L$ changes by about 0.1 over a factor of four), its value after a run of this length says little about the method.
+
+### The move across a jump {#saem-hmc-jump-move}
+
+A trajectory does not see a step. It crosses where the step happens to let it, and a chain can stay on one side for hundreds of iterations. The same four points also move the chain: from $z$ it goes to the point $gz$ of its orbit, $z$ itself among them, with the probability
+$$P(z \to gz) = \frac{w(gz)}{\sum_h w(hz)},\qquad w = \frac{p}{q},$$
+$p$ the posterior. This leaves $p$ exact, for every $q$:
+
+1. The maps $u$, $1-u$, $u+\tfrac12$, $\tfrac12-u$ (mod 1) form a group, so all four points have the same orbit and the same sum.
+2. They are shifts and reflections of the circle and keep $du = q\,ds$. The other effects stay, and with them the table and its tilt.
+3. With respect to $du$ the density of $p$ is $w$. The flow from $z$ to $gz$ is then $w(z)\,w(gz)/\sum_h w(hz)$, the same in both directions: detailed balance.
+
+It is a generalized Gibbs step on a finite group (Liu and Sabatti 2000); its use here is our own derivation. The conditions, and how the code keeps them:
+
+- The table comes from the mode, not from the draw. $q$ is continuous and positive inside it, and a draw outside does not move.
+- All four weights are of the full posterior, prior included, at the parameters the draw was made with. They are taken relative to the largest, so none is lost however large it is.
+- The choice has its own random number. Of several jumping effects one moves per iteration, in a fixed rotation: each step leaves $p$ exact, so their sequence does.
+- The statistics are the average over the orbit and are taken before the move. The M-step then shifts the draw and the point it goes to by the same amount, and `saem_px` scales both.
+
+The points are already there for the average, so in the averaging phase the move costs nothing more; in the exploration they are new work.
+
+**Measured** at 150 + 250 iterations over 20 paired seeds, mean gap in $-2\log L$ to the best fit found: .351 → .143 and .143 → .098 on two models with a lagged bolus, .176 → .082 on one as an ODE. With an `if` on a random effect there is no measurable difference (.218 → .234 over 40 seeds, 95 % interval of the difference −.049 to .080). The work is 7 to 11 % more, for the four points in the exploration. The move goes along one effect at a time: two that would have to jump together are not helped. The draws of the conditional distributions after the fit do not use it.
 
 **Where the statistics stay plain.** A subject the random walk serves, which includes every model with a density that does not vanish at the edge of its support (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`). A model with a density cut by `truncated`, which HMC serves. And a subject whose draw once came without a gradient, from then on: leaving out just those draws would be a choice by where the chain is. With an additive effect, `CL = TVCL + ETA_CL` or `CL = TVCL * (1 + ETA_CL)`, the posterior ends where the parameter reaches zero, which is not seen as a jump. By quadrature on a one-compartment subject $E[g]$ is then off by at most 0.004 posterior SD where the SD of the random effect is a third of the typical value, and by up to 0.045 where it is half.
 

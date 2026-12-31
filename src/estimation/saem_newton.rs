@@ -180,6 +180,9 @@ pub(crate) struct Newton {
     gain: [DMatrix<f64>; 2],
     /// Per posterior its balanced coordinates where the likelihood jumps, since it was last renewed.
     balanced: Vec<Option<Option<Balanced>>>,
+    /// Per subject the move its chain is to make within its orbit, a coordinate and its change, and
+    /// how many it has had.
+    moves: Vec<(Option<(usize, f64)>, usize)>,
 }
 
 /// Per effect the smallest value of its block, over the `free` entries of Ω.
@@ -216,6 +219,7 @@ impl Newton {
             used: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
             gain: [model.n_eta, model.n_kappa].map(|n| DMatrix::from_element(n, n, 1.0)),
             balanced: Vec::new(),
+            moves: vec![(None, 0); subjects.len()],
         }
     }
 
@@ -318,12 +322,13 @@ impl Newton {
         curves: impl Fn(usize, &Posterior) -> Option<Vec<Curve>> + Sync,
         prior: impl Fn(usize, usize) -> Option<DMatrix<f64>> + Sync,
         draw: impl Fn(usize) -> Option<(Vec<f64>, Vec<f64>)> + Sync, (on, free): At<'_>,
+        uniform: impl Fn(usize) -> f64 + Sync,
     ) {
         self.curves.resize_with(at.len(), || None);
         self.balanced.resize_with(at.len(), || None);
-        // A subject with a jump: in the averaging phase only, its strength too.
+        // A subject with a jump: its tables.
         let made = crate::par::map(self.smooth.len(), |i| {
-            let wanted = averaging && self.smooth[i] && !self.jumps[i].is_empty();
+            let wanted = self.smooth[i] && !self.jumps[i].is_empty();
             let p = at[slot(i)].as_ref().filter(|_| wanted)?;
             self.balanced[slot(i)].is_none().then(|| {
                 let mut made = None;
@@ -343,39 +348,48 @@ impl Newton {
             self.curves[slot(i)] = new;
         }
         let made = crate::par::map(self.smooth.len(), |i| {
-            let jumps = !self.jumps[i].is_empty();
-            let p = at[slot(i)].as_ref().filter(|_| self.smooth[i] && (averaging || !jumps))?;
+            let p = at[slot(i)].as_ref().filter(|_| self.smooth[i])?;
             let Some((z, g)) = draw(i) else { return Some(None) };
             let (sum, n) = self.steep[i];
-            if jumps {
+            let c = if n > 0.0 { (n / sum).min(1.0) } else { 0.0 };
+            // The exploration learns how far to use a correction of a square over all subjects.
+            let of_squares = if averaging { c } else { 1.0 };
+            if !self.jumps[i].is_empty() {
                 // No table, where its lines have no value: plain, for this posterior.
                 let balanced = self.balanced[slot(i)].as_ref()?.as_ref()?;
+                let free = if averaging { free } else { &[] };
                 let mut score = None;
                 on(i, &mut |target| score = balanced.score(p, &z, &g, target, free));
                 let Some(score) = score else { return Some(None) };
-                let steep = balanced.steep(&score);
-                let correct = || balanced.correct(z, score, (n / sum).min(1.0));
-                return Some(Some((steep, (n > 0.0).then(correct))));
+                let centre = balanced.metric(p, prior(i, p.mode.len()));
+                let steep = score.steep(&centre.1);
+                let chosen = score.choose(self.moves[i].1, uniform(i));
+                let correct = || Balanced::correct(&centre, z, score, c, of_squares);
+                return Some(Some((steep, (of_squares > 0.0).then(correct), Some(chosen))));
             }
             let centre = metric(p, prior(i, p.mode.len()));
             let g = DVector::from_vec(g);
             let steep = g.dot(&(&centre.1 * &g)) / g.len() as f64;
             let curves = self.curves[slot(i)].as_deref().unwrap_or_default();
-            let c = if n > 0.0 { (n / sum).min(1.0) } else { 0.0 };
-            // The exploration learns how far to use a correction of a square over all subjects.
-            let of_squares = if averaging { c } else { 1.0 };
             let correct = || Correction::of(&centre, z, &g, c, of_squares, curves);
-            Some(Some((steep, (of_squares > 0.0).then(correct))))
+            Some(Some((steep, (of_squares > 0.0).then(correct), None)))
         });
         self.draws = vec![None; made.len()];
         for (i, made) in made.into_iter().enumerate() {
             let Some(made) = made else { continue };
             self.smooth[i] = made.is_some();
-            if let Some((steep, correction)) = made {
+            if let Some((steep, correction, chosen)) = made {
+                self.moves[i] = (chosen, self.moves[i].1 + 1);
                 self.steep[i] = (self.steep[i].0 + steep, self.steep[i].1 + 1.0);
                 self.draws[i] = correction;
             }
         }
+    }
+
+    /// The move of subject `i`'s chain within its orbit, to be made once the draw it leaves has been
+    /// used. As a change: the M-steps shift every η, and the point it goes to with it.
+    pub(crate) fn take_move(&mut self, i: usize) -> Option<(usize, f64)> {
+        self.moves[i].0.take().filter(|m| m.1 != 0.0)
     }
 
     /// The draws' η, each with its correction of the mean.
@@ -416,6 +430,9 @@ impl Newton {
 
     /// The draws' `η_k`, and what their second moments were averaged to, were scaled by `a`.
     pub(crate) fn rescaled(&mut self, k: usize, a: f64) {
+        for (_, by) in self.moves.iter_mut().flat_map(|m| &mut m.0).filter(|m| m.0 == k) {
+            *by *= a;
+        }
         let draws = self.draws.iter_mut().flatten();
         for outer in draws.map(|c| {
             c.mean[k] *= a;

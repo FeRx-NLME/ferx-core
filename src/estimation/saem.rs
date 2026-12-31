@@ -4625,6 +4625,9 @@ fn hmc_edge(
         .then(|| crate::stats::eta_density::edge_kind(model))?
 }
 
+/// Sets the random numbers of the moves within an orbit apart from the kernel's.
+const ORBIT_STREAM: u64 = 0x0b17;
+
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -6994,7 +6997,12 @@ pub fn run_saem(
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 f(&Target::at(model, subject, &p, schedule, false));
             };
-            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, (&target, &sigma_steps));
+            let uniform = |i: usize| {
+                let stream = [k as u64, i as u64, ORBIT_STREAM];
+                StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream)).random::<f64>()
+            };
+            let at = (&target as _, &sigma_steps[..]);
+            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, at, uniform);
         }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
@@ -8132,6 +8140,17 @@ pub fn run_saem(
         if mstep_draws > 1 {
             extra_eta_draws.insert(0, state.etas.clone());
             extra_eta_draws.truncate(mstep_draws - 1);
+        }
+
+        // Each chain's move within its orbit, now that the draw it leaves has been used.
+        for (i, subject) in population.subjects.iter().enumerate().filter(|_| hmc.on) {
+            let Some((j, by)) = newton.take_move(i) else { continue };
+            let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+            let mut z = levels::chain_z(model, subject, eta, kappas);
+            z[j] += by;
+            levels::set_state(model, subject, &z, eta, kappas);
+            // Whether it holds is read from θ and η, which a move of κ leaves as they are.
+            hmc.kept[i] = Default::default();
         }
 
         // ---- Update NLL cache (parallelized, needed for MH acceptance ratios) ----

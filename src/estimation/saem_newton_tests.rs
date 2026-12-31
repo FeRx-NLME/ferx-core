@@ -125,7 +125,7 @@ fn the_orbit_keeps_every_mean_across_a_jump() {
             }
             let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
             let score = balanced.score(&at, &z, &g, &target, &[0]).expect("a score");
-            let c = balanced.correct(z, score, 0.7);
+            let c = Balanced::correct(&balanced.metric(&at, None), z, score, 0.7, 0.7);
             let (e, o, v) = (&c.mean, &c.outer, &c.virial);
             let all = [e[0], e[1], o[(0, 0)], o[(0, 1)], o[(1, 1)], v[0], v[1], c.sigma[0], g[1]];
             mass += w;
@@ -138,12 +138,8 @@ fn the_orbit_keeps_every_mean_across_a_jump() {
     assert!(mean[8].abs() > 2e-2, "the fixture shows no jump: {mean:?}");
 }
 
-/// Two effects can move a jump, a lag's and a scale's, under a correlated Ω: by random points of
-/// the prior every correction keeps its mean, and σ takes the average over the two effects, not
-/// their sum, which would have the same mean and more noise.
-#[test]
-fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
-    use crate::estimation::saem_balanced::Balanced;
+/// A lag's and a scale's effect that both move a jump, under a correlated Ω.
+fn two_jumps() -> (CompiledModel, Subject) {
     let text = MODEL
         .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
         .replace(
@@ -167,6 +163,16 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
     s.observations = vec![0.5, 2.0, 4.0, 1.6];
     s.obs_cmts = vec![1; 4];
     s.cens = vec![0; 4];
+    (model, s)
+}
+
+/// Two effects can move a jump, a lag's and a scale's, under a correlated Ω: by random points of
+/// the prior every correction keeps its mean, and σ takes the average over the two effects, not
+/// their sum, which would have the same mean and more noise.
+#[test]
+fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
+    use crate::estimation::saem_balanced::Balanced;
+    let (model, s) = two_jumps();
     let p = &model.default_params;
     let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
     let target = Target::at(&model, &s, p, None, false);
@@ -178,7 +184,7 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
     let lowest = target.nll(&at.mode);
     let correct = |b: &Balanced, z: &[f64], g: &[f64]| {
         let score = b.score(&at, z, g, &target, &[0]).expect("a score");
-        b.correct(z.to_vec(), score, 0.7)
+        Balanced::correct(&b.metric(&at, None), z.to_vec(), score, 0.7, 0.7)
     };
     let (mut mass, mut mean, mut plain) = (0.0, [0.0; 13], 0.0);
     for i in 0..1 << 16 {
@@ -224,6 +230,171 @@ fn the_orbit_keeps_every_mean_with_two_jumping_effects() {
     println!("ORBIT2 means {mean:?} spread {plain:e}");
     assert!(mean.iter().all(|m| m.abs() < 1e-2), "{mean:?}");
     assert!(plain > 1e-3, "the two effects give σ one correction: {plain}");
+}
+
+/// The move within the orbit is in detailed balance with the posterior: with respect to `du = q ds`
+/// the flow from a point to another of its orbit is the flow back, exactly, for each of two jumping
+/// effects under a correlated Ω. The choice takes each point as often as its weight says.
+#[test]
+fn the_move_across_a_jump_is_in_detailed_balance() {
+    use crate::estimation::saem_balanced::Balanced;
+    let (model, s) = two_jumps();
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let balanced = Balanced::new(&at, &jumping_axes(&model, &s), &target).expect("balanced");
+    let lowest = target.nll(&at.mode);
+    let orbits = |z: &[f64]| {
+        let g = target.nll_gradient(z, None).expect("a gradient").gradient;
+        balanced.score(&at, z, &g, &target, &[]).expect("a score").orbit
+    };
+    let (mut flows, mut crossings) = (0, 0);
+    for i in 0..300 {
+        let z: Vec<f64> = (0..3)
+            .map(|j| {
+                let a = [0.8191725133961645, 0.6710436067037893, 0.5497004779019703][j];
+                at.mode[j] + 2.0 * at.l[(j, j)] * (2.0 * (a * (i as f64 + 0.5)).fract() - 1.0)
+            })
+            .collect();
+        for (turn, (j, points)) in orbits(&z).into_iter().enumerate() {
+            let total: f64 = points.iter().map(|p| p.1).sum();
+            for &(by, weight) in &points[1..] {
+                let mut there = z.clone();
+                there[j] += by;
+                let back = &orbits(&there)[turn].1;
+                let near = |p: &&(f64, f64)| (p.0 + by).abs() < 1e-9;
+                let home =
+                    back.iter().skip(1).find(near).expect("the draw is in its point's orbit");
+                let share = home.1 / back.iter().map(|p| p.1).sum::<f64>();
+                let density = |z: &[f64]| (lowest - target.nll(z)).exp() / balanced.q(&at, z, turn);
+                let (out, back) = (density(&z) * weight / total, density(&there) * share);
+                assert!((out - back).abs() < 1e-9 * out.max(back), "{z:?} {j}: {out} and {back}");
+                flows += 1;
+                crossings += usize::from((target.nll(&z) - target.nll(&there)).abs() > 0.5);
+            }
+        }
+    }
+    assert!(flows > 1500 && crossings > 300, "{flows} flows, {crossings} over a step");
+
+    let z = at.mode.clone();
+    let g = target.nll_gradient(&z, None).expect("a gradient").gradient;
+    let score = balanced.score(&at, &z, &g, &target, &[]).expect("a score");
+    for (turn, (j, points)) in score.orbit.iter().enumerate() {
+        let total: f64 = points.iter().map(|p| p.1).sum();
+        for (by, weight) in points {
+            let drawn = (0..10_000)
+                .filter(|i| score.choose(turn + 2, (*i as f64 + 0.5) / 10_000.0) == (*j, *by));
+            assert!((drawn.count() as f64 / 10_000.0 - weight / total).abs() < 2e-4);
+        }
+    }
+}
+
+/// With the move a long chain has the moments of a quadrature on a posterior in two pieces, and
+/// changes the piece far more often.
+#[test]
+fn a_chain_that_moves_across_a_jump_samples_the_exact_posterior() {
+    use crate::estimation::saem_balanced::Balanced;
+    use crate::estimation::saem_hmc::{transition, Chain};
+    use rand::{RngExt, SeedableRng};
+    let text = MODEL.replace(
+        "  pk one_cpt_iv(cl=CL, v=V)",
+        "  pk one_cpt_iv(cl=CL, v=V)\n[scaling]\n  obs_scale = if (ETA_CL > 0) 0.5 else 1.0",
+    );
+    let model = parse_model_string(&text).expect("parses");
+    let s = Subject { observations: vec![5.5, 2.75], ..subject() };
+    let p = &model.default_params;
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    let target = Target::at(&model, &s, p, None, false);
+    let balanced = Balanced::new(&at, &jumping_axes(&model, &s), &target).expect("balanced");
+    let of = |z: &[f64]| {
+        let above = f64::from(u8::from(z[0] > 0.0));
+        [z[0], z[1], z[0] * z[0], z[0] * z[1], z[1] * z[1], above]
+    };
+    let lowest = target.nll(&at.mode);
+    let (mut mass, mut exact) = (0.0, [0.0; 6]);
+    const N: usize = 400;
+    for i in 0..N * N {
+        // The step is at the edge of a cell.
+        let x = |i: usize| -2.2 + 4.4 * (i as f64 + 0.5) / N as f64;
+        let z = [x(i % N), x(i / N)];
+        let w = (lowest - target.nll(&z)).exp();
+        mass += w;
+        exact.iter_mut().zip(of(&z)).for_each(|(e, f)| *e += w * f);
+    }
+    let run = |with: bool| {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3835);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let (mut crossed, mut batches) = (0, vec![[0.0; 6]; 50]);
+        for k in 0..20_000 {
+            let was = chain.z[0] > 0.0;
+            transition(&mut chain, &at.l, &target, &mut rng).expect("a gradient");
+            batches[k / 400].iter_mut().zip(of(&chain.z)).for_each(|(b, f)| *b += f / 400.0);
+            if with {
+                let g = chain.at.as_ref().expect("a gradient").0.clone();
+                let score = balanced.score(&at, &chain.z, &g, &target, &[]).expect("a score");
+                let (j, by) = score.choose(k, rng.random());
+                let mut z = chain.z.clone();
+                z[j] += by;
+                chain = Chain { nll: target.nll(&z), z, at: None };
+            }
+            crossed += usize::from((chain.z[0] > 0.0) != was);
+        }
+        (batches, crossed)
+    };
+    let (batches, crossed) = run(true);
+    for (j, exact) in exact.iter().map(|e| e / mass).enumerate() {
+        let n = batches.len() as f64;
+        let mean = batches.iter().map(|b| b[j]).sum::<f64>() / n;
+        let se =
+            (batches.iter().map(|b| (b[j] - mean).powi(2)).sum::<f64>() / (n * (n - 1.0))).sqrt();
+        println!("MOVE {j}: {mean:.5} exact {exact:.5} se {se:.5}");
+        assert!((mean - exact).abs() < 4.0 * se, "statistic {j}: {mean}, exact {exact}, se {se}");
+    }
+    let alone = run(false).1;
+    println!("MOVE crossings {crossed}, {alone} without");
+    assert!(crossed > 2 * alone, "{crossed} crossings with the move, {alone} without");
+}
+
+/// A move of an occasion's effect leaves θ and η as they are, from which a kept solve is known to
+/// hold: in a test build the kernel checks that a kept solve is the one at the chain's state.
+#[test]
+fn a_move_of_an_occasions_effect_drops_the_kept_solve() {
+    let text = MODEL
+        .replace("  theta TVV", "  theta TVLAG(1.2, 0.1, 5.0)\n  theta TVV")
+        .replace("  omega ETA_V ~ 0.05\n", "  omega ETA_LAG ~ 0.05\n  kappa KAPPA_LAG ~ 0.05\n")
+        .replace("  V  = TVV * exp(ETA_V)", "  V  = TVV\n  ALAG = TVLAG * exp(ETA_LAG + KAPPA_LAG)")
+        .replace("pk one_cpt_iv(cl=CL, v=V)", "pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)");
+    let model = parse_model_string(&text).expect("parses");
+    let one = |i: usize| Subject {
+        id: format!("{i}"),
+        doses: [0.0, 100.0].map(|t| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0)).to_vec(),
+        obs_times: vec![1.0, 1.5, 8.0, 101.0, 101.5, 108.0],
+        observations: vec![0.3, 4.5, 1.6 + 0.1 * i as f64, 0.2, 4.1, 1.5],
+        obs_cmts: vec![1; 6],
+        cens: vec![0; 6],
+        occasions: vec![1, 1, 1, 2, 2, 2],
+        dose_occasions: vec![1, 2],
+        ..Default::default()
+    };
+    let population = Population {
+        subjects: (0..5).map(one).collect(),
+        covariate_names: vec![],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::Hmc,
+        saem_n_exploration: 40,
+        saem_n_convergence: 40,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    let r = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+    assert_eq!(r.saem_n_subjects_hmc, Some(5));
 }
 
 /// The same for the score in every `ln σ`, under each residual error: no code of the correction
@@ -380,8 +551,10 @@ fn a_moved_eta_moves_its_corrections() {
     for (shift, a) in [(0.25, 1.0), (0.0, 1.3)] {
         newton.draws = vec![Some(of(0.0, 1.0))];
         newton.outer = [of(0.0, 1.0).outer, DMatrix::zeros(0, 0)];
+        newton.moves = vec![(Some((1, 0.5)), 1)];
         newton.recentred(1, shift);
         newton.rescaled(1, a);
+        assert_eq!(newton.take_move(0), Some((1, 0.5 * a)), "the point it goes to moves too");
         let (got, want) = (newton.draws[0].as_ref().unwrap(), of(shift, a));
         assert!(
             (&got.outer - &want.outer).amax() < 1e-14 && (&got.mean - &want.mean).amax() < 1e-14
@@ -510,6 +683,7 @@ fn a_subject_that_lost_its_gradient_stays_plain() {
             |_, _| None,
             |_| made.clone(),
             (&no_target, &[]),
+            |_| 0.0,
         );
         newton.means(&[vec![0.0]])[0][0]
     };
@@ -596,6 +770,7 @@ fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
         used: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
         gain: [1, 0].map(|n| DMatrix::from_element(n, n, 1.0)),
         balanced: vec![],
+        moves: vec![(None, 0)],
         blocks: vec![vec![]],
     };
     (newton, at)
@@ -615,6 +790,7 @@ fn a_draw_is_not_in_its_own_coefficient() {
             |_, _| None,
             |_| Some((vec![0.0], vec![g])),
             (&no_target, &[]),
+            |_| 0.0,
         );
         newton.means(&[vec![0.0]])[0][0]
     };
@@ -632,6 +808,7 @@ fn a_draw_is_not_in_its_own_coefficient() {
             |_, _| None,
             |_| Some((vec![0.0], vec![g])),
             (&no_target, &[]),
+            |_| 0.0,
         );
     }
     assert_eq!(newton.means(&[vec![0.0]])[0][0], -2.0, "never above one, four here");
@@ -655,6 +832,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |_, _| None,
             |_| Some((vec![mode + sd * white], vec![white / sd])),
             (&no_target, &[]),
+            |_| 0.0,
         );
     }
     let plain = DMatrix::from_element(1, 1, omega);
@@ -669,6 +847,7 @@ fn a_wall_met_late_does_not_take_omega_down() {
             |_, _| None,
             |_| Some((vec![0.75 * side], vec![10.0 * side / sd])),
             (&no_target, &[]),
+            |_| 0.0,
         );
         newton.average(
             &steady(f64::from(k).powf(-0.6), 1, 0),
@@ -825,6 +1004,7 @@ fn the_orbit_takes_out_noise_beside_a_jump_without_a_shift() {
                 |_, _| None,
                 |_| Some((z.clone(), g.clone())),
                 (&|_, f: &mut dyn FnMut(&Target)| f(&target), &[]),
+                |_| 0.0,
             );
             let Some(c) = newton.draws[0].as_ref() else { continue };
             assert!(c.sigma.is_empty());
@@ -1149,7 +1329,7 @@ fn a_small_omega_takes_whole_steps_at_once() {
     for white in [1.9, -0.3, 1.1] {
         let slope = white / sd * (1.0 + 0.02 * white);
         let draw = |_| Some((vec![sd * white], vec![slope]));
-        newton.draw(&at, false, |i| i, |_, _| None, |_, _| None, draw, (&no_target, &[]));
+        newton.draw(&at, false, |i| i, |_, _| None, |_, _| None, draw, (&no_target, &[]), |_| 0.0);
         newton.measure(|_| vec![sd * white]);
     }
     let gain = newton.gains(0, &DMatrix::from_element(1, 1, true), 0.1, false)[(0, 0)];
@@ -1229,7 +1409,7 @@ fn a_falling_omega_does_not_hide_what_the_correction_takes_off() {
         let z = z.sqrt() * [1.0, -1.0][k as usize % 2];
         let prior = |_, _| Some(DMatrix::from_element(1, 1, 1.0 / omega));
         let draw = |_| Some((vec![z], vec![z / omega]));
-        newton.draw(&at, false, |i| i, |_, _| None, prior, draw, (&no_target, &[]));
+        newton.draw(&at, false, |i| i, |_, _| None, prior, draw, (&no_target, &[]), |_| 0.0);
         newton.measure(|_| vec![z]);
     }
     let gain = newton.gains(0, &free, 0.1, false)[(0, 0)];
