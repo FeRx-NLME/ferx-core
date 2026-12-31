@@ -18628,6 +18628,79 @@ fn a_gap_clock_ode_hazard_is_exact() {
     }
 }
 
+/// A `TENTRY` before the subject's first record has no hazard before it: the term and its
+/// gradient are those without it, for a lagged single event and for a gap-clock hazard, whose
+/// event rows also need not be in time order.
+#[cfg(feature = "survival")]
+#[test]
+fn a_delayed_entry_before_the_first_record_adds_no_hazard() {
+    use std::io::Write;
+    let src = r"
+[parameters]
+  theta TVCL(2.0, 0.1, 20)
+  theta TVLAG(0.5, 0.01, 2)
+  theta TVH0(0.02, 0.0001, 1.0)
+  omega ETA_H ~ 0.1
+  sigma SIG ~ 0.1 (sd)
+[individual_parameters]
+  CL    = TVCL
+  V     = 10
+  ALAG1 = TVLAG
+  H0    = TVH0 * exp(ETA_H)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -(CL/V) * central
+[event_model]
+  cmt    = 3
+  type   = tte
+  hazard = H0 * exp(-0.1 * central / V)
+[error_model]
+  DV ~ proportional(SIG)
+";
+    let reset = src
+        .replace("ALAG1 = TVLAG", "QLAG  = TVLAG")
+        .replace("type   = tte", "type   = rtte\n  clock  = reset")
+        .replace("hazard = H0 *", "hazard = H0 * (1 + TSLE / 10) *");
+    let head = "ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,TENTRY\n1,5,.,1,100,1,0,1,0\n1,6,5,0,.,2,0,0,0\n";
+    let eta = [0.3];
+    let run = |src: &str, rows: &str| {
+        let model = parse_model_string(src).unwrap();
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(format!("{head}{rows}").as_bytes()).unwrap();
+        let (pop, _) = crate::api::read_population_for(
+            &model,
+            &None,
+            f.path().to_str().unwrap(),
+            None,
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (s, theta) = (&pop.subjects[0], &model.default_params.theta);
+        let mut nll = 0.0;
+        crate::stats::likelihood::accumulate_non_gaussian_nll(
+            &model, s, theta, &eta, None, 1.0, &mut nll,
+        );
+        let (_, ge) = ferx_model::survival::tte_subject_eta_grad(&model, s, theta, &eta).unwrap();
+        let (_, gt) = non_gaussian_theta_score(&model, s, theta, &eta).unwrap();
+        std::iter::once(nll).chain(ge).chain(gt).collect::<Vec<f64>>()
+    };
+    let same = |a: &[f64], b: &[f64], what: &str| {
+        for (x, y) in a.iter().zip(b) {
+            assert!(x.is_finite() && (x - y).abs() < 1e-6, "{what}: {a:?} vs {b:?}");
+        }
+    };
+    let row = |t: u32, dv: u32, entry: u32| format!("1,{t},{dv},0,.,3,0,0,{entry}\n");
+    let single = run(src, &row(12, 1, 0));
+    same(&run(src, &row(12, 1, 2)), &single, "lagged");
+    let (a, b) = (row(12, 1, 0), row(20, 0, 0));
+    let sorted = run(&reset, &format!("{a}{b}"));
+    same(&run(&reset, &format!("{}{b}", row(12, 1, 2))), &sorted, "clock reset");
+    same(&run(&reset, &format!("{b}{a}")), &sorted, "rows out of order");
+}
+
 /// A subject with event rows only (a placebo subject: no dose, no concentration) in a
 /// drug-driven hazard: nothing acts, so `H = h·t` with `h = TVH0·e^η` from `t = 0`. A lagged
 /// model and a `TIME`-reading one both take the event walk for it, which must start at zero and
