@@ -10,7 +10,7 @@ This page is the background of [`saem_kernel = hmc`](saem.qmd#saem-hmc): where e
 
 Each subject's conditional mode $\hat z$ and the Gauss-Newton curvature there,
 $$H = G^\top R^{-1}G + \tfrac12\nabla R^\top R^{-2}\nabla R + \Omega^{-1},\qquad L L^\top = H^{-1},$$
-define $z = \hat z + Lx$. The posterior of $x$ is close to a unit normal, on which one leapfrog step $\varepsilon$ rotates $(x, p)$ by $a$, $\cos a = 1-\varepsilon^2/2$, and conserves $\lVert p\rVert^2 + (1-\varepsilon^2/4)\lVert x\rVert^2$. Everything below follows from these two facts, so nothing is adapted.
+define $z = \hat z + Lx$. $z$ holds η and the occasion effects, one block per occasion, or per group of each level under [nested levels](../model-file/iov.qmd#nested-levels-scope), each with its level's Ω as prior. The posterior of $x$ is close to a unit normal, on which one leapfrog step $\varepsilon$ rotates $(x, p)$ by $a$, $\cos a = 1-\varepsilon^2/2$, and conserves $\lVert p\rVert^2 + (1-\varepsilon^2/4)\lVert x\rVert^2$. Everything below follows from these two facts, so nothing is adapted.
 
 | Part | Source |
 |---|---|
@@ -25,7 +25,7 @@ define $z = \hat z + Lx$. The posterior of $x$ is close to a unit normal, on whi
 | Second try only after an acceptance below 1/6 | Our choice, derived [below](#saem-hmc-second-try). That a second stage may depend on the first is Tierney and Mira 1999 and Green and Mira 2001 |
 | Second try's steps halved where the energy asks for it | The macro step of Tran, Kleppe and Bou-Rabee 2026 (arXiv 2610.16506, Algorithm 1), which is the step within an orbit of WALNUTS (Bou-Rabee, Carpenter, Kleppe and Liu, arXiv 2506.18746). Its use as the second stage of a delayed rejection, the tolerance ln 6 and the limit of four halvings are our choice |
 | Renewal of mode and curvature | Our choice: when the Robbins-Monro steps of σ since the last one sum to one |
-| A subject whose mode is not found | The Gauss-Newton curvature at the chain's state, positive definite at any point, until a renewal finds the mode. Any fixed positive definite scale leaves the target invariant (Neal 2011, §4.1). Our choice; on the prior's scale, $\mathrm{chol}(\Omega)$, such a chain stood still through the averaging phase of a test fit |
+| A subject whose mode is not found | The Gauss-Newton curvature at the chain's state, positive definite at any point, until a renewal finds the mode. A scale read from the state does not leave the target invariant: renewed every 14, 5 and 1 transitions on the narrow-tail posterior it put the mean of the absorption effect 20, 47 and 74 standard errors low and halved the upper tail or worse. So it is renewed in the exploration only and fixed through the averaging phase (adaptation that stops, as in Roberts and Rosenthal 2007); fixed, the same chain is within 0.6 standard errors. Our choice; on the prior's scale, $\mathrm{chol}(\Omega)$, such a chain stood still through the averaging phase of a test fit |
 | θ without a random effect | Conditional augmentation: van Dyk and Meng 2001, §2, after Meng and van Dyk 1997. Its use for a θ without a random effect in SAEM is ours |
 
 ## Alternatives measured {#saem-hmc-alternatives}

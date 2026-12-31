@@ -85,9 +85,28 @@ pub fn find_exp_eta_in_mul<'a, V: RhsView<'a>>(v: V, n_bsv: usize) -> Option<usi
     }
     match v.expr() {
         Expression::UnaryFn(name, arg) if name == "exp" => {
-            let arg = v.child(arg);
+            let mut arg = v.child(arg);
             if let Expression::Eta(j) = arg.expr() {
                 return Some(*j);
+            }
+            // exp(ETA + KAPPA1 + KAPPA2), one κ per level (#3784): a κ term (bare or
+            // weighted) after a sum that reads a BSV η leaves that sum's reference.
+            while let Expression::BinOp(l, BinOp::Add, r) = arg.expr() {
+                let (l, r) = (arg.child(l), arg.child(r));
+                let reads = |e: &Expression, bsv: bool| {
+                    let mut found = false;
+                    visit_expr_nodes(e, &mut |n| {
+                        found |= matches!(n, Expression::Eta(j) if (*j < n_bsv) == bsv);
+                    });
+                    found
+                };
+                let sum = matches!(l.expr(), Expression::BinOp(_, BinOp::Add, _));
+                if !(sum && reads(l.expr(), true) && reads(r.expr(), false))
+                    || reads(r.expr(), true)
+                {
+                    break;
+                }
+                arg = l;
             }
             // exp(ETA1 + ETA2) — IIV+IOV combined pattern.
             if let Expression::BinOp(l, BinOp::Add, r) = arg.expr() {

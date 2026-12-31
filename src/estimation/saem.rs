@@ -29,6 +29,7 @@ use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_hmc::{
     likeliest_class, transition, Chain, Chains, Posterior, Renewal, Target,
 };
+use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
 use crate::stats::likelihood::{
@@ -260,9 +261,10 @@ thread_local! {
     pub(crate) static LAST_IMH_SNAPSHOT:
         std::cell::Cell<Option<crate::estimation::saem_imh::ImhSnapshot>> =
         const { std::cell::Cell::new(None) };
-    /// The posteriors of `saem_kernel = hmc` without a mode at the end of the last [`run_saem`]
-    /// on this thread.
-    pub(crate) static LAST_WITHOUT_MODE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The scales of the posteriors of `saem_kernel = hmc` without a mode at the end of the last
+    /// [`run_saem`] on this thread.
+    pub(crate) static LAST_WITHOUT_MODE: std::cell::RefCell<Vec<DMatrix<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// Every scale of the random walk at the end of the last [`run_saem`] on this thread: per
     /// subject the block scale, the occasion scale and each η's componentwise scale.
     pub(crate) static LAST_WALK_SCALES: std::cell::RefCell<Vec<Vec<f64>>> =
@@ -2378,7 +2380,8 @@ pub(crate) fn mh_steps_componentwise(
 // Per-occasion kappa MH step for IOV models
 // ---------------------------------------------------------------------------
 
-/// Run one symmetric random-walk MH proposal for each occasion's kappa.
+/// Run one symmetric random-walk MH proposal for each occasion's kappa, under nested levels
+/// for each group of each level's.
 ///
 /// For each occasion k, proposes `κ_k_prop = κ_k + step_scale · L_iov · z` and
 /// accepts/rejects using the full IOV individual NLL (includes both the kappa
@@ -2408,23 +2411,45 @@ pub(crate) fn mh_kappa_steps(
     // one: this is a per-proposal allocation otherwise.
     pk_scratch: &mut EventPkParams,
 ) -> (usize, usize, f64) {
-    let n_kappa = omega_iov.matrix.nrows();
+    // What one proposal moves: the κs `ks` of the cells `cells`. An occasion, or under
+    // nested levels a group of a level, shared by its cells.
+    let blocks: Vec<(Vec<usize>, Vec<usize>)> =
+        match crate::stats::nested_levels::NestedLayout::of(model, subject) {
+            Some(n) => (0..model.nested_levels().map_or(0, |l| l.levels.len()))
+                .flat_map(|level| {
+                    let n = &n;
+                    (0..n.level_count(level)).map(move |g| {
+                        let cells = (0..n.n_cells()).filter(|&c| n.cell_group(c, level) == g);
+                        (n.kappas_at(level), cells.collect())
+                    })
+                })
+                .collect(),
+            None => (0..kappas.len())
+                .map(|k| ((0..omega_iov.matrix.nrows()).collect(), vec![k]))
+                .collect(),
+        };
     let l = &omega_iov.chol;
     let mut nll = nll_current;
     let mut n_accepted = 0;
-    let n_occ = kappas.len();
+    let n_blocks = blocks.len();
 
-    for k in 0..n_occ {
-        let z: Vec<f64> = (0..n_kappa).map(|_| rng.sample(StandardNormal)).collect();
+    for (ks, cells) in blocks {
+        let z: Vec<f64> = (0..ks.len()).map(|_| rng.sample(StandardNormal)).collect();
         let z_vec = DVector::from_column_slice(&z);
-        let perturbation = l * z_vec;
+        // No `block_kappa` spans two levels, so this is the factor of the level's Ω.
+        let perturbation = if ks.len() == l.nrows() {
+            l * z_vec
+        } else {
+            l.select_rows(&ks).select_columns(&ks) * z_vec
+        };
 
-        let kap_prop: Vec<f64> =
-            (0..n_kappa).map(|j| kappas[k][j] + step_scale * perturbation[j]).collect();
-
-        // Temporarily substitute kappa_k with the proposal.
-        let old_kap = kappas[k].clone();
-        kappas[k] = kap_prop;
+        // Temporarily substitute the proposal.
+        let old: Vec<Vec<f64>> = cells.iter().map(|&c| kappas[c].clone()).collect();
+        for &c in &cells {
+            for (j, &k) in ks.iter().enumerate() {
+                kappas[c][k] += step_scale * perturbation[j];
+            }
+        }
 
         let nll_prop = individual_nll_iov_with_scratch_and_schedule(
             model,
@@ -2446,11 +2471,13 @@ pub(crate) fn mh_kappa_steps(
             n_accepted += 1;
         } else {
             // Reject — restore old kappa
-            kappas[k] = old_kap;
+            for (c, old) in cells.into_iter().zip(old) {
+                kappas[c] = old;
+            }
         }
     }
 
-    (n_accepted, n_occ, nll)
+    (n_accepted, n_blocks, nll)
 }
 
 // ---------------------------------------------------------------------------
@@ -4656,9 +4683,37 @@ impl Hmc {
     }
 }
 
-/// A chain's `[η, κ₁..κ_K]`.
-fn stacked(eta: &[f64], kappas: &[Vec<f64>]) -> Vec<f64> {
-    eta.iter().chain(kappas.iter().flatten()).copied().collect()
+/// `f` on every κ block of the current draws: its κs (model order) and their values, one block
+/// per occasion, or under nested levels per group of each level.
+fn for_kappa_groups(
+    model: &CompiledModel, population: &Population, etas: &[Vec<f64>], kappas: &[Vec<Vec<f64>>],
+    mut f: impl FnMut(&[usize], &[f64]),
+) {
+    for (subject, (eta, cells)) in population.subjects.iter().zip(etas.iter().zip(kappas)) {
+        let z = levels::chain_z(model, subject, eta, cells);
+        for (ks, at) in levels::kappa_blocks(model, subject, z.len()) {
+            f(&ks, &z[at..at + ks.len()]);
+        }
+    }
+}
+
+/// `E[κκᵀ]` over the blocks of [`for_kappa_groups`], each entry over the blocks that hold it.
+/// An entry across two levels is in none, and stays zero.
+pub(crate) fn kappa_second_moment(
+    model: &CompiledModel, population: &Population, etas: &[Vec<f64>], kappas: &[Vec<Vec<f64>>],
+) -> DMatrix<f64> {
+    let n = model.n_kappa;
+    let (mut sum, mut count) = (DMatrix::zeros(n, n), DMatrix::<f64>::zeros(n, n));
+    for_kappa_groups(model, population, etas, kappas, |ks, v| {
+        for (a, &i) in ks.iter().enumerate() {
+            for (b, &j) in ks.iter().enumerate() {
+                sum[(i, j)] += v[a] * v[b];
+                count[(i, j)] += 1.0;
+            }
+        }
+    });
+    sum.zip_apply(&count, |s, c| *s /= c.max(1.0));
+    sum
 }
 
 /// The M-step of the θ that no random effect carries, every draw's η moved along its mode response
@@ -4679,7 +4734,7 @@ fn mode_response_mstep(
     if cols.is_empty() {
         return;
     }
-    let (n_eta, n_kappa, n) = (model.n_eta, model.n_kappa, state.etas.len());
+    let (n_kappa, n) = (model.n_kappa, state.etas.len());
     let mut params = saem_state_to_params(state, init_params, n_kappa);
     for (t, (v, &x)) in params.theta.iter_mut().zip(log_theta.iter()).enumerate() {
         *v = if packs_log[t] { x.pexp() } else { x };
@@ -4708,8 +4763,9 @@ fn mode_response_mstep(
         gamma,
     };
     // Every draw, the occasion effects stacked under its η.
+    let states = population.subjects.iter().zip(state.etas.iter().zip(&state.kappas));
     let mut z: Vec<Vec<f64>> =
-        state.etas.iter().zip(&state.kappas).map(|(e, ks)| stacked(e, ks)).collect();
+        states.map(|(s, (e, ks))| levels::chain_z(model, s, e, ks)).collect();
     if n_kappa == 0 {
         z.extend(extra.iter().flatten().cloned());
     }
@@ -4731,12 +4787,10 @@ fn mode_response_mstep(
         *k = solve.map(|s| (Vec::new(), s)).into();
     }
     let mut z = z.into_iter();
-    for (e, ks) in state.etas.iter_mut().zip(&mut state.kappas) {
+    for (s, (e, ks)) in population.subjects.iter().zip(state.etas.iter_mut().zip(&mut state.kappas))
+    {
         let v = z.next().expect("one per chain");
-        e.copy_from_slice(&v[..n_eta]);
-        for (k, v) in ks.iter_mut().zip(v[n_eta..].chunks(n_kappa.max(1))) {
-            k.copy_from_slice(v);
-        }
+        levels::set_state(model, s, &v, e, ks);
     }
     for (e, v) in extra.iter_mut().flatten().zip(z) {
         *e = v;
@@ -6073,17 +6127,19 @@ pub fn run_saem(
                     .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
                 let params = by_class.get(class).unwrap_or(&base);
                 // A mode is followed from one that was found, and looked for again at every
-                // renewal where none was; until then the curvature at the chain's state stands
-                // in, and the random walk where there is none either.
-                let old = hmc.at.get(c).and_then(Option::as_ref).filter(|p| p.laplace);
+                // renewal where none was. Until then the curvature at the chain's state stands
+                // in: a scale that depends on the state, so the averaging phase keeps the one
+                // it starts with. The random walk serves where there is none either.
+                let kept = hmc.at.get(c).and_then(Option::as_ref);
+                let old = kept.filter(|p| p.laplace);
                 let subject = &population.subjects[i];
                 let schedule = schedules[i].as_ref();
                 let warm = old.map(|p| p.mode.as_slice());
                 let new = Posterior::at(model, subject, params, warm, schedule, options)
-                    .or_else(|| old.cloned())
+                    .or_else(|| old.or(kept.filter(|_| k > k1)).cloned())
                     .or_else(|| {
-                        let z = stacked(&state.etas[i], &state.kappas[i]);
-                        Posterior::around(model, subject, params, z)
+                        let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                        (k <= k1).then(|| Posterior::around(model, subject, params, z))?
                     })?;
                 if chains == Chains::Stay {
                     return Some((new, 0.0));
@@ -6108,11 +6164,9 @@ pub fn run_saem(
                     let log_p = log_p.unwrap_or_else(|| vec![0.0]);
                     let Some(class) = likeliest_class(&log_p, &own) else { continue };
                     let Some((p, nll)) = &own[class] else { continue };
-                    let (eta, kappas) = p.mode.split_at(n_eta);
-                    state.etas[i].copy_from_slice(eta);
-                    for (kap, v) in state.kappas[i].iter_mut().zip(kappas.chunks(n_kappa.max(1))) {
-                        kap.copy_from_slice(v);
-                    }
+                    let subject = &population.subjects[i];
+                    let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+                    levels::set_state(model, subject, &p.mode, eta, kappas);
                     state.nll_cache[i] = *nll;
                     if let Some(mix) = saem_mix.as_mut() {
                         mix.classes[i] = class;
@@ -6213,7 +6267,7 @@ pub fn run_saem(
                 bool,
                 usize,
                 crate::estimation::saem_imh::ImhSlot,
-                Option<(Vec<f64>, Option<(Vec<f64>, Solve)>, bool)>,
+                Option<(Vec<Vec<f64>>, Option<(Vec<f64>, Solve)>, bool)>,
             )> = state
                 .etas
                 .par_iter()
@@ -6327,17 +6381,19 @@ pub fn run_saem(
                                 theta_score: hmc_ref.joint,
                             };
                             let mut chain = Chain {
-                                z: stacked(&eta_work, kappas_i),
+                                z: levels::chain_z(model, subject, &eta_work, kappas_i),
                                 nll,
                                 at: hmc_ref.take(i, log_theta_ref, &state.etas),
                             };
                             // Where it has no gradient the random walk below serves the
                             // subject in this iteration, from the same state.
                             if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
-                                let kappas = chain.z.split_off(n_eta);
+                                let mut eta = vec![0.0; n_eta];
+                                let mut kappas = kappas_i.clone();
+                                levels::set_state(model, subject, &chain.z, &mut eta, &mut kappas);
                                 #[rustfmt::skip]
                                 return (
-                                    chain.z, chain.nll, 0, 0, vec![0; n_eta], 0, true,
+                                    eta, chain.nll, 0, 0, vec![0; n_eta], 0, true,
                                     mix_class, imh_slot, Some((kappas, chain.at, moved)),
                                 );
                             }
@@ -6521,9 +6577,7 @@ pub fn run_saem(
                 let mut moved = n_acc + per_eta_acc_cw.iter().sum::<usize>();
                 if let Some((kappas, at, hmc_moved)) = by_hmc {
                     hmc.kept[i] = at.into();
-                    for (kap, v) in state.kappas[i].iter_mut().zip(kappas.chunks(n_kappa.max(1))) {
-                        kap.copy_from_slice(v);
-                    }
+                    state.kappas[i] = kappas;
                     moved += usize::from(hmc_moved);
                     iter_hmc.0 += usize::from(hmc_moved);
                     iter_hmc.1 += 1;
@@ -6839,19 +6893,9 @@ pub fn run_saem(
 
         // ---- Step 2b: SA update for Omega_iov (IOV only) ----
         // s2_iov = (1 - γ) s2_iov + γ · (1/N_occ) Σᵢ Σₖ κᵢₖ κᵢₖᵀ
+        // Under nested levels each Ω_L averages over the groups of its level, not the cells.
         if n_kappa > 0 {
-            let mut kappa_outer = DMatrix::zeros(n_kappa, n_kappa);
-            let mut n_total_occ = 0_usize;
-            for kappas_i in &state.kappas {
-                for kap in kappas_i {
-                    let kv = DVector::from_column_slice(kap);
-                    kappa_outer += &kv * kv.transpose();
-                    n_total_occ += 1;
-                }
-            }
-            if n_total_occ > 0 {
-                kappa_outer /= n_total_occ as f64;
-            }
+            let kappa_outer = kappa_second_moment(model, population, &state.etas, &state.kappas);
             state.s2_iov = (1.0 - gamma_omega) * &state.s2_iov + gamma_omega * &kappa_outer;
         }
 
@@ -7081,8 +7125,25 @@ pub fn run_saem(
                 }
             }
             if let Some(dm) = kappa_density_mstep.as_mut() {
-                let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
-                dm.sa_step(model, &kdraws, &mut state.omega_iov_mat, &mut theta_nat, gamma_omega);
+                if let Some(nested) = model.nested_levels() {
+                    // One draw per group, read by the densities of its level alone.
+                    let (mut draws, mut level) = (Vec::new(), Vec::new());
+                    for_kappa_groups(model, population, &state.etas, &state.kappas, |ks, v| {
+                        let mut draw = vec![0.0; n_kappa];
+                        ks.iter().zip(v).for_each(|(&k, &v)| draw[k] = v);
+                        draws.push(draw);
+                        level.push(nested.kappa_level[ks[0]]);
+                    });
+                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
+                        level[i] == nested.kappa_level[d.etas()[0]]
+                    };
+                    let omega = &mut state.omega_iov_mat;
+                    dm.sa_step_where(model, &draws, &keep, omega, &mut theta_nat, gamma_omega);
+                } else {
+                    let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
+                    let omega = &mut state.omega_iov_mat;
+                    dm.sa_step(model, &kdraws, omega, &mut theta_nat, gamma_omega);
+                }
             }
             for &t in &density_owned_thetas {
                 log_theta[t] = pack_theta(t, theta_nat[t]);
@@ -7129,7 +7190,7 @@ pub fn run_saem(
                     crate::parser::model_parser::MixtureClassGuard::enter(m.classes[i] + 1)
                 });
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
-                let z = stacked(&state.etas[i], &state.kappas[i]);
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
                 Target::at(model, subject, &params, schedule, false).holds(&z, kept)
             });
             if verbose && hmc.distrust {
@@ -7756,7 +7817,7 @@ pub fn run_saem(
             let rescored = crate::par::map(n_subjects, |i| {
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 let target = Target::at(model, subject, &params, schedule, hmc.joint);
-                let z = stacked(&state.etas[i], &state.kappas[i]);
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
                 let solve = hmc.take(i, &log_theta, &state.etas).map(|k| k.1);
                 match hmc.at[i].as_ref().and_then(|_| target.nll_gradient(&z, solve)) {
                     Some(at) => (at.nll, Some((at.gradient, at.solve)).into()),
@@ -8086,7 +8147,10 @@ pub fn run_saem(
     #[cfg(test)]
     LAST_BLOCK_STEP_SCALES.with(|c| c.replace(state.step_scales.clone()));
     #[cfg(test)]
-    LAST_WITHOUT_MODE.with(|c| c.set(hmc.at.iter().flatten().filter(|p| !p.laplace).count()));
+    LAST_WITHOUT_MODE.with(|c| {
+        let without = hmc.at.iter().flatten().filter(|p| !p.laplace);
+        c.replace(without.map(|p| p.l.clone()).collect())
+    });
     #[cfg(test)]
     LAST_WALK_SCALES.with(|c| {
         let of = |i: usize| {

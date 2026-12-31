@@ -13,6 +13,7 @@
 use crate::estimation::inner_optimizer::Solve;
 use crate::estimation::saem_hmc::{prior_precision, Posterior, Target};
 use crate::estimation::saem_imh::eta_jacobian_and_preds;
+use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::sens::focei_kernel::{focei_information, LikCtx, OmegaT, ParT};
@@ -41,6 +42,8 @@ impl Response {
         chain: &[f64],
     ) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
         let (ne, nk, nt) = (eta.len(), cols.len(), theta.len());
+        // The engine reads one κ per cell and differentiates over `z`'s axes.
+        let eta = &*levels::stacked(model, subject, eta);
         if subject.observations.is_empty() {
             // No prediction rows: event records, whose curvature is exact, or nothing at all.
             return Some((Vec::new(), Vec::new()));
@@ -82,7 +85,7 @@ impl Response {
         // FOCEI's expected information over (η, κ), for every residual model, at once: κ has no
         // prior, so its block of Ω⁻¹ is zero.
         let mut inv = vec![vec![0.0; ne + nk]; ne + nk];
-        let prior = prior_precision(model, params, ne);
+        let prior = prior_precision(model, params, subject, ne);
         for (a, row) in inv.iter_mut().enumerate().take(ne) {
             for (b, v) in row.iter_mut().enumerate().take(ne) {
                 *v = prior[(a, b)];
@@ -234,7 +237,8 @@ impl ShiftStep<'_> {
             Some(at) => at.solve.d_theta.clone(),
             None => {
                 let sigma = &self.params.sigma.values;
-                fixed_eta_data_score(model, target.subject, theta, sigma, z)?.1
+                let z = levels::stacked(model, target.subject, z);
+                fixed_eta_data_score(model, target.subject, theta, sigma, &z)?.1
             }
         };
         let mut s = DVector::from_fn(cols.len(), |c, _| chain[c] * of_theta[cols[c]]);

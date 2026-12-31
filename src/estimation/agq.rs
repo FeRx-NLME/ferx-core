@@ -76,6 +76,7 @@
 use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
+use crate::estimation::saem_levels;
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use nalgebra::{DMatrix, DVector};
@@ -270,7 +271,25 @@ impl Stack {
 
     /// Dimension of the integration variable.
     fn d(&self) -> usize {
-        stacked_width(self.n_eta, self.n_kappa, self.n_occ)
+        self.omega_joint_inv.nrows()
+    }
+
+    /// Under nested levels the integral is over one κ block per group of each level
+    /// ([`saem_levels`]), not one per cell.
+    fn on_axes(
+        mut self, model: &CompiledModel, subject: &Subject, params: &ModelParameters,
+    ) -> Self {
+        if model.has_nested_levels() && self.is_iov() {
+            let n = saem_levels::width(model, subject);
+            self.omega_joint_inv = saem_levels::prior(model, params, subject, n).0;
+            let sd = |v: f64| v.max(0.0).sqrt();
+            self.prior_sd.truncate(self.n_eta);
+            let iov = params.omega_iov.as_ref().expect("is_iov");
+            for (ks, _) in saem_levels::kappa_blocks(model, subject, n) {
+                self.prior_sd.extend(ks.iter().map(|&k| sd(iov.matrix[(k, k)])));
+            }
+        }
+        self
     }
 
     fn is_iov(&self) -> bool {
@@ -345,6 +364,21 @@ impl Stack {
             );
         }
         let eta = &b[..self.n_eta];
+        if model.has_nested_levels() {
+            let cells = saem_levels::stacked(model, subject, b);
+            let kappas: Vec<&[f64]> = cells[self.n_eta..].chunks(self.n_kappa).collect();
+            return crate::stats::likelihood::individual_nll_iov_with_scratch(
+                model,
+                subject,
+                &params.theta,
+                eta,
+                &kappas,
+                &params.omega,
+                params.omega_iov.as_ref(),
+                &params.sigma.values,
+                scratch,
+            );
+        }
         const INLINE_OCCASIONS: usize = 16;
         #[cfg(test)]
         let force_legacy = LEGACY_KAPPA_SLICE_ALLOCATION.load(std::sync::atomic::Ordering::Relaxed);
@@ -473,7 +507,10 @@ fn anchor_hessian(
     match anchor {
         HessianAnchor::Exact => {
             if let Some(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian(
-                model, subject, params, b_hat,
+                model,
+                subject,
+                params,
+                &saem_levels::stacked(model, subject, b_hat),
             ) {
                 return Some(h);
             }
@@ -484,7 +521,8 @@ fn anchor_hessian(
             })
         }
         HessianAnchor::GaussNewton => {
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, b_hat)
+            let cells = saem_levels::stacked(model, subject, b_hat);
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &cells)
         }
     }
 }
@@ -812,8 +850,10 @@ fn agq_population_nll_impl(
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
         let subject = &population.subjects[i];
         let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let stack = Stack::new(model, params, subj_kappas.len());
-        let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let subject = &population.subjects[i];
+        let stack = Stack::new(model, params, subj_kappas.len()).on_axes(model, subject, params);
+        let cells = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let b_hat = saem_levels::compact(model, subject, cells);
         let schedule = schedules.and_then(|s| s[i].as_ref());
         agq_subject_evaluate(
             model,

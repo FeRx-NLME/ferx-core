@@ -3129,9 +3129,9 @@ pub fn tangent_forward(
 }
 
 /// The predictions and their derivatives in every effect and in θ `cols` (row-major
-/// `n_obs × (n_eta + cols.len())`), from one forward. `None` outside the recorders' scope, for an
-/// SDE model, under nested levels, or beyond the widest kernel. A FREM covariate row holds the
-/// PK prediction's values, for the caller to replace.
+/// `n_obs × (n_eta + cols.len())`, under nested levels `n_axes + cols.len()`), from one forward.
+/// `None` outside the recorders' scope, for an SDE model, or beyond the widest kernel. A FREM
+/// covariate row holds the PK prediction's values, for the caller to replace.
 pub fn joint_jacobian(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &[usize],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
@@ -3139,10 +3139,12 @@ pub fn joint_jacobian(
         return None;
     }
     let (rec, _, axes, lay) = resolve(model, subject, theta, eta, None)?;
-    if axes.len() != eta.len() || !(std::ptr::eq(rec, model) || recorder_in_scope(rec)) {
+    let shared = model.has_nested_levels();
+    if (axes.len() != eta.len() && !shared) || !(std::ptr::eq(rec, model) || recorder_in_scope(rec))
+    {
         return None;
     }
-    tangent_forward(rec, subject, lay.as_deref(), theta, &axes, eta.len(), cols)
+    tangent_forward(rec, subject, lay.as_deref(), theta, &axes, axes.len(), cols)
         .filter(|(f, j)| f.iter().chain(j).all(|v| v.is_finite()))
 }
 

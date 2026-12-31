@@ -4922,14 +4922,16 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         );
     }
 
-    // Nested levels (#1082) are integrated by the FOCE / FOCEI marginal alone for now;
-    // every other estimator (and FOCEI's quadrature refinement) is enabled later, each
-    // with its own anchor. A residual `correlation` line is composed with them in a
-    // later step too.
+    // Nested levels (#1082) are integrated by the FOCE / FOCEI marginal and by SAEM, which
+    // draws the random effects; every other estimator (and FOCEI's quadrature refinement) is
+    // enabled later, each with its own anchor.
     if model.has_nested_levels() {
         let refused = chain
             .iter()
-            .find(|&&m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
+            .find(|&&m| {
+                use EstimationMethod::{Foce, FoceI, Saem};
+                !matches!(m, Foce | FoceI | Saem)
+            })
             .map(|m| format!("method = {}", m.label().to_lowercase()))
             .or_else(|| {
                 (options.n_agq > 1 && chain.contains(&EstimationMethod::FoceI))
@@ -4943,7 +4945,8 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                     "E_NESTED_LEVEL_METHOD_UNSUPPORTED",
                     format!(
                         "{what} is not yet supported on a model with nested levels (more than \
-                         one `level`). Fit it with method = focei (or foce) at n_agq = 1."
+                         one `level`). Fit it with method = focei (or foce) at n_agq = 1, or \
+                         method = saem."
                     ),
                 )
                 .with_block("fit_options"),
