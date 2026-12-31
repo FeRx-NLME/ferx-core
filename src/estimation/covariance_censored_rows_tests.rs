@@ -5,9 +5,9 @@ use crate::sens::ode_provider::adjoint::{
     subject_adjoint_cov_block_with_gradient_at, Objective, PackedPoint,
 };
 
-/// [`subject_cov_block`]'s differences against the exact second derivatives, one sigma and two,
-/// FOCEI and Laplace. Measured, relative to the largest entry: 5.7e-7 at worst, and 2.7e-4 at the
-/// step of a differenced objective, 1e-2.
+/// [`subject_cov_block`]'s differences against those of two wide steps extrapolated to none
+/// (Richardson), one sigma and two, FOCEI and Laplace, relative to the largest entry. The exact
+/// second derivatives do not exist for such a subject: they are declined, and the R matrix is not.
 /// Dies under: a mode that is not re-solved at the moved point.
 #[test]
 fn a_differenced_block_is_the_exact_one() {
@@ -60,33 +60,32 @@ fn a_differenced_block_is_the_exact_one() {
             );
             let b = ebe.eta.as_slice();
             let pt = PackedPoint::new(template, &x).unwrap();
-            let clock = std::time::Instant::now();
-            let (g, exact) = subject_adjoint_cov_block_with_gradient_at(
+            let exact = subject_adjoint_cov_block_with_gradient_at(
                 model, subject, &pt, b, objective, &axes,
-            )
-            .unwrap();
-            let slow = clock.elapsed();
-            let clock = std::time::Instant::now();
-            let (dg, differenced) =
+            );
+            assert!(exact.is_none());
+            // The R matrix of the covariance step and of the outer Newton steps still forms.
+            let modes = [ebe.eta.clone()];
+            let AnalyticCovAssembly::Full(r) =
+                analytic_cov_assembly(model, &pop, template, &x, &modes, &[Vec::new()], &options)
+            else {
+                panic!("{error}, {objective:?}: no R matrix");
+            };
+            assert!(r.iter().all(|v| v.is_finite()));
+            let (_, differenced) =
                 subject_cov_block(model, subject, template, &pt, &x, b, objective, &axes, &options)
                     .unwrap();
-            let fast = clock.elapsed();
-            let gap = |h: &DMatrix<f64>| (h - &exact).amax() / exact.amax();
-            let wide = differenced_cov_block(
-                model, subject, template, &x, b, objective, &axes, &options, 1e-2,
-            )
-            .unwrap()
-            .1;
-            println!(
-                "{error}, {objective:?}: {:.1e}, step 1e-2 {:.1e}; {fast:.1?} against {slow:.1?}",
-                gap(&differenced),
-                gap(&wide)
-            );
-            let gradients = g.iter().zip(&dg).map(|(a, b)| (a - b).abs());
-            assert!(
-                gradients.fold(0.0, |a: f64, b| if b > a || b.is_nan() { b } else { a }) < 1e-6
-            );
-            assert!(gap(&differenced) < 1e-4, "{error}, {objective:?}: {:e}", gap(&differenced));
+            let wide = |eps: f64| {
+                differenced_cov_block(
+                    model, subject, template, &x, b, objective, &axes, &options, eps,
+                )
+                .unwrap()
+                .1
+            };
+            let limit = (wide(5e-3) * 4.0 - wide(1e-2)) / 3.0;
+            let gap = (&differenced - &limit).amax() / limit.amax();
+            println!("{error}, {objective:?}: {gap:.1e}");
+            assert!(gap < 1e-5, "{error}, {objective:?}: {gap:e}");
         }
     }
 }

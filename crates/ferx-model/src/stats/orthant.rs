@@ -2,17 +2,18 @@
 //! model can state: the joint likelihood of the M3-censored records of a correlated residual
 //! given the observed ones ([`crate::sens::focei_kernel`]).
 //!
-//! Each structure is an iterated one-dimensional quadrature (own choice of the rules and of their
-//! node counts, measured in the tests): the forward recursion of one Markov process or of two,
-//! the integral over the common part of an equicorrelated vector (Dunnett and Sobel 1955,
-//! *Biometrika* 42:258), or the nested integral of two or three variables ([`Few`]).
+//! Two or three rows of any structure: one quadrature, with every derivative in closed form
+//! ([`Few`]). A Markov process: a forward recursion on a grid ([`recursion`]). Two of them: the
+//! same recursion in Hermite functions ([`hermite`]), and on the grid between rows too strongly
+//! correlated for those. Equal correlations: the integral over the common part (Dunnett and Sobel
+//! 1955, *Biometrika* 42:258; [`common`]). The rules and their node counts are an own choice,
+//! measured in the tests.
 //!
 //! **Derivatives.** The kernels need them along few directions, not over the rows. The family
 //! `S_k(x; d_1, …, d_k) = Dᵏ ln Pr(x)[d_1, …, d_k]` is closed under differentiation along `ẋ, ḋ`:
 //! `Ṡ_k = S_{k+1}(x; d, ẋ) + Σ_i S_k(x; …, ḋ_i, …)`, which is what a dual number takes
-//! ([`dual`]). A plain or a recording type has `S_k` as a host function of all its arguments with
-//! its derivative tensors at them, in the Taylor polynomial of `y − ŷ`, `ŷ` the arguments' values
-//! ([`taylor`]). `y − ŷ` is zero in value and carries the derivatives of `y`.
+//! ([`dual`]). A plain or a recording type has `S_k` and its gradient as one host call
+//! ([`taylor`]). There is no second derivative past that.
 
 use crate::math::PortableMath;
 use crate::sens::jet::DualT;
@@ -28,7 +29,7 @@ pub enum Structure {
     Recursion { observed: u128, two: bool },
     /// One correlation of every pair, `≥ 0`.
     Common,
-    /// One correlation of every pair in each of two processes ([`two_common`]): the angle of
+    /// One correlation of every pair in each of two processes ([`common`]): the angle of
     /// each row's loadings, then the correlation. `observed` as above.
     TwoCommon { observed: u128 },
     /// Three variables and their correlations `(1,2), (1,3), (2,3)`.
@@ -38,8 +39,9 @@ pub enum Structure {
 /// The rows whose `observed` bits two `f64` hold exactly.
 pub(crate) const MOST_ROWS: usize = 104;
 
-/// The highest derivative any caller takes: the covariance step's second one of a Hessian.
-const ORDERS: usize = 4;
+/// The most directions `S_k` is written for: the gradient of a Hessian's determinant, and one more
+/// for a Hessian on duals.
+const DIRECTIONS: usize = 3;
 
 /// `ln Pr(Z < b)`; `r` as `structure` reads it.
 pub(crate) fn ln_orthant<T: PkNum>(structure: Structure, b: &[T], r: &[T]) -> T {
@@ -88,10 +90,12 @@ pub(crate) fn dual<const N: usize, B: PkNum>(
     DualT { v: B::ln_orthant(structure, m, &xv, &dv), g }
 }
 
-/// `S_k` on a plain or a recording type. `NaN` past the highest order, as a jet function's.
+/// `S_k` on a plain or a recording type, with its first derivatives. `NaN` past the highest order,
+/// as a jet function's, and `NaN` in a second derivative: the covariance step differences the
+/// gradient where censored rows share a probability.
 pub(crate) fn taylor<T: PkNum>(structure: Structure, m: usize, x: &[T], along: &[Vec<T>]) -> T {
     let k = along.len();
-    if k > ORDERS - 1 {
+    if k > DIRECTIONS {
         return T::from_f64(f64::NAN);
     }
     let y: Vec<T> = x.iter().chain(along.iter().flatten()).copied().collect();
@@ -104,100 +108,45 @@ pub(crate) fn taylor<T: PkNum>(structure: Structure, m: usize, x: &[T], along: &
         Structure::TwoCommon { observed } => (4, observed),
     };
     let word = |shift: u32| (observed >> shift & ((1 << 52) - 1)) as f64;
-    let tensor = |order: usize| {
-        let head = [order as f64, k as f64, code as f64, m as f64, word(0), word(52)];
-        // A recording's variant below the derivative order of a tensor has it multiplied by zero:
-        // its first argument then differs from the second, and the call returns zeros.
-        let first = at[0];
-        let wanted = T::order_gate(order as u8, first + T::from_f64(1.0), first);
-        let args: Vec<T> =
-            (head.into_iter().map(T::from_f64).chain([wanted])).chain(at.iter().copied()).collect();
-        T::host(HostFn::LnOrthant, &args)
-    };
-    let mut sum = tensor(0)[0];
-    // The powers of `d` with a jet left: none on a plain number, `n` on one of order `n`.
-    let mut power = d.clone();
-    for order in 1..=ORDERS - k {
-        if power.iter().all(|p| p.is_constant()) {
-            break;
-        }
-        let terms = horner(&d, 0, order, &mut tensor(order).into_iter());
-        sum = sum + terms.unwrap_or(T::from_f64(f64::NAN));
-        power.iter_mut().zip(&d).for_each(|(p, &d)| *p = *p * d);
+    let head = [k as f64, code as f64, m as f64, word(0), word(52)].map(T::from_f64);
+    // A gate is open where it equals `at[0]`: the first at a derivative of any order, which a
+    // plain number has not, the second at a higher one.
+    let (open, shut) = (at[0], at[0] + T::from_f64(1.0));
+    let plain = d.iter().all(|d| d.is_constant());
+    let gate = |order: u8, open: T| if plain { shut } else { T::order_gate(order, shut, open) };
+    let second = if T::RECORDS_BRANCHES || T::JET_ORDER > 1 { open } else { shut };
+    let gates = [gate(1, open), gate(2, second)];
+    let args: Vec<T> = head.into_iter().chain(gates).chain(at.iter().copied()).collect();
+    let out = T::host(HostFn::LnOrthant, &args);
+    if plain {
+        return out[0];
     }
-    sum
+    let sum = out[2..].iter().zip(&d).fold(out[0], |s, (&by, &d)| s + by * d);
+    sum + out[1] * d[0] * d[0]
 }
 
-/// `Σ c_α d^α` over the multi-indices of degree `order` in `d[from..]`, sorted, `c` in their order.
-fn horner<T: PkNum>(
-    d: &[T], from: usize, order: usize, c: &mut impl Iterator<Item = T>,
-) -> Option<T> {
-    if order == 0 {
-        return c.next();
-    }
-    let mut sum = T::from_f64(0.0);
-    for i in from..d.len() {
-        sum = sum + d[i] * horner(d, i, order - 1, c)?;
-    }
-    Some(sum)
-}
-
-/// [`HostFn::LnOrthant`]: the derivatives of one order of `S_k`, each over its multi-index's
-/// factorial.
+/// [`HostFn::LnOrthant`]: `S_k`, a `NaN` where [`taylor`]'s second gate is open, and the
+/// derivatives in all arguments where its first is; zeros elsewhere.
 pub(crate) fn ln_orthant_tensor(args: &[f64]) -> Vec<f64> {
-    let [order, k, code, m] = [0, 1, 2, 3].map(|i| args[i] as usize);
-    let observed = args[4] as u128 | (args[5] as u128) << 52;
+    let [k, code, m] = [0, 1, 2].map(|i| args[i] as usize);
+    let observed = args[3] as u128 | (args[4] as u128) << 52;
     let structure = match code {
         2 => Structure::Common,
         3 => Structure::Three,
         4 => Structure::TwoCommon { observed },
         two => Structure::Recursion { observed, two: two == 1 },
     };
-    let of = Of { structure, m, k };
-    let (wanted, y) = (args[6], &args[7..]);
-    if wanted != y[0] && !y[0].is_nan() {
-        return vec![0.0; tensor_len(args).unwrap_or(1)];
-    }
-    let mut out = Vec::new();
-    match order {
-        0 => out.push(of.mixed(y, false).0),
-        1 => out = of.mixed(y, true).1,
-        2 => of.second(y, 0, &mut |i, j, v| out.push(v / factorial(&[i, j]))),
-        3 => (0..y.len()).for_each(|i| {
-            of.second(&seed(y, i), i, &mut |j, l, v| out.push(v.g[0] / factorial(&[i, j, l])))
-        }),
-        _ => (0..y.len()).for_each(|h| {
-            (h..y.len()).for_each(|i| {
-                of.second(&seed(&seed(y, h), i), i, &mut |j, l, v| {
-                    out.push(v.g[0].g[0] / factorial(&[h, i, j, l]))
-                })
-            })
-        }),
-    }
+    let y = &args[7..];
+    let (value, by) = Of { structure, m, k }.mixed(y, args[5] == y[0]);
+    let mut out = vec![value, if args[6] == y[0] { f64::NAN } else { 0.0 }];
+    out.extend(by);
+    out.resize(2 + y.len(), 0.0);
     out
 }
 
-/// The number of entries of a derivative tensor, by the arguments of its call; `None` for the
-/// value.
-pub(crate) fn tensor_len(args: &[f64]) -> Option<usize> {
-    let (order, n) = (args[0] as usize, args.len() - 7);
-    (order > 0).then(|| (0..order).fold(1, |c, i| c * (n + i) / (i + 1)))
-}
-
-/// `α!` of the sorted multi-index with the entries `at`.
-fn factorial(at: &[usize]) -> f64 {
-    let (mut product, mut run) = (1.0, 1.0);
-    for w in at.windows(2) {
-        run = if w[0] == w[1] { run + 1.0 } else { 1.0 };
-        product *= run;
-    }
-    product
-}
-
-/// `x` with the unit jet in direction `i`.
-fn seed<T: PkNum>(x: &[T], i: usize) -> Vec<DualT<1, T>> {
-    let unit = |k: usize| T::from_f64((k == i) as u8 as f64);
-    x.iter().enumerate().map(|(k, &v)| DualT { v, g: [unit(k)] }).collect()
+/// `args` of [`ln_orthant_tensor`] with both gates shut.
+pub(crate) fn value_only(args: &mut [f64]) {
+    (args[5], args[6]) = (args[7] + 1.0, args[7] + 1.0);
 }
 
 /// `S_k` of one structure as a function of `y = (x, d_1, …, d_k)`.
@@ -249,50 +198,17 @@ impl Of {
     fn mixed0<T: PkNum>(&self, x: &[T], _: &[&[T]], sweep: bool) -> (T, Vec<T>) {
         match self.structure {
             Structure::Recursion { observed: 0, two: false } if self.m == 2 => few(x, sweep),
-            Structure::Recursion { observed, two } => recursion(self.m, observed, two, x, sweep),
-            Structure::Common => common(&x[..self.m], x[self.m], sweep),
+            Structure::Recursion { observed, two: true } => {
+                two_processes(self.m, observed, x, sweep)
+            }
+            Structure::Recursion { observed, .. } => recursion(self.m, observed, false, x, sweep),
+            Structure::Common => common(&x[..self.m], None, x[self.m], 0, sweep),
             Structure::TwoCommon { observed } => {
                 let (z, r) = x.split_at(self.m);
-                two_common(z, &r[..self.m], r[self.m], observed, sweep)
+                common(z, Some(&r[..self.m]), r[self.m], observed, sweep)
             }
             Structure::Three => few(x, sweep),
         }
-    }
-
-    /// The second derivatives `(i, j)`, `from ≤ i ≤ j`, in order. `S_k` is linear in each of its
-    /// directions, so only `x` is differentiated twice: the block of two directions is that of
-    /// `x` with itself of the `S` of the others, and one direction's with itself is zero.
-    fn second<T: PkNum>(&self, y: &[T], from: usize, each: &mut impl FnMut(usize, usize, T)) {
-        let n = y.len() / (self.k + 1);
-        for (i, row) in (from..n).zip(self.rows(y, from, n)) {
-            row[i..].iter().enumerate().for_each(|(j, &v)| each(i, i + j, v));
-        }
-        for a in (1..=self.k).filter(|a| from < (a + 1) * n) {
-            let block = |b: usize| {
-                let others = y.chunks(n).enumerate().filter(|(c, _)| *c != a && *c != b);
-                let others: Vec<T> = others.flat_map(|(_, part)| part.iter().copied()).collect();
-                Of { k: self.k - 2, ..*self }.rows(&others, 0, n)
-            };
-            let blocks: Vec<Vec<Vec<T>>> = (a + 1..=self.k).map(block).collect();
-            for i in from.max(a * n)..(a + 1) * n {
-                (i..(a + 1) * n).for_each(|j| each(i, j, T::from_f64(0.0)));
-                for (b, block) in (a + 1..).zip(&blocks) {
-                    (0..n).for_each(|j| each(i, b * n + j, block[i - a * n][j]));
-                }
-            }
-        }
-    }
-
-    /// The derivatives of the gradient in the inputs `from..to`, a few at a time.
-    fn rows<T: PkNum>(&self, y: &[T], from: usize, to: usize) -> Vec<Vec<T>> {
-        let mut rows = Vec::with_capacity(to.saturating_sub(from));
-        for start in (from..to).step_by(LANES) {
-            let by = self.mixed(&seeds(y, start), true).1;
-            for l in 0..LANES.min(to - start) {
-                rows.push(by.iter().map(|b| b.g[l]).collect());
-            }
-        }
-        rows
     }
 }
 
@@ -631,6 +547,447 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     (log, grad)
 }
 
+/// [`recursion`] over two processes: in Hermite functions where every step allows it.
+fn two_processes<T: PkNum>(m: usize, observed: u128, x: &[T], sweep: bool) -> (T, Vec<T>) {
+    let rows = condition(m, observed, x);
+    let degrees: Vec<usize> =
+        rows.links.iter().map(|l| degree(&l.map(|l| l.map(|l| l.plain())))).collect();
+    if rows.zeta.is_empty() || degrees.iter().any(|&n| n > MOST_DEGREE) {
+        return recursion(m, observed, true, x, sweep);
+    }
+    let (log, by_zeta, by_link) = hermite(&rows, &degrees, sweep);
+    let mut grad = Vec::with_capacity(x.len());
+    for start in (0..if sweep { x.len() } else { 0 }).step_by(LANES) {
+        let rows = condition(m, observed, &seeds(x, start));
+        for l in 0..LANES.min(x.len() - start) {
+            let limits = rows.zeta.iter().zip(&by_zeta).map(|(z, &by)| z.g[l] * by);
+            let links = rows.links.iter().flatten().flatten();
+            let links = links.zip(by_link.iter().flatten().flatten()).map(|(c, &by)| c.g[l] * by);
+            grad.push(limits.chain(links).fold(rows.observed.g[l], |s, by| s + by));
+        }
+    }
+    (rows.observed + log, grad)
+}
+
+/// What [`condition`] leaves of a chain of two processes: the log density of its observed rows,
+/// and for the others, given those, the limits `zeta` of their standardised first coordinates and
+/// the correlations `C_ab = Cor(u'_a, u_b)` of each pair `u'` with the one before it.
+struct Censored<T> {
+    observed: T,
+    zeta: Vec<T>,
+    links: Vec<[[T; 2]; 2]>,
+}
+
+/// The rows of a [`recursion`] over two processes that are not `observed`, given those that are.
+/// A row's pair `(e, h)` is standard normal, and `Cov((e, h)_j, (e, h)_i)`, `i < j`, is the
+/// product of the correlations between them times the rotation by the sum of the turns.
+fn condition<T: PkNum>(m: usize, observed: u128, x: &[T]) -> Censored<T> {
+    let c = T::from_f64;
+    let (zero, one, half) = (c(0.0), c(1.0), c(0.5));
+    let (z, rest) = x.split_at(m);
+    let (r, turn) = rest.split_at(m - 1);
+    // `[[ee, eh], [he, hh]]` of the later row `j` with row `i`.
+    let mut cov = vec![[[zero; 2]; 2]; m * m];
+    for i in 0..m {
+        let (mut damp, mut angle) = (one, zero);
+        for j in i..m {
+            if j > i {
+                (damp, angle) = (damp * r[j - 1], angle + turn[j - 1]);
+            }
+            let (cs, sn) = (damp * angle.cos(), damp * angle.sin());
+            cov[j * m + i] = [[cs, sn], [zero - sn, cs]];
+            cov[i * m + j] = [[cs, zero - sn], [sn, cs]];
+        }
+    }
+    let seen = |i: &usize| observed >> *i & 1 == 1;
+    let (given, rows): (Vec<usize>, Vec<usize>) = (0..m).partition(seen);
+    let mut low: Vec<Vec<T>> = Vec::with_capacity(given.len());
+    let mut log = zero;
+    for &i in &given {
+        let mut row = solve_low(&low, |b| cov[i * m + given[b]][0][0]);
+        let v = row.iter().fold(one, |s, &l| s - l * l);
+        row.push(v.sqrt());
+        log = log - half * (v * c(2.0 * std::f64::consts::PI)).ln();
+        low.push(row);
+    }
+    let y = solve_low(&low, |b| z[given[b]]);
+    log = log - half * y.iter().fold(zero, |s, &y| s + y * y);
+    let dot = |a: &[T], b: &[T]| a.iter().zip(b).fold(zero, |s, (&a, &b)| s + a * b);
+    let on: Vec<[Vec<T>; 2]> = (rows.iter())
+        .map(|&i| [0, 1].map(|p| solve_low(&low, |b| cov[i * m + given[b]][p][0])))
+        .collect();
+    let left = |a: usize, b: usize| {
+        let prior = cov[rows[a] * m + rows[b]];
+        [0, 1].map(|p| [0, 1].map(|q| prior[p][q] - dot(&on[a][p], &on[b][q])))
+    };
+    // The factor of a row's own covariance, first coordinate first.
+    let factor: Vec<[T; 3]> = (0..rows.len())
+        .map(|a| {
+            let v = left(a, a);
+            let first = v[0][0].sqrt();
+            let cross = v[1][0] / first;
+            [first, cross, (v[1][1] - cross * cross).sqrt()]
+        })
+        .collect();
+    let zeta = (0..rows.len()).map(|a| (z[rows[a]] - dot(&on[a][0], &y)) / factor[a][0]).collect();
+    let links = (1..rows.len())
+        .map(|a| {
+            let (v, [p, q, s], [f, g, h]) = (left(a, a - 1), factor[a], factor[a - 1]);
+            let first = [v[0][0] / p, v[0][1] / p];
+            let second = [(v[1][0] - q * first[0]) / s, (v[1][1] - q * first[1]) / s];
+            [first, second].map(|[a, b]| [a / f, (b - a / f * g) / h])
+        })
+        .collect();
+    Censored { observed: log, zeta, links }
+}
+
+/// `L⁻¹v` for the rows of a lower triangular `L`.
+fn solve_low<T: PkNum>(low: &[Vec<T>], v: impl Fn(usize) -> T) -> Vec<T> {
+    let mut x: Vec<T> = Vec::with_capacity(low.len() + 1);
+    for (i, row) in low.iter().enumerate() {
+        let s = x.iter().zip(row).fold(v(i), |s, (&x, &l)| s - l * x);
+        x.push(s / row[i]);
+    }
+    x
+}
+
+/// The relative size of the terms a [`hermite`] step leaves out.
+const LEFT_OUT: f64 = 1e-8;
+
+/// The degree up to which a step with the correlations `link` keeps Hermite functions: it damps
+/// degree `g` by `σᵍ`, `σ` its largest singular value.
+fn degree(link: &[[f64; 2]; 2]) -> usize {
+    let [[a, b], [c, d]] = *link;
+    let (s, t) = (a * a + b * b + c * c + d * d, a * d - b * c);
+    let sigma = (0.5 * (s + (s * s - 4.0 * t * t).max(0.0).sqrt())).sqrt();
+    let n = (LEFT_OUT.pln() / sigma.pln()).ceil();
+    // A correlation of 1 has no finite degree.
+    if (0.0..1e6).contains(&n) {
+        n as usize
+    } else {
+        usize::MAX
+    }
+}
+
+/// The highest degree of [`hermite`]. A step that leaves out more than [`LEFT_OUT`] there goes to
+/// the grid of [`recursion`], whose error does not grow with the correlation.
+const MOST_DEGREE: usize = 64;
+
+/// The coefficients of a function of a pair in products `ψ_j ψ_k` of normalised Hermite
+/// polynomials up to a total degree, `j` along a row.
+#[derive(Clone)]
+struct Terms<T> {
+    degree: usize,
+    c: Vec<T>,
+}
+
+impl<T: PkNum> Terms<T> {
+    fn zero(degree: usize) -> Self {
+        Terms { degree, c: vec![T::from_f64(0.0); (degree + 1) * (degree + 1)] }
+    }
+    fn row(&self, k: usize) -> &[T] {
+        let from = k * (self.degree + 1);
+        &self.c[from..from + self.degree + 1 - k]
+    }
+    fn at(&self, j: usize, k: usize) -> T {
+        self.c[k * (self.degree + 1) + j]
+    }
+    fn at_mut(&mut self, j: usize, k: usize) -> &mut T {
+        &mut self.c[k * (self.degree + 1) + j]
+    }
+    fn dot(&self, other: &Self) -> T {
+        let rows = 0..=self.degree.min(other.degree);
+        rows.flat_map(|k| self.row(k).iter().zip(other.row(k)))
+            .fold(T::from_f64(0.0), |s, (&a, &b)| s + a * b)
+    }
+    /// The derivative in coordinate `p`, plus `shift` times the function.
+    fn lowered(&self, p: usize, shift: T, root: &[f64]) -> Self {
+        let mut out = Terms::zero(self.degree);
+        for k in 0..=self.degree {
+            for j in 0..=self.degree - k {
+                let mut v = shift * self.at(j, k);
+                if j + k < self.degree {
+                    let (up, by) = if p == 0 { ((j + 1, k), j + 1) } else { ((j, k + 1), k + 1) };
+                    v = v + self.at(up.0, up.1) * T::from_f64(root[by]);
+                }
+                *out.at_mut(j, k) = v;
+            }
+        }
+        out
+    }
+}
+
+/// A row's limit on the first coordinate: row `j` of the matrix has the integrals of `ψ_j ψ_l`.
+struct Limit<T>(Vec<Vec<T>>);
+
+fn hermite_at<T: PkNum>(x: T, degree: usize, root: &[f64]) -> Vec<T> {
+    let mut psi = Vec::with_capacity(degree + 1);
+    psi.push(T::from_f64(1.0));
+    for j in 1..=degree {
+        let two = if j > 1 { psi[j - 2] * T::from_f64(root[j - 1]) } else { T::from_f64(0.0) };
+        psi.push((x * psi[j - 1] - two) * T::from_f64(1.0 / root[j]));
+    }
+    psi
+}
+
+impl<T: PkNum> Limit<T> {
+    /// `M_jl = ∫ ψ_j ψ_l φ(δ) e^{slope·δ} dδ` over `δ < end`, for degrees up to `n` and `l`.
+    fn new(end: T, slope: T, (n, l): (usize, usize), root: &[f64]) -> Self {
+        let c = T::from_f64;
+        let most = n.max(l);
+        // `ψ_n √φ` has decayed beyond `2√n` and a few units.
+        let far = 2.0 * (most as f64).sqrt() + 5.0;
+        let high = if end.plain() < far { end } else { c(far) };
+        let mut out = vec![vec![c(0.0); most + 1]; most + 1];
+        let length = (high.plain() + far).min(40.0 / slope.plain().max(1e-9));
+        // A product of two `ψ_n √φ` has wave numbers up to `far`, of which a Gauss rule needs
+        // `far·length/4` nodes; the weight takes a few more.
+        let nodes = legendre((12.0 + 0.25 * far * length).ceil() as usize);
+        let norm = length / (2.0 * std::f64::consts::PI).sqrt();
+        for &[t, w] in nodes.iter() {
+            let x = high - c(length * t);
+            let w = (slope * x - c(0.5) * x * x).exp() * c(w * norm);
+            let psi = hermite_at(x, most, root);
+            for (j, row) in out.iter_mut().enumerate() {
+                let w = w * psi[j];
+                row[j..].iter_mut().zip(&psi[j..]).for_each(|(o, &p)| *o = *o + w * p);
+            }
+        }
+        for j in 1..=most {
+            let (above, below) = out.split_at_mut(j);
+            below[0][..j].iter_mut().zip(above).for_each(|(o, row)| *o = row[j]);
+        }
+        Limit(out)
+    }
+    fn apply(&self, f: &Terms<T>, degree: usize) -> Terms<T> {
+        let mut out = Terms::zero(degree);
+        for k in 0..=degree.min(f.degree) {
+            let from = k * (degree + 1);
+            let to = &mut out.c[from..from + degree + 1 - k];
+            for (&f, row) in f.row(k).iter().zip(&self.0) {
+                to.iter_mut().zip(row).for_each(|(o, &m)| *o = *o + f * m);
+            }
+        }
+        out
+    }
+}
+
+/// A step from one pair to the next, by total degree `g`: the image of `ψ_j ψ_{g−j}` is row `j`.
+struct Link<T>(Vec<Vec<T>>);
+
+impl<T: PkNum> Link<T> {
+    /// `E[f(u) | u']` for `u = Cᵀu' + noise` (Mehler 1866): raising the degree of `f` in `u_b`
+    /// raises that of its image in `Σ_a C_ab u'_a`.
+    fn new(link: &[[T; 2]; 2], degree: usize, root: &[f64]) -> Self {
+        let c = T::from_f64;
+        let mut by_degree = vec![vec![c(1.0)]];
+        for g in 1..=degree {
+            let old = &by_degree[g - 1];
+            let mut new = Vec::with_capacity((g + 1) * (g + 1));
+            for j in 0..=g {
+                // Along the coordinate with the higher degree, whose root divides.
+                let (b, from) = if 2 * j >= g { (0, j - 1) } else { (1, j) };
+                let by = 1.0 / root[if b == 0 { j } else { g - j }];
+                let (first, second) = (link[0][b], link[1][b]);
+                let old = &old[from * g..(from + 1) * g];
+                for l in 0..=g {
+                    let up = if l > 0 { first * old[l - 1] * c(root[l] * by) } else { c(0.0) };
+                    let side = if l < g { second * old[l] * c(root[g - l] * by) } else { c(0.0) };
+                    new.push(up + side);
+                }
+            }
+            by_degree.push(new);
+        }
+        Link(by_degree)
+    }
+    fn apply(&self, f: &Terms<T>, back: bool) -> Terms<T> {
+        let mut out = Terms::zero(f.degree);
+        for (g, step) in self.0.iter().enumerate().take(f.degree + 1) {
+            let of: Vec<T> = (0..=g).map(|j| f.at(j, g - j)).collect();
+            let mut to = vec![T::from_f64(0.0); g + 1];
+            for (j, image) in step.chunks_exact(g + 1).enumerate() {
+                match back {
+                    true => to[j] = image.iter().zip(&of).fold(to[j], |s, (&i, &f)| s + i * f),
+                    false => to.iter_mut().zip(image).for_each(|(o, &i)| *o = *o + i * of[j]),
+                }
+            }
+            to.into_iter().enumerate().for_each(|(j, v)| *out.at_mut(j, g - j) = v);
+        }
+        out
+    }
+}
+
+/// `ln Pr` of the rows of [`Censored`] by a forward recursion in Hermite functions, with its
+/// derivatives in the limits and in the links by the backward one when `sweep` asks for them.
+///
+/// Every density is taken relative to a normal one about the mode `u*` of the rows under their
+/// limits. The parts linear in the distance from it cancel, for the mode is stationary, but for
+/// the slope at a limit that holds it, so nothing is large beside an outlying observed row or a
+/// deep limit. `u*` is solved for in `T`, which keeps that so in the derivatives.
+fn hermite<T: PkNum>(
+    rows: &Censored<T>, degrees: &[usize], sweep: bool,
+) -> (T, Vec<T>, Vec<[[T; 2]; 2]>) {
+    let c = T::from_f64;
+    let (zero, one, half) = (c(0.0), c(1.0), c(0.5));
+    let m = rows.zeta.len();
+    let mode = PairMode::new(rows);
+    let most = degrees.iter().copied().max().unwrap_or(0);
+    let root: Vec<f64> = (0..=most + 1).map(|k| (k as f64).sqrt()).collect();
+    let around = |i: usize| (if i > 0 { degrees[i - 1] } else { 0 }, *degrees.get(i).unwrap_or(&0));
+    let end = |i: usize| rows.zeta[i] - mode.at[i][0];
+    let limits: Vec<Limit<T>> =
+        (0..m).map(|i| Limit::new(end(i), mode.slope[i], around(i), &root)).collect();
+    let steps: Vec<Link<T>> =
+        rows.links.iter().zip(degrees).map(|(l, &n)| Link::new(l, n, &root)).collect();
+    let mut log = zero - half * mode.square;
+    let mut before = vec![Terms { degree: 0, c: vec![one] }];
+    let mut after: Vec<Terms<T>> = Vec::with_capacity(m);
+    for i in 0..m {
+        let mut f = limits[i].apply(&before[i], around(i).1);
+        let mass = f.c[0];
+        log = log + mass.ln();
+        f.c.iter_mut().for_each(|c| *c = *c / mass);
+        if i + 1 < m {
+            before.push(steps[i].apply(&f, false));
+        }
+        after.push(f);
+    }
+    if !sweep {
+        return (log, Vec::new(), Vec::new());
+    }
+    let (mut by_zeta, mut by_link) = (vec![zero; m], vec![[[zero; 2]; 2]; m - 1]);
+    let mut later = Terms { degree: 0, c: vec![one] };
+    for i in (0..m).rev() {
+        let mut now = limits[i].apply(&later, around(i).0);
+        let all = now.dot(&before[i]);
+        now.c.iter_mut().for_each(|c| *c = *c / all);
+        // The density at the limit.
+        let x = end(i);
+        let psi = hermite_at(x, before[i].degree.max(later.degree), &root);
+        let along =
+            |f: &Terms<T>, k: usize| f.row(k).iter().zip(&psi).fold(zero, |s, (&f, &p)| s + f * p);
+        let both = (0..=before[i].degree.min(later.degree))
+            .fold(zero, |s, k| s + along(&before[i], k) * along(&later, k));
+        let phi = (mode.slope[i] * x - half * x * x).exp() * c((0.5 / std::f64::consts::PI).sqrt());
+        by_zeta[i] = phi * both / all;
+        if i > 0 {
+            // Price (1958): the expectation of the product of the derivatives of the two sides.
+            let (link, pull) = (&rows.links[i - 1], mode.pull[i - 1]);
+            for b in 0..2 {
+                let shift = mode.at[i - 1][b] - link[0][b] * pull[0] - link[1][b] * pull[1];
+                let image = steps[i - 1].apply(&after[i - 1].lowered(b, shift, &root), false);
+                for a in 0..2 {
+                    by_link[i - 1][a][b] = now.lowered(a, pull[a], &root).dot(&image);
+                }
+            }
+            later = steps[i - 1].apply(&now, true);
+        }
+    }
+    (log, by_zeta, by_link)
+}
+
+/// The mode of the pairs of [`Censored`] under their limits.
+struct PairMode<T> {
+    at: Vec<[T; 2]>,
+    /// The slope of the log density in the first coordinate where the limit holds it, else zero.
+    slope: Vec<T>,
+    /// `Σ⁻¹(u' − Cu)` of each step, `Σ = I − CCᵀ`.
+    pull: Vec<[T; 2]>,
+    /// `−2 ln` of the density there, but for its constant.
+    square: T,
+}
+
+impl<T: PkNum> PairMode<T> {
+    fn new(rows: &Censored<T>) -> Self {
+        let c = T::from_f64;
+        let zero = c(0.0);
+        let m = rows.zeta.len();
+        let inverse: Vec<[T; 3]> = (rows.links.iter())
+            .map(|[a, b]| {
+                let one = c(1.0);
+                let (p, q, r) = (
+                    one - a[0] * a[0] - a[1] * a[1],
+                    zero - a[0] * b[0] - a[1] * b[1],
+                    one - b[0] * b[0] - b[1] * b[1],
+                );
+                let det = p * r - q * q;
+                [r / det, zero - q / det, p / det]
+            })
+            .collect();
+        let pull = |at: &[[T; 2]]| -> Vec<[T; 2]> {
+            let one = |i: usize| {
+                let (l, [p, q, r], u) = (&rows.links[i], inverse[i], at[i]);
+                let d = [0, 1].map(|a| at[i + 1][a] - l[a][0] * u[0] - l[a][1] * u[1]);
+                [p * d[0] + q * d[1], q * d[0] + r * d[1]]
+            };
+            (0..m - 1).map(one).collect()
+        };
+        // Half the gradient of the square.
+        let gradient = |at: &[[T; 2]]| -> Vec<[T; 2]> {
+            let w = pull(at);
+            let mut g = vec![[zero; 2]; m];
+            g[0] = at[0];
+            for (i, w) in w.iter().enumerate() {
+                let l = &rows.links[i];
+                for b in 0..2 {
+                    g[i][b] = g[i][b] - l[0][b] * w[0] - l[1][b] * w[1];
+                    g[i + 1][b] = g[i + 1][b] + w[b];
+                }
+            }
+            g
+        };
+        // The precision matrix on the values, from the gradient at the unit vectors.
+        let n = 2 * m;
+        let mut precision = nalgebra::DMatrix::<f64>::zeros(n, n);
+        for k in 0..n {
+            let unit = |i: usize| [0, 1].map(|p| c((2 * i + p == k) as u8 as f64));
+            let g = gradient(&(0..m).map(unit).collect::<Vec<_>>());
+            (0..n).for_each(|l| precision[(l, k)] = g[l / 2][l % 2].plain());
+        }
+        // Which limits hold the mode: from those below zero, by the signs of slopes and gaps.
+        let mut held: Vec<bool> = rows.zeta.iter().map(|z| z.plain() < 0.0).collect();
+        let mut at = vec![[zero; 2]; m];
+        for _ in 0..4 * m + 4 {
+            let free: Vec<usize> = (0..n).filter(|&k| k % 2 == 1 || !held[k / 2]).collect();
+            let start = |i: usize| [if held[i] { rows.zeta[i] } else { zero }, zero];
+            at = (0..m).map(start).collect();
+            let Some(inverse) = precision.select_rows(&free).select_columns(&free).try_inverse()
+            else {
+                break;
+            };
+            // Exact on the values at once, and one order of derivatives more each time.
+            for _ in 0..=T::JET_ORDER + 1 {
+                let g = gradient(&at);
+                for (a, &k) in free.iter().enumerate() {
+                    let step = free
+                        .iter()
+                        .enumerate()
+                        .fold(zero, |s, (b, &l)| s + g[l / 2][l % 2] * c(inverse[(a, b)]));
+                    at[k / 2][k % 2] = at[k / 2][k % 2] - step;
+                }
+            }
+            let g = gradient(&at);
+            let new: Vec<bool> = (0..m)
+                .map(|i| {
+                    if held[i] {
+                        g[i][0].plain() < 0.0
+                    } else {
+                        at[i][0].plain() > rows.zeta[i].plain()
+                    }
+                })
+                .collect();
+            if new == held {
+                break;
+            }
+            held = new;
+        }
+        let g = gradient(&at);
+        let slope = (0..m).map(|i| if held[i] { zero - g[i][0] } else { zero }).collect();
+        let square = (g.iter().zip(&at)).fold(zero, |s, (g, u)| s + g[0] * u[0] + g[1] * u[1]);
+        PairMode { pull: pull(&at), at, slope, square }
+    }
+}
+
 /// The mode `(e, h)` of every row of a [`recursion`] and the slope of its log density in `e`
 /// there, positive where the limit holds it: below the limit the row's density falls at least as
 /// `exp(−slope·d − d²/2)`. An observed `e` is its limit, any other at most that. Given its neighbours a row is normal with one variance for both coordinates, so
@@ -702,9 +1059,9 @@ impl<T: PkNum> Shared<'_, T> {
                 each(x, -x);
                 return s - half * x * x - self.own.ln();
             }
-            let l = DualT::<1, T> { v: x, g: [T::from_f64(1.0)] }.jet_unary(JetFn::LogNormCdf);
-            each(x, l.g[0]);
-            s + l.v
+            let (l, slope) = x.ln_cdf();
+            each(x, slope);
+            s + l
         })
     }
 }
@@ -723,11 +1080,12 @@ impl<T: PkNum> Means<T> {
         let zero = T::from_f64(0.0);
         Means { sum: zero, rows: vec![[zero; 3]; rows], scaled: zero, at: Vec::with_capacity(rows) }
     }
-    fn add(&mut self, of: &Shared<T>, u: [T; 2], shift: T, weight: T, sweep: bool) {
+    /// Add the integrand at `u`, over `e^shift`; its log there.
+    fn add(&mut self, of: &Shared<T>, u: [T; 2], shift: T, sweep: bool) -> f64 {
         self.at.clear();
         let at = &mut self.at;
         let ln = of.ln(u, |x, score| at.push([x, score]));
-        let p = weight * (ln - shift).exp();
+        let p = (ln - shift).exp();
         self.sum = self.sum + p;
         if sweep {
             for (row, &[x, score]) in self.rows.iter_mut().zip(&self.at) {
@@ -736,6 +1094,7 @@ impl<T: PkNum> Means<T> {
                 self.scaled = self.scaled + q * x;
             }
         }
+        ln.plain()
     }
     /// The derivatives of the integral's log in the limits, in the angles of `frame`, and in the
     /// correlation `r`, whose root scales the frame and `√(1 − r)` the rows' own part.
@@ -754,71 +1113,27 @@ impl<T: PkNum> Means<T> {
     }
 }
 
-/// Equal correlations `r ≥ 0`: independent limits given the common part `u`,
-/// `∫ φ(u) Π Φ((b_i − √r u)/√(1 − r)) du`. The log of the integrand is concave with a second
-/// derivative of `−1` at most, so its top and the tail around it are found on the values.
-fn common<T: PkNum>(b: &[T], r: T, sweep: bool) -> (T, Vec<T>) {
+/// Equal correlations `r ≥ 0` in one process, or in two with the angles of the rows' loadings:
+/// independent rows given the common parts `u`,
+/// `∫ φ(u) Π Φ((z_i − √r a_i·u)/√(1 − r)) du`, an `observed` row's factor its density.
+///
+/// The log of the integrand is concave. A trapezoidal grid about its top, in the frame of its
+/// curvature, takes it to its tails.
+fn common<T: PkNum>(
+    z: &[T], angle: Option<&[T]>, r: T, observed: u128, sweep: bool,
+) -> (T, Vec<T>) {
+    type D2 = DualT<1, DualT<2, f64>>;
     let c = T::from_f64;
     // `√r` has no derivative at 0, where the integral is even in it: the first terms of its
     // expansion there are those of any small `r`.
     let r = if r.plain() < 1e-12 { r + c(1e-12) } else { r };
-    let (load, own) = (r.sqrt(), (c(1.0) - r).sqrt());
-    let frame = vec![[load, c(0.0)]; b.len()];
-    let of = Shared { z: b, frame: &frame, own, observed: 0 };
-    let limits: Vec<f64> = b.iter().map(|b| b.plain()).collect();
-    let values = vec![[load.plain(), 0.0]; b.len()];
-    let plain = Shared { z: &limits, frame: &values, own: own.plain(), observed: 0 };
-    let at = |u: f64| plain.ln([u, 0.0], |_, _| {});
-    let (mut low, mut high) = (-60.0, 10.0);
-    for _ in 0..80 {
-        let (p, q) = (low + (high - low) / 3.0, high - (high - low) / 3.0);
-        if at(p) < at(q) {
-            low = p;
-        } else {
-            high = q;
-        }
-    }
-    let top = 0.5 * (low + high);
-    let peak = at(top);
-    let edge = |side: f64| {
-        let (mut inside, mut outside) = (0.0, TAIL.sqrt());
-        for _ in 0..30 {
-            let mid = 0.5 * (inside + outside);
-            if peak - at(top + side * mid) < 0.5 * TAIL {
-                inside = mid;
-            } else {
-                outside = mid;
-            }
-        }
-        side * outside
-    };
-    let scale = (own / load).plain().min(1.0);
-    let shift = of.ln([c(top), c(0.0)], |_, _| {});
-    let mut means = Means::new(b.len());
-    for (u, w) in rule(c(top + edge(-1.0)), c(top + edge(1.0)), scale, false) {
-        means.add(&of, [u, c(0.0)], shift, w, sweep);
-    }
-    let value = shift + means.sum.ln() - c(0.5 * (2.0 * std::f64::consts::PI).pln());
-    if !sweep {
-        return (value, Vec::new());
-    }
-    let (mut by, _, by_r) = means.finish(&of, r);
-    by.push(by_r);
-    (value, by)
-}
-
-/// Rows that read `cos t·Z₁ + sin t·Z₂` of two processes, each with the correlation `r ≥ 0` of
-/// every pair of rows: independent rows given the two common parts `u`. The integrand is
-/// log-concave with a curvature of 1 or more, so its mode is Newton's, and a trapezoidal grid in
-/// the frame of the curvature there integrates it. Mode, frame and range are found on the values.
-fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool) -> (T, Vec<T>) {
-    type D2 = DualT<1, DualT<2, f64>>;
-    let c = T::from_f64;
-    let r = if r.plain() < 1e-12 { r + c(1e-12) } else { r };
     let ln_2pi = (2.0 * std::f64::consts::PI).pln();
     let own = (c(1.0) - r).sqrt();
-    let frame: Vec<[T; 2]> =
-        angle.iter().map(|&t| [r.sqrt() * t.cos(), r.sqrt() * t.sin()]).collect();
+    let load = |i: usize| match angle {
+        Some(angle) => [r.sqrt() * angle[i].cos(), r.sqrt() * angle[i].sin()],
+        None => [r.sqrt(), c(0.0)],
+    };
+    let frame: Vec<[T; 2]> = (0..z.len()).map(load).collect();
     // Value, gradient and Hessian on the values.
     let zv: Vec<D2> = z.iter().map(|z| D2::from_f64(z.plain())).collect();
     let fv: Vec<[D2; 2]> = frame.iter().map(|a| a.map(|a| D2::from_f64(a.plain()))).collect();
@@ -847,27 +1162,34 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
         factor = [[1.0 / l00, -l10 / (l00 * l11)], [0.0, 1.0 / l11]];
         let w = [g[0] / l00, (g[1] - l10 * g[0] / l00) / l11];
         let step = [factor[0][0] * w[0] + factor[0][1] * w[1], factor[1][1] * w[1]];
+        // Newton's next error is of the order of this step's square: the grid needs no more.
+        if w[0].hypot(w[1]) < 1e-5 {
+            break;
+        }
         let mut t = 1.0;
         while t > 1e-9 && value([0, 1].map(|k| mode[k] + t * step[k])) < a.v.v {
             t *= 0.5;
         }
         mode = [0, 1].map(|k| mode[k] + t * step[k]);
-        if step[0].hypot(step[1]) < 1e-9 {
-            break;
-        }
     }
     let point = |v: [f64; 2]| {
         [mode[0] + factor[0][0] * v[0] + factor[0][1] * v[1], mode[1] + factor[1][1] * v[1]]
     };
     let peak = value(mode);
-    // 0.7 gives the same integrals to 3e-11 (`two_common_parts_match_the_general_integral`).
-    const STEP: f64 = 0.5;
+    // On a normal density a step of `h` deviations leaves `e^{−2π²/h²}`, 3e-18; the integrand is
+    // less smooth. It has the deviation of its top and, off it, a row's own, `√(1 − r)/√r` along
+    // the row's loading.
+    const STEP: f64 = 0.7;
+    let steps = [0, 1].map(|k| {
+        let along = |a: &[f64; 2]| (a[0] * factor[0][k] + a[1] * factor[1][k]).abs() / own.plain();
+        STEP / loads.iter().map(along).fold(1.0, f64::max)
+    });
     let shift = of.ln(mode.map(c), |_, _| {});
     let mut means = Means::new(z.len());
     // Along each line of the grid out from the middle, until the integrand is in its tail. It is
     // unimodal along every line, and largest on a line at the ridge of the middle ones.
     let mut line = |j: f64, from: f64| -> f64 {
-        let at = |i: f64| value(point([i * STEP, j * STEP]));
+        let at = |i: f64| value(point([i * steps[0], j * steps[1]]));
         let mut top = from;
         while at(top + 1.0) > at(top) {
             top += 1.0;
@@ -877,9 +1199,9 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
         }
         for side in [1.0, -1.0] {
             let mut i = if side > 0.0 { top } else { top - 1.0 };
-            while peak - at(i) < 0.5 * TAIL {
-                let u = point([i * STEP, j * STEP]).map(c);
-                means.add(&of, u, shift, c(1.0), sweep);
+            while peak - means.add(&of, point([i * steps[0], j * steps[1]]).map(c), shift, sweep)
+                < 0.5 * TAIL
+            {
                 i += side;
             }
         }
@@ -891,19 +1213,24 @@ fn two_common<T: PkNum>(z: &[T], angle: &[T], r: T, observed: u128, sweep: bool)
     };
     for side in [1.0, -1.0] {
         let (mut j, mut top) = (if side > 0.0 { 0.0 } else { -1.0 }, 0.0);
-        while !f64::is_nan(top) {
+        while !f64::is_nan(top) && (angle.is_some() || j == 0.0) {
             top = line(j, top);
             j += side;
         }
     }
-    let area = STEP * STEP * factor[0][0] * factor[1][1];
+    let (area, dims) = match angle {
+        Some(_) => (steps[0] * steps[1] * factor[0][0] * factor[1][1], 2.0),
+        None => (steps[0] * factor[0][0], 1.0),
+    };
     let seen = observed.count_ones() as f64;
-    let value = shift + means.sum.ln() + c(area.pln() - ln_2pi - 0.5 * seen * ln_2pi);
+    let value = shift + means.sum.ln() + c(area.pln() - 0.5 * (dims + seen) * ln_2pi);
     if !sweep {
         return (value, Vec::new());
     }
     let (mut by, angles, by_r) = means.finish(&of, r);
-    by.extend(angles);
+    if angle.is_some() {
+        by.extend(angles);
+    }
     by.push(by_r);
     (value, by)
 }
@@ -954,7 +1281,7 @@ impl ByGradient for Few {
         let c = T::from_f64;
         let (one, half) = (c(1.0), c(0.5));
         let ln_2pi = c((2.0 * std::f64::consts::PI).pln());
-        let ln_cdf = |x: T| x.jet_unary(JetFn::LogNormCdf);
+        let ln_cdf = |x: T| x.ln_cdf().0;
         // The log density of two variables at `a` and `b` with the correlation `r`.
         let pair = |a: T, b: T, r: T| {
             let v = one - r * r;

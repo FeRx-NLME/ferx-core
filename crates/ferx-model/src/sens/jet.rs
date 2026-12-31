@@ -240,6 +240,11 @@ impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
     ) -> Self {
         crate::stats::orthant::dual(structure, m, x, along)
     }
+    fn ln_cdf(self) -> (Self, Self) {
+        let (l, h) = self.v.ln_cdf();
+        let slope = B::from_f64(0.0) - h * (self.v + h);
+        (self.chain(l, h), self.chain(h, slope))
+    }
     fn by_gradient<F: crate::sens::num::ByGradient>(f: &F, x: &[Self]) -> Self {
         let base: Vec<B> = x.iter().map(|x| x.v).collect();
         let v = B::by_gradient(f, &base);

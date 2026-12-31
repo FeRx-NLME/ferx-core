@@ -716,10 +716,8 @@ fn censored_rows_of_a_correlated_residual() {
     let many = censored(&base, 1.6, None);
     for kind in ["ar1", "cs"] {
         let line = AR1.replace("proportional(PROP)", "combined(PROP, ADD)").replace("ar1", kind);
-        let c = case(&iv(&combined, CL, V, &line, M3), &many);
-        // Differencing the Hessian of `cs` takes half an hour here.
-        let c = Case { smooth: kind == "ar1", ..c };
-        c.both(&format!("{kind}, M3 and two sigmas"), 1e-6);
+        case(&iv(&combined, CL, V, &line, M3), &many)
+            .both(&format!("{kind}, M3 and two sigmas"), 1e-6);
     }
     let within = iv(&format!("{ETAS}{BLOCK}"), CL, V, COMBINED, M3);
     case(&within, &censored(&noisy(&base), 1.35, None)).both("block_sigma and M3", 1e-6);

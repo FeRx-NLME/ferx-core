@@ -1472,8 +1472,8 @@ fn analytic_cov_axes(
     (!free.is_empty() && free.len() < n).then_some(free)
 }
 
-/// Whether a subject's exact second derivatives contain a joint probability of censored rows
-/// (`stats::orthant`), whose Hessian costs hundreds of its gradients.
+/// Whether a subject's objective contains a joint probability of censored rows
+/// (`stats::orthant`), which has a gradient and no second derivatives.
 fn censored_rows_couple(model: &CompiledModel, subject: &Subject) -> bool {
     model.residual_is_dense() && model.bloq_in_force().has_censored_row(&subject.cens)
 }

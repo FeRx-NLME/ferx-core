@@ -101,12 +101,11 @@ impl HostFn {
     pub(crate) fn from_index(i: u16) -> HostFn {
         Self::ALL[i as usize]
     }
-    /// How many results a call has that enter the value of what reads them with weight zero, so
-    /// that a recording need not run it: a derivative tensor (`stats::orthant`).
-    pub(crate) fn only_for_derivatives(self, args: &[f64]) -> Option<usize> {
-        match self {
-            HostFn::LnOrthant => crate::stats::orthant::tensor_len(args),
-            _ => None,
+    /// Drop from a call what enters the value of nothing, which a recording need not run: the
+    /// derivatives of `stats::orthant`.
+    pub(crate) fn value_only(self, args: &mut [f64]) {
+        if self == HostFn::LnOrthant {
+            crate::stats::orthant::value_only(args);
         }
     }
     /// Run the analysis on `args`' values into `out` — or reuse the result of the same
@@ -506,6 +505,11 @@ pub trait PkNum:
         structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
     ) -> Self {
         crate::stats::orthant::taylor(structure, m, x, along)
+    }
+    /// `ln Φ(x)` and its derivative `h = φ/Φ`. As `h′ = −h(x + h)`, a dual number has both from
+    /// its base's, with one evaluation of `Φ` whatever the order.
+    fn ln_cdf(self) -> (Self, Self) {
+        (self.jet_k(JetFn::LogNormCdf, 0), self.jet_k(JetFn::LogNormCdf, 1))
     }
     /// `f(x)` of a function given by its value on plain numbers and the formula of its gradient
     /// ([`ByGradient`]): a dual number takes the value and the gradient on its base, so the value
@@ -1036,6 +1040,10 @@ impl NonRecording for f64 {
 
 impl PkNum for f64 {
     const SECOND_ORDER: bool = false;
+    fn ln_cdf(self) -> (f64, f64) {
+        let [l, h, ..] = JetFn::LogNormCdf.jet(self);
+        (l, h)
+    }
     fn by_gradient<F: ByGradient>(f: &F, x: &[f64]) -> f64 {
         f.value(x)
     }

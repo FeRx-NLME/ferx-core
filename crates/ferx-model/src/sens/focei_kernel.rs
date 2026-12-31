@@ -1856,10 +1856,10 @@ fn censored_runs(ctx: &LikCtx, blk: &RBlocks) -> Option<Vec<CensoredRun>> {
         for rows in parts.into_iter().filter(|r| !r.is_empty()) {
             let equal = equal && one && one_side;
             let structure = match rows.len() {
-                _ if markov && one => CHAIN,
                 0..=2 => CHAIN,
-                _ if equal => Structure::Common,
                 3 => Structure::Three,
+                _ if markov && one => CHAIN,
+                _ if equal => Structure::Common,
                 _ => return None,
             };
             runs.push(CensoredRun { rows, structure });

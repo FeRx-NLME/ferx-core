@@ -70,7 +70,7 @@ fn a_chain_matches_a_fine_grid() {
 /// Two equal correlations, or a third of the product form, are chains and common parts alike.
 #[test]
 fn the_structures_agree_where_they_meet() {
-    for b in [[-5.0, -4.0, -6.0], [-1.0, 0.2, 0.6], [1.5, -2.0, -0.4]] {
+    for b in [[-5.0, -4.0, -6.0], [-1.0, 0.2, 0.6], [1.5, -2.0, -0.4], [1.0, 1.3, 0.8]] {
         for r in [0.0, 0.3, 0.8, 0.95] {
             let chain = ln_orthant(CHAIN, &b, &[r, r]);
             let three = ln_orthant(Structure::Three, &b, &[r, r * r, r]);
@@ -134,23 +134,6 @@ fn the_derivatives_are_those_of_the_value() {
                 let gap = (got - fd).abs() / (1.0 + fd.abs());
                 assert!(gap <= 1e-7, "{structure:?}, order {}, {what}: {got} against {fd}", k + 1);
             }
-            // The second-order tensor along the line.
-            let (order, two) =
-                ([2.0, k as f64], matches!(structure, Structure::Recursion { two: true, .. }));
-            let (code, bits) = match structure {
-                Structure::Recursion { observed, .. } => (f64::from(two as u8), observed as f64),
-                Structure::Common => (2.0, 0.0),
-                Structure::Three => (3.0, 0.0),
-                Structure::TwoCommon { observed } => (4.0, observed as f64),
-            };
-            let head = [order[0], order[1], code, m as f64, bits, 0.0];
-            let c = ln_orthant_tensor(&[&head[..], &y[..1], &y].concat());
-            assert_eq!(Some(c.len()), tensor_len(&[&head[..], &y[..1], &y].concat()));
-            let d: Vec<f64> = along.iter().copied().chain(vec![0.0; along.len() * k]).collect();
-            let second = 2.0 * horner(&d, 0, 2, &mut c.into_iter()).expect("all entries");
-            let want = s(k + 2, 0.0);
-            let gap = (second - want).abs() / (1.0 + want.abs());
-            assert!(k == 2 || gap <= 1e-9, "{structure:?}, tensor on S_{k}: {second}, {want}");
         }
     }
 }
@@ -224,6 +207,8 @@ fn two_common_parts_match_the_general_integral() {
         ([-1.0, 0.4, -0.7], [0.2, 0.5, 1.1], 0.5f64),
         ([-4.0, -3.0, -3.5], [0.1, 0.05, 0.3], 0.9),
         ([0.5, 1.0, -0.2], [1.2, 0.1 + std::f64::consts::PI, 1.3], 0.3),
+        // The rows' edges are sharp and off the top, where the curvature does not show them.
+        ([1.0, 1.3, 0.8], [0.2, 0.3, 0.5], 0.97),
     ] {
         let cor = |i: usize, j: usize| r * f64::cos(t[i] - t[j]);
         let c = [cor(0, 1), cor(0, 2), cor(1, 2)];
@@ -246,21 +231,75 @@ fn two_common_parts_match_the_general_integral() {
 #[test]
 fn the_cost_of_the_derivatives() {
     // One process, two, and three variables of any correlations.
-    for (two, m) in [(0.0, 2usize), (3.0, 3), (0.0, 5), (0.0, 10), (1.0, 8)] {
+    for (two, m) in [(0.0, 2usize), (3.0, 3), (0.0, 5), (0.0, 10), (1.0, 5), (1.0, 8)] {
         let mut x: Vec<f64> = (0..m).map(|i| -1.0 - 0.1 * i as f64).collect();
         x.extend(if two == 3.0 { vec![0.6, 0.36, 0.6] } else { vec![0.6; m - 1] });
         if two == 1.0 {
             x.extend(vec![0.1; m - 1]);
         }
-        for k in 0..=2 {
-            for order in 0..=2 {
-                let mut args = vec![order as f64, k as f64, two, m as f64, 0.0, 0.0, x[0]];
-                (0..=k).for_each(|_| args.extend(&x));
-                let t = std::time::Instant::now();
-                let n = (0..20).map(|_| ln_orthant_tensor(&args).len()).max().unwrap();
-                let each = t.elapsed() / 20;
-                println!("two {two}, m {m}, S_{k}, order {order}: {n} entries, {each:.1?}");
+        for (k, order) in (0..=2).flat_map(|k| [(k, 0.0), (k, 1.0)]) {
+            let mut args = vec![k as f64, two, m as f64, 0.0, 0.0, x[0] + 1.0 - order, x[0] + 1.0];
+            (0..=k).for_each(|_| args.extend(&x));
+            let t = std::time::Instant::now();
+            (0..20).for_each(|_| assert!(ln_orthant_tensor(&args)[0].is_finite()));
+            println!("two {two}, m {m}, S_{k}, order {order}: {:.1?}", t.elapsed() / 20);
+        }
+    }
+}
+
+/// The two forms of a chain of two processes, value and gradient, with observed rows between the
+/// censored ones, in their middle and beside outliers.
+#[test]
+fn hermite_functions_match_the_grid() {
+    let z = [1.0, -0.4, 0.3, -1.5, -0.8, 0.2, -2.0];
+    let turn = [0.2, 0.15, 0.4, 0.2, 0.9, 0.15];
+    let mut worst = [0.0f64; 2];
+    for observed in [0u128, 0b0010011, 0b0101000] {
+        for r in [0.05, 0.33, 0.6, 0.72] {
+            for shift in [0.0, -6.0, 6.0, 15.0] {
+                let mut x = z.to_vec();
+                x[3] += shift;
+                x.extend([r; 6]);
+                x.extend(turn);
+                let links = condition(7, observed, &x).links;
+                assert!(links.iter().all(|l| degree(l) <= MOST_DEGREE), "the grid took it");
+                let (v, by) = two_processes(7, observed, &x, true);
+                let (want, want_by) = recursion(7, observed, true, &x, true);
+                let gap = by.iter().zip(&want_by).map(|(a, b)| (a - b).abs() / (1.0 + b.abs()));
+                let gap = gap.fold(0.0, |s: f64, g| if g.is_nan() { g } else { s.max(g) });
+                println!("{observed:b}, r {r}, {shift}: {:.1e}, gradient {gap:.1e}", v - want);
+                assert!((v - want).abs() < 1e-6 && gap < 1e-6);
+                worst = [worst[0].max((v - want).abs()), worst[1].max(gap)];
             }
         }
+    }
+    println!("worst {:.1e}, gradient {:.1e}", worst[0], worst[1]);
+}
+
+/// A limit's matrix at the highest degrees, from no limit to a deep one.
+#[test]
+fn a_limits_matrix_is_its_integral() {
+    let root: Vec<f64> = (0..=41).map(|k| (k as f64).sqrt()).collect();
+    for (end, slope) in [(0.0, 0.0), (1.3, 0.0), (30.0, 0.0), (0.0, 1.5), (0.0, 4.5), (0.0, 6.0)] {
+        let Limit(got) = Limit::new(end, slope, (40, 40), &root);
+        let mut worst = 0.0f64;
+        for (j, l) in [(0, 0), (3, 2), (17, 17), (40, 3), (40, 40), (25, 39)] {
+            let low = -18.0;
+            let high = f64::min(end, 18.0);
+            let mut want = 0.0;
+            for panel in 0..40 {
+                let width = (high - low) / 40.0;
+                for &[t, w] in legendre(20).iter() {
+                    let x = low + width * (panel as f64 + t);
+                    let psi = hermite_at(x, 40, &root);
+                    want += w * width * psi[j] * psi[l] * (slope * x - 0.5 * x * x).exp();
+                }
+            }
+            want /= (2.0 * std::f64::consts::PI).sqrt();
+            let gap = (got[j][l] - want).abs();
+            assert!(gap < 1e-9, "end {end}, slope {slope}, {j}, {l}: {} {want}", got[j][l]);
+            worst = worst.max(gap);
+        }
+        println!("limit {end}, slope {slope}: {worst:.1e}");
     }
 }

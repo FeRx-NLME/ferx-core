@@ -131,12 +131,12 @@ beyond its limit, on its own, which assumes independent residuals. Under a
 of its quantified rows times the *joint* probability of its censored rows given
 the quantified ones (Jacqmin-Gadda et al., 2000, *Biostatistics* 1:355). At
 correlation 0 it is Beal's product. The probability is computed by iterated
-one-dimensional quadrature: a forward recursion along an `ar1` or `car1` process,
-one integral over the common part of a `cs` group (Dunnett and Sobel, 1955,
-*Biometrika* 42:258), and a nested integral for up to three rows of any other
-structure. With a combined error model each sigma has its own process with the
-same `ρ`, and the recursion and the integral run over the two together. That is
-slow: the covariance step then takes differences of the exact gradient. The same
+one-dimensional quadrature: a nested integral for up to three rows, and beyond
+that a forward recursion along an `ar1` or `car1` process or one integral over the
+common part of a `cs` group (Dunnett and Sobel, 1955, *Biometrika* 42:258). With a
+combined error model each sigma has its own process with the same `ρ`, and the
+recursion and the integral run over the two together, which takes longer. The
+covariance step takes differences of the exact gradient for these subjects. The same
 standard deviation written with one sigma,
 `additive(EPS * sqrt((B * IPRED)^2 + A^2))`, is one process and fast, but another
 correlation model: two rows then correlate by the structure's value whatever
