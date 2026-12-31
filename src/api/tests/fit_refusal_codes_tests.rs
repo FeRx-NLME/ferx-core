@@ -404,12 +404,21 @@ fn frem_beside_kappa_without_interaction_is_refused() {
         "foce",
         "E_IOV_FREM_METHOD",
         Some("fit_options"),
-        "FREM with inter-occasion variability (kappa) needs an interaction or Monte-Carlo \
-         method: use method = focei, laplace, saem or imp (got Foce with interaction = false).",
+        "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+         laplace, saem or imp without interaction = false (got Foce with interaction = false).",
     );
     let foce_src = src.replace("method           = focei", "method           = foce");
     assert!(check_codes(&foce_src).contains(&"E_IOV_FREM_METHOD".to_string()));
     assert!(!check_codes(&src).contains(&"E_IOV_FREM_METHOD".to_string()));
+    // The Monte-Carlo and VI stages end on the same marginal under `interaction = false`.
+    for method in ["saem", "imp", "vi"] {
+        let at = |flag: &str| {
+            let stage = format!("method           = {method}{flag}");
+            check_codes(&src.replace("method           = focei", &stage))
+        };
+        assert!(at("\n  interaction      = false").contains(&"E_IOV_FREM_METHOD".to_string()));
+        assert!(!at("").contains(&"E_IOV_FREM_METHOD".to_string()), "{method}");
+    }
 }
 
 // ── AGQ grid under IOV, single occasion ─────────────────────────────────────

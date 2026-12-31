@@ -3765,19 +3765,24 @@ pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> V
 }
 
 /// FREM covariate rows beside occasion effects (`kappa`) are scored under interaction only:
-/// `E_IOV_FREM_METHOD` (block `fit_options`) on a non-interaction stage.
+/// `E_IOV_FREM_METHOD` (block `fit_options`) on a stage without interaction. `laplace` has its
+/// own quadrature objective and no interaction form to lose.
 pub(crate) fn check_iov_frem(model: &CompiledModel, options: &FitOptions) -> Vec<Diagnostic> {
     if model.n_kappa == 0 || model.frem_config.is_none() {
         return Vec::new();
     }
-    let Some(m) = options.non_interaction_stage() else {
+    // Not `non_interaction_stage`: under `interaction = false` the Monte-Carlo and VI stages
+    // score their final estimates with the refused marginal too.
+    let Some(m) = options.method_chain().into_iter().find(|&m| {
+        m != EstimationMethod::Laplace && !crate::types::interaction_for(m, options.interaction)
+    }) else {
         return Vec::new();
     };
     vec![Diagnostic::error(
         "E_IOV_FREM_METHOD",
         format!(
-            "FREM with inter-occasion variability (kappa) needs an interaction or Monte-Carlo \
-             method: use method = focei, laplace, saem or imp (got {m:?} with interaction = \
+            "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+             laplace, saem or imp without interaction = false (got {m:?} with interaction = \
              false)."
         ),
     )
