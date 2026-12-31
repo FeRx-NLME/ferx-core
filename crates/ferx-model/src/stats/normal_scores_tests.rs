@@ -59,7 +59,9 @@ fn cases() -> Vec<CompiledModel> {
         ),
         // Shapes far from the usual ones: a cusp, and a variance ten times the typical value's.
         model(
-            &format!("  omega ETA_CL ~ 0.1 density pgeneralizedgaussian(0.4)\n{v}"),
+            &format!(
+                "  theta P(0.4, 0.3, 5.0)\n  omega ETA_CL ~ 0.1 density pgeneralizedgaussian(P)\n{v}"
+            ),
             "TVCL * exp(ETA_CL)",
         ),
         model(&format!("  omega ETA_CL ~ 10.0 density gpd\n{v}"), "TVCL * ETA_CL"),

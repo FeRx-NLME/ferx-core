@@ -1847,22 +1847,6 @@ pub fn fit_refusal(
     // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
     // all but FOCE, GN and SAEM's random walk run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
-    // IMP and IMPMAP estimate the width of a positive edge on the twin only: on the effect's
-    // own scale they would report the second moment of their draws.
-    let imp = options.method_chain().iter().any(|m| match m {
-        M::Imp => !options.imp_eval_only,
-        M::Impmap => true,
-        _ => false,
-    });
-    if let Some((kind, eta)) = edge_kind(model).filter(|_| imp) {
-        if !matches!(model.normal_scores, Some(Ok(_))) {
-            return Some(format!(
-                "`method = imp` and `impmap` cannot estimate the width of the `{}` density of \
-                 `{eta}` in this model, which admits no normal score. Fit it with `method = saem`",
-                kind.name()
-            ));
-        }
-    }
     // VI's Gaussian guide draws outside a bounded support; it runs on the twin.
     if options.method_chain().contains(&M::Vi)
         && bounded_latent(model)

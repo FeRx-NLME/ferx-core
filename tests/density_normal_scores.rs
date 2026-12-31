@@ -144,7 +144,7 @@ fn occasion_effects_with_an_edge_fit_and_simulate() {
     let nested = flat.replace("[fit_options]\n  iov_column = OCC\n", "").replace(
         "  kappa K_CL ~ 0.04 density uniform\n",
         "  level PER by OCC in ID\n  level DAY by OCC in PER\n  \
-             kappa K_CL ~ 0.04 density uniform at DAY\n",
+             kappa K_CL ~ 0.04 at DAY density uniform\n",
     );
     for (label, src, iov) in [("flat", flat, Some("OCC")), ("nested", nested, None)] {
         let (model, pop) = warfarin(&src, "data/warfarin_iov.csv", iov);

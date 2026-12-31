@@ -2608,7 +2608,7 @@ fn fit_inner(
                 crate::estimation::outer_optimizer::joint_warm_starts(&r.eta_hats, &r.kappas)
             });
             use crate::estimation::outer_optimizer::OuterResult;
-            let mut evaluated = if run_model.mixture.is_some() {
+            let evaluated = if run_model.mixture.is_some() {
                 // The class-marginal, as a Laplace stage that takes no step reports it.
                 let at_start = FitOptions { outer_maxiter: 0, ..stage_opts.clone() };
                 optimize_population(run_model, population, run_params, &at_start)

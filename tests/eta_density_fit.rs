@@ -1115,32 +1115,3 @@ fn a_simulated_clayton_copula_is_recovered() {
         assert!(g.is_finite() && g < b, "{name}: {g}");
     }
 }
-
-/// A class variance inside a copula block has no normal score, so IMP would report a second
-/// moment as the width of an edge: refused.
-#[test]
-fn imp_refuses_an_edge_without_a_normal_score() {
-    let src = "[parameters]\n  theta TVCL(0.15, 0.001, 10.0)\n  theta TVV(8.0, 0.1, 500.0)\n  \
-        block_omega (ETA_CL, ETA_V) = [0.06, 0.0, 0.05] density copula(ETA_CL = uniform, \
-        ETA_V = normal)\n  sigma PROP ~ 0.02\n[individual_parameters]\n  \
-        CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else 2 * TVCL * exp(ETA_CL)\n  \
-        V = TVV * exp(ETA_V)\n[structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
-        DV ~ proportional(PROP)\n[mixture]\n  nsub = 2\n  logit(1) = 0\n  \
-        omega(2) ETA_CL ~ 0.2\n";
-    let parsed = parse_full_model(src).expect("parses");
-    let (pop, _) = read_population_for(
-        &parsed.model,
-        &parsed.covariate_decls,
-        "data/warfarin.csv",
-        None,
-        None,
-        None,
-        &[],
-    )
-    .expect("reads");
-    let model = parsed.model;
-    let e =
-        ferx_core::fit(&model, &pop, &model.default_params, &short(EstimationMethod::Imp, true))
-            .expect_err("no normal score");
-    assert!(e.to_string().contains("admits no normal score"), "{e}");
-}
