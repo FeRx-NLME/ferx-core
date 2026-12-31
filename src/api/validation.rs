@@ -3764,6 +3764,31 @@ pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> V
     diags
 }
 
+/// FREM covariate rows beside occasion effects (`kappa`) are scored under interaction only:
+/// `E_IOV_FREM_METHOD` (block `fit_options`) on a stage without interaction. `laplace` has its
+/// own quadrature objective and no interaction form to lose.
+pub(crate) fn check_iov_frem(model: &CompiledModel, options: &FitOptions) -> Vec<Diagnostic> {
+    if model.n_kappa == 0 || model.frem_config.is_none() {
+        return Vec::new();
+    }
+    // Not `non_interaction_stage`: under `interaction = false` the Monte-Carlo and VI stages
+    // score their final estimates with the refused marginal too.
+    let Some(m) = options.method_chain().into_iter().find(|&m| {
+        m != EstimationMethod::Laplace && !crate::types::interaction_for(m, options.interaction)
+    }) else {
+        return Vec::new();
+    };
+    vec![Diagnostic::error(
+        "E_IOV_FREM_METHOD",
+        format!(
+            "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+             laplace, saem or imp without interaction = false (got {m:?} with interaction = \
+             false)."
+        ),
+    )
+    .with_block("fit_options")]
+}
+
 /// The `[mixture]` (#977) refusals of a fit's options and starting parameters (#1788), in
 /// `fit()`'s order:
 ///
@@ -4543,6 +4568,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // its; listed here so `ferx check` reports what `fit()` refuses (#1788).
     diags.extend(check_ltbs_model(model));
     diags.extend(check_iiv_on_ruv(model, options));
+    diags.extend(check_iov_frem(model, options));
 
     // A fixed-effects-only model (`n_eta = 0`, #989 / #1007) has no latent variable, so every
     // estimator whose objective *is* an integral over η degenerates. SAEM's E-step is empty: it runs,

@@ -583,6 +583,9 @@ fn reconverged_f_for(
             .chunks(model.n_kappa)
             .map(nalgebra::DVector::from_column_slice)
             .collect();
+        // FREM rows carry their unit column, as on the route below.
+        let mut hm = hm;
+        crate::estimation::inner_optimizer::overwrite_frem_pseudo_obs_rows(&mut hm, model, s, n);
         // The fit's objective at the live `block_sigma` ρ (#979), as below.
         return crate::stats::likelihood::foce_subject_nll_iov_cov(
             model,
@@ -3172,15 +3175,10 @@ fn frem_iov_ode() -> CompiledModel {
     m
 }
 
-/// A model with FREM and κ on an ODE is inside the recorders' scope, and each subject is
-/// served exactly. A subject without FREM rows is an ordinary IOV subject (reconverged-FD
-/// parity, FOCEI and FOCE). A subject with FREM rows is the one the IOV marginal refuses:
-/// its objective is the constant `IOV_FREM_REFUSAL_NLL`, so the exact gradient and Hessian
-/// are zero — checked against the production objective at the reconverged points, which
-/// is that constant at every one of them (the premise of the zero).
+/// A model with FREM and κ on an ODE is inside the recorders' scope, and a subject of it
+/// without FREM rows is an ordinary IOV subject (reconverged-FD parity, FOCEI and FOCE).
 #[test]
 fn frem_with_kappa_on_an_ode_is_served_exactly() {
-    use crate::stats::likelihood::IOV_FREM_REFUSAL_NLL;
     let model = frem_iov_ode();
     assert!(recorder_in_scope(&model) && outer_model_in_scope(&model));
     // `iov_subject` draws its data at a two-η point; this model has the FREM η as a third.
@@ -3202,262 +3200,461 @@ fn frem_with_kappa_on_an_ode_is_served_exactly() {
         // Measured 4.8e-9 (FOCEI) / 3.4e-7 (FOCE); ~30x headroom on the worse.
         assert!(worst < 1e-5, "interaction={interaction}: {worst:.2e}");
     }
-    // The same subject with its last observation a FREM weight row.
-    let mut refused = plain.clone();
-    let last = refused.observations.len() - 1;
-    refused.fremtype[last] = 100;
-    refused.observations[last] = 80.0;
-    assert!(crate::stats::likelihood::iov_refuses_frem(&model, &refused));
-    let params = moved_params(&model);
-    let x = pack_params(&params);
-    for interaction in [true, false] {
-        let eta = ebe_for(&model, &refused, &params, 1e-10, interaction);
-        let g = subject_adjoint_packed_gradient(
-            &model,
-            &refused,
-            &params,
-            &x,
-            eta.as_slice(),
-            interaction,
-        )
-        .expect("served, not declined to finite differences");
-        assert_eq!(g, vec![0.0; x.len()]);
-        // The oracle: the production objective at reconverged points is the constant.
-        for k in 0..x.len() {
-            let mut xp = x.clone();
-            xp[k] += 1e-3;
-            assert_eq!(
-                reconverged_f_for(&model, &refused, &params, &xp, interaction),
-                IOV_FREM_REFUSAL_NLL,
-                "x[{k}]"
-            );
+}
+
+// ---- FREM covariate rows beside occasion effects ----------------------------------------
+
+/// Two FREM covariates in a full block with the PK η (WT–CL, AGE–V and WT–AGE
+/// covariances), κ on CL and V, on an ODE or the closed form.
+fn frem_iov_model(ode: bool, error: &str, sigmas: &str, extra_omega: &str) -> CompiledModel {
+    let structural = if error.starts_with("transit") {
+        "[structural_model]\n  pk one_cpt_transit(cl=CL, v=V, n=NTR, mtt=MTT)\n"
+    } else if ode {
+        "[structural_model]\n  ode(states=[depot, central])\n[odes]\n  d/dt(depot) = -KA * depot\n  d/dt(central) = KA * depot - (CL/V) * central\n[scaling]\n  y = central / V\n"
+    } else {
+        "[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n"
+    };
+    let src = format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVKA(1.2, 0.05, 20.0)\n  theta TV_WT(72.0, 1.0, 500.0)\n  theta TV_AGE(38.0, 1.0, 500.0)\n  \
+         block_omega (ETA_CL, ETA_V, ETA_WT_FREM, ETA_AGE_FREM) = [\n    0.09,\n    0.01, 0.06,\n    \
+         1.2, 0.5, 111.56,\n    -0.4, 0.8, 20.0, 99.38\n  ]\n{extra_omega}  kappa KAPPA_CL ~ 0.03\n  \
+         kappa KAPPA_V ~ 0.02\n{sigmas}  sigma EPSCOV ~ 0.30 (sd)\n[individual_parameters]\n  \
+         CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V = TVV * exp(ETA_V + KAPPA_V)\n  KA = TVKA\n  MTT = TVKA\n  NTR = 3.0\n\
+         {structural}[error_model]\n  {}\n[fit_options]\n  iov_column = OCC\n  \
+         frem_predictions = TV_WT/ETA_WT_FREM:100, TV_AGE/ETA_AGE_FREM:200\n  frem_sigma = EPSCOV\n",
+        error.trim_start_matches("transit ")
+    );
+    let m = tight(parse_model_string(&src).unwrap());
+    assert!(m.n_kappa == 2 && m.frem_config.is_some() && m.ode_spec.is_some() == ode);
+    m
+}
+
+const FREM_PROP: (&str, &str) = ("DV ~ proportional(PROP_ERR)", "  sigma PROP_ERR ~ 0.1 (sd)\n");
+
+/// `rows` FREM records `(fremtype, value)` ahead of two dosing occasions with residual drug
+/// at the second.
+fn frem_iov_subject(model: &CompiledModel, rows: &[(u16, f64)]) -> Subject {
+    let pk = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0];
+    // The first record at time 0, the rest at t = 5 with drug present, where the PK
+    // prediction they must not read has a κ slope.
+    let mut times: Vec<f64> = (0..rows.len()).map(|j| if j == 0 { 0.0 } else { 5.0 }).collect();
+    times.extend(pk);
+    let doses = vec![
+        DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+        DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+    ];
+    let mut s = subject_shell(doses, &times);
+    s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
+    s.dose_occasions = vec![1, 2];
+    s.fremtype = rows.iter().map(|r| r.0).chain(pk.iter().map(|_| 0)).collect();
+    let kappas = vec![vec![0.1, -0.05], vec![-0.08, 0.04]];
+    let preds = crate::pk::predict_iov(
+        model,
+        &s,
+        &model.default_params.theta,
+        &[0.1, -0.05, 0.0, 0.0],
+        &kappas,
+    );
+    s.observations =
+        preds.iter().enumerate().map(|(j, p)| p * (1.0 + 0.12 * (1.7 * j as f64).sin())).collect();
+    for (j, r) in rows.iter().enumerate() {
+        s.observations[j] = r.1;
+    }
+    sort_rows_by_time(&mut s);
+    s
+}
+
+/// Put a fixture's covariate records into time order among its PK rows.
+fn sort_rows_by_time(s: &mut Subject) {
+    let mut order: Vec<usize> = (0..s.obs_times.len()).collect();
+    order.sort_by(|&a, &b| s.obs_times[a].total_cmp(&s.obs_times[b]));
+    s.obs_times = order.iter().map(|&j| s.obs_times[j]).collect();
+    s.observations = order.iter().map(|&j| s.observations[j]).collect();
+    s.fremtype = order.iter().map(|&j| s.fremtype[j]).collect();
+    s.occasions = order.iter().map(|&j| s.occasions[j]).collect();
+}
+
+/// The exact gradients of a FREM subject with occasion effects against reconverged / central
+/// differences: closed form, ODE (a covariate missing, one repeated), combined error with
+/// `iiv_on_ruv`, and transit absorption. `curvature` adds the quadrature gradients and the
+/// covariance Hessians, whose oracles take minutes.
+fn frem_with_kappa_parity(curvature: bool) {
+    let ruv = "  omega ETA_RUV ~ 0.04\n";
+    let combined = (
+        "DV ~ combined(PROP_ERR, ADD_ERR)\n  iiv_on_ruv = ETA_RUV",
+        "  sigma PROP_ERR ~ 0.1 (sd)\n  sigma ADD_ERR ~ 0.05 (sd)\n",
+    );
+    let both: &[(u16, f64)] = &[(100, 84.0), (200, 31.0)];
+    let age_twice: &[(u16, f64)] = &[(200, 45.0), (200, 45.4)];
+    let cases = [
+        ("closed form", false, FREM_PROP, "", both),
+        ("ODE, WT missing", true, FREM_PROP, "", age_twice),
+        ("combined + iiv_on_ruv", false, combined, ruv, both),
+        ("transit", false, ("transit DV ~ proportional(PROP_ERR)", FREM_PROP.1), "", both),
+    ];
+    for (name, ode, (error, sigmas), omega, rows) in cases {
+        let model = frem_iov_model(ode, error, sigmas, omega);
+        assert!(recorder_in_scope(&model) && outer_model_in_scope(&model));
+        let s = frem_iov_subject(&model, rows);
+        let outer = iov_parity(&model, &s, true);
+        // The inner gradient and Hessian against differences of the inner objective.
+        let p = moved_params(&model);
+        let b: Vec<f64> = (0..model.n_eta + 2 * model.n_kappa)
+            .map(|k| [0.1, -0.08, 3.0, -2.0, 0.05][k % 5])
+            .collect();
+        let l = |b: &[f64]| {
+            let n = model.n_eta;
+            let kappas: Vec<Vec<f64>> = b[n..].chunks(model.n_kappa).map(<[f64]>::to_vec).collect();
+            crate::stats::likelihood::individual_nll_iov(
+                &model,
+                &s,
+                &p.theta,
+                &b[..n],
+                &kappas,
+                &p.omega,
+                p.omega_iov.as_ref(),
+                &p.sigma.values,
+            )
+        };
+        let grad =
+            crate::sens::ode_provider::adjoint::exact_inner_gradient(&model, &s, &p, &b, None)
+                .expect("exact inner gradient");
+        let h = crate::sens::ode_provider::adjoint::exact_inner_hessian(&model, &s, &p, &b)
+            .expect("exact inner Hessian");
+        let (mut inner, mut inner_h) = (0.0f64, 0.0f64);
+        for k in 0..b.len() {
+            let at = |d: f64| {
+                let mut x = b.clone();
+                x[k] += d;
+                x
+            };
+            let fd = (4.0 * (l(&at(1e-4)) - l(&at(-1e-4))) / 2e-4
+                - (l(&at(2e-4)) - l(&at(-2e-4))) / 4e-4)
+                / 3.0;
+            assert!(fd.is_finite() && grad[k].is_finite());
+            inner = inner.max((grad[k] - fd).abs() / (1.0 + fd.abs()));
+            let g = |x: &[f64]| {
+                crate::sens::ode_provider::adjoint::exact_inner_gradient(&model, &s, &p, x, None)
+                    .expect("exact inner gradient")
+            };
+            let (gp, gm) = (g(&at(1e-5)), g(&at(-1e-5)));
+            for j in 0..b.len() {
+                let fd = (gp[j] - gm[j]) / 2e-5;
+                assert!(fd.is_finite() && h[(j, k)].is_finite());
+                inner_h = inner_h.max((h[(j, k)] - fd).abs() / (1.0 + fd.abs()));
+            }
         }
-        let h = crate::sens::ode_provider::adjoint::subject_adjoint_cov_hessian(
-            &model,
-            &refused,
-            &params,
-            &x,
-            eta.as_slice(),
-            if interaction { Objective::Focei } else { Objective::Foce },
-        )
-        .expect("served");
-        assert!(h.nrows() == x.len() && h.iter().all(|v| *v == 0.0));
-        // Control: the unrefused subject's gradient is live.
-        let g0 = subject_adjoint_packed_gradient(
-            &model,
-            &plain,
-            &params,
-            &x,
-            eta.as_slice(),
-            interaction,
-        );
-        assert!(g0.is_some_and(|g| g.iter().any(|v| v.abs() > 1e-2)));
+        let mut gaps =
+            vec![("outer", outer, 1e-6), ("inner", inner, 1e-6), ("inner H", inner_h, 1e-6)];
+        if curvature {
+            let laplace = Objective::Agq { n_agq: 1, exact: true };
+            gaps.extend([
+                ("cov", hessian_gaps_for(&model, &s, Objective::Focei).0, 1e-4),
+                ("laplace cov", hessian_gaps_for(&model, &s, laplace).0, 1e-4),
+                ("laplace", fd_oracle_agq(&model, &s, 1, true), 1e-6),
+                ("agq", fd_oracle_agq(&model, &s, 3, true), 1e-6),
+            ]);
+        }
+        for (what, v, tol) in gaps {
+            eprintln!("{name} {what}: {v:.2e}");
+            assert!(v < tol, "{name} {what}: {v:.2e}");
+        }
     }
 }
 
-/// The route the inner-solve report gives an IOV + FREM subject is what the search runs. The
-/// IOV marginal refuses a FREM subject's rows, so its search takes finite differences
-/// (`analytic_iov_inner_supported`); the report (`iov_inner_subject_route`) must say so rather
-/// than call it analytic. The control, the same subject without FREM rows, is analytic on
-/// both. Mutation: drop `!iov_refuses_frem` from `iov_inner_rule` -> the refused subject's
-/// route and search both read analytic and the `is_none` assertion dies; read the route
-/// without the shared rule -> the two disagree on the refused subject.
 #[test]
-fn an_iov_frem_subject_is_reported_the_route_its_search_runs() {
+fn frem_with_kappa_derivatives_match_fd() {
+    frem_with_kappa_parity(false);
+}
+
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn frem_with_kappa_quadrature_and_covariance_match_fd() {
+    frem_with_kappa_parity(true);
+}
+
+/// The search and the route report run the analytic inner gradient for such a subject.
+#[test]
+fn a_frem_subject_with_kappa_searches_analytically() {
     use crate::estimation::inner_optimizer::{
         analytic_iov_inner_supported, iov_inner_subject_route,
     };
     let model = frem_iov_ode();
-    let params = &model.default_params;
-    let mut plain = iov_subject(&model);
-    plain.fremtype = vec![0; plain.observations.len()];
-    let mut refused = plain.clone();
-    let last = refused.observations.len() - 1;
-    refused.fremtype[last] = 100;
-    assert!(crate::stats::likelihood::iov_refuses_frem(&model, &refused));
-    assert!(!crate::stats::likelihood::iov_refuses_frem(&model, &plain));
-    for (name, s, analytic) in [("plain", &plain, true), ("refused", &refused, false)] {
-        assert_eq!(analytic_iov_inner_supported(&model, s, params), analytic, "{name}: the search");
-        assert_eq!(
-            iov_inner_subject_route(&model, s, &params.theta).is_some(),
-            analytic,
-            "{name}: the route report"
-        );
-    }
+    let mut s = iov_subject(&model);
+    s.fremtype = vec![0; s.observations.len()];
+    let last = s.observations.len() - 1;
+    s.fremtype[last] = 100;
+    s.observations[last] = 80.0;
+    let p = &model.default_params;
+    assert!(analytic_iov_inner_supported(&model, &s, p));
+    assert!(iov_inner_subject_route(&model, &s, &p.theta).is_some());
 }
 
-/// The FD reason an IOV + FREM subject is reported under is the FREM refusal, and the
-/// non-Gaussian cause is named for what it covers. Discriminator and negatives: the refused
-/// subject reads the FREM reason and neither the generic scope reason nor the non-Gaussian
-/// one. Mutation: drop the FREM clause from `iov_fd_reason` -> the refused subject reads
-/// "subject outside IOV analytic scope" and the equality dies.
+/// Closed-form absorption with FREM and κ keeps the analytic walk (#3829), not the ODE twin.
 #[test]
-fn an_iov_frem_subject_is_reported_its_true_fd_reason() {
-    use crate::estimation::inner_optimizer::iov_fd_reason;
-    let model = frem_iov_ode();
-    let (_, refused) = frem_iov_pair(&model);
-    let reason = iov_fd_reason(&model, &refused);
-    assert_eq!(reason, "FREM rows (the IOV marginal refuses them)");
-    assert!(
-        !reason.contains("outside IOV analytic scope") && !reason.contains("non-Gaussian"),
-        "{reason}"
-    );
+fn frem_with_kappa_on_closed_form_absorption_takes_the_walk() {
+    let (error, sigmas) = ("transit DV ~ proportional(PROP_ERR)", FREM_PROP.1);
+    let model = frem_iov_model(false, error, sigmas, "");
+    let s = frem_iov_subject(&model, &[(100, 84.0), (200, 31.0)]);
+    assert!(crate::sens::provider::absorption_walk_sens_in_scope(&model, &s));
 }
 
-/// The `frem_iov_ode` subject pair: an ordinary IOV subject and the same one with its last
-/// observation a FREM weight row (the one the IOV marginal refuses).
-fn frem_iov_pair(model: &CompiledModel) -> (Subject, Subject) {
-    let mut plain = iov_subject(model);
-    plain.fremtype = vec![0; plain.observations.len()];
-    let mut refused = plain.clone();
-    let last = refused.observations.len() - 1;
-    refused.fremtype[last] = 100;
-    refused.observations[last] = 80.0;
-    (plain, refused)
-}
-
-/// A FOCE / FOCEI stage does not search a refused subject (`InnerSolvePolicy::skip_refused`):
-/// no gradient of either kind runs (`IOV_AGRAD_ROUTE` stays `(0, 0)`), it reports η̂ = κ̂ = 0
-/// and the refusal objective. Controls on the same subject and thread: the default policy
-/// still solves it (the counter moves, η̂ ≠ 0), a stage that scores the subject itself
-/// (AGQ, SAEM) does too, and an unrefused subject under the stage policy is searched.
-/// Mutations: drop the skip in `find_ebe_impl` -> the counter moves; make
-/// `skips_refused_subjects` true for AGQ -> the AGQ control reads zero.
+/// The outer loop's first evaluation hands the search an all-zero placeholder, which is a
+/// cold start: the covariate η begin at their rows, as with no start at all (#3829).
 #[test]
-fn a_refused_subjects_inner_search_is_skipped_for_the_foce_family_only() {
-    use crate::estimation::inner_optimizer::{find_ebe_for_stage, IOV_AGRAD_ROUTE};
-    use crate::types::{EstimationMethod, FitOptions};
-    let model = frem_iov_ode();
-    let (plain, refused) = frem_iov_pair(&model);
-    let params = moved_params(&model);
-    let stage = |method: EstimationMethod, interaction: bool| FitOptions {
-        method,
-        interaction,
-        ..FitOptions::default()
-    };
-    let run = |s: &Subject, o: &FitOptions| {
-        IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
-        let r = find_ebe_for_stage(&model, s, &params, 200, 1e-8, None, None, 0, o);
-        (r, IOV_AGRAD_ROUTE.with(|c| c.get()))
-    };
-    for (method, interaction) in [
-        (EstimationMethod::Foce, false),
-        (EstimationMethod::FoceI, true),
-        (EstimationMethod::FoceGn, true),
-    ] {
-        let (r, route) = run(&refused, &stage(method, interaction));
-        assert_eq!(route, (0, 0), "{method:?}: no gradient of either kind");
-        assert!(r.eta.iter().all(|v| *v == 0.0), "{method:?}");
-        assert_eq!(r.kappas.len(), crate::stats::stacked_layout::group_count(&refused));
-        assert!(r.kappas.iter().all(|k| k.len() == model.n_kappa && k.iter().all(|v| *v == 0.0)));
-        assert_eq!(r.nll, crate::stats::likelihood::IOV_FREM_REFUSAL_NLL);
-        assert!(r.converged && !r.hard_reject);
-        assert_eq!(r.h_matrix.nrows(), refused.obs_times.len());
-        assert_eq!(r.h_matrix.ncols(), model.n_eta);
-        // Control: an unrefused subject under the same stage is searched.
-        let (rp, route) = run(&plain, &stage(method, interaction));
-        assert!(route.0 + route.1 > 0, "{method:?}: the plain subject is searched");
-        assert!(rp.eta.iter().any(|v| *v != 0.0));
-    }
-    // Controls: every other policy solves the refused subject.
-    let mut quad = stage(EstimationMethod::FoceI, true);
-    quad.n_agq = 3;
-    for (name, o) in [("agq", quad), ("saem", stage(EstimationMethod::Saem, true))] {
-        let (r, route) = run(&refused, &o);
-        assert!(route.0 + route.1 > 0, "{name}: solved");
-        assert!(r.eta.iter().chain(r.kappas.iter().flatten()).any(|v| *v != 0.0), "{name}");
-    }
-    IOV_AGRAD_ROUTE.with(|c| c.set((0, 0)));
-    let r = crate::estimation::inner_optimizer::find_ebe(
-        &model, &refused, &params, 200, 1e-8, None, None, 0,
-    );
-    let route = IOV_AGRAD_ROUTE.with(|c| c.get());
-    assert!(route.0 + route.1 > 0);
-    assert!(r.eta.iter().chain(r.kappas.iter().flatten()).any(|v| *v != 0.0));
+fn a_placeholder_start_of_a_frem_occasion_search_is_the_cold_start() {
+    use crate::estimation::inner_optimizer::find_ebe;
+    let model = frem_iov_model(false, FREM_PROP.0, FREM_PROP.1, "");
+    let s = frem_iov_subject(&model, &[(100, 84.0), (200, 31.0)]);
+    let zeros = vec![0.0; model.n_eta];
+    let at = |start| find_ebe(&model, &s, &model.default_params, 200, 1e-5, start, None, 0);
+    let (cold, placeholder) = (at(None), at(Some(&zeros[..])));
+    assert_eq!(cold.eta, placeholder.eta);
+    assert_eq!(cold.kappas, placeholder.kappas);
 }
 
-/// #2900 review: the zeros `refused_iov_ebe` reports are a placeholder, not a solve, so a later
-/// stage that does solve the refused subject (`agq_eval_only`, `PrevEtas::Solved`) treats them
-/// as cold and starts the guarded multi-start; an unrefused subject's solved zero joint start
-/// is warm and starts none. Mutation: pass `policy.init_is_warm` unmasked to
-/// `find_ebe_iov_seeded` -> the refused row reads 0.
+/// A subject with covariate rows, occasion effects and an event record: the joint marginal
+/// scores the rows at `EPSCOV²`. A hazard free of η adds the same event term
+/// whether or not there are covariate rows; an η-dependent one checks the outer gradient.
+#[cfg(feature = "survival")]
 #[test]
-fn a_refused_subjects_zero_mode_is_not_a_solved_warm_start() {
-    use crate::estimation::inner_optimizer::{
-        find_ebe_for_stage_with_prev, PrevEtas, EBE_MULTISTARTS_STARTED,
+fn frem_rows_keep_their_variance_beside_an_event_record() {
+    use crate::types::{EventType, ObsRecord};
+    let model = |hazard: &str| {
+        tight(
+            parse_model_string(&format!(
+                "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+                 theta TV_WT(72.0, 1.0, 500.0)\n  theta TVLAM(0.05, 0.001, 10.0)\n  \
+                 block_omega (ETA_CL, ETA_WT_FREM) = [\n    0.09,\n    1.2, 111.56\n  ]\n  kappa KAPPA_CL ~ 0.03\n  \
+                 sigma PROP_ERR ~ 0.1 (sd)\n  sigma EPSCOV ~ 0.30 (sd)\n[individual_parameters]\n  \
+                 CL = TVCL * exp(ETA_CL + KAPPA_CL)\n  V = TVV\n[structural_model]\n  \
+                 pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+                 [event_model]\n  cmt = 3\n  family = exponential\n  scale = {hazard}\n\
+                 [fit_options]\n  iov_column = OCC\n  frem_predictions = TV_WT/ETA_WT_FREM:100\n  \
+                 frem_sigma = EPSCOV\n"
+            ))
+            .unwrap(),
+        )
     };
-    use crate::types::{EstimationMethod, FitOptions};
-    let model = frem_iov_ode();
-    let (plain, refused) = frem_iov_pair(&model);
-    let params = moved_params(&model);
-    let agq = FitOptions { method: EstimationMethod::Laplace, n_agq: 3, ..FitOptions::default() };
-    for (s, runs) in [(&refused, 1), (&plain, 0)] {
-        let zero =
-            vec![0.0; model.n_eta + model.n_kappa * crate::stats::stacked_layout::group_count(s)];
-        let before = EBE_MULTISTARTS_STARTED.with(|n| n.get());
-        find_ebe_for_stage_with_prev(
-            &model,
-            s,
-            &params,
-            200,
-            1e-8,
-            Some(&zero),
-            None,
-            4,
-            &agq,
-            PrevEtas::Solved,
-        );
-        let n = EBE_MULTISTARTS_STARTED.with(|n| n.get()) - before;
-        assert_eq!(n, runs, "refused: {}", std::ptr::eq(s, &refused));
-    }
+    let subject = |rows: &[f64], event: bool| {
+        let pk = [1.0, 4.0, 10.0, 13.0, 16.0, 22.0];
+        let mut times = vec![0.0; rows.len()];
+        times.extend(pk);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let mut s = subject_shell(doses, &times);
+        s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
+        s.dose_occasions = vec![1, 2];
+        s.fremtype = rows.iter().map(|_| 100).chain(pk.iter().map(|_| 0)).collect();
+        s.observations = rows.iter().copied().chain([3.1, 2.2, 0.9, 3.6, 2.4, 1.3]).collect();
+        if event {
+            let event_type = EventType::Exact;
+            s.obs_records =
+                vec![ObsRecord::Event { time: 15.0, event_type, entry_time: 0.0, cmt: 3 }];
+        }
+        s
+    };
+    let rows = [84.0, 83.0];
+    let flat = model("TVLAM");
+    let added = |r: &[f64]| {
+        frem_objective(&flat, &subject(r, true), true)
+            - frem_objective(&flat, &subject(r, false), true)
+    };
+    let (with_rows, without) = (added(&rows), added(&[]));
+    assert!(with_rows.is_finite() && without.abs() > 0.1 && without.abs() < 1e3);
+    eprintln!("event term {with_rows} vs {without}");
+    assert!((with_rows - without).abs() < 1e-7, "{with_rows} vs {without}");
+
+    // Rows alone: the Gaussian closed form plus that event term.
+    let (r, wwt, s2) = ([12.0f64, 11.0], 111.56, 0.09);
+    let (sum, sq) = (r[0] + r[1], r[0] * r[0] + r[1] * r[1]);
+    let closed = 0.5
+        * ((sq - wwt * sum * sum / (s2 + 2.0 * wwt)) / s2
+            + 2.0 * f64::ln(s2)
+            + f64::ln(1.0 + 2.0 * wwt / s2));
+    let mut alone = subject(&rows, true);
+    alone.obs_times.truncate(2);
+    alone.observations.truncate(2);
+    alone.fremtype.truncate(2);
+    alone.obs_cmts.truncate(2);
+    alone.cens.truncate(2);
+    alone.occasions.truncate(2);
+    let got = frem_objective(&flat, &alone, true);
+    assert!((got - closed - without).abs() < 1e-7 * closed.abs(), "{got}");
+
+    let tied = model("TVLAM * exp(0.5 * ETA_CL)");
+    let w = fd_oracle(&tied, &subject(&rows, true), true);
+    eprintln!("outer gradient {w:.2e}");
+    assert!(w < 5e-5, "{w:.2e}");
 }
 
-/// A FOCE fit of a FREM + κ ODE population with one refused subject reports no
-/// finite-difference inner subjects and no `W_PLAN_FD_FALLBACK`: the refused subject was the
-/// only FD route under κ. Its objective is the constant, the others' are live.
-/// Mutation: the warning's `refused_skipped` flag forced `false` -> "1 of 3 subjects use
-/// finite-difference inner gradients".
+/// The subject objective at the model's own parameters, the mode re-found.
+fn frem_objective(model: &CompiledModel, s: &Subject, interaction: bool) -> f64 {
+    let p = &model.default_params;
+    reconverged_f_for(model, s, p, &pack_params(p), interaction)
+}
+
+/// Three reductions of the FREM marginal under occasion effects, FOCEI and Laplace.
+///
+/// 1. One occasion: κ is only ever added to its η, so it merges into that η's variance.
+/// 2. FREM rows alone are linear in Gaussian effects: `½(r'V⁻¹r + ln|V|)`, `V` the
+///    covariates' block of Ω plus `EPSCOV²`.
+/// 3. With PK rows: that closed form plus the ordinary IOV marginal of the PK rows with the
+///    PK η conditioned on the covariate rows (mean `Σ_pc V⁻¹ r`, variance
+///    `Ω_pp − Σ_pc V⁻¹ Σ_cp`).
 #[test]
-fn a_foce_fit_with_a_refused_frem_subject_reports_no_fd_inner_subjects() {
-    use crate::types::{EstimationMethod, FitOptions, Population};
-    let model = frem_iov_ode();
-    let (plain, refused) = frem_iov_pair(&model);
-    let mut other = plain.clone();
-    other.id = "2".to_string();
-    other.observations.iter_mut().for_each(|v| *v *= 1.07);
-    let mut refused = refused;
-    refused.id = "3".to_string();
-    let pop = Population {
-        subjects: vec![plain, other, refused],
-        covariate_names: Vec::new(),
-        dv_column: "DV".to_string(),
-        input_columns: Vec::new(),
-        exclusions: None,
-        warnings: Vec::new(),
-    };
-    for (method, interaction) in [(EstimationMethod::Foce, false), (EstimationMethod::FoceI, true)]
-    {
-        let opts = FitOptions {
-            method,
-            interaction,
-            outer_maxiter: 3,
-            run_covariance_step: false,
-            ..FitOptions::default()
+fn frem_with_kappa_marginal_reduces_to_known_values() {
+    // (ω_CL, cov(CL,WT), ω_WT) and the κ variance.
+    let (wcl, cov, wwt, kap, s2) = (0.09, 1.2, 111.56, 0.03, 0.30 * 0.30);
+    let model = |wcl: f64, kap: Option<f64>, shift: f64, frem: bool| {
+        let block = if frem {
+            format!(
+                "  theta TV_WT(72.0, 1.0, 500.0)\n  block_omega (ETA_CL, ETA_WT_FREM) = [\n    \
+                 {wcl:.17},\n    {cov}, {wwt}\n  ]\n"
+            )
+        } else {
+            format!("  omega ETA_CL ~ {wcl:.17}\n")
         };
-        let r = crate::api::fit(&model, &pop, &model.default_params, &opts).expect("fit");
-        let bad: Vec<_> = r
-            .warnings
-            .iter()
-            .filter(|w| w.contains("W_PLAN_FD_FALLBACK") || w.contains("finite-difference inner"))
-            .collect();
-        assert!(bad.is_empty(), "{method:?}: {bad:?}");
-        assert!(
-            r.ofv >= crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
-            "{method:?}: the constant is in the objective"
-        );
-        let sr = r.subjects.iter().find(|s| s.id == "3").expect("subject 3");
-        assert!(sr.eta.iter().all(|v| *v == 0.0));
+        let kappa = kap.map_or(String::new(), |k| format!("  kappa KAPPA_CL ~ {k}\n"));
+        let plus = if kap.is_some() { " + KAPPA_CL" } else { "" };
+        let mut opts = String::new();
+        if frem {
+            opts.push_str("  frem_predictions = TV_WT/ETA_WT_FREM:100\n  frem_sigma = EPSCOV\n");
+        }
+        if kap.is_some() {
+            opts.push_str("  iov_column = OCC\n");
+        }
+        let eps = if frem { "  sigma EPSCOV ~ 0.30 (sd)\n" } else { "" };
+        let tvcl = 4.0 * f64::exp(shift);
+        tight(
+            parse_model_string(&format!(
+                "[parameters]\n  theta TVCL({tvcl:.17}, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n\
+                 {block}{kappa}  sigma PROP_ERR ~ 0.1 (sd)\n{eps}[individual_parameters]\n  \
+                 CL = TVCL * exp(ETA_CL{plus})\n  V = TVV\n[structural_model]\n  \
+                 pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ proportional(PROP_ERR)\n\
+                 [fit_options]\n{opts}"
+            ))
+            .unwrap(),
+        )
+    };
+    // Two occasions, a dose at each, residual drug at the second; `rows` FREM records.
+    let subject = |frem_rows: &[f64], pk: bool, occasions: bool| {
+        let pk_times: &[f64] = if pk { &[1.0, 4.0, 10.0, 13.0, 16.0, 22.0] } else { &[] };
+        let pk_dv = [3.1, 2.2, 0.9, 3.6, 2.4, 1.3];
+        let mut times: Vec<f64> =
+            (0..frem_rows.len()).map(|j| if j == 0 { 0.0 } else { 5.0 }).collect();
+        times.extend_from_slice(pk_times);
+        let doses = vec![
+            DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+            DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
+        ];
+        let mut s = subject_shell(doses, &times);
+        if occasions {
+            s.occasions = times.iter().map(|&t| if t < 12.0 { 1 } else { 2 }).collect();
+            s.dose_occasions = vec![1, 2];
+        } else {
+            s.dose_occasions = vec![1, 1];
+        }
+        s.fremtype = frem_rows.iter().map(|_| 100).chain(pk_times.iter().map(|_| 0)).collect();
+        s.observations =
+            frem_rows.iter().copied().chain(pk_dv.iter().copied().take(pk_times.len())).collect();
+        sort_rows_by_time(&mut s);
+        s
+    };
+    let closed = |rows: &[f64]| {
+        // `V = ω_WT·11' + σ²I`.
+        let n = rows.len() as f64;
+        let r: Vec<f64> = rows.iter().map(|y| y - 72.0).collect();
+        let (sum, sq) = (r.iter().sum::<f64>(), r.iter().map(|r| r * r).sum::<f64>());
+        let quad = (sq - wwt * sum * sum / (s2 + n * wwt)) / s2;
+        let logdet = n * s2.ln() + (1.0 + n * wwt / s2).ln();
+        (0.5 * (quad + logdet), sum / (s2 + n * wwt), n / (s2 + n * wwt))
+    };
+    let rows = [84.0, 83.0];
+    let laplace = |m: &CompiledModel, s: &Subject| {
+        let p = &m.default_params;
+        let eta = ebe_for(m, s, p, 1e-12, true);
+        agq_prod(m, s, p, eta.as_slice(), 1, true)
+    };
+    // 1.
+    let iov = model(wcl, Some(kap), 0.0, true);
+    let merged = model(wcl + kap, None, 0.0, true);
+    let (s_one, s_merged) = (subject(&rows, true, false), subject(&rows, true, false));
+    let one = [
+        (frem_objective(&iov, &s_one, true), frem_objective(&merged, &s_merged, true)),
+        (laplace(&iov, &s_one), laplace(&merged, &s_merged)),
+    ];
+    // 2.
+    let alone = subject(&rows, false, true);
+    let (nll_c, mean_w, prec) = closed(&rows);
+    let two = [(frem_objective(&iov, &alone, true), nll_c), (laplace(&iov, &alone), nll_c)];
+    // 3.
+    let joint = subject(&rows, true, true);
+    let reduced = model(wcl - cov * cov * prec, Some(kap), cov * mean_w, false);
+    let pk_only = subject(&[], true, true);
+    let three = [
+        (frem_objective(&iov, &joint, true), nll_c + frem_objective(&reduced, &pk_only, true)),
+        (laplace(&iov, &joint), nll_c + laplace(&reduced, &pk_only)),
+    ];
+    for (what, pairs) in [("merged", one), ("rows alone", two), ("conditional", three)] {
+        for (method, (got, want)) in ["FOCEI", "Laplace"].iter().zip(pairs) {
+            assert!(got.is_finite() && want.is_finite() && want.abs() < 1e6);
+            let gap = (got - want).abs() / (1.0 + want.abs());
+            eprintln!("{what} {method}: {got:.12} vs {want:.12} ({gap:.2e})");
+            assert!(gap < 1e-7, "{what} {method}: {got} vs {want}");
+        }
     }
+    // (b) The joint marginal by brute-force quadrature over (η_CL, κ₁, κ₂) with the
+    // prediction written out: a fit-independent value for AGQ to converge to. The interval
+    // (10, 12] takes the record that ends it (occasion 2's dose).
+    let (m_eta, v_eta) = (cov * mean_w, wcl - cov * cov * prec);
+    let n = 81usize;
+    let grid = |sd: f64| -> Vec<(f64, f64)> {
+        let h = 12.0 * sd / (n - 1) as f64;
+        (0..n)
+            .map(|i| {
+                let x = -6.0 * sd + h * i as f64;
+                (x, h * (-0.5 * x * x / (sd * sd)).exp() / (sd * (std::f64::consts::TAU).sqrt()))
+            })
+            .collect()
+    };
+    let (eta_grid, kap_grid) = (grid(v_eta.sqrt()), grid(kap.sqrt()));
+    let ys = [3.1, 2.2, 0.9, 3.6, 2.4, 1.3];
+    let mut total = 0.0f64;
+    for &(e, we) in &eta_grid {
+        for &(k1, w1) in &kap_grid {
+            let a = 4.0 * (m_eta + e + k1).exp() / 30.0;
+            for &(k2, w2) in &kap_grid {
+                let b = 4.0 * (m_eta + e + k2).exp() / 30.0;
+                let second = 100.0 * (-10.0 * a - 2.0 * b).exp() + 100.0;
+                let f = [
+                    100.0 * (-a).exp(),
+                    100.0 * (-4.0 * a).exp(),
+                    100.0 * (-10.0 * a).exp(),
+                    second * (-b).exp(),
+                    second * (-4.0 * b).exp(),
+                    second * (-10.0 * b).exp(),
+                ];
+                let mut q = 0.0;
+                for (y, f) in ys.iter().zip(f) {
+                    let f = f / 30.0;
+                    let v = (0.1 * f) * (0.1 * f);
+                    q += (y - f) * (y - f) / v + v.ln();
+                }
+                total += we * w1 * w2 * (-0.5 * q).exp();
+            }
+        }
+    }
+    let brute = nll_c - total.ln();
+    let p = &iov.default_params;
+    let eta = ebe_for(&iov, &joint, p, 1e-12, true);
+    let agq = agq_prod(&iov, &joint, p, eta.as_slice(), 9, true);
+    eprintln!("AGQ 9 {agq:.10} vs quadrature {brute:.10} ({:.2e})", (agq - brute).abs());
+    assert!(brute.is_finite() && brute.abs() < 1e6);
+    assert!((agq - brute).abs() < 1e-4, "{agq} vs {brute}");
 }
 
 // ---- the f64 kernel IS the production objective ------------------------------------------
@@ -4802,11 +4999,16 @@ fn agq_prod(
     exact: bool,
 ) -> f64 {
     use crate::types::HessianAnchor;
-    crate::estimation::agq::agq_subject_objective_anchored(
+    // `eta` is the stacked `[η, κ…]` under IOV.
+    let n = model.n_eta;
+    let kappas: Vec<nalgebra::DVector<f64>> =
+        eta[n..].chunks(model.n_kappa.max(1)).map(nalgebra::DVector::from_column_slice).collect();
+    crate::estimation::agq::agq_subject_term(
         model,
         s,
         params,
-        eta,
+        &eta[..n],
+        &kappas,
         n_agq,
         if exact { HessianAnchor::Exact } else { HessianAnchor::GaussNewton },
     )
@@ -5175,7 +5377,7 @@ fn the_plans_objective_is_the_repredicted_one_off_the_mode_held_and_with_an_inde
 /// The fused outer-loop evaluation takes each subject's value from the score pass's plan (its
 /// nodes are predicted once), not from `agq_terms`' second walk of the grid. At the EBE, under
 /// both anchors and on both engines, that value is production's standalone objective
-/// (`agq_subject_objective_anchored`, which re-predicts every node) to round-off.
+/// (`agq_subject_term`, which re-predicts every node) to round-off.
 #[test]
 fn the_fused_agq_value_is_the_plans_objective() {
     use crate::types::{EstimationMethod, FitOptions, HessianAnchor, Population};
@@ -13887,14 +14089,18 @@ fn where_the_exact_hessian_declines_the_objective_repels() {
 /// the quadrature integrates scores them. Fixture: `frem_iov_ode`'s refused subject (a FREM
 /// weight row on an ODE + IOV model) at its quadrature mode, against central second differences
 /// of `individual_nll_iov_with_scratch` (the integrand `Stack::nll_at` evaluates), Richardson in
-/// the step. Mutation: restore the `iov_frem_mismatch` decline in
-/// `exact_inner_hessian_or_decline` -> the `expect` fails.
+/// the step.
 #[test]
 fn iov_frem_rows_have_the_exact_inner_hessian_of_the_quadrature_integrand() {
     use crate::estimation::inner_optimizer::find_ebe_for_stage;
     use crate::types::{EstimationMethod, FitOptions};
     let model = frem_iov_ode();
-    let (_, refused) = frem_iov_pair(&model);
+    // An ordinary IOV subject with its last observation turned into a FREM weight row.
+    let mut refused = iov_subject(&model);
+    refused.fremtype = vec![0; refused.observations.len()];
+    let last = refused.observations.len() - 1;
+    refused.fremtype[last] = 100;
+    refused.observations[last] = 80.0;
     let params = moved_params(&model);
     let mut o = FitOptions { method: EstimationMethod::Laplace, ..FitOptions::default() };
     o.n_agq = 1;
