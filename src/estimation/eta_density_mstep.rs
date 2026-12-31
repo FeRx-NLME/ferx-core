@@ -27,7 +27,7 @@ use ferx_model::math::PortableMath;
 
 use crate::sens::jet::DualT;
 use crate::sens::num::PkNum;
-use crate::stats::eta_density::{correction_g, EtaDensity};
+use crate::stats::eta_density::{correction, correction_g, EtaDensity};
 use crate::types::CompiledModel;
 use nalgebra::{DMatrix, DVector};
 
@@ -59,6 +59,12 @@ pub(crate) struct DensityMstep {
     groups: Vec<EtaDensity>,
     layouts: Vec<GroupLayout>,
     info: Vec<Option<DMatrix<f64>>>,
+    /// Per group whether a step did not follow the edge of its support.
+    unreliable: Vec<bool>,
+    /// Per group the edges before and after its last step, where it followed them.
+    moved: Vec<Option<(Edge, Edge)>>,
+    /// Per group the scores of its steps along an edge while they are averaged.
+    scores: Vec<Vec<DVector<f64>>>,
 }
 
 /// `logit((θ − lo)/(hi − lo))`, and back.
@@ -139,8 +145,47 @@ impl DensityMstep {
                 }
             })
             .collect();
-        let info = vec![None; layouts.len()];
-        Some(Self { groups: groups.to_vec(), layouts, info })
+        let n = layouts.len();
+        let (info, unreliable, moved) = (vec![None; n], vec![false; n], vec![None; n]);
+        let groups = groups.to_vec();
+        Some(Self { groups, layouts, info, unreliable, moved, scores: vec![vec![]; n] })
+    }
+
+    /// Put a draw that the last step left outside its support where it was between the edges. From
+    /// outside, every other step of the fit reads an infinite value.
+    pub(crate) fn carry(&self, eta: &mut [f64], of: &dyn Fn(&EtaDensity) -> bool) {
+        for (d, moved) in self.groups.iter().zip(&self.moved).filter(|(d, _)| of(d)) {
+            let Some(((low, high), (new_low, new_high))) = *moved else { continue };
+            let z = &mut eta[d.etas()[0]];
+            if *z > new_low && *z < new_high {
+                continue;
+            }
+            *z = match (low.is_finite(), high.is_finite()) {
+                (true, true) => new_low + (*z - low) * (new_high - new_low) / (high - low),
+                (true, false) => new_low + (*z - low),
+                _ => new_high - (high - *z),
+            };
+        }
+    }
+
+    /// The effects with an edge that a step did not follow.
+    pub(crate) fn unreliable(&self) -> impl Iterator<Item = usize> + '_ {
+        let groups = self.groups.iter().zip(&self.unreliable).filter(|(_, u)| **u);
+        groups.flat_map(|(d, _)| d.etas().iter().copied())
+    }
+
+    /// The effects whose edge was still on its way at the end. Where the likelihood is highest its
+    /// score has mean zero. At ten, a width 5 % off costs one unit of `−2 log L`.
+    pub(crate) fn moving(&self) -> impl Iterator<Item = usize> + '_ {
+        let groups = self.groups.iter().zip(&self.scores).filter(|(_, s)| {
+            // The second half: a width that arrived on the way is there.
+            let of = |k: usize| s[s.len() / 2..].iter().map(move |s| s[k]).collect::<Vec<_>>();
+            (0..s.first().map_or(0, DVector::len)).any(|k| {
+                let (mean, se) = batch_mean(&of(k));
+                mean.abs() >= 10.0 && mean.abs() >= 10.0 * se
+            })
+        });
+        groups.flat_map(|(d, _)| d.etas().iter().copied())
     }
 
     /// The θ indices this M-step owns: every free shape θ. The data M-step must leave them
@@ -152,22 +197,17 @@ impl DensityMstep {
     /// One SAEM step for every group on the current latent draws `etas` (one per subject),
     /// at SA gain `gamma`, writing the new Ω blocks into `omega` and shape θs into `theta`
     /// (natural scale).
-    pub(crate) fn sa_step(
-        &mut self, model: &CompiledModel, etas: &[Vec<f64>], omega: &mut DMatrix<f64>,
-        theta: &mut [f64], gamma: f64,
-    ) {
-        self.sa_step_where(model, etas, &|_, _| true, omega, theta, gamma);
-    }
-
-    /// [`Self::sa_step`] with each group stepping on the subjects `keep(group, subject)`
+    ///
+    /// Each group steps on the subjects `keep(group, subject)`
     /// admits: under a `[mixture]` ω override (#2669 review, finding 9) a class's subjects
     /// leave the base step of the overridden group only, not of every density group.
-    pub(crate) fn sa_step_where(
+    pub(crate) fn sa_step(
         &mut self, _model: &CompiledModel, etas: &[Vec<f64>],
-        keep: &dyn Fn(&EtaDensity, usize) -> bool, omega: &mut DMatrix<f64>, theta: &mut [f64],
-        gamma: f64,
+        keep: &dyn Fn(&EtaDensity, usize) -> bool, pull: Pull<'_>, omega: &mut DMatrix<f64>,
+        theta: &mut [f64], gamma: f64,
     ) {
         for g in 0..self.layouts.len() {
+            self.moved[g] = None;
             let layout = self.layouts[g].clone();
             if layout.dim() == 0 {
                 continue;
@@ -183,19 +223,63 @@ impl DensityMstep {
                 continue;
             }
             let psi = pack(d, &layout, omega, theta);
-            let Some((s, j)) = score_and_info(d, &layout, &psi, &draws, omega, theta) else {
+            let Some((mut s, mut j)) = score_and_info(d, &layout, &psi, &draws, omega, theta)
+            else {
                 continue;
             };
+            // Where the density vanishes at its edge the score is the marginal's as it is.
+            let edges = d.has_edge().then(|| support(d, &draws, omega, theta)).flatten();
+            let edges = edges.filter(|e| e.iter().any(|e| e.0.is_finite() || e.1.is_finite()));
+            let bounded = edges.as_deref().and_then(|edges| {
+                let &[edge] = edges else { return None };
+                // `latent_cdf` is not that of a truncated kind.
+                if d.is_truncated() {
+                    return None;
+                }
+                let kept: Vec<_> = (0..etas.len()).filter(|&i| keep(d, i)).collect();
+                let kept: Vec<_> = kept.into_iter().map(|i| (i, etas[i].as_slice())).collect();
+                let pull = |i: usize| pull(i, d.etas()[0], edge);
+                bounded_score_and_info((d, &layout, &psi), &kept, pull, omega, theta)
+            });
+            self.unreliable[g] |= edges.is_some() && bounded.is_none();
+            let follows_edge = bounded.is_some();
+            if let Some(bounded) = bounded {
+                (s, j) = bounded;
+            }
             let g_eff = gamma.clamp(0.0, 1.0);
-            let info = match self.info[g].take() {
-                Some(i) => &i + (&j - &i) * g_eff,
+            if follows_edge && g_eff < 1.0 {
+                self.scores[g].push(s.clone());
+            }
+            let before = self.info[g].take();
+            let kept = match &before {
+                Some(i) => i + (&j - i) * g_eff,
                 None => j,
             };
+            // A draw beside the edge has a large score, and would shorten its own step by the
+            // information it adds: outward steps would be short and inward ones long. Along an edge
+            // the information is that of the iterations before.
+            let info = before.filter(|_| follows_edge).unwrap_or_else(|| kept.clone());
             if let Some(step) = info.clone().lu().solve(&s) {
-                let psi_new = backtrack(d, &layout, &psi, &(step * g_eff), &draws, omega, theta);
-                unpack(d, &layout, &psi_new, omega, theta);
+                if let (true, Some(old)) = (follows_edge, edges) {
+                    // The draws' own objective ends where the edge would leave one of them out;
+                    // `carry` takes that one along, from a draw that is still inside. At most half
+                    // a unit of a log or a logit.
+                    let mut share = g_eff.min(0.5 / step.amax());
+                    let new = loop {
+                        unpack(d, &layout, &(&psi + &step * share), omega, theta);
+                        match support(d, &draws, omega, theta) {
+                            None if share > 1e-9 => share *= 0.5,
+                            new => break new,
+                        }
+                    };
+                    self.moved[g] = new.map(|new| (old[0], new[0]));
+                } else {
+                    let psi_new =
+                        backtrack(d, &layout, &psi, &(step * g_eff), &draws, omega, theta);
+                    unpack(d, &layout, &psi_new, omega, theta);
+                }
             }
-            self.info[g] = Some(info);
+            self.info[g] = Some(kept);
         }
     }
 
@@ -415,6 +499,95 @@ fn chol_of<T: PkNum>(n: usize, p: &[T]) -> Vec<Vec<T>> {
     l
 }
 
+/// The mean of a chain's values and its standard error, from the means of `√n` batches.
+fn batch_mean(x: &[f64]) -> (f64, f64) {
+    let size = (x.len() as f64).sqrt().ceil() as usize;
+    let means: Vec<f64> =
+        x.chunks_exact(size.max(1)).map(|b| b.iter().sum::<f64>() / size as f64).collect();
+    let n = means.len() as f64;
+    let mean = means.iter().sum::<f64>() / n;
+    let squares = means.iter().map(|m| (m - mean).powi(2)).sum::<f64>();
+    (mean, (squares / (n * (n - 1.0))).sqrt())
+}
+
+/// The edges of a coordinate's support.
+pub(crate) type Edge = (f64, f64);
+
+/// Those of the `groups`' coordinates among `n`, from any point `z` inside; infinite for the
+/// others. By bisection on where the density is one: it alone knows its support.
+pub(crate) fn edges(
+    groups: &[EtaDensity], z: &[f64], prior: &DMatrix<f64>, theta: &[f64],
+) -> Vec<Edge> {
+    let mut edges = vec![(f64::NEG_INFINITY, f64::INFINITY); z.len()];
+    for d in groups {
+        for &a in d.etas() {
+            let inside = |by: f64| {
+                let mut z = z.to_vec();
+                z[a] += by;
+                correction(std::slice::from_ref(d), &z, prior, theta).is_finite()
+            };
+            let edge = |side: f64| {
+                let out = (-10..10).map(|k| side * 2f64.powi(k)).find(|&by| !inside(by));
+                out.map_or(side * f64::INFINITY, |mut out| {
+                    let mut within = 0.0;
+                    for _ in 0..60 {
+                        let middle = 0.5 * (within + out);
+                        *(if inside(middle) { &mut within } else { &mut out }) = middle;
+                    }
+                    z[a] + within
+                })
+            };
+            edges[a] = (edge(-1.0), edge(1.0));
+        }
+    }
+    edges
+}
+
+/// `h` at `z` and its gradient: one, and over the last posterior SD before an edge the distance to
+/// it in that SD.
+pub(crate) fn fade(z: &[f64], m: &DMatrix<f64>, edges: &[Edge]) -> (f64, DVector<f64>) {
+    let (mut h, mut dh) = (1.0, DVector::zeros(z.len()));
+    for (k, &(low, high)) in edges.iter().enumerate() {
+        let sd = m[(k, k)].sqrt();
+        for (near, side) in [((z[k] - low) / sd, 1.0), ((high - z[k]) / sd, -1.0)] {
+            if near < 1.0 {
+                dh *= near;
+                dh[k] += h * side / sd;
+                h *= near;
+            }
+        }
+    }
+    (h, dh)
+}
+
+/// The edges of the group's support, seen from a draw inside them.
+fn support(
+    d: &EtaDensity, draws: &[(&[f64], f64)], omega: &DMatrix<f64>, theta: &[f64],
+) -> Option<Vec<Edge>> {
+    let (own, inv) = (std::slice::from_ref(d), omega.clone().try_inverse()?);
+    let inside = |z: &&(&[f64], f64)| correction(own, z.0, &inv, theta).is_finite();
+    let edges = edges(own, draws.iter().find(inside)?.0, &inv, theta);
+    Some(d.etas().iter().map(|&a| edges[a]).collect())
+}
+
+/// The group's shapes at `ψ`.
+fn shapes_at<T: PkNum>(d: &EtaDensity, l: &GroupLayout, psi: &[T], theta: &[f64]) -> Vec<T> {
+    let c = |v: f64| T::from_f64(v);
+    let mut free = 0;
+    l.shapes
+        .iter()
+        .zip(d.shape_thetas())
+        .map(|(sp, &k)| match sp {
+            Some((_, lo, hi)) => {
+                let v = from_unit(psi[l.n_chol + free], *lo, *hi);
+                free += 1;
+                v
+            }
+            None => c(theta[k]),
+        })
+        .collect()
+}
+
 /// `ln p(z_g; ψ)` (the full group log-density, normalising constants included) over `T`.
 fn group_log_density<T: PkNum>(
     d: &EtaDensity, l: &GroupLayout, psi: &[T], z: &[f64], omega: &DMatrix<f64>, theta: &[f64],
@@ -464,23 +637,42 @@ fn group_log_density<T: PkNum>(
     }
     // The group on its own: η positions 0..n, its shape θs at 0..m.
     let local = d.local_mstep_group();
-    let mut free = 0;
-    let shape_vals: Vec<T> = l
-        .shapes
-        .iter()
-        .zip(d.shape_thetas())
-        .map(|(sp, &k)| match sp {
-            Some((_, lo, hi)) => {
-                let v = from_unit(psi[l.n_chol + free], *lo, *hi);
-                free += 1;
-                v
-            }
-            None => c(theta[k]),
-        })
-        .collect();
+    let shape_vals = shapes_at(d, l, psi, theta);
     let corr = correction_g(&[local], &zt, |a, b| oi[a][b], |k| shape_vals[k]);
     let ln_2pi = std::f64::consts::TAU.pln();
     c(-0.5) * (q + log_det + c(n as f64 * ln_2pi) + corr)
+}
+
+/// Of the `i`-th draw's coordinate, whose support ends at the edge: `h`, which is zero there, and
+/// `(1 − h)·∂z U_data + h′`. `None` without a gradient.
+pub(crate) type Pull<'a> = &'a dyn Fn(usize, usize, Edge) -> Option<(f64, f64)>;
+
+/// `(s, J)` as [`score_and_info`] has them, for one effect whose support ends at `edge`. The edge
+/// moves with ψ, so `E[∂ψ ln p(z; ψ)]` is not the score of the marginal. That is `−E[w·∂z U_data]`
+/// with `w = −∂ψF/p`, how a draw moves with its quantile held, and by parts, for every `h` that is
+/// zero at the edge, `E[h·∂ψ ln p − w·((1 − h)·∂z U_data + h′)]`.
+fn bounded_score_and_info(
+    (d, l, psi): (&EtaDensity, &GroupLayout, &DVector<f64>), draws: &[(usize, &[f64])],
+    pull: impl Fn(usize) -> Option<(f64, f64)>, omega: &DMatrix<f64>, theta: &[f64],
+) -> Option<(DVector<f64>, DMatrix<f64>)> {
+    let (m, a) = (l.dim(), d.etas()[0]);
+    let (mut s, mut info) = (DVector::zeros(m), DMatrix::zeros(m, m));
+    for &(i, eta) in draws {
+        let (h, pull) = pull(i)?;
+        let mut own = score_and_info(d, l, psi, &[(eta, 1.0)], omega, theta)?.0 * h;
+        for k in (0..m).filter(|_| h < 1.0) {
+            let dual = |i: usize| DualT { v: psi[i], g: [f64::from(u8::from(i == k))] };
+            let psi_k: Vec<DualT<1, f64>> = (0..m).map(dual).collect();
+            let fixed = DualT { v: omega[(a, a)], g: [0.0] };
+            let w = if l.omega_free { (psi_k[0] + psi_k[0]).exp() } else { fixed };
+            let below = d.latent_cdf(eta[a], w, &shapes_at(d, l, &psi_k, theta))?.g[0];
+            let ln_p = group_log_density(d, l, psi.as_slice(), &[eta[a]], omega, theta);
+            own[k] += below * (-ln_p).pexp() * pull;
+        }
+        info += &own * own.transpose();
+        s += own;
+    }
+    Some((s, info))
 }
 
 /// The group's latent draw out of a full η vector.
