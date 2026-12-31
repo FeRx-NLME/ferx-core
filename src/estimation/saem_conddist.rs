@@ -679,6 +679,7 @@ mod tests {
                 (e, individual_nll(&model, &subject, theta, &[e], &params.omega, sigma))
             })
             .collect();
+        // nan-ok: a NaN weight makes the moments NaN, which fails the bounds below.
         let low = grid.iter().fold(f64::INFINITY, |a, g| a.min(g.1));
         let moment = |f: &dyn Fn(f64) -> f64| {
             grid.iter().map(|&(e, nll)| f(e) * (low - nll).exp()).sum::<f64>()
@@ -737,6 +738,7 @@ mod tests {
             })
             .collect();
         drop(_class);
+        // nan-ok: a NaN weight makes the moments NaN, which fails the bounds below.
         let low = grid.iter().fold(f64::INFINITY, |a, g| a.min(g.1));
         let moment = |f: &dyn Fn(f64) -> f64| {
             grid.iter().map(|&(e, nll)| f(e) * (low - nll).exp()).sum::<f64>()
