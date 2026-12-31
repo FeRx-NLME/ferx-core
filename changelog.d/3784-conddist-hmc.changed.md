@@ -1,1 +1,0 @@
-- Under `saem_kernel = hmc` the conditional-distribution pass (`conddist`) samples with Hamiltonian Monte Carlo instead of the random walk, giving nearly independent draws (#3784).

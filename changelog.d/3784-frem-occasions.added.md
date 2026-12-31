@@ -1,1 +1,0 @@
-- SAEM `saem_kernel = hmc` serves every subject of a parsed model: FREM covariate rows beside occasion effects, and a subject whose mode is not found, on the curvature at its chain's state (fixed through the averaging phase) until a renewal finds it (#3784).

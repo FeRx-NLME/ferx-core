@@ -151,6 +151,8 @@ differ by less than the run-to-run spread.
 
 Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
 
+##### Scope, cost and measurements {#saem-hmc-scope}
+
 **Scope.** A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
 **Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
@@ -162,6 +164,7 @@ Gap in −2 log L to the best value over all fits of a model (median over 20 see
 | warfarin, closed form / ODE | 0.01 / 0.01 | 0.00 / 0.00 | 40 of 40 / 20 of 20 | 0.8 / 0.4, 1.4 / 0.6 |
 | FREM, two covariates | 0.01 | 0.00 | 20 / 20 of 20 | 2.9 / 0.8 |
 | occasion effects | 0.66 | 0.10 | 17 of 40 / 20 of 20 | 3.2 / 0.8 |
+| FREM, two covariates, occasion effects | 1.8 | 0.10 | 0 / 19 of 20 | 45.6 / 4.9 |
 | two compartments, covariates | 0.55 | 0.05 | 19 of 40 / 19 of 20 | 3.3 / 2.1 |
 | power covariate effect | 0.42 | 0.01 | 21 of 40 / 20 of 20 | 5.5 / 2.6 |
 | `mm_oral`, two θ without η | 6.8 | 0.00 | 1 / 20 of 20 | 14.5 / 4.8 |

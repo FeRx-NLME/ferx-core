@@ -3,8 +3,8 @@
 //! After the SAEM population parameters (θ̂, Ω̂, σ̂) are fixed, this pass
 //! characterises each subject's *conditional distribution* of the random
 //! effects `p(η_i | y_i; θ̂)` — not just its mode. It samples with the kernel of
-//! the fit. Under `saem_kernel = hmc` that is one chain of [`transition`]s in the
-//! coordinates of the subject's [`Posterior`] at the final parameters, started at
+//! the fit. Under `saem_kernel = hmc` that is one chain of `transition`s in the
+//! coordinates of the subject's `Posterior` at the final parameters, started at
 //! its mode; nothing is adapted. Otherwise, and for a subject without a
 //! gradient, it re-runs the same Metropolis-Hastings kernels the SAEM E-step uses (`mh_steps`,
 //! `mh_steps_componentwise`, and `mh_kappa_steps` for IOV), warm-started at the
