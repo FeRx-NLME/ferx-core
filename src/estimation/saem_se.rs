@@ -17,6 +17,7 @@
 //! subject's mode `m`, `C` the inverse Hessian there. On a normal posterior it leaves `S~_a`
 //! constant. I know no source for the field's form.
 
+use crate::estimation::agq::gauss_hermite;
 use crate::estimation::cov_diagnostics::{decrement_is_non_stationary, newton_decrement};
 use crate::estimation::covariance::{
     build_non_pd_fallback_proposal, combine_covariance, condition_on_held, embed_free,
@@ -30,6 +31,7 @@ use crate::estimation::parameterization::{
 use crate::estimation::saem_conddist::Sampler;
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
 use crate::sens::ode_provider::adjoint::PackedPoint;
+use crate::stats::likelihood::individual_nll;
 use crate::types::*;
 use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
@@ -42,6 +44,11 @@ const STREAM_TAG: u64 = 555_000_000;
 /// Draws per subject before the reported error is first read. Not derived: at 100 and 200 draws
 /// the two halves of a chain reported two thirds of the true error on the 11-state model.
 const FIRST_DRAWS: usize = 250;
+
+/// Gauss-Hermite nodes per effect, by the number of effects, for a subject with at most two:
+/// its expectations are then integrals and no draws are needed. Checked against a dense grid
+/// on single-event subjects, whose posteriors are the least normal.
+const NODES: [usize; 2] = [31, 21];
 
 /// What a free coordinate is to the prior of `z`.
 enum Coord {
@@ -185,13 +192,13 @@ impl Sums {
         Sums { n: 0.0, s: DVector::zeros(p), ss: DMatrix::zeros(p, p), q: DMatrix::zeros(p, p) }
     }
 
-    /// One draw and its `q`.
-    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>) {
+    /// One draw or node of weight `w` and its `q`.
+    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, w: f64) {
         let tilde = draw.tilde(field);
-        self.n += 1.0;
-        self.ss.ger(1.0, &tilde, &draw.score, 1.0);
-        self.s += tilde;
-        self.q += q;
+        self.n += w;
+        self.ss.ger(w, &tilde, &draw.score, 1.0);
+        self.s += tilde * w;
+        self.q += q * w;
     }
 }
 
@@ -216,6 +223,8 @@ struct Local {
     prior: Prior,
     second: Second,
     field: Field,
+    /// A root of the inverse Hessian at the mode.
+    root: DMatrix<f64>,
     /// The free coordinates, then the subject's random effects.
     dirs: Vec<(Option<usize>, Vec<f64>)>,
 }
@@ -269,7 +278,8 @@ fn estimates(data: &[bool], h: &[Sums; 2]) -> (DVector<f64>, DMatrix<f64>, DMatr
 }
 
 struct Subj<'a> {
-    chain: Sampler<'a>,
+    /// `None`: integrated by quadrature.
+    chain: Option<Sampler<'a>>,
     local: Local,
     halves: [Sums; 2],
 }
@@ -453,7 +463,8 @@ impl Problem<'_> {
         }
         let field = Field::new(mode, &c, &b, &curve);
         let second = Second::new(&coords, &prior);
-        Some(Local { coords, prior, second, field, dirs })
+        let root = c.clone().cholesky()?.l();
+        Some(Local { coords, prior, second, field, root, dirs })
     }
 
     /// The pairs of data coordinates of `q`: the second derivative along `(v_a, e_a)` and
@@ -486,8 +497,80 @@ impl Problem<'_> {
         Some(())
     }
 
+    /// `∇_z U` and the scores at `z` by the adjoint.
+    fn scores(
+        &self, i: usize, local: &Local, z: &DVector<f64>,
+    ) -> Option<(DVector<f64>, DVector<f64>)> {
+        let (p, d) = (self.free.len(), z.len());
+        let subject = &self.population.subjects[i];
+        let (g, _) = subject_joint_derivatives(
+            self.model,
+            subject,
+            &self.pt,
+            z.as_slice(),
+            &local.dirs,
+            false,
+        )?;
+        let gz = DVector::from_column_slice(&g[p..p + d]);
+        let score = DVector::from_fn(p, |a, _| match &local.coords[a] {
+            Coord::Mu(t, _) => g[a] + t.dot(&gz),
+            _ => g[a],
+        });
+        Some((gz, score))
+    }
+
+    /// Adds the point `z` of weight `w` to `sums`.
+    #[allow(clippy::too_many_arguments)]
+    fn weigh(
+        &self, i: usize, local: &Local, z: &DVector<f64>, gz: DVector<f64>, score: DVector<f64>,
+        sums: &mut Sums, w: f64,
+    ) -> Option<()> {
+        let draw = Draw { v: local.field.at(z), score, gz };
+        let mut q = local.prior_pairs(z, &draw.v);
+        self.data_pairs(i, local, z, &draw, &mut q)?;
+        sums.add(&draw, &local.field, &q, w);
+        Some(())
+    }
+
+    /// Subject `i`'s expectations by Gauss-Hermite quadrature around its mode, both halves the
+    /// same: there is no Monte Carlo error.
+    fn integrate(&self, i: usize, s: &mut Subj<'_>) -> Option<()> {
+        let local = &s.local;
+        let d = local.field.mode.len();
+        let (x, w) = gauss_hermite(NODES[d - 1]);
+        let subject = &self.population.subjects[i];
+        let (theta, omega, sigma) = (&self.params.theta, &self.params.omega, &self.params.sigma);
+        let nodes: Vec<(DVector<f64>, f64)> = (0..x.len().pow(d as u32))
+            .map(|n| {
+                let at = |k: usize| n / x.len().pow(k as u32) % x.len();
+                let xi = DVector::from_fn(d, |k, _| x[at(k)]);
+                let z = &local.field.mode + &local.root * &xi * std::f64::consts::SQRT_2;
+                let u =
+                    individual_nll(self.model, subject, theta, z.as_slice(), omega, &sigma.values);
+                let lw = (0..d).map(|k| w[at(k)].ln()).sum::<f64>() + xi.norm_squared() - u;
+                (z, if lw.is_finite() { lw } else { f64::NEG_INFINITY })
+            })
+            .collect();
+        let top = nodes.iter().map(|n| n.1).fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = nodes.iter().map(|n| (n.1 - top).exp()).sum();
+        let mut sums = Sums::new(self.free.len());
+        for (z, lw) in &nodes {
+            // A node below rounding of the sum also need not be one the solver can take.
+            let w = (lw - top).exp() / total;
+            if w > 1e-17 {
+                let (gz, score) = self.scores(i, local, z)?;
+                self.weigh(i, local, z, gz, score, &mut sums, w)?;
+            }
+        }
+        s.halves = [sums.clone(), sums];
+        Some(())
+    }
+
     /// `block` more draws of subject `i`, the first half of them into the first half.
     fn draw(&self, i: usize, s: &mut Subj<'_>, block: usize) -> Option<()> {
+        let Some(chain) = s.chain.as_mut() else {
+            return if s.halves[0].n > 0.0 { Some(()) } else { self.integrate(i, s) };
+        };
         let p = self.free.len();
         let data = s.local.data();
         // Every coordinate closed or a lone residual scale: the transition that made the draw
@@ -496,9 +579,8 @@ impl Problem<'_> {
             && (data.iter())
                 .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
         for n in 0..block {
-            let z = DVector::from_vec(s.chain.draw());
-            let d = z.len();
-            let (gz, score) = match s.chain.last(&self.doubled).filter(|_| reuse) {
+            let z = DVector::from_vec(chain.draw());
+            let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
                 Some((gz, at, at_doubled)) => {
                     // The closed `U_a` at fixed `η` plus `t·g` is the prior's own `t'Ω⁻¹η`,
                     // the score at fixed `φ`.
@@ -510,29 +592,10 @@ impl Problem<'_> {
                     });
                     (DVector::from_column_slice(gz), score)
                 }
-                None => {
-                    let subject = &self.population.subjects[i];
-                    let dirs = &s.local.dirs;
-                    let (g, _) = subject_joint_derivatives(
-                        self.model,
-                        subject,
-                        &self.pt,
-                        z.as_slice(),
-                        dirs,
-                        false,
-                    )?;
-                    let gz = DVector::from_column_slice(&g[p..p + d]);
-                    let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
-                        Coord::Mu(t, _) => g[a] + t.dot(&gz),
-                        _ => g[a],
-                    });
-                    (gz, score)
-                }
+                None => self.scores(i, &s.local, &z)?,
             };
-            let draw = Draw { v: s.local.field.at(&z), score, gz };
-            let mut q = s.local.prior_pairs(&z, &draw.v);
-            self.data_pairs(i, &s.local, &z, &draw, &mut q)?;
-            s.halves[usize::from(n >= block - block / 2)].add(&draw, &s.local.field, &q);
+            let half = usize::from(n >= block - block / 2);
+            self.weigh(i, &s.local, &z, gz, score, &mut s.halves[half], 1.0)?;
         }
         Some(())
     }
@@ -541,6 +604,11 @@ impl Problem<'_> {
 /// The largest relative Monte Carlo error of a standard error, from the two halves of every
 /// subject's chain: `√(Σᵢ (c'(I_i1 − I_i2)c)² / 4) / (2 C_aa)`, `c` column `a` of `C = I⁻¹`.
 fn monte_carlo_error(info: &DMatrix<f64>, halves: &[DMatrix<f64>]) -> Option<f64> {
+    // Integrated subjects only: an `I` that is not positive definite is then the estimate's,
+    // and no more work changes it.
+    if halves.iter().all(|d| d.iter().all(|&v| v == 0.0)) {
+        return Some(0.0);
+    }
     let cov = info.clone().cholesky()?.inverse();
     let worst = (0..cov.ncols())
         .map(|a| {
@@ -568,6 +636,10 @@ pub(crate) fn covariance_step(
     }
     if model.has_lagtime() {
         return Err("a model with a lag time".into());
+    }
+    // The closed forms take the random effects to be normal.
+    if !model.eta_densities.is_empty() || !model.kappa_densities.is_empty() {
+        return Err("a non-normal random-effect distribution".into());
     }
     if model.is_sde() {
         return Err("a [diffusion] model".into());
@@ -602,11 +674,12 @@ pub(crate) fn covariance_step(
         let subject = &population.subjects[i];
         let mode = stacked_mode(model, subject, &eta_hats[i], kappas.get(i))?;
         let local = problem.local(i, DVector::from_column_slice(&mode))?;
+        let integrated = model.n_kappa == 0 && local.field.mode.len() <= NODES.len();
         #[rustfmt::skip]
-        let chain = Sampler::new(
+        let chain = (!integrated).then(|| Sampler::new(
             model, population, i, &problem.params, &eta_hats[i],
             kappas.get(i).map_or(&[][..], Vec::as_slice), &sampling, STREAM_TAG,
-        );
+        ));
         Some(Mutex::new(Subj { chain, local, halves: [Sums::new(p), Sums::new(p)] }))
     });
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
@@ -694,7 +767,7 @@ pub(crate) fn covariance_step(
     if inverse.is_none() && method != CovarianceMethod::CrossProduct {
         warnings.push(
             "SAEM standard errors: the observed information is not positive definite at the \
-             estimates, so they are those of covariance_method = s, from the same draws."
+             estimates, so they are those of covariance_method = s, from the same SAEM scores."
                 .into(),
         );
         method = CovarianceMethod::CrossProduct;
@@ -826,7 +899,8 @@ mod tests {
             field.l *= multiple;
             field.b.iter_mut().for_each(|b| *b *= multiple);
             let second = Second::new(&coords, &prior);
-            let local = Local { coords, prior, second, field, dirs: Vec::new() };
+            let root = root.clone();
+            let local = Local { coords, prior, second, field, root, dirs: Vec::new() };
             let mut sums = Sums::new(6);
             let mut first: Option<DVector<f64>> = None;
             for &i in &nodes {
@@ -850,7 +924,7 @@ mod tests {
                         let first = first.get_or_insert_with(|| tilde.clone());
                         assert!((&tilde - &*first).amax() < 1e-10, "S~ moves: {tilde} {first}");
                     }
-                    sums.add(&draw, &local.field, &q);
+                    sums.add(&draw, &local.field, &q, 1.0);
                 }
             }
             let data = [false, false, false, false, false, true];

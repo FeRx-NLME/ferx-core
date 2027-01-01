@@ -130,7 +130,7 @@ pub enum Objective {
     /// FOCEI's Gauss–Newton `H̃`.
     Agq { n_agq: usize, exact: bool },
     /// The joint `−log p(y, η)` at a given η, no mode or marginal: SAEM's standard errors
-    /// ([`subject_joint_derivatives`](super::subject_joint_derivatives)).
+    /// (`subject_joint_derivatives`).
     Joint,
 }
 
