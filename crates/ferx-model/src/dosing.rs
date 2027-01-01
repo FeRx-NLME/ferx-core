@@ -529,9 +529,9 @@ pub fn periodic_state_g<T: crate::sens::num::PkNum>(
     ));
     let mut u = vec![T::from_f64(0.0); n];
     for _ in 0..SS_EQUILIBRATION_CYCLES {
-        u = cycles[0](&u)?;
+        u = cycles[1](&u)?;
     }
-    Some((u, Found::Iterated { map: 0, count: SS_EQUILIBRATION_CYCLES }))
+    Some((u, Found::Iterated { map: 1, count: SS_EQUILIBRATION_CYCLES }))
 }
 
 /// Why a search ended without a steady state.
