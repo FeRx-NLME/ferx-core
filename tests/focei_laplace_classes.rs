@@ -723,6 +723,25 @@ fn censored_rows_of_a_correlated_residual() {
     case(&within, &censored(&noisy(&base), 1.35, None)).both("block_sigma and M3", 1e-6);
 }
 
+/// The mode search of this subject tries an effect at which the predictions are near zero, and
+/// with them a proportional error: limits of 1e9 standard deviations. The integral over the common
+/// part walked on without end there.
+#[test]
+fn a_search_through_predictions_near_zero_ends() {
+    let csv = "ID,TIME,AMT,EVID,MDV,CMT,DV,CENS\n7,0,100,1,1,1,0,0\n\
+               7,0.75,0,0,0,1,2.24650814150162,0\n7,2,0,0,0,1,1.79415474458898,1\n\
+               7,4.75,0,0,0,1,1.33342858250736,1\n7,10.25,0,0,0,1,0.825707655535564,1\n\
+               7,16.25,0,0,0,1,0.432094867186549,0\n7,21.5,0,0,0,1,0.198742758073853,1\n";
+    let parameters = "  theta RHO(0.9, 0.0, 0.995)\n  omega ETA_CL ~ 0.06\n  sigma PROP ~ 0.03\n";
+    let cs = AR1.replace("ar1", "cs");
+    let c = case(&iv(parameters, CL, "TVV", &cs, M3), csv);
+    for m in [EstimationMethod::FoceI, EstimationMethod::Laplace] {
+        let ofv = c.at(m, 1, None).ofv;
+        println!("{m:?}: {ofv}");
+        assert!(ofv.is_finite() && ofv.abs() < 1e10, "{m:?}: {ofv}");
+    }
+}
+
 /// At correlation 0 the joint probability is the product of the rows' own.
 #[test]
 fn censored_rows_without_correlation_are_beals_m3() {

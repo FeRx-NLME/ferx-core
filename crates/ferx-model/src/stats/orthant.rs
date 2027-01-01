@@ -39,9 +39,8 @@ pub enum Structure {
 /// The rows whose `observed` bits two `f64` hold exactly.
 pub(crate) const MOST_ROWS: usize = 104;
 
-/// The most directions `S_k` is written for: the gradient of a Hessian's determinant, and one more
-/// for a Hessian on duals.
-const DIRECTIONS: usize = 3;
+/// The most directions `S_k` is written for: those of a Hessian.
+const DIRECTIONS: usize = 2;
 
 /// `ln Pr(Z < b)`; `r` as `structure` reads it.
 pub(crate) fn ln_orthant<T: PkNum>(structure: Structure, b: &[T], r: &[T]) -> T {
@@ -58,7 +57,7 @@ pub(crate) fn ln_orthant_gradient(structure: Structure, b: &[f64], r: &[f64]) ->
             let [v, d, ..] = JetFn::LogNormCdf.jet(*b);
             (v, vec![d])
         }
-        _ => Of { structure, m: b.len(), k: 0 }.mixed(&[b, r].concat(), true),
+        _ => Of { structure, m: b.len(), k: 0 }.plain(&[b, r].concat(), true),
     }
 }
 
@@ -137,7 +136,7 @@ pub(crate) fn ln_orthant_tensor(args: &[f64]) -> Vec<f64> {
         two => Structure::Recursion { observed, two: two == 1 },
     };
     let y = &args[7..];
-    let (value, by) = Of { structure, m, k }.mixed(y, args[5] == y[0]);
+    let (value, by) = Of { structure, m, k }.plain(y, args[5] == y[0]);
     let mut out = vec![value, if args[6] == y[0] { f64::NAN } else { 0.0 }];
     out.extend(by);
     out.resize(2 + y.len(), 0.0);
@@ -180,18 +179,23 @@ macro_rules! mixed {
 }
 
 impl Of {
+    /// [`Self::mixed`] on plain numbers, `NaN` where a probability is too small for its log.
+    fn plain(&self, y: &[f64], sweep: bool) -> (f64, Vec<f64>) {
+        let finite = |v: f64| if v.is_finite() { v } else { f64::NAN };
+        let (value, by) = self.mixed(y, sweep);
+        (finite(value), by.into_iter().map(finite).collect())
+    }
+
     /// `(S_k, ∂S_k)`, the derivatives only when `sweep` asks for them.
     fn mixed<T: PkNum>(&self, y: &[T], sweep: bool) -> (T, Vec<T>) {
         let parts: Vec<&[T]> = y.chunks(y.len() / (self.k + 1)).collect();
         match self.k {
             0 => self.mixed0(y, &[], sweep),
             1 => self.mixed1(parts[0], &parts[1..], sweep),
-            2 => self.mixed2(parts[0], &parts[1..], sweep),
-            _ => self.mixed3(parts[0], &parts[1..], sweep),
+            _ => self.mixed2(parts[0], &parts[1..], sweep),
         }
     }
 
-    mixed!(mixed3, mixed2);
     mixed!(mixed2, mixed1);
     mixed!(mixed1, mixed0);
 
@@ -944,87 +948,103 @@ impl<T: PkNum> PairMode<T> {
             let g = gradient(&(0..m).map(unit).collect::<Vec<_>>());
             (0..n).for_each(|l| precision[(l, k)] = g[l / 2][l % 2].plain());
         }
-        // Which limits hold the mode: from those below zero, by the signs of slopes and gaps.
-        let mut held: Vec<bool> = rows.zeta.iter().map(|z| z.plain() < 0.0).collect();
-        let mut at = vec![[zero; 2]; m];
-        for _ in 0..4 * m + 4 {
-            let free: Vec<usize> = (0..n).filter(|&k| k % 2 == 1 || !held[k / 2]).collect();
-            let start = |i: usize| [if held[i] { rows.zeta[i] } else { zero }, zero];
-            at = (0..m).map(start).collect();
-            let Some(inverse) = precision.select_rows(&free).select_columns(&free).try_inverse()
-            else {
-                break;
-            };
-            // Exact on the values at once, and one order of derivatives more each time.
-            for _ in 0..=T::JET_ORDER + 1 {
-                let g = gradient(&at);
-                for (a, &k) in free.iter().enumerate() {
-                    let step = free
-                        .iter()
-                        .enumerate()
-                        .fold(zero, |s, (b, &l)| s + g[l / 2][l % 2] * c(inverse[(a, b)]));
-                    at[k / 2][k % 2] = at[k / 2][k % 2] - step;
-                }
-            }
+        let limits: Vec<f64> = rows.zeta.iter().flat_map(|z| [z.plain(), f64::INFINITY]).collect();
+        let (held, inverse) = held_mode(&precision, &limits, &vec![false; n]);
+        let start = |i: usize| [if held[2 * i] { rows.zeta[i] } else { zero }, zero];
+        let mut at: Vec<[T; 2]> = (0..m).map(start).collect();
+        // Exact on the values at once, and one order of derivatives more each time.
+        for _ in 0..=T::JET_ORDER + 1 {
             let g = gradient(&at);
-            let new: Vec<bool> = (0..m)
-                .map(|i| {
-                    if held[i] {
-                        g[i][0].plain() < 0.0
-                    } else {
-                        at[i][0].plain() > rows.zeta[i].plain()
-                    }
-                })
-                .collect();
-            if new == held {
-                break;
+            for k in (0..n).filter(|&k| !held[k]) {
+                let step = (0..n).fold(zero, |s, l| s + g[l / 2][l % 2] * c(inverse[(k, l)]));
+                at[k / 2][k % 2] = at[k / 2][k % 2] - step;
             }
-            held = new;
         }
         let g = gradient(&at);
-        let slope = (0..m).map(|i| if held[i] { zero - g[i][0] } else { zero }).collect();
+        let slope = (0..m).map(|i| if held[2 * i] { zero - g[i][0] } else { zero }).collect();
         let square = (g.iter().zip(&at)).fold(zero, |s, (g, u)| s + g[0] * u[0] + g[1] * u[1]);
         PairMode { pull: pull(&at), at, slope, square }
     }
 }
 
+/// Which coordinates of a normal density with the `precision` are at their limits at its mode under
+/// `z ≤ limits`, where a `fixed` one always is, and the inverse of the others' block, zero in the
+/// held rows and columns; `NaN` where the search does not end.
+///
+/// Block principal pivoting: every coordinate on the wrong side changes sides at once, and the
+/// last one alone while that does not lower their number, which ends on every positive definite
+/// matrix (Júdice and Pires 1994, *Comput. Oper. Res.* 21:587).
+fn held_mode(
+    precision: &nalgebra::DMatrix<f64>, limits: &[f64], fixed: &[bool],
+) -> (Vec<bool>, nalgebra::DMatrix<f64>) {
+    let n = limits.len();
+    let mut held: Vec<bool> = (0..n).map(|k| fixed[k] || limits[k] < 0.0).collect();
+    let (mut fewest, mut patience) = (n + 1, 3);
+    for _ in 0..20 * n + 100 {
+        let block = |k: usize, l: usize| {
+            if held[k] || held[l] {
+                (k == l) as u8 as f64
+            } else {
+                precision[(k, l)]
+            }
+        };
+        let Some(mut inverse) = nalgebra::DMatrix::from_fn(n, n, block).try_inverse() else {
+            break;
+        };
+        (0..n).filter(|&k| held[k]).for_each(|k| inverse[(k, k)] = 0.0);
+        let at_limit = |k: usize| if held[k] { limits[k] } else { 0.0 };
+        let mut z = nalgebra::DVector::from_fn(n, |k, _| at_limit(k));
+        z -= &inverse * (precision * &z);
+        let slope = precision * &z;
+        if slope.iter().any(|s| s.is_nan()) {
+            break;
+        }
+        let wrong =
+            |&k: &usize| !fixed[k] && if held[k] { slope[k] > 0.0 } else { z[k] > limits[k] };
+        let wrong: Vec<usize> = (0..n).filter(wrong).collect();
+        let Some(&last) = wrong.last() else {
+            return (held, inverse);
+        };
+        if wrong.len() < fewest {
+            (fewest, patience) = (wrong.len(), 3);
+        } else {
+            patience = usize::saturating_sub(patience, 1);
+        }
+        let change = if patience > 0 { &wrong[..] } else { &[last] };
+        change.iter().for_each(|&k| held[k] = !held[k]);
+    }
+    (held, nalgebra::DMatrix::from_element(n, n, f64::NAN))
+}
+
 /// The mode `(e, h)` of every row of a [`recursion`] and the slope of its log density in `e`
 /// there, positive where the limit holds it: below the limit the row's density falls at least as
-/// `exp(−slope·d − d²/2)`. An observed `e` is its limit, any other at most that. Given its neighbours a row is normal with one variance for both coordinates, so
-/// projected Gauss-Seidel sweeps are explicit. It places the nodes only, for which 1e-3 will do.
+/// `exp(−slope·d − d²/2)`. An observed `e` is its limit.
 fn chain_mode(m: usize, observed: u128, two: bool, x: &[f64]) -> Vec<[f64; 3]> {
     let (z, rest) = x.split_at(m);
     let (r, turn) = rest.split_at(m - 1);
-    let turn = |i: usize| if two { turn[i].psin_cos() } else { (0.0, 1.0) };
-    let precision = |i: usize| 1.0 / (1.0 - r[i] * r[i]);
-    let seen = |i: usize| observed >> i & 1 == 1;
-    let start = |i: usize| [if seen(i) { z[i] } else { z[i].min(0.0) }, 0.0, 0.0];
-    let mut at: Vec<[f64; 3]> = (0..m).map(start).collect();
-    for sweep in 0..1000 {
-        let mut moved = 0.0f64;
-        for k in 0..m {
-            let i = if sweep % 2 == 0 { k } else { m - 1 - k };
-            let (mut weight, mut sum) = (1.0, [0.0; 2]);
-            if i > 0 {
-                let (w, (sn, cs), [e, h, _]) = (precision(i - 1), turn(i - 1), at[i - 1]);
-                weight = w;
-                sum = [cs * e + sn * h, cs * h - sn * e].map(|v| w * r[i - 1] * v);
+    let n = 2 * m;
+    let mut precision = nalgebra::DMatrix::<f64>::zeros(n, n);
+    (precision[(0, 0)], precision[(1, 1)]) = (1.0, 1.0);
+    for i in 0..m - 1 {
+        let (sn, cs) = if two { turn[i].psin_cos() } else { (0.0, 1.0) };
+        let w = 1.0 / (1.0 - r[i] * r[i]);
+        let step = [[r[i] * cs, r[i] * sn], [-r[i] * sn, r[i] * cs]];
+        for p in 0..2 {
+            precision[(2 * i + p, 2 * i + p)] += w * r[i] * r[i];
+            precision[(2 * i + 2 + p, 2 * i + 2 + p)] += w;
+            for q in 0..2 {
+                precision[(2 * i + 2 + p, 2 * i + q)] = -w * step[p][q];
+                precision[(2 * i + q, 2 * i + 2 + p)] = -w * step[p][q];
             }
-            if i + 1 < m {
-                let (w, (sn, cs), [e, h, _]) = (precision(i) * r[i], turn(i), at[i + 1]);
-                weight += w * r[i];
-                sum = [sum[0] + w * (cs * e - sn * h), sum[1] + w * (cs * h + sn * e)];
-            }
-            let e = if seen(i) { z[i] } else { z[i].min(sum[0] / weight) };
-            let new = [e, sum[1] / weight, (sum[0] - weight * e).max(0.0)];
-            moved = moved.max((new[0] - at[i][0]).abs()).max((new[1] - at[i][1]).abs());
-            at[i] = new;
-        }
-        if moved < 1e-3 {
-            break;
         }
     }
-    at
+    let limits: Vec<f64> = z.iter().flat_map(|&z| [z, f64::INFINITY]).collect();
+    let fixed: Vec<bool> = (0..n).map(|k| k % 2 == 0 && observed >> (k / 2) & 1 == 1).collect();
+    let (held, inverse) = held_mode(&precision, &limits, &fixed);
+    let mut at = nalgebra::DVector::from_fn(n, |k, _| if held[k] { limits[k] } else { 0.0 });
+    at -= &inverse * (&precision * &at);
+    let slope = &precision * &at;
+    (0..m).map(|i| [at[2 * i], at[2 * i + 1], (-slope[2 * i]).max(0.0)]).collect()
 }
 
 /// Whether a node's share of the whole mass is below what the tails leave out.
@@ -1040,31 +1060,74 @@ fn carry<T: PkNum>(grad: &mut T, by_node: &[T], nodes: &Nodes<T>) {
 }
 
 /// Rows that are independent given the common parts `u`: a censored one contributes `ln Φ(x)`, an
-/// observed one its density, at `x = (z − frame·u)/own`.
-struct Shared<'a, T> {
-    z: &'a [T],
-    frame: &'a [[T; 2]],
-    own: T,
+/// observed one its density, at `x = (z − frame·u)/own`. Everything is taken from a `centre`: at a
+/// limit of many deviations the logs themselves have no digits left for their differences.
+struct Shared<T> {
+    centre: [f64; 2],
+    /// Per row `x` at the centre, its `[ln Φ, h, a]` ([`PkNum::ln_cdf`]), and `frame/own`.
+    rows: Vec<(T, [T; 3], [T; 2])>,
     observed: u128,
 }
 
-impl<T: PkNum> Shared<'_, T> {
-    /// The log of the integrand at `u`, without the `2π`s; per row `each(x, its score in x)`.
-    fn ln(&self, u: [T; 2], mut each: impl FnMut(T, T)) -> T {
+impl<T: PkNum> Shared<T> {
+    fn new(z: &[T], frame: &[[T; 2]], own: T, observed: u128, centre: [f64; 2]) -> Self {
+        let c = T::from_f64;
+        let row = |(&z, a): (&T, &[T; 2])| {
+            let x = (z - a[0] * c(centre[0]) - a[1] * c(centre[1])) / own;
+            (x, x.ln_cdf(), a.map(|a| a / own))
+        };
+        Shared { centre, rows: z.iter().zip(frame).map(row).collect(), observed }
+    }
+    fn seen(&self, i: usize) -> bool {
+        self.observed >> i & 1 == 1
+    }
+    /// The log of the integrand at the centre, without the `2π`s and the observed rows' `ln own`.
+    fn at_centre(&self) -> T {
+        let [u, v] = self.centre;
         let half = T::from_f64(0.5);
-        let start = -half * (u[0] * u[0] + u[1] * u[1]);
-        self.z.iter().zip(self.frame).enumerate().fold(start, |s, (i, (&z, a))| {
-            let x = (z - a[0] * u[0] - a[1] * u[1]) / self.own;
-            if self.observed >> i & 1 == 1 {
-                each(x, -x);
-                return s - half * x * x - self.own.ln();
+        self.rows.iter().enumerate().fold(T::from_f64(-0.5 * (u * u + v * v)), |s, (i, r)| {
+            s + if self.seen(i) { T::from_f64(0.0) - half * r.0 * r.0 } else { r.1[0] }
+        })
+    }
+    /// The gradient and the negative Hessian `[00, 10, 11]` in `u` of the log at the centre.
+    fn slopes(&self) -> ([f64; 2], [f64; 3]) {
+        let (mut g, mut h) = (self.centre.map(|u| -u), [1.0, 0.0, 1.0]);
+        for (i, (x, [_, score, a], s)) in self.rows.iter().enumerate() {
+            let s = s.map(|s| s.plain());
+            let (score, w) = match self.seen(i) {
+                true => (-x.plain(), 1.0),
+                false => (score.plain(), score.plain() * a.plain()),
+            };
+            g = [g[0] - score * s[0], g[1] - score * s[1]];
+            h = [h[0] + w * s[0] * s[0], h[1] + w * s[0] * s[1], h[2] + w * s[1] * s[1]];
+        }
+        (g, h)
+    }
+    /// The log of the integrand at `centre + by`, less that at the centre; per row
+    /// `each(x, its score in x)`.
+    fn ln(&self, by: [f64; 2], mut each: impl FnMut(T, T)) -> T {
+        let c = T::from_f64;
+        let half = c(0.5);
+        let [u, v] = self.centre;
+        let start = c(-0.5 * (by[0] * by[0] + by[1] * by[1]) - u * by[0] - v * by[1]);
+        self.rows.iter().enumerate().fold(start, |sum, (i, (x0, [l0, h0, _], s))| {
+            let d = s[0] * c(by[0]) + s[1] * c(by[1]);
+            let x = *x0 - d;
+            let square = d * (*x0 - half * d);
+            if self.seen(i) {
+                each(x, c(0.0) - x);
+                return sum + square;
             }
-            let (l, slope) = x.ln_cdf();
-            each(x, slope);
-            s + l
+            let [l, h, _] = x.ln_cdf();
+            each(x, h);
+            // `ln Φ = ln φ − ln h`.
+            sum + if x0.plain() < -5.0 { square + (*h0 / h).ln() } else { l - *l0 }
         })
     }
 }
+
+/// The most nodes [`common`] takes to a side: `r` within about 1e-8 of 1.
+const MOST_NODES: i64 = 100_000;
 
 /// The integral of [`Shared`] over its nodes, and what its derivatives take: per row the means of
 /// the score times `1`, `u_1`, `u_2`, and of the scores times their `x`.
@@ -1080,14 +1143,15 @@ impl<T: PkNum> Means<T> {
         let zero = T::from_f64(0.0);
         Means { sum: zero, rows: vec![[zero; 3]; rows], scaled: zero, at: Vec::with_capacity(rows) }
     }
-    /// Add the integrand at `u`, over `e^shift`; its log there.
-    fn add(&mut self, of: &Shared<T>, u: [T; 2], shift: T, sweep: bool) -> f64 {
+    /// Add the integrand at `centre + by`, over its value at the centre; its log there.
+    fn add(&mut self, of: &Shared<T>, by: [f64; 2], sweep: bool) -> f64 {
         self.at.clear();
         let at = &mut self.at;
-        let ln = of.ln(u, |x, score| at.push([x, score]));
-        let p = (ln - shift).exp();
+        let ln = of.ln(by, |x, score| at.push([x, score]));
+        let p = ln.exp();
         self.sum = self.sum + p;
         if sweep {
+            let u = [0, 1].map(|k| T::from_f64(of.centre[k] + by[k]));
             for (row, &[x, score]) in self.rows.iter_mut().zip(&self.at) {
                 let q = p * score;
                 *row = [row[0] + q, row[1] + q * u[0], row[2] + q * u[1]];
@@ -1098,13 +1162,13 @@ impl<T: PkNum> Means<T> {
     }
     /// The derivatives of the integral's log in the limits, in the angles of `frame`, and in the
     /// correlation `r`, whose root scales the frame and `√(1 − r)` the rows' own part.
-    fn finish(self, of: &Shared<T>, r: T) -> (Vec<T>, Vec<T>, T) {
+    fn finish(self, seen: f64, frame: &[[T; 2]], own: T, r: T) -> (Vec<T>, Vec<T>, T) {
         let c = T::from_f64;
-        let scale = c(1.0) / (self.sum * of.own);
+        let scale = c(1.0) / (self.sum * own);
         let own = c(0.5) / (c(1.0) - r);
-        let mut by_r = (self.scaled / self.sum + c(of.observed.count_ones() as f64)) * own;
+        let mut by_r = (self.scaled / self.sum + c(seen)) * own;
         let (mut limits, mut angles) = (Vec::new(), Vec::new());
-        for (&[one, first, second], a) in self.rows.iter().zip(of.frame) {
+        for (&[one, first, second], a) in self.rows.iter().zip(frame) {
             limits.push(one * scale);
             angles.push((a[1] * first - a[0] * second) * scale);
             by_r = by_r - (a[0] * first + a[1] * second) * scale * c(0.5) / r;
@@ -1122,7 +1186,6 @@ impl<T: PkNum> Means<T> {
 fn common<T: PkNum>(
     z: &[T], angle: Option<&[T]>, r: T, observed: u128, sweep: bool,
 ) -> (T, Vec<T>) {
-    type D2 = DualT<1, DualT<2, f64>>;
     let c = T::from_f64;
     // `√r` has no derivative at 0, where the integral is even in it: the first terms of its
     // expansion there are those of any small `r`.
@@ -1134,48 +1197,39 @@ fn common<T: PkNum>(
         None => [r.sqrt(), c(0.0)],
     };
     let frame: Vec<[T; 2]> = (0..z.len()).map(load).collect();
-    // Value, gradient and Hessian on the values.
-    let zv: Vec<D2> = z.iter().map(|z| D2::from_f64(z.plain())).collect();
-    let fv: Vec<[D2; 2]> = frame.iter().map(|a| a.map(|a| D2::from_f64(a.plain()))).collect();
-    let jet = |u: [f64; 2], d: [f64; 2]| {
-        let at = |k: usize| {
-            let unit = std::array::from_fn(|l| (l == k) as u8 as f64);
-            D2 { v: DualT { v: u[k], g: unit }, g: [DualT { v: d[k], g: [0.0; 2] }] }
-        };
-        let of = Shared { z: &zv, frame: &fv, own: D2::from_f64(own.plain()), observed };
-        of.ln([at(0), at(1)], |_, _| {})
-    };
     let limits: Vec<f64> = z.iter().map(|z| z.plain()).collect();
     let loads: Vec<[f64; 2]> = frame.iter().map(|a| a.map(|a| a.plain())).collect();
-    let plain = Shared { z: &limits, frame: &loads, own: own.plain(), observed };
-    let value = |u: [f64; 2]| plain.ln(u, |_, _| {});
-    let of = Shared { z, frame: &frame, own, observed };
+    let plain = |centre: [f64; 2]| Shared::new(&limits, &loads, own.plain(), observed, centre);
+    let nan = || {
+        (
+            c(f64::NAN),
+            vec![c(f64::NAN); if sweep { z.len() + angle.map_or(0, |a| a.len()) + 1 } else { 0 }],
+        )
+    };
     let mut mode = [0.0; 2];
-    let mut factor = [[1.0, 0.0], [0.0, 1.0]];
+    let mut found = None;
     for _ in 0..60 {
-        let [a, b] = [jet(mode, [1.0, 0.0]), jet(mode, [0.0, 1.0])];
-        let g = a.v.g;
-        // `−H = L Lᵀ`, and `L⁻ᵀ` is the frame.
-        let l00 = (-a.g[0].g[0]).sqrt();
-        let l10 = -b.g[0].g[0] / l00;
-        let l11 = (-b.g[0].g[1] - l10 * l10).sqrt();
-        factor = [[1.0 / l00, -l10 / (l00 * l11)], [0.0, 1.0 / l11]];
+        let at = plain(mode);
+        let (g, h) = at.slopes();
+        // The negative Hessian is `L Lᵀ`, and `L⁻ᵀ` is the frame.
+        let l00 = h[0].sqrt();
+        let l10 = h[1] / l00;
+        let l11 = (h[2] - l10 * l10).sqrt();
+        let factor = [[1.0 / l00, -l10 / (l00 * l11)], [0.0, 1.0 / l11]];
         let w = [g[0] / l00, (g[1] - l10 * g[0] / l00) / l11];
-        let step = [factor[0][0] * w[0] + factor[0][1] * w[1], factor[1][1] * w[1]];
         // Newton's next error is of the order of this step's square: the grid needs no more.
         if w[0].phypot(w[1]) < 1e-5 {
+            found = Some((at, factor));
             break;
         }
-        let mut t = 1.0;
-        while t > 1e-9 && value([0, 1].map(|k| mode[k] + t * step[k])) < a.v.v {
-            t *= 0.5;
-        }
-        mode = [0, 1].map(|k| mode[k] + t * step[k]);
+        let step = [factor[0][0] * w[0] + factor[0][1] * w[1], factor[1][1] * w[1]];
+        let part = |t: f64| step.map(|s| t * s);
+        let t = (0..30).map(|k| 0.5f64.powi(k)).find(|&t| at.ln(part(t), |_, _| {}) >= 0.0);
+        let Some(t) = t else { return nan() };
+        mode = [0, 1].map(|k| mode[k] + part(t)[k]);
     }
-    let point = |v: [f64; 2]| {
-        [mode[0] + factor[0][0] * v[0] + factor[0][1] * v[1], mode[1] + factor[1][1] * v[1]]
-    };
-    let peak = value(mode);
+    let Some((plain, factor)) = found else { return nan() };
+    let of = Shared::new(z, &frame, own, observed, mode);
     // On a normal density a step of `h` deviations leaves `e^{−2π²/h²}`, 3e-18; the integrand is
     // less smooth. It has the deviation of its top and, off it, a row's own, `√(1 − r)/√r` along
     // the row's loading.
@@ -1184,38 +1238,42 @@ fn common<T: PkNum>(
         let along = |a: &[f64; 2]| (a[0] * factor[0][k] + a[1] * factor[1][k]).abs() / own.plain();
         STEP / loads.iter().map(along).fold(1.0, f64::max)
     });
-    let shift = of.ln(mode.map(c), |_, _| {});
+    // The log falls from its top at least as `−|by|²/2`, its curvature being 1 or more: beyond
+    // `reach` lies its tail, and no walk goes there.
+    let reach = TAIL.sqrt();
+    let point = |i: i64, j: i64| {
+        let v = [i as f64 * steps[0], j as f64 * steps[1]];
+        [factor[0][0] * v[0] + factor[0][1] * v[1], factor[1][1] * v[1]]
+    };
+    let lines = if angle.is_some() { (reach / (factor[1][1] * steps[1])) as i64 } else { 0 };
+    let nodes = |j: i64| {
+        let (across, unit) = (point(0, j)[0], factor[0][0] * steps[0]);
+        [((-reach - across) / unit) as i64, ((reach - across) / unit) as i64]
+    };
+    if lines.max(nodes(0)[1]) > MOST_NODES {
+        return nan();
+    }
     let mut means = Means::new(z.len());
     // Along each line of the grid out from the middle, until the integrand is in its tail. It is
     // unimodal along every line, and largest on a line at the ridge of the middle ones.
-    let mut line = |j: f64, from: f64| -> f64 {
-        let at = |i: f64| value(point([i * steps[0], j * steps[1]]));
-        let mut top = from;
-        while at(top + 1.0) > at(top) {
-            top += 1.0;
+    let mut line = |j: i64, from: i64| -> Option<i64> {
+        let at = |i: i64| plain.ln(point(i, j), |_, _| {});
+        let [low, high] = nodes(j);
+        let mut top = from.clamp(low, high.max(low));
+        while top < high && at(top + 1) > at(top) {
+            top += 1;
         }
-        while at(top - 1.0) > at(top) {
-            top -= 1.0;
+        while top > low && at(top - 1) > at(top) {
+            top -= 1;
         }
-        for side in [1.0, -1.0] {
-            let mut i = if side > 0.0 { top } else { top - 1.0 };
-            while peak - means.add(&of, point([i * steps[0], j * steps[1]]).map(c), shift, sweep)
-                < 0.5 * TAIL
-            {
-                i += side;
-            }
-        }
-        if peak - at(top) < 0.5 * TAIL {
-            top
-        } else {
-            f64::NAN
-        }
+        let inside = |ln: f64| ln > -0.5 * TAIL;
+        let _ = (top..=high).find(|&i| !inside(means.add(&of, point(i, j), sweep)));
+        let _ = (low..top).rev().find(|&i| !inside(means.add(&of, point(i, j), sweep)));
+        inside(at(top)).then_some(top)
     };
-    for side in [1.0, -1.0] {
-        let (mut j, mut top) = (if side > 0.0 { 0.0 } else { -1.0 }, 0.0);
-        while !f64::is_nan(top) && (angle.is_some() || j == 0.0) {
-            top = line(j, top);
-            j += side;
+    if let Some(top) = line(0, 0) {
+        for side in [1, -1] {
+            let _ = (1..=lines).try_fold(top, |top, j| line(side * j, top));
         }
     }
     let (area, dims) = match angle {
@@ -1223,11 +1281,12 @@ fn common<T: PkNum>(
         None => (steps[0] * factor[0][0], 1.0),
     };
     let seen = observed.count_ones() as f64;
-    let value = shift + means.sum.ln() + c(area.pln() - 0.5 * (dims + seen) * ln_2pi);
+    let value = of.at_centre() + means.sum.ln() - c(seen) * own.ln()
+        + c(area.pln() - 0.5 * (dims + seen) * ln_2pi);
     if !sweep {
         return (value, Vec::new());
     }
-    let (mut by, angles, by_r) = means.finish(&of, r);
+    let (mut by, angles, by_r) = means.finish(seen, &frame, own, r);
     if angle.is_some() {
         by.extend(angles);
     }
@@ -1250,38 +1309,48 @@ struct Few;
 
 impl ByGradient for Few {
     /// The integral over the first variable of the density times the probability of the others
-    /// given it.
+    /// given it. Its log is concave with a curvature of 1 or more, so it lies about its top, which
+    /// is near the first coordinate of the mode of all under their limits ([`first_at_mode`]).
     fn value(&self, x: &[f64]) -> f64 {
-        let (b, given, scale): (f64, Box<dyn Fn(f64) -> f64>, f64) = match *x {
-            [b, b2, r] => {
+        let (given, scale): (Box<dyn Fn(f64) -> f64>, f64) = match *x {
+            [_, b2, r] => {
                 let s = (1.0 - r * r).sqrt();
-                (b, Box::new(move |z| log_normal_cdf((b2 - r * z) / s)), s)
+                (Box::new(move |z| log_normal_cdf((b2 - r * z) / s)), s)
             }
-            [b, b2, b3, r12, r13, r23] => {
+            [_, b2, b3, r12, r13, r23] => {
                 let (s2, s3) = ((1.0 - r12 * r12).sqrt(), (1.0 - r13 * r13).sqrt());
                 let r = (r23 - r12 * r13) / (s2 * s3);
                 let given = move |z| Few.value(&[(b2 - r12 * z) / s2, (b3 - r13 * z) / s3, r]);
-                (b, Box::new(given), s2.min(s3))
+                (Box::new(given), s2.min(s3) * (1.0 - r * r).sqrt())
             }
             _ => return f64::NAN,
         };
-        let (top, high) = (b.min(0.0), b.min(TAIL.sqrt()));
-        let mut sum = 0.0;
-        let mut shift = None;
-        for (z, w) in rule(top - TAIL.sqrt(), high, scale, true) {
-            let ln = 0.5 * (top * top - z * z) + given(z);
-            let shift = *shift.get_or_insert(ln);
-            sum += w * (ln - shift).pexp();
-        }
-        let shift = shift.unwrap_or(f64::NAN);
-        shift + sum.pln() - 0.5 * top * top - 0.5 * (2.0 * std::f64::consts::PI).pln()
+        let [top, slope] = first_at_mode(x);
+        let high = x[0].min(top + TAIL.sqrt());
+        let low = top - ((slope * slope + TAIL).sqrt() - slope);
+        let nodes: Vec<[f64; 2]> = rule(low, high, scale, true)
+            .into_iter()
+            .map(|(z, w)| [0.5 * (top - z) * (top + z) + given(z), w])
+            .collect();
+        let most = nodes.iter().fold(
+            f64::NEG_INFINITY,
+            |m, &[ln, _]| {
+                if ln > m || ln.is_nan() {
+                    ln
+                } else {
+                    m
+                }
+            },
+        );
+        let sum: f64 = nodes.iter().map(|&[ln, w]| w * (ln - most).pexp()).sum();
+        most + sum.pln() - 0.5 * top * top - 0.5 * (2.0 * std::f64::consts::PI).pln()
     }
 
     fn gradient<T: PkNum>(&self, x: &[T], value: T) -> Vec<T> {
         let c = T::from_f64;
         let (one, half) = (c(1.0), c(0.5));
         let ln_2pi = c((2.0 * std::f64::consts::PI).pln());
-        let ln_cdf = |x: T| x.ln_cdf().0;
+        let ln_cdf = |x: T| x.ln_cdf()[0];
         // The log density of two variables at `a` and `b` with the correlation `r`.
         let pair = |a: T, b: T, r: T| {
             let v = one - r * r;
@@ -1319,6 +1388,43 @@ impl ByGradient for Few {
         };
         ln.into_iter().map(|ln| (ln - value).exp()).collect()
     }
+}
+
+/// The first coordinate of the mode of two or three normal variables under their limits, `x` as
+/// [`Few`] reads it, and the slope of the log density in it there, positive where its limit
+/// holds it.
+///
+/// With the limits of a set `A` holding, the mode is `R_·A y`, `y = R_AA⁻¹ b_A`, and the slopes are
+/// `−y`. Every set whose slopes are not negative bounds the least `zᵀR⁻¹z` from below by `b_A·y`,
+/// and the mode's own attains it: the largest is the mode.
+fn first_at_mode(x: &[f64]) -> [f64; 2] {
+    let n = x.len() / 2 + 1 - (x.len() == 6) as usize;
+    let r = |i: usize, j: usize| if i == j { 1.0 } else { x[n + i + j - 1] };
+    let (mut best, mut mode) = (0.0, [0.0; 2]);
+    for set in 1usize..1 << n {
+        let rows = || (0..n).filter(|i| set >> i & 1 == 1);
+        // Gauss-Jordan on `R_AA`, the other rows left alone.
+        let mut a = [[0.0; 4]; 3];
+        for i in rows() {
+            rows().for_each(|j| a[i][j] = r(i, j));
+            a[i][3] = x[i];
+        }
+        for p in rows() {
+            let row = a[p].map(|v| v / a[p][p]);
+            a[p] = row;
+            for i in rows().filter(|&i| i != p) {
+                let by = a[i][p];
+                (0..4).for_each(|k| a[i][k] -= by * row[k]);
+            }
+        }
+        let y = |i: usize| a[i][3];
+        let square: f64 = rows().map(|i| x[i] * y(i)).sum();
+        if rows().all(|i| y(i) <= 0.0) && square > best {
+            let slope = if set & 1 == 1 { -y(0) } else { 0.0 };
+            (best, mode) = (square, [rows().map(|i| r(0, i) * y(i)).sum(), slope]);
+        }
+    }
+    mode
 }
 
 #[cfg(test)]

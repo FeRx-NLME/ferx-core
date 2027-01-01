@@ -1269,7 +1269,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift2(self, v: f64, d1: f64, d2: f64) 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
-pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> (Self, Self)
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> [Self; 3]
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self
@@ -1354,7 +1354,7 @@ pub fn ferx_model::sens::num::PkNum::lift2(self, v: f64, d1: f64, d2: f64) -> Se
 pub fn ferx_model::sens::num::PkNum::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::num::PkNum::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::num::PkNum::ln(self) -> Self
-pub fn ferx_model::sens::num::PkNum::ln_cdf(self) -> (Self, Self)
+pub fn ferx_model::sens::num::PkNum::ln_cdf(self) -> [Self; 3]
 pub fn ferx_model::sens::num::PkNum::ln_gamma(self) -> Self
 pub fn ferx_model::sens::num::PkNum::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::num::PkNum::logit(self) -> Self
@@ -1399,7 +1399,7 @@ pub fn f64::lift2(self, v: f64, _d1: f64, _d2: f64) -> Self
 pub fn f64::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn f64::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn f64::ln(self) -> Self
-pub fn f64::ln_cdf(self) -> (f64, f64)
+pub fn f64::ln_cdf(self) -> [f64; 3]
 pub fn f64::ln_gamma(self) -> Self
 pub fn f64::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn f64::logit(self) -> Self
@@ -1444,7 +1444,7 @@ pub fn ferx_model::sens::dual2::Dual2<N>::lift2(self, v: f64, d1: f64, d2: f64) 
 pub fn ferx_model::sens::dual2::Dual2<N>::lift3(self, v: f64, d1: f64, d2: f64, _d3: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::lift4(self, v: f64, d1: f64, d2: f64, d3: f64, _d4: f64) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln(self) -> Self
-pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> (Self, Self)
+pub fn ferx_model::sens::dual2::Dual2<N>::ln_cdf(self) -> [Self; 3]
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_gamma(self) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::ln_orthant(structure: ferx_model::stats::orthant::Structure, m: usize, x: &[Self], along: &[alloc::vec::Vec<Self>]) -> Self
 pub fn ferx_model::sens::dual2::Dual2<N>::logit(self) -> Self

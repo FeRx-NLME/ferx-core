@@ -114,7 +114,7 @@ fn the_derivatives_are_those_of_the_value() {
         let at = |t: f64| -> Vec<f64> { x.iter().zip(&along).map(|(x, a)| x + t * a).collect() };
         let s = |k: usize, t: f64| f64::ln_orthant(structure, m, &at(t), &vec![along.clone(); k]);
         let h = 1e-3;
-        for k in 0..3 {
+        for k in 0..2 {
             let d = |h: f64| (s(k, h) - s(k, -h)) / (2.0 * h);
             let fd = (4.0 * d(h) - d(2.0 * h)) / 3.0;
             // `S_{k+1}`, and the dual of `S_k` along the line, directions held.
@@ -306,4 +306,89 @@ fn a_limits_matrix_is_its_integral() {
         }
         println!("limit {end}, slope {slope}: {worst:.1e}");
     }
+}
+
+/// Numbers in `[0, 1)` from a fixed start.
+fn uniform(seed: u64) -> impl FnMut() -> f64 {
+    let mut state = seed;
+    move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+/// The worst of `gaps`, a `NaN` not lost.
+fn worst(gaps: &[f64]) -> f64 {
+    gaps.iter().fold(0.0, |m: f64, &g| if g > m || g.is_nan() { g } else { m })
+}
+
+/// Three rows by [`Few`] against the recursion along a chain, and by [`common`] against [`Few`] at
+/// equal correlations: strong correlations of either sign, one limit far deeper than the others.
+/// Relative to `1 + |ln p|`.
+/// Dies under: a range about the first limit where a later one is deeper (an error of .2 at 7 and
+/// 0.9, of 80 at 9 and 0.97), and exponents taken from the first node (overflow near −1).
+#[test]
+fn few_rows_match_the_other_routines_far_out() {
+    let mut u = uniform(1);
+    let (mut chain, mut equal) = (Vec::new(), Vec::new());
+    let near = [([0.0, -7.0, 1.0], [0.9, 0.5]), ([-1.0, -0.5, -9.0], [0.6, 0.97])];
+    let far = |u: &mut dyn FnMut() -> f64| {
+        [0; 3].map(|_| if u() < 0.4 { -9.0 * u() } else { 3.0 * u() - 1.0 })
+    };
+    let drawn: Vec<([f64; 3], [f64; 2])> =
+        (0..150).map(|_| (far(&mut u), [0; 2].map(|_| 1.94 * u() - 0.97))).collect();
+    for (b, [r, s]) in near.into_iter().chain(drawn) {
+        let three = ln_orthant(Structure::Three, &b, &[r, r * s, s]);
+        let by_chain = recursion(3, 0, false, &[b[0], b[1], b[2], r, s], false).0;
+        let gap = (three - by_chain).abs() / (1.0 + by_chain.abs());
+        if !(gap < 1e-7) {
+            println!("{b:.2?}, {r:.3}, {s:.3}: {three} against {by_chain}");
+        }
+        chain.push(gap);
+        let r = r.abs();
+        let by_common = common(&b, None, r, 0, false).0;
+        let three = ln_orthant(Structure::Three, &b, &[r; 3]);
+        let gap = (three - by_common).abs() / (1.0 + three.abs());
+        if !(gap < 1e-7) {
+            println!("equal {b:.2?}, {r:.3}: {by_common} against {three}");
+        }
+        equal.push(gap);
+    }
+    println!("chain {:.1e}, equal {:.1e}", worst(&chain), worst(&equal));
+    assert!(worst(&chain) < 1e-6 && worst(&equal) < 1e-6);
+}
+
+/// Values and gradients of every routine at correlations up to ±0.995 and limits up to 40 and, as
+/// a proportional error gives them at a prediction near zero, up to 1e12: a number or `NaN`, never
+/// infinite, and every walk ends.
+#[test]
+fn wild_arguments_end_in_a_number_or_nan() {
+    let mut u = uniform(2);
+    let (mut nans, mut calls) = (0, 0);
+    let clock = std::time::Instant::now();
+    for round in 0..400 {
+        let far = if round % 4 == 0 { 10f64.powf(12.0 * u()) } else { 40.0 };
+        let m = 2 + round % 4;
+        let b: Vec<f64> = (0..m).map(|_| far * (2.0 * u() - 1.0)).collect();
+        let r: Vec<f64> = (0..m).map(|_| 1.99 * u() - 0.995).collect();
+        let turn: Vec<f64> = (0..m).map(|_| 6.0 * u() - 3.0).collect();
+        let observed = (u() * (1u64 << m) as f64) as u128 & !1;
+        let mut args = vec![
+            (Structure::Common, vec![r[0].abs()]),
+            (Structure::TwoCommon { observed }, [&turn[..], &[r[0].abs()]].concat()),
+            (CHAIN, r[1..].to_vec()),
+            (Structure::Recursion { observed, two: true }, [&r[1..], &turn[1..]].concat()),
+        ];
+        if m == 3 {
+            args.push((Structure::Three, vec![r[0], r[0] * r[1], r[1]]));
+        }
+        for (structure, rest) in args {
+            let (v, by) = ln_orthant_gradient(structure, &b, &rest);
+            assert!(!v.is_infinite(), "{structure:?}, {b:?}, {rest:?}: {v}");
+            assert!(!by.iter().any(|g| g.is_infinite()), "{structure:?}, {b:?}, {rest:?}: {by:?}");
+            calls += 1;
+            nans += usize::from(v.is_nan() && far <= 40.0);
+        }
+    }
+    println!("{calls} calls, {nans} NaN within 40, {:.1?}", clock.elapsed());
 }

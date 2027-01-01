@@ -2786,7 +2786,19 @@ fn covariance_step(
     let (mut hess, fd_scope): (DMatrix<f64>, Option<FdScope>) = match assembly {
         AnalyticCovAssembly::Full(h) => {
             if options.verbose {
-                eprintln!("  [covariance] analytic R-matrix (third-order sensitivities, #436)");
+                let coupled =
+                    population.subjects.iter().filter(|s| censored_rows_couple(model, s)).count();
+                let all = population.subjects.len();
+                match coupled {
+                    0 => eprintln!(
+                        "  [covariance] analytic R-matrix (third-order sensitivities, #436)"
+                    ),
+                    n => eprintln!(
+                        "  [covariance] R-matrix: differences of the exact gradient for {n} of \
+                         {all} subjects (censored rows of a correlated residual), exact second \
+                         derivatives for the others"
+                    ),
+                }
             }
             (h, None)
         }

@@ -506,10 +506,12 @@ pub trait PkNum:
     ) -> Self {
         crate::stats::orthant::taylor(structure, m, x, along)
     }
-    /// `ln Φ(x)` and its derivative `h = φ/Φ`. As `h′ = −h(x + h)`, a dual number has both from
-    /// its base's, with one evaluation of `Φ` whatever the order.
-    fn ln_cdf(self) -> (Self, Self) {
-        (self.jet_k(JetFn::LogNormCdf, 0), self.jet_k(JetFn::LogNormCdf, 1))
+    /// `ln Φ(x)`, its derivative `h = φ/Φ` and `a = x + h`, which below zero is far smaller than
+    /// either. As `h′ = −h·a` and `a′ = 1 − h·a`, a dual number has all from its base's, with one
+    /// evaluation of `Φ` whatever the order.
+    fn ln_cdf(self) -> [Self; 3] {
+        let h = self.jet_k(JetFn::LogNormCdf, 1);
+        [self.jet_k(JetFn::LogNormCdf, 0), h, self + h]
     }
     /// `f(x)` of a function given by its value on plain numbers and the formula of its gradient
     /// ([`ByGradient`]): a dual number takes the value and the gradient on its base, so the value
@@ -1040,9 +1042,9 @@ impl NonRecording for f64 {
 
 impl PkNum for f64 {
     const SECOND_ORDER: bool = false;
-    fn ln_cdf(self) -> (f64, f64) {
-        let [l, h, ..] = JetFn::LogNormCdf.jet(self);
-        (l, h)
+    fn ln_cdf(self) -> [f64; 3] {
+        let [l, h, slope, ..] = JetFn::LogNormCdf.jet(self);
+        [l, h, if self < 0.0 { -slope / h } else { self + h }]
     }
     fn by_gradient<F: ByGradient>(f: &F, x: &[f64]) -> f64 {
         f.value(x)
