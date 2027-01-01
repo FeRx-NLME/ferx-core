@@ -4364,7 +4364,7 @@ impl OdeSpec {
 
     /// Whether this system can be propagated exactly by the matrix exponential (#852): the
     /// `[odes]` program is structurally affine in the states and reads no model time, it has
-    /// no absorption forcing, and it is not an SDE. The conditions and their wording live in
+    /// no absorption forcing. The conditions and their wording live in
     /// [`linear_ineligibility`](Self::linear_ineligibility).
     ///
     /// The forcings (`first_order(...)`, `transit(...)`, `igd(...)`, `weibull(...)`,
@@ -4373,8 +4373,8 @@ impl OdeSpec {
     /// constant over a segment, so not `b`. Written as a depot state instead
     /// (`d/dt(depot) = -KA*depot`), first-order absorption is linear and qualifies.
     ///
-    /// The SDE exclusion is scope, not correctness: the EKF propagates a covariance alongside
-    /// the mean, and v1 of the exact path has no anchor for that pairing.
+    /// A `[diffusion]` model's filter moves its covariance exactly with the mean
+    /// (`ode::linear_pair`).
     ///
     /// A hand-built spec without an `rhs_program` is never eligible.
     pub(crate) fn linear_eligible(&self) -> bool {
@@ -4402,9 +4402,6 @@ impl OdeSpec {
                 "it uses an absorption input function (first_order, transit, igd, weibull or \
                  zero_order); write first-order absorption as a depot state instead",
             );
-        }
-        if !self.diffusion_var.is_empty() {
-            return Some("it is a stochastic ([diffusion]) model");
         }
         None
     }

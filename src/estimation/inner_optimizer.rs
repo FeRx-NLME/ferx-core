@@ -2750,6 +2750,7 @@ fn find_ebe_routed(
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
             policy.settling,
+            predicted_from,
         );
         #[cfg(test)]
         with_recording(|r| {
@@ -4253,17 +4254,19 @@ fn find_ebe_iov(
         InnerHessianSeed::GaussNewton,
         InnerKick::Never,
         false,
+        None,
     )
 }
 
 /// The IOV inner solve, its warm start seeded per `seed` (the stage's
-/// [`InnerSolvePolicy::seed`]).
+/// [`InnerSolvePolicy::seed`]); a predicted one comes with the mode it was predicted from, as
+/// in [`find_ebe_cached_from`].
 #[allow(clippy::too_many_arguments)]
 fn find_ebe_iov_seeded(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
     eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize, ebe_variance: EbeVariance,
     init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: InnerKick,
-    settling: bool,
+    settling: bool, predicted_from: Option<PredictedFrom<'_>>,
 ) -> EbeResult {
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -4306,7 +4309,7 @@ fn find_ebe_iov_seeded(
         subject.id,
         eta_init.map_or(0, <[f64]>::len),
     );
-    let nested_warm: Option<Vec<f64>> = match (&nested, eta_init) {
+    let nested_warm = |init: Option<&[f64]>| match (&nested, init) {
         (Some(n), Some(w)) if w.len() == joint_width => {
             let cells: Vec<&[f64]> =
                 (0..k_occasions).map(|k| &w[kappa_range(n_eta, n_kappa, k)]).collect();
@@ -4328,14 +4331,15 @@ fn find_ebe_iov_seeded(
         (Some(_), Some(w)) => Some(w[..n_eta.min(w.len())].to_vec()),
         _ => None,
     };
-    let warm = match &nested {
-        Some(_) => nested_warm.as_deref(),
-        None => eta_init,
+    // The search vector of a start, and whether the start carried every κ of it.
+    let flat_start = |init: Option<&[f64]>| {
+        let compact = nested_warm(init);
+        let warm = if nested.is_some() { compact.as_deref() } else { init };
+        (iov_initial_vector(n_eta, n_flat, &mu, warm), warm.is_some_and(|w| w.len() == n_flat))
     };
-    let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
+    let (mut x, joint) = flat_start(eta_init);
     // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
-    let joint = warm.is_some_and(|w| w.len() == n_flat);
     let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
     // A cold start, the outer loop's all-zero placeholder included, has each FREM η at its
     // covariate row's own value; see [`cold_eta_seed`]. All zeros without FREM.
@@ -4644,6 +4648,12 @@ fn find_ebe_iov_seeded(
     };
 
     let mut start_nll = obj(&x);
+    // A prediction out of the model's domain gives way to the mode it extrapolates.
+    if let Some(from) = predicted_from {
+        if start_at_fallback_if_unusable(start_nll, &mut x, &flat_start(Some(from.mode)).0) {
+            start_nll = obj(&x);
+        }
+    }
     // A joint warm start carries the previous evaluation's κ̂ (#2261). At a far outer
     // line-search point those κ̂ can be much worse than κ = 0 — a κ̂ that absorbed an
     // occasion's misfit under the old θ amplifies it under the new one — and push the
@@ -4722,20 +4732,6 @@ fn find_ebe_iov_seeded(
         && !model.has_covariate_nn()
         && !matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead)
         && !inner_use_lbfgs(n_flat, serves_metric(model, subject, analytic_iov_inner, kick));
-    let iov_seed = (seeded && warm_start)
-        .then(|| {
-            let mut st: Vec<f64> = x[..n_eta].iter().zip(mu.iter()).map(|(p, m)| p - m).collect();
-            for k in to_kappas(&x) {
-                st.extend_from_slice(&k);
-            }
-            // The positive Gauss–Newton metric `H̃` (first-order duals only), the seed the
-            // non-IOV FOCE/FOCEI solve already takes (#1389, #2287).
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &st)
-        })
-        .flatten()
-        .filter(|h| h.nrows() == n_flat && h.ncols() == n_flat);
-    #[cfg(test)]
-    LAST_INITIAL_HESSIAN.with(|h| *h.borrow_mut() = iov_seed.clone());
     // Value/gradient fusion on the line search's full-step trial, as in `find_ebe_solve`:
     // where the gradient pass also scores the value bit-equal to the native objective, the
     // trial runs that one pass — value for the Armijo test, gradient parked in `primed` for the
@@ -4753,18 +4749,20 @@ fn find_ebe_iov_seeded(
         && !matches!(model.bloq_in_force(), crate::types::BloqMethod::M3)
         && subject.obs_records.is_empty()
         && subject.fremtype.iter().all(|&ft| ft == 0);
+    // The gradient at `p`, taken now and handed to the driver's `grad(p)`.
+    let park_gradient = |p: &[f64]| {
+        let g = agrad(p);
+        let mut held = primed.borrow_mut();
+        let key = held.get_or_insert_with(|| (Vec::new(), Vec::new()));
+        key.0.clear();
+        key.0.extend(p.iter().map(|v| v.to_bits()));
+        key.1 = g;
+    };
     let prime_fn = |p: &[f64]| -> Option<f64> {
         if !route_at(p).fused_native {
             return None;
         }
-        let g = agrad(p);
-        {
-            let mut held = primed.borrow_mut();
-            let key = held.get_or_insert_with(|| (Vec::new(), Vec::new()));
-            key.0.clear();
-            key.0.extend(p.iter().map(|v| v.to_bits()));
-            key.1 = g;
-        }
+        park_gradient(p);
         // The value `agrad` just memoised (absent when its pass could not score `p`: the
         // gradient stays parked for the `grad(p)` the driver takes anyway).
         memo_get(p)
@@ -4801,6 +4799,28 @@ fn find_ebe_iov_seeded(
     };
     let metric: Option<Metric<'_, '_>> =
         serves_metric(model, subject, analytic_iov_inner, kick).then(|| Metric::of(&metric_fn));
+    // The seed is the positive Gauss–Newton metric `H̃` (first-order duals only), as the non-IOV
+    // FOCE/FOCEI solve takes (#1389, #2287): from the rows of the search's own first gradient,
+    // parked for the driver, where the structured metric serves; else from a recording of its own.
+    let iov_seed = (seeded && warm_start)
+        .then(|| {
+            if metric.is_some() {
+                park_gradient(&x);
+                let mut h = DMatrix::zeros(n_flat, n_flat);
+                // Its lower triangle, all the seed's Cholesky factor reads.
+                metric_fn(&x, h.as_mut_slice())?;
+                return Some(h);
+            }
+            let mut st: Vec<f64> = x[..n_eta].iter().zip(mu.iter()).map(|(p, m)| p - m).collect();
+            for k in to_kappas(&x) {
+                st.extend_from_slice(&k);
+            }
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &st)
+        })
+        .flatten()
+        .filter(|h| h.nrows() == n_flat && h.ncols() == n_flat);
+    #[cfg(test)]
+    LAST_INITIAL_HESSIAN.with(|h| *h.borrow_mut() = iov_seed.clone());
     let primary = inner_minimize_with_prime(
         &obj,
         prime,
