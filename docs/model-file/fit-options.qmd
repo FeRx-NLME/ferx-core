@@ -1026,7 +1026,7 @@ reach — a covariate effect, or a structural parameter left without IIV. See
 |-----|---------|-------------|
 | `conddist` | `false` | Run a post-fit conditional-distribution pass estimating each subject's `p(η_i \| y_i)` by MCMC. Reports per-subject conditional mean/SD and distribution-based η-shrinkage (the shrinkage-unbiased basis for η diagnostics). See the [SAEM page](../estimation/saem.qmd#conditional-distribution-conditional-mode-vs.-distribution). |
 | `conddist_nsamp` | `200` | Retained MCMC draws per subject in the conditional-distribution pass. Larger tightens the mean/SD estimates at linear cost. Production diagnostics want values in the thousands. Only used when `conddist = true`. |
-| `conddist_burnin` | `20` | Burn-in draws discarded before accumulation, to forget the EBE-mode warm start. Only used when `conddist = true`. |
+| `conddist_burnin` | `20` | Burn-in draws discarded before accumulation, to forget the EBE-mode warm start. Used by `conddist = true` and by the chains of the [standard errors at a SAEM estimate](../estimation/saem.qmd), whose first look also takes this many draws. |
 | `conddist_keep_samples` | `false` | Retain the raw per-subject draws (written to `{model}-conddist-samples.csv`), not just the mean/SD. Only used when `conddist = true`. |
 
 ## VI-Specific Options

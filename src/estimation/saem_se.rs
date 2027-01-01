@@ -17,7 +17,6 @@
 //! subject's mode `m`, `C` the inverse Hessian there. On a normal posterior it leaves `S~_a`
 //! constant. I know no source for the field's form.
 
-use crate::estimation::agq::gauss_hermite;
 use crate::estimation::cov_diagnostics::{decrement_is_non_stationary, newton_decrement};
 use crate::estimation::covariance::{
     build_non_pd_fallback_proposal, combine_covariance, condition_on_held, embed_free,
@@ -25,6 +24,7 @@ use crate::estimation::covariance::{
     invert_psd_with_floor_unit_free, published_covariance_method, s_singular_msg, stacked_mode,
     CoordUnits, CovStepOutcome,
 };
+use crate::estimation::inner_optimizer::find_ebe;
 use crate::estimation::mixture::{class_params, class_route, mixture_ofv_cached};
 use crate::estimation::parameterization::{
     lower_tri_iter, pack_params, pack_with_bounds, packed_segments, rho_packed_start,
@@ -32,6 +32,7 @@ use crate::estimation::parameterization::{
 };
 use crate::estimation::saem::closed_form_mu_ref;
 use crate::estimation::saem_conddist::Sampler;
+use crate::estimation::saem_hmc::Trajectory;
 use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
@@ -47,32 +48,16 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::borrow::Cow;
 use std::ops::AddAssign;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// Purpose tag of this pass's random number streams.
 const STREAM_TAG: u64 = 555_000_000;
 
-/// Draws per subject at most, over both chains; a grid has at most as many nodes. A bound on
-/// cost alone: reaching it reports no standard errors, never less accurate ones.
+/// Draws per subject at most, over both chains. A bound on cost alone: reaching it reports no
+/// standard errors, never less accurate ones.
 const MAX_DRAWS: usize = 4000;
 const WEIGHT_TAG: u64 = 0x5745_4947;
-
-/// Nodes per effect of the first Gauss-Hermite rule, the smallest exact on a normal posterior
-/// for the products of two quadratic scores. The next has `2n − 1`.
-const FIRST_NODES: usize = 3;
-
-/// Effects up to which a subject is integrated on a grid: `n^d` is then fewer evaluations than
-/// the draws. A matter of cost only, both ways meet the same error target.
-const GRID_DIMS: usize = 2;
-
-/// Nodes per effect of the finest rule a subject of `d` effects takes.
-fn max_nodes(d: usize) -> usize {
-    let mut n = FIRST_NODES;
-    while (2 * n - 1).pow(d as u32) <= MAX_DRAWS {
-        n = 2 * n - 1;
-    }
-    n
-}
 
 /// What a free coordinate is to the prior of `z`.
 enum Coord {
@@ -380,17 +365,16 @@ struct Weights {
 }
 
 struct Subj<'a> {
-    /// Two independent chains. `None`: integrated on a grid.
-    chain: Option<[Sampler<'a>; 2]>,
+    /// Two independent chains.
+    chains: [Sampler<'a>; 2],
     local: Local,
-    /// The sums of each chain, or twice those of the grid.
+    /// The sums of each chain.
     halves: [Sums; 2],
     /// `ln ∫ e^{−U}` in its class, per half; 0 without a mixture.
     ln_m: [f64; 2],
-    /// Nodes per effect of the grid, and the sums and `ln_m` of the rule before it.
-    nodes: usize,
-    coarse: Option<(Sums, f64)>,
     weights: Option<[Weights; 2]>,
+    /// The fit's chain sat at a mode higher than the one its chains start at.
+    moved: bool,
     /// Its class and the derivatives of `−ln p(class)`.
     class: usize,
     pi: DVector<f64>,
@@ -406,6 +390,8 @@ struct Problem<'a> {
     free: Vec<usize>,
     /// `2σ`.
     doubled: Vec<f64>,
+    /// Whether any derivative was taken by differences.
+    differenced: AtomicBool,
 }
 
 impl Problem<'_> {
@@ -526,7 +512,12 @@ impl Problem<'_> {
         }
         // Agreement to the noise of the derivatives. A closed form that passes is wrong by at
         // most this relative amount; one that fails takes the data path, which is exact too.
-        let near = |a: f64, b: f64| (a - b).abs() <= 1e-7 * (1.0 + b.abs());
+        // A second difference at the step `ε^¼` is off by `√ε |U|` from rounding alone.
+        let noise = match self.differenced.load(Ordering::Relaxed) {
+            true => f64::EPSILON.sqrt() * (1.0 + self.nll(i, &mode).abs()),
+            false => 0.0,
+        };
+        let near = |a: f64, b: f64| (a - b).abs() <= noise.max(1e-7) * (1.0 + b.abs());
         let mut coords: Vec<Coord> = closed;
         let mut refused = Vec::new();
         for (a, coord) in coords.iter_mut().enumerate() {
@@ -662,7 +653,10 @@ impl Problem<'_> {
         let exact = (!crate::types::GradientMethod::forced_fd(self.model))
             .then(|| subject_joint_derivatives(self.model, subject, &self.pt, &cells, dirs, second))
             .flatten();
-        exact.or_else(|| self.differences(i, z, dirs, second))
+        exact.or_else(|| {
+            self.differenced.store(true, Ordering::Relaxed);
+            self.differences(i, z, dirs, second)
+        })
     }
 
     /// [`Self::derivatives`] by central differences of `U`, where there are no exact ones
@@ -726,16 +720,16 @@ impl Problem<'_> {
         Some((gz, score))
     }
 
-    /// Adds the point `z` of weight `w` to `sums`.
+    /// Adds the draw `z` to `sums`.
     #[allow(clippy::too_many_arguments)]
     fn weigh(
         &self, i: usize, local: &Local, z: &DVector<f64>, gz: DVector<f64>, score: DVector<f64>,
-        sums: &mut Sums, w: f64,
+        sums: &mut Sums,
     ) -> Option<()> {
         let draw = Draw { v: local.field.at(z), score, gz };
         let mut q = local.prior_pairs(z, &draw.v);
         self.data_pairs(i, local, z, &draw, &mut q)?;
-        sums.add(&draw, &local.field, &q, w);
+        sums.add(&draw, &local.field, &q, 1.0);
         Some(())
     }
 
@@ -754,26 +748,49 @@ impl Problem<'_> {
         nll(self.model, &self.population.subjects[i], self.params, z)
     }
 
-    /// The nodes of the `n`-point Gauss-Hermite rule about subject `i`'s mode with the logs of
-    /// their weights, their largest, and `ln ∫ e^{−U}`.
-    fn nodes(&self, i: usize, local: &Local, n: usize) -> (Vec<(DVector<f64>, f64)>, f64, f64) {
-        let d = local.field.mode.len();
-        let (x, w) = gauss_hermite(n);
-        let nodes: Vec<(DVector<f64>, f64)> = (0..n.pow(d as u32))
-            .map(|m| {
-                let at = |k: usize| m / n.pow(k as u32) % n;
-                let xi = DVector::from_fn(d, |k, _| x[at(k)]);
-                let z = &local.field.mode + &local.root * &xi * std::f64::consts::SQRT_2;
-                let lw = (0..d).map(|k| w[at(k)].pln()).sum::<f64>() + xi.norm_squared()
-                    - self.nll(i, &z);
-                (z, if lw.is_finite() { lw } else { f64::NEG_INFINITY })
-            })
-            .collect();
-        let top = nodes.iter().map(|n| n.1).fold(f64::NEG_INFINITY, f64::max);
-        let volume = 0.5 * d as f64 * std::f64::consts::LN_2
-            + local.root.diagonal().iter().map(|v| v.pln()).sum::<f64>();
-        let ln = ln_sum(nodes.iter().map(|n| n.1)) + volume;
-        (nodes, top, ln)
+    /// Where subject `i`'s two chains start: at the larger, by its Laplace mass, of the mode
+    /// the fit's chain sits at (`eta`, `kappa`) and the one a search from the prior's centre
+    /// finds; or, where both hold more than `share` of the mass, one at each, so that slow
+    /// crossing between them shows in the difference of the chains. Returns the larger one's
+    /// `Local`, each chain's effects, and whether the fit's sat higher.
+    #[allow(clippy::type_complexity)]
+    fn start(
+        &self, i: usize, eta: &DVector<f64>, kappa: Option<&Vec<DVector<f64>>>, share: f64,
+    ) -> Option<(Local, [DVector<f64>; 2], [Vec<DVector<f64>>; 2], bool)> {
+        let (model, subject) = (self.model, &self.population.subjects[i]);
+        let at = |eta: &DVector<f64>, kappa: Option<&Vec<DVector<f64>>>| {
+            let stacked = stacked_mode(model, subject, eta, kappa)?.into_owned();
+            Some(DVector::from_vec(levels::compact(model, subject, stacked)))
+        };
+        let fit = self.local(i, at(eta, kappa)?)?;
+        let fit_kappa = kappa.cloned().unwrap_or_default();
+        let r = find_ebe(model, subject, self.params, 500, 1e-10, None, None, 0);
+        let z = at(&r.eta, Some(&r.kappas))?;
+        // Within one standard deviation of the fit's mode, it is that mode.
+        let apart = (fit.root.solve_lower_triangular(&(&z - &fit.field.mode)))
+            .is_some_and(|a| a.norm_squared() > 1.0);
+        let other = apart.then(|| self.local(i, z)).flatten();
+        let Some(other) = other else {
+            let (eta, kappa) = (eta.clone(), fit_kappa);
+            return Some((fit, [eta.clone(), eta], [kappa.clone(), kappa], false));
+        };
+        let ln_mass = |l: &Local| {
+            -self.nll(i, &l.field.mode) + l.root.diagonal().iter().map(|v| v.pln()).sum::<f64>()
+        };
+        let lead = ln_mass(&other) - ln_mass(&fit);
+        let moved = lead > 0.0 && self.nll(i, &fit.field.mode) > self.nll(i, &other.field.mode);
+        let mut starts = [(eta.clone(), fit_kappa), (r.eta, r.kappas)];
+        if lead > 0.0 {
+            starts.swap(0, 1);
+        }
+        let [(eta, kappa), (second_eta, second_kappa)] = starts;
+        let minor = (-lead.abs()).pexp();
+        let local = if lead > 0.0 { other } else { fit };
+        if minor / (1.0 + minor) > share {
+            Some((local, [eta, second_eta], [kappa, second_kappa], moved))
+        } else {
+            Some((local, [eta.clone(), eta], [kappa.clone(), kappa], moved))
+        }
     }
 
     /// Adds draws to `w` until it has `n`, and returns `ln ∫ e^{−U}`.
@@ -810,36 +827,11 @@ impl Problem<'_> {
         ln_sum(w.logs.iter().copied()) - (w.logs.len() as f64).pln()
     }
 
-    /// Subject `i`'s expectations by the `n`-point rule, and `ln ∫ e^{−U}`.
-    fn integrate(&self, i: usize, local: &Local, n: usize) -> Option<(Sums, f64)> {
-        let (nodes, top, ln) = self.nodes(i, local, n);
-        let total: f64 = nodes.iter().map(|n| (n.1 - top).pexp()).sum();
-        let mut sums = Sums::new(self.free.len());
-        for (z, lw) in &nodes {
-            // A node below rounding of the sum also need not be one the solver can take.
-            let w = (lw - top).pexp() / total;
-            if w > f64::EPSILON {
-                let (gz, score) = self.scores(i, local, z)?;
-                self.weigh(i, local, z, gz, score, &mut sums, w)?;
-            }
-        }
-        Some((sums, ln))
-    }
-
-    /// Brings subject `i` to `draws` draws per chain, or to the rule of `nodes` nodes.
-    fn draw(&self, i: usize, s: &mut Subj<'_>, draws: usize, nodes: usize) -> Option<()> {
-        let Some(chains) = s.chain.as_mut() else {
-            let nodes = nodes.min(max_nodes(s.local.field.mode.len()));
-            while s.nodes < nodes {
-                let n = if s.nodes == 0 { FIRST_NODES } else { 2 * s.nodes - 1 };
-                let (sums, ln) = self.integrate(i, &s.local, n)?;
-                let before = std::mem::replace(&mut s.halves, [sums.clone(), sums]);
-                s.coarse = (s.nodes > 0).then(|| (before[0].clone(), s.ln_m[0]));
-                s.ln_m = [if s.weights.is_some() { ln } else { 0.0 }; 2];
-                s.nodes = n;
-            }
-            return Some(());
-        };
+    /// Brings subject `i` to `draws` draws per chain. Before each draw a chain takes
+    /// independence proposals from the effects' own distribution (the first kernel of SAEM in
+    /// saemix and Monolix), which cross between modes that a trajectory does not. As many as the
+    /// transition has leapfrog steps: values, so that they cost less than its gradients.
+    fn draw(&self, i: usize, s: &mut Subj<'_>, draws: usize) -> Option<()> {
         if let Some(weights) = s.weights.as_mut() {
             for (ln_m, w) in s.ln_m.iter_mut().zip(weights) {
                 *ln_m = self.weight_draws(i, &s.local, w, draws);
@@ -852,8 +844,22 @@ impl Problem<'_> {
         let reuse = data.len() <= 1
             && (data.iter())
                 .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
-        for (chain, sums) in chains.iter_mut().zip(&mut s.halves) {
+        let precision = &s.local.prior.precision;
+        let prior_root = precision.clone().cholesky()?.l();
+        let d = s.local.field.mode.len();
+        let proposals = Trajectory::unit_normal(d).steps;
+        // `−ln p(y | z)`, up to a constant.
+        let data_nll = |z: &[f64]| {
+            let z = DVector::from_column_slice(z);
+            self.nll(i, &z) - 0.5 * z.dot(&(precision * &z))
+        };
+        for (chain, sums) in s.chains.iter_mut().zip(&mut s.halves) {
             while sums.n < draws as f64 {
+                let propose = |rng: &mut StdRng| {
+                    let xi = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
+                    Some(prior_root.tr_solve_lower_triangular(&xi)?.as_slice().to_vec())
+                };
+                chain.independence(proposals, propose, data_nll);
                 let subject = &self.population.subjects[i];
                 let z = DVector::from_vec(levels::compact(self.model, subject, chain.draw()));
                 let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
@@ -870,7 +876,7 @@ impl Problem<'_> {
                     }
                     None => self.scores(i, &s.local, &z)?,
                 };
-                self.weigh(i, &s.local, &z, gz, score, sums, 1.0)?;
+                self.weigh(i, &s.local, &z, gz, score, sums)?;
             }
         }
         Some(())
@@ -943,7 +949,17 @@ fn setup<'a>(
         let template = if mixture.is_some() { cp } else { template };
         let pt = PackedPoint::new(template, x).ok_or("a parameter vector of another shape")?;
         let doubled = cp.sigma.values.iter().map(|s| 2.0 * s).collect();
-        problems.push(Problem { model, template, population, params: cp, pt, free: own, doubled });
+        let differenced = AtomicBool::new(false);
+        problems.push(Problem {
+            model,
+            template,
+            population,
+            params: cp,
+            pt,
+            free: own,
+            doubled,
+            differenced,
+        });
         places.push(to);
     }
     // The subjects' modes in each class.
@@ -956,6 +972,8 @@ fn setup<'a>(
     });
 
     let seed = sampling.saem_seed.unwrap_or(12345);
+    // The share of a subject's posterior that may be missed: the error asked of the result.
+    let target = (NUMERIC_SHARE / (2.0 * n_subjects as f64)).sqrt();
     #[allow(clippy::type_complexity)]
     let subjects: Vec<Option<(Vec<Mutex<Subj>>, Vec<f64>)>> = crate::par::map(n_subjects, |i| {
         let subject = &population.subjects[i];
@@ -976,16 +994,20 @@ fn setup<'a>(
                 Some((eval, m)) => (&eval.etas_by_class[c][i], m.kappas[c].get(i)),
                 None => (&eta_hats[i], kappas.get(i)),
             };
-            let mode = stacked_mode(model, subject, eta, kappa)?.into_owned();
-            let mode = DVector::from_vec(levels::compact(model, subject, mode));
-            let local = problem.local(i, mode)?;
-            let integrated = local.field.mode.len() <= GRID_DIMS
-                && !problem.jumps(i, local.field.mode.len()).contains(&true);
-            #[rustfmt::skip]
-            let chain = (!integrated).then(|| [0, 1].map(|h| Sampler::new(
-                model, population, i, problem.params, eta,
-                kappa.map_or(&[][..], Vec::as_slice), sampling, STREAM_TAG + h,
-            )));
+            let (local, eta, kappa, moved) = problem.start(i, eta, kappa, target)?;
+            let chains = [0, 1].map(|h| {
+                let kappa = kappa[h].as_slice();
+                Sampler::new(
+                    model,
+                    population,
+                    i,
+                    problem.params,
+                    &eta[h],
+                    kappa,
+                    sampling,
+                    STREAM_TAG + h as u64,
+                )
+            });
             let weights = mixture.map(|_| {
                 [0, 1].map(|h| Weights {
                     rng: StdRng::seed_from_u64(crate::rng::stream_seed(
@@ -997,13 +1019,12 @@ fn setup<'a>(
             });
             let q = problem.free.len();
             let mut state = Subj {
-                chain,
+                chains,
                 local,
                 halves: [Sums::new(q), Sums::new(q)],
                 ln_m: [0.0; 2],
-                nodes: 0,
-                coarse: None,
                 weights,
+                moved,
                 class: c,
                 pi: DVector::zeros(p),
                 d2pi: DMatrix::zeros(p, p),
@@ -1011,12 +1032,8 @@ fn setup<'a>(
             // A class's probability before any draw of its chains.
             if mixture.is_some() {
                 if let Some(w) = state.weights.as_mut() {
-                    if state.chain.is_some() {
-                        for (ln_m, w) in state.ln_m.iter_mut().zip(w) {
-                            *ln_m = problem.weight_draws(i, &state.local, w, first_draws(sampling));
-                        }
-                    } else {
-                        state.ln_m = [problem.nodes(i, &state.local, 2 * FIRST_NODES - 1).2; 2];
+                    for (ln_m, w) in state.ln_m.iter_mut().zip(w) {
+                        *ln_m = problem.weight_draws(i, &state.local, w, first_draws(sampling));
                     }
                 }
             }
@@ -1057,6 +1074,24 @@ fn setup<'a>(
     Ok(Setup { problems, places, subjects, lnp })
 }
 
+/// Per free coordinate, by how much the sampling error of its standard error exceeds
+/// `1/√(2N)`. The standard error of a variance grows with the variance, whose own estimate is
+/// uncertain by `√(2/N)`: twice.
+fn sampling_scale(template: &ModelParameters, free: &[usize]) -> Vec<f64> {
+    let mut scale = vec![1.0; template.theta.len()];
+    let omega = |dim: usize, diagonal: bool, scale: &mut Vec<f64>| {
+        for (i, j) in lower_tri_iter(dim, diagonal) {
+            scale.push(if i == j { 2.0 } else { 1.0 });
+        }
+    };
+    omega(template.omega.dim(), template.omega.diagonal, &mut scale);
+    scale.extend(std::iter::repeat_n(1.0, template.sigma.values.len()));
+    if let Some(iov) = &template.omega_iov {
+        omega(iov.dim(), iov.diagonal, &mut scale);
+    }
+    free.iter().map(|&a| scale.get(a).copied().unwrap_or(1.0)).collect()
+}
+
 /// Draws per chain of the first look: as many as its burn-in, so that the start weighs no
 /// more than the draws do. The error is unbiased at any number; it decides what follows.
 fn first_draws(sampling: &FitOptions) -> usize {
@@ -1095,9 +1130,10 @@ const NUMERIC_SHARE: f64 = 0.1;
 /// `halves` is the difference of each subject's part of `m` between its two independent
 /// halves, so `Σ (c'(m_i1 − m_i2)c)² / 4` is the variance of `c' m c` whatever the
 /// autocorrelation in a chain, and `c` column `a` of `C = m⁻¹` gives `δC_aa`. `bias` is the
-/// sum over subjects of what is known to be off. `None`: `m` is not positive definite.
+/// sum over subjects of what is known to be off. Both are in units of `scales`, the sampling
+/// error of each standard error. `None`: `m` is not positive definite.
 fn errors(
-    m: &DMatrix<f64>, halves: &[DMatrix<f64>], bias: &DMatrix<f64>,
+    m: &DMatrix<f64>, halves: &[DMatrix<f64>], bias: &DMatrix<f64>, scales: &[f64],
 ) -> Option<Vec<(f64, f64)>> {
     let cov = m.clone().cholesky()?.inverse();
     let errors: Vec<(f64, f64)> = (0..cov.ncols())
@@ -1105,7 +1141,7 @@ fn errors(
             let c = cov.column(a);
             let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
             // `δ√C_aa / √C_aa = δC_aa / 2 C_aa`.
-            let scale = 2.0 * cov[(a, a)];
+            let scale = 2.0 * cov[(a, a)] * scales[a];
             (var.sqrt() / scale, c.dot(&(bias * c)).abs() / scale)
         })
         .collect();
@@ -1160,8 +1196,8 @@ pub(crate) fn covariance_step(
 
     let target = (NUMERIC_SHARE / (2.0 * n_subjects as f64)).sqrt();
     let method = options.covariance_method;
-    let sampled = subjects.iter().flatten().any(|s| s.lock().is_ok_and(|s| s.chain.is_some()));
-    let (mut draws, mut nodes) = (first_draws(&sampling), 2 * FIRST_NODES - 1);
+    let own = sampling_scale(template, &free);
+    let mut draws = first_draws(&sampling);
     let (info, score, s, error_r, error_s) = loop {
         let done = crate::par::map(n_subjects, |i| {
             if crate::cancel::is_cancelled(&options.cancel) {
@@ -1178,13 +1214,13 @@ pub(crate) fn covariance_step(
                 let mut state = state.lock().ok()?;
                 let c = state.class;
                 let _class = guard(c);
-                problems[c].draw(i, &mut state, draws, nodes)?;
+                problems[c].draw(i, &mut state, draws)?;
                 for (&a, coord) in places[c].iter().zip(&state.local.coords) {
                     data[a] |= matches!(coord, Coord::Data { .. });
                 }
                 states.push(state);
             }
-            // The two halves, and the subject as the rule before the last had it.
+            // The two halves.
             let weights = |ln_m: &dyn Fn(&Subj) -> f64| match lnp[i].is_empty() {
                 true => vec![1.0; states.len()],
                 false => posterior(states.iter().map(|s| lnp[i][s.class] + ln_m(s))),
@@ -1198,22 +1234,7 @@ pub(crate) fn covariance_step(
                 m
             };
             let (g, info, diff) = estimates(&data, &[half(0), half(1)]);
-            let mut coarse = None;
-            if states.iter().any(|s| s.coarse.is_some()) {
-                let half = || {
-                    let mut m = zero();
-                    let ln_m = |s: &Subj| s.coarse.as_ref().map_or(s.ln_m[0], |c| c.1);
-                    for (state, w) in states.iter().zip(weights(&ln_m)) {
-                        let c = state.class;
-                        let sums = state.coarse.as_ref().map_or(&state.halves[0], |c| &c.0);
-                        m.add(sums, w, &places[c], &state.pi, &state.d2pi);
-                    }
-                    m
-                };
-                let (g, info, _) = estimates(&data, &[half(), half()]);
-                coarse = Some((g, info));
-            }
-            Some((g, info, diff, coarse))
+            Some((g, info, diff))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
             return Ok(CovStepOutcome::skipped());
@@ -1222,22 +1243,17 @@ pub(crate) fn covariance_step(
             return Err("no finite derivatives of the joint likelihood at some draw".into());
         };
         let zero = || DMatrix::<f64>::zeros(p, p);
-        let (mut info, mut s, mut grid, mut grid_s, mut noise_s) =
-            (zero(), zero(), zero(), zero(), zero());
+        let (mut info, mut s, mut noise_s) = (zero(), zero(), zero());
         let mut score = DVector::zeros(p);
         let (mut halves, mut halves_s) =
             (Vec::with_capacity(n_subjects), Vec::with_capacity(n_subjects));
-        for ([g0, g1], i, diff, coarse) in done {
+        for ([g0, g1], i, diff) in done {
             let g = (&g0 + &g1) * 0.5;
             s.ger(1.0, &g, &g, 1.0);
             halves_s.push(&g0 * g0.transpose() - &g1 * g1.transpose());
             // `E g g'` of a noisy `g` is too large by its variance.
             let d = &g0 - &g1;
             noise_s.ger(0.25, &d, &d, 1.0);
-            if let Some(([c, _], coarse)) = coarse {
-                grid += &i - coarse;
-                grid_s += &g * g.transpose() - &c * c.transpose();
-            }
             score += g;
             info += i;
             halves.push(diff);
@@ -1257,43 +1273,43 @@ pub(crate) fn covariance_step(
         }
         // The errors of the matrices the method reads; `S` also where `I` gives none.
         let error_r = (method != CovarianceMethod::CrossProduct)
-            .then(|| errors(&info, &halves, &grid))
+            .then(|| errors(&info, &halves, &zero(), &own))
             .flatten();
         let lost_r = method != CovarianceMethod::CrossProduct && error_r.is_none();
         let error_s = (method != CovarianceMethod::Hessian || lost_r)
-            .then(|| errors(&s, &halves_s, &(noise_s + grid_s)))
+            .then(|| errors(&s, &halves_s, &noise_s, &own))
             .flatten();
         let worst = |e: &Option<Vec<(f64, f64)>>| {
             e.iter().flatten().fold((0.0f64, 0.0f64), |(m, b), e| (m.max(e.0), b.max(e.1)))
         };
-        let (mc, rule) = {
+        let (mc, bias) = {
             let (r, s) = (worst(&error_r), worst(&error_s));
             (r.0.max(s.0), r.1.max(s.1))
         };
-        // With no draws an `I` that is not positive definite is the estimate's.
-        let missing = (lost_r && sampled)
-            || (method != CovarianceMethod::Hessian && error_s.is_none() && sampled)
-            || (error_r.is_none() && error_s.is_none());
+        // An `I` that no number of draws will make positive definite: negative along a
+        // direction beyond its noise, from the subjects' halves, at the 95 % level of the intervals.
+        let indefinite = lost_r && {
+            let eig = info.clone().symmetric_eigen();
+            let k = eig.eigenvalues.imin();
+            let v = eig.eigenvectors.column(k);
+            let noise: f64 = halves.iter().map(|d| v.dot(&(d * v)).powi(2)).sum::<f64>() / 4.0;
+            eig.eigenvalues[k] < -1.96 * noise.sqrt()
+        };
+        let missing =
+            (lost_r && !indefinite) || (method != CovarianceMethod::Hessian && error_s.is_none());
         if options.verbose {
             eprintln!(
-                "  [covariance] {draws} draws per chain, {nodes} nodes: error (draws, rule) \
-                 ({mc:.4}, {rule:.4}), target {target:.4}"
+                "  [covariance] {draws} draws per chain: error ({mc:.4}, {bias:.4}), \
+                 target {target:.4}"
             );
         }
-        // More of whichever errs more, while there is more to be had.
-        let more = sampled && draws < MAX_DRAWS / 2;
-        let finer = grid.iter().any(|&v| v != 0.0) && nodes < max_nodes(1);
-        if (!missing && mc + rule <= target) || !(more || finer) {
+        if (!missing && mc + bias <= target) || draws >= MAX_DRAWS / 2 {
             break (info, score, s, error_r, error_s);
         }
-        if more && (missing || mc >= rule || !finer) {
-            draws = (2 * draws).min(MAX_DRAWS / 2);
-        }
-        if finer && (missing || mc < rule || !more) {
-            nodes = 2 * nodes - 1;
-        }
+        draws = (2 * draws).min(MAX_DRAWS / 2);
     };
 
+    let differenced = problems.iter().any(|p| p.differenced.load(Ordering::Relaxed));
     let units = free_coordinate_units(template, x_hat, &free, &model.nn_weight_theta_ranges());
     let mut warnings = Vec::new();
     let names = free_coordinate_names(template, &free);
@@ -1303,6 +1319,26 @@ pub(crate) fn covariance_step(
             let state = state.lock().map_err(|_| format!("subject {i} was lost"))?;
             refused.extend(state.local.refused.iter().map(|&a| places[state.class][a]));
         }
+    }
+    let moved: Vec<&str> = (population.subjects.iter().zip(&subjects))
+        .filter(|(_, s)| s.iter().any(|s| s.lock().is_ok_and(|s| s.moved)))
+        .map(|(subject, _)| subject.id.as_str())
+        .collect();
+    if !moved.is_empty() {
+        warnings.push(format!(
+            "SAEM standard errors: the fit's sampler sat at a mode of the posterior of subject \
+             {} that holds less of it than another. The standard errors use the larger one; the \
+             estimates themselves may be affected.",
+            moved.join(", ")
+        ));
+    }
+    if differenced {
+        warnings.push(
+            "SAEM standard errors: there are no exact derivatives of the likelihood here \
+             (`gradient = fd`, or a model outside their scope), so they are taken by central \
+             differences."
+                .to_string(),
+        );
     }
     refused.sort_unstable();
     refused.dedup();
@@ -1342,22 +1378,23 @@ pub(crate) fn covariance_step(
             ..CovStepOutcome::skipped()
         })
     };
-    let spent = match sampled {
-        true => format!("{} draws per subject", 2 * draws),
-        false => format!("{nodes} quadrature nodes per effect"),
-    };
+    let spent = format!("{} draws per subject", 2 * draws);
     // Nothing is reported where the numerical error exceeds the sampling error itself.
     let sampling_error = 1.0 / (2.0 * n_subjects as f64).sqrt();
-    let worst = error.as_ref().map(|e| e.iter().copied().fold(0.0, f64::max));
-    if let Some(e) = worst.filter(|&e| e > sampling_error) {
+    // The coordinate furthest above its own, and how far.
+    let worst = error
+        .as_ref()
+        .and_then(|e| e.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)));
+    if let Some((a, e)) = worst.filter(|&(_, e)| e > sampling_error) {
         return none(
             warnings,
             format!(
                 "SAEM standard errors: after {spent}, the most this pass takes, their \
-                 numerical error is still {:.0}%, above the {:.0}% by which they are uncertain \
-                 from the data, so none are reported.",
-                100.0 * e,
-                100.0 * sampling_error
+                 numerical error is still {:.0}% for {}, above the {:.0}% by which it is \
+                 uncertain from the data, so none are reported.",
+                100.0 * e * own[a],
+                names[a],
+                100.0 * sampling_error * own[a]
             ),
         );
     }
@@ -1385,18 +1422,25 @@ pub(crate) fn covariance_step(
             }
         ));
     }
-    if let (Some(e), true, true) = (&error, cov.is_some(), sampled) {
-        let list: Vec<String> =
-            (names.iter().zip(e)).map(|(name, e)| format!("{name} {:.1}%", 100.0 * e)).collect();
-        let short = match worst.filter(|&e| e > target) {
-            Some(_) => format!(" The target of {:.1}% was not reached.", 100.0 * target),
+    if let (Some(e), true) = (&error, cov.is_some()) {
+        let list: Vec<String> = (names.iter().zip(e.iter().zip(&own)))
+            .map(|(name, (e, own))| format!("{name} {:.1}%", 100.0 * e * own))
+            .collect();
+        let short = match worst.filter(|&(_, e)| e > target) {
+            Some((a, _)) => format!(
+                " The target of {:.1}% for {} was not reached.",
+                100.0 * target * own[a],
+                names[a]
+            ),
             None => String::new(),
         };
         warnings.push(format!(
-            "SAEM standard errors: their Monte Carlo error is {}; a standard error from \
-             {n_subjects} subjects is itself uncertain by about {:.0}%.{short}",
+            "SAEM standard errors: their numerical error is {}; a standard error from \
+             {n_subjects} subjects is itself uncertain by about {:.0}%, that of a variance by \
+             about {:.0}%.{short}",
             list.join(", "),
-            100.0 * sampling_error
+            100.0 * sampling_error,
+            200.0 * sampling_error
         ));
     }
     if cov.is_none() {
@@ -1664,7 +1708,8 @@ mod tests {
         ] {
             let got = cov[(at, at)].sqrt() * scale;
             println!("MIXTURE coordinate {at}: {got} against {exact}");
-            assert!((got / exact - 1.0).abs() < 2e-3, "coordinate {at}: {got} against {exact}");
+            // Draws: the worst realised is 1.4 %.
+            assert!((got / exact - 1.0).abs() < 3e-2, "coordinate {at}: {got} against {exact}");
         }
     }
 
@@ -1808,7 +1853,8 @@ mod tests {
         let exact = [0.055139, 2.886217, 0.016607, 0.009496];
         for (k, (to, want)) in natural.into_iter().zip(exact).enumerate() {
             let got = to * cov[(k, k)].sqrt();
-            assert!((got / want - 1.0).abs() < 1e-3, "{k}: {got} against {want}");
+            // Draws: the worst realised is 0.5 %.
+            assert!((got / want - 1.0).abs() < 3e-2, "{k}: {got} against {want}");
         }
     }
 
@@ -1883,7 +1929,7 @@ mod tests {
         )
     }
 
-    /// Every standard error against the grid, to `1e-3` relative, from modes `off` the true
+    /// Every standard error against the grid, to `3e-2` relative (draws: worst realised 0.9 %), from modes `off` the true
     /// ones.
     fn matches_the_grid(source: &str, off: f64, gradient: GradientMethod) -> CovStepOutcome {
         let (mut model, pop) = one_effect(source);
@@ -1906,7 +1952,7 @@ mod tests {
         for (a, exact) in grid_se(&model, &pop).into_iter().enumerate() {
             let got = cov[(a, a)].sqrt();
             println!("GRID coordinate {a}: {got} against {exact}");
-            assert!((got / exact - 1.0).abs() < 1e-3, "coordinate {a}: {got} against {exact}");
+            assert!((got / exact - 1.0).abs() < 3e-2, "coordinate {a}: {got} against {exact}");
         }
         out
     }

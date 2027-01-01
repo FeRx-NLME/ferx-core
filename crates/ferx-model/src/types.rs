@@ -8880,6 +8880,16 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // salvage one above: the matrix is complete and nothing was floored. Its own token,
         // ahead of the prose arms, because the message says "covariance step" and "FOCEI".
         (WarningSeverity::Info, WarningCode::CovarianceStep)
+    } else if lower.contains("saem standard errors: their numerical error is")
+        && !lower.contains("was not reached")
+    {
+        // The error of each standard error against the accuracy asked: nothing is wrong.
+        (WarningSeverity::Info, WarningCode::CovarianceStep)
+    } else if lower.contains("saem standard errors: their numerical error is")
+        && !lower.contains("was not reached")
+    {
+        // The error of each standard error against the accuracy asked: nothing is wrong.
+        (WarningSeverity::Info, WarningCode::CovarianceStep)
     } else if lower.contains("w_cov_quadrature_declined") {
         // #1781: the same fit where the quadrature could not be used (mixture, IOV, grid), so
         // the standard errors are the FOCEI objective's curvature at a point that objective

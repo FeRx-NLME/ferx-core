@@ -1869,27 +1869,40 @@ derivatives of the predictions are needed wherever possible:
   ferx's own);
 - a `[mixture]` model has the class as one more latent variable: the same expectations, per
   class, weighted by the subject's posterior probability of the class;
-- a subject with at most two random effects is integrated by Gauss-Hermite quadrature around
-  its mode. Larger subjects, and any whose likelihood can jump, are sampled by two independent
-  chains of the `hmc` kernel.
+- every subject's effects are sampled at the estimates by two independent chains of the
+  `hmc` kernel (also after an `rw` fit). Each draw is preceded by proposals from the effects'
+  own distribution, as many as the trajectory has leapfrog steps, which cross between modes of
+  a posterior that a trajectory does not leave.
+
+#### A posterior with more than one mode
+
+Before sampling, each subject's posterior is searched once from the centre of the effects'
+distribution. If that finds a mode other than the one the fit's sampler sits at, the chains
+start at the one holding more of the posterior, or, where both hold more than the error asked
+for, one at each, so that slow crossing shows in the reported error. A warning names subjects
+whose fit sat at the smaller mode: their estimates may be affected too.
+
+Not seen: with many random effects and two modes, a mode that neither the search nor a
+proposal from the effects' distribution reaches.
 
 #### How accurate, and when it stops
 
-A standard error from $N$ subjects has itself a sampling variance of about $1/2N$, relative to
-its square. The computation adds its own error until that is at most a tenth of it,
-$\tau \le \sqrt{1/(20N)}$: the total is then 5 % wider, and a 95 % interval covers $0.022/N$
-less often.
+A standard error from $N$ subjects has itself a sampling error, relative to its value, of about
+$1/\sqrt{2N}$, and that of a variance, which grows with the variance, of about $\sqrt{2/N}$.
+The computation adds its own error until its square is at most a tenth of the sampling error's
+square: the total is then 5 % wider.
 
 - **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
   autocorrelation in a chain. Each chain starts with as many draws as its burn-in
   (`saem_conddist_burnin`) and doubles, up to 4000 draws per subject.
-- **Quadrature.** 3, 5, 9, 17, … nodes per effect, until the rule before the last changes the
-  standard errors by less than the target.
-- **Report.** With draws, a warning lists the Monte Carlo error of every standard error. A
-  typical value whose closed form does not verify is named in a warning too.
+- **A likelihood that does not curve down.** Where $I$ is negative along some direction by
+  more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
+  drawing stops there.
+- **Report.** A warning lists the numerical error of every standard error. A typical value
+  whose closed form does not verify is named in a warning too.
 
 At 4000 draws the standard errors are still reported, with a note, if their numerical error
-is below their sampling error $1/\sqrt{2N}$; above it none are, which happens on models whose
+of each is below its sampling error; above it none are, which happens on models whose
 likelihood has very flat directions. 4000 is a bound on cost only.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
@@ -1912,7 +1925,7 @@ FOCEI's. The lower coverage of the variances is that of a symmetric interval on 
 of subjects.
 
 A lag time, or a condition on a random effect, can make the likelihood jump. The field $v$ is
-zero along such an effect, which is then never integrated by quadrature; on a bolus with a lag
+zero along such an effect; on a bolus with a lag
 time the standard errors agree with the exact ones to 2.5 %. A theta that moves a lag time or a
 switch needs a mu-referenced random effect (`ALAG = TVLAG * exp(ETA_LAG)`); without one no
 standard errors are reported.

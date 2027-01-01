@@ -40,8 +40,10 @@ use crate::stats::likelihood::{individual_nll, individual_nll_iov, obs_nll_subje
 use crate::types::EtaDistribution;
 use crate::types::*;
 use ferx_model::internal::CompiledModelInternal;
+use ferx_model::math::PortableMath as _;
 use nalgebra::DVector;
 use rand::rngs::StdRng;
+use rand::RngExt as _;
 use rand::SeedableRng;
 
 /// Purpose tag of the conditional-distribution pass so its RNG streams are reproducible
@@ -287,6 +289,41 @@ impl<'a> Sampler<'a> {
         } else {
             individual_nll(model, subject, theta, &w.eta, omega, sigma)
         };
+    }
+
+    /// `k` independence Metropolis steps from the effects' own distribution, which `propose`
+    /// draws on the chain's axes: a point is taken with the probability of its likelihood over
+    /// the current one's, `nll` being `−ln p(y | z)` up to a constant.
+    pub(crate) fn independence(
+        &mut self, k: usize, mut propose: impl FnMut(&mut StdRng) -> Option<Vec<f64>>,
+        nll: impl Fn(&[f64]) -> f64,
+    ) {
+        let (model, subject) = (self.model, self.subject);
+        let from = match &self.kernel {
+            Kernel::Hmc(chain, _) => chain.z.clone(),
+            Kernel::Walk(w) => levels::chain_z(model, subject, &w.eta, &w.kappas),
+        };
+        let mut current = nll(&from);
+        let mut taken = None;
+        for _ in 0..k {
+            let Some(z) = propose(&mut self.rng) else { return };
+            let value = nll(&z);
+            // A NaN is no `<`, so it rejects.
+            if self.rng.random::<f64>().pln() < current - value {
+                (current, taken) = (value, Some(z));
+            }
+        }
+        let Some(z) = taken else { return };
+        match &mut self.kernel {
+            Kernel::Hmc(chain, _) => (chain.z, chain.at) = (z, None),
+            Kernel::Walk(_) => {
+                let z = levels::stacked(model, subject, &z);
+                let (eta, kappas) = z.split_at(model.n_eta);
+                let cells = kappas.chunks(model.n_kappa.max(1)).map(<[f64]>::to_vec).collect();
+                self.warm = (eta.to_vec(), cells);
+                self.start_walk();
+            }
+        }
     }
 
     /// The next draw, the occasion effects stacked behind the η.
