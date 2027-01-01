@@ -174,8 +174,7 @@ impl Balanced {
     /// `jumps` flags the jumping coordinates of the draw.
     pub(super) fn new(at: &Posterior, jumps: &[bool], target: &Target) -> Option<Self> {
         let n = at.mode.len();
-        let l_inv = at.l.solve_lower_triangular(&DMatrix::identity(n, n))?;
-        let h = l_inv.tr_mul(&l_inv);
+        let h = at.h.clone();
         let mut star = h.clone();
         let mut centre = DVector::from_column_slice(&at.mode);
         let mut axes = Vec::new();
@@ -272,6 +271,6 @@ impl Balanced {
         let zn = &w * &self.m * c;
         let cross = (&zn + &self.centre * step.transpose()) * 0.5;
         let outer = &self.m * c - &cross - cross.transpose();
-        Correction { mean: -step, outer, sigma: score.sigma, virial }
+        Correction { mean: -step, outer, sigma: score.sigma, virial, to_c: 1.0 }
     }
 }

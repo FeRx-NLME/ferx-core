@@ -147,7 +147,7 @@ differ by less than the run-to-run spread.
 - **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
 - **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a rejected trajectory whose acceptance was below 1/6 is tried again with a fifth of the step and five times the steps, each halved further, to a sixteenth at most, until the energy stays within ln 6 along the way.
 - **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
-- **Statistics.** In the averaging phase each draw is corrected with its gradient, whose mean is known: the averages of η and Ω, and the score that σ takes its step on, keep their expectation and vary less ([derivation](saem-hmc.qmd#saem-hmc-statistics)). Where the likelihood jumps in a random effect (an `if` on one, a lag), the draw is averaged over four points across the jump instead.
+- **Statistics.** Each draw is corrected with its gradient, whose mean is known: the averages of η and Ω, and the score that σ takes its step on, keep their expectation and vary less ([derivation](saem-hmc.qmd#saem-hmc-statistics)). Where the likelihood jumps in a random effect (an `if` on one, a lag), the draw is averaged over four points across the jump instead.
 - **θ without a random effect.** The M-step moves it together with every η along its mode response $d\hat\eta_i/d\theta$: EM on the same likelihood, with the same solutions, and much faster where the random effects can absorb the change. This holds under every residual model. `mstep_damping` caps the step, and `mstep_solver = score_sa` moves only σ and the θ the step has no curvature for.
 
 Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc.qmd).
@@ -198,7 +198,7 @@ The defaults are 150 + 250 iterations. Median gap in −2 log L to the best fit 
 
 - **For a final fit, lengthen `n_convergence` first.** 150 + 1000 is better on all four models, for 2.1 to 2.6 times the work.
 - **With sparse data, lengthen `n_exploration` as well.**
-- **With few subjects and many random effects, do not.** On the 11-state model small variances shrank towards zero in fits with a long exploration phase. The likely reason is that its step is 1, so nothing is averaged there; that is inferred from the phase in which it happens, not proven.
+- **With few subjects and many random effects, do not under the random walk.** On the 11-state model small variances shrank towards zero in fits with a long exploration phase: with a constant step the noise of ω² acts as a penalty on its logarithm. Under `hmc` the corrected draws take most of that away: after 900 + 250 iterations fits of that model end 0.18 above the best on average, 4.3 before the correction (10 seeds).
 - **`saem_step_exponent = 1`** (equal weights) came closer to the best on three simple covariate models at 2000 + 1000 iterations (mean gap 0.001 to 0.009 against 0.004 to 0.031, 8 seeds), but was worse than the default 0.6 on three of the four models above at 1000 + 1000.
 
 #### HMC (Hamiltonian Monte Carlo, `n_leapfrog > 0`)
@@ -375,7 +375,7 @@ $$
 S_2 \leftarrow (1 - \gamma_k^\Omega) \cdot S_2 + \gamma_k^\Omega \cdot \frac{1}{N} \sum_{i=1}^{N} \eta_i \eta_i^T
 $$
 
-**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only; in the convergence phase it is lifted and Ω uses the full decaying $\gamma_k = (k-K_1)^{-\alpha}$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
+**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. Under `saem_kernel = hmc` the cap is 0.1 divided by the square root of the share of the noise that the corrected draws leave, at most 1, and the convergence phase goes on from it ([derivation](saem-hmc.qmd#saem-hmc-exploration)). With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only. Except where `hmc` goes on from it, it is lifted in the convergence phase and Ω uses the full decaying $\gamma_k = (k-K_1)^{-\alpha}$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
 
 **Damped σ step.** The residual σ that rides the numerical M-step gets its own capped step, $\gamma_k^\sigma = \min(\gamma_k,\,0.2,\,\gamma_k^\theta)$, applied to $\sigma^2$ rather than to $\log\sigma$ (issue #1445). Until then it was the one SAEM statistic with no stochastic approximation at all — assigned outright in both phases — so the reported σ was a single draw of the M-step maximiser rather than its average. The cap is on in **both** phases, which is what distinguishes it from the Ω step: Ω accepts the $\gamma=1$ assignment at the first convergence iteration because $(1/N)\sum_i \eta_i\eta_i^T$ over $N$ subjects is a well-determined statistic, while the σ maximiser of a *minority* variance component is not. The additive half of a `combined(PROP, ADD)` model on sparse data is exactly that: its single-draw conditional maximiser is boundary-heavy, so an assigned σ reports whichever value the last iteration happened to draw. Once $(k-K_1)^{-\alpha} \le 0.2$ the cap no longer binds and the full decaying $\gamma_k$ takes over, which is what lets the SA estimate settle: from $k-K_1 = 15$ at the default $\alpha = 0.6$, from $k-K_1 = 5$ at $\alpha = 1$. Averaging on the variance scale is deliberate — it is the scale the [scalar residual sufficient statistic](#scalar-residual-error-update) already averages on, and a geometric mean of a sequence with mass near zero collapses where the arithmetic mean of $\sigma^2$ does not (measured: $\log\sigma$ averaging leaves the #1445 fixture's $\sigma_{\text{add}}$ at 0.47 against a truth of 1.8, where the $\sigma^2$ average reaches 1.4). The third term is one-sided: σ never steps *faster* than θ, but the two are not always equal. They are equal during **exploration** whenever `mstep_damping` is at or below 0.2 (the `iiv_on_ruv` default of 0.03 is), and in the convergence phase once $(k-K_1)^{-\alpha} \le 0.2$. They differ over the hand-off iterations before that — $k-K_1 \in \{1,\dots,14\}$ at the default $\alpha = 0.6$, where θ takes 1, 0.66, 0.52, …, 0.205 while σ takes 0.2 ($\{1,2,3,4\}$ at $\alpha = 1$) — and during exploration for any `mstep_damping` above 0.2, where σ is the slower of the two. So no configuration, `iiv_on_ruv` included, is bit-identical to before; what is preserved is that σ is never given a larger step than the θ it shares a maximiser with.
 
@@ -513,6 +513,61 @@ The excluded form is still mu-referenced (it still centres the inner/E-step sear
 The packing rule cuts both ways, and a mismatch is reported rather than silently routed: a lognormal theta declared with a *negative* lower bound is packed on the identity scale, and a logit-scale theta declared with a *non-negative* lower bound (`theta LOGIT_F(0.5, 0.0, 5.0)`) is packed on the log scale. Neither packed value is the mu, so the closed form does not apply; SAEM and IMP/IMPMAP estimate such a theta through the numerical M-step and emit an advisory naming it, with the bound to change. Under `mu_referencing = false` **SAEM** runs no closed-form shift at all and suppresses the advisory; single-population IMP/IMPMAP is different — its shift is EM-mandatory, so it runs (and advises) independently of that option, as [the IMP/IMPMAP page](impmap.qmd) describes.
 
 A theta that anchors **more than one** eta (`F1 = inv_logit(LOGIT_F + ETA_F1)` *and* `F2 = inv_logit(LOGIT_F + ETA_F2)`, or the lognormal `CL = TVP*exp(ETA_CL)` / `V = TVP*exp(ETA_V)`) is also routed to the numerical M-step with an advisory: the closed form shifts a packed theta by one eta mean and pins it, and no single such shift is the joint maximiser. Give each eta its own typical value to get the closed-form update.
+
+#### Where the data read θ or η beside the parameter {#saem-mstep-through-phi}
+
+The closed-form step holds $\phi = g(\theta) + \eta$ and moves $\theta$. That is the
+likelihood's score only if the data read $\theta$ and $\eta$ through $\phi$ alone, under every
+link. So in everything the data are computed from, each must enter the anchoring term once and
+nothing else. These lines give up the mu-reference of `V = TVV * exp(ETA_V)`:
+
+- a block outside `[individual_parameters]` reading either (`obs_scale = exp(ETA_V)`,
+  `obs_scale = TVV`, an error or event model);
+- a second use in the block (`V = V * exp(0.5 * ETA_V)`, `V = V + 0.1 * TVV`, a second parameter
+  `Q = THQ * exp(0.5 * ETA_V)` that the model reads, or the same within the line);
+- a condition on it (`if (ETA_V > 0)`);
+- a multi-θ typical value that reads the θ and takes no covariate group step: one a later line
+  overwrites or a branch changes, or one the run declines (negligible variance, a clash with
+  another anchor, a mixture).
+
+These keep it: a use through the parameter itself (`obs_scale = V`, `KE = CL / V`,
+`if (SEX == 1) { V = V * 1.2 }`), the same term written out again
+(`scale = TVLAMBDA * exp(ETA_LAMBDA)` in `[event_model]`), and a line the data do not read
+(`ET2 = ETA_V` for an output column). Such a θ takes the numerical M-step under SAEM, IMP and
+IMPMAP. Bayes draws it by the random walk with its shift move; its conjugate step still draws
+the other typical values.
+
+Under SAEM such a θ has no sufficient statistic. The maximiser of one draw, or an average of
+those maximisers, has its fixed point where $\mathrm{E}[\hat\theta(z)] = \theta$, which is not the
+likelihood's maximum: it is off by a term of order $1/N$ *divided by the share of the
+information the data keep* after the random effects. So in the averaging phase the θ is stepped
+on its score instead:
+
+$$
+\theta_k = \theta_{k-1} + \gamma_k J_{k-1}^{-1} \sum_i s_i(z_k), \qquad
+J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i s_i s_i^\top - J_{k-1}\Big).
+$$
+
+$s_i$ is the gradient of subject $i$'s data log-likelihood at its draw, and $\alpha$ the run's
+step exponent. By Fisher's identity $\mathrm{E}[\sum_i s_i \mid y] = 0$ is the likelihood's score
+equation, and it is the fixed point for any positive definite $J$ that does not depend on the draw
+it scales, hence $J_{k-1}$. The exploration keeps the maximiser of the draw: far from the optimum
+the outer products overstate the curvature and the step hardly moves. This applies to SAEM with
+the default `mstep_solver`; `score_sa` already steps every θ on its score, IMP and IMPMAP keep
+their weighted maximiser, and a θ that moves a jump (a condition, `mod`, `floor`, a dose time)
+keeps the numerical M-step, since the score at a draw misses what crosses the jump.
+
+The step forgets the exploration slowly where the data say little about the θ beyond the random
+effects: after $K$ averaging iterations about $\prod_k (1 - \gamma_k f)$ of the starting error
+is left, with $f$ the observed share of the information. At $f = 5\%$ that is about a third after
+the default 250 iterations; raise `n_convergence` to shrink it.
+
+Two such θ can have strongly correlated scores, a clearance and a volume read from late samples
+for instance (−0.8 to −0.99 on test models), which makes $J$ close to singular. On those models
+the fits ended closer to the maximum on average than with the maximiser of a draw, but spread
+more between seeds, single seeds could end far off, and a far start was forgotten slowly. There
+is no line search, since a test on the present draw would make the gain depend on it. Compare
+several seeds, or raise `n_convergence`, for such a model.
 
 #### Additive mu-references {#saem-mstep-additive}
 
