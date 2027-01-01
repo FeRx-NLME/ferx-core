@@ -36,19 +36,18 @@ fn nonmem_ofv(run: &str) -> f64 {
 /// ferx's FOCEI and Laplace objectives against NONMEM's filter, and against the
 /// covariance-only filter ferx ran before #1285 (`sde_kalman_nomean.ctl`, no mean update).
 ///
-/// Measured (macOS arm64): FOCEI ferx 66.3650610652 vs NONMEM 66.3656885371 (gap −6.3e-4);
-/// Laplace 66.3749753757 vs 66.3750552044 (−8.0e-5); covariance-only 70.0684550591, 3.69 above
-/// the Laplace value. The Laplace gap is the filter's Crank–Nicolson Riccati step
-/// (`RICCATI_DT_MAX = 0.5`): at 0.02 it is −3.2e-7. The FOCEI gap does not move with the step
-/// (−5.5e-4 at 0.02). It is FOCEI's `H̃`, which holds the filter's `p_obs` η-independent where
-/// NONMEM's FOCE INTER differentiates the whole `W`. Bounds: 2e-3 FOCEI, 4e-4 Laplace;
-/// the control is 3.69 away.
+/// Measured (Linux): FOCEI ferx 66.3651416510 vs NONMEM 66.3656885371 (gap −5.5e-4); Laplace
+/// 66.3750550130 vs 66.3750552044 (−1.9e-7); covariance-only 70.0684550591, 3.69 above the
+/// Laplace value. The FOCEI gap is FOCEI's `H̃`, which holds the filter's `p_obs` η-independent
+/// where NONMEM's FOCE INTER differentiates the whole `W`. Bounds: 2e-3 FOCEI, 4e-6 Laplace.
+/// Dies under: a covariance propagated at steps of its own instead of the solver's tolerance
+/// (half-hour Crank–Nicolson steps put the Laplace value 8.0e-5 off).
 #[test]
 fn sde_objective_matches_nonmem_state_space_filter() {
     let laplace = ofv(EstimationMethod::Laplace);
     for (got, run, bound) in [
         (ofv(EstimationMethod::FoceI), "sde_kalman_focei", 2e-3),
-        (laplace, "sde_kalman_laplace", 4e-4),
+        (laplace, "sde_kalman_laplace", 4e-6),
     ] {
         let want = nonmem_ofv(run);
         eprintln!("{run}: ferx {got:.10} NONMEM {want:.10} gap {:.3e}", got - want);
