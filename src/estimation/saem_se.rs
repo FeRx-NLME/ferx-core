@@ -25,7 +25,7 @@ use crate::estimation::covariance::{
     CoordUnits, CovStepOutcome,
 };
 use crate::estimation::parameterization::{
-    lower_tri_iter, pack_with_bounds, theta_packs_log, unpack_params, PackedStart,
+    lower_tri_iter, pack_with_bounds, packed_segments, theta_packs_log, unpack_params, PackedStart,
 };
 use crate::estimation::saem_conddist::Sampler;
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
@@ -36,12 +36,6 @@ use nalgebra::{DMatrix, DVector};
 use std::ops::AddAssign;
 use std::sync::Mutex;
 
-pub(crate) static T: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
-fn tick(k: usize, t: std::time::Instant) {
-    T[k].fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Purpose tag of this pass's random number streams.
 const STREAM_TAG: u64 = 555_000_000;
 
@@ -51,8 +45,9 @@ const FIRST_DRAWS: usize = 250;
 
 /// What a free coordinate is to the prior of `z`.
 enum Coord {
-    /// A mu-referenced theta: `∂φ/∂x` per effect.
-    Mu(DVector<f64>),
+    /// A theta of a typical value: `t = −∂μ/∂x` per effect, and whether `∂²μ/∂x² = ∂μ/∂x`
+    /// (an exponent packed as its logarithm) rather than zero.
+    Mu(DVector<f64>, bool),
     /// An entry of Ω's Cholesky factor `L`: `A = L⁻¹ ∂L/∂x`, and whether it is a diagonal one
     /// (packed as its logarithm, so that `∂²L/∂x² = ∂L/∂x`).
     Omega(DMatrix<f64>, bool),
@@ -71,7 +66,7 @@ impl Prior {
     /// `∂U/∂x_a` at the effects `eta`, for a coordinate of the prior.
     fn score(&self, c: &Coord, eta: &DVector<f64>) -> Option<f64> {
         match c {
-            Coord::Mu(t) => Some(t.dot(&(&self.precision * eta))),
+            Coord::Mu(t, _) => Some(t.dot(&(&self.precision * eta))),
             Coord::Omega(a, _) => {
                 let u = &self.li * eta;
                 Some(a.trace() - u.dot(&(a * &u)))
@@ -83,7 +78,7 @@ impl Prior {
     /// `∂²U/∂z∂x_a`, for a coordinate of the prior.
     fn cross(&self, c: &Coord, eta: &DVector<f64>) -> Option<DVector<f64>> {
         match c {
-            Coord::Mu(t) => Some(&self.precision * t),
+            Coord::Mu(t, _) => Some(&self.precision * t),
             Coord::Omega(a, _) => Some(-self.li.tr_mul(&((a + a.transpose()) * (&self.li * eta)))),
             Coord::Data { .. } => None,
         }
@@ -95,6 +90,7 @@ impl Prior {
 struct Second {
     t: DMatrix<f64>,
     mu: DMatrix<f64>,
+    curved: Vec<usize>,
     omega: Vec<(usize, usize, DMatrix<f64>, f64)>,
 }
 
@@ -103,9 +99,15 @@ impl Second {
         let (d, p) = (prior.li.nrows(), coords.len());
         let mut t = DMatrix::zeros(d, p);
         let mut omega = Vec::new();
+        let mut curved = Vec::new();
         for (a, coord) in coords.iter().enumerate() {
             match coord {
-                Coord::Mu(ta) => t.set_column(a, ta),
+                Coord::Mu(ta, bend) => {
+                    t.set_column(a, ta);
+                    if *bend {
+                        curved.push(a);
+                    }
+                }
                 Coord::Omega(c, _) => {
                     for (b, other) in coords.iter().enumerate() {
                         let Coord::Omega(m, diag) = other else { continue };
@@ -125,7 +127,7 @@ impl Second {
             }
         }
         let mu = t.transpose() * &prior.precision * &t;
-        Second { t, mu, omega }
+        Second { t, mu, curved, omega }
     }
 
     /// `U_ab` for `b` of the prior, from the draw's cross derivatives `w` (one column each).
@@ -133,6 +135,10 @@ impl Second {
         let a = self.t.tr_mul(w);
         let mut u = &a + a.transpose() - &self.mu;
         let z = &prior.li * eta;
+        // `−(∂²μ/∂x²)'Ω⁻¹η`, which is the score again.
+        for &k in &self.curved {
+            u[(k, k)] += self.t.column(k).dot(&(&prior.precision * eta));
+        }
         for (i, j, quad, k) in &self.omega {
             u[(*i, *j)] += z.dot(&(quad * &z)) + k;
         }
@@ -179,17 +185,66 @@ impl Sums {
         Sums { n: 0.0, s: DVector::zeros(p), ss: DMatrix::zeros(p, p), q: DMatrix::zeros(p, p) }
     }
 
-    /// One draw: the scores `s`, `∇_z U`, the field there, and `q`.
-    fn add(
-        &mut self, s: &DVector<f64>, gz: &DVector<f64>, field: &Field, v: &DMatrix<f64>,
-        q: &DMatrix<f64>,
-    ) {
-        let tilde =
-            s + v.tr_mul(gz) - DVector::from_iterator(s.len(), field.b.iter().map(|b| b.trace()));
+    /// One draw and its `q`.
+    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>) {
+        let tilde = draw.tilde(field);
         self.n += 1.0;
-        self.ss.ger(1.0, &tilde, s, 1.0);
+        self.ss.ger(1.0, &tilde, &draw.score, 1.0);
         self.s += tilde;
         self.q += q;
+    }
+}
+
+/// A draw: the field, the scores and `∇_z U` there.
+struct Draw {
+    v: DMatrix<f64>,
+    score: DVector<f64>,
+    gz: DVector<f64>,
+}
+
+impl Draw {
+    /// `S~ = S + g·v − tr B`.
+    fn tilde(&self, field: &Field) -> DVector<f64> {
+        let trace = DVector::from_iterator(self.score.len(), field.b.iter().map(|b| b.trace()));
+        &self.score + self.v.tr_mul(&self.gz) - trace
+    }
+}
+
+/// What a subject's draws are weighed with, fixed before them.
+struct Local {
+    coords: Vec<Coord>,
+    prior: Prior,
+    second: Second,
+    field: Field,
+    /// The free coordinates, then the subject's random effects.
+    dirs: Vec<(Option<usize>, Vec<f64>)>,
+}
+
+impl Local {
+    /// The coordinates that reach the data.
+    fn data(&self) -> Vec<usize> {
+        let data = |a: &usize| matches!(self.coords[*a], Coord::Data { .. });
+        (0..self.coords.len()).filter(data).collect()
+    }
+
+    /// `q_aa` of a lone residual scale `a`, without a second derivative; `false` for any
+    /// other coordinate.
+    fn lone(&self, a: usize, draw: &Draw, q: &mut DMatrix<f64>) -> bool {
+        let Coord::Data { scales: Some(n), .. } = self.coords[a] else { return false };
+        let shift = draw.tilde(&self.field)[a] - draw.score[a];
+        q[(a, a)] = 2.0 * (n - draw.score[a]) + shift * draw.score[a];
+        true
+    }
+
+    /// `U_ab + v_a·U_zb` for every `b` of the prior; the other columns are zero.
+    fn prior_pairs(&self, z: &DVector<f64>, v: &DMatrix<f64>) -> DMatrix<f64> {
+        let mut cross = DMatrix::zeros(z.len(), self.coords.len());
+        for (a, coord) in self.coords.iter().enumerate() {
+            if let Some(w) = self.prior.cross(coord, z) {
+                cross.set_column(a, &w);
+            }
+        }
+        self.second.at(&self.prior, z, &cross) + v.tr_mul(&cross)
     }
 }
 
@@ -215,190 +270,269 @@ fn estimates(data: &[bool], h: &[Sums; 2]) -> (DVector<f64>, DMatrix<f64>, DMatr
 
 struct Subj<'a> {
     chain: Sampler<'a>,
-    coords: Vec<Coord>,
-    prior: Prior,
-    second: Second,
-    field: Field,
-    zs: Vec<f64>,
+    local: Local,
     halves: [Sums; 2],
 }
 
 struct Problem<'a> {
     model: &'a CompiledModel,
+    template: &'a ModelParameters,
     population: &'a Population,
+    params: ModelParameters,
     pt: PackedPoint<'a>,
-    /// The free coordinates, then the random effects.
-    dirs: Vec<(Option<usize>, Vec<f64>)>,
-    coords: Vec<Coord>,
-    prior: Prior,
+    free: Vec<usize>,
     /// `2σ`.
     doubled: Vec<f64>,
 }
 
 impl Problem<'_> {
-    /// The derivatives of `U` along the free coordinates and then the effects.
-    fn joint(
-        &self, i: usize, z: &DVector<f64>, second: bool,
-    ) -> Option<(Vec<f64>, Option<DMatrix<f64>>)> {
-        let subject = &self.population.subjects[i];
-        subject_joint_derivatives(self.model, subject, &self.pt, z.as_slice(), &self.dirs, second)
+    /// A subject's prior at `d` effects, `[η, κ_1, …, κ_K]`, and what each free coordinate is
+    /// to it.
+    fn local_prior(&self, d: usize) -> Option<(Vec<Coord>, Vec<(usize, Vec<usize>)>, Prior)> {
+        let (model, params, template) = (self.model, &self.params, self.template);
+        let (n_eta, n_kappa) = (model.n_eta, model.n_kappa);
+        let seg = packed_segments(template);
+        // Ω's blocks: where each repeats along the diagonal.
+        let iov = params.omega_iov.as_ref();
+        let occasions: Vec<usize> =
+            (0..(d - n_eta) / n_kappa.max(1)).map(|k| n_eta + k * n_kappa).collect();
+        let mut l = DMatrix::zeros(d, d);
+        l.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.chol);
+        for &at in &occasions {
+            l.view_mut((at, at), (n_kappa, n_kappa)).copy_from(&iov?.chol);
+        }
+        let li = l.solve_lower_triangular(&DMatrix::identity(d, d))?;
+        let precision = li.tr_mul(&li);
+        let entry = |a: usize| {
+            let find = |start: usize, n: usize, diagonal: bool, at: &[usize]| {
+                let (r, c) = lower_tri_iter(n, diagonal).nth(a.checked_sub(start)?)?;
+                let mut e = DMatrix::zeros(d, d);
+                for &k in at {
+                    e[(k + r, k + c)] = if r == c { l[(k + r, k + c)] } else { 1.0 };
+                }
+                Some(Coord::Omega(&li * e, r == c))
+            };
+            let iov_start = seg.theta + seg.omega + seg.sigma;
+            find(seg.theta, n_eta, params.omega.diagonal, &[0])
+                .filter(|_| a < seg.theta + seg.omega)
+                .or_else(|| {
+                    find(iov_start, n_kappa, iov?.diagonal, &occasions)
+                        .filter(|_| a >= iov_start && a < iov_start + seg.iov)
+                })
+        };
+        let mut typical = Vec::new();
+        let coords = (self.free.iter().enumerate())
+            .map(|(k, &a)| {
+                if let Some(omega) = entry(a) {
+                    return omega;
+                }
+                if a >= seg.theta {
+                    let sigma = a < seg.theta + seg.omega + seg.sigma && a >= seg.theta + seg.omega;
+                    return Coord::Data { sigma, scales: None };
+                }
+                // The effects whose typical value reads this theta.
+                let name = &model.theta_names[a];
+                let reads = |eta: &String| {
+                    model.mu_refs.get(eta).is_some_and(|mu| &mu.theta_name == name)
+                        || (model.covariate_mu_refs.iter())
+                            .any(|c| &c.eta_name == eta && c.theta_names.contains(name))
+                };
+                let etas: Vec<usize> = (0..n_eta).filter(|&j| reads(&model.eta_names[j])).collect();
+                if !etas.is_empty() {
+                    typical.push((k, etas));
+                }
+                Coord::Data { sigma: false, scales: None }
+            })
+            .collect();
+        Some((coords, typical, Prior { li, precision }))
     }
 
     /// A subject's coordinates and field at its mode. A coordinate keeps its closed form only
     /// where `U_a` agrees with it at the mode and beside it: the data do not read it then.
-    fn at_mode(&self, i: usize, mode: DVector<f64>) -> Option<(Vec<Coord>, Field)> {
+    fn local(&self, i: usize, mode: DVector<f64>) -> Option<Local> {
         let d = mode.len();
-        let p = self.dirs.len() - d;
+        let p = self.free.len();
         let subject = &self.population.subjects[i];
-        let (g, h) = self.joint(i, &mode, true)?;
+        let (closed, typical, prior) = self.local_prior(d)?;
+        let unit = |k: usize| (None, (0..d).map(|j| f64::from(j == k)).collect());
+        let dirs: Vec<(Option<usize>, Vec<f64>)> =
+            self.free.iter().map(|&a| (Some(a), vec![0.0; d])).chain((0..d).map(unit)).collect();
+        let joint = |z: &DVector<f64>, second| {
+            subject_joint_derivatives(self.model, subject, &self.pt, z.as_slice(), &dirs, second)
+        };
+        let (g, h) = joint(&mode, true)?;
         let h = h?;
         let hz = h.view((p, p), (d, d)).into_owned();
         // Not positive definite: the prior's covariance, the mean is exact for any field.
-        let c = hz.clone().cholesky().map_or_else(
-            || self.prior.precision.clone().try_inverse(),
-            |chol| Some(chol.inverse()),
-        )?;
-        let beside = DVector::from_fn(d, |k, _| mode[k] + 0.5 * c[(k, k)].max(0.0).sqrt());
-        let (g2, _) = self.joint(i, &beside, false)?;
-        let free = self.dirs.iter();
-        let coords: Vec<Coord> = (self.coords.iter().zip(free).enumerate())
-            .map(|(a, (coord, _))| {
-                let agrees = [(&mode, &g), (&beside, &g2)].iter().all(|(z, g)| {
-                    let t = match coord {
-                        Coord::Mu(t) => (0..d).map(|k| t[k] * g[p + k]).sum(),
-                        _ => 0.0,
-                    };
-                    self.prior
-                        .score(coord, z)
-                        .is_some_and(|s| (s - g[a] - t).abs() <= 1e-7 * (1.0 + s.abs()))
-                });
-                match coord {
-                    Coord::Mu(t) if agrees => Coord::Mu(t.clone()),
-                    Coord::Omega(m, diag) if agrees => Coord::Omega(m.clone(), *diag),
-                    Coord::Data { sigma, .. } => {
-                        let n = subject.obs_times.len() as f64;
-                        let closed = 2.0 * (n - g[a]);
-                        let scales = (*sigma
-                            && (h[(a, a)] - closed).abs() <= 1e-7 * (1.0 + closed.abs()))
-                        .then_some(n);
-                        Coord::Data { sigma: *sigma, scales }
-                    }
-                    _ => Coord::Data { sigma: false, scales: None },
+        let c = hz
+            .clone()
+            .cholesky()
+            .map_or_else(|| prior.precision.clone().try_inverse(), |chol| Some(chol.inverse()))?;
+        // The mode, and points beside it for what has to hold away from it too.
+        let sd = DVector::from_fn(d, |k, _| 0.5 * c[(k, k)].max(0.0).sqrt());
+        let most = typical.iter().map(|t| t.1.len()).max().unwrap_or(1);
+        let mut at = vec![(mode.clone(), g.clone())];
+        for point in 0..=most {
+            let z = match point {
+                0 => &mode + &sd,
+                1 => &mode - &sd,
+                k => {
+                    let mut z = mode.clone();
+                    z[(k - 2) % d] += 2.0 * sd[(k - 2) % d];
+                    z
                 }
-            })
-            .collect();
+            };
+            let g = joint(&z, false)?.0;
+            at.push((z, g));
+        }
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-7 * (1.0 + b.abs());
+        let mut coords: Vec<Coord> = closed;
+        for (a, coord) in coords.iter_mut().enumerate() {
+            match coord {
+                Coord::Data { sigma: true, scales } => {
+                    let n = subject.obs_times.len() as f64;
+                    *scales = near(h[(a, a)], 2.0 * (n - g[a])).then_some(n);
+                }
+                Coord::Omega(..) => {
+                    let agrees = at
+                        .iter()
+                        .all(|(z, g)| prior.score(coord, z).is_some_and(|s| near(g[a], s)));
+                    if !agrees {
+                        *coord = Coord::Data { sigma: false, scales: None };
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A theta of a typical value keeps its closed form where the data do not read it at
+        // fixed `φ = η + μ(x)`: then `U_a = Σ_k ∂μ_k/∂x_a · ∂U_data/∂η_k` at every point,
+        // which also gives `∂μ`, and the Hessian has the prior's own second derivative.
+        for (a, etas) in &typical {
+            let (a, m) = (*a, etas.len());
+            let data_g = DMatrix::from_fn(at.len(), m, |n, j| {
+                let (z, g) = &at[n];
+                g[p + etas[j]] - prior.precision.row(etas[j]).transpose().dot(z)
+            });
+            let u_a = DVector::from_fn(at.len(), |n, _| at[n].1[a]);
+            let svd = data_g.clone().svd(true, true);
+            let Ok(dmu) = svd.solve(&u_a, 1e-12 * svd.singular_values.max()) else { continue };
+            if !(&data_g * &dmu - &u_a).iter().zip(u_a.iter()).all(|(r, &u)| near(u + r, u)) {
+                continue;
+            }
+            let mut t = DVector::zeros(d);
+            for (j, &k) in etas.iter().enumerate() {
+                t[k] = -dmu[j];
+            }
+            // `U_aa` at fixed `φ`: along `(e_a, t)`.
+            let found = h[(a, a)]
+                + 2.0 * (0..d).map(|k| h[(a, p + k)] * t[k]).sum::<f64>()
+                + t.dot(&(&hz * &t));
+            let flat = t.dot(&(&prior.precision * &t));
+            let score = t.dot(&(&prior.precision * &mode));
+            let bend = [(false, flat), (true, flat + score)];
+            if let Some(&(bend, _)) = bend.iter().find(|(_, want)| near(found, *want)) {
+                coords[a] = Coord::Mu(t, bend);
+            }
+        }
         let mut b = DMatrix::zeros(d, p);
         let mut curve = vec![DMatrix::zeros(d, d); p];
         for (a, coord) in coords.iter().enumerate() {
-            match self.prior.cross(coord, &mode) {
+            match prior.cross(coord, &mode) {
                 Some(cross) => b.set_column(a, &cross),
                 None => b.column_mut(a).copy_from(&h.view((p, a), (d, 1))),
             }
             match coord {
                 Coord::Omega(m, _) => {
                     let m = m + m.transpose();
-                    curve[a] = -(self.prior.li.transpose() * m * &self.prior.li);
+                    curve[a] = -(prior.li.transpose() * m * &prior.li);
                 }
                 // A residual SD scales the data's part of `U` by its inverse square.
-                Coord::Data { sigma: true, .. } => curve[a] = (&hz - &self.prior.precision) * -2.0,
+                Coord::Data { sigma: true, .. } => curve[a] = (&hz - &prior.precision) * -2.0,
                 _ => {}
             }
         }
-        let k: f64 = std::env::var("SE_KAPPA").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        let mut field = Field::new(mode, &c, &b, &curve);
-        field.l *= k;
-        field.b.iter_mut().for_each(|b| *b *= k);
-        Some((coords, field))
+        let field = Field::new(mode, &c, &b, &curve);
+        let second = Second::new(&coords, &prior);
+        Some(Local { coords, prior, second, field, dirs })
+    }
+
+    /// The pairs of data coordinates of `q`: the second derivative along `(v_a, e_a)` and
+    /// `e_b`. A lone residual scale needs none: by parts `E[v_a·U_za] = E[(S~_a − S_a) S_a]`,
+    /// which leaves plain Louis for its own entry.
+    fn data_pairs(
+        &self, i: usize, local: &Local, z: &DVector<f64>, draw: &Draw, q: &mut DMatrix<f64>,
+    ) -> Option<()> {
+        let data = local.data();
+        match data[..] {
+            [] => return Some(()),
+            [a] if local.lone(a, draw, q) => return Some(()),
+            _ => {}
+        }
+        let d = z.len();
+        let along = |a: usize, v: Vec<f64>| (local.dirs[a].0, v);
+        let dirs: Vec<_> = (data.iter())
+            .map(|&a| along(a, draw.v.column(a).iter().copied().collect()))
+            .chain(data.iter().map(|&a| along(a, vec![0.0; d])))
+            .collect();
+        let subject = &self.population.subjects[i];
+        let (_, h) =
+            subject_joint_derivatives(self.model, subject, &self.pt, z.as_slice(), &dirs, true)?;
+        let h = h?;
+        for (j, &a) in data.iter().enumerate() {
+            for (k, &b) in data.iter().enumerate() {
+                q[(a, b)] = h[(j, data.len() + k)];
+            }
+        }
+        Some(())
     }
 
     /// `block` more draws of subject `i`, the first half of them into the first half.
     fn draw(&self, i: usize, s: &mut Subj<'_>, block: usize) -> Option<()> {
-        let d = s.field.mode.len();
-        let p = self.dirs.len() - d;
-        let data: Vec<usize> =
-            (0..p).filter(|&a| matches!(s.coords[a], Coord::Data { .. })).collect();
-        let subject = &self.population.subjects[i];
+        let p = self.free.len();
+        let data = s.local.data();
         // Every coordinate closed or a lone residual scale: the transition that made the draw
         // has all that is left, `∂U/∂z` and `e'e` (from the data term at `σ` and at `2σ`).
         let reuse = data.len() <= 1
-            && data.iter().all(|&a| matches!(s.coords[a], Coord::Data { scales: Some(_), .. }))
-            && std::env::var("SE_JOINT").is_err();
+            && (data.iter())
+                .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
         for n in 0..block {
-            let t = std::time::Instant::now();
             let z = DVector::from_vec(s.chain.draw());
-            tick(0, t);
-            if std::env::var("SE_STATS").is_ok() {
-                s.zs.extend(z.iter());
-            }
-            let t = std::time::Instant::now();
+            let d = z.len();
             let (gz, score) = match s.chain.last(&self.doubled).filter(|_| reuse) {
                 Some((gz, at, at_doubled)) => {
                     // The closed `U_a` at fixed `η` plus `t·g` is the prior's own `t'Ω⁻¹η`,
                     // the score at fixed `φ`.
-                    let score = DVector::from_fn(p, |a, _| match &s.coords[a] {
+                    let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
                         Coord::Data { scales: Some(n), .. } => {
                             n - 8.0 / 3.0 * (at - at_doubled + n * std::f64::consts::LN_2)
                         }
-                        c => s.prior.score(c, &z).unwrap_or(0.0),
+                        c => s.local.prior.score(c, &z).unwrap_or(0.0),
                     });
                     (DVector::from_column_slice(gz), score)
                 }
                 None => {
-                    let (g, _) = self.joint(i, &z, false)?;
-                    let gz = DVector::from_column_slice(&g[p..]);
-                    let score = DVector::from_fn(p, |a, _| match &s.coords[a] {
-                        Coord::Mu(t) => g[a] + t.dot(&gz),
+                    let subject = &self.population.subjects[i];
+                    let dirs = &s.local.dirs;
+                    let (g, _) = subject_joint_derivatives(
+                        self.model,
+                        subject,
+                        &self.pt,
+                        z.as_slice(),
+                        dirs,
+                        false,
+                    )?;
+                    let gz = DVector::from_column_slice(&g[p..p + d]);
+                    let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
+                        Coord::Mu(t, _) => g[a] + t.dot(&gz),
                         _ => g[a],
                     });
                     (gz, score)
                 }
             };
-            tick(1, t);
-            let v = s.field.at(&z);
-            let mut cross = DMatrix::zeros(d, p);
-            for (a, coord) in s.coords.iter().enumerate() {
-                if let Some(w) = s.prior.cross(coord, &z) {
-                    cross.set_column(a, &w);
-                }
-            }
-            let mut q = s.second.at(&s.prior, &z, &cross) + v.tr_mul(&cross);
-            // Pairs of data coordinates: the second derivative along `(v_a, e_a)` and `e_b`.
-            // A lone residual scale needs none: by parts `E[v_a·U_za] = E[(S~_a − S_a) S_a]`,
-            // which leaves plain Louis for its own entry.
-            let lone = match data[..] {
-                [a] => match s.coords[a] {
-                    Coord::Data { scales: Some(n), .. } => Some((a, n)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some((a, n)) = lone {
-                let shift = v.column(a).dot(&gz) - s.field.b[a].trace();
-                q[(a, a)] = 2.0 * (n - score[a]) + shift * score[a];
-            } else if !data.is_empty() {
-                let along = |a: usize, v: Vec<f64>| (self.dirs[a].0, v);
-                let dirs: Vec<_> = (data.iter())
-                    .map(|&a| along(a, v.column(a).iter().copied().collect()))
-                    .chain(data.iter().map(|&a| along(a, vec![0.0; d])))
-                    .collect();
-                let t = std::time::Instant::now();
-                let (_, h) = subject_joint_derivatives(
-                    self.model,
-                    subject,
-                    &self.pt,
-                    z.as_slice(),
-                    &dirs,
-                    true,
-                )?;
-                tick(2, t);
-                let h = h?;
-                for (j, &a) in data.iter().enumerate() {
-                    for (k, &b) in data.iter().enumerate() {
-                        q[(a, b)] = h[(j, data.len() + k)];
-                    }
-                }
-            }
-            s.halves[usize::from(n >= block - block / 2)].add(&score, &gz, &s.field, &v, &q);
+            let draw = Draw { v: s.local.field.at(&z), score, gz };
+            let mut q = s.local.prior_pairs(&z, &draw.v);
+            self.data_pairs(i, &s.local, &z, &draw, &mut q)?;
+            s.halves[usize::from(n >= block - block / 2)].add(&draw, &s.local.field, &q);
         }
         Some(())
     }
@@ -429,11 +563,8 @@ pub(crate) fn covariance_step(
     if template.mixture.is_some() {
         return Err("a [mixture] model".into());
     }
-    if model.n_kappa > 0 {
-        return Err("inter-occasion variability".into());
-    }
-    if model.has_non_gaussian() {
-        return Err("a non-Gaussian endpoint".into());
+    if model.has_nested_levels() {
+        return Err("nested occasion levels".into());
     }
     if model.has_lagtime() {
         return Err("a model with a lag time".into());
@@ -453,52 +584,10 @@ pub(crate) fn covariance_step(
     let p = free.len();
     let params = unpack_params(x_hat, template);
     let pt = PackedPoint::new(template, x_hat).ok_or("a parameter vector of another shape")?;
-    let d = model.n_eta;
-    let unit = |k: usize| (None, (0..d).map(|j| f64::from(j == k)).collect());
-    let dirs: Vec<_> =
-        free.iter().map(|&a| (Some(a), vec![0.0; d])).chain((0..d).map(unit)).collect();
-    let l = &params.omega.chol;
-    let identity = DMatrix::identity(d, d);
-    let li = l.solve_lower_triangular(&identity).ok_or("a singular Omega")?;
-    let precision = li.tr_mul(&li);
-    let omega: Vec<(usize, usize)> = lower_tri_iter(d, params.omega.diagonal).collect();
-    let n_theta = template.theta.len();
-    let coords = (free.iter())
-        .map(|&a| {
-            if let Some(&(r, c)) = a.checked_sub(n_theta).and_then(|k| omega.get(k)) {
-                let mut e = DMatrix::zeros(d, d);
-                e[(r, c)] = if r == c { l[(r, c)] } else { 1.0 };
-                return Coord::Omega(&li * e, r == c);
-            }
-            if a >= n_theta {
-                let sigma = a < n_theta + omega.len() + params.sigma.values.len();
-                return Coord::Data { sigma, scales: None };
-            }
-            // The effects whose mean is linear in this coordinate.
-            let log = theta_packs_log(template.theta_lower[a]);
-            let mut t = DVector::zeros(d);
-            for (k, eta) in model.eta_names.iter().enumerate() {
-                if let Some(mu) = model.mu_refs.get(eta) {
-                    let linear = (mu.transform == MuTransform::Log) == log
-                        && mu.transform != MuTransform::LogitProbability;
-                    if linear && mu.theta_name == model.theta_names[a] {
-                        t[k] = -1.0;
-                    }
-                }
-            }
-            if t.amax() > 0.0 {
-                // `φ = η + μ(x)`: at fixed `φ`, `η` moves against `μ`.
-                Coord::Mu(t)
-            } else {
-                Coord::Data { sigma: false, scales: None }
-            }
-        })
-        .collect();
-    let prior = Prior { li, precision };
     let doubled = params.sigma.values.iter().map(|s| 2.0 * s).collect();
-    let problem = Problem { model, population, pt, dirs, coords, prior, doubled };
     // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
     let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
+    let problem = Problem { model, template, population, params, pt, free: free.clone(), doubled };
     if p == 0 {
         return Ok(CovStepOutcome {
             matrix: Some(DMatrix::zeros(n, n)),
@@ -512,19 +601,13 @@ pub(crate) fn covariance_step(
     let subjects: Vec<Option<Mutex<Subj>>> = crate::par::map(n_subjects, |i| {
         let subject = &population.subjects[i];
         let mode = stacked_mode(model, subject, &eta_hats[i], kappas.get(i))?;
-        let (coords, field) = problem.at_mode(i, DVector::from_column_slice(&mode))?;
+        let local = problem.local(i, DVector::from_column_slice(&mode))?;
         #[rustfmt::skip]
         let chain = Sampler::new(
-            model, population, i, &params, &eta_hats[i],
-            kappas.get(i).map_or(&[][..], Vec::as_slice), &sampling,
-            STREAM_TAG + std::env::var("SE_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0) * 7919,
+            model, population, i, &problem.params, &eta_hats[i],
+            kappas.get(i).map_or(&[][..], Vec::as_slice), &sampling, STREAM_TAG,
         );
-        let prior =
-            Prior { li: problem.prior.li.clone(), precision: problem.prior.precision.clone() };
-        let halves = [Sums::new(p), Sums::new(p)];
-        let second = Second::new(&coords, &prior);
-        let zs = Vec::new();
-        Some(Mutex::new(Subj { chain, coords, prior, second, field, halves, zs }))
+        Some(Mutex::new(Subj { chain, local, halves: [Sums::new(p), Sums::new(p)] }))
     });
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
         return Err("no exact derivatives of the joint likelihood for some subject".into());
@@ -534,12 +617,10 @@ pub(crate) fn covariance_step(
     // Monte Carlo error is below that, in one block and then doubling, at most 16 blocks' worth
     // (our own choice: an error four times the target after the first block still reaches it).
     let target = 1.0 / (2.0 * n_subjects as f64).sqrt();
-    let fixed_draws: Option<usize> = std::env::var("SE_DRAWS").ok().and_then(|s| s.parse().ok());
-    let first = fixed_draws.unwrap_or(FIRST_DRAWS);
-    let max_draws = fixed_draws.unwrap_or(16 * FIRST_DRAWS);
+    let max_draws = 16 * FIRST_DRAWS;
     let mut drawn = 0;
     let (info, score, s, error) = loop {
-        let block = if drawn == 0 { first } else { drawn.min(max_draws - drawn) };
+        let block = if drawn == 0 { FIRST_DRAWS } else { drawn.min(max_draws - drawn) };
         let done = crate::par::map(n_subjects, |i| {
             if crate::cancel::is_cancelled(&options.cancel) {
                 return None;
@@ -547,7 +628,7 @@ pub(crate) fn covariance_step(
             let mut state = subjects[i].lock().ok()?;
             problem.draw(i, &mut state, block)?;
             let data: Vec<bool> =
-                state.coords.iter().map(|c| matches!(c, Coord::Data { .. })).collect();
+                state.local.coords.iter().map(|c| matches!(c, Coord::Data { .. })).collect();
             Some(estimates(&data, &state.halves))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
@@ -581,43 +662,6 @@ pub(crate) fn covariance_step(
             );
         }
         let error = monte_carlo_error(&info, &halves);
-        if std::env::var("SE_TIME").is_ok() {
-            eprintln!(
-                "SE_TIME drawn {drawn} wall {:.2}s reported error {error:?} target {target:.3} sample/grad/pass {:?}",
-                timer.elapsed().as_secs_f64(),
-                T.each_ref().map(|t| t.load(std::sync::atomic::Ordering::Relaxed) as f64 * 1e-9)
-            );
-        }
-        if std::env::var("SE_STATS").is_ok() {
-            // ESS per draw of each effect, initial positive sequence, mean over subjects.
-            let mut ess = vec![0.0; d];
-            for m in &subjects {
-                let st = m.lock().unwrap();
-                for (k, ess) in ess.iter_mut().enumerate() {
-                    let x: Vec<f64> = st.zs.iter().skip(k).step_by(d).copied().collect();
-                    let n = x.len();
-                    let mean = x.iter().sum::<f64>() / n as f64;
-                    let c = |l: usize| {
-                        (0..n - l).map(|i| (x[i] - mean) * (x[i + l] - mean)).sum::<f64>()
-                            / n as f64
-                    };
-                    let (c0, mut tau, mut l) = (c(0), -1.0, 0);
-                    while l + 1 < n {
-                        let pair = (c(l) + c(l + 1)) / c0;
-                        if pair <= 0.0 {
-                            break;
-                        }
-                        tau += 2.0 * pair;
-                        l += 2;
-                    }
-                    *ess += 1.0 / f64::max(tau, 1.0) / n_subjects as f64;
-                }
-            }
-            eprintln!(
-                "SE_STATS ess/draw {:?}",
-                ess.iter().map(|v| (v * 100.0).round() / 100.0).collect::<Vec<_>>()
-            );
-        }
         if drawn >= max_draws || error.is_some_and(|e| e <= target) {
             break (info, score, s, error);
         }
@@ -625,7 +669,7 @@ pub(crate) fn covariance_step(
 
     let units = free_coordinate_units(template, x_hat, &free, &model.nn_weight_theta_ranges());
     let mut warnings = Vec::new();
-    if !error.is_some_and(|e| e <= target || fixed_draws.is_some()) {
+    if !error.is_some_and(|e| e <= target) {
         let reached = error.map_or_else(
             || "the observed information is not positive definite".to_string(),
             |e| format!("their Monte Carlo error is still {:.0}%", 100.0 * e),
@@ -703,4 +747,116 @@ pub(crate) fn covariance_step(
         newton_decrement: decrement,
         non_stationary_optimum: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two observations `y_k ~ N(φ_k, σ²)`, `φ ~ N(θ, Ω)` with a block Ω: the marginal is
+    /// normal, so the information is a difference quotient of a closed form, and the posterior
+    /// is, so that nodes of a quadrature stand for its draws exactly.
+    ///
+    /// The mean must not move with the field: none, the mode's, or a wrong multiple of it. On
+    /// the mode's own, `S~` is the same at every draw.
+    #[test]
+    fn the_centred_form_is_the_information_for_every_field() {
+        let y = DVector::from_column_slice(&[1.3, -0.4]);
+        // θ1, θ2, then L11 (log), L21, L22 (log), then ln σ.
+        let x0 = [0.2, 0.1, -0.3, 0.25, -0.5, -0.2];
+        let chol = |x: &[f64]| DMatrix::from_row_slice(2, 2, &[x[2].exp(), 0.0, x[3], x[4].exp()]);
+        let marginal = |x: &[f64]| {
+            let l = chol(x);
+            let v = &l * l.transpose() + DMatrix::identity(2, 2) * (2.0 * x[5]).exp();
+            let r = &y - DVector::from_column_slice(&x[..2]);
+            0.5 * (r.dot(&(v.clone().try_inverse().unwrap() * &r)) + v.determinant().ln())
+        };
+        let h = 1e-4;
+        let truth = DMatrix::from_fn(6, 6, |a, b| {
+            let at = |i: f64, j: f64| {
+                let mut x = x0;
+                x[a] += i * h;
+                x[b] += j * h;
+                marginal(&x)
+            };
+            (at(1.0, 1.0) - at(1.0, -1.0) - at(-1.0, 1.0) + at(-1.0, -1.0)) / (4.0 * h * h)
+        });
+
+        let l = chol(&x0);
+        let li = l.clone().try_inverse().unwrap();
+        let precision = li.tr_mul(&li);
+        let w = (-2.0 * x0[5]).exp();
+        let mu = DVector::from_column_slice(&x0[..2]);
+        let hz = &precision + DMatrix::identity(2, 2) * w;
+        let c = hz.clone().try_inverse().unwrap();
+        let mode = &c * (&precision * &mu + &y * w);
+        let coords = || {
+            let omega = |r: usize, k: usize| {
+                let mut e = DMatrix::zeros(2, 2);
+                e[(r, k)] = if r == k { l[(r, k)] } else { 1.0 };
+                Coord::Omega(&li * e, r == k)
+            };
+            let t = |k: usize| Coord::Mu(DVector::from_fn(2, |j, _| -f64::from(j == k)), false);
+            let sigma = Coord::Data { sigma: true, scales: Some(2.0) };
+            vec![t(0), t(1), omega(0, 0), omega(1, 0), omega(1, 1), sigma]
+        };
+        // Gauss-Hermite nodes 0 and ±√3 with weights 4/6 and 1/6, as repeats.
+        let nodes: Vec<f64> = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0].map(|v| v * 3f64.sqrt()).into();
+        let root = c.clone().cholesky().unwrap().l();
+
+        for multiple in [0.0, 1.0, 2.5] {
+            let prior = Prior { li: li.clone(), precision: precision.clone() };
+            let coords = coords();
+            let mut b = DMatrix::zeros(2, 6);
+            let mut curve = vec![DMatrix::zeros(2, 2); 6];
+            for (a, coord) in coords.iter().enumerate() {
+                match prior.cross(coord, &(&mode - &mu)) {
+                    Some(cross) => b.set_column(a, &cross),
+                    None => b.set_column(a, &((&y - &mode) * (2.0 * w))),
+                }
+                match coord {
+                    Coord::Omega(m, _) => {
+                        curve[a] = -(li.transpose() * (m + m.transpose()) * &li);
+                    }
+                    Coord::Data { .. } => curve[a] = (&hz - &precision) * -2.0,
+                    Coord::Mu(..) => {}
+                }
+            }
+            let mut field = Field::new(mode.clone(), &c, &b, &curve);
+            field.l *= multiple;
+            field.b.iter_mut().for_each(|b| *b *= multiple);
+            let second = Second::new(&coords, &prior);
+            let local = Local { coords, prior, second, field, dirs: Vec::new() };
+            let mut sums = Sums::new(6);
+            let mut first: Option<DVector<f64>> = None;
+            for &i in &nodes {
+                for &j in &nodes {
+                    let z = &mode + &root * DVector::from_column_slice(&[i, j]);
+                    let eta = &z - &mu;
+                    let gz = (&z - &y) * w + &precision * &eta;
+                    let score = DVector::from_fn(6, |a, _| {
+                        local
+                            .prior
+                            .score(&local.coords[a], &eta)
+                            .unwrap_or_else(|| 2.0 - (&y - &z).norm_squared() * w)
+                    });
+                    let v = local.field.at(&z);
+                    // The prior's terms are at `η`, the field at `φ`.
+                    let mut q = local.prior_pairs(&eta, &v);
+                    let draw = Draw { v, score, gz };
+                    assert!(local.lone(5, &draw, &mut q));
+                    if multiple == 1.0 {
+                        let tilde = draw.tilde(&local.field);
+                        let first = first.get_or_insert_with(|| tilde.clone());
+                        assert!((&tilde - &*first).amax() < 1e-10, "S~ moves: {tilde} {first}");
+                    }
+                    sums.add(&draw, &local.field, &q);
+                }
+            }
+            let data = [false, false, false, false, false, true];
+            let (_, info, _) = estimates(&data, &[sums.clone(), sums]);
+            let off = (&info - &truth).amax();
+            assert!(off < 1e-5, "field x{multiple}: {off:e}\n{info}{truth}");
+        }
+    }
 }
