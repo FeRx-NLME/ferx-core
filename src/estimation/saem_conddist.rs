@@ -36,9 +36,10 @@ use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::stats::convergence::ess_bulk;
 use crate::stats::eta_density::edge_kind;
-use crate::stats::likelihood::{individual_nll, individual_nll_iov};
+use crate::stats::likelihood::{individual_nll, individual_nll_iov, obs_nll_subject_from_preds};
 use crate::types::EtaDistribution;
 use crate::types::*;
+use ferx_model::internal::CompiledModelInternal;
 use nalgebra::DVector;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
@@ -301,6 +302,21 @@ impl<'a> Sampler<'a> {
             }
             Kernel::Walk(w) => w.eta.iter().chain(w.kappas.iter().flatten()).copied().collect(),
         }
+    }
+
+    /// `∂U/∂z` at the last draw and its data term at residual errors `sigma`, from the
+    /// transition that made it; `None` under the walk, which has neither.
+    pub(crate) fn last(&self, sigma: &[f64]) -> Option<(&[f64], f64, f64)> {
+        let Kernel::Hmc(chain, _) = &self.kernel else { return None };
+        let (gradient, solve) = chain.at.as_ref()?;
+        let (model, subject, theta) = (self.model, self.subject, &self.params.theta);
+        let preds = solve.preds();
+        let eta = &chain.z[..model.n_eta];
+        let cov = model.residual_cov_theta(theta);
+        let at = |sigma: &[f64]| {
+            obs_nll_subject_from_preds(model, subject, &preds, theta, sigma, cov, eta)
+        };
+        Some((gradient, at(&self.params.sigma.values), at(sigma)))
     }
 
     fn step(&mut self) {
