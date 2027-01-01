@@ -1619,8 +1619,9 @@ fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
         "W_DENSITY_NO_COVARIANCE: covariance step and SIR skipped: `{eta}` follows `density \
          {kind}`, which has a kink or an edge where its density is positive. The covariance \
          step differentiates the FOCE/Laplace objective, which reads a prior curvature this \
-         kind does not have, so its standard errors would not be valid. Fit with `method = \
-         bayes` for posterior intervals."
+         kind does not have, so its standard errors would not be valid. End with `method = \
+         focei` or `laplace`, which run it in normal scores, or fit with `method = bayes` for \
+         posterior intervals."
     )
 }
 

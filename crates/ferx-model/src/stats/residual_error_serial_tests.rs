@@ -29,7 +29,7 @@ fn mult() -> Vec<Vec<f64>> {
     WEIGHTS.iter().map(|&w| vec![1.0, w]).collect()
 }
 fn cov(kind: ResidualSerialKind, rho: f64) -> ResidualCov<'static> {
-    ResidualCov { pairs: &[], serial: Some(SerialCov { kind, rho }) }
+    ResidualCov { pairs: &[], serial: Some(SerialCov { kind, rho }), frem: None }
 }
 fn spec() -> ErrorSpec {
     ErrorSpec::Single(crate::types::ErrorModel::Combined)
@@ -1077,7 +1077,7 @@ fn r_matrix_g_blocks_are_the_serial_groups() {
         }
     }
     // No serial term: every row its own block.
-    let plain = ResidualCov { pairs: &[], serial: None };
+    let plain = ResidualCov { pairs: &[], serial: None, frem: None };
     let (_, blk) = r_matrix_g(loadings, 6, &subject, &SIGMA, plain, |_| 0.0, None);
     assert!((0..6).all(|j| blk.rows(j) == [j]));
     // Rows never given their blocks: `R` is all `NaN`, one block (nothing is skipped).

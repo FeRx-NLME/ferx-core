@@ -1107,9 +1107,7 @@ fn mixture_derivatives_at_modes(
     model: &CompiledModel, population: &Population, params: &ModelParameters, eval: &MixtureEval,
     modes: &MixtureClassModes, options: &FitOptions, axes: &[usize],
 ) -> Result<(Vec<f64>, DMatrix<f64>), ExactDecline> {
-    use crate::sens::ode_provider::adjoint::{
-        subject_adjoint_cov_block_with_gradient_at, PackedPoint,
-    };
+    use crate::sens::ode_provider::adjoint::PackedPoint;
     let spec = model.mixture.as_ref().ok_or(ExactDecline::OutOfScope)?;
     let mp = params.mixture.as_ref().ok_or(ExactDecline::OutOfScope)?;
     let objective = crate::estimation::covariance::cov_objective(options);
@@ -1160,9 +1158,10 @@ fn mixture_derivatives_at_modes(
             .ok_or(ExactDecline::NotResolved)?;
             // One pass: the gradient and the Hessian block on the class coordinates that land
             // on an axis, both in `cax` order.
-            let (g_c, h_c) =
-                subject_adjoint_cov_block_with_gradient_at(model, subject, &pt, &b, objective, cax)
-                    .ok_or(ExactDecline::OutOfScope)?;
+            let (g_c, h_c) = crate::estimation::covariance::subject_cov_block(
+                model, subject, cp, &pt, xc, &b, objective, cax, options,
+            )
+            .ok_or(ExactDecline::OutOfScope)?;
             if g_c.len() != cax.len() || h_c.nrows() != cax.len() {
                 return Err(ExactDecline::OutOfScope);
             }

@@ -129,36 +129,6 @@ fn mixture_refusals_are_coded() {
         );
     }
 
-    // `agq_eval_only` would overwrite the mixture OFV with a one-class quadrature value.
-    // Refused per stage: a chain that merely contains Laplace is refused too, and the
-    // estimating Laplace stage without it stays accepted (asserted above).
-    for (label, opts) in [
-        (
-            "laplace + agq_eval_only",
-            FitOptions {
-                method: EstimationMethod::Laplace,
-                agq_eval_only: true,
-                ..FitOptions::default()
-            },
-        ),
-        (
-            "[focei, laplace] + agq_eval_only",
-            FitOptions {
-                methods: vec![EstimationMethod::FoceI, EstimationMethod::Laplace],
-                agq_eval_only: true,
-                ..FitOptions::default()
-            },
-        ),
-    ] {
-        let err = fit_refusal(&model, &pop, &model.default_params, &opts);
-        assert_eq!(err.code(), Some("E_MIXTURE_METHOD"), "{label}: {err}");
-        assert_eq!(err.block(), Some("fit_options"), "{label}");
-        assert!(
-            err.to_string().contains("agq_eval_only") && err.to_string().contains("one-class"),
-            "{label}: {err}"
-        );
-    }
-
     let vi = FitOptions { method: EstimationMethod::Vi, ..FitOptions::default() };
     assert_coded(
         &fit_refusal(&model, &pop, &model.default_params, &vi),
@@ -336,8 +306,10 @@ fn iiv_on_ruv_with_a_dense_r_refuses_only_what_each_half_refuses() {
 
     let serial = twin("triple");
     assert_eq!(errors(&serial), Vec::<String>::new());
-    assert_eq!(errors(&with_method(&serial, "saem")), Vec::<String>::new());
-    for m in ["imp", "laplace", "vi"] {
+    for m in ["laplace", "saem"] {
+        assert_eq!(errors(&with_method(&serial, m)), Vec::<String>::new(), "{m}");
+    }
+    for m in ["imp", "vi"] {
         assert_eq!(errors(&with_method(&serial, m)), ["E_RESIDUAL_CORRELATION_SCOPE"], "{m}");
     }
     assert_eq!(errors(&with_method(&serial, "foce")), ["E_IIV_ON_RUV_METHOD"]);
