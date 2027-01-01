@@ -14,6 +14,7 @@ fn at_modes(modes: &[Vec<f64>]) -> Vec<Posterior> {
         h: l.clone(),
         l: l.clone(),
         laplace: true,
+        others: Vec::new(),
         prior: DMatrix::zeros(2, 2),
     };
     modes.iter().map(of).collect()

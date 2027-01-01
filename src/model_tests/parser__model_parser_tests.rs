@@ -3955,9 +3955,10 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     let err = apply_fit_option(&mut opts, "saem_kernel", "HMC").expect_err("one kernel");
     assert!(err.contains("`ferx`") && err.contains("[hmc 1]"), "got: {err}");
     for (text, want) in [
-        ("ferx", "population 2, hmc 1"),
+        ("ferx", "population 2, jump 1, hmc 1"),
         ("nonmem", "population 2, past 2, random_walk 2, componentwise 2"),
         ("[hmc 1]", "hmc 1"),
+        ("[jump 2, hmc]", "jump 2, hmc 1"),
         ("[ Componentwise, population 3 ,hmc]", "componentwise 1, population 3, hmc 1"),
     ] {
         assert_eq!(apply_fit_option(&mut opts, "saem_kernel", text), Ok(true));
@@ -3966,6 +3967,7 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     }
     for (text, says) in [
         ("[gibbs 1]", "unknown kernel `gibbs`"),
+        ("[population, jump]", "add `hmc`"),
         ("[]", "unknown kernel ``"),
         ("[hmc 0]", "`hmc 0`"),
         ("[hmc 1.5]", "`hmc 1.5`"),

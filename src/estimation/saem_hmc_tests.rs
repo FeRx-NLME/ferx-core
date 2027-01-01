@@ -2,7 +2,7 @@
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
 use super::{
-    from_population, likeliest_class, possible, restart, second_try, tolerance, transition,
+    from_population, jump, likeliest_class, possible, restart, second_try, tolerance, transition,
     tried_again, Chain, Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
 use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
@@ -248,7 +248,10 @@ fn the_likeliest_class_counts_the_width_of_its_posterior() {
         let l = DMatrix::from_diagonal_element(2, 2, sd);
         let prior = DMatrix::zeros(2, 2);
         let h = prior.clone();
-        Some((Posterior { mode: vec![0.0; 2], h, l, laplace: true, prior }, nll))
+        Some((
+            Posterior { mode: vec![0.0; 2], h, l, laplace: true, prior, others: Vec::new() },
+            nll,
+        ))
     };
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
@@ -445,7 +448,14 @@ fn a_chain_outside_the_support_comes_back() {
         assert!(!possible(target.nll(&far)), "{kind}: premise");
         let mut rng = StdRng::seed_from_u64(3784);
         let (l, prior) = (DMatrix::identity(2, 2), DMatrix::zeros(2, 2));
-        let mut at = Some(Posterior { mode: far, h: l.clone(), l, laplace: true, prior });
+        let mut at = Some(Posterior {
+            mode: far,
+            h: l.clone(),
+            l,
+            laplace: true,
+            prior,
+            others: Vec::new(),
+        });
         let options = FitOptions::default();
         let (mut z, mut nll) = restart(&model, &s, p, &mut at, None, &options).expect("a mode");
         assert!(possible(nll) && z[0].abs() <= edge, "{kind}: put at {z:?}");
@@ -1158,6 +1168,62 @@ fn proposals_from_the_population_cross_between_modes() {
     assert!(alone.min(1.0 - alone) < 1e-3, "a trajectory crossed: {alone}");
     let with = share(true);
     assert!((with - above).abs() < 0.03, "{with} above the valley for {above}");
+}
+
+/// Precise samples of `exp(-CL·t/V)` with `CL ∝ exp(η³ − η)`: η near -1, 0 and 1 give the same
+/// curve, with deep valleys between. Searches from the prior find the three, and jumps alone give
+/// each its share of the posterior, although they are proposed equally often.
+#[test]
+fn jumps_give_each_of_three_modes_its_mass() {
+    let text = MODEL
+        .replace("  omega ETA_V ~ 0.05\n", "")
+        .replace("TVV * exp(ETA_V)", "TVV")
+        .replace("ETA_CL ~ 0.09", "ETA_CL ~ 1.0")
+        .replace("exp(ETA_CL)", "exp(ETA_CL * (ETA_CL * ETA_CL - 1.0))")
+        .replace("PROP ~ 0.04", "ADD ~ 0.15 (sd)")
+        .replace("proportional(PROP)", "additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let s = Subject {
+        obs_times: vec![8.0],
+        observations: vec![5.0 * (-1.2_f64).exp()],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let target = target(&model, &s, p);
+    let options = FitOptions::default();
+    let at = Posterior::at(&model, &s, p, None, None, &options).expect("served");
+    // Standard normal draws of the prior, here one for each side and its centre.
+    let at = [-1.0, 0.0, 1.0, 1.0]
+        .into_iter()
+        .fold(at, |at, n| at.modes(Some(vec![n]), &model, &s, p, None, &options));
+    let at = at.modes(None, &model, &s, p, None, &options);
+    assert_eq!(at.others.len(), 2, "three modes, each once and kept");
+
+    let shares = |draws: &[f64]| {
+        [-0.5, 0.5, f64::INFINITY]
+            .map(|to| draws.iter().filter(|&&z| z < to).count() as f64 / draws.len() as f64)
+    };
+    let grid: Vec<(f64, f64)> =
+        (-4000..=4000).map(|k| k as f64 * 1e-3).map(|z| (z, (-target.nll(&[z])).exp())).collect();
+    let all: f64 = grid.iter().map(|g| g.1).sum();
+    let exact = [-0.5, 0.5, f64::INFINITY]
+        .map(|to| grid.iter().filter(|g| g.0 < to).map(|g| g.1).sum::<f64>() / all);
+    assert!(exact[0] > 0.1 && exact[1] - exact[0] > 0.5, "unequal shares: {exact:?}");
+
+    let (mean, cov) = grid_moments(1, &[1.0], &mut |z| target.nll(z));
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+    let draws: Vec<Vec<f64>> = (0..200_000)
+        .map(|_| {
+            jump(&mut chain, &at, &target, &mut rng).expect("three modes");
+            chain.z.clone()
+        })
+        .collect();
+    let got = shares(&draws.iter().map(|z| z[0]).collect::<Vec<_>>());
+    assert!(got.iter().zip(exact).all(|(g, e)| (g - e).abs() < 0.01), "{got:?} for {exact:?}");
+    assert_moments("jumps", &draws, &mean, &cov);
 }
 
 /// A chain does not leave the basin it starts in, so the start is the lowest mode. In the

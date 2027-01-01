@@ -155,6 +155,7 @@ A kernel without a number runs once per iteration.
 |---|---|---|---|
 | `population` | `ISAMPLE_M1` | a draw from N(0, Ω) or the effects' own densities, accepted by the ratio of the likelihoods; with occasion effects the η or one occasion's κ | crossing between far apart parts of a posterior where data are few; rich data accept hardly any |
 | `past` | `ISAMPLE_M1B` | a draw from the normal with the mean and covariance of the chain's own earlier draws | the same, once the chain has seen both parts |
+| `jump` | none | a draw at one of a subject's [several modes](#saem-jump), accepted by its Metropolis ratio; needs `hmc` in the set | moving between explanations of a subject whose data are rich |
 | `hmc` | none | one [Hamiltonian transition](#saem-hmc) over all effects | correlated effects, rich data, and a θ without a random effect, which moves together with the η |
 | `random_walk` | `ISAMPLE_M2` | a block random walk scaled by Ω | a local move without gradients |
 | `componentwise` | `ISAMPLE_M3` | a random walk for one effect at a time | effects that the block walk reaches badly |
@@ -162,26 +163,46 @@ A kernel without a number runs once per iteration.
 | `saem_kernel` | runs |
 |---|---|
 | `rw` (default) | the block random walk, `n_mh_steps` times, and a componentwise sweep |
-| `ferx` | `population 2, hmc 1` |
+| `ferx` | `population 2, jump 1, hmc 1` |
 | `nonmem` | `population 2, past 2, random_walk 2, componentwise 2`, NONMEM's kernels at their default numbers. Lengths, steps and the number of chains stay ferx's |
 | `imh` | [f-SAEM's kernel](#saem-imh) |
 
 The fit reports what it ran, and the share of each kernel's proposals that was accepted in the averaging phase, as `saem_kernels` in the `-fit.yaml` and in the fit result. A set of `population` and `past` alone warns where a subject's chain does not move. `hmc` alone is `saem_kernel = [hmc 1]`; the bare name is refused, because it can miss a part of a posterior.
 
-**Why `ferx` has these two.** Mean distance from the best −2 log L, 150 + 250 iterations, 20 seeds (sparse 12). Without the population a chain does not leave the part of the posterior it starts in: with one late sample per subject and two volumes that fit it, every fit is off by the same amount. Without `hmc` the other models suffer.
+**Beside NONMEM and Monolix.** Numbers are proposals (for `hmc`, transitions) per subject and iteration at the defaults of each program (saemix: `nbiter.mcmc = c(2, 2, 2, 0)`).
 
-| model | `ferx` with one proposal | `[hmc 1]` | population and `rw` | `rw` |
+| move | NONMEM 7.5 | Monolix, saemix | `ferx` | why `ferx` differs |
 |---|---|---|---|---|
-| one effect, one late sample in 40 of 60 subjects | 0.63 | 5.75 | 0.47 | 0.98 |
-| `two_cpt_oral_cov` | 0.12 | 0.12 | 4.1 | 3.4 |
-| `warfarin_iov_saem` | 0.003 | 0.003 | 0.80 | 0.80 |
-| `mixture_iv` | 0.024 | 0.026 | 0.53 | 0.50 |
-| `emax_pkpd` | 0.000 | 0.000 | 41 | 49 |
-| sparse, 300 subjects | 0.50 | 0.45 | 1.58 | 1.71 |
+| draw from the population | 2 | 2 | 2 | the same; the count is theirs, not one picked for scoring best |
+| draw from the chain's own history | 2 | none | none | `hmc` is already scaled to the subject's own posterior, by its curvature |
+| block random walk (saemix: over subsets of the effects) | 2 | 2 | none; `hmc` 1 | gradients exist here, and a trajectory follows correlated effects |
+| one-at-a-time random walk | 2 | 2 | none; `hmc` 1 | `hmc` moves every effect at its own scale; adding sweeps gave no more than their extra work |
+| jump between a subject's modes | none | none | 1 | crosses between modes where the data are rich (Pompe et al. 2020, [below](#saem-jump)) |
 
-Two proposals in place of one, the number NONMEM and saemix use, took the first model from 0.63 to 0.49 for 9 % more work. On the sparse model they cost something: 0.60 against 0.51 with `hmc` alone (50 and 42 seeds), because the variances come down more slowly; a longer averaging makes up for it (0.34 with 650 iterations). Componentwise sweeps and f-SAEM's proposals were tried as a third member and gave no more than their extra work would.
+**Why `ferx` has these three.** Mean distance from the best −2 log L, 150 + 250 iterations, 50 seeds (`warfarin_iov_saem` 20, the sparse model's `[hmc 1]` 42). Without the population a chain does not leave the part of the posterior it starts in: with one late sample per subject and two volumes that fit it, every fit is off by the same amount. Without `hmc` the other models suffer.
 
-**What no set cures.** From starting values a factor 3 off, subjects with rich data can settle in a wrong part of their posterior, and the population can settle at another optimum. Compare fits from different starting values where that matters.
+| model | `[hmc 1]` | `population 2, hmc 1` | `ferx` | work of `ferx` against `[hmc 1]` |
+|---|---|---|---|---|
+| one effect, one late sample in 40 of 60 subjects | 5.92 | 0.66 | 0.26 | 1.40 |
+| `two_cpt_oral_cov` | 0.07 | 0.07 | 0.07 | 1.30 |
+| `warfarin_iov_saem` | 0.003 | 0.003 | 0.003 | 1.37 |
+| sparse, 300 subjects | 0.51 | 0.60 | 0.60 | 1.41 |
+
+Where no subject has a second mode, `jump` proposes nothing and costs the searches for one. On the sparse model, with two observations per subject, `ferx` ends a little further from the best than `hmc` alone (0.60 against 0.51 here, 0.52 against 0.44 over 60 paired seeds). Both sample the same distribution. In the first 20 iterations the chains are put back at each subject's mode every 5 iterations, where E[η²] is too small; `hmc` alone stays near the mode longer and so starts the variances lower, which helps only where they have to fall. With 650 averaging iterations the difference is gone (+0.026, standard error 0.026). Componentwise sweeps and f-SAEM's proposals were tried as a further member and gave no more than their extra work would.
+
+**What no set cures.** From starting values a factor 3 off, subjects with rich data can settle in a wrong part of their posterior that the search does not find, and the population can settle at another optimum. Compare fits from different starting values where that matters.
+
+##### A subject's modes {#saem-jump}
+
+A subject can have two or more explanations of its data with deep valleys between them: absorption and elimination exchanged, or a small volume cleared fast and a large one cleared slowly. A trajectory follows the gradient and stays on its side, and with rich data a draw from the population is hardly ever accepted. `jump` proposes at one of the modes found for the subject, each as likely, from a t distribution with 5 degrees of freedom at the mode with its curvature, and accepts by the Metropolis ratio, so each mode gets its posterior mass.
+
+Modes are looked for by a search at the renewals where the iterations have doubled since the last one: the first from the prior's centre, each later one from a draw of the prior, so the list can grow over a fit. Each mode found is followed at every renewal. A search counts only where it settles, and two ends are one mode where the mean of their squared Mahalanobis distances by the two curvatures is below 0.5² (the densest end is kept). `hmc` takes its scale from the densest mode.
+
+The main precedent is the sampler of Pompe, Holmes & Łatuszyński (2020, *Ann. Statist.* 48, [arXiv 1812.02609](https://arxiv.org/abs/1812.02609)): local moves with independent proposal jumps to modes found by optimisation, whose starting points may come from the prior, accepted by the exact ratio (their eq. 2.4), where two searches that end within a Mahalanobis distance by the Hessians count as one mode (their 2.2.3, a heuristic there too). Jumping between modes found by optimisation goes back to Tjelmeland & Hegstad (2001, *Scand. J. Statist.* 28:205), of which only the abstract was read for this. ferx differs in that the ratio is over the whole mixture of the two proposals instead of carrying a mode label, there is one such sampler per subject inside SAEM, and a new search is made when the iterations have doubled. That combination is ferx's own.
+
+The proposal does not depend on where the chain is, so it leaves the posterior as it is whatever it is made of: the four choices (the t distribution's 5 degrees of freedom, equal shares, the half standard deviation, the search at doubled iterations) bear on how often it is accepted and on the cost, not on what is sampled.
+
+**What it cannot do.** It moves between modes it has found. One that no search ends in stays out of its reach, and it does nothing for a population that has settled at another optimum.
 
 #### HMC at the posterior's own scale {#saem-hmc}
 

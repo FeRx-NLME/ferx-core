@@ -4684,6 +4684,9 @@ fn hmc_edge(
 /// Sets the random numbers of the moves within an orbit apart from the kernel's.
 const ORBIT_STREAM: u64 = 0x0b17;
 
+/// The stream of the starts of the searches for a subject's modes.
+const JUMP_STREAM: u64 = 0x6a75_6d70;
+
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -4702,6 +4705,9 @@ struct Hmc {
     audited: u8,
     distrust: bool,
     renewal: Renewal,
+    /// The iteration in which [`jump`](crate::estimation::saem_hmc::jump)'s modes were last
+    /// searched for.
+    searched: usize,
     /// The mode-response step's damping, and whether the step ever moved a θ.
     damping: f64,
     joint: bool,
@@ -6327,6 +6333,10 @@ pub fn run_saem(
                 let schedule = schedules[i].as_ref();
                 let warm = old.map(|p| p.mode.as_slice());
                 let new = Posterior::at(model, subject, params, warm, schedule, options)
+                    .map(|p| Posterior {
+                        others: kept.map_or_else(Vec::new, |k| k.others.clone()),
+                        ..p
+                    })
                     .or_else(|| old.or(kept.filter(|_| k > k1)).cloned())
                     .or_else(|| {
                         let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
@@ -6366,6 +6376,33 @@ pub fn run_saem(
                 hmc.kept = (0..n_subjects).map(|_| Default::default()).collect();
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+            if set.has(SaemMove::Jump) {
+                // A search costs a mode search per subject: only where the iterations have doubled.
+                // The first starts at the prior's centre, each later one at a draw from it.
+                let (search, first) = (k >= 2 * hmc.searched, hmc.searched == 0);
+                if search {
+                    hmc.searched = k;
+                }
+                hmc.at = crate::par::map(hmc.at.len(), |c| {
+                    let (class, i) = (c / n_subjects, c % n_subjects);
+                    let _class = (!by_class.is_empty())
+                        .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
+                    let params = by_class.get(class).unwrap_or(&base);
+                    let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                    let at = hmc.at[c].clone()?;
+                    let start = search.then(|| {
+                        let stream = [k as u64, c as u64, JUMP_STREAM];
+                        let mut rng =
+                            StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream));
+                        let draw = |_| match first {
+                            true => 0.0,
+                            false => rng.sample::<f64, _>(StandardNormal),
+                        };
+                        (0..at.mode.len()).map(draw).collect()
+                    });
+                    Some(at.modes(start, model, subject, params, schedule, options))
+                });
+            }
             newton.renew(if k > k1 { k - k1 } else { k });
         }
 
@@ -8973,8 +9010,12 @@ pub fn run_saem(
 
     let saem_kernels = (!set.moves().is_empty()).then(|| {
         let of = |(&(of, n), &(moved, made)): (&(SaemMove, u16), &(u64, u64))| {
-            let share = 100.0 * moved as f64 / made.max(1) as f64;
-            format!("{} {n} ({share:.1}% accepted)", of.name())
+            // A jump proposes only where a subject has more than one mode.
+            let share = match made {
+                0 => "none proposed".to_string(),
+                _ => format!("{:.1}% accepted", 100.0 * moved as f64 / made as f64),
+            };
+            format!("{} {n} ({share})", of.name())
         };
         set.moves().iter().zip(&rates).map(of).collect::<Vec<_>>().join(", ")
     });

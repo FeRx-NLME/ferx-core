@@ -11968,10 +11968,14 @@ pub enum SaemKernel {
 }
 
 impl SaemKernel {
-    /// ferx's own set: proposals from the population cross between far apart parts of a posterior,
-    /// where the data are few; the Hamiltonian transition does the rest.
-    pub const FERX: Self =
-        Self::Moves(SaemMoves::of(&[(SaemMove::Population, 2), (SaemMove::Hmc, 1)]));
+    /// ferx's own set: proposals from the population cross between far apart parts of a posterior
+    /// where the data are few, jumps between a subject's modes where they are many, and the
+    /// Hamiltonian transition does the rest.
+    pub const FERX: Self = Self::Moves(SaemMoves::of(&[
+        (SaemMove::Population, 2),
+        (SaemMove::Jump, 1),
+        (SaemMove::Hmc, 1),
+    ]));
     /// NONMEM's: `ISAMPLE_M1`, `ISAMPLE_M1B`, `ISAMPLE_M2` and `ISAMPLE_M3` at their default 2.
     pub const NONMEM: Self = Self::Moves(SaemMoves::of(&[
         (SaemMove::Population, 2),
@@ -12013,6 +12017,10 @@ pub enum SaemMove {
     RandomWalk,
     /// A sweep of random walks, one effect at a time (NONMEM's mode 3).
     Componentwise,
+    /// A draw at one of a subject's modes, where more than one was found, by its Metropolis
+    /// ratio. It adds to the mode that [`Self::Hmc`] keeps, so a set with this one has that one
+    /// too.
+    Jump,
 }
 
 impl SaemMove {
@@ -12024,11 +12032,18 @@ impl SaemMove {
             Self::Hmc => "hmc",
             Self::RandomWalk => "random_walk",
             Self::Componentwise => "componentwise",
+            Self::Jump => "jump",
         }
     }
 
-    pub const ALL: [Self; 5] =
-        [Self::Population, Self::Past, Self::Hmc, Self::RandomWalk, Self::Componentwise];
+    pub const ALL: [Self; 6] = [
+        Self::Population,
+        Self::Past,
+        Self::Jump,
+        Self::Hmc,
+        Self::RandomWalk,
+        Self::Componentwise,
+    ];
 }
 
 /// Up to eight moves with their number per iteration, in order.
@@ -12051,10 +12066,12 @@ impl SaemMoves {
         Self { of, len }
     }
 
-    /// `None` where there is no move, one too many, or one made no times.
+    /// `None` where there is no move, one too many, one made no times, or a jump without hmc.
     pub fn new(moves: &[(SaemMove, u16)]) -> Option<Self> {
         let fits = !moves.is_empty() && moves.len() <= Self::MAX;
-        (fits && moves.iter().all(|m| m.1 > 0)).then(|| Self::of(moves))
+        let has = |of| moves.iter().any(|m| m.0 == of);
+        let modes = !has(SaemMove::Jump) || has(SaemMove::Hmc);
+        (fits && modes && moves.iter().all(|m| m.1 > 0)).then(|| Self::of(moves))
     }
 
     pub fn as_slice(&self) -> &[(SaemMove, u16)] {

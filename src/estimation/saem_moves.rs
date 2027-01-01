@@ -5,7 +5,7 @@
 //! [`Past`]'s moments follow the chain's past, and that ever less.
 
 use crate::estimation::saem::{mh_steps, mh_steps_componentwise, MhScratch};
-use crate::estimation::saem_hmc::{from_population, transition, Chain, Posterior, Target};
+use crate::estimation::saem_hmc::{from_population, jump, transition, Chain, Posterior, Target};
 use crate::estimation::saem_levels as levels;
 use crate::types::{SaemKernel, SaemMove};
 use ferx_model::dist::StandardNormal;
@@ -173,6 +173,13 @@ pub(crate) fn run(
         let rate = match of {
             SaemMove::Population => {
                 ((0..times).filter(|_| from_population(chain, target, rng)).count(), times)
+            }
+            SaemMove::Jump => {
+                let mut rate = (0, 0);
+                for moved in (0..times).filter_map(|_| jump(chain, at?, target, rng)) {
+                    rate = (rate.0 + usize::from(moved), rate.1 + 1);
+                }
+                rate
             }
             SaemMove::Past => {
                 let past = past.as_deref();

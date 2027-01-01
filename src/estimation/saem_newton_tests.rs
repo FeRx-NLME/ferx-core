@@ -615,7 +615,7 @@ fn a_moved_eta_moves_its_corrections() {
         let scale = DMatrix::from_diagonal(&DVector::from_vec(vec![1.0, a]));
         let prior = DMatrix::zeros(2, 2);
         let (l, h) = (&scale * &l, prior.clone());
-        let at = Posterior { mode: moved(&mode), h, l, laplace: true, prior };
+        let at = Posterior { mode: moved(&mode), h, l, laplace: true, prior, others: Vec::new() };
         let g = DVector::from_vec(vec![g[0], g[1] / a]);
         Correction::of(&metric(&at, None), moved(&z), &g, 0.6, 0.6, &[])
     };
@@ -830,7 +830,7 @@ fn steady(gain: f64, n_eta: usize, n_kappa: usize) -> [DMatrix<f64>; 2] {
 fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
     let of = |v: f64| DMatrix::from_element(1, 1, v);
     let (h, l, prior) = (of(sd.powi(-2)), of(sd), of(0.0));
-    let at = [Some(Posterior { mode: vec![mode], h, l, laplace: true, prior })];
+    let at = [Some(Posterior { mode: vec![mode], h, l, laplace: true, prior, others: Vec::new() })];
     let newton = Newton {
         smooth: vec![true],
         jumps: vec![Vec::new()],
@@ -1531,7 +1531,8 @@ fn the_metric_follows_omega() {
     let (mode, m) = posterior(&then);
     let l = m.cholesky().expect("a covariance").l();
     let h = &data + &then;
-    let at = Posterior { mode: mode.data.into(), h, l, laplace: true, prior: then };
+    let at =
+        Posterior { mode: mode.data.into(), h, l, laplace: true, prior: then, others: Vec::new() };
     let (mode, m) = metric(&at, Some(now.clone()));
     let want = posterior(&now);
     assert!((mode - want.0).amax() < 1e-12 && (m - want.1).amax() < 1e-12);

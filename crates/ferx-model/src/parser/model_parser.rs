@@ -14982,6 +14982,10 @@ fn saem_kernel(value: &str) -> Result<crate::types::SaemKernel, String> {
             }
         }
     }
+    let has = |of| moves.iter().any(|m| m.0 == of);
+    if has(SaemMove::Jump) && !has(SaemMove::Hmc) {
+        return wrong("`jump` goes between the modes that `hmc` keeps: add `hmc`".into());
+    }
     match SaemMoves::new(&moves) {
         Some(moves) => Ok(SaemKernel::Moves(moves)),
         None => wrong(format!("{} kernels — at most {} fit", moves.len(), SaemMoves::MAX)),

@@ -57,7 +57,7 @@ fn every_set_samples_the_exact_posterior() {
                 cells: &cells,
                 instead: (1, 1),
             };
-            let past = Mutex::new(Past::default());
+            let past = Mutex::new(super::Past::default());
             let mut rng = StdRng::seed_from_u64(7);
             let mut scratch = MhScratch::default();
             scratch.begin_subject(&model, &s, &p.theta, n_eta);
@@ -76,7 +76,9 @@ fn every_set_samples_the_exact_posterior() {
                 })
                 .collect();
             let label = format!("{set:?}, {} κ", model.n_kappa);
-            assert!(accepted.iter().all(|&a| a > 1000), "{label}: {accepted:?}");
+            // A posterior with one hill gets no jump.
+            let moving = |(&a, m): (&usize, &(SaemMove, u16))| a > 1000 || m.0 == Jump && a == 0;
+            assert!(accepted.iter().zip(set.moves()).all(moving), "{label}: {accepted:?}");
             assert!((chain.nll - target.nll(&chain.z)).abs() < 1e-9, "{label}: the kept value");
             assert_moments(&label, &draws[2000..], &mean, &cov);
         }
@@ -149,7 +151,8 @@ fn a_fit_says_what_it_ran() {
     let ran = |f: &FitResult| f.saem_kernels.clone().unwrap_or_default();
     let ferx = fit(SaemKernel::FERX, false);
     let text = ran(&ferx);
-    assert!(text.starts_with("population 2 (") && text.contains("% accepted), hmc 1 ("), "{text}");
+    assert!(text.starts_with("population 2 (") && text.contains("% accepted), jump 1 ("), "{text}");
+    assert!(text.contains("), hmc 1 ("), "{text}");
     assert_eq!(ferx.saem_n_subjects_hmc, Some(6));
     let nonmem = fit(SaemKernel::NONMEM, false);
     let text = ran(&nonmem);
