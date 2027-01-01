@@ -1915,6 +1915,8 @@ At 4000 draws the standard errors are still reported, with a note, if the numeri
 each is below its sampling error; above it none are, which happens on models whose likelihood
 has very flat directions. 4000 is a bound on cost only.
 
+#### Against exact integration
+
 Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
 Carlo error. Against exact integration on 14 models with one to five effects (Gaussian,
 event, mixture and user-defined densities) every standard error was within 6 %, and most
