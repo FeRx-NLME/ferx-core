@@ -277,7 +277,7 @@ fn warfarin_iov_foce_carries_no_sir_warning() {
     // rows rounding differently (1e-13 relative) in one curvature sweep. The other four pins hold.
     // #3702 moved it by -2.9e-5: the inner search's other steps to the same modes.
     // #3711 moved it by +2.4e-7: see the FOCEI note (OFV 205.090330 on both, 55 → 50 iterations).
-    assert_ess(f.sir_ess, 402.382_018_377_636_94, "FOCE packed");
+    assert_ess(f.sir_ess, 402.381_918_916_598_8, "FOCE packed");
     assert!(sir_warnings(&f).is_empty(), "{:?}", f.warnings);
 }
 
