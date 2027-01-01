@@ -27,8 +27,9 @@ where `dW` is a vector of independent Wiener increments.  The diagonal entries
 
 ferx-core estimates the diffusion variances with a continuous-discrete Extended Kalman
 Filter (EKF). Between records the state mean and its covariance `P` (the Riccati equation)
-are integrated together, as one system under the ODE solver's tolerances
-([Tornøe et al., 2005](https://doi.org/10.1007/s11095-005-5269-5)); at each observation the filter predicts it, scores the innovation, and
+move together ([Tornøe et al., 2005](https://doi.org/10.1007/s11095-005-5269-5)): in closed form
+where the `[odes]` are [linear](ode-models.qmd#linear-exact), otherwise
+integrated as one system under the ODE solver's tolerances. At each observation the filter predicts it, scores the innovation, and
 conditions on it:
 
 ```
@@ -303,10 +304,11 @@ quantity that grows without bound. A right-hand side reading `TAFD`, `T` or `TIM
 `SS=1` record is named by `W_STEADY_STATE_ABSOLUTE_TIME` at check time, with or without a
 `[diffusion]` block.
 
-The run-in is the cost of the train the record abbreviates, paid on every objective
-evaluation: on the fixture above one evaluation takes 569 ms with the `SS=1` record against
-996 ms with the 41 explicit records and 58 ms with the record read as a single dose (debug
-build; the run-in stops after 16–21 cycles).
+Near saturation a steady state takes far more doses to reach than any train of pulses
+expands. With `VMAX = 9` and `KM = 50` at 100 mg every 12 h the trough is 576 mg, and the
+filter starts from it. The ordinary ODE path, which `predict()` and
+`simulate()` run, still stops after 50 doses there, and its warning says so. With a `VMAX` of 8.33 or less the dose exceeds what is eliminated in `II`, no steady
+state exists, and the non-convergence warning appears.
 
 ## ferx-r usage note
 
