@@ -354,7 +354,8 @@ The per-kind check against reconverged finite differences of the objective is in
   statistic, so they move by Fisher scoring on their exact score, one step per
   SAEM iteration (NONMEM's rule for such parameters) and to convergence per
   MCEM iteration. Gaussian ETAs keep their closed form. Where the density is
-  positive at its edge SAEM takes [another score](#edge-score).
+  positive at its edge SAEM takes [another score](#edge-score), and IMP and
+  IMPMAP run it [on its normal score](#normal-scores).
 - **Bayes**: the η and θ moves score the exact prior (so the shape θs are
   sampled against it). A density group's Ω block has no conjugate update, so it
   moves by a Metropolis step on its log-Cholesky factor, under the marginal the
@@ -413,11 +414,9 @@ best without it (7 of 480 with 3 to 12 subjects more than 3, at most 5.3). Compa
 second seed.
 
 SAEM cannot do this for the margin of a copula, a density cut by `truncated`, or a
-model without gradients. It then warns, by name, that the width is unreliable. IMP and IMPMAP report the
-second moment of their draws as ω for a density with a bounded support, which is not
-its estimate: near it for a uniform, far off for a `gpd` (0.66 for 0.2 on one data
-set). VI stops on such an effect with an
-objective that is not finite. A form without
+model without gradients. It then warns, by name, that the width is unreliable;
+`saem_kernel = hmc` fits the first two [on their normal score](#normal-scores),
+and is also the more accurate on the kinds above. A form without
 an edge, which AGQ fits too, is a fixed uniform on (0, 1) with its width as a θ:
 
 ```
@@ -431,6 +430,29 @@ an edge, which AGQ fits too, is a fixed uniform on (0, 1) with its width as a θ
   S  = ETA_CL
   CL = TVCL * exp(WIDTH * (2 * S - 1))
 ```
+
+### Densities that run on their normal score {#normal-scores}
+
+Some densities are fitted as a function of a standard normal score $z$,
+$\eta = F^{-1}(\Phi(z); \psi)$ (the probability integral transform; Nelson et al.
+2006, Liu and Yu 2008). The prior of $z$ is normal and has no edge; $\psi$ (ω and
+the shape θs) sits in the data term, where it is estimated like a θ without a
+random effect. Estimates, ω, EBEs, shrinkage and the conditional distribution are
+reported on the effect's own scale.
+
+| Method | Effects that run on their score |
+|---|---|
+| IMP, IMPMAP, SAEM with `saem_kernel = hmc` | `uniform`, `arcsine`, `loguniform`, `pareto`, `gpd` |
+| VI | those and every other density with a bounded support |
+| FOCEI, Laplace | those with a kink or an edge |
+
+A positive edge moves with $\psi$, so on the effect's own scale EM can only shrink
+the width: a $\psi$ that puts one draw outside has likelihood zero (Punzo and
+Bagnato, arXiv 2006.12180, appendix D).
+
+SAEM's random walk would move such a θ slowly, so under the default
+`saem_kernel = rw` (and `imh`) SAEM keeps the effect's scale and its
+[edge score](#edge-score).
 
 ## Reporting
 
@@ -516,11 +538,13 @@ eta_effect_quantiles, eta_effects}` give the rest.
 Seven kinds have a kink or a hard edge where their density is still positive:
 `laplace` and `symtriangular` (the peak), `uniform`, `arcsine`, `loguniform`
 and `pareto` (the edges), and `gpd` (its upper edge for ω < 1). A method whose
-reported objective reads the prior's curvature at the EBE gets a curvature that
-does not exist at a kink and cannot see an edge. So these kinds are
-**refused** with `E_DENSITY_UNSUPPORTED`, naming the ETA, under FOCE, FOCEI, the
-Gauss–Newton pair, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
-`saem_ofv = focei`. They run under:
+reported objective reads the prior's curvature at the EBE cannot use them as
+written, so FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
+`saem_ofv = focei` under `saem_kernel = hmc` read them
+[on their normal score](#normal-scores). FOCE, the Gauss–Newton pair and
+`saem_ofv = focei` under the random walk refuse them with `E_DENSITY_UNSUPPORTED`, as does any method
+for the rare model that has no score form (the message says why). They also run
+under:
 
 - **IMP / IMPMAP**: `ofv`, AIC and BIC are the importance-sampling `−2 log L`
   (`ofv_type: importance_sampling` in the YAML), not the final Laplace pass an
@@ -531,9 +555,14 @@ Gauss–Newton pair, Laplace, VI's `vi_final_ofv = laplace` and SAEM's
   omitted.
 - **Bayes**, whose posterior intervals need no curvature.
 
-The covariance step (and SIR, whose proposal is that step's matrix)
-differentiates the FOCE/Laplace objective, so it is skipped for these kinds
-with `W_DENSITY_NO_COVARIANCE`; fit with `method = bayes` for intervals.
+The covariance step (and SIR, whose proposal is that step's matrix) on a stage
+that does not run on the normal score is skipped for these kinds with
+`W_DENSITY_NO_COVARIANCE`; fit with `method = bayes` for intervals. A stage on
+the normal score runs it. There a kink that is not at an edge (`laplace`,
+`symtriangular`, `pgeneralizedgaussian` with a shape below 2) stays in the
+objective, whose curvature then sits in the kinks and is not seen by a Hessian
+at one point: standard errors use `covariance_method = s`, the variance of the
+score, whatever was asked, and the fit says so.
 
 ## Validation
 

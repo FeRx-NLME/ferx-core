@@ -276,13 +276,17 @@ MCEM iterations themselves are not affected.
   from the current proposal and re-centre it on their weighted mean and
   covariance, as NONMEM does across `NITER` under `EONLY=1`. A pass with too few
   effective draws to estimate a covariance (fewer than 2(d + 1) for d sampled
-  random effects) stops there and keeps the last good proposal.
+  random effects) has missed most of the posterior: it moves the centre to its
+  draw of highest posterior density, keeps the covariance, and the next pass goes
+  on from there. That reaches a mode the EBE search missed, as with a lag time
+  whose random effect makes the likelihood jump.
 - **Fresh final draws.** The pilots only choose the proposal, and the reported
   marginal comes from K new draws, so it stays unbiased.
 - **A prior component.** The final proposal and the pilots keep at least 10% of
   the prior `N(0, Ω)`, as in the [defensive mixture](#defensive-mixture); a larger
-  `imp_defensive_alpha` is kept. Re-centring cannot reach a second mode, and
-  the prior's bounded weights can.
+  `imp_defensive_alpha` is kept. Re-centring on the moments alone cannot reach a
+  second mode, and the prior's bounded weights can, unless that mode lies far out
+  in the prior.
 
 Each pass costs one more K draws per subject, so the default evaluation costs 6×
 the single-proposal one (pembrolizumab, K = 3000: 1.9 s to 12.7 s per evaluation
@@ -342,8 +346,11 @@ pembrolizumab), and the worst-subject ESS / K rises on all but warfarin
 
 If the worst subject ends with fewer than 10 effective draws, the fit adds a
 warning to `FitResult.warnings`: the marginal tends to read high and the MC SE
-understates the error. Raise `imp_samples`, and turn adaptation back on if it was
-off.
+understates the error. A possible cause is a posterior mode that the proposal
+misses. Only a pilot pass with too few effective draws moves the proposal: one with
+enough of them around a lower mode does not notice the higher one, and then there is no
+warning. Raise `imp_samples`, so that the pilot passes find it, compare two values of
+`imp_seed`, and turn adaptation back on if it was off.
 
 ## Algorithm
 

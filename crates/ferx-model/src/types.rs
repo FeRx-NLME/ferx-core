@@ -5602,6 +5602,9 @@ pub struct CompiledModel {
     /// `density` (κ positions `0..n_kappa`); every occasion's κ follows it. Empty for
     /// Gaussian IOV.
     pub kappa_densities: Vec<crate::stats::eta_density::EtaDensity>,
+    /// The model with its random effects in normal scores, where a density has an edge or a kink
+    /// (`stats::normal_scores`), or why it has none; `None` where nothing asks for one.
+    pub normal_scores: Option<Result<Box<crate::stats::normal_scores::NormalScores>, String>>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.
@@ -5884,11 +5887,8 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
-    /// False only where the model text rules out that a random effect makes the likelihood jump:
-    /// no condition and no `floor`, `ceil`, `round` or `mod` in a block that reaches it, none on a
-    /// random effect in `[individual_parameters]`. Dose times are not in it
-    /// ([`Self::random_effect_moves_a_dose_time`]). SAEM's corrected statistics need this.
-    pub likelihood_may_jump: bool,
+    /// What [`Self::jump_axes`] reads; `None` says that every random effect may move a jump.
+    pub jump_sources: Option<crate::parser::jump_sources::JumpSources>,
     /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
     pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
@@ -6060,8 +6060,10 @@ impl AbsorptionOdeEquivalent {
     /// as a parse warning rather than failing the primary parse (#1008). The source contains
     /// no `pk one_cpt_transit`/…/`pk two_cpt_ig` line, so this parse cannot recurse into the
     /// desugar that produced it.
-    pub(crate) fn build(source: &str) -> Result<Self, String> {
-        let built = crate::parser::model_parser::parse_model_string(source)?;
+    pub(crate) fn build(source: &str, normal_scores: bool) -> Result<Self, String> {
+        use crate::parser::model_parser::{parse_full_model_with, ParseBindings};
+        let bindings = ParseBindings { normal_scores, ..ParseBindings::default() };
+        let built = parse_full_model_with(source, &bindings)?.model;
         Ok(Self { built: Box::new(built) })
     }
 
@@ -6550,6 +6552,9 @@ impl CompiledModel {
         // Runs whether or not the primary carries an `ode_spec`.
         if let Some(eq) = self.absorption_ode_equivalent.as_mut() {
             eq.sync_solver_opts(opts);
+        }
+        if let Some(Ok(scores)) = self.normal_scores.as_mut() {
+            scores.model.sync_ode_solver_opts(opts);
         }
     }
 
@@ -8703,6 +8708,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // A token arm ahead of the prose ones, whose "covariance step" arms read failure.
         (WarningSeverity::Warning, WarningCode::CovarianceStep)
     } else if lower.starts_with("w_density_foce_conditional")
+        // The same kind of finding: what the stage's objective is worth on this model.
+        || lower.starts_with("w_likelihood_not_smooth")
         || lower.starts_with("w_density_no_objective")
     {
         // #2669: what a density fit's objective is. Token arm ahead of the prose ones, whose

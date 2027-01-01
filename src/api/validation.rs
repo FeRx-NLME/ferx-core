@@ -4514,6 +4514,75 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_LIKELIHOOD_NOT_SMOOTH`: a random effect moves a jump or a kink of the likelihood
+/// ([`CompiledModel::not_smooth`]) and the last stage that estimates assumes a smooth one. FOCE,
+/// FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI do; after SAEM, IMP or IMPMAP only the
+/// standard errors do, and only a jump is reported there. Of a trailing `agq_eval_only` stage
+/// only its OFV is in doubt. One warning per fit.
+pub(crate) fn check_smooth_likelihood(
+    model: &CompiledModel, population: &Population, options: &FitOptions,
+) -> Option<Diagnostic> {
+    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, FoceI, Imp, Impmap, Laplace, Saem, Vi};
+    let found = model.not_smooth(&population.subjects)?;
+    use crate::types::DoseAttr;
+    let what = match &found.parameter {
+        Some((d, DoseAttr::Duration)) => {
+            format!("the duration {d} of an infusion or a zero-order input")
+        }
+        Some((r, DoseAttr::Rate)) => format!("the rate {r} of an infusion"),
+        Some((lag, _)) if found.jumps => format!("the lag time {lag} of a bolus dose"),
+        Some((lag, _)) => format!("the lag time {lag} of an absorbed or infused dose"),
+        None => "a condition or a rounding".to_string(),
+    };
+    let others = if found.others { ", among others" } else { "" };
+    let (does, off, advice) = if found.jumps {
+        ("jumps", "far off", "Use method = saem, and score with imp.")
+    } else {
+        ("has a kink", "off", "Compare with method = saem, scored with imp.")
+    };
+    // The stage whose estimates are reported, and what it says of them.
+    let last = options.method_chain().last().copied();
+    let estimates = options.covariance_stage().filter(|_| !options.evaluation_only_chain());
+    let mut rest = Vec::new();
+    if let Some(m) = estimates {
+        let method = m.label();
+        match m {
+            Foce | FoceI | FoceGn | FoceGnHybrid | Laplace | Vi => {
+                let ofv = if last == estimates && m != Vi { ", the OFV" } else { "" };
+                rest.push(format!(
+                    "{method} assumes a smooth likelihood: the estimates{ofv} and the standard \
+                     errors can be {off}. {advice}"
+                ));
+            }
+            Saem | Imp | Impmap if found.jumps && options.run_covariance_step => {
+                rest.push(format!(
+                    "The estimates of {method} allow for that, its standard errors do not: they \
+                     come from a FOCEI or Laplace objective, which assumes a smooth likelihood, \
+                     and can be far off."
+                ));
+            }
+            _ => {}
+        }
+    }
+    if last == Some(Laplace) && options.agq_eval_only {
+        rest.push(format!(
+            "The OFV is evaluated by {}, which assumes a smooth likelihood, and can be {off}: \
+             score with imp.",
+            Laplace.label()
+        ));
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let verb = if found.effects.len() == 1 { "moves" } else { "move" };
+    let message = format!(
+        "W_LIKELIHOOD_NOT_SMOOTH: {} {verb} {what}{others}, so the likelihood {does}. {}",
+        found.effects.join(", "),
+        rest.join(" ")
+    );
+    Some(Diagnostic::warning("W_LIKELIHOOD_NOT_SMOOTH", message).with_block("fit_options"))
+}
+
 /// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
 /// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
 /// `H̃` weights a censored row by its observed curvature, which turns negative once the
@@ -8703,6 +8772,10 @@ mod residual_correlation_tests;
 mod kappa_weight_tests;
 
 #[cfg(test)]
+#[path = "tests/smooth_likelihood_tests.rs"]
+mod smooth_likelihood_tests;
+
+#[cfg(test)]
 #[path = "tests/vi_option_tests.rs"]
 mod vi_option_tests;
 
@@ -9445,6 +9518,8 @@ pub fn validate_model_file_with(
                     // to arm: parsing stamped the file's `bloq_method` onto the model (#1824),
                     // so `bloq_in_force` already answers with it — an arm here was measured
                     // inert (deleting it left `zero_dv_check_report` green on both methods).
+                    let options = &parsed.fit_options;
+                    diags.extend(check_smooth_likelihood(&parsed.model, &population, options));
                     diags.extend(check_zero_dv_magnitude_only(
                         &parsed.model,
                         &population,

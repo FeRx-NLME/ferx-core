@@ -325,11 +325,13 @@ fn eval_defensive_alpha(options: &FitOptions) -> f64 {
     }
 }
 
-/// What a pilot pass keeps of its draws: the ESS fraction and the weighted moments.
+/// What a pilot pass keeps of its draws: the ESS fraction, the weighted moments, and the draw
+/// of highest posterior density where that is above the centre's ([`Kept::higher_than`]).
 struct PilotMoments {
     ess_fraction: f64,
     mean: Vec<f64>,
     second_moment: DMatrix<f64>,
+    higher: Option<Vec<f64>>,
 }
 
 /// One pilot pass: [`subject_is_draws_with`] at unit scale, without the per-draw `Vec`s it
@@ -341,7 +343,7 @@ fn subject_pilot_moments(
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, mixture: Option<&DefensiveMixture>,
 ) -> PilotMoments {
-    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
+    let mut kept = Kept::new(k_samples * d);
     let Some(log_w) = is_log_weights(
         obs_nll,
         eta_hat,
@@ -356,18 +358,20 @@ fn subject_pilot_moments(
         1.0,
         false,
         mixture,
-        Some(&mut flat),
+        Some(&mut kept),
     ) else {
         return PilotMoments {
             ess_fraction: 0.0,
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
+            higher: None,
         };
     };
     let (_, weights) = logsumexp_with_normalised(&log_w);
     let ess_fraction = ess_from_weights(&weights) / (k_samples as f64);
-    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
-    PilotMoments { ess_fraction, mean, second_moment }
+    let (mean, second_moment) = weighted_moments(&weights, &kept.flat, d);
+    let higher = kept.higher_than(eta_hat.as_slice(), obs_nll, omega_inv, scratch);
+    PilotMoments { ess_fraction, mean, second_moment, higher }
 }
 
 /// The proposal centre and precision a pilot's weighted moments give, or `None`
@@ -390,9 +394,18 @@ fn proposal_from_moments(draws: &PilotMoments, k: usize) -> Option<(DVector<f64>
 /// Move one subject's proposal onto its posterior: each of `passes` pilot passes
 /// draws `k_samples` from the current proposal and re-centres it on their
 /// weighted mean and covariance, as IMP does across iterations and NONMEM
-/// `EONLY=1` across `NITER` (#2653). A pass whose moments are unusable
-/// ([`proposal_from_moments`]) ends the adaptation at the last good proposal, so
-/// a subject no pilot can improve keeps the one it came in with.
+/// `EONLY=1` across `NITER` (#2653).
+///
+/// A pass whose moments are unusable ([`proposal_from_moments`]) has mostly missed the
+/// posterior: the centre it was given is a lower mode, as where the likelihood jumps in a lag
+/// time and the inner search ended on the wrong side. It moves the centre to its draw of
+/// highest posterior density, or leaves it where no draw is higher, keeps the covariance, and
+/// the next pass goes on from there.
+///
+/// The pilots only choose the proposal. The marginal is read from draws of a stream of their
+/// own ([`pilot_seed`]), independent of the choice, so the likelihood's estimate stays
+/// unbiased (`-2 log` of it reads high where effective draws are few). A pass with enough
+/// effective draws around a lower mode is not recognised and moves nothing.
 ///
 /// The covariance is used as the Student-t *scale*, a little wider than the
 /// posterior, which suits a proposal. It is not capped at Ω as in the MCEM
@@ -425,7 +438,11 @@ fn adapt_proposal(
         );
         match proposal_from_moments(&draws, k_samples) {
             Some((m, p)) => (center, h) = (m, p),
-            None => break,
+            None => {
+                if let Some(b) = draws.higher {
+                    center = DVector::from_vec(b);
+                }
+            }
         }
     }
     (center, h)
@@ -478,14 +495,16 @@ pub(crate) fn marginal_reliability_warning(r: &ImportanceSamplingResult) -> Opti
         return None;
     }
     let fix = if r.adapt_passes == 0 {
-        "Set `imp_adapt_passes` above 0 or raise `imp_samples`."
+        "Set `imp_adapt_passes` above 0, so that pilot passes look for it, or raise `imp_samples`."
     } else {
-        "Raise `imp_samples`."
+        "Raise `imp_samples`, so that the pilot passes find it, and compare two values of \
+         `imp_seed`."
     };
     Some(format!(
         "IMP: the marginal −2 log L is unreliable: the worst subject has {worst:.1} effective \
          draws of K = {}. With so few, the marginal tends to read high and its MC SE \
-         understates the error. {fix}",
+         understates the error. A possible cause is a mode of the posterior that the proposal \
+         misses, as with two modes or where the likelihood jumps in a lag time. {fix}",
         r.n_samples
     ))
 }
@@ -1297,6 +1316,9 @@ pub(crate) struct SubjectDraws {
     /// Weighted second moment `Σₖ w̃ᵢₖ ηᵢₖ ηᵢₖᵀ` (d×d) — the per-subject Ω
     /// sufficient statistic.
     pub second_moment: DMatrix<f64>,
+    /// The place in `etas` of the draw of highest posterior density; `None` where no draw has a
+    /// finite one, and on the Rao-Blackwell path.
+    pub highest: Option<usize>,
 }
 
 impl SubjectDraws {
@@ -1313,6 +1335,7 @@ impl SubjectDraws {
             weights: Vec::new(),
             mean: vec![0.0; n_eta],
             second_moment: DMatrix::zeros(n_eta, n_eta),
+            highest: None,
         }
     }
 }
@@ -1651,7 +1674,8 @@ pub(crate) fn subject_is_draws_frem_rb(
         }
     }
 
-    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment })
+    let highest = None;
+    Some(SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, highest })
 }
 
 /// Draw `K` importance samples for one subject from a proposal centered at the
@@ -1712,6 +1736,33 @@ pub(crate) fn subject_is_draws(
 /// `[η, κ₁..κ_K]` of an IOV subject (the IMP/IMPMAP E-step, #2301).
 pub(crate) type SampleObsNll<'a> = dyn Fn(&[f64], &mut EventPkParams) -> f64 + 'a;
 
+/// The draws of [`is_log_weights`], stored flat, and the one of highest posterior density.
+struct Kept {
+    flat: Vec<f64>,
+    /// `log p(y|b)p(b)` up to the prior's constant, and the draw's place.
+    highest: (f64, usize),
+}
+
+impl Kept {
+    fn new(capacity: usize) -> Self {
+        Kept { flat: Vec::with_capacity(capacity), highest: (f64::NEG_INFINITY, 0) }
+    }
+
+    /// The highest draw where its posterior density is above that of the `center` it was drawn
+    /// around.
+    fn higher_than(
+        &self, center: &[f64], obs_nll: &SampleObsNll<'_>, omega_inv: &DMatrix<f64>,
+        scratch: &mut EventPkParams,
+    ) -> Option<Vec<f64>> {
+        let (d, (highest, at)) = (center.len(), self.highest);
+        let c = DVector::from_row_slice(center);
+        let own = -obs_nll(center, scratch) - 0.5 * c.dot(&(omega_inv * &c));
+        // A centre without a finite density is below any draw with one.
+        let above = highest.is_finite() && !(own >= highest);
+        above.then(|| self.flat[at * d..(at + 1) * d].to_vec())
+    }
+}
+
 /// Draw `K` importance samples for one subject and return their log importance
 /// weights `log p(y|b) + log p(b) − log q(b)`, in draw order. The one sampler
 /// behind both the MCEM E-step ([`subject_is_draws_with`]) and the
@@ -1726,7 +1777,7 @@ fn is_log_weights(
     obs_nll: &SampleObsNll<'_>, eta_hat: &DVector<f64>, h: &DMatrix<f64>, omega_inv: &DMatrix<f64>,
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
-    mut keep: Option<&mut Vec<f64>>,
+    mut keep: Option<&mut Kept>,
 ) -> Option<Vec<f64>> {
     let mut rng = StdRng::seed_from_u64(seed);
 
@@ -1817,8 +1868,12 @@ fn is_log_weights(
         };
 
         log_w.push(log_p_y + log_p_eta - log_q);
-        if let Some(etas) = keep.as_deref_mut() {
-            etas.extend_from_slice(&eta_sample);
+        if let Some(kept) = keep.as_deref_mut() {
+            kept.flat.extend_from_slice(&eta_sample);
+            let density = log_p_y - 0.5 * quad_form;
+            if density > kept.highest.0 {
+                kept.highest = (density, sample_idx);
+            }
         }
     }
 
@@ -1836,7 +1891,7 @@ pub(crate) fn subject_is_draws_with(
     log_det_omega: f64, d: usize, k_samples: usize, nu: f64, seed: u64,
     scratch: &mut EventPkParams, iscale: f64, use_sobol: bool, mixture: Option<&DefensiveMixture>,
 ) -> SubjectDraws {
-    let mut flat: Vec<f64> = Vec::with_capacity(k_samples * d);
+    let mut kept = Kept::new(k_samples * d);
     let Some(log_w) = is_log_weights(
         obs_nll,
         eta_hat,
@@ -1851,7 +1906,7 @@ pub(crate) fn subject_is_draws_with(
         iscale,
         use_sobol,
         mixture,
-        Some(&mut flat),
+        Some(&mut kept),
     ) else {
         return SubjectDraws {
             log_marginal: 0.0,
@@ -1860,6 +1915,7 @@ pub(crate) fn subject_is_draws_with(
             weights: Vec::new(),
             mean: vec![0.0; d],
             second_moment: DMatrix::zeros(d, d),
+            highest: None,
         };
     };
 
@@ -1867,10 +1923,11 @@ pub(crate) fn subject_is_draws_with(
     let log_marginal = lse - (k_samples as f64).pln();
     let ess = ess_from_weights(&weights);
     let ess_fraction = ess / (k_samples as f64);
-    let (mean, second_moment) = weighted_moments(&weights, &flat, d);
-    let etas: Vec<Vec<f64>> = flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
+    let (mean, second_moment) = weighted_moments(&weights, &kept.flat, d);
+    let etas: Vec<Vec<f64>> = kept.flat.chunks_exact(d).map(<[f64]>::to_vec).collect();
 
-    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment }
+    let highest = kept.highest.0.is_finite().then_some(kept.highest.1);
+    SubjectDraws { log_marginal, ess_fraction, etas, weights, mean, second_moment, highest }
 }
 
 /// Weighted first and second moments `Σₖ w̃ₖ ηₖ` and `Σₖ w̃ₖ ηₖ ηₖᵀ` of draws stored flat,
@@ -4639,14 +4696,55 @@ mod tests {
 
     /// A likelihood far sharper than anything the pilot can land on leaves one
     /// draw holding the weight, whose covariance is not positive-definite. The
-    /// input must survive whole. The ESS floor is pinned separately, by
-    /// `proposal_from_moments_needs_enough_effective_draws`: this fixture stops
-    /// at the Cholesky with or without it.
+    /// centre moves to the closest draw and the precision survives. 600 draws of
+    /// a density of about 0.35 there leave a gap of about 0.005.
     #[test]
-    fn adapt_proposal_keeps_the_proposal_when_one_draw_holds_the_weight() {
+    fn adapt_proposal_moves_to_the_best_draw_when_one_holds_the_weight() {
         let nll = normal_nll(0.3, 1e-7);
         let (center, h) = adapt_1d(&nll, 0.0, 1.0, 200, 3, None);
-        assert_eq!((center[0], h[(0, 0)]), (0.0, 1.0));
+        assert!((center[0] - 0.3).abs() < 0.03, "centre {}", center[0]);
+        assert_eq!(h[(0, 0)], 1.0);
+        // No draw is higher than a centre on the mode itself: it stays.
+        let (center, h) = adapt_1d(&nll, 0.3, 1.0, 200, 3, None);
+        assert_eq!((center[0], h[(0, 0)]), (0.3, 1.0));
+    }
+
+    /// Where every pass has usable moments the proposal is the one of the moments
+    /// alone, bit for bit: the best draw is not read.
+    #[test]
+    fn adapt_proposal_on_an_easy_subject_follows_the_moments_alone() {
+        let nll = normal_nll(2.0, 0.5);
+        let mix = DefensiveMixture::new(&scalar(1.0), 1, IS_EVAL_DEFENSIVE_ALPHA);
+        let (mut center, mut h) = (DVector::from_element(1, 1.5), scalar(5.0));
+        for pass in 0..3 {
+            let (k, seed) = (500, pilot_seed(17, pass));
+            let sc = &mut EventPkParams::default();
+            let d = subject_is_draws_with(
+                &nll,
+                &center,
+                &h,
+                &scalar(1.0),
+                0.0,
+                1,
+                k,
+                5.0,
+                seed,
+                sc,
+                1.0,
+                false,
+                mix.as_ref(),
+            );
+            let moments = PilotMoments {
+                ess_fraction: d.ess_fraction,
+                mean: d.mean,
+                second_moment: d.second_moment,
+                higher: None,
+            };
+            (center, h) = proposal_from_moments(&moments, k).expect("usable moments");
+        }
+        let got = adapt_1d(&nll, 1.5, 5.0, 500, 3, mix.as_ref());
+        assert_eq!(got.0[0].to_bits(), center[0].to_bits());
+        assert_eq!(got.1[(0, 0)].to_bits(), h[(0, 0)].to_bits());
     }
 
     #[test]
@@ -4673,7 +4771,12 @@ mod tests {
     }
 
     fn pilot(ess_fraction: f64, mean: f64, second_moment: f64) -> PilotMoments {
-        PilotMoments { ess_fraction, mean: vec![mean], second_moment: scalar(second_moment) }
+        PilotMoments {
+            ess_fraction,
+            mean: vec![mean],
+            second_moment: scalar(second_moment),
+            higher: None,
+        }
     }
 
     #[test]
@@ -4788,6 +4891,7 @@ mod tests {
         assert!(msg.contains("has 3.5 effective draws of K = 1000"), "{msg}");
         assert!(msg.contains("tends to read high"), "{msg}");
         assert!(msg.contains("MC SE understates the error"), "{msg}");
+        assert!(msg.contains("a mode of the posterior that the proposal misses"), "{msg}");
     }
 
     /// The advice is the one sentence that depends on the input, so assert the
@@ -4796,12 +4900,13 @@ mod tests {
     #[test]
     fn reliability_warning_advice_follows_the_adaptation_state() {
         let adapted = marginal_reliability_warning(&is_result(0.001, 1000, 5)).unwrap();
-        assert!(adapted.contains("Raise `imp_samples`."), "{adapted}");
+        assert!(adapted.contains("Raise `imp_samples`, so that the pilot passes"), "{adapted}");
         assert!(!adapted.contains("imp_adapt_passes"), "{adapted}");
 
         let single = marginal_reliability_warning(&is_result(0.001, 1000, 0)).unwrap();
         assert!(
-            single.contains("Set `imp_adapt_passes` above 0 or raise `imp_samples`."),
+            single.contains("Set `imp_adapt_passes` above 0")
+                && single.contains("or raise `imp_samples`."),
             "{single}"
         );
     }

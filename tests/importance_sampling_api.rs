@@ -330,3 +330,31 @@ fn imp_minus2_ll_is_in_loose_neighbourhood_of_focei_ofv() {
         gap,
     );
 }
+
+/// A lag time with a KAPPA on a bolus makes the likelihood jump, and at these parameters the
+/// EBE search leaves three of the six subjects in a mode with one or two lags on the wrong side
+/// of a record. The pilots must leave it. Two quadratures of the marginal, cut at the arrivals
+/// and outside ferx, give 361.80 and 361.796. A proposal that stayed at the EBE read 386.8 with
+/// these draws and this seed. Realised error +0.39 (MC SE 0.17; seeds 1 to 3: −0.34, −0.08,
+/// −0.06); the bound is twice that.
+#[test]
+fn pilots_leave_a_mode_on_the_wrong_side_of_a_jump() {
+    let model = parse_model_file(Path::new("tests/data/bolus_kappa_lag.ferx")).expect("parses");
+    let data = Path::new("tests/data/bolus_kappa_lag.csv");
+    let population = read_nonmem_csv(data, None, Some("OCC")).expect("loads");
+    let mut opts = FitOptions::default();
+    opts.iov_column = Some("OCC".to_string());
+    opts.verbose = false;
+    opts.run_covariance_step = false;
+    opts.methods = vec![EstimationMethod::Imp];
+    opts.imp_eval_only = true;
+    opts.imp_samples = 3000;
+    opts.imp_seed = Some(42);
+    let result = fit(&model, &population, &model.default_params, &opts).expect("evaluates");
+    let imp = result.importance_sampling.as_ref().expect("a marginal");
+    let error = imp.minus2_log_likelihood - 361.80;
+    println!("error {error}, worst ESS {}", imp.ess_min * 3000.0);
+    assert!(error.is_finite() && error.abs() < 0.8, "off by {error}");
+    let unreliable = result.warnings.iter().find(|w| w.contains("is unreliable"));
+    assert!(unreliable.is_none(), "{unreliable:?}");
+}

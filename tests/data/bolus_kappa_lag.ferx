@@ -1,0 +1,21 @@
+[parameters]
+  theta TVCL(0.5, 0.05, 30.0)
+  theta TVV(9, 2.0, 200.0)
+  theta TVLAG(0.9, 0.1, 20.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.04
+  kappa KAPPA_LAG ~ 0.05
+  sigma PROP_ERR ~ 0.1 (sd)
+  sigma ADD_ERR ~ 1.0 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V  = TVV * exp(ETA_V)
+  ALAG = TVLAG * exp(KAPPA_LAG)
+
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V, lagtime=ALAG)
+[error_model]
+  DV ~ combined(PROP_ERR, ADD_ERR)
+
+[fit_options]
+  iov_column = OCC

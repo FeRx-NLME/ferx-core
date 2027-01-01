@@ -1759,7 +1759,19 @@ fn run_mcem(
     let mut acc_omega_iov = DMatrix::<f64>::zeros(n_kappa, n_kappa);
     let mut n_acc = 0usize;
 
-    let mut last_eta_hats: Vec<DVector<f64>> = Vec::new();
+    // Per subject the draw that lay above its mode, a start for the next search: the search missed
+    // a higher mode, as where the likelihood jumps in a lag time.
+    let mut higher_draws: Vec<Option<DVector<f64>>> = vec![None; population.subjects.len()];
+    let higher_at =
+        |params: &ModelParameters, modes: &[DVector<f64>], draws: &[Option<DVector<f64>>]| {
+            draws_above_modes(model, population, params, &schedules, &n_occ_of, modes, draws)
+        };
+    // The M-step has moved the parameters since: the higher of mode and draw at the new ones.
+    let starts_at =
+        |params: &ModelParameters, modes: &[DVector<f64>], draws: &[Option<DVector<f64>>]| {
+            let above = higher_at(params, modes, draws);
+            above.into_iter().zip(modes).map(|(d, m)| d.unwrap_or_else(|| m.clone())).collect()
+        };
 
     // ---- FREM Rao-Blackwellisation (issue #406) ----
     // For FREM models, integrate the covariate etas analytically and importance
@@ -1867,13 +1879,15 @@ fn run_mcem(
         let run_inner = recenter == ProposalRecenter::Map || prev_draws.is_none();
         let (eta_hats, h_matrices, kappa_hats) = if run_inner {
             let mu_k = compute_mu_k(model, &params_k.theta, options.mu_referencing);
+            let starts: Option<Vec<_>> =
+                prev_etas.as_deref().map(|modes| starts_at(&params_k, modes, &higher_draws));
             let (e, h, kap, _stats) = run_map_multistart(
                 model,
                 population,
                 &params_k,
                 options.inner_maxiter,
                 options.inner_tol,
-                prev_etas.as_deref(),
+                starts.as_deref(),
                 &mu_k,
                 mceta,
                 seed,
@@ -2148,6 +2162,18 @@ fn run_mcem(
                 eprintln!("{}: cancelled during E-step at iteration {}", label, k);
             }
             break;
+        }
+
+        // Warm-start the next search, or the final EBE pass, from these modes; before the M-step
+        // shifts the draws with θ. IMP searches in its first iteration only.
+        if run_inner {
+            let modes: Vec<_> =
+                eta_hats.iter().zip(&kappa_hats).map(|(e, kap)| stack_eta_kappa(e, kap)).collect();
+            let highest: Vec<_> = (draws.iter())
+                .map(|d| d.highest.map(|at| DVector::from_column_slice(&d.etas[at])))
+                .collect();
+            higher_draws = higher_at(&params_k, &modes, &highest);
+            prev_etas = Some(modes);
         }
 
         // ESS diagnostics + marginal log-likelihood for the trace.
@@ -2597,21 +2623,6 @@ fn run_mcem(
             .collect();
         sigma_cur = log_sigma.iter().map(|&s| s.pexp()).collect();
 
-        // Warm-start next iteration's inner loop from this iteration's modes —
-        // only when we actually ran the inner loop this iteration (IMP skips it
-        // on iterations 2+, leaving the iter-1 modes in place for the final EBE
-        // pass).
-        if run_inner {
-            // Stacked `[η̂, κ̂]` for an IOV subject, so κ is warm-started too.
-            let warm: Vec<DVector<f64>> = eta_hats
-                .iter()
-                .zip(kappa_hats.iter())
-                .map(|(e, kap)| stack_eta_kappa(e, kap))
-                .collect();
-            prev_etas = Some(warm.clone());
-            last_eta_hats = warm;
-        }
-
         // IMP recenters the next iteration's proposal from these draws; IMPMAP
         // never reads them, so retain only for `SampleMoments` to avoid holding
         // K·n_subjects samples for the MAP path.
@@ -2800,7 +2811,8 @@ fn run_mcem(
     };
 
     // ---- Final EBEs (warm-started) + FOCE Laplace OFV for comparability ----
-    let warm = if last_eta_hats.is_empty() { None } else { Some(last_eta_hats.as_slice()) };
+    let warm: Option<Vec<_>> =
+        prev_etas.as_deref().map(|modes| starts_at(&final_params, modes, &higher_draws));
     let final_mu_k = compute_mu_k(model, &final_params.theta, options.mu_referencing);
     let (eta_hats, h_matrices, final_kappas, _stats) = run_map_multistart(
         model,
@@ -2808,7 +2820,7 @@ fn run_mcem(
         &final_params,
         options.inner_maxiter,
         options.inner_tol,
-        warm,
+        warm.as_deref(),
         &final_mu_k,
         mceta,
         seed,
@@ -3957,6 +3969,40 @@ fn stack_eta_kappa(eta: &DVector<f64>, kappas: &[DVector<f64>]) -> DVector<f64> 
         v.extend(k.iter().copied());
     }
     DVector::from_vec(v)
+}
+
+/// Per subject its draw where, at `params`, the posterior density there is above the mode's; both
+/// stacked `[η, κ₁..κ_K]` for an IOV subject. Two likelihood values per subject with a draw.
+fn draws_above_modes(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    schedules: &[Option<EventSchedule>], n_occ_of: &[usize], modes: &[DVector<f64>],
+    draws: &[Option<DVector<f64>>],
+) -> Vec<Option<DVector<f64>>> {
+    let joint =
+        params.omega_iov.as_ref().map(|iov| JointPriors::build(&params.omega, iov, n_occ_of, 0.0));
+    crate::par::map_init(modes.len(), EventPkParams::default, |scratch, i| {
+        let draw = draws[i].as_ref()?;
+        let inv = match &joint {
+            Some(p) if n_occ_of[i] > 0 => &p.get(n_occ_of[i]).inv,
+            _ => &params.omega.inv,
+        };
+        let theta = &params.theta;
+        let mut nlp = |b: &DVector<f64>| {
+            let (subject, sigma) = (&population.subjects[i], &params.sigma.values);
+            let schedule = schedules[i].as_ref();
+            draw_obs_nll(model, subject, theta, sigma, b.as_slice(), schedule, scratch)
+                + crate::stats::eta_density::half_correction_stacked(
+                    model,
+                    b.as_slice(),
+                    inv,
+                    theta,
+                )
+                + 0.5 * b.dot(&(inv * b))
+        };
+        let at = nlp(draw);
+        // A mode without a finite density is below any draw with one.
+        (at.is_finite() && !(nlp(&modes[i]) <= at)).then(|| draw.clone())
+    })
 }
 
 /// The joint prior `Ω ⊕ I_K ⊗ Ω_iov` of an IOV subject with `K` occasions, the
@@ -7233,6 +7279,74 @@ mod tests {
     fn iov_pop() -> Population {
         crate::read_nonmem_csv(std::path::Path::new("data/warfarin_iov.csv"), None, Some("OCC"))
             .expect("warfarin_iov.csv reads")
+    }
+
+    /// With every parameter fixed the iterations' own objectives are the marginal, 361.80 by two
+    /// quadratures outside ferx. The EBE search leaves three of the six subjects with a lag on
+    /// the wrong side of a record, and iterations that returned to its mode stayed between 401
+    /// and 499 over 12 iterations. The trail is read, not the final marginal: that one has
+    /// pilots of its own. Realised error of the eighth iteration −0.70 (seeds 1 to 3: −0.12,
+    /// 1.93, 0.64: the iterations sample around the mode without pilots); the bound is 2.
+    #[test]
+    fn impmap_leaves_a_mode_that_its_draws_beat() {
+        let text: String = include_str!("../../tests/data/bolus_kappa_lag.ferx")
+            .lines()
+            .map(|l| {
+                let kind = ["theta", "omega", "kappa", "sigma"];
+                let fix = kind.iter().any(|k| l.trim_start().starts_with(k));
+                format!("{l}{}\n", if fix { " FIX" } else { "" })
+            })
+            .collect();
+        let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+        let path = std::path::Path::new("tests/data/bolus_kappa_lag.csv");
+        let pop = crate::read_nonmem_csv(path, None, Some("OCC")).expect("loads");
+        let options = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            iov_column: Some("OCC".into()),
+            impmap_iterations: 8,
+            impmap_averaging: 1,
+            impmap_samples: 3000,
+            impmap_auto: false,
+            impmap_seed: Some(12345),
+            ..FitOptions::default()
+        };
+        let run = run_impmap_stage(&model, &pop, &model.default_params, None, &options);
+        let trail = run.expect("runs").mcem_objective_trail.expect("a trail").objectives;
+        println!("{trail:?}");
+        let last = trail.last().expect("iterations") - 361.80;
+        assert!(last.is_finite() && last.abs() < 2.0, "off by {last}: {trail:?}");
+    }
+
+    /// Judged at the parameters it is given: a draw that beats the mode at the old ones loses to it
+    /// once θ has moved to where the mode's individual clearance is the right one.
+    #[test]
+    fn a_draw_is_compared_with_the_mode_at_the_given_parameters() {
+        let (model, pop) = (iov_model(), iov_pop());
+        let n_occ_of = kappa_blocks_per_subject(&model, &pop);
+        let schedules = mcem_schedule_cache(&model, &pop, &n_occ_of);
+        let at = |cl: f64, n_occ: usize| {
+            let mut b = DVector::zeros(stacked_width(model.n_eta, model.n_kappa, n_occ));
+            b[0] = cl;
+            b
+        };
+        let modes: Vec<_> = n_occ_of.iter().map(|&k| at(1.5, k)).collect();
+        let mut draws: Vec<_> = n_occ_of.iter().map(|&k| Some(at(0.0, k))).collect();
+        draws[0] = None;
+        let above = |params: &ModelParameters| -> Vec<bool> {
+            draws_above_modes(&model, &pop, params, &schedules, &n_occ_of, &modes, &draws)
+                .iter()
+                .map(Option::is_some)
+                .collect()
+        };
+        let old = model.default_params.clone();
+        let mut new = old.clone();
+        new.theta[0] *= (-1.5f64).exp();
+        assert!(!above(&old)[0] && above(&old)[1..].iter().all(|a| *a), "{:?}", above(&old));
+        // Subjects 2 and 9 clear about half the typical 0.2, between mode and draw at the new θ,
+        // and the prior decides for the draw.
+        let lost = above(&new).iter().enumerate().all(|(i, a)| !a || [1, 8].contains(&i));
+        assert!(lost, "{:?}", above(&new));
     }
 
     /// A draw set carrying only the given stacked second moment (the Ω_iov
