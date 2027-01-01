@@ -7440,19 +7440,20 @@ fn searched_and_dosed(states: &str, odes: &str, dose: f64, ii: f64) -> (Vec<f64>
     );
     let model = crate::parser::model_parser::parse_model_string(&src).expect("the model parses");
     let ode = model.ode_spec.as_ref().unwrap();
-    let pk = PkParams::default();
+    let mut params = [0.0; ferx_model::types::EXT_PARAMS_LEN];
+    params[..crate::types::MAX_PK_PARAMS].copy_from_slice(&PkParams::default().values);
     let record = DoseEvent::new(0.0, dose, 1, 0.0, true, ii);
-    let got = equilibrate_ss_state(ode, &pk.values, &record, &ode.solver_opts, &[]);
+    let got = equilibrate_ss_state(ode, &params, &record, &ode.solver_opts, &[]);
     let warned = crate::dosing::last_ss_equilibration_warned();
     let opts = ss_equilibration_opts(&ode.solver_opts);
-    let mut want = ode.initial_state(&pk.values);
+    let mut want = ode.initial_state(&params);
     for _ in 0..600 {
         want[0] += dose;
-        want =
-            solve_ode_certified(&ode.rhs, &want, (0.0, ii), &pk.values, &[ii], &opts)[0].u.clone();
+        want = solve_ode_certified(&ode.rhs, &want, (0.0, ii), &params, &[ii], &opts)[0].u.clone();
     }
-    assert!(got.iter().all(|x| x.is_finite()));
-    let off = got.iter().zip(&want).map(|(g, w)| (g / w - 1.0).abs()).fold(0.0, f64::max);
+    let errors: Vec<f64> = got.iter().zip(&want).map(|(g, w)| (g / w - 1.0).abs()).collect();
+    assert!(errors.iter().all(|e| e.is_finite()), "{got:?} against {want:?}");
+    let off = errors.iter().copied().fold(0.0, f64::max);
     println!("{got:?} against {want:?}: {off:.1e}");
     (got, warned, off)
 }
