@@ -411,9 +411,10 @@ fn options(method: EstimationMethod) -> FitOptions {
 }
 
 #[test]
-fn only_foce_focei_and_saem_fit_a_nested_model() {
+fn only_foce_focei_laplace_and_saem_fit_a_nested_model() {
+    use EstimationMethod::{Foce, FoceI, Laplace, Saem};
     let m = model();
-    for ok in [EstimationMethod::Foce, EstimationMethod::FoceI, EstimationMethod::Saem] {
+    for ok in [Foce, FoceI, Laplace, Saem] {
         assert!(
             code_in(&check_model_options(&m, &options(ok)), "E_NESTED_LEVEL_METHOD_UNSUPPORTED")
                 .is_none(),
@@ -422,7 +423,6 @@ fn only_foce_focei_and_saem_fit_a_nested_model() {
     }
     for (bad, label) in [
         (EstimationMethod::Imp, "method = imp"),
-        (EstimationMethod::Laplace, "method = laplace"),
         (EstimationMethod::FoceGn, "method = foce-gn"),
         (EstimationMethod::Vi, "method = vi"),
         (EstimationMethod::Bayes, "method = bayes"),
@@ -432,10 +432,7 @@ fn only_foce_focei_and_saem_fit_a_nested_model() {
                 .unwrap_or_else(|| panic!("{bad:?} not refused"));
         assert!(msg.starts_with(&format!("{label} is not yet supported")), "{msg}");
         assert!(msg.contains("on a model with nested levels (more than one `level`)"), "{msg}");
-        assert!(
-            msg.contains("Fit it with method = focei (or foce) at n_agq = 1, or method = saem."),
-            "{msg}"
-        );
+        assert!(msg.contains("Fit it with method = focei, laplace, foce or saem."), "{msg}");
     }
     // SAEM's objectives integrate over the groups, so none is refused.
     for ofv in [SaemOfv::Imp, SaemOfv::Agq] {
@@ -444,8 +441,7 @@ fn only_foce_focei_and_saem_fit_a_nested_model() {
         assert!(got.iter().all(|d| d.code != "E_NESTED_LEVEL_METHOD_UNSUPPORTED"), "{ofv:?}");
     }
     let agq = FitOptions { n_agq: 3, ..options(EstimationMethod::FoceI) };
-    let msg = code_in(&check_model_options(&m, &agq), "E_NESTED_LEVEL_METHOD_UNSUPPORTED").unwrap();
-    assert!(msg.starts_with("method = focei with n_agq = 3"), "{msg}");
+    assert!(code_in(&check_model_options(&m, &agq), "E_NESTED_LEVEL_METHOD_UNSUPPORTED").is_none());
     // The same method on a one-level model is not this refusal.
     let one = parse_model_string(&src().replace("  level ARM by ARM in STUDY\n", "").replace(
         "kappa K_ARM ~ 4.0 at ARM weight = NARM",

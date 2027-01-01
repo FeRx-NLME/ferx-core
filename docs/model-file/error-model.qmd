@@ -1298,23 +1298,25 @@ assays receive the NONMEM-style covariance term
 
 Current scope: `block_sigma` is supported for the Gaussian `method = foce`,
 `method = focei`, `method = saem`, and `method = imp` fits. The Gauss-Newton
-optimizers (`gn` / `gn_hybrid`), M3 censored-observation likelihoods, FREM
-covariate pseudo-observations and TTE endpoints reject correlated residual
-sigma blocks until their residual-error derivative code is extended beyond
-diagonal RUV.
+optimizers (`gn` / `gn_hybrid`) reject correlated residual sigma blocks. M3
+censored rows are scored by `method = focei` and `laplace`, by their
+[joint probability](residual-correlation.qmd#scope) given the quantified rows. FREM covariate pseudo-observations and
+time-to-event, binary, categorical and Markov endpoints are fitted beside one by
+`method = focei` and `laplace`: they are independent of the residuals given the
+random effects, so their terms stand beside the correlated rows' one.
 
 **With `iiv_on_ruv`**, the random effect scales the subject's whole `R`, so the
 correlation is unchanged. See [IIV on residual error](#iiv-on-residual-error-iiv_on_ruv).
 
 **With IOV** (`kappa`), `block_sigma` is fitted by `method = foce`,
-`method = focei` (single node, `n_agq = 1`) and `method = saem` (#979).
+`method = focei` and `method = laplace` at any `n_agq`, and `method = saem` (#979).
 SAEM holds the correlation at its declaration, as it does without occasions, and
 scores the same dense `R` in its E- and M-step. Under FOCE/FOCEI the IOV marginal
 linearizes over the stacked `[η, κ]` system, `R̃ = H Σ_b Hᵀ + R`, with `R` the
 dense residual covariance at the correlation the outer loop is proposing, and
 each subject's EBE search scores the same dense `R`. Both loops keep their exact
 analytic gradients. The other estimators' IOV objectives score each row on its
-own, so `imp`, `laplace`, `vi` and `n_agq > 1` refuse the combination
+own, so `imp` and `vi` refuse the combination
 with `E_BLOCK_SIGMA_IOV_UNSUPPORTED`. A two-endpoint total/unbound model with a κ
 on CL matches NONMEM's FOCEI objective to 5e-8 and its η̂/κ̂ to 2e-7
 (`nonmem_anchor/block_sigma_iov.*`).

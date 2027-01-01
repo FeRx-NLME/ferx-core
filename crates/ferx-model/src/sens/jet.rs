@@ -235,6 +235,25 @@ impl<const N: usize, B: crate::sens::num::NonRecording> crate::sens::num::NonRec
 impl<const N: usize, B: PkNum> PkNum for DualT<N, B> {
     const SECOND_ORDER: bool = false;
     const JET_ORDER: usize = B::JET_ORDER + 1;
+    fn ln_orthant(
+        structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
+    ) -> Self {
+        crate::stats::orthant::dual(structure, m, x, along)
+    }
+    fn ln_cdf(self) -> [Self; 3] {
+        let [l, h, a] = self.v.ln_cdf();
+        let ha = h * a;
+        let rise = B::from_f64(1.0) - ha;
+        [self.chain(l, h), self.chain(h, B::from_f64(0.0) - ha), self.chain(a, rise)]
+    }
+    fn by_gradient<F: crate::sens::num::ByGradient>(f: &F, x: &[Self]) -> Self {
+        let base: Vec<B> = x.iter().map(|x| x.v).collect();
+        let v = B::by_gradient(f, &base);
+        let by = f.gradient(&base, v);
+        let along =
+            |l: usize| by.iter().zip(x).fold(B::from_f64(0.0), |s, (&by, x)| s + by * x.g[l]);
+        DualT { v, g: std::array::from_fn(along) }
+    }
     /// `f` on the base with its tangent factor `f′` on the base: exact to the base's order,
     /// with no value read (a recording base records both, #2786).
     #[inline]

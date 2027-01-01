@@ -673,10 +673,10 @@ fn agq_integrates_a_kink_kind_to_the_is_marginal() {
         is.minus2_log_likelihood, is.mc_standard_error
     );
     assert!(gap < 4.0 * is.mc_standard_error, "gap {gap:.5}, SE {:.5}", is.mc_standard_error);
-    // One node is Laplace, which reads the curvature: on the normal score.
+    // One node is Laplace, on the effect's normal score: measured 284.8296, 0.14 off.
     let o = FitOptions { n_agq: 1, ..o };
-    let r = ferx_core::fit(m, &pop, &m.default_params, &o).expect("Laplace runs a kink kind");
-    assert!((r.ofv - is.minus2_log_likelihood).abs() < 3.0, "{}", r.ofv);
+    let laplace = ferx_core::fit(m, &pop, &m.default_params, &o).expect("Laplace runs").ofv;
+    assert!((laplace - agq).abs() < 0.2, "Laplace {laplace} against {agq}");
 }
 
 /// VI's density M-step writes only its own slots (#2669 review, finding 8): a FIXed θ keeps

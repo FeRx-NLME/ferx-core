@@ -103,10 +103,8 @@ The FOCE and FOCEI mixture objectives are unchanged; their default optimizer is 
 `optimizer = auto` resolves for a mixture exactly as for a single population: NLopt L-BFGS on
 the exact mixture gradient for supported FOCE, FOCEI, Laplace, and AGQ fits.
 Laplace keeps L-BFGS with `gradient = fd` and supplies a finite-difference gradient.
-An explicit `optimizer = bobyqa` is honoured. `agq_eval_only = true` is refused on a mixture
-(`E_MIXTURE_METHOD`): the evaluation-only quadrature stage scores a single population and
-would replace the mixture objective with a one-class value; an estimating `laplace` stage
-already reports the mixture objective.
+An explicit `optimizer = bobyqa` is honoured. `agq_eval_only = true` reports the
+same mixture objective, each class's marginal by quadrature, at the parameters it is given.
 
 Cross-checked against NONMEM 7.5.1 (`$MIX NSPOP=2`, `$EST METHOD=COND LAPLACIAN INTER`,
 `$COV MATRIX=R`; `nonmem_anchor/mixture_laplace.ctl` and the Tier-2

@@ -1500,7 +1500,8 @@ pub(crate) fn saem_non_mu_referenced_individual_params_warning(
         // its thetas through the covariate mu-reference group — but only when
         // the run builds one for *this* eta.
         let has_group = active_group_etas.contains(&eta_name.as_str());
-        if !model.mu_refs.contains_key(eta_name) && !has_group {
+        let beside = model.indiv_param_partials.beside_phi().contains(eta_name);
+        if (!model.mu_refs.contains_key(eta_name) || beside) && !has_group {
             names.push(param_name.as_str());
         }
     }
@@ -1514,7 +1515,7 @@ pub(crate) fn saem_non_mu_referenced_individual_params_warning(
              An additive ETA is mu-referenced when its line adds one bare THETA, that one \
              ETA, and terms that read neither (`BASE = TVE0 + PLACEBO + ETA_E0`): give each \
              typical value a THETA of its own, not a multiple of one, and its own ETA. \
-             That THETA and that ETA must reach the model only through that line; when \
+             In every form the THETA and the ETA must reach the model only through that line; when \
              either also reaches it another way, splitting the line does not help (#2544).",
             names.join(", ")
         ))
@@ -1618,8 +1619,9 @@ fn density_no_covariance_warning(kind: &str, eta: &str) -> String {
         "W_DENSITY_NO_COVARIANCE: covariance step and SIR skipped: `{eta}` follows `density \
          {kind}`, which has a kink or an edge where its density is positive. The covariance \
          step differentiates the FOCE/Laplace objective, which reads a prior curvature this \
-         kind does not have, so its standard errors would not be valid. Fit with `method = \
-         bayes` for posterior intervals."
+         kind does not have, so its standard errors would not be valid. End with `method = \
+         focei` or `laplace`, which run it in normal scores, or fit with `method = bayes` for \
+         posterior intervals."
     )
 }
 

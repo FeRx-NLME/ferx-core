@@ -816,7 +816,9 @@ fn the_conjugate_move_is_corrected_on_the_real_likelihood() {
         affine.replace(a, "CL = TVCL * (WT / 70)^TVCL * (CRCL / 100)^THETA_CRCL * exp(ETA_CL)");
     let (_m, pop) = cov_model();
     let worst_log_alpha = |src: &str| -> (f64, usize) {
-        let model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+        let mut model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+        // The parser lists TVCL's effect as read beside φ; believing otherwise is the point.
+        model.indiv_param_partials.beside_phi_mut().clear();
         let d = MuDesign::build(&model, &pop, &model.default_params, true).expect("design");
         assert!(has_coord(&d, &model, "TVCL"), "precondition: TVCL is conjugate");
         let omega = dense_omega(model.n_eta, model.eta_names.clone());
@@ -860,4 +862,24 @@ fn the_conjugate_move_is_corrected_on_the_real_likelihood() {
     assert_eq!(ctrl_rej, 0);
     assert!(bad_la > 0.05, "the correction must see the moved CL: |log α| {bad_la}");
     assert!(bad_rej > 0, "and reject some draws");
+}
+
+/// An η the data read beside `φ` costs its own θ the conjugate draw, not the others'.
+#[test]
+fn a_dropped_reference_leaves_the_other_thetas_to_the_conjugate_move() {
+    let model = crate::parser::model_parser::parse_full_model(
+        "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(20.0, 2.0, 200.0)\n  \
+         omega ETA_CL ~ 0.04\n  omega ETA_V ~ 0.09\n  sigma PROP ~ 0.2 (sd)\n\
+         [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV * exp(ETA_V)\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[scaling]\n  obs_scale = exp(ETA_V)\n\
+         [error_model]\n  DV ~ proportional(PROP)\n",
+    )
+    .expect("parses")
+    .model;
+    let (_, population) = cov_model();
+    let design =
+        MuDesign::build(&model, &population, &model.default_params, true).expect("a design");
+    assert_eq!(design.theta_indices(), [theta_idx(&model, "TVCL")]);
+    let theta = &model.default_params.theta;
+    assert_eq!(design.mus(theta, &population.subjects[0])[1], 0.0);
 }
