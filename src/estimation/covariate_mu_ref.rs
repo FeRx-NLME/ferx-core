@@ -284,6 +284,22 @@ struct Admitted<'m> {
     absorbed_anchor: bool,
 }
 
+/// θ read by a multi-θ typical value that this run takes into no group (retired at run time, or
+/// no groups at all): that line holds no `φ`, so no closed form may move them.
+pub(crate) fn thetas_beside_dropped_groups(
+    model: &CompiledModel, groups: &[CovariateMuGroup<'_>],
+) -> std::collections::HashSet<usize> {
+    let taken = group_etas(groups);
+    let eta = |name: &str| model.eta_names.iter().position(|n| n == name);
+    model
+        .covariate_mu_refs
+        .iter()
+        .filter(|spec| !eta(&spec.eta_name).is_some_and(|e| taken.contains(&e)))
+        .flat_map(|spec| &spec.theta_names)
+        .filter_map(|n| model.theta_names.iter().position(|t| t == n))
+        .collect()
+}
+
 /// Resolve `model.covariate_mu_refs` into the groups the M-step will run, and
 /// say why any was left out or how it was combined.
 ///

@@ -638,6 +638,303 @@ fn detect_endpoint_mu_refs(
     out
 }
 
+/// How often each θ and η or κ enters a value along one path through its conditions, up to 2.
+#[derive(Clone, Default)]
+struct Leaves {
+    theta: std::collections::BTreeMap<usize, u8>,
+    eta: std::collections::BTreeMap<usize, u8>,
+}
+
+impl Leaves {
+    fn join(&mut self, other: &Leaves, count: impl Fn(u8, u8) -> u8) {
+        for (into, from) in [(&mut self.theta, &other.theta), (&mut self.eta, &other.eta)] {
+            for (&i, &n) in from {
+                let c = into.entry(i).or_default();
+                *c = count(*c, n).min(2);
+            }
+        }
+    }
+    /// Both are read.
+    fn add(&mut self, other: &Leaves) {
+        self.join(other, |a, b| a.saturating_add(b));
+    }
+    /// One or the other is read.
+    fn or(&mut self, other: &Leaves) {
+        self.join(other, u8::max);
+    }
+}
+
+/// The values of the `[individual_parameters]` names, followed down the statements the likelihood
+/// reaches. A `φ` line's name carries nothing: its θ and η end there.
+struct MuGraph<'a> {
+    live: &'a HashSet<*const Statement>,
+    phi: HashSet<*const Statement>,
+    env: HashMap<String, Leaves>,
+    at_phi: HashMap<*const Statement, Leaves>,
+    /// The η a condition picks a branch with.
+    branching: HashSet<usize>,
+    /// The θ that move a jump: read by a condition or a rounding.
+    stepped: HashSet<usize>,
+}
+
+impl MuGraph<'_> {
+    /// Mark the statements whose values reach `names`, walking back through them.
+    fn reach(
+        stmts: &[Statement], names: &mut HashSet<String>, top: bool,
+        live: &mut HashSet<*const Statement>,
+    ) {
+        let reads = |e: &Expression, names: &mut HashSet<String>| {
+            visit_expr_nodes(e, &mut |n| {
+                if let Expression::Variable(v) | Expression::Covariate(v) = n {
+                    names.insert(v.to_ascii_uppercase());
+                }
+            })
+        };
+        for s in stmts.iter().rev() {
+            match s {
+                Statement::Assign(name, e) => {
+                    let name = name.to_ascii_uppercase();
+                    if names.contains(&name) {
+                        live.insert(s as *const _);
+                        // Unconditional: what the name held before is gone.
+                        if top {
+                            names.remove(&name);
+                        }
+                        reads(e, names);
+                    }
+                }
+                Statement::If { branches, else_body } => {
+                    let before = names.clone();
+                    let found = live.len();
+                    for body in branches.iter().map(|b| &b.1).chain(else_body.iter()) {
+                        let mut inner = before.clone();
+                        Self::reach(body, &mut inner, false, live);
+                        names.extend(inner);
+                    }
+                    if live.len() > found {
+                        live.insert(s as *const _);
+                        for (c, _) in branches {
+                            for_each_condition_operand(c, &mut |e| reads(e, names));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn leaves(&mut self, e: &Expression) -> Leaves {
+        let mut out = Leaves::default();
+        match e {
+            Expression::Theta(i) => {
+                out.theta.insert(*i, 1);
+            }
+            Expression::Eta(i) => {
+                out.eta.insert(*i, 1);
+            }
+            Expression::Variable(v) | Expression::Covariate(v) => {
+                if let Some(l) = self.env.get(&v.to_ascii_uppercase()) {
+                    out = l.clone();
+                }
+            }
+            Expression::BinOp(l, op, r) => {
+                out = self.leaves(l);
+                out.add(&self.leaves(r));
+                if matches!(op, BinOp::Mod) {
+                    self.stepped.extend(out.theta.keys());
+                }
+            }
+            Expression::Power(l, r) => {
+                out = self.leaves(l);
+                out.add(&self.leaves(r));
+            }
+            Expression::UnaryFn(name, a) => {
+                out = self.leaves(a);
+                if ["floor", "ceil", "round"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                    self.stepped.extend(out.theta.keys());
+                }
+            }
+            Expression::ThetaGather { spec, idx } => {
+                out = self.leaves(idx);
+                out.theta.extend(spec.theta_indices().map(|t| (t, 1)));
+            }
+            // Two equal constants: the condition picks nothing.
+            Expression::Conditional(_, t, f) if matches!((&**t, &**f), (Expression::Literal(a), Expression::Literal(b)) if a == b) =>
+                {}
+            Expression::Conditional(c, t, f) => {
+                out = self.leaves(t);
+                out.or(&self.leaves(f));
+                out.add(&self.condition(c));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn condition(&mut self, c: &Condition) -> Leaves {
+        let mut out = Leaves::default();
+        for_each_condition_operand(c, &mut |e| out.add(&self.leaves(e)));
+        self.branching.extend(out.eta.keys());
+        self.stepped.extend(out.theta.keys());
+        out
+    }
+
+    fn walk(&mut self, body: &[Statement]) {
+        for s in body {
+            if !self.live.contains(&(s as *const _)) {
+                continue;
+            }
+            match s {
+                Statement::Assign(name, e) => {
+                    let mut leaves = self.leaves(e);
+                    if self.phi.contains(&(s as *const _)) {
+                        self.at_phi.insert(s as *const _, std::mem::take(&mut leaves));
+                    }
+                    self.env.insert(name.to_ascii_uppercase(), leaves);
+                }
+                Statement::If { branches, else_body } => {
+                    let before = self.env.clone();
+                    let mut picks = Leaves::default();
+                    for (c, _) in branches {
+                        picks.add(&self.condition(c));
+                    }
+                    // Without an `else` the earlier value stands on one path.
+                    let mut after =
+                        if else_body.is_some() { HashMap::new() } else { before.clone() };
+                    for body in branches.iter().map(|b| &b.1).chain(else_body.iter()) {
+                        self.env = before.clone();
+                        self.walk(body);
+                        let mut set = HashMap::new();
+                        count_all_assignments(body, &mut set);
+                        for (name, mut l) in std::mem::take(&mut self.env) {
+                            if set.keys().any(|n| n.eq_ignore_ascii_case(&name)) {
+                                l.add(&picks);
+                            }
+                            after.entry(name).or_insert_with(Leaves::default).or(&l);
+                        }
+                    }
+                    self.env = after;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// A mu-reference candidate: its η, its θs and the line that anchors it.
+struct Anchor<'a> {
+    eta: usize,
+    thetas: Vec<usize>,
+    line: &'a Statement,
+}
+
+/// What [`mu_reach`] found.
+struct MuReach {
+    /// Per candidate: `None` where the data read its θ or η beside `φ`; else whether this one
+    /// line alone reads the θ.
+    kept: Vec<Option<bool>>,
+    branching: HashSet<usize>,
+    /// θ that move a jump of the likelihood, a dose time's included.
+    stepped: HashSet<usize>,
+}
+
+/// The one test of a mu-reference, for every link. The closed-form M-steps (SAEM, IMP, IMPMAP)
+/// and Bayes's conjugate draw hold `φ = g(θ) + η` and move θ, which is the likelihood's score only
+/// if the data read θ and η through `φ` alone: in what the likelihood reaches, each enters its
+/// anchoring line once and nothing else. `obs_scale = exp(ETA_V)`, `V = V * exp(0.5 * ETA_V)`, a
+/// second parameter or a condition reading `ETA_V` or `TVV` all break it; a line the data do not
+/// read breaks nothing. A θ anchoring two lines, or one and a covariate group, stays with them:
+/// their `φ` carry it, and the M-steps decide between them. `groups` are the covariate groups that
+/// survive the walk's caller; a retired or declined one reads its θ beside.
+fn mu_reach<'a>(
+    stmts: &'a [Statement], theta_names: &[String], eta_names: &[String],
+    outside_idents: &HashSet<String>, anchors: &[Anchor<'a>], groups: &[(usize, &'a Statement)],
+) -> MuReach {
+    let roots = likelihood_names(stmts, outside_idents);
+    let mut names = roots.clone();
+    names.extend(anchors.iter().filter_map(|a| match a.line {
+        Statement::Assign(n, _) => Some(n.to_ascii_uppercase()),
+        _ => None,
+    }));
+    let mut live = HashSet::new();
+    MuGraph::reach(stmts, &mut names, true, &mut live);
+    let named = |n: &str| roots.contains(&n.to_ascii_uppercase());
+    let mut kept = vec![true; anchors.len()];
+    // A group whose η picks a branch is declined, and its line then holds no `φ`.
+    let mut branching = HashSet::new();
+    // Dropping one line can leave another's θ read beside its own.
+    loop {
+        let own_lines = anchors.iter().zip(&kept).filter(|(_, &k)| k).map(|(a, _)| a.line);
+        let mut graph = MuGraph {
+            live: &live,
+            phi: own_lines
+                .chain(groups.iter().filter(|(e, _)| !branching.contains(e)).map(|g| g.1))
+                .map(|s| s as *const _)
+                .collect(),
+            env: HashMap::new(),
+            at_phi: HashMap::new(),
+            branching: HashSet::new(),
+            stepped: HashSet::new(),
+        };
+        graph.walk(stmts);
+        let at_roots: Vec<&Leaves> =
+            graph.env.iter().filter(|(n, _)| roots.contains(*n)).map(|(_, l)| l).collect();
+        let found: Vec<Option<bool>> = anchors
+            .iter()
+            .zip(&kept)
+            .map(|(a, &still)| {
+                let line = a.line as *const _;
+                let own = graph.at_phi.get(&line).filter(|_| still)?;
+                let once = own.eta.get(&a.eta) == Some(&1)
+                    && a.thetas.iter().all(|t| own.theta.get(t) == Some(&1));
+                let beside = named(&eta_names[a.eta])
+                    || a.thetas.iter().any(|&t| named(&theta_names[t]))
+                    || at_roots.iter().any(|l| {
+                        l.eta.contains_key(&a.eta)
+                            || a.thetas.iter().any(|t| l.theta.contains_key(t))
+                    });
+                let others = || graph.at_phi.iter().filter(|(&s, _)| s != line).map(|(_, l)| l);
+                if !once || beside || others().any(|l| l.eta.contains_key(&a.eta)) {
+                    return None;
+                }
+                Some(!others().any(|l| a.thetas.iter().any(|t| l.theta.contains_key(t))))
+            })
+            .collect();
+        let next: Vec<bool> = found.iter().map(Option::is_some).collect();
+        if next == kept && graph.branching == branching {
+            // A lag or a modeled duration moves a dose's time, and with it a jump.
+            let dose_times = graph
+                .env
+                .iter()
+                .filter(|(n, _)| engine_dose_attr(n, false).is_some())
+                .flat_map(|(_, l)| l.theta.keys().copied());
+            let mut stepped = graph.stepped.clone();
+            stepped.extend(dose_times);
+            return MuReach { kept: found, branching, stepped };
+        }
+        kept = next;
+        branching = graph.branching;
+    }
+}
+
+/// The last top-level assignment to `owner` that is written as `eta`'s mu-reference.
+fn anchoring_line<'a>(
+    stmts: &'a [Statement], scan: &MuRefScan, owner: &str, eta: usize,
+) -> Option<&'a Statement> {
+    let mut scope = InlineScope::new(stmts);
+    let mut found = None;
+    for (at, s) in stmts.iter().enumerate() {
+        if let Statement::Assign(name, expr) = s {
+            let classified = scan.classify_assignment(stmts, &scope, at);
+            if name == owner && classified.is_some_and(|c| c.0 == eta) {
+                found = Some(s);
+            }
+            scope.record(at, name, expr);
+        }
+    }
+    found
+}
+
 /// What the per-line mu-reference classification reads besides the line: the
 /// names, how many of the etas are BSV (the rest are kappas), and the
 /// identifiers the other blocks spell (for the exclusivity gate).
@@ -1754,6 +2051,17 @@ pub fn detect_covariate_mu_refs(
     stmts: &[Statement], theta_names: &[String], eta_names: &[String], n_bsv_eta: usize,
     outside_idents: &HashSet<String>,
 ) -> Vec<CovariateMuRef> {
+    covariate_mu_refs_at(stmts, theta_names, eta_names, n_bsv_eta, outside_idents)
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// [`detect_covariate_mu_refs`], each group with the index of the statement that defines it.
+fn covariate_mu_refs_at(
+    stmts: &[Statement], theta_names: &[String], eta_names: &[String], n_bsv_eta: usize,
+    outside_idents: &HashSet<String>,
+) -> Vec<(usize, CovariateMuRef)> {
     let branch_defs = fold_branch_definitions(stmts);
     let mut scope = InlineScope::new(stmts);
     let mut found: Vec<(usize, String, CovariateMuRef)> = Vec::new();
@@ -1908,7 +2216,7 @@ pub fn detect_covariate_mu_refs(
                 .filter(|a| entry.theta_names.contains(&a.theta_names[0]))
                 .cloned()
                 .collect();
-            entry
+            (recorded_at[&owner], entry)
         })
         .collect()
 }
@@ -2178,32 +2486,79 @@ fn likelihood_names(stmts: &[Statement], outside_idents: &HashSet<String>) -> Ha
     outside_idents.iter().cloned().chain(doses.map(str::to_ascii_uppercase)).collect()
 }
 
-/// The η of the mu-references whose θ and η reach the likelihood through that one line alone: the
-/// θ moves no prediction when the η undoes its move. `owners`: the name each line assigns. A name
-/// assigned twice has none: the readers below exempt every line of the owner's name.
-fn exclusive_etas(
-    stmts: &[Statement], theta_names: &[String], eta_names: &[String],
-    outside_idents: &HashSet<String>, mu_refs: &HashMap<String, MuRef>,
-    owners: &std::collections::BTreeMap<String, String>,
-) -> Vec<usize> {
-    let outside = likelihood_names(stmts, outside_idents);
-    let mut assigned = HashMap::new();
-    count_all_assignments(stmts, &mut assigned);
-    let exclusive = |e: usize| {
-        let (mu_ref, owner) = (mu_refs.get(&eta_names[e])?, owners.get(&eta_names[e])?);
-        if assigned.get(owner.as_str()) != Some(&1) {
-            return None;
+/// [`identifiers_of_blocks`] over [`OUTSIDE_READER_BLOCKS`], with every anchoring term left out
+/// where another block writes it out again (`scale = TVLAMBDA * exp(ETA_LAMBDA)`): that reads `φ`.
+/// A neighbour that binds tighter than the term's own operator keeps the names.
+fn identifiers_beside_phi(
+    extracted: &ExtractedBlocks, etas: &[&String], mu_refs: &HashMap<String, (MuRef, String)>,
+) -> HashSet<String> {
+    fn tokens(line: &str) -> Vec<(usize, &str)> {
+        let word = |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+        let mut out = Vec::new();
+        let mut rest = line.char_indices().peekable();
+        while let Some((at, c)) = rest.next() {
+            if c.is_whitespace() {
+                continue;
+            }
+            let mut end = at + c.len_utf8();
+            while word(c) && rest.peek().is_some_and(|&(_, d)| word(d)) {
+                let (i, d) = rest.next().expect("peeked");
+                end = i + d.len_utf8();
+            }
+            out.push((at, &line[at..end]));
         }
-        let line = stmts.iter().rfind(|s| matches!(s, Statement::Assign(n, _) if n == owner))?;
-        let theta = std::slice::from_ref(&mu_ref.theta_name);
-        let line_of = OwnerOf::Statement(line);
-        let read = Conditions::Read;
-        (!eta_read_outside_the_group(stmts, line_of, e, eta_names, &outside, read)
-            && thetas_read_outside_the_group(stmts, theta_names, &outside, &[line], theta, read)
-                .is_empty())
-        .then_some(e)
-    };
-    (0..eta_names.len()).filter_map(exclusive).collect()
+        out
+    }
+    let lines: Vec<(&str, &str)> = extracted
+        .unnamed
+        .get("individual_parameters")
+        .into_iter()
+        .flatten()
+        .filter_map(|line| line.split_once('=').map(|(name, term)| (name.trim(), term)))
+        .collect();
+    // One term per reference, from the owner's live line: the last that names the η, else the
+    // last one (η arrives through an alias). An overwritten line is no φ.
+    let terms: Vec<(Vec<&str>, bool)> = etas
+        .iter()
+        .filter_map(|eta| {
+            let (mu_ref, owner) = mu_refs.get(*eta)?;
+            let words = |term| tokens(term).into_iter().map(|t| t.1).collect::<Vec<_>>();
+            let mut own = lines.iter().rev().filter(|l| owner.eq_ignore_ascii_case(l.0));
+            let last = own.clone().next();
+            let named = own.find(|l| words(l.1).iter().any(|w| w.eq_ignore_ascii_case(eta)));
+            let term = words(named.or(last)?.1);
+            (!term.is_empty()).then_some((term, mu_ref.log_transformed()))
+        })
+        .collect();
+    let mut out = HashSet::new();
+    for (ty, _, lines) in
+        every_block_body(extracted).filter(|(ty, _, _)| OUTSIDE_READER_BLOCKS.contains(ty))
+    {
+        let mut lines = reading_lines(ty, lines);
+        for line in &mut lines {
+            for (term, log) in &terms {
+                loop {
+                    let found = tokens(line);
+                    let span = found.windows(term.len()).enumerate().find_map(|(k, w)| {
+                        let before = k.checked_sub(1).map(|b| found[b].1);
+                        let after = found.get(k + term.len()).map(|t| t.1);
+                        let loose = |t: Option<&str>| {
+                            matches!(t, None | Some("=" | "(" | ")" | "," | "+" | "-"))
+                        };
+                        let free = (loose(before) || *log && before == Some("*"))
+                            && (loose(after) || *log && matches!(after, Some("*" | "/")));
+                        let same = w.iter().map(|t| t.1).eq(term.iter().copied());
+                        let last = w.last()?;
+                        (same && free).then(|| w[0].0..last.0 + last.1.len())
+                    });
+                    let Some(span) = span else { break };
+                    line.replace_range(span, "1");
+                }
+            }
+        }
+        collect_referenced_identifiers(&lines, &mut out);
+    }
+    out
 }
 
 /// Whether a block other than `[individual_parameters]` names this η: the η side of
@@ -6646,6 +7001,95 @@ fn parse_model_or_twin(
     }
     all_mu_refs_owned.retain(|eta, _| !density_eta_names.contains(&eta));
     let kappa_set: std::collections::HashSet<&String> = kappa_names.iter().collect();
+    // `mu_refs` is every anchoring line: a form to report, to start from and to reparametrise
+    // with. A closed-form step also needs θ and η read through `φ` alone.
+    let (etas, anchors): (Vec<&String>, Vec<Anchor>) = all_mu_refs_owned
+        .iter()
+        .filter_map(|(eta, (mu_ref, owner))| {
+            let e = all_eta_names.iter().position(|n| n == eta)?;
+            // An NN output is no θ of this block: only its η is held to the rule.
+            let theta = theta_names.iter().position(|t| *t == mu_ref.theta_name);
+            let line = anchoring_line(&indiv_stmts, &mu_ref_scan, owner, e)?;
+            Some((eta, Anchor { eta: e, thetas: theta.into_iter().collect(), line }))
+        })
+        .unzip();
+    let beside_phi = identifiers_beside_phi(&extracted, &etas, &all_mu_refs_owned);
+    // Multi-theta typical values (#619): a separate list, never a substitute
+    // for `mu_refs` — see `detect_covariate_mu_refs`. A group's closed-form step holds φ too.
+    // Another block reading the η where the likelihood can jump takes the group back to the
+    // numerical M-step, and so does an η that picks a branch on the way (`mu_reach`): the draws
+    // that cross the jump are missed otherwise.
+    let outside_steps = every_block_body(&extracted)
+        .filter(|(ty, _, _)| OUTSIDE_READER_BLOCKS.contains(ty))
+        .flat_map(|(_, _, lines)| lines.iter())
+        .flat_map(|l| l.split(|c: char| !c.is_alphanumeric()))
+        .any(|w| {
+            ["if", "when", "floor", "ceil", "round", "mod"]
+                .iter()
+                .any(|k| w.eq_ignore_ascii_case(k))
+        });
+    let eta_of = |name: &str| all_eta_names.iter().position(|n| n == name);
+    let mut groups_at = covariate_mu_refs_at(
+        &indiv_stmts,
+        &theta_names,
+        &all_eta_names,
+        eta_names_bsv.len(),
+        &outside_idents,
+    );
+    let mut declined_thetas: HashSet<String> = HashSet::new();
+    groups_at.retain(|(_, c)| {
+        let keep = !density_eta_names.contains(&&c.eta_name)
+            && !(outside_steps && eta_named_by_another_block(&c.eta_name, &outside_idents));
+        if !keep {
+            declined_thetas.extend(c.theta_names.iter().cloned());
+        }
+        keep
+    });
+    let group_lines: Vec<(usize, &Statement)> = groups_at
+        .iter()
+        .filter_map(|(at, c)| Some((eta_of(&c.eta_name)?, &indiv_stmts[*at])))
+        .collect();
+    let reach =
+        mu_reach(&indiv_stmts, &theta_names, &all_eta_names, &beside_phi, &anchors, &group_lines);
+    let (declined, mut covariate_mu_refs): (Vec<CovariateMuRef>, Vec<CovariateMuRef>) = groups_at
+        .into_iter()
+        .map(|(_, c)| c)
+        .partition(|c| eta_of(&c.eta_name).is_some_and(|e| reach.branching.contains(&e)));
+    // A declined group's line holds no φ: a group that shares a θ with it keeps the data term.
+    for group in &mut covariate_mu_refs {
+        for theta in &group.theta_names {
+            if declined_thetas.contains(theta)
+                || declined.iter().any(|d| d.theta_names.contains(theta))
+            {
+                if !group.read_outside_groups.contains(theta) {
+                    group.read_outside_groups.push(theta.clone());
+                }
+                if !group.read_outside_groups_and_anchors.contains(theta) {
+                    group.read_outside_groups_and_anchors.push(theta.clone());
+                }
+            }
+        }
+    }
+    let through: HashMap<String, bool> = etas
+        .iter()
+        .zip(&reach.kept)
+        .filter_map(|(eta, alone)| Some(((*eta).clone(), (*alone)?)))
+        .collect();
+    let exclusive_etas: Vec<usize> = (0..eta_names_bsv.len())
+        .filter(|&e| through.get(&all_eta_names[e]) == Some(&true))
+        .collect();
+    let beside_phi: HashSet<String> =
+        all_mu_refs_owned.keys().filter(|eta| !through.contains_key(*eta)).cloned().collect();
+    // Another block that can jump steps every θ it names.
+    let stepped_thetas: HashSet<String> = theta_names
+        .iter()
+        .enumerate()
+        .filter(|(t, name)| {
+            reach.stepped.contains(t)
+                || outside_steps && outside_idents.contains(&name.to_ascii_uppercase())
+        })
+        .map(|(_, name)| name.clone())
+        .collect();
     // Owners of the BSV mu-refs, kept crate-private behind `indiv_param_partials`
     // (#1930): see `IndivParamPartials::mu_ref_owners`.
     let mu_ref_owners: std::collections::BTreeMap<String, String> = all_mu_refs_owned
@@ -6662,16 +7106,6 @@ fn parse_model_or_twin(
         .collect();
     let kappa_mu_refs: HashMap<String, MuRef> =
         all_mu_refs.into_iter().filter(|(k, _)| kappa_set.contains(k)).collect();
-    // Multi-theta typical values (#619): a separate list, never a substitute
-    // for `mu_refs` — see `detect_covariate_mu_refs`.
-    let mut covariate_mu_refs = detect_covariate_mu_refs(
-        &indiv_stmts,
-        &theta_names,
-        &all_eta_names,
-        eta_names_bsv.len(),
-        &outside_idents,
-    );
-    covariate_mu_refs.retain(|c| !density_eta_names.contains(&&c.eta_name));
     let mu_fold = mu_fold_spec(
         &indiv_stmts,
         &theta_names,
@@ -6681,15 +7115,6 @@ fn parse_model_or_twin(
         &mu_refs,
         &covariate_mu_refs,
         &indiv_var_names,
-    );
-
-    let exclusive_etas = exclusive_etas(
-        &indiv_stmts,
-        &theta_names,
-        &all_eta_names,
-        &outside_idents,
-        &mu_refs,
-        &mu_ref_owners,
     );
 
     // Build pk_indices: maps each individual parameter (by declaration order)
@@ -6898,6 +7323,8 @@ fn parse_model_or_twin(
     // the statements rather than read off the labels above (#1669 review).
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
+    indiv_param_partials.beside_phi = beside_phi;
+    indiv_param_partials.stepped_thetas = stepped_thetas;
     indiv_param_partials.exclusive_etas = exclusive_etas;
     // A walk parameter that is neither evaluated nor read by a consuming block is
     // dead code (an `if`-assigned name nothing reads, with or without an `else`):
@@ -7255,9 +7682,50 @@ fn parse_model_or_twin(
         outside_idents: &outside_idents,
         nn_specs: &nn_specs_for_ctx,
     };
-    let mixture_mu_refs = mixture_spec
-        .as_ref()
-        .map(|spec| detect_mixture_mu_refs(&indiv_stmts, &mixture_scan, spec.n_classes));
+    let mut withheld_thetas: HashSet<String> = model
+        .mu_refs
+        .iter()
+        .chain(&model.kappa_mu_refs)
+        .filter(|(eta, _)| model.indiv_param_partials.beside_phi.contains(*eta))
+        .map(|(_, m)| m.theta_name.clone())
+        .collect();
+    let mixture_mu_refs = mixture_spec.as_ref().map(|spec| {
+        let mut refs = detect_mixture_mu_refs(&indiv_stmts, &mixture_scan, spec.n_classes);
+        let (kept_names, anchors): (Vec<String>, Vec<Anchor>) = refs
+            .iter()
+            .filter_map(|m| {
+                let eta = model.eta_names.iter().position(|n| *n == m.eta_name)?;
+                let thetas = m
+                    .theta_names
+                    .iter()
+                    .filter_map(|n| model.theta_names.iter().position(|t| t == n))
+                    .collect();
+                let line = indiv_stmts.iter().rfind(|s| {
+                    matches!(s, Statement::Assign(_, x) if expr_uses_mixnum(x))
+                        && eta_read_by(s, OwnerOf::Name(""), eta, Conditions::Read)
+                })?;
+                Some((m.eta_name.clone(), Anchor { eta, thetas, line }))
+            })
+            .unzip();
+        let reach = mu_reach(
+            &indiv_stmts,
+            &model.theta_names,
+            &model.eta_names,
+            &outside_idents,
+            &anchors,
+            &[],
+        );
+        refs.retain(|m| {
+            let kept =
+                kept_names.iter().zip(&reach.kept).any(|(n, k)| *n == m.eta_name && k.is_some());
+            if !kept {
+                withheld_thetas.extend(m.theta_names.iter().cloned());
+            }
+            kept
+        });
+        refs
+    });
+    model.indiv_param_partials.withheld_thetas = withheld_thetas;
     model.mixture = mixture_spec.map(|mut spec| {
         spec.mu_refs = mixture_mu_refs.unwrap_or_default();
         spec
@@ -37187,7 +37655,15 @@ pub struct IndivParamPartials {
     /// The mu lines and θ the covariance Hessian folds into η-space ([`MuFoldSpec`], #2982).
     /// Empty for hand-built fixtures, which then take no fold.
     pub(crate) mu_fold: MuFoldSpec,
-    /// The η SAEM can shift with their θ and change no prediction ([`exclusive_etas`]). Empty for
+    /// The mu-referenced effects whose θ or η the data also read beside `φ` ([`mu_reach`]):
+    /// no closed-form step may use them.
+    pub(crate) beside_phi: HashSet<String>,
+    /// The θ of those references, class θ included: a closed form would have averaged them over
+    /// the run, so SAEM gives their numerical maximiser the same gain.
+    pub(crate) withheld_thetas: HashSet<String>,
+    /// The θ that move a jump of the likelihood ([`mu_reach`]): a score at a draw misses it.
+    pub(crate) stepped_thetas: HashSet<String>,
+    /// The η SAEM can shift with their θ and change no prediction ([`mu_reach`]). Empty for
     /// hand-built fixtures.
     pub(crate) exclusive_etas: Vec<usize>,
     /// Per random-effect slot (BSV ETAs, then kappas), the variables the scale walk
@@ -37251,6 +37727,9 @@ impl IndivParamPartials {
             nested_levels: None,
             mu_ref_owners: std::collections::BTreeMap::new(),
             mu_fold: MuFoldSpec::default(),
+            beside_phi: HashSet::new(),
+            withheld_thetas: HashSet::new(),
+            stepped_thetas: HashSet::new(),
             exclusive_etas: Vec::new(),
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
@@ -37329,6 +37808,9 @@ pub fn build_indiv_param_partials(
         nested_levels: None,
         mu_ref_owners: std::collections::BTreeMap::new(),
         mu_fold: MuFoldSpec::default(),
+        beside_phi: HashSet::new(),
+        withheld_thetas: HashSet::new(),
+        stepped_thetas: HashSet::new(),
         exclusive_etas: Vec::new(),
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),

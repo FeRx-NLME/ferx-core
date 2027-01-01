@@ -169,7 +169,9 @@ Mixture models draw only the plain typical values.
 The conjugate move needs every η to be a log mu-reference. A model with a
 [non-Gaussian random effect](../model-file/random-effect-distributions.qmd), or
 with only some ETAs mu-referenced, turns it off. Its typical values then fall
-to the random walk. At fixed η that walk barely moves: `CL = TVCL * exp(η)`
+to the random walk. An η whose θ the data also read
+[beside the parameter](saem.qmd#saem-mstep-through-phi) does not turn it off: only its own θ moves
+to the walk. At fixed η that walk barely moves: `CL = TVCL * exp(η)`
 pins TVCL, and on the warfarin model with a Gamma clearance the chains reached
 an ESS of 3 in 40,000 draws.
 
