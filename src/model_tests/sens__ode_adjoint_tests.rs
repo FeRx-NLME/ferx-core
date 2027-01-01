@@ -9455,7 +9455,31 @@ fn the_gradients_mode_response_is_the_joint_one_under_iov() {
     let (cf, ode) = (tight(cf), tight(ode));
     let (sc, so) = (iov_subject(&cf), iov_subject(&ode));
     let (nested, pop) = fx::prepared(&fx::algebraic(), 1);
-    let cases = [("CF", cf, sc), ("ODE", ode, so), ("nested", nested, pop.subjects[0].clone())];
+    let nested = (nested, pop.subjects[0].clone());
+    // A covariate row, a dense residual, a censored row and a non-normal κ each have their own
+    // term in the joint inner gradient.
+    let frem = frem_iov_model(false, FREM_PROP.0, FREM_PROP.1, "");
+    let frem_subject = frem_iov_subject(&frem, &[(100, 80.0), (200, 45.0)]);
+    let dense = tight(parse_model_string(ODE_IOV_BLOCK_SIGMA).unwrap());
+    let dense_subject = iov_two_endpoint_subject(&dense);
+    let mut m3 = tight(parse_model_string(CF_IOV).unwrap());
+    m3.bloq_method = crate::types::BloqMethod::M3;
+    let mut censored = iov_subject(&m3);
+    censored.cens = vec![0, 0, 1, 0, 0, 1, 0, 0, 1];
+    let t = CF_IOV
+        .replace("  omega ETA_CL", "  theta NU(6.0, 3.0, 100.0)\n  omega ETA_CL")
+        .replace("KAPPA_CL ~ 0.03", "KAPPA_CL ~ 0.03 density t(NU)");
+    let t = tight(parse_model_string(&t).unwrap());
+    let t_subject = iov_subject(&t);
+    let cases = [
+        ("CF", cf, sc),
+        ("ODE", ode, so),
+        ("nested", nested.0, nested.1),
+        ("FREM", frem, frem_subject),
+        ("block_sigma", dense, dense_subject),
+        ("M3", m3, censored),
+        ("t kappa", t, t_subject),
+    ];
     let objectives = [Objective::Focei, Objective::Foce, Objective::Agq { n_agq: 1, exact: true }];
     for (name, model, s) in &cases {
         let params = moved_params(model);

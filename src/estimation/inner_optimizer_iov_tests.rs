@@ -5198,6 +5198,51 @@ fn a_start_given_up_does_not_make_the_search_a_differenced_one() {
     }
 }
 
+/// Under IOV too a predicted start out of the model's domain is given up for the mode it was
+/// predicted from, κ̂ with η̂, and the search is then the one from that mode, bit for bit: on
+/// one level, and on nested levels, where the mode is compacted on its way in.
+#[test]
+fn an_unusable_predicted_iov_start_gives_way_to_the_mode() {
+    use crate::estimation::inner_optimizer::test_helpers::nested_levels_fixture;
+    let policy = InnerSolvePolicy::default().with_prev_etas(PrevEtas::Solved);
+    let ode = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let ode_subject = block_sigma_iov_subject(&ode, true);
+    let (nested, pop, _) = nested_levels_fixture();
+    for (label, m, s) in
+        [("one level", ode, &ode_subject), ("nested levels", nested, &pop.subjects[0])]
+    {
+        let p = m.default_params.clone();
+        let flat = |r: &EbeResult| {
+            [r.eta.as_slice(), &r.kappas.iter().flatten().copied().collect::<Vec<_>>()].concat()
+        };
+        let solve = |p: &ModelParameters, start: &[f64], from: Option<&[f64]>| {
+            let from = from.map(|mode| PredictedFrom { mode, seed: None });
+            let r =
+                find_ebe_cached_from(&m, s, p, 200, 1e-8, Some(start), None, 0, None, policy, from);
+            (flat(&r), r.nll)
+        };
+        let width = flat(&find_ebe_cached(&m, s, &p, 200, 1e-8, None, None, 0, None, policy)).len();
+        let mode = solve(&p, &vec![0.0; width], None).0;
+        assert!(mode[m.n_eta..].iter().any(|&k| k != 0.0), "{label}: a lost κ̂ must show");
+        let mut moved = p.clone();
+        moved.theta[0] *= 1.01;
+        let want = solve(&moved, &mode, None);
+        assert!(want.1 < 1e3, "{label}: the premise, a solve from the mode");
+        // `exp(η)` overflows at 800: no objective there.
+        for bad in [800.0, f64::NAN] {
+            let mut start = mode.clone();
+            start[0] = bad;
+            let lost = solve(&moved, &start, None);
+            eprintln!(
+                "{label}, {bad}: from the start itself {:?}, from the mode {:?}",
+                lost.1, want.1
+            );
+            assert_ne!(lost.0, want.0, "{label}: the premise, the start matters");
+            assert_eq!(solve(&moved, &start, Some(&mode)), want, "{label}: start {bad}");
+        }
+    }
+}
+
 /// #979: every subject of a `block_sigma` + IOV model searches its EBE on the kernel's
 /// exact gradient — paired rows (dense `R`) and a total-only twin (no coupled rows) alike,
 /// since the per-row IOV gradient reads the declared ρ — with no FD step, and the EBE is a
@@ -5402,6 +5447,7 @@ fn iov_solve_at_a_tight_tolerance_certifies_a_partial_at_its_mode() {
             InnerHessianSeed::None,
             InnerKick::Never,
             false,
+            None,
         )
     };
     let flat = |r: &EbeResult| {
@@ -6006,6 +6052,7 @@ fn iov_solved_zero_start_is_seeded() {
             InnerHessianSeed::GaussNewton,
             InnerKick::Never,
             false,
+            None,
         );
         let used = LAST_INITIAL_HESSIAN.with(|h| h.borrow().is_some());
         assert_eq!(used, seeded, "warm {warm}, start of {}", start.len());

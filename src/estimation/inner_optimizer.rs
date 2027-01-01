@@ -2750,6 +2750,7 @@ fn find_ebe_routed(
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
             policy.settling,
+            predicted_from,
         );
         #[cfg(test)]
         with_recording(|r| {
@@ -4253,17 +4254,19 @@ fn find_ebe_iov(
         InnerHessianSeed::GaussNewton,
         InnerKick::Never,
         false,
+        None,
     )
 }
 
 /// The IOV inner solve, its warm start seeded per `seed` (the stage's
-/// [`InnerSolvePolicy::seed`]).
+/// [`InnerSolvePolicy::seed`]); a predicted one comes with the mode it was predicted from, as
+/// in [`find_ebe_cached_from`].
 #[allow(clippy::too_many_arguments)]
 fn find_ebe_iov_seeded(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, max_iter: usize, tol: f64,
     eta_init: Option<&[f64]>, mu_k: Option<&[f64]>, restarts: usize, ebe_variance: EbeVariance,
     init_is_mode: bool, init_is_warm: bool, seed: InnerHessianSeed, kick: InnerKick,
-    settling: bool,
+    settling: bool, predicted_from: Option<PredictedFrom<'_>>,
 ) -> EbeResult {
     let n_eta = model.n_eta;
     let n_kappa = model.n_kappa;
@@ -4306,7 +4309,7 @@ fn find_ebe_iov_seeded(
         subject.id,
         eta_init.map_or(0, <[f64]>::len),
     );
-    let nested_warm: Option<Vec<f64>> = match (&nested, eta_init) {
+    let nested_warm = |init: Option<&[f64]>| match (&nested, init) {
         (Some(n), Some(w)) if w.len() == joint_width => {
             let cells: Vec<&[f64]> =
                 (0..k_occasions).map(|k| &w[kappa_range(n_eta, n_kappa, k)]).collect();
@@ -4328,14 +4331,15 @@ fn find_ebe_iov_seeded(
         (Some(_), Some(w)) => Some(w[..n_eta.min(w.len())].to_vec()),
         _ => None,
     };
-    let warm = match &nested {
-        Some(_) => nested_warm.as_deref(),
-        None => eta_init,
+    // The search vector of a start, and whether the start carried every κ of it.
+    let flat_start = |init: Option<&[f64]>| {
+        let compact = nested_warm(init);
+        let warm = if nested.is_some() { compact.as_deref() } else { init };
+        (iov_initial_vector(n_eta, n_flat, &mu, warm), warm.is_some_and(|w| w.len() == n_flat))
     };
-    let mut x = iov_initial_vector(n_eta, n_flat, &mu, warm);
+    let (mut x, joint) = flat_start(eta_init);
     // A solved start is warm only when it carries κ̂ too (#2900): an all-zero η̂-only one (the
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
-    let joint = warm.is_some_and(|w| w.len() == n_flat);
     let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
     // A cold start, the outer loop's all-zero placeholder included, has each FREM η at its
     // covariate row's own value; see [`cold_eta_seed`]. All zeros without FREM.
@@ -4644,6 +4648,12 @@ fn find_ebe_iov_seeded(
     };
 
     let mut start_nll = obj(&x);
+    // A prediction out of the model's domain gives way to the mode it extrapolates.
+    if let Some(from) = predicted_from {
+        if start_at_fallback_if_unusable(start_nll, &mut x, &flat_start(Some(from.mode)).0) {
+            start_nll = obj(&x);
+        }
+    }
     // A joint warm start carries the previous evaluation's κ̂ (#2261). At a far outer
     // line-search point those κ̂ can be much worse than κ = 0 — a κ̂ that absorbed an
     // occasion's misfit under the old θ amplifies it under the new one — and push the

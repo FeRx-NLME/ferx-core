@@ -1262,8 +1262,8 @@ occasion's $\kappa$. Predicting $\hat\eta$ alone would not do: when a population
 $\hat\eta$ and the $\hat\kappa_k$ share the change between them, and a start with one moved and
 the other left behind is off the mode by the whole of that share. The price is one more sweep
 of the gradient's recording per occasion effect. On simulated FOCEI fits with 100 subjects and
-eight occasions the work fell by 26% (closed form) and 28% (ODE), and by 20% with 63 random effects per subject, at
-the same objective.
+eight occasions the work fell by 26% (closed form) and 28% (ODE), and by 25% with 63 random
+effects per subject, at the same objective.
 
 A long line-search trial can extrapolate a subject's start far from its mode; the inner
 search walks back on its own (from $\eta = \pm 1000$ on a warfarin subject it returns the
