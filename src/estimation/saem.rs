@@ -31,8 +31,8 @@ use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_balanced::kept_value;
 use crate::estimation::saem_hmc::{
-    likeliest_class, possible, prior_precision, restart, transition, Chain, Chains, Posterior,
-    Renewal, Target,
+    from_population, likeliest_class, possible, prior_precision, restart, transition, Chain,
+    Chains, Posterior, Renewal, Target,
 };
 use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_newton::{sigma_curves, Newton};
@@ -4688,6 +4688,9 @@ fn hmc_edge(
 /// Sets the random numbers of the moves within an orbit apart from the kernel's.
 const ORBIT_STREAM: u64 = 0x0b17;
 
+/// The stream of the proposals from the population.
+const POPULATION_STREAM: u64 = 0x90b5;
+
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -6594,7 +6597,15 @@ pub fn run_saem(
                             };
                             // Where it has no gradient the random walk below serves the
                             // subject in this iteration, from the same state.
-                            if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
+                            // First one from the population: the transition then ends on the
+                            // gradient the corrections need. Its own stream, so that a fit in
+                            // which none is accepted is the fit without them.
+                            let stream = [k as u64, i as u64, POPULATION_STREAM];
+                            let stream = crate::rng::stream_seed(master_seed, &stream);
+                            let mut own = StdRng::seed_from_u64(stream);
+                            let crossed = from_population(&mut chain, &target, &mut own);
+                            let moved = transition(&mut chain, &p.l, &target, &mut rng);
+                            if let Some(moved) = moved.or(crossed.then_some(true)) {
                                 let mut eta = vec![0.0; n_eta];
                                 let mut kappas = kappas_i.clone();
                                 levels::set_state(model, subject, &chain.z, &mut eta, &mut kappas);

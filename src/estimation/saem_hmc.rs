@@ -396,13 +396,7 @@ impl<'a> Target<'a> {
         if let Some(iov) = self.omega_iov {
             for (ks, at) in levels::kappa_blocks(self.model, self.subject, z.len()) {
                 let p = levels::block_prior(iov, &ks);
-                let densities = if ks.len() == self.model.n_kappa {
-                    Cow::Borrowed(&self.model.kappa_densities[..])
-                } else {
-                    // A density group lives wholly at one level.
-                    let mut all = eta_density::layout_groups(self.model, &[(ks.clone(), 0)]);
-                    Cow::Owned(all.split_off(self.model.eta_densities.len()))
-                };
+                let densities = levels::block_densities(self.model, &ks);
                 block(at..at + ks.len(), &p.inv, p.log_det, &densities);
             }
         }
@@ -602,6 +596,55 @@ pub(crate) fn transition(
     let Point { z, at, .. } = end.unwrap_or(start);
     *chain = Chain { z: z.as_slice().to_vec(), nll: at.nll, at: Some((at.gradient, at.solve)) };
     Some(moved)
+}
+
+/// One proposal from the population, accepted by the ratio of the likelihoods alone; whether the
+/// chain moved. An accepted one leaves the chain without its gradient.
+///
+/// A trajectory follows the gradient, so it does not leave the basin it starts in where a
+/// posterior has two. A draw from the prior can be anywhere, and the prior cancels from its
+/// Metropolis ratio (the first kernel of Kuhn & Lavielle 2004, saemix's first and NONMEM's mode
+/// 1). Where the data leave a random effect wide open, and only there has it far modes of real
+/// mass, such draws are accepted often.
+///
+/// With occasion effects one block of `z` is drawn, the η or one occasion's κ, each as likely, with
+/// the others held: all at once hardly ever fit the data of every occasion.
+pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut impl Rng) -> bool {
+    let Target { model, subject, omega, omega_iov, theta, .. } = *target;
+    let mut blocks = Vec::new();
+    if model.n_eta > 0 {
+        blocks.push(((0..model.n_eta).collect(), 0));
+    }
+    if omega_iov.is_some() {
+        blocks.extend(levels::kappa_blocks(model, subject, chain.z.len()));
+    }
+    let n = blocks.len();
+    let Some((effects, at)) = (match n {
+        0 | 1 => blocks.pop(),
+        _ => Some(blocks.swap_remove(rng.random_range(0..n))),
+    }) else {
+        return false;
+    };
+    let of_kappas = omega_iov.filter(|_| at >= model.n_eta);
+    let l = &of_kappas.unwrap_or(omega).chol;
+    let l = l.select_rows(&effects).select_columns(&effects);
+    let normal = DVector::from_fn(effects.len(), |_, _| rng.sample::<f64, _>(StandardNormal));
+    let mut block = (&l * normal).as_slice().to_vec();
+    let densities = match of_kappas {
+        None => Cow::Borrowed(&model.eta_densities[..]),
+        Some(_) => levels::block_densities(model, &effects),
+    };
+    eta_density::redraw_latents(&densities, &(&l * l.transpose()), theta, &mut block, rng);
+    let mut z = chain.z.clone();
+    z[at..at + block.len()].copy_from_slice(&block);
+    let nll = target.nll(&z);
+    let data = |nll: f64, z: &[f64]| nll - target.prior(z).0;
+    // A NaN is no `<`, so it rejects.
+    let moved = rng.random::<f64>().pln() < data(chain.nll, &chain.z) - data(nll, &z);
+    if moved {
+        *chain = Chain { z, nll, at: None };
+    }
+    moved
 }
 
 #[cfg(test)]
