@@ -15,10 +15,12 @@ use crate::diagnostics::EngineError;
 use crate::estimation::covariance::{free_coordinate_units, unit_coordinate_scales, CoordUnits};
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_map, InnerSolvePolicy};
 use crate::estimation::outer_optimizer::pop_nll_opts;
+use crate::estimation::parameterization::rho_packed_start;
 use crate::estimation::parameterization::{
     compute_mu_k, coordinate_columns, coordinate_names, coordinate_values, pack_with_bounds,
     packed_segments, unpack_params, PackedBounds, PackedStart,
 };
+use crate::estimation::saem_se;
 use crate::estimation::uncertainty_samples::{
     admissible_values, bounds_to_draw_scale, from_draw_scale, log_abs_jacobian,
     log_abs_jacobian_natural, logit_theta_coords, to_draw_scale, LogitThetaCoord,
@@ -1000,6 +1002,12 @@ fn run_sir_in_box(
             fixed_mask[k] = true;
         }
     }
+    // A `block_sigma` correlation, packed last, is not SAEM's to estimate (#847).
+    if options.method == crate::types::EstimationMethod::Saem {
+        for held in &mut fixed_mask[rho_packed_start(params)..] {
+            *held = true;
+        }
+    }
     adjust_box(&mut bounds);
     let n_packed = x_hat.len();
 
@@ -1016,6 +1024,7 @@ fn run_sir_in_box(
     // job — one derivation, so the baseline and the samples cannot disagree
     // about whether the prior is in.
     let priors = crate::estimation::outer_optimizer::build_prior_set(model, params);
+    let data_ofv_hat = ofv_hat;
     let ofv_hat = ofv_hat + priors.penalty(&x_hat);
     // #1723: a declared prior is a density on the packed scale, so the target is
     // already `L · p(x)` with no flat prior left to move to the reported scale;
@@ -1206,13 +1215,33 @@ fn run_sir_in_box(
     // (#1769), solved here once, cold — so the in-fit SIR and `run_sir` derive the same
     // starts from the same parameters, and neither needs the fit to carry them.
     let class_etas = sir_class_etas(model, population, params, options);
+    // After SAEM the draws are weighed by SAEM's own marginal, not by the objective of the
+    // covariance step after other estimators.
+    let mut why_not = None;
+    let saem = (options.method == crate::types::EstimationMethod::Saem)
+        .then(|| saem_se::Marginal::new(params, model, population, eta_hats, options))
+        .and_then(|m| {
+            m.map_err(|why| {
+                why_not = Some(format!(
+                    "the draws are weighed by the FOCEI objective, not by SAEM's likelihood, \
+                     which is not served here: {why}."
+                ))
+            })
+            .ok()
+        });
     // `None` for a draw whose EBE re-solve rejected a subject at its inner start (#2382).
     let ofv_at = |params_k: &ModelParameters, x_k: &[f64]| -> Option<f64> {
         // The prior half, at this draw. `x_k` is already the packed vector the penalty
         // is defined on. A no-op (`+ 0.0`) for an unpriored fit, so those weights stay
         // bit-identical.
-        sir_draw_ofv(model, population, params_k, params, eta_hats, class_etas.as_deref(), options)
-            .map(|ofv| ofv + priors.penalty(x_k))
+        let data = match &saem {
+            Some(m) => Some(data_ofv_hat + m.delta_ofv(params_k)),
+            None => {
+                let etas = class_etas.as_deref();
+                sir_draw_ofv(model, population, params_k, params, eta_hats, etas, options)
+            }
+        };
+        data.map(|ofv| ofv + priors.penalty(x_k))
     };
 
     let scored: Vec<(SampleOutcome, ScoredDraw)> =
@@ -1287,6 +1316,7 @@ fn run_sir_in_box(
     // returned silently. The floor probe runs only here, and only under the
     // packed target, so a healthy run costs nothing extra.
     let mut warnings = conditioned.warnings();
+    warnings.extend(why_not);
     if ess < SIR_LOW_ESS {
         let heaviest = heaviest_draw(
             &normalized_weights,

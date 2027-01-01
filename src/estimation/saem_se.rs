@@ -27,9 +27,10 @@ use crate::estimation::covariance::{
 };
 use crate::estimation::mixture::{class_params, class_route, mixture_ofv_cached};
 use crate::estimation::parameterization::{
-    lower_tri_iter, pack_params, pack_with_bounds, packed_segments, theta_packs_log, unpack_params,
-    PackedStart,
+    lower_tri_iter, pack_params, pack_with_bounds, packed_segments, rho_packed_start,
+    theta_packs_log, unpack_params, PackedStart,
 };
+use crate::estimation::saem::closed_form_mu_ref;
 use crate::estimation::saem_conddist::Sampler;
 use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
@@ -53,6 +54,11 @@ const STREAM_TAG: u64 = 555_000_000;
 /// Draws per subject before the reported error is first read. Not derived: at 100 and 200 draws
 /// the two halves of a chain reported two thirds of the true error on the 11-state model.
 const FIRST_DRAWS: usize = 250;
+
+/// Draws per subject of SIR's reweighted marginal, which pays each at every parameter sample.
+/// On warfarin the error of its `ΔOFV` has SD 0.015 one standard error from the estimates,
+/// and weights move by half that.
+const SIR_DRAWS: usize = 50;
 
 /// Importance draws for a class's marginal likelihood, and their spread in posterior SDs (our
 /// own choices): the weights of a near-normal posterior then differ little.
@@ -195,6 +201,7 @@ impl Second {
 
 /// The field `v_a(z) = l_a + B_a (z − m)` of every coordinate, from the slopes `b` (one column
 /// each) and curvatures `g` of the scores at the mode.
+#[derive(Clone)]
 struct Field {
     mode: DVector<f64>,
     l: DMatrix<f64>,
@@ -354,6 +361,8 @@ impl Moments {
 }
 
 struct Subj<'a> {
+    /// `ln ∫ e^{−U}` in its class; 0 without a mixture.
+    ln_m: f64,
     /// `None`: integrated by quadrature.
     chain: Option<Sampler<'a>>,
     local: Local,
@@ -369,7 +378,7 @@ struct Problem<'a> {
     model: &'a CompiledModel,
     template: &'a ModelParameters,
     population: &'a Population,
-    params: ModelParameters,
+    params: &'a ModelParameters,
     pt: PackedPoint<'a>,
     free: Vec<usize>,
     /// `2σ`.
@@ -433,10 +442,13 @@ impl Problem<'_> {
                 }
                 // The effects whose typical value reads this theta.
                 let name = &model.theta_names[a];
+                // An effect that anything reads beside its typical value gives no closed form
+                // (#3842): the theta then takes the path of a data parameter.
                 let reads = |eta: &String| {
-                    model.mu_refs.get(eta).is_some_and(|mu| &mu.theta_name == name)
-                        || (model.covariate_mu_refs.iter())
-                            .any(|c| &c.eta_name == eta && c.theta_names.contains(name))
+                    closed_form_mu_ref(model, eta).is_some_and(|mu| &mu.theta_name == name)
+                        || (!model.indiv_param_partials.beside_phi().contains(eta)
+                            && (model.covariate_mu_refs.iter())
+                                .any(|c| &c.eta_name == eta && c.theta_names.contains(name)))
                 };
                 let etas: Vec<usize> = (0..n_eta).filter(|&j| reads(&model.eta_names[j])).collect();
                 if etas.is_empty() {
@@ -649,16 +661,7 @@ impl Problem<'_> {
 
     /// `U` of subject `i` at its effects `z`.
     fn nll(&self, i: usize, z: &DVector<f64>) -> f64 {
-        let (model, subject) = (self.model, &self.population.subjects[i]);
-        let (theta, omega, sigma) = (&self.params.theta, &self.params.omega, &self.params.sigma);
-        let cells = levels::stacked(model, subject, z.as_slice());
-        let (eta, kappas) = cells.split_at(model.n_eta);
-        if model.n_kappa == 0 {
-            return individual_nll(model, subject, theta, eta, omega, &sigma.values);
-        }
-        let kappas: Vec<Vec<f64>> = kappas.chunks(model.n_kappa).map(<[f64]>::to_vec).collect();
-        let iov = self.params.omega_iov.as_ref();
-        individual_nll_iov(model, subject, theta, eta, &kappas, omega, iov, &sigma.values)
+        nll(self.model, &self.population.subjects[i], self.params, z)
     }
 
     /// The Gauss-Hermite nodes about subject `i`'s mode with the logs of their weights, their
@@ -763,76 +766,59 @@ impl Problem<'_> {
     }
 }
 
-/// The largest relative Monte Carlo error of a standard error, from the two halves of every
-/// subject's chain: `√(Σᵢ (c'(I_i1 − I_i2)c)² / 4) / (2 C_aa)`, `c` column `a` of `C = I⁻¹`.
-fn monte_carlo_error(info: &DMatrix<f64>, halves: &[DMatrix<f64>]) -> Option<f64> {
-    // Integrated subjects only: an `I` that is not positive definite is then the estimate's,
-    // and no more work changes it.
-    if halves.iter().all(|d| d.iter().all(|&v| v == 0.0)) {
-        return Some(0.0);
-    }
-    let cov = info.clone().cholesky()?.inverse();
-    let worst = (0..cov.ncols())
-        .map(|a| {
-            let c = cov.column(a);
-            let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
-            var.sqrt() / (2.0 * cov[(a, a)])
-        })
-        .fold(0.0, f64::max);
-    Some(worst).filter(|w| w.is_finite())
+/// The packed coordinates SAEM estimates: not the held ones, and not a `block_sigma`
+/// correlation, packed last, which it keeps as declared (#847).
+fn estimated(template: &ModelParameters) -> Vec<usize> {
+    let PackedStart { fixed, .. } = pack_with_bounds(template);
+    (0..rho_packed_start(template)).filter(|&i| !fixed[i]).collect()
 }
 
-/// The covariance step of a SAEM estimate. `Err`: why this model is not served, with
-/// nothing computed.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn covariance_step(
-    x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
-    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
-) -> Result<CovStepOutcome, String> {
-    let timer = std::time::Instant::now();
-    if !options.analytic_cov_hessian || crate::types::GradientMethod::forced_fd(model) {
-        return Err("analytic derivatives switched off".into());
-    }
-    if eta_hats.len() != population.subjects.len() {
-        return Err("no mode for every subject".into());
-    }
-    let n = x_hat.len();
-    let PackedStart { fixed, .. } = pack_with_bounds(template);
-    let free: Vec<usize> = (0..n).filter(|&i| !fixed[i]).collect();
-    let p = free.len();
-    if p == 0 {
-        return Ok(CovStepOutcome {
-            matrix: Some(DMatrix::zeros(n, n)),
-            method: Some(options.covariance_method),
-            wall_time_secs: timer.elapsed().as_secs_f64(),
-            ..CovStepOutcome::skipped()
-        });
-    }
-    let params = unpack_params(x_hat, template);
-    let n_subjects = population.subjects.len();
-
-    // A mixture is a latent class beside the effects: each class is a problem of its own, in its
-    // own coordinates, each of which is one of the fit's.
-    let mixture = model.mixture.as_ref().zip(params.mixture.as_ref());
-    let classes: Vec<(ModelParameters, Vec<f64>)> = match mixture {
-        Some((_, mp)) => (0..mp.omega.len())
+/// Each mixture class's parameters and packed vector, or the one vector.
+fn classes_of(x_hat: &[f64], params: &ModelParameters) -> Vec<(ModelParameters, Vec<f64>)> {
+    match params.mixture.as_ref() {
+        Some(mp) => (0..mp.omega.len())
             .map(|c| {
-                let cp = class_params(&params, c);
+                let cp = class_params(params, c);
                 let x = pack_params(&cp);
                 (cp, x)
             })
             .collect(),
         None => vec![(params.clone(), x_hat.to_vec())],
-    };
+    }
+}
+
+/// What a pass over the subjects' posteriors runs on: a problem per class, where each of its
+/// free coordinates is among the fit's, and every subject's state in every class.
+struct Setup<'a> {
+    problems: Vec<Problem<'a>>,
+    places: Vec<Vec<usize>>,
+    subjects: Vec<Vec<Mutex<Subj<'a>>>>,
+}
+
+/// `Err`: why this model is not served, with nothing computed.
+#[allow(clippy::too_many_arguments)]
+fn setup<'a>(
+    template: &'a ModelParameters, model: &'a CompiledModel, population: &'a Population,
+    params: &ModelParameters, classes: &'a [(ModelParameters, Vec<f64>)], free: &[usize],
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], sampling: &'a FitOptions,
+) -> Result<Setup<'a>, String> {
+    if !sampling.analytic_cov_hessian || crate::types::GradientMethod::forced_fd(model) {
+        return Err("analytic derivatives switched off".into());
+    }
+    if eta_hats.len() != population.subjects.len() {
+        return Err("no mode for every subject".into());
+    }
+    let (n, p) = (pack_params(template).len(), free.len());
+    let n_subjects = population.subjects.len();
+    // A mixture is a latent class beside the effects: each class is a problem of its own, in its
+    // own coordinates, each of which is one of the fit's.
+    let mixture = model.mixture.as_ref().zip(params.mixture.as_ref());
     let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
-    // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
-    let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
     let mut problems = Vec::with_capacity(classes.len());
-    // Per class, where each of its free coordinates is among the fit's.
     let mut places: Vec<Vec<usize>> = Vec::with_capacity(classes.len());
     for (c, (cp, x)) in classes.iter().enumerate() {
         let route = match mixture {
-            Some((_, mp)) => class_route(c, &params, mp),
+            Some((_, mp)) => class_route(c, params, mp),
             None => (0..n).map(Some).collect(),
         };
         let (own, to): (Vec<usize>, Vec<usize>) = (route.iter().enumerate())
@@ -841,17 +827,16 @@ pub(crate) fn covariance_step(
         let template = if mixture.is_some() { cp } else { template };
         let pt = PackedPoint::new(template, x).ok_or("a parameter vector of another shape")?;
         let doubled = cp.sigma.values.iter().map(|s| 2.0 * s).collect();
-        let params = cp.clone();
-        problems.push(Problem { model, template, population, params, pt, free: own, doubled });
+        problems.push(Problem { model, template, population, params: cp, pt, free: own, doubled });
         places.push(to);
     }
     // The subjects' modes in each class.
     let modes = mixture.map(|_| {
         let tight = FitOptions {
-            inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
-            ..options.clone()
+            inner_tol: sampling.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
+            ..sampling.clone()
         };
-        mixture_ofv_cached(model, population, &params, &tight, None, None)
+        mixture_ofv_cached(model, population, params, &tight, None, None)
     });
 
     let subjects: Vec<Option<Vec<Mutex<Subj>>>> = crate::par::map(n_subjects, |i| {
@@ -880,7 +865,7 @@ pub(crate) fn covariance_step(
             let integrated = local.field.mode.len() <= NODES.len()
                 && !problem.jumps(i, local.field.mode.len()).contains(&true);
             if mixture.is_some() {
-                let seed = options.saem_seed.unwrap_or(12345);
+                let seed = sampling.saem_seed.unwrap_or(12345);
                 marginals.push(if integrated {
                     problem.nodes(i, &local).2
                 } else {
@@ -889,8 +874,8 @@ pub(crate) fn covariance_step(
             }
             #[rustfmt::skip]
             let chain = (!integrated).then(|| Sampler::new(
-                model, population, i, &problem.params, eta,
-                kappa.map_or(&[][..], Vec::as_slice), &sampling, STREAM_TAG,
+                model, population, i, problem.params, eta,
+                kappa.map_or(&[][..], Vec::as_slice), sampling, STREAM_TAG,
             ));
             let q = problem.free.len();
             states.push(Subj {
@@ -899,6 +884,7 @@ pub(crate) fn covariance_step(
                 halves: [Sums::new(q), Sums::new(q)],
                 class: c,
                 weight: 1.0,
+                ln_m: marginals.get(c).copied().unwrap_or(0.0),
                 pi: DVector::zeros(p),
                 d2pi: DMatrix::zeros(p, p),
             });
@@ -933,6 +919,243 @@ pub(crate) fn covariance_step(
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
         return Err("no exact derivatives of the joint likelihood for some subject".into());
     };
+    Ok(Setup { problems, places, subjects })
+}
+
+/// `U` of a subject at its effects `z`.
+fn nll(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, z: &DVector<f64>,
+) -> f64 {
+    let (theta, omega, sigma) = (&params.theta, &params.omega, &params.sigma);
+    let cells = levels::stacked(model, subject, z.as_slice());
+    let (eta, kappas) = cells.split_at(model.n_eta);
+    if model.n_kappa == 0 {
+        return individual_nll(model, subject, theta, eta, omega, &sigma.values);
+    }
+    let kappas: Vec<Vec<f64>> = kappas.chunks(model.n_kappa).map(<[f64]>::to_vec).collect();
+    let iov = params.omega_iov.as_ref();
+    individual_nll_iov(model, subject, theta, eta, &kappas, omega, iov, &sigma.values)
+}
+
+/// A subject's effects in one class with their weights, to score the likelihood elsewhere.
+struct Cloud {
+    class: usize,
+    /// `ln ∫ e^{−U}` in the class; 0 without a mixture.
+    ln_m: f64,
+    field: Field,
+    /// `−∂μ/∂x`: how `η` moves at a fixed `φ = η + μ(x)`.
+    typical: DMatrix<f64>,
+    /// Quadrature nodes or draws, each with `ln` of its weight plus `U` at the estimates.
+    points: Vec<(DVector<f64>, f64)>,
+    /// `ln Σ` of the weighted likelihoods at the estimates.
+    at_estimates: f64,
+}
+
+fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
+    let top = terms.clone().fold(f64::NEG_INFINITY, f64::max);
+    if !top.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    top + terms.map(|v| (v - top).exp()).sum::<f64>().ln()
+}
+
+/// SAEM's marginal likelihood about its estimates, for SIR: each subject's effects are drawn
+/// (or, with at most two, placed) once at the estimates and reweighted at other parameters.
+pub(crate) struct Marginal<'a> {
+    model: &'a CompiledModel,
+    population: &'a Population,
+    theta: Vec<f64>,
+    /// Each class's packed estimates and free coordinates.
+    classes: Vec<(Vec<f64>, Vec<usize>)>,
+    subjects: Vec<Vec<Cloud>>,
+}
+
+impl<'a> Marginal<'a> {
+    /// `joint`: each subject's mode as SIR holds it, `η` then every `κ`. `Err`: why this model
+    /// is not served.
+    pub(crate) fn new(
+        params: &ModelParameters, model: &'a CompiledModel, population: &'a Population,
+        joint: &[DVector<f64>], options: &FitOptions,
+    ) -> Result<Marginal<'a>, String> {
+        let eta_hats: Vec<DVector<f64>> =
+            joint.iter().map(|v| v.rows(0, model.n_eta).into_owned()).collect();
+        let kappas: Vec<Vec<DVector<f64>>> = (joint.iter())
+            .map(|v| {
+                let rest = &v.as_slice()[model.n_eta..];
+                rest.chunks(model.n_kappa.max(1)).map(DVector::from_column_slice).collect()
+            })
+            .collect();
+        let x_hat = pack_params(params);
+        let free = estimated(params);
+        let classes = classes_of(&x_hat, params);
+        let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
+        let Setup { problems, subjects: subjects_states, .. } = setup(
+            params, model, population, params, &classes, &free, &eta_hats, &kappas, &sampling,
+        )?;
+        let clouds = crate::par::map(population.subjects.len(), |i| {
+            let subject = &population.subjects[i];
+            let mut clouds = Vec::with_capacity(subjects_states[i].len());
+            for state in &subjects_states[i] {
+                let state = &mut *state.lock().ok()?;
+                let problem = &problems[state.class];
+                let _class =
+                    model.mixture.is_some().then(|| MixtureClassGuard::enter(state.class + 1));
+                let points: Vec<(DVector<f64>, f64)> = match state.chain.as_mut() {
+                    None => {
+                        let (nodes, top, _) = problem.nodes(i, &state.local);
+                        // The nodes which carry the integral; each costs the same.
+                        (nodes.into_iter())
+                            .filter(|(_, lw)| *lw > top - 25.0)
+                            .map(|(z, lw)| {
+                                let u = problem.nll(i, &z);
+                                (z, lw + u)
+                            })
+                            .collect()
+                    }
+                    Some(chain) => (0..SIR_DRAWS)
+                        .map(|_| {
+                            let z = levels::compact(model, subject, chain.draw());
+                            let z = DVector::from_vec(z);
+                            let u = problem.nll(i, &z);
+                            (z, u)
+                        })
+                        .collect(),
+                };
+                let at_estimates = ln_sum(points.iter().map(|(z, w)| w - problem.nll(i, z)));
+                if !at_estimates.is_finite() {
+                    return None;
+                }
+                clouds.push(Cloud {
+                    class: state.class,
+                    ln_m: state.ln_m,
+                    field: state.local.field.clone(),
+                    typical: state.local.second.t.clone(),
+                    points,
+                    at_estimates,
+                });
+            }
+            Some(clouds)
+        });
+        let subjects = clouds.into_iter().collect::<Option<Vec<_>>>();
+        // `problems` and its states borrow `classes`.
+        let free: Vec<Vec<usize>> = problems.into_iter().map(|p| p.free).collect();
+        drop(subjects_states);
+        Ok(Marginal {
+            model,
+            population,
+            theta: params.theta.clone(),
+            classes: classes.into_iter().map(|c| c.1).zip(free).collect(),
+            subjects: subjects.ok_or("no finite likelihood at the estimates for some subject")?,
+        })
+    }
+
+    /// `−2 ln L(params) + 2 ln L(estimates)`. The points move with the parameters, at a fixed
+    /// `φ` for a typical value and then along the field, `z' = z + (T + v(z))·Δx`: an affine
+    /// change of variables, exact for any such map, which keeps the weights near one because
+    /// the points follow their posterior.
+    pub(crate) fn delta_ofv(&self, params: &ModelParameters) -> f64 {
+        let (model, mixture) = (self.model, self.model.mixture.as_ref());
+        let at: Vec<(ModelParameters, DVector<f64>)> = (self.classes.iter().enumerate())
+            .map(|(c, (x_hat, free))| {
+                let cp = match params.mixture {
+                    Some(_) => class_params(params, c),
+                    None => params.clone(),
+                };
+                let x = pack_params(&cp);
+                let dx = DVector::from_iterator(free.len(), free.iter().map(|&k| x[k] - x_hat[k]));
+                (cp, dx)
+            })
+            .collect();
+        let mut total = 0.0;
+        for (i, clouds) in self.subjects.iter().enumerate() {
+            let subject = &self.population.subjects[i];
+            let lnp = |theta: &[f64]| {
+                mixture.map(|spec| eval_mixing_log_probs(spec, theta, &subject.covariates))
+            };
+            let (then, now) = (lnp(&self.theta), lnp(&params.theta));
+            let mut terms = Vec::with_capacity(clouds.len());
+            for cloud in clouds {
+                let (cp, dx) = &at[cloud.class];
+                let _class = mixture.map(|_| MixtureClassGuard::enter(cloud.class + 1));
+                let field = &cloud.field;
+                let d = field.mode.len();
+                let mut a = DMatrix::identity(d, d);
+                for (b, &step) in field.b.iter().zip(dx.iter()) {
+                    a += b * step;
+                }
+                let centre = &field.mode + (&field.l + &cloud.typical) * dx;
+                let volume = a.determinant().abs().ln();
+                let moved = ln_sum(cloud.points.iter().map(|(z, w)| {
+                    let z = &centre + &a * (z - &field.mode);
+                    let u = w - nll(model, subject, cp, &z);
+                    if u.is_nan() {
+                        f64::NEG_INFINITY
+                    } else {
+                        u
+                    }
+                }));
+                let ratio = moved - cloud.at_estimates + volume;
+                let (before, after) = match (&then, &now) {
+                    (Some(t), Some(n)) => {
+                        (t[cloud.class] + cloud.ln_m, n[cloud.class] + cloud.ln_m)
+                    }
+                    _ => (0.0, 0.0),
+                };
+                terms.push((before, after + ratio));
+            }
+            total += ln_sum(terms.iter().map(|t| t.1)) - ln_sum(terms.iter().map(|t| t.0));
+        }
+        -2.0 * total
+    }
+}
+
+/// The largest relative Monte Carlo error of a standard error, from the two halves of every
+/// subject's chain: `√(Σᵢ (c'(I_i1 − I_i2)c)² / 4) / (2 C_aa)`, `c` column `a` of `C = I⁻¹`.
+fn monte_carlo_error(info: &DMatrix<f64>, halves: &[DMatrix<f64>]) -> Option<f64> {
+    // Integrated subjects only: an `I` that is not positive definite is then the estimate's,
+    // and no more work changes it.
+    if halves.iter().all(|d| d.iter().all(|&v| v == 0.0)) {
+        return Some(0.0);
+    }
+    let cov = info.clone().cholesky()?.inverse();
+    let worst = (0..cov.ncols())
+        .map(|a| {
+            let c = cov.column(a);
+            let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
+            var.sqrt() / (2.0 * cov[(a, a)])
+        })
+        .fold(0.0, f64::max);
+    Some(worst).filter(|w| w.is_finite())
+}
+
+/// The covariance step of a SAEM estimate. `Err`: why this model is not served, with
+/// nothing computed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn covariance_step(
+    x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
+) -> Result<CovStepOutcome, String> {
+    let timer = std::time::Instant::now();
+    let n = x_hat.len();
+    let free = estimated(template);
+    let p = free.len();
+    if p == 0 {
+        return Ok(CovStepOutcome {
+            matrix: Some(DMatrix::zeros(n, n)),
+            method: Some(options.covariance_method),
+            wall_time_secs: timer.elapsed().as_secs_f64(),
+            ..CovStepOutcome::skipped()
+        });
+    }
+    let params = unpack_params(x_hat, template);
+    let mixture = model.mixture.as_ref().zip(params.mixture.as_ref());
+    let classes = classes_of(x_hat, &params);
+    // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
+    let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
+    let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
+    let Setup { problems, places, subjects } =
+        setup(template, model, population, &params, &classes, &free, eta_hats, kappas, &sampling)?;
+    let n_subjects = population.subjects.len();
     // A time or a switch moved by a theta through the prior alone leaves the likelihood given
     // the effects as it was; read by the data, its second derivative would miss the jump.
     let movers = model.jump_thetas();
@@ -1404,6 +1627,102 @@ mod tests {
             let got = to * cov[(k, k)].sqrt();
             let bound = if k == 0 { 0.3 } else { 0.1 };
             assert!((got / want - 1.0).abs() < bound, "{k}: {got} against {want}");
+        }
+    }
+
+    /// `V` reads its effect without `TVV` where `SEX == 1` (#3842). The model, its 20
+    /// subjects and each one's mode under the initial values.
+    fn beside_phi() -> (CompiledModel, Population, Vec<DVector<f64>>) {
+        let source = "
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(40.0, 1.0, 500.0)
+  omega ETA_V ~ 0.05
+  sigma ADD ~ 0.1 (sd)
+[covariates]
+  SEX categorical
+[individual_parameters]
+  CL = TVCL
+  V  = if (SEX == 1) 30 * exp(ETA_V) else TVV * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ additive(ADD)
+";
+        let mut data = String::from("ID,TIME,DV,EVID,AMT,CMT,SEX,MDV\n");
+        for i in 0..20_i32 {
+            let sex = i % 2;
+            let eta = 0.15 * f64::from(i % 5 - 2) + 0.05 * f64::from(i % 3 - 1);
+            let v = f64::from(if sex == 1 { 30 } else { 40 }) * eta.exp();
+            data += &format!("{i},0,.,1,100,1,{sex},1\n");
+            for t in [1_i32, 4, 8, 16] {
+                let shift = f64::from((7 * i + t) % 11) / 5.0 - 1.0;
+                let y = 100.0 / v * (-4.0 / v * f64::from(t)).exp() + 0.15 * shift;
+                data += &format!("{i},{t},{y},0,.,1,{sex},0\n");
+            }
+        }
+        let path = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(path.path(), data).expect("write");
+        let (model, pop) = load(source, path.path().to_str().expect("path"));
+        let modes = (pop.subjects.iter())
+            .map(|subject| {
+                let u = |e: f64| {
+                    nll(&model, subject, &model.default_params, &DVector::from_element(1, e))
+                };
+                let best = (-1000..=1000)
+                    .map(|k| 1e-3 * f64::from(k))
+                    .min_by(|a, b| u(*a).total_cmp(&u(*b)));
+                DVector::from_element(1, best.expect("a grid"))
+            })
+            .collect();
+        (model, pop, modes)
+    }
+
+    /// `TVV` has no closed form here. The constants are the standard errors of
+    /// `method = laplace`, `n_agq = 21`, `maxiter = 0` at these values.
+    #[test]
+    fn a_theta_read_beside_its_effect_takes_the_data_path() {
+        let (model, pop, modes) = beside_phi();
+        let template = &model.default_params;
+        let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
+        let x = pack_params(template);
+        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &options);
+        let cov = out.expect("served").matrix.expect("matrix");
+        // Packed to natural: a logged theta or SD times its value, a variance `2ω²`.
+        let natural = [4.0, 40.0, 2.0 * 0.05, 0.1];
+        let exact = [0.055139, 2.886217, 0.016607, 0.009496];
+        for (k, (to, want)) in natural.into_iter().zip(exact).enumerate() {
+            let got = to * cov[(k, k)].sqrt();
+            assert!((got / want - 1.0).abs() < 1e-3, "{k}: {got} against {want}");
+        }
+    }
+
+    /// SIR's weights after SAEM: the reweighted marginal against a grid over the effect.
+    #[test]
+    fn the_reweighted_marginal_matches_a_grid() {
+        let (model, pop, modes) = beside_phi();
+        let params = &model.default_params;
+        let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
+        let marginal = Marginal::new(params, &model, &pop, &modes, &options).expect("served");
+        assert_eq!(marginal.delta_ofv(params), 0.0);
+        let grid = |p: &ModelParameters| -> f64 {
+            (pop.subjects.iter())
+                .map(|subject| {
+                    let terms = (-4000..=4000).map(|k| {
+                        -nll(&model, subject, p, &DVector::from_element(1, 2.5e-4 * f64::from(k)))
+                    });
+                    -2.0 * ln_sum(terms)
+                })
+                .sum()
+        };
+        let at_estimates = grid(params);
+        let x = pack_params(params);
+        for step in [[0.02, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [-0.01, -0.1, 0.3, 0.1]] {
+            let moved: Vec<f64> = x.iter().zip(step).map(|(a, b)| a + b).collect();
+            let p = unpack_params(&moved, params);
+            let (got, want) = (marginal.delta_ofv(&p), grid(&p) - at_estimates);
+            println!("GRID {step:?}: {got} {want}");
+            assert!((got - want).abs() < 0.01, "{step:?}: {got} against {want}");
         }
     }
 }

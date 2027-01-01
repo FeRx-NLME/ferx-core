@@ -1910,9 +1910,18 @@ estimation stage, as in `method = [saem, focei]`, reports that stage's estimates
 errors.
 
 Standard errors describe the curvature at the estimate; they do not say whether SAEM reached
-the maximum of the likelihood. **`sir = true`** samples a proposal built from $I$, but weights
-it by the FOCEI objective (FOCE without interaction), whose minimum need not be the SAEM
-estimate.
+the maximum of the likelihood.
+
+**`sir = true`** weighs its parameter samples by SAEM's likelihood too. Each subject's random
+effects are drawn once at the estimates (50 of them, or quadrature nodes with at most two
+effects) and reweighted at each sample, after moving them with the parameters so that they stay
+where the posterior is. On warfarin the error of the OFV change is about 0.02 one standard error
+from the estimates. A run takes 1.1 s there, against 0.4 s with FOCEI's objective, and twice as
+long on an 80-subject mixture. Where SAEM's likelihood is not served, a warning says that the
+FOCEI objective was used, and why.
+
+A `block_sigma` correlation is held at its declared value by SAEM, so it has no standard error
+and SIR does not sample it.
 
 ## Conditional Distribution (conditional mode vs. distribution)
 

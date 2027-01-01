@@ -21,6 +21,9 @@ SIR uses the maximum likelihood estimates and their covariance matrix as a propo
 2. **Importance weighting**: For each sample, compute the objective function value (OFV) and calculate an importance weight based on the ratio of the true likelihood to the proposal density
 3. **Resample**: Draw m vectors (with replacement) proportional to the importance weights
 
+After `method = saem` the likelihood is SAEM's own, not the FOCEI objective
+([SAEM](saem.qmd)).
+
 The resampled vectors approximate the true parameter uncertainty distribution. Confidence intervals are derived from their empirical percentiles; [How the intervals are computed](#how-the-intervals-are-computed) gives the exact rule.
 
 A probability-scale theta, one that `[individual_parameters]` reads only as a `logit(THETA)` term of an `inv_logit` argument (`inv_logit(logit(THETA) + ETA)`, also with covariate terms, with no ETA, or with the sum in an intermediate variable; [#3625](https://github.com/FeRx-NLME/ferx-core/issues/3625)), is proposed on the logit scale rather than on its packed $\log\theta$ scale, whose proposal has no ceiling at 1. The covariance is carried over by the delta method, and each importance weight includes the Jacobian $|dx / d\operatorname{logit}\theta|$ of its packed coordinate $x$: $1 - \theta$ for the usual $x = \log\theta$, $\theta(1 - \theta)$ when a negative lower bound packs it as $x = \theta$. Only the proposal changes; the target is still the likelihood over the packed parameter box, now without the region $\theta \ge 1$ where `logit` is clamped ([#1548](https://github.com/FeRx-NLME/ferx-core/issues/1548)).
