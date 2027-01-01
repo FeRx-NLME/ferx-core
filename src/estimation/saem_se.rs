@@ -1309,10 +1309,11 @@ pub(crate) fn covariance_step(
     if !refused.is_empty() {
         let names: Vec<&str> = refused.iter().map(|&a| names[a].as_str()).collect();
         warnings.push(format!(
-            "SAEM standard errors: {} moves the typical value of a random effect but has no \
-             closed form here; it takes the path of a data parameter, which is exact but has \
-             more Monte Carlo error where draws are used.",
-            names.join(", ")
+            "SAEM standard errors: no closed form for how {} enter{} the typical value of a \
+             random effect; handled as data parameters, which is exact but has more Monte Carlo \
+             error where draws are used.",
+            names.join(", "),
+            if names.len() == 1 { "s" } else { "" }
         ));
     }
     let clean = |m: &DMatrix<f64>, units: &[CoordUnits]| {
@@ -1927,7 +1928,7 @@ mod tests {
             "  theta THETA_WT(0.75, 0.01, 3.0)\n",
         );
         let out = matches_the_grid(&source, 2e-3, GradientMethod::Auto);
-        let said = out.warnings.iter().any(|w| w.contains("moves the typical value"));
+        let said = out.warnings.iter().any(|w| w.contains("no closed form for how"));
         assert!(!said, "{:?}", out.warnings);
     }
 
