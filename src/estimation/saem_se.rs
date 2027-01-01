@@ -243,11 +243,11 @@ impl Sums {
         Sums { n: 0.0, s, g, ss, q, ff, h, hh, hf }
     }
 
-    /// One draw of weight `w`, its `q` and its control variates `h`.
-    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, w: f64, h: &DVector<f64>) {
+    /// One draw, its `q` and its control variates `h`.
+    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, h: &DVector<f64>) {
         let tilde = draw.tilde(field);
-        self.n += w;
-        self.ss.ger(w, &tilde, &draw.score, 1.0);
+        self.n += 1.0;
+        self.ss.ger(1.0, &tilde, &draw.score, 1.0);
         if !h.is_empty() {
             let f = stack(&tilde, &draw.score, &(&tilde * draw.score.transpose()), q);
             if self.h.is_empty() {
@@ -256,14 +256,14 @@ impl Sums {
                 self.hf = DMatrix::zeros(k, f.len());
                 self.ff = DVector::zeros(f.len());
             }
-            self.h += h * w;
-            self.ff.cmpy(w, &f, &f, 1.0);
-            self.hh.ger(w, h, h, 1.0);
-            self.hf.ger(w, h, &f, 1.0);
+            self.h += h;
+            self.ff.cmpy(1.0, &f, &f, 1.0);
+            self.hh.ger(1.0, h, h, 1.0);
+            self.hf.ger(1.0, h, &f, 1.0);
         }
-        self.s += tilde * w;
-        self.g += &draw.score * w;
-        self.q += q * w;
+        self.s += tilde;
+        self.g += &draw.score;
+        self.q += q;
     }
 
     /// These sums less the control variates, which have mean zero, times the coefficients of the
@@ -889,7 +889,7 @@ impl Problem<'_> {
         let draw = Draw { v: local.field.at(z), score, gz };
         let mut q = local.prior_pairs(z, &draw.v);
         self.data_pairs(i, local, z, &draw, &mut q)?;
-        sums.add(&draw, &local.field, &q, 1.0, &local.controls(z, &draw.gz));
+        sums.add(&draw, &local.field, &q, &local.controls(z, &draw.gz));
         Some(())
     }
 
@@ -1508,7 +1508,7 @@ pub(crate) fn covariance_step(
         warnings.push(format!(
             "SAEM standard errors: no closed form for how {} enter{} the typical value of a \
              random effect; handled as data parameters, which is exact but has more Monte Carlo \
-             error where draws are used.",
+             error.",
             names.join(", "),
             if names.len() == 1 { "s" } else { "" }
         ));
@@ -1755,7 +1755,7 @@ mod tests {
                         let first = first.get_or_insert_with(|| tilde.clone());
                         assert!((&tilde - &*first).amax() < 1e-10, "S~ moves: {tilde} {first}");
                     }
-                    sums.add(&draw, &local.field, &q, 1.0, &DVector::zeros(0));
+                    sums.add(&draw, &local.field, &q, &DVector::zeros(0));
                 }
             }
             let data = [false, false, false, false, false, true];

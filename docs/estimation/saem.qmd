@@ -1882,8 +1882,8 @@ start at the one holding more of the posterior, or, where both hold more than th
 for, one at each, so that slow crossing shows in the reported error. A warning names subjects
 whose fit sat at the smaller mode: their estimates may be affected too.
 
-Not seen: with many random effects and two modes, a mode that neither the search nor a
-proposal from the effects' distribution reaches.
+Not seen: with many random effects, a second mode that neither the search from the centre nor
+a proposal from the effects' distribution (the population's) reaches.
 
 #### How accurate, and when it stops
 
@@ -1906,12 +1906,19 @@ square: the total is then 5 % wider.
 - **A likelihood that does not curve down.** Where $I$ is negative along some direction by
   more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
   drawing stops there.
-- **Report.** A warning lists the numerical error of every standard error. A typical value
-  whose closed form does not verify is named in a warning too.
+- **Report.** A warning lists the numerical error of every standard error. Read it as "at
+  least": it is estimated from the difference of the two chains, so what both miss alike, such
+  as a mode neither has visited, is not in it. A typical value whose closed form does not
+  verify is named in a warning too.
 
-At 4000 draws the standard errors are still reported, with a note, if their numerical error
-of each is below its sampling error; above it none are, which happens on models whose
-likelihood has very flat directions. 4000 is a bound on cost only.
+At 4000 draws the standard errors are still reported, with a note, if the numerical error of
+each is below its sampling error; above it none are, which happens on models whose likelihood
+has very flat directions. 4000 is a bound on cost only.
+
+Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
+Carlo error. Against exact integration on one- to three-effect models (Gaussian, event,
+mixture and user-defined densities) every standard error was within 6 %, and most within
+0.5 %.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
 likelihood.
