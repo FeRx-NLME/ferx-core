@@ -308,8 +308,13 @@ beside the steady state with cells it has an empty one. NONMEM starts its search
 empty compartments with `SS = 1` and from the amounts at the record with `SS = 3` (PREDPP guide,
 chapter V); ferx takes `init(...)` with `SS = 1`.
 
-One case gives no warning. A model whose states keep oscillating under its doses can also have a
-steady state to which small deviations return, but which the doses never reach from their start.
+The search judges this on a matrix that it updates step by step, which can take an unstable state
+for stable. A fit measures the matrix again at the state found, in its pass at the estimates, and
+warns if doses lead away from it; the state itself is kept. `predict()` and `simulate()` do not
+make that check.
+
+One more case gives no warning. A model whose states keep oscillating under its doses can also have
+a steady state to which small deviations return, but which the doses never reach from their start.
 The search can find that state and use it. If a model with a steep or delayed feedback may
 oscillate, compare the `SS = 1` prediction with one from explicit doses.
 

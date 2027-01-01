@@ -7497,6 +7497,49 @@ fn a_proliferating_model_is_searched_from_its_initial_state() {
     assert!(!warned && off < 1e-5 && got[3] > 0.01, "{got:?} {off}");
 }
 
+/// Elimination far above its `KM`: the rough cycle's error sends the rough search astray, and what
+/// it leaves must not reach the tight one. The trough is empty.
+#[test]
+fn a_failed_rough_search_leaves_nothing_behind() {
+    for (vmax, km) in [(12, 0.1), (9, 0.01)] {
+        let odes = format!("  d/dt(central) = -{vmax}*central/({km} + central)");
+        let (got, warned, _) = searched_and_dosed("central", &odes, 100.0, 12.0);
+        assert!(!warned && got[0].abs() < 1e-3, "{vmax} {km}: {got:?}");
+    }
+}
+
+/// A gain of 1e7 between two states, listed in either order: the matrix is inverted with each state
+/// in units of its size, so the gain is not read as singularity.
+#[test]
+fn a_steady_state_does_not_depend_on_the_order_of_states_of_any_size() {
+    for states in ["central, r, out", "central, out, r"] {
+        let odes = "  d/dt(central) = -9*central/(50 + central)\n  \
+                    d/dt(r) = 0.1*central/(50 + central) - 0.05*r*(1 + r)\n  \
+                    d/dt(out) = 1000000*r - 0.1*out";
+        let (_, warned, off) = searched_and_dosed(states, odes, 100.0, 12.0);
+        assert!(!warned && off < 1e-3, "{states}: {off}");
+    }
+}
+
+/// Derivatives that do not settle, here from a cycle whose derivative changes from call to call,
+/// are reported.
+#[test]
+fn unsettled_steady_state_derivatives_warn() {
+    use crate::sens::dual2::Dual2;
+    let calls = std::cell::Cell::new(0);
+    let cycle = |u: &[Dual2<1>]| -> Option<Vec<Dual2<1>>> {
+        calls.set(calls.get() + 1);
+        let noise = if calls.get() % 2 == 0 { 1.01 } else { 0.99 };
+        let theta = Dual2::<1>::var(2.0, 0);
+        let mut out = theta / (Dual2::<1>::constant(1.0) + u[0]);
+        out.grad[0] *= noise;
+        Some(vec![out])
+    };
+    let tol = crate::dosing::CycleTolerance { tight: (1e-12, 1e-14), rough: (1e-12, 1e-14) };
+    crate::dosing::periodic_state_g(&[1], 1.0, tol, &[&cycle, &cycle], false).unwrap();
+    assert!(crate::dosing::last_ss_equilibration_warned());
+}
+
 /// A steep delayed feedback has a periodic state that doses lead away from: it is not reported as
 /// the steady state.
 #[test]
@@ -7505,6 +7548,17 @@ fn an_unstable_periodic_state_is_declined() {
                 d/dt(a) = 0.1*(2/(1 + max(d, 0)^12)*(1 - central/(50 + central)) - a)\n  \
                 d/dt(b) = 0.1*(a - b)\n  d/dt(c) = 0.1*(b - c)\n  d/dt(d) = 0.1*(c - d)";
     let (_, warned, _) = searched_and_dosed("central, a, b, c, d", odes, 10.0, 24.0);
+    assert!(warned);
+    // Multipliers of 1.38, which the matrix that the search updates does not show.
+    let odes = "  d/dt(central) = -0.1*central\n  \
+                d/dt(a) = 0.142071*(3.8769/(1 + max(e, 0)^20)*(1 - central/(50 + central)) - a)\n  \
+                d/dt(b) = 0.142071*(a - b)\n  d/dt(c) = 0.142071*(b - c)\n  \
+                d/dt(d) = 0.142071*(c - d)\n  d/dt(e) = 0.142071*(d - e)";
+    // Only a fit's pass at its estimates measures the matrix at the solution.
+    let _run = crate::dosing::run_scope();
+    let ((_, warned, _), _) = crate::dosing::ss_notes_at_estimates(|| {
+        searched_and_dosed("central, a, b, c, d, e", odes, 1.3, 6.0)
+    });
     assert!(warned);
 }
 

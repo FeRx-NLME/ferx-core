@@ -456,23 +456,42 @@ pub fn periodic_state_g<T: crate::sens::num::PkNum>(
     let mut cycles_run = 0;
     let mut from = |start: &[f64]| {
         let mut u = start.to_vec();
-        let mut inverse = Vec::new();
+        let mut last = Shooting::new(n);
         for &free in stages {
-            let mut search = Shooting { free, inverse: Vec::new(), fresh: false, cycles: 0 };
+            let mut search = Shooting::new(free);
             // Where the rough cycle's error hides the steady state the tight one goes on from there.
+            // A rough search that fails leaves nothing behind.
             if tol.rough.0 > tol.tight.0 {
-                search.run(&mut u, tol.rough, tol.rough, &rough).ok();
+                let mut to = u.clone();
+                match search.run(&mut to, tol.rough, tol.rough, &rough) {
+                    Ok(()) => u = to,
+                    Err(_) => search.inverse.clear(),
+                }
             }
             let found = search.run(&mut u, tol.tight, tol.rough, &forced);
             cycles_run += search.cycles;
             found?;
-            inverse = search.inverse;
+            last = search;
         }
-        if is_stable(&inverse, n) {
-            Ok((u, inverse))
-        } else {
-            Err(Lost::Elsewhere)
+        if !is_stable(&last.inverse, &last.scale) {
+            return Err(Lost::Elsewhere);
         }
+        // The updated matrix can take an unstable state for stable. Measuring it at the solution
+        // settles that, at a cycle per state, so only the fit's pass at its estimates pays it.
+        if !last.fresh && reports_at_estimates() {
+            let image = forced(&u).ok_or(Lost::Elsewhere)?;
+            let gap: Vec<f64> = image.iter().zip(&u).map(|(to, from)| to - from).collect();
+            let size: Vec<f64> = u.iter().zip(&image).map(|(a, b)| a.abs().max(b.abs())).collect();
+            last.measure(&mut u, &gap, &size, tol.tight, &forced).ok_or(Lost::Elsewhere)?;
+            if !is_stable(&last.inverse, &last.scale) {
+                note_ss_warning(
+                    "Steady-state (SS=1) dose with an unstable steady state: doses lead away from \
+                     the state found and keep the states oscillating. The returned SS trough is \
+                     unreliable.",
+                );
+            }
+        }
+        Ok((u, last.inverse))
     };
     let empty = vec![0.0; n];
     let start = start.first().map_or(Some(empty.clone()), |&start| value(start)(&empty))?;
@@ -510,9 +529,9 @@ pub fn periodic_state_g<T: crate::sens::num::PkNum>(
     ));
     let mut u = vec![T::from_f64(0.0); n];
     for _ in 0..SS_EQUILIBRATION_CYCLES {
-        u = cycles[1](&u)?;
+        u = cycles[0](&u)?;
     }
-    Some((u, Found::Iterated { map: 1, count: SS_EQUILIBRATION_CYCLES }))
+    Some((u, Found::Iterated { map: 0, count: SS_EQUILIBRATION_CYCLES }))
 }
 
 /// Why a search ended without a steady state.
@@ -533,10 +552,16 @@ struct Shooting {
     /// `(I − ∂cycle/∂z)⁻¹`, and whether it was measured where the search is.
     inverse: Vec<f64>,
     fresh: bool,
+    /// The states' sizes there, in which the matrix is inverted.
+    scale: Vec<f64>,
     cycles: usize,
 }
 
 impl Shooting {
+    fn new(free: usize) -> Self {
+        Self { free, inverse: Vec::new(), fresh: false, scale: Vec::new(), cycles: 0 }
+    }
+
     /// Moves `z` to where `cycle`, solved to `(reltol, abstol)`, keeps it, until a step is within
     /// `end` in every state, and takes that step: what it leaves is a small part of it. `end` are the
     /// model's own tolerances, which everything after the steady state is solved to. The tight
@@ -621,10 +646,12 @@ impl Shooting {
     ) -> Option<()> {
         let n = self.free;
         let mut matrix = vec![0.0; n * n];
+        // The solver's error is `reltol` of these.
+        self.scale = (size[..n].iter().map(|size| size + abstol / reltol))
+            .map(|scale| if scale > 0.0 { scale } else { 1.0 })
+            .collect();
         for k in 0..n {
-            // The solver's error is `reltol` of this.
-            let scale = size[k] + abstol / reltol;
-            let by = if scale > 0.0 { scale * reltol.sqrt() } else { 1.0 };
+            let by = self.scale[k] * reltol.sqrt();
             let from = z[k];
             z[k] += by;
             let image = cycle(z);
@@ -635,27 +662,41 @@ impl Shooting {
             image?;
         }
         self.cycles += n;
-        self.inverse = inverse_of(&matrix, n)?;
+        self.inverse = inverse_of(&matrix, &self.scale)?;
         self.fresh = true;
         Some(())
     }
 }
 
-fn inverse_of(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
+/// The inverse, found with every state in units of its `scale`, so that neither the units of the
+/// states nor their order decide what counts as singular.
+pub(crate) fn inverse_of(matrix: &[f64], scale: &[f64]) -> Option<Vec<f64>> {
+    let n = scale.len();
+    let scaled = in_units(matrix, scale);
     let mut inverse = vec![0.0; n * n];
     for k in 0..n {
         let unit: Vec<f64> = (0..n).map(|r| f64::from(r == k)).collect();
-        let column = crate::sens::linsolve::solve_linear_system_g(matrix, &unit, n)?;
-        column.iter().enumerate().for_each(|(r, x)| inverse[r * n + k] = *x);
+        let column = crate::sens::linsolve::solve_linear_system_g(&scaled, &unit, n)?;
+        for (r, x) in column.iter().enumerate() {
+            inverse[r * n + k] = x * scale[r] / scale[k];
+        }
     }
     Some(inverse)
+}
+
+/// `D⁻¹·m·D` with `D` the `scale`s.
+fn in_units(m: &[f64], scale: &[f64]) -> Vec<f64> {
+    let n = scale.len();
+    (0..n * n).map(|i| m[i] * scale[i % n] / scale[i / n]).collect()
 }
 
 /// Whether doses lead back to the steady state: every multiplier of `∂cycle/∂z` is below one,
 /// that is, its powers vanish. Repeated squaring, which ends when a norm is below one (they do)
 /// or overflows.
-fn is_stable(inverse: &[f64], n: usize) -> bool {
-    let Some(matrix) = inverse_of(inverse, n) else { return false };
+fn is_stable(inverse: &[f64], scale: &[f64]) -> bool {
+    let n = scale.len();
+    // Dimensionless: its inverse and powers need no units.
+    let Some(matrix) = inverse_of(&in_units(inverse, scale), &vec![1.0; n]) else { return false };
     let mut power: Vec<f64> = (0..n * n).map(|i| f64::from(i % (n + 1) == 0) - matrix[i]).collect();
     // Past as many squarings as an `f64` has bits a multiplier is one to rounding.
     for _ in 0..f64::MANTISSA_DIGITS {
@@ -705,8 +746,14 @@ fn fixed_point_derivatives<T: crate::sens::num::PkNum>(
             *u = *u + T::from_f64(value - u.plain());
         }
         if settled {
-            break;
+            return Some(u);
         }
+    }
+    if cycles > 0 {
+        note_ss_warning(
+            "Steady-state (SS=1) derivatives did not converge: gradients and standard errors \
+             that use them are unreliable.",
+        );
     }
     Some(u)
 }
@@ -899,6 +946,13 @@ pub fn note_no_steady_state() {
                peripheral compartment without exchange), so its accumulation is unbounded and is \
                left out: the dose counts once. The returned SS trough is unreliable.";
     note_ss_warning(msg);
+}
+
+/// Whether the calling thread's fit is in its pass at the estimates ([`ss_notes_at_estimates`]).
+fn reports_at_estimates() -> bool {
+    SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0
+        && ss_at_estimates_lock()
+            .contains_key(&crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit())
 }
 
 /// Hand `msg` to the fit collecting its notes at the estimates and to the run's set.
