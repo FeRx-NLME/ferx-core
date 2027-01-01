@@ -15606,6 +15606,7 @@ fn a_leg_predicted_to_gain_nothing_ends_at_its_first_point() {
 /// the rows of a gradient the warm-start cache does not take. Both report the objective of the
 /// leg left to run.
 #[test]
+#[cfg(feature = "survival")]
 fn an_ode_leg_ends_where_its_own_gradient_is_zero() {
     let src = include_str!("../../examples/pktte_joint.ferx");
     let (model, pop, opts) = load_iov_fixture(src, "data/pktte_joint.csv", usize::MAX);
