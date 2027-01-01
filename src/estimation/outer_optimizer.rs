@@ -6913,7 +6913,7 @@ fn optimize_nlopt_attempt_probed(
     // those fits. On the unnormalised shipped example
     // it also changed which optimum the shipped start reached (OFV −164.5 vs −1173.6): on
     // saturating units the path decides the optimum, as for the inner seed (#1474).
-    let warm_predictor = warm_predictor_serves(model, init_params, options);
+    let warm_predictor = warm_predictor_serves(model, population, init_params, options);
     let lower_s: Vec<f64> = (0..n).map(|i| bounds.lower[i] / scale[i]).collect();
     let upper_s: Vec<f64> = (0..n).map(|i| bounds.upper[i] / scale[i]).collect();
     // Scale x0 into optimizer space: xs[i] = x[i] / scale[i].
@@ -9940,7 +9940,7 @@ fn optimize_bfgs(
     // the `FERX_EBE_PREDICTOR=0` A/B switch). Every `fdfg_s` call below is at a point the
     // backtracking line search accepted, so each one forms the response the next step
     // predicts from.
-    let use_predictor = warm_predictor_serves(model, init_params, options);
+    let use_predictor = warm_predictor_serves(model, population, init_params, options);
     let mut last = crate::estimation::sens_outer_gradient::ModeResponses {
         want_dx: true,
         ..Default::default()
@@ -11344,13 +11344,21 @@ thread_local! {
 /// with the node grid, while the inner work it saves does not: on `pk2_big` at three nodes
 /// per effect (243) the predictor cost 1.5× (exact anchor) and 1.2× (Gauss–Newton) for
 /// 0.026 and 0.013 OFV, and on the `pk1` AGQ-3 fits 0.88–1.02× for none (#2549).
+///
+/// Under IOV, not where a random effect is known to move a jump or a kink of the likelihood
+/// ([`CompiledModel::not_smooth`]), such as a lag time: the response is the implicit function
+/// theorem's, which needs `∇_z l` continuous around the mode. From 12 to 48 perturbed starts of
+/// an oral model with a κ on its lag, predicted fits stopped elsewhere than unpredicted ones,
+/// higher about as often as lower.
 fn warm_predictor_serves(
-    model: &CompiledModel, init_params: &ModelParameters, options: &FitOptions,
+    model: &CompiledModel, population: &Population, init_params: &ModelParameters,
+    options: &FitOptions,
 ) -> bool {
     options.agq_nodes().is_none_or(|n| n == 1)
         && model.n_eta > 0
         && init_params.mixture.is_none()
         && !model.has_covariate_nn()
+        && (model.n_kappa == 0 || model.not_smooth(&population.subjects).is_none())
         && crate::sens::ode_provider::adjoint::outer_model_in_scope(model)
         && !warm_predictor_off()
         // The A/B timing switch, for every optimizer that predicts.

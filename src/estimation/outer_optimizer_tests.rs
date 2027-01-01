@@ -13563,6 +13563,45 @@ fn bfgs_probe_holds_the_kappa_seed_on_an_ode_iov_model() {
     assert_eq!(got, (1, 1), "{label}: subject 1 seeded, subject 2 not (#3176, #3386)");
 }
 
+/// Under IOV a fit is predicted only where no random effect moves a jump or a kink: a lag time,
+/// of an oral dose (a kink) or of a bolus into the observed compartment (a jump), takes it out,
+/// whether its effect is an η or a κ; a lag without an effect, or without κ in the model, does
+/// not.
+#[test]
+fn a_kappa_model_with_a_moving_lag_is_not_predicted() {
+    let serves = |lag: &str, kappa: bool, iv: bool| {
+        let mut src = include_str!("../../examples/warfarin_iov.ferx").to_string();
+        let mut swap = |from: &str, to: &str| {
+            assert_eq!(src.matches(from).count(), 1, "anchor {from:?} moved");
+            src = src.replace(from, to);
+        };
+        swap("  omega ETA_CL ~ 0.09\n", "  theta TVLAG(0.4, 0.01, 5.0)\n  omega ETA_CL ~ 0.09\n");
+        swap("  KA = TVKA * exp(ETA_KA)\n", &format!("  KA = TVKA * exp(ETA_KA)\n  LAG = {lag}\n"));
+        swap(
+            "pk one_cpt_oral(cl=CL, v=V, ka=KA)",
+            if iv {
+                "pk one_cpt_iv(cl=CL, v=V, lagtime=LAG)"
+            } else {
+                "pk one_cpt_oral(cl=CL, v=V, ka=KA, lagtime=LAG)"
+            },
+        );
+        if !kappa {
+            swap("  kappa KAPPA_CL ~ 0.01\n", "");
+            swap("\n  CL = TVCL * exp(ETA_CL + KAPPA_CL)", "\n  CL = TVCL * exp(ETA_CL)");
+            swap("  iov_column = OCC\n", "");
+        }
+        let (model, pop, opts) = load_iov_fixture(&src, "data/warfarin_iov.csv", 2);
+        let opts = FitOptions { method: EstimationMethod::FoceI, interaction: true, ..opts };
+        warm_predictor_serves(&model, &pop, &model.default_params, &opts)
+    };
+    for iv in [false, true] {
+        assert!(serves("TVLAG", true, iv), "iv {iv}: no effect moves the lag");
+        assert!(!serves("TVLAG * exp(ETA_V)", true, iv), "iv {iv}: an η does");
+        assert!(!serves("TVLAG * exp(KAPPA_CL)", true, iv), "iv {iv}: a κ does");
+        assert!(serves("TVLAG * exp(ETA_V)", false, iv), "iv {iv}: no κ in the model");
+    }
+}
+
 /// The rule is per subject: one whose response is missing keeps the κ seed, or none, beside one
 /// that is predicted.
 #[test]

@@ -1280,7 +1280,10 @@ On the FOCE/FOCEI benchmark fits the outer iterations fell by up to 60% at the s
 #### Which fits are predicted {#predicted-warm-starts-scope}
 
 The predictor serves models without `[mixture]` or `[covariate_nn]` whose outer gradient
-is the analytic one, under the NLopt optimizers and the built-in `bfgs`/`lbfgs` alike. A covariate network is left out because there it costs time and saves
+is the analytic one, under the NLopt optimizers and the built-in `bfgs`/`lbfgs` alike. Under IOV it
+leaves out a model in which a random effect moves a jump or a kink of the likelihood, such as a lag
+time: $dz/dx$ is the implicit function theorem's, which needs $\nabla_z l$ to be continuous around the
+mode. A covariate network is left out because there it costs time and saves
 none: on the DCM with normalised inputs, from ten perturbed starts each way, it reached
 optima of the same quality (median OFV −1452 against −1483 without it, better on five of
 the ten starts), but the fits ran to the iteration cap with or without it, so the response
