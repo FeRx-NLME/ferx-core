@@ -1895,6 +1895,14 @@ square: the total is then 5 % wider.
 - **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
   autocorrelation in a chain. Each chain starts with as many draws as its burn-in
   (`saem_conddist_burnin`) and doubles, up to 4000 draws per subject.
+- **Control variates.** For any polynomial $m$ of the effects,
+  $\Delta m - \nabla m \cdot \nabla U$ has mean zero over the subject's posterior
+  ($U = -\log p(y, z)$). Each quantity is regressed on these, with the coefficients taken from
+  the other chain, which leaves no bias
+  ([Mira et al. 2013](https://doi.org/10.1007/s11222-012-9344-6)). The degree, none included,
+  is the one of least generalised cross-validation score, up to 4 and up to 128 polynomials.
+  Effects along which the likelihood jumps get none. This is what makes a few hundred draws
+  enough where the information is a small difference of large terms.
 - **A likelihood that does not curve down.** Where $I$ is negative along some direction by
   more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
   drawing stops there.

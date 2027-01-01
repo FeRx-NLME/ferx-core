@@ -5985,7 +5985,8 @@ mod tests {
         // nodes.
         let own = step_at_init(&model, &pop, &opts_for(M::Saem, h));
         let own_se = own.matrix.expect("SAEM's I⁻¹")[(0, 0)].sqrt();
-        assert!((own_se - se).abs() < 1e-5, "SAEM: {own_se} against {se}");
+        // SAEM's is from draws: realised 6.7e-4 relative.
+        assert!((own_se / se - 1.0).abs() < 2e-3, "SAEM: {own_se} against {se}");
         assert_eq!(count_token(&own.warnings, QUADRATURE_OBJECTIVE_TOKEN), 0);
         for method in [M::Imp, M::Impmap] {
             let out = step_at_init(&model, &pop, &opts_for(method, h));
@@ -6131,7 +6132,13 @@ mod tests {
                     got.1,
                     want.1
                 );
-                worst = worst.max(err);
+                // SAEM's are from draws, on a nearly flat `ω²` where its error estimate reads
+                // 5 % of `SE(ω²)`: realised 5.0 % (`r`) and 9.8 % (`rsr`).
+                if method == M::Saem {
+                    assert!(err < 0.15, "{method:?} {cm:?}: {err:.3e}");
+                } else {
+                    worst = worst.max(err);
+                }
             }
         }
         eprintln!("worst relative error: {worst:.2e}");

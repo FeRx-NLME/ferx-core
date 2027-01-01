@@ -216,7 +216,8 @@ impl Field {
     }
 }
 
-/// The sums over one half of a subject's draws of `S~`, `S~ S'` and `U_ab + v_a·U_zb`.
+/// The sums over one half of a subject's draws of `S~`, `S~ S'` and `U_ab + v_a·U_zb`, and
+/// what the regression of each of them on the control variates takes ([`Sums::controlled`]).
 #[derive(Clone)]
 struct Sums {
     n: f64,
@@ -225,23 +226,145 @@ struct Sums {
     g: DVector<f64>,
     ss: DMatrix<f64>,
     q: DMatrix<f64>,
+    /// Of `f²` and of the control variates `h`, `h h'` and `h f'`, `f` the four above end to
+    /// end.
+    ff: DVector<f64>,
+    h: DVector<f64>,
+    hh: DMatrix<f64>,
+    hf: DMatrix<f64>,
 }
 
 impl Sums {
     fn new(p: usize) -> Sums {
         let (v, m) = (DVector::zeros(p), DMatrix::zeros(p, p));
-        Sums { n: 0.0, s: v.clone(), g: v, ss: m.clone(), q: m }
+        let (ff, h) = (DVector::zeros(0), DVector::zeros(0));
+        let (s, g, ss, q) = (v.clone(), v, m.clone(), m);
+        let (hh, hf) = (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0));
+        Sums { n: 0.0, s, g, ss, q, ff, h, hh, hf }
     }
 
-    /// One draw or node of weight `w` and its `q`.
-    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, w: f64) {
+    /// One draw of weight `w`, its `q` and its control variates `h`.
+    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, w: f64, h: &DVector<f64>) {
         let tilde = draw.tilde(field);
         self.n += w;
         self.ss.ger(w, &tilde, &draw.score, 1.0);
+        if !h.is_empty() {
+            let f = stack(&tilde, &draw.score, &(&tilde * draw.score.transpose()), q);
+            if self.h.is_empty() {
+                let k = h.len();
+                (self.h, self.hh) = (DVector::zeros(k), DMatrix::zeros(k, k));
+                self.hf = DMatrix::zeros(k, f.len());
+                self.ff = DVector::zeros(f.len());
+            }
+            self.h += h * w;
+            self.ff.cmpy(w, &f, &f, 1.0);
+            self.hh.ger(w, h, h, 1.0);
+            self.hf.ger(w, h, &f, 1.0);
+        }
         self.s += tilde * w;
         self.g += &draw.score * w;
         self.q += q * w;
     }
+
+    /// These sums less the control variates, which have mean zero, times the coefficients of the
+    /// regression on the `other` half's draws (the zero-variance estimator of Mira, Solgi and
+    /// Imparato 2013; coefficients from independent draws leave no bias). The degree of each
+    /// quantity's polynomial is the one, none included, of least generalised cross-validation
+    /// score `rss/(n − k − 1)²` there (Golub, Heath and Wahba 1979). `ends`: how many variates
+    /// the degrees up to each take.
+    fn controlled(&self, other: &Sums, ends: &[usize]) -> Sums {
+        let mut out = self.clone();
+        let (n, all) = (other.n, self.h.len());
+        if all == 0 || other.h.len() != all {
+            return out;
+        }
+        let mean = &other.h / n;
+        let f = stack(&other.s, &other.g, &other.ss, &other.q) / n;
+        let mut cov = &other.hh / n - &mean * mean.transpose();
+        // In units of each variate's own spread, for the factorisation.
+        let unit = DVector::from_fn(all, |a, _| 1.0 / cov[(a, a)].sqrt());
+        cov.component_mul_assign(&(&unit * unit.transpose()));
+        // The most degrees that leave a residual degree of freedom and factorise.
+        let factor = (ends.iter().rev())
+            .filter(|&&k| n > k as f64 + 1.0)
+            .find_map(|&k| cov.view((0, 0), (k, k)).into_owned().cholesky());
+        let Some(factor) = factor.map(|c| c.unpack()) else { return out };
+        let most = factor.nrows();
+        let mut cross = &other.hf / n - mean * f.transpose();
+        for (a, mut row) in cross.row_iter_mut().enumerate() {
+            row *= unit[a];
+        }
+        let Some(z) = factor.solve_lower_triangular(&cross.rows(0, most)) else { return out };
+        let score = |rss: f64, k: usize| rss.max(0.0) / (n - k as f64 - 1.0).powi(2);
+        let mut shift = DVector::zeros(f.len());
+        let mut beta = vec![0.0; most];
+        for (j, shift) in shift.iter_mut().enumerate() {
+            let mut rss = other.ff[j] / n - f[j] * f[j];
+            let (mut best, mut terms, mut from) = (score(rss, 0), 0, 0);
+            for &end in ends.iter().take_while(|&&k| k <= most) {
+                rss -= (from..end).map(|a| z[(a, j)] * z[(a, j)]).sum::<f64>();
+                from = end;
+                if score(rss, end) < best {
+                    (best, terms) = (score(rss, end), end);
+                }
+            }
+            // `β = L⁻ᵀ z` on the leading block.
+            for a in (0..terms).rev() {
+                let above: f64 = (a + 1..terms).map(|b| factor[(b, a)] * beta[b]).sum();
+                beta[a] = (z[(a, j)] - above) / factor[(a, a)];
+            }
+            *shift = (0..terms).map(|a| beta[a] * unit[a] * self.h[a]).sum();
+        }
+        if !shift.iter().all(|v: &f64| v.is_finite()) {
+            return out;
+        }
+        let p = self.s.len();
+        let mut parts = shift.as_slice();
+        let sums = [
+            out.s.as_mut_slice(),
+            out.g.as_mut_slice(),
+            out.ss.as_mut_slice(),
+            out.q.as_mut_slice(),
+        ];
+        for (sum, len) in sums.into_iter().zip([p, p, p * p, p * p]) {
+            let (head, tail) = parts.split_at(len);
+            sum.iter_mut().zip(head).for_each(|(a, b)| *a -= b);
+            parts = tail;
+        }
+        out
+    }
+}
+
+fn stack(s: &DVector<f64>, g: &DVector<f64>, ss: &DMatrix<f64>, q: &DMatrix<f64>) -> DVector<f64> {
+    let parts = [s.as_slice(), g.as_slice(), ss.as_slice(), q.as_slice()];
+    DVector::from_vec(parts.concat())
+}
+
+/// Control variates at most, unless the linear ones are more: each costs a draw `2p²`
+/// operations and a subject as many numbers. A cost bound only (degree 4 up to 5 effects, 2 up
+/// to 14); which of them are used the draws decide.
+const CONTROLS: usize = 128;
+
+/// The monomials of the `free` axes up to the highest degree, four at most, with no more than
+/// [`CONTROLS`] of them, each as its axes, and how many the degrees up to each take.
+fn monomials(free: &[usize]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let (mut all, mut ends) = (Vec::<Vec<usize>>::new(), Vec::new());
+    let mut last: Vec<Vec<usize>> = vec![Vec::new()];
+    for degree in 1..=4 {
+        let next: Vec<Vec<usize>> = (last.iter())
+            .flat_map(|m| {
+                let from = m.last().copied().unwrap_or(0);
+                free.iter().filter(move |&&k| k >= from).map(|&k| [&m[..], &[k]].concat())
+            })
+            .collect();
+        if next.is_empty() || (degree > 1 && all.len() + next.len() > CONTROLS) {
+            break;
+        }
+        all.extend(next.iter().cloned());
+        ends.push(all.len());
+        last = next;
+    }
+    (all, ends)
 }
 
 /// A draw: the field, the scores and `∇_z U` there.
@@ -265,6 +388,11 @@ struct Local {
     prior: Prior,
     second: Second,
     field: Field,
+    /// The monomials behind the control variates, over the axes with no jump, how many the
+    /// degrees up to each take, and the unit of each axis: its spread at the mode.
+    powers: Vec<Vec<usize>>,
+    ends: Vec<usize>,
+    unit: Vec<f64>,
     /// A root of the inverse Hessian at the mode.
     root: DMatrix<f64>,
     /// The free coordinates, then the subject's random effects.
@@ -274,6 +402,31 @@ struct Local {
 }
 
 impl Local {
+    /// The control variates at the draw `z`, where `∇U = gz`: `Δm − ∇m·∇U` for each monomial
+    /// `m`, whose mean under `e^{−U}` is zero, by parts (Assaraf and Caffarel 1999).
+    fn controls(&self, z: &DVector<f64>, gz: &DVector<f64>) -> DVector<f64> {
+        let u: Vec<f64> =
+            (0..z.len()).map(|k| (z[k] - self.field.mode[k]) / self.unit[k]).collect();
+        DVector::from_iterator(
+            self.powers.len(),
+            self.powers.iter().map(|m| {
+                // `m` without the factors at positions `a` and `b`.
+                let without = |a: usize, b: usize| {
+                    let rest = m.iter().enumerate().filter(|&(c, _)| c != a && c != b);
+                    rest.map(|(_, &k)| u[k]).product::<f64>()
+                };
+                let mut h = 0.0;
+                for (a, &k) in m.iter().enumerate() {
+                    h -= without(a, a) * gz[k] / self.unit[k];
+                    for b in (0..m.len()).filter(|&b| b != a && m[b] == k) {
+                        h += without(a, b) / (self.unit[k] * self.unit[k]);
+                    }
+                }
+                h
+            }),
+        )
+    }
+
     /// The coordinates that reach the data.
     fn data(&self) -> Vec<usize> {
         let data = |a: &usize| matches!(self.coords[*a], Coord::Data { .. });
@@ -605,7 +758,14 @@ impl Problem<'_> {
         let second = Second::new(&coords, &prior);
         let root = c.clone().cholesky()?.l();
         refused.retain(|&a| matches!(coords[a], Coord::Data { .. }));
-        Some(Local { coords, prior, second, field, root, dirs, refused })
+        // By parts needs no jump along a variate's axes.
+        let smooth: Vec<usize> = (self.jumps(i, d).iter().enumerate())
+            .filter(|(_, &jumps)| !jumps)
+            .map(|(k, _)| k)
+            .collect();
+        let (powers, ends) = monomials(&smooth);
+        let unit = (0..d).map(|k| root.row(k).norm()).collect();
+        Some(Local { coords, prior, second, field, powers, ends, unit, root, dirs, refused })
     }
 
     /// The rows of the data coordinates of `q`: the second derivative along `(v_a, e_a)` and
@@ -729,7 +889,7 @@ impl Problem<'_> {
         let draw = Draw { v: local.field.at(z), score, gz };
         let mut q = local.prior_pairs(z, &draw.v);
         self.data_pairs(i, local, z, &draw, &mut q)?;
-        sums.add(&draw, &local.field, &q, 1.0);
+        sums.add(&draw, &local.field, &q, 1.0, &local.controls(z, &draw.gz));
         Some(())
     }
 
@@ -1229,7 +1389,8 @@ pub(crate) fn covariance_step(
                 let mut m = zero();
                 for (state, w) in states.iter().zip(weights(&|s| s.ln_m[h])) {
                     let c = state.class;
-                    m.add(&state.halves[h], w, &places[c], &state.pi, &state.d2pi);
+                    let sums = state.halves[h].controlled(&state.halves[1 - h], &state.local.ends);
+                    m.add(&sums, w, &places[c], &state.pi, &state.d2pi);
                 }
                 m
             };
@@ -1559,8 +1720,18 @@ mod tests {
             field.b.iter_mut().for_each(|b| *b *= multiple);
             let second = Second::new(&coords, &prior);
             let root = root.clone();
-            let local =
-                Local { coords, prior, second, field, root, dirs: Vec::new(), refused: Vec::new() };
+            let local = Local {
+                coords,
+                prior,
+                second,
+                field,
+                powers: Vec::new(),
+                ends: Vec::new(),
+                unit: Vec::new(),
+                root,
+                dirs: Vec::new(),
+                refused: Vec::new(),
+            };
             let mut sums = Sums::new(6);
             let mut first: Option<DVector<f64>> = None;
             for &i in &nodes {
@@ -1584,7 +1755,7 @@ mod tests {
                         let first = first.get_or_insert_with(|| tilde.clone());
                         assert!((&tilde - &*first).amax() < 1e-10, "S~ moves: {tilde} {first}");
                     }
-                    sums.add(&draw, &local.field, &q, 1.0);
+                    sums.add(&draw, &local.field, &q, 1.0, &DVector::zeros(0));
                 }
             }
             let data = [false, false, false, false, false, true];
@@ -1708,8 +1879,8 @@ mod tests {
         ] {
             let got = cov[(at, at)].sqrt() * scale;
             println!("MIXTURE coordinate {at}: {got} against {exact}");
-            // Draws: the worst realised is 1.4 %.
-            assert!((got / exact - 1.0).abs() < 3e-2, "coordinate {at}: {got} against {exact}");
+            // Draws: the worst realised is 0.5 %.
+            assert!((got / exact - 1.0).abs() < 2e-2, "coordinate {at}: {got} against {exact}");
         }
     }
 
@@ -1854,7 +2025,7 @@ mod tests {
         for (k, (to, want)) in natural.into_iter().zip(exact).enumerate() {
             let got = to * cov[(k, k)].sqrt();
             // Draws: the worst realised is 0.5 %.
-            assert!((got / want - 1.0).abs() < 3e-2, "{k}: {got} against {want}");
+            assert!((got / want - 1.0).abs() < 2e-2, "{k}: {got} against {want}");
         }
     }
 
@@ -1929,7 +2100,7 @@ mod tests {
         )
     }
 
-    /// Every standard error against the grid, to `3e-2` relative (draws: worst realised 0.9 %), from modes `off` the true
+    /// Every standard error against the grid, to `2e-2` relative (draws: worst realised 0.8 %), from modes `off` the true
     /// ones.
     fn matches_the_grid(source: &str, off: f64, gradient: GradientMethod) -> CovStepOutcome {
         let (mut model, pop) = one_effect(source);
@@ -1952,7 +2123,7 @@ mod tests {
         for (a, exact) in grid_se(&model, &pop).into_iter().enumerate() {
             let got = cov[(a, a)].sqrt();
             println!("GRID coordinate {a}: {got} against {exact}");
-            assert!((got / exact - 1.0).abs() < 3e-2, "coordinate {a}: {got} against {exact}");
+            assert!((got / exact - 1.0).abs() < 2e-2, "coordinate {a}: {got} against {exact}");
         }
         out
     }
