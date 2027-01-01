@@ -134,10 +134,11 @@ pub fn theta_dx_chain(template: &ModelParameters, theta: &[f64], m: usize) -> f6
 }
 
 /// What an outer gradient evaluation hands the EBE warm start about each subject's mode
-/// (#2549): the exact mode responses `dη̂ᵢ/dx`, one `n_eta`-vector per packed coordinate (a
-/// subject the response does not reach is predicted not to move), and, under the
-/// quadrature's exact anchor, each subject's exact inner Hessian at its mode — the seed of
-/// the next warm inner solve there (`None` for a subject without one).
+/// (#2549): the exact mode responses `d[η̂ᵢ, κ̂ᵢ]/dx`, one vector per packed coordinate in the
+/// layout of the joint warm start (`η̂`, then each occasion cell's `κ̂`; none for a subject the
+/// response does not reach, which is predicted not to move), and, under the quadrature's exact
+/// anchor, each subject's exact inner Hessian at its mode — the seed of the next warm inner
+/// solve there (`None` for a subject without one).
 #[derive(Debug, Default)]
 pub struct ModeResponses {
     /// Form the mode responses (the predictor serves the fit).
