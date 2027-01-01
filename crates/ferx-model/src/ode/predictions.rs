@@ -736,25 +736,11 @@ pub fn equilibrate_ss_input_rate_lagged(
     let ii = dose.ii;
     let local_lag = [lag];
 
-    // Forced one-cycle RHS: the disposition plus the periodic absorption `R_in` of a single
+    // The forced cycle is the disposition plus the periodic absorption `R_in` of a single
     // local SS pulse at t = 0 (its SS branch superposes the prior-pulse tails).
     let local_ss = [DoseEvent::new(0.0, dose.amt, dose.cmt_raw(), 0.0, true, ii)];
     let local_f_bio = [f_bio];
     let no_zero: [(usize, f64); 0] = [];
-    let forced_rhs = wrap_rhs_with_forcings(
-        ode,
-        &local_ss,
-        &local_lag,
-        &local_f_bio,
-        f64::NEG_INFINITY,
-        // The one cycle `[0, II]` is a single segment starting at the local pulse's own
-        // record, so the `SS=1` gate is a no-op here: the cutoff is `local_ss` itself.
-        0.0,
-        prepared,
-        InfusionInput::Spanning(Vec::new()),
-        &no_zero,
-    );
-
     // Advance a state one cycle `[0, II]` under `rhs`. The equilibration integrates at a tightened
     // tolerance (`ss_equilibration_opts`) so the fixed-point trough is accurate even when `ρ → 1`
     // amplifies the per-cycle solver noise — the forward walk keeps the model tolerance.
@@ -777,21 +763,21 @@ pub fn equilibrate_ss_input_rate_lagged(
         .collect();
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
-    let advance = |rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-                   jac: Option<&crate::ode::rosenbrock::JacFn<'_>>,
-                   u0: &[f64],
-                   opts: &OdeSolverOptions|
-     -> Option<Vec<f64>> {
-        let _guard = jac.map(|j| crate::ode::rosenbrock::RhsGuard::register_jac_of::<f64>(rhs, j));
-        let mut y = u0.to_vec();
-        let mut a = 0.0;
+    // `step` takes the state over one stretch `(a, b)`.
+    let advance = |u0: &[f64], step: &dyn Fn(&[f64], f64, f64) -> Option<Vec<f64>>| {
+        let (mut y, mut a) = (u0.to_vec(), 0.0);
         for &b in cuts.iter().chain(std::iter::once(&ii)) {
-            y = solve_ode_certified(rhs, &y, (a, b), &ext, &[b], opts)
-                .last()
-                .map(|p| p.u.clone())?;
+            y = step(&y, a, b)?;
             a = b;
         }
         Some(y)
+    };
+    let solve = |rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
+                 jac: Option<&crate::ode::rosenbrock::JacFn<'_>>,
+                 (y, a, b): (&[f64], f64, f64),
+                 opts: &OdeSolverOptions| {
+        let _guard = jac.map(|j| crate::ode::rosenbrock::RhsGuard::register_jac_of::<f64>(rhs, j));
+        solve_ode_certified(rhs, y, (a, b), &ext, &[b], opts).last().map(|p| p.u.clone())
     };
     let chz = &ode.chz_state_slots[..];
 
@@ -802,47 +788,50 @@ pub fn equilibrate_ss_input_rate_lagged(
         (ode.rhs)(y, p, t, dy);
         mask_chz(chz, dy);
     };
-    let masked_forced = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
-        forced_rhs(y, p, t, dy);
-        mask_chz(chz, dy);
-    };
     // The exact `J` of both closures: the program alone, and the program with the periodic
     // forcing (`forced_jac` over the same forcing, the accumulators held off).
     let unforced_jac = run_in_jac(ode, chz);
-    let held = forcing_adder(
-        ode,
-        &local_ss,
-        &local_lag,
-        &local_f_bio,
-        f64::NEG_INFINITY,
-        0.0,
-        prepared,
-        InfusionInput::Spanning(Vec::new()),
-        &no_zero,
-    )
-    .holding(chz);
-    let forced_jac_c = forced_jac(ode, &held, segment_autonomous(ode, prepared, true));
+    let unforced_jac = unforced_jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>);
+    // Each stretch is a segment of its own, which the pulse that arrives at its start has begun in.
+    let forced = |y: &[f64], a: f64, b: f64, opts: &OdeSolverOptions| {
+        let forced_rhs = wrap_rhs_with_forcings(
+            ode,
+            &local_ss,
+            &local_lag,
+            &local_f_bio,
+            f64::NEG_INFINITY,
+            a,
+            prepared,
+            InfusionInput::Spanning(Vec::new()),
+            &no_zero,
+        );
+        let rhs = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
+            forced_rhs(y, p, t, dy);
+            mask_chz(chz, dy);
+        };
+        let held = forcing_adder(
+            ode,
+            &local_ss,
+            &local_lag,
+            &local_f_bio,
+            f64::NEG_INFINITY,
+            a,
+            prepared,
+            InfusionInput::Spanning(Vec::new()),
+            &no_zero,
+        )
+        .holding(chz);
+        let jac = forced_jac(ode, &held, segment_autonomous(ode, prepared, true));
+        let jac = jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>);
+        solve(&rhs, jac, (y, a, b), opts)
+    };
     let start = || ode.initial_state(pk_params_flat);
     periodic_state_pk::<f64>(
         ode,
         ii,
         opts,
-        &|u0, opts| {
-            advance(
-                &masked_unforced,
-                unforced_jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>),
-                u0,
-                opts,
-            )
-        },
-        &|u0, opts| {
-            advance(
-                &masked_forced,
-                forced_jac_c.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>),
-                u0,
-                opts,
-            )
-        },
+        &|u0, opts| advance(u0, &|y, a, b| solve(&masked_unforced, unforced_jac, (y, a, b), opts)),
+        &|u0, opts| advance(u0, &|y, a, b| forced(y, a, b, opts)),
         ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<f64>),
     )
 }
@@ -1664,7 +1653,7 @@ pub fn prepare_input_rates(ode: &OdeSpec, params: &[f64]) -> PreparedForcings {
 pub fn ss_periodic_forcing<T: crate::sens::num::PkNum>(
     prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T,
 ) -> T {
-    ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, T::from_f64(0.0))
+    ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, T::from_f64(0.0), [false; 2])
 }
 
 /// Pulse `j`'s age in [`ss_periodic_forcing_shifted`]: `tad` for the dose's own pulse
@@ -1681,32 +1670,32 @@ pub fn tad_cycle<T: crate::sens::num::PkNum>(tad: T, ii: T, shift: T, j: usize) 
 /// `ss_periodic_forcing` for a lagged SS dose (#2786). `tad` is measured from the dose's arrival
 /// `t0 + L`; a lag of a full interval or more clamps (anchored on the record, as
 /// [`crate::dosing::ss_seed_phase`]), so pulse `j` is read at `tad + j·II + shift` with
-/// `shift = max(L − II, 0)`.
+/// `shift = max(L − II, 0)`. `begun` says whether the segment starts at or past the arrival of the
+/// pulses 0 and 1 (`PreparedInputRate::rate_in_segment`); the earlier ones precede the record.
 #[inline]
 pub fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
-    prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T, shift: T,
+    prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T, shift: T, begun: [bool; 2],
 ) -> T {
+    let pulse = |j: usize, tad_j: T| {
+        prep.rate_in_segment(tad_j, dose_mass, begun.get(j).copied().unwrap_or(false))
+    };
     let mut local = T::from_f64(0.0);
     if T::RECORDS_BRANCHES {
         // A recording type (#2786) records this inside an ODE step, where `tad` moves from
         // stage to stage: a branch here would not hold along the trajectory. Every cycle is
         // summed, each masked by a selection (its kernel read at a safe age where it has not
         // started); the cycles past the value path's stop add below its `1e-10` floor.
-        use crate::sens::num::BranchCmp::Gt;
-        let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
         for j in 0..SS_EQUILIBRATION_CYCLES {
-            let tad_j = tad_cycle(tad, ii, shift, j);
-            let safe = T::select_if(Gt, tad_j, zero, tad_j, one);
-            local = local + T::select_if(Gt, tad_j, zero, prep.rate(safe, dose_mass), zero);
+            local = local + pulse(j, tad_cycle(tad, ii, shift, j));
         }
         return local;
     }
     let mut j = 0usize;
     while j < SS_EQUILIBRATION_CYCLES {
         let tad_j = tad_cycle(tad, ii, shift, j);
+        let term = pulse(j, tad_j);
+        local = local + term;
         if tad_j.plain() > 0.0 {
-            let term = prep.rate(tad_j, dose_mass);
-            local = local + term;
             if j >= 1
                 && local.plain().abs() > 0.0
                 && term.plain().abs() <= SS_TAIL_REL_FLOOR * local.plain().abs()
@@ -1930,14 +1919,16 @@ pub fn add_prepared_input_rate_forcing<T: crate::sens::num::PkNum, G: crate::sen
         since,
         &[],
         false,
+        false,
         dy,
     );
 }
 
-/// [`add_prepared_input_rate_forcing`] for a segment integrated in the cumulative frame
-/// ([`CumulativeInputs`]): the `(forcing, dose)` pairs that frame delivers (`framed`,
-/// [`CumulativeInputs::framed`]) are left out, since the frame's state shift already carries
-/// their whole input.
+/// [`add_prepared_input_rate_forcing`] as the field of the segment that starts at `since`: a dose
+/// that arrives there has begun (`PreparedInputRate::rate_in_segment`), where a boundary's field
+/// leaves its onset to the crossing. In the cumulative frame ([`CumulativeInputs`]) the
+/// `(forcing, dose)` pairs that frame delivers (`framed`, [`CumulativeInputs::framed`]) are left
+/// out, since the frame's state shift already carries their whole input.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn add_input_rate_forcing_except_cumulative<
@@ -1960,6 +1951,7 @@ pub fn add_input_rate_forcing_except_cumulative<
         since,
         framed,
         anchored,
+        true,
         dy,
     );
 }
@@ -1969,7 +1961,7 @@ pub fn add_input_rate_forcing_except_cumulative<
 pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::num::PkNum>(
     ode: &OdeSpec, prepared: &PreparedForcings<T>, doses: &[DoseEvent], dose_lagtimes: &[T],
     dose_f_bio: &[T], infusion_windows: &[Option<T>], gate: ResetGate<G>, t: T, since: T,
-    framed: &[(usize, usize)], anchored: bool, dy: &mut [T],
+    framed: &[(usize, usize)], anchored: bool, segment: bool, dy: &mut [T],
 ) {
     debug_assert!(
         prepared.per_dose.is_none_or(|n| n == doses.len()),
@@ -1977,6 +1969,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
         prepared.per_dose,
         doses.len()
     );
+    let reached = since + T::from_f64(INFUSION_EPS);
+    let begun = |onset: T| segment && onset.br_cmp(crate::sens::num::BranchCmp::Le, reached);
     for (fi, forcing) in ode.input_rate.iter().enumerate() {
         if forcing.cmt >= dy.len() {
             continue;
@@ -2031,7 +2025,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                     total_lag - ii,
                     T::from_f64(0.0),
                 );
-                ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, shift)
+                let pulses = [begun(t_eff), begun(t_eff - ii - shift)];
+                ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, shift, pulses)
             } else if d.is_infusion() {
                 // Infusion into a built-in absorption compartment (#719 gap 2): `R_in` is the
                 // kernel convolved with the rectangle, `(dose/T)·[G(tad) − G(tad − T)]`
@@ -2048,7 +2043,6 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                 // Which side of its two kinks (the onset and the window end) the segment lies
                 // on is the segment's, by the membership every window uses: `since` is where
                 // it starts, and each time is a break of its timeline.
-                let reached = since + T::from_f64(INFUSION_EPS);
                 if t_eff.br_cmp(crate::sens::num::BranchCmp::Gt, reached) {
                     // Not begun: every stage of the segment must precede the onset, i.e. the
                     // caller's break list holds it (`rate_infused` no longer decides pointwise).
@@ -2094,19 +2088,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                     };
                     prep.rate_infused_from(tad, dose_mass, window, tail_age, anchored)
                 }
-            } else if T::RECORDS_BRANCHES {
-                // A recording type (#2786) records this inside an ODE step, where the stage
-                // time crosses the dose: the window is a selection, the kernel evaluated at a
-                // safe age before it, and its contribution zero there.
-                use crate::sens::num::BranchCmp::Gt;
-                let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
-                let safe = T::select_if(Gt, tad, zero, tad, one);
-                T::select_if(Gt, tad, zero, prep.rate(safe, dose_mass), zero)
             } else {
-                if tad.plain() <= 0.0 {
-                    continue;
-                }
-                prep.rate(tad, dose_mass)
+                prep.rate_in_segment(tad, dose_mass, begun(t_eff))
             };
             acc = match common_frac {
                 Some(_) => acc + rate,

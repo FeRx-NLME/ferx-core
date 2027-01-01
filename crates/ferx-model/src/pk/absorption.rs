@@ -670,6 +670,33 @@ impl<T: PkNum> PreparedInputRate<T> {
         }
     }
 
+    /// [`Self::rate`] over one segment of a timeline that has a break at the dose's onset, where a
+    /// kernel may jump: `begun` says that the segment starts there or later, so that `tad = 0` is its
+    /// first instant and reads the right-hand limit ([`Self::rate_at_zero`]), not the zero of the
+    /// segment before. Read as zero it cost the first step of each dose `35/384` of its `h·R_in(0⁺)`.
+    pub(crate) fn rate_in_segment(&self, tad: T, dose: T, begun: bool) -> T {
+        use crate::sens::num::BranchCmp::Gt;
+        let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+        let mut at_onset = zero;
+        if begun {
+            if let PreparedInputRate::FirstOrder { ka } = *self {
+                return dose * ka * (-(ka * tad)).exp();
+            }
+            // Zero for a kernel that starts there, `NaN` for one that is infinite (`Weibull`, `β < 1`),
+            // whose onset stays unread.
+            if self.rate_at_zero(dose).br_cmp_c(Gt, 0.0) {
+                at_onset = self.rate_onset_continued(tad, dose);
+            }
+        }
+        if !T::RECORDS_BRANCHES {
+            return if tad.br_cmp_c(Gt, 0.0) { self.rate(tad, dose) } else { at_onset };
+        }
+        // A recording type (#2786) records this inside an ODE step, where the stage time moves: the
+        // onset is a selection, the kernel evaluated at a safe age before it.
+        let safe = T::select_if(Gt, tad, zero, tad, one);
+        T::select_if(Gt, tad, zero, self.rate(safe, dose), at_onset)
+    }
+
     /// The absorbed-fraction CDF `G(s) = ∫₀ˢ g(u) du` of this kernel's normalized density `g`
     /// (`∫₀^∞ g = 1`): the fraction of a bolus dose that has *appeared downstream* by age `s`.
     /// `G(s) = 0` for `s ≤ 0`, `G(∞) = 1`. Used to convolve the kernel with a zero-order
@@ -2388,6 +2415,26 @@ pub mod tests {
         let prep = PreparedInputRate::first_order(1.0);
         assert_eq!(prep.rate_at_zero(0.0), 0.0);
         assert_eq!(prep.rate_at_zero(-5.0), 0.0);
+    }
+
+    /// The first instant of a segment the dose has begun in reads the right-hand limit where the
+    /// kernel jumps, and nothing where it starts at zero or is infinite (`Weibull`, `β < 1`).
+    #[test]
+    fn rate_in_segment_at_the_onset() {
+        let dose = 100.0;
+        for (prep, want) in [
+            (PreparedInputRate::first_order(2.0), 200.0),
+            (PreparedInputRate::transit(0.0, 0.5), 200.0),
+            (PreparedInputRate::weibull(0.5, 1.0), 200.0),
+            (PreparedInputRate::transit(3.0, 2.0), 0.0),
+            (PreparedInputRate::inverse_gaussian(1.0, 0.5), 0.0),
+            (PreparedInputRate::weibull(2.0, 1.5), 0.0),
+            (PreparedInputRate::weibull(2.0, 0.5), 0.0),
+        ] {
+            assert_relative_eq!(prep.rate_in_segment(0.0, dose, true), want, max_relative = 1e-12);
+            assert_eq!(prep.rate_in_segment(0.0, dose, false), 0.0);
+            assert_eq!(prep.rate_in_segment(0.25, dose, true), prep.rate(0.25, dose));
+        }
     }
 
     /// Weibull's three onset sub-cases (`β > 1` finite-zero, `β = 1` finite-jump,

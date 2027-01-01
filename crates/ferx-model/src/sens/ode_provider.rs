@@ -1518,7 +1518,7 @@ pub fn input_rate_ft<'a, T: crate::sens::num::vm::VmNum, G: crate::sens::num::Pk
             )
         });
         let mut dy = vec![lift(zero); ft.len()];
-        crate::ode::predictions::add_prepared_input_rate_forcing::<D<T>, _>(
+        crate::ode::predictions::add_input_rate_forcing_except_cumulative::<D<T>, _>(
             ode,
             pd,
             doses,
@@ -1528,6 +1528,8 @@ pub fn input_rate_ft<'a, T: crate::sens::num::vm::VmNum, G: crate::sens::num::Pk
             gate,
             D::<T> { v: t, g: [one] },
             lift(since.unwrap_or(t)),
+            &[],
+            false,
             &mut dy,
         );
         for (f, d) in ft.iter_mut().zip(&dy) {
@@ -1989,9 +1991,11 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
     // One cycle from the local pulse's own record: the gate is a no-op (the f64 twin
     // `equilibrate_ss_input_rate` builds the same gate at `0.0`, with no EVID=3/4 floor).
     let gate = crate::ode::predictions::ResetGate::at_segment(&local_ss, f64::NEG_INFINITY, 0.0);
+    // Where the stretch of the cycle that is integrated starts.
+    let since = std::cell::Cell::new(T::from_f64(0.0));
     let forced = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
         disposition(us, ps, t, du);
-        crate::ode::predictions::add_prepared_input_rate_forcing::<T, _>(
+        crate::ode::predictions::add_input_rate_forcing_except_cumulative::<T, _>(
             ode,
             &prepared,
             &local_ss,
@@ -2000,7 +2004,9 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
             &[],
             gate,
             t,
-            t,
+            since.get(),
+            &[],
+            false,
             du,
         );
     };
@@ -2044,6 +2050,7 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
     // lag on a recording type, like the phase seed's).
     let stretch =
         |u0: &[T], a: T, b: T, opts: &crate::ode::solver::OdeSolverOptions| -> Option<Vec<T>> {
+            since.set(a);
             T::span_hint(a, b);
             let (av, bv) = (a.span_value(), b.span_value());
             register_prog_jac!(&forced, pj_forced);

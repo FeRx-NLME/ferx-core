@@ -118,6 +118,21 @@ artefact. To reproduce ferx, capture each dose's kernel at its dose record in `$
 `nonmem_anchor/transit_iov_mtt.ctl` and `ig_iov_mat.ctl` do exactly that, and are
 the reference ferx is validated against.
 
+### The input starts at the dose {#absorption-at-onset}
+
+`first_order`, `transit` with `n = 0` and `weibull` with `beta = 1` jump at the
+dose: `R_in(0) = 0`, while the limit just after it is `F·Dose·ka` (`ka = KTR` or
+`1/Td`). In the integration interval that starts at the dose (with its lags) ferx
+reads that limit. Earlier releases read 0 there, so the ODE solver's first step
+missed part of the input whenever drug was already in the system: concentrations
+after repeated doses were 0.1 to 1.3 % low at default tolerances in our checks.
+
+Kernels that start at zero (`igd`, `transit` with `n > 0`, `weibull` with
+`beta > 1`) are unchanged. So is `weibull` with `beta < 1`, whose rate is infinite
+at the dose, and a `transit` `n` that is very small but not exactly 0 (for example
+a `theta` of 0, which is held just above it): it still starts from 0, so the loss
+remains there.
+
 ### Parameter domains
 
 The domain is `mtt > 0` and `n ≥ 0`. It is enforced in two places:
