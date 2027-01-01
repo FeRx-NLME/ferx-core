@@ -1844,8 +1844,12 @@ time the standard errors agree with the exact ones to 2.5 %. A theta that moves 
 switch needs a mu-referenced random effect (`ALAG = TVLAG * exp(ETA_LAG)`); without one no
 standard errors are reported.
 
-Not served, reported as a warning without standard errors: `[diffusion]` models, nested
-occasion levels, and (as under every method) densities with a kink or an edge that are not
+With [nested levels](../model-file/iov.qmd#nested-levels) the effects are one per group of
+each level, as in the fit; on a model linear in them the standard errors agree with the exact
+ones within their Monte Carlo error.
+
+A model without exact derivatives (`gradient = fd`, or outside their scope) gets a warning and
+no standard errors, as do, under every method, densities with a kink or an edge that are not
 fitted on [normal scores](../model-file/random-effect-distributions.qmd). A following
 estimation stage, as in `method = [saem, focei]`, reports that stage's estimates and standard
 errors.

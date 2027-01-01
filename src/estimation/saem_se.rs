@@ -31,10 +31,11 @@ use crate::estimation::parameterization::{
     PackedStart,
 };
 use crate::estimation::saem_conddist::Sampler;
+use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
 use crate::sens::ode_provider::adjoint::PackedPoint;
-use crate::stats::eta_density::{add_half_grad, add_half_grad_hess, stacked_groups, EtaDensity};
+use crate::stats::eta_density::{add_half_grad, add_half_grad_hess, layout_groups, EtaDensity};
 use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 use crate::types::*;
 use ferx_model::dist::StandardNormal;
@@ -376,37 +377,47 @@ struct Problem<'a> {
 }
 
 impl Problem<'_> {
-    /// A subject's prior at `d` effects, `[η, κ_1, …, κ_K]`, and what each free coordinate is
-    /// to it.
-    fn local_prior(&self, d: usize) -> Option<(Vec<Coord>, Vec<(usize, Vec<usize>)>, Prior)> {
+    /// A subject's prior at `d` effects, `[η, κ blocks]` (a block per occasion, or per group
+    /// of each nested level), and what each free coordinate is to it.
+    #[allow(clippy::type_complexity)]
+    fn local_prior(
+        &self, i: usize, d: usize,
+    ) -> Option<(Vec<Coord>, Vec<(usize, Vec<usize>)>, Prior)> {
         let (model, params, template) = (self.model, &self.params, self.template);
         let (n_eta, n_kappa) = (model.n_eta, model.n_kappa);
         let seg = packed_segments(template);
-        // Ω's blocks: where each repeats along the diagonal.
         let iov = params.omega_iov.as_ref();
-        let occasions: Vec<usize> =
-            (0..(d - n_eta) / n_kappa.max(1)).map(|k| n_eta + k * n_kappa).collect();
+        let blocks = levels::kappa_blocks(model, &self.population.subjects[i], d);
         let mut l = DMatrix::zeros(d, d);
         l.view_mut((0, 0), (n_eta, n_eta)).copy_from(&params.omega.chol);
-        for &at in &occasions {
-            l.view_mut((at, at), (n_kappa, n_kappa)).copy_from(&iov?.chol);
+        for (ks, at) in &blocks {
+            let chol = &iov?.chol;
+            for (r, &kr) in ks.iter().enumerate() {
+                for (c, &kc) in ks.iter().enumerate() {
+                    l[(at + r, at + c)] = chol[(kr, kc)];
+                }
+            }
         }
         let li = l.solve_lower_triangular(&DMatrix::identity(d, d))?;
         let precision = li.tr_mul(&li);
+        let bsv = [((0..n_eta).collect(), 0)];
         let entry = |a: usize| {
-            let find = |start: usize, n: usize, diagonal: bool, at: &[usize]| {
+            let find = |start: usize, n: usize, diagonal: bool, at: &[(Vec<usize>, usize)]| {
                 let (r, c) = lower_tri_iter(n, diagonal).nth(a.checked_sub(start)?)?;
                 let mut e = DMatrix::zeros(d, d);
-                for &k in at {
-                    e[(k + r, k + c)] = if r == c { l[(k + r, k + c)] } else { 1.0 };
+                for (ks, k) in at {
+                    let place = |x| ks.iter().position(|&y| y == x).map(|p| k + p);
+                    if let (Some(i), Some(j)) = (place(r), place(c)) {
+                        e[(i, j)] = if r == c { l[(i, j)] } else { 1.0 };
+                    }
                 }
                 Some(Coord::Omega(&li * e, r == c))
             };
             let iov_start = seg.theta + seg.omega + seg.sigma;
-            find(seg.theta, n_eta, params.omega.diagonal, &[0])
+            find(seg.theta, n_eta, params.omega.diagonal, &bsv)
                 .filter(|_| a < seg.theta + seg.omega)
                 .or_else(|| {
-                    find(iov_start, n_kappa, iov?.diagonal, &occasions)
+                    find(iov_start, n_kappa, iov?.diagonal, &blocks)
                         .filter(|_| a >= iov_start && a < iov_start + seg.iov)
                 })
         };
@@ -439,7 +450,7 @@ impl Problem<'_> {
                 Coord::Data { sigma: false, scales: None }
             })
             .collect();
-        let groups = stacked_groups(model, occasions.len()).into_owned();
+        let groups = layout_groups(model, &blocks);
         let shape = (!groups.is_empty()).then(|| (groups, params.theta.clone()));
         Some((coords, typical, Prior { li, precision, shape }))
     }
@@ -450,13 +461,11 @@ impl Problem<'_> {
         let d = mode.len();
         let p = self.free.len();
         let subject = &self.population.subjects[i];
-        let (closed, typical, prior) = self.local_prior(d)?;
+        let (closed, typical, prior) = self.local_prior(i, d)?;
         let unit = |k: usize| (None, (0..d).map(|j| f64::from(j == k)).collect());
         let dirs: Vec<(Option<usize>, Vec<f64>)> =
             self.free.iter().map(|&a| (Some(a), vec![0.0; d])).chain((0..d).map(unit)).collect();
-        let joint = |z: &DVector<f64>, second| {
-            subject_joint_derivatives(self.model, subject, &self.pt, z.as_slice(), &dirs, second)
-        };
+        let joint = |z: &DVector<f64>, second| self.derivatives(i, z, &dirs, second);
         let (g, h) = joint(&mode, true)?;
         let h = h?;
         let hz = h.view((p, p), (d, d)).into_owned();
@@ -553,7 +562,7 @@ impl Problem<'_> {
         }
         let mut field = Field::new(mode, &c, &b, &curve);
         // Integration by parts needs a likelihood that is continuous along the effect.
-        for (k, _) in (self.model.jump_axes(subject).iter().enumerate()).filter(|(_, &j)| j) {
+        for (k, _) in (self.jumps(i, d).iter().enumerate()).filter(|(_, &j)| j) {
             field.l.row_mut(k).fill(0.0);
             field.b.iter_mut().for_each(|b| b.row_mut(k).fill(0.0));
         }
@@ -580,9 +589,7 @@ impl Problem<'_> {
             .map(|&a| along(a, draw.v.column(a).iter().copied().collect()))
             .chain(data.iter().map(|&a| along(a, vec![0.0; d])))
             .collect();
-        let subject = &self.population.subjects[i];
-        let (_, h) =
-            subject_joint_derivatives(self.model, subject, &self.pt, z.as_slice(), &dirs, true)?;
+        let (_, h) = self.derivatives(i, z, &dirs, true)?;
         let h = h?;
         for (j, &a) in data.iter().enumerate() {
             for (k, &b) in data.iter().enumerate() {
@@ -592,20 +599,23 @@ impl Problem<'_> {
         Some(())
     }
 
+    /// `U`'s gradient, and with `second` its Hessian, along `dirs` at `z` by the adjoint,
+    /// which takes the effects per occasion cell and answers on the axes of `z`.
+    #[allow(clippy::type_complexity)]
+    fn derivatives(
+        &self, i: usize, z: &DVector<f64>, dirs: &[(Option<usize>, Vec<f64>)], second: bool,
+    ) -> Option<(Vec<f64>, Option<DMatrix<f64>>)> {
+        let subject = &self.population.subjects[i];
+        let cells = levels::stacked(self.model, subject, z.as_slice());
+        subject_joint_derivatives(self.model, subject, &self.pt, &cells, dirs, second)
+    }
+
     /// `∇_z U` and the scores at `z` by the adjoint.
     fn scores(
         &self, i: usize, local: &Local, z: &DVector<f64>,
     ) -> Option<(DVector<f64>, DVector<f64>)> {
         let (p, d) = (self.free.len(), z.len());
-        let subject = &self.population.subjects[i];
-        let (g, _) = subject_joint_derivatives(
-            self.model,
-            subject,
-            &self.pt,
-            z.as_slice(),
-            &local.dirs,
-            false,
-        )?;
+        let (g, _) = self.derivatives(i, z, &local.dirs, false)?;
         let gz = DVector::from_column_slice(&g[p..p + d]);
         let score = DVector::from_fn(p, |a, _| match &local.coords[a] {
             Coord::Mu(t, _) => g[a] + t.dot(&gz),
@@ -627,11 +637,22 @@ impl Problem<'_> {
         Some(())
     }
 
-    /// `U` of subject `i` at its stacked effects `z`.
+    /// Per axis of `z` of length `d`, whether a jump of subject `i`'s likelihood can lie on it.
+    fn jumps(&self, i: usize, d: usize) -> Vec<bool> {
+        let (model, subject) = (self.model, &self.population.subjects[i]);
+        let flags = model.jump_axes(subject);
+        let kappas = levels::kappa_blocks(model, subject, d);
+        let mut out = flags[..model.n_eta].to_vec();
+        out.extend(kappas.iter().flat_map(|(ks, _)| ks.iter().map(|&k| flags[model.n_eta + k])));
+        out
+    }
+
+    /// `U` of subject `i` at its effects `z`.
     fn nll(&self, i: usize, z: &DVector<f64>) -> f64 {
         let (model, subject) = (self.model, &self.population.subjects[i]);
         let (theta, omega, sigma) = (&self.params.theta, &self.params.omega, &self.params.sigma);
-        let (eta, kappas) = z.as_slice().split_at(model.n_eta);
+        let cells = levels::stacked(model, subject, z.as_slice());
+        let (eta, kappas) = cells.split_at(model.n_eta);
         if model.n_kappa == 0 {
             return individual_nll(model, subject, theta, eta, omega, &sigma.values);
         }
@@ -719,7 +740,8 @@ impl Problem<'_> {
             && (data.iter())
                 .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
         for n in 0..block {
-            let z = DVector::from_vec(chain.draw());
+            let subject = &self.population.subjects[i];
+            let z = DVector::from_vec(levels::compact(self.model, subject, chain.draw()));
             let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
                 Some((gz, at, at_doubled)) => {
                     // The closed `U_a` at fixed `η` plus `t·g` is the prior's own `t'Ω⁻¹η`,
@@ -768,12 +790,6 @@ pub(crate) fn covariance_step(
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> Result<CovStepOutcome, String> {
     let timer = std::time::Instant::now();
-    if model.has_nested_levels() {
-        return Err("nested occasion levels".into());
-    }
-    if model.is_sde() {
-        return Err("a [diffusion] model".into());
-    }
     if !options.analytic_cov_hessian || crate::types::GradientMethod::forced_fd(model) {
         return Err("analytic derivatives switched off".into());
     }
@@ -858,10 +874,11 @@ pub(crate) fn covariance_step(
                 Some((eval, m)) => (&eval.etas_by_class[c][i], m.kappas[c].get(i)),
                 None => (&eta_hats[i], kappas.get(i)),
             };
-            let mode = stacked_mode(model, subject, eta, kappa)?;
-            let local = problem.local(i, DVector::from_column_slice(&mode))?;
-            let integrated =
-                local.field.mode.len() <= NODES.len() && !model.jump_axes(subject).contains(&true);
+            let mode = stacked_mode(model, subject, eta, kappa)?.into_owned();
+            let mode = DVector::from_vec(levels::compact(model, subject, mode));
+            let local = problem.local(i, mode)?;
+            let integrated = local.field.mode.len() <= NODES.len()
+                && !problem.jumps(i, local.field.mode.len()).contains(&true);
             if mixture.is_some() {
                 let seed = options.saem_seed.unwrap_or(12345);
                 marginals.push(if integrated {
@@ -1214,12 +1231,14 @@ mod tests {
     }
 
     /// The covariance step at the model's initial values.
-    fn at_init(model: &CompiledModel, pop: &Population) -> Result<CovStepOutcome, String> {
+    fn at_init(
+        model: &CompiledModel, pop: &Population, kappas: &[Vec<DVector<f64>>],
+    ) -> Result<CovStepOutcome, String> {
         let template = &model.default_params;
         let etas = vec![DVector::zeros(model.n_eta); pop.subjects.len()];
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        covariance_step(&x, template, model, pop, &etas, &[], &options)
+        covariance_step(&x, template, model, pop, &etas, kappas, &options)
     }
 
     /// `∂U` and `∂²U` of `subject_joint_derivatives` against differences of `U`.
@@ -1293,7 +1312,7 @@ mod tests {
   DV ~ proportional(EPS)
 ";
         let (model, pop) = load(source, "nonmem_anchor/mix_override_se.csv");
-        let cov = at_init(&model, &pop).expect("served").matrix.expect("matrix");
+        let cov = at_init(&model, &pop, &[]).expect("served").matrix.expect("matrix");
         let template = &model.default_params;
         let omega2 = packed_segments(template).mixture_omega_start();
         // Packed coordinate, `d natural / d packed`, exact standard error.
@@ -1320,7 +1339,71 @@ mod tests {
             .replace("[structural_model]", "  ALAG = TVLAG\n\n[structural_model]")
             .replace("ka=KA)", "ka=KA, lagtime=ALAG)");
         let (model, pop) = load(&source, "data/warfarin.csv");
-        let reason = at_init(&model, &pop).err().expect("refused");
+        let reason = at_init(&model, &pop, &[]).err().expect("refused");
         assert!(reason.starts_with("TVLAG, which moves a lag time"), "{reason}");
+    }
+
+    /// Nested levels, on a model linear in every effect: FOCE's information is exact there, and
+    /// the constants are its standard errors at these values (`method = foce`, `maxiter = 0`).
+    /// 12 subjects leave a Monte Carlo target of 20 %. Over seeds 1 to 8 the typical value of
+    /// `F` came out between 0.85 and 1.15 of exact (1.23 at the default seed), the rest within
+    /// 5 %.
+    #[test]
+    fn nested_levels_match_the_exact_information() {
+        let source = "
+[parameters]
+  theta TVF(1.0, 0.1, 10.0)
+  theta TVCL(1.0, 0.01, 100.0)
+  omega ETA_F ~ 0.04
+  level STUDY by STUDY in ID
+  level ARM by ARM in STUDY
+  kappa K_ST ~ 0.02 at STUDY
+  kappa K_ARM ~ 0.01 at ARM
+  sigma ADD ~ 0.4 (sd)
+[individual_parameters]
+  F  = TVF + ETA_F + K_ST + K_ARM
+  CL = TVCL
+  V  = 10
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V, f=F)
+[error_model]
+  DV ~ additive(ADD)
+";
+        let mut data = String::from("ID,TIME,DV,EVID,AMT,CMT,STUDY,ARM,MDV\n");
+        for i in 0..12_i32 {
+            for (k, (study, arm)) in
+                [(1_i32, 1_i32), (1, 2), (2, 1), (2, 2)].into_iter().enumerate()
+            {
+                let start = 100 * k;
+                data += &format!("{i},{start},.,4,100,1,{study},{arm},1\n");
+                for t in [1_i32, 4, 8, 16] {
+                    let shift = f64::from((7 * i + 3 * study + arm + t) % 11) / 5.0 - 1.0;
+                    // Spreads near the model's: 0.2 by subject, 0.14 by study, 0.1 by arm.
+                    let f = 1.0
+                        + 0.14 * f64::from(i % 5 - 2)
+                        + 0.1 * f64::from((3 * i + 2 * study) % 5 - 2)
+                        + 0.12 * f64::from((i + study + 2 * arm) % 3 - 1);
+                    let y = f * 10.0 * (-0.1 * f64::from(t)).exp() + 0.65 * shift;
+                    data += &format!("{i},{},{y},0,.,1,{study},{arm},0\n", start + t as usize);
+                }
+            }
+        }
+        let path = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(path.path(), data).expect("write");
+        let (model, mut pop) = load(source, path.path().to_str().expect("path"));
+        crate::stats::nested_levels::assign_level_cells(&model, &mut pop);
+        let kappas: Vec<Vec<DVector<f64>>> =
+            vec![vec![DVector::zeros(model.n_kappa); 4]; pop.subjects.len()];
+        let out = at_init(&model, &pop, &kappas).expect("served");
+        let cov = out.matrix.expect("matrix");
+        // Packed scale to natural: both thetas are 1 and log-packed, a variance is packed
+        // as the log of its SD, sigma as the log of the SD.
+        let natural = [1.0, 1.0, 2.0 * 0.04, 0.4, 2.0 * 0.02, 2.0 * 0.01];
+        let exact = [0.067065, 0.014717, 0.023923, 0.020903, 0.010128, 0.002781];
+        for (k, (to, want)) in natural.into_iter().zip(exact).enumerate() {
+            let got = to * cov[(k, k)].sqrt();
+            let bound = if k == 0 { 0.3 } else { 0.1 };
+            assert!((got / want - 1.0).abs() < bound, "{k}: {got} against {want}");
+        }
     }
 }
