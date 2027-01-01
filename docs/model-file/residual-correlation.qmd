@@ -147,6 +147,12 @@ their predictions. More than three censored rows of one subject are refused with
 - `cs` with a correlation that may fall below 0.
 - a `block_sigma` over more than three endpoints.
 
+With four or more censored rows the probability is least accurate where neighbouring
+rows correlate by 0.9 or more *and* lie many standard deviations beyond their limits:
+`-2 log L` was off by 1e-4 at a correlation of 0.97 and limits of about 4 standard
+deviations. At 0.97 and 12 it can fail. Such a subject scores as impossible, and if it
+still does at the final estimates, `W_NONFINITE_OBJECTIVE` names it.
+
 In an SDE model the extended Kalman filter conditions each residual on the
 records before it, together with the state it is correlated with after an update
 (the coloured-noise filter of Bryson and Johansen, 1965, *IEEE Trans. Autom.
