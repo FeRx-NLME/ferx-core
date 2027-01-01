@@ -673,6 +673,8 @@ struct MuGraph<'a> {
     at_phi: HashMap<*const Statement, Leaves>,
     /// The η a condition picks a branch with.
     branching: HashSet<usize>,
+    /// The θ that move a jump: read by a condition or a rounding.
+    stepped: HashSet<usize>,
 }
 
 impl MuGraph<'_> {
@@ -735,11 +737,23 @@ impl MuGraph<'_> {
                     out = l.clone();
                 }
             }
-            Expression::BinOp(l, _, r) | Expression::Power(l, r) => {
+            Expression::BinOp(l, op, r) => {
+                out = self.leaves(l);
+                out.add(&self.leaves(r));
+                if matches!(op, BinOp::Mod) {
+                    self.stepped.extend(out.theta.keys());
+                }
+            }
+            Expression::Power(l, r) => {
                 out = self.leaves(l);
                 out.add(&self.leaves(r));
             }
-            Expression::UnaryFn(_, a) => out = self.leaves(a),
+            Expression::UnaryFn(name, a) => {
+                out = self.leaves(a);
+                if ["floor", "ceil", "round"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                    self.stepped.extend(out.theta.keys());
+                }
+            }
             Expression::ThetaGather { spec, idx } => {
                 out = self.leaves(idx);
                 out.theta.extend(spec.theta_indices().map(|t| (t, 1)));
@@ -758,6 +772,7 @@ impl MuGraph<'_> {
         let mut out = Leaves::default();
         for_each_condition_operand(c, &mut |e| out.add(&self.leaves(e)));
         self.branching.extend(out.eta.keys());
+        self.stepped.extend(out.theta.keys());
         out
     }
 
@@ -816,6 +831,8 @@ struct MuReach {
     /// line alone reads the θ.
     kept: Vec<Option<bool>>,
     branching: HashSet<usize>,
+    /// θ that move a jump of the likelihood, a dose time's included.
+    stepped: HashSet<usize>,
 }
 
 /// The one test of a mu-reference, for every link. The closed-form M-steps (SAEM, IMP, IMPMAP)
@@ -854,6 +871,7 @@ fn mu_reach<'a>(
             env: HashMap::new(),
             at_phi: HashMap::new(),
             branching: HashSet::new(),
+            stepped: HashSet::new(),
         };
         graph.walk(stmts);
         let at_roots: Vec<&Leaves> =
@@ -881,7 +899,15 @@ fn mu_reach<'a>(
             .collect();
         let next: Vec<bool> = found.iter().map(Option::is_some).collect();
         if next == kept && graph.branching == branching {
-            return MuReach { kept: found, branching };
+            // A lag or a modeled duration moves a dose's time, and with it a jump.
+            let dose_times = graph
+                .env
+                .iter()
+                .filter(|(n, _)| engine_dose_attr(n, false).is_some())
+                .flat_map(|(_, l)| l.theta.keys().copied());
+            let mut stepped = graph.stepped.clone();
+            stepped.extend(dose_times);
+            return MuReach { kept: found, branching, stepped };
         }
         kept = next;
         branching = graph.branching;
@@ -7058,6 +7084,16 @@ fn parse_model_or_twin(
         .collect();
     let beside_phi: HashSet<String> =
         all_mu_refs_owned.keys().filter(|eta| !through.contains_key(*eta)).cloned().collect();
+    // Another block that can jump steps every θ it names.
+    let stepped_thetas: HashSet<String> = theta_names
+        .iter()
+        .enumerate()
+        .filter(|(t, name)| {
+            reach.stepped.contains(t)
+                || outside_steps && outside_idents.contains(&name.to_ascii_uppercase())
+        })
+        .map(|(_, name)| name.clone())
+        .collect();
     // Owners of the BSV mu-refs, kept crate-private behind `indiv_param_partials`
     // (#1930): see `IndivParamPartials::mu_ref_owners`.
     let mu_ref_owners: std::collections::BTreeMap<String, String> = all_mu_refs_owned
@@ -7292,6 +7328,7 @@ fn parse_model_or_twin(
     indiv_param_partials.mu_ref_owners = mu_ref_owners;
     indiv_param_partials.mu_fold = mu_fold;
     indiv_param_partials.beside_phi = beside_phi;
+    indiv_param_partials.stepped_thetas = stepped_thetas;
     indiv_param_partials.exclusive_etas = exclusive_etas;
     // A walk parameter that is neither evaluated nor read by a consuming block is
     // dead code (an `if`-assigned name nothing reads, with or without an `else`):
@@ -37629,6 +37666,8 @@ pub struct IndivParamPartials {
     /// The θ of those references, class θ included: a closed form would have averaged them over
     /// the run, so SAEM gives their numerical maximiser the same gain.
     pub(crate) withheld_thetas: HashSet<String>,
+    /// The θ that move a jump of the likelihood ([`mu_reach`]): a score at a draw misses it.
+    pub(crate) stepped_thetas: HashSet<String>,
     /// The η SAEM can shift with their θ and change no prediction ([`mu_reach`]). Empty for
     /// hand-built fixtures.
     pub(crate) exclusive_etas: Vec<usize>,
@@ -37695,6 +37734,7 @@ impl IndivParamPartials {
             mu_fold: MuFoldSpec::default(),
             beside_phi: HashSet::new(),
             withheld_thetas: HashSet::new(),
+            stepped_thetas: HashSet::new(),
             exclusive_etas: Vec::new(),
             slot_parameters: Vec::new(),
             derived_reads: Vec::new(),
@@ -37775,6 +37815,7 @@ pub fn build_indiv_param_partials(
         mu_fold: MuFoldSpec::default(),
         beside_phi: HashSet::new(),
         withheld_thetas: HashSet::new(),
+        stepped_thetas: HashSet::new(),
         exclusive_etas: Vec::new(),
         slot_parameters: Vec::new(),
         derived_reads: Vec::new(),

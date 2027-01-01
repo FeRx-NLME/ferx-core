@@ -1191,6 +1191,7 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn beside_phi(&self) -> &std::collections::HashSet<String>;
     fn beside_phi_mut(&mut self) -> &mut std::collections::HashSet<String>;
     fn withheld_thetas(&self) -> &std::collections::HashSet<String>;
+    fn stepped_thetas(&self) -> &std::collections::HashSet<String>;
     fn exclusive_etas(&self) -> &[usize];
     fn exclusive_etas_mut(&mut self) -> &mut Vec<usize>;
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec;
@@ -1257,6 +1258,9 @@ impl IndivParamPartialsFields for IndivParamPartials {
     }
     fn withheld_thetas(&self) -> &std::collections::HashSet<String> {
         &self.withheld_thetas
+    }
+    fn stepped_thetas(&self) -> &std::collections::HashSet<String> {
+        &self.stepped_thetas
     }
     fn exclusive_etas(&self) -> &[usize] {
         &self.exclusive_etas

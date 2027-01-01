@@ -152,6 +152,17 @@ fn the_data_read_beside_phi() {
     let on_ruv = |eta: &str| error(&format!("DV ~ proportional(PROP)\n  iiv_on_ruv = {eta}"));
     let ruv = "  omega ETA_R ~ 0.1\n";
     let more = [error("DV ~ proportional(PROP * TVV)"), on_ruv("ETA_V")];
+    // A θ that moves a jump is named too: a score at a draw misses what crosses it.
+    let stepped = |text: &str| {
+        let model = parse_full_model(text).expect("parses").model;
+        model.indiv_param_partials.stepped_thetas().contains("TVV")
+    };
+    let cut =
+        after("  F1 = if (TVV > 25) 1.0 else 0.9").replace(PK, &PK.replace("v=V", "v=V, f=F1"));
+    assert!(stepped(&cut), "{cut}");
+    assert!(stepped(&model_of(LINE, PK, "[scaling]\n  obs_scale = if (TVV > 25) 1 else 2", "")));
+    assert!(!stepped(&model_of(LINE, PK, "[scaling]\n  obs_scale = TVV", "")));
+
     // A declined group's line is no φ either: the group that shares TV2 with it keeps the data
     // in its step.
     let pair = "  V = TV2 * TVV * exp(ETA_V)\n  CL = TV2 * TVCL * exp(ETA_CL)";
