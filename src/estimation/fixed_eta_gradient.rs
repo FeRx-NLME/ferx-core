@@ -972,6 +972,86 @@ fn exact_data_score(
     .filter(|(_, t, s)| t.len() == theta.len() && s.len() == sigma_values.len())
 }
 
+/// The derivative of a subject's data `−log L` and its information along directions that move `θ`
+/// and `η` together: `moved[a]` is the point a length `h` along direction `a`. With `expected`,
+/// for a subject whose [`obs_nll_subject_score`] has an expected information; else the likelihood
+/// itself is differenced, whatever it is, and the information is the derivative's outer product.
+/// The differences are forward ones, as the θ derivative's of both score steps are.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn obs_nll_subject_along(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64], eta: &[f64],
+    kappas: &[Vec<f64>], moved: &[(Vec<f64>, Vec<f64>)], h: f64, pk_scratch: &mut EventPkParams,
+    schedule: Option<&crate::pk::event_driven::EventSchedule>, memo: Option<MemoSlot<'_>>,
+    expected: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let m = moved.len();
+    let outer = |grad: &[f64]| (0..m * m).map(|k| grad[k / m] * grad[k % m]).collect();
+    if !expected {
+        let mut nll = |theta: &[f64], eta: &[f64]| {
+            if model.n_kappa > 0 {
+                obs_nll_subject_into_iov(
+                    model,
+                    subject,
+                    theta,
+                    sigma_values,
+                    eta,
+                    kappas,
+                    pk_scratch,
+                )
+            } else {
+                crate::stats::likelihood::obs_nll_subject_into_with_schedule(
+                    model,
+                    subject,
+                    theta,
+                    sigma_values,
+                    model.residual_cov_theta(theta),
+                    eta,
+                    pk_scratch,
+                    schedule,
+                )
+            }
+        };
+        let base = nll(theta, eta);
+        let grad: Vec<f64> = moved.iter().map(|(t, e)| (nll(t, e) - base) / h).collect();
+        let info = outer(&grad);
+        return (grad, info);
+    }
+    let mut predict = |theta: &[f64], eta: &[f64]| {
+        if model.n_kappa > 0 {
+            crate::pk::predict_iov_with_scratch_and_schedule(
+                model, subject, theta, eta, kappas, pk_scratch, schedule,
+            )
+        } else {
+            crate::pk::compute_predictions_with_tv_into_with_schedule(
+                model, subject, theta, eta, pk_scratch, schedule,
+            )
+        }
+    };
+    // The score at this θ and η has already made these.
+    let base = memoized(memo, || predict(theta, eta));
+    let rows: Vec<Vec<f64>> = moved
+        .iter()
+        .map(|(t, e)| predict(t, e).iter().zip(&base[..]).map(|(p, b)| (p - b) / h).collect())
+        .collect();
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem_ov = errors.frem(sigma_values);
+    let (mut grad, mut info) = (vec![0.0; m], vec![0.0; m * m]);
+    for (j, &f) in base.iter().enumerate() {
+        let row = errors.at(j, f, sigma_values, &frem_ov);
+        let (v, resid) = (row.v, subject.observations[j] - f);
+        let dv_df = errors.d_f(j, f, sigma_values, row);
+        let d_f = -resid / v + dv_df * d_nll_d_v(resid, v);
+        let weight = (1.0 + 0.5 * dv_df * dv_df / v) / v;
+        for a in 0..m {
+            grad[a] += d_f * rows[a][j];
+            for b in 0..m {
+                info[a * m + b] += weight * rows[a][j] * rows[b][j];
+            }
+        }
+    }
+    (grad, info)
+}
+
 /// The expected (Fisher) information of one subject's frozen-η Gaussian objective, row-major
 /// `n × n` in the packed coordinates, from the per-observation pieces both score functions
 /// hold: the rows' variances `V_j`, `dV_j/df_j` (`dv_df_obs`), the packed `∂f_j/∂x_a` rows (`df_packed`,
