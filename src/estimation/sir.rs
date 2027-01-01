@@ -1296,7 +1296,7 @@ fn run_sir_in_box(
     let mut warnings = conditioned.warnings();
     // SAEM's own likelihood is an integral over the effects, which SIR does not take.
     if options.method == crate::types::EstimationMethod::Saem {
-        let objective = if options.interaction { "FOCEI" } else { "FOCE" };
+        let objective = crate::estimation::cov_diagnostics::cov_objective_method(options).label();
         warnings.push(format!(
             "SIR after SAEM weighs its samples by the {objective} objective, not by SAEM's \
              likelihood: read its intervals as that objective's."

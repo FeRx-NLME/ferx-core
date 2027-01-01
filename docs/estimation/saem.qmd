@@ -1779,9 +1779,8 @@ with inter-occasion variability, or more than three random effects keeps the FOC
 and carries `W_COV_QUADRATURE_DECLINED`, whose remedy is to polish the estimate with a FOCEI
 stage.
 
-| `tte_exponential`, SE(λ) | `r` before | `r` after | `rsr` before | `rsr` after | `s` before | `s` after |
+| `tte_exponential`, SE(λ), `imp` / `impmap` | `r` before | `r` after | `rsr` before | `rsr` after | `s` before | `s` after |
 |---|---|---|---|---|---|---|
-| SAEM (λ = 0.03876) | 4.24 | 0.00859 | 1.3e4 | 0.00863 | 0.00854 | 0.00856 |
 | IMP (λ = 0.03385) | 8.82 | 0.00818 | 3.6e4 | 0.00821 | 0.00830 | 0.00817 |
 | IMPMAP (λ = 0.03359) | 9.76 | 0.00819 | 4.1e4 | 0.00823 | 0.00829 | 0.00815 |
 | exact marginal, at its minimum | | 0.00818 | | 0.00823 | | 0.00813 |
@@ -1792,9 +1791,10 @@ The exact-marginal row is computed outside ferx (brute-force quadrature over η)
 because its per-subject scores are now the quadrature marginal's rather than FOCEI's. Taken at
 each sampler's *own* estimate instead, the same oracle agrees with every routed `r`, `s` and
 `rsr` SE to about 2e-3 relative — the default `fd_hessian_step` sets that, not the node
-count. SAEM's
-row is the furthest off because its estimate is: its exact −2 log L is 166.879 against 166.527
-at the minimum, where IMP and IMPMAP are within 0.001.
+count.
+
+SAEM's [own standard errors](#saem-standard-errors) on the same data (λ = 0.03169) are 0.00832
+(`r`), 0.00813 (`s`) and 0.00852 (`rsr`), within 4% of the exact values at the minimum.
 
 Separately, wherever R needs an eigenvalue floor (it is indefinite, or has an eigenvalue
 under `max(1e-10·λ_max, 1e-12)`) at an estimate its objective was never
@@ -1873,7 +1873,7 @@ derivatives of the predictions are needed wherever possible:
   its mode. Larger subjects, and any whose likelihood can jump, are sampled by two independent
   chains of the `hmc` kernel.
 
-##### How accurate, and when it stops
+#### How accurate, and when it stops
 
 A standard error from $N$ subjects has itself a sampling variance of about $1/2N$, relative to
 its square. The computation adds its own error until that is at most a tenth of it,
@@ -1921,9 +1921,10 @@ With [nested levels](../model-file/iov.qmd#nested-levels) the effects are one pe
 each level, as in the fit; on a model linear in them the standard errors agree with the exact
 ones within their Monte Carlo error.
 
-A model without exact derivatives (`gradient = fd`, or outside their scope) gets a warning and
-no standard errors, as do, under every method, densities with a kink or an edge that are not
-fitted on [normal scores](../model-file/random-effect-distributions.qmd). A following
+Where there are no exact derivatives (`gradient = fd`, or a model outside their scope) central
+differences of the likelihood take their place. Under every method, densities with a kink or an
+edge that are not fitted on
+[normal scores](../model-file/random-effect-distributions.qmd) give no standard errors. A following
 estimation stage, as in `method = [saem, focei]`, reports that stage's estimates and standard
 errors.
 

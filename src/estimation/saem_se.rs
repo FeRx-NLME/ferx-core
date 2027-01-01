@@ -659,7 +659,57 @@ impl Problem<'_> {
     ) -> Option<(Vec<f64>, Option<DMatrix<f64>>)> {
         let subject = &self.population.subjects[i];
         let cells = levels::stacked(self.model, subject, z.as_slice());
-        subject_joint_derivatives(self.model, subject, &self.pt, &cells, dirs, second)
+        let exact = (!crate::types::GradientMethod::forced_fd(self.model))
+            .then(|| subject_joint_derivatives(self.model, subject, &self.pt, &cells, dirs, second))
+            .flatten();
+        exact.or_else(|| self.differences(i, z, dirs, second))
+    }
+
+    /// [`Self::derivatives`] by central differences of `U`, where there are no exact ones
+    /// (`gradient = fd`, a model outside their scope, or a compiled plan that failed). The
+    /// step is `ε^¼`, the best for a second difference.
+    #[allow(clippy::type_complexity)]
+    fn differences(
+        &self, i: usize, z: &DVector<f64>, dirs: &[(Option<usize>, Vec<f64>)], second: bool,
+    ) -> Option<(Vec<f64>, Option<DMatrix<f64>>)> {
+        let subject = &self.population.subjects[i];
+        let x = pack_params(self.params);
+        // `U` a step along each of `steps`: a direction and its signed length.
+        let at = |steps: &[(usize, f64)]| {
+            let (mut x, mut z) = (x.clone(), z.clone());
+            for &(j, h) in steps {
+                let (a, v) = &dirs[j];
+                if let Some(a) = a {
+                    x[*a] += h;
+                }
+                z.iter_mut().zip(v).for_each(|(z, v)| *z += h * v);
+            }
+            nll(self.model, subject, &unpack_params(&x, self.template), &z)
+        };
+        let step: Vec<f64> = (dirs.iter())
+            .map(|(_, v)| {
+                let length = v.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                f64::EPSILON.sqrt().sqrt() / length
+            })
+            .collect();
+        let g: Vec<f64> = (step.iter().enumerate())
+            .map(|(j, &h)| (at(&[(j, h)]) - at(&[(j, -h)])) / (2.0 * h))
+            .collect();
+        let hessian = second.then(|| {
+            let mut out = DMatrix::zeros(dirs.len(), dirs.len());
+            for (j, &a) in step.iter().enumerate() {
+                for (k, &b) in step.iter().enumerate().take(j + 1) {
+                    let d = at(&[(j, a), (k, b)]) - at(&[(j, a), (k, -b)]) - at(&[(j, -a), (k, b)])
+                        + at(&[(j, -a), (k, -b)]);
+                    out[(j, k)] = d / (4.0 * a * b);
+                    out[(k, j)] = out[(j, k)];
+                }
+            }
+            out
+        });
+        let finite = g.iter().all(|v| v.is_finite())
+            && hessian.iter().all(|h| h.iter().all(|v| v.is_finite()));
+        finite.then_some((g, hessian))
     }
 
     /// `∇_z U` and the scores at `z` by the adjoint.
@@ -871,10 +921,6 @@ fn setup<'a>(
     params: &ModelParameters, classes: &'a [(ModelParameters, Vec<f64>)], free: &[usize],
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], sampling: &'a FitOptions,
 ) -> Result<Setup<'a>, String> {
-    // Not `analytic_cov_hessian`: that chooses how the other estimators' Hessian is taken.
-    if crate::types::GradientMethod::forced_fd(model) {
-        return Err("analytic derivatives switched off".into());
-    }
     if eta_hats.len() != population.subjects.len() {
         return Err("no mode for every subject".into());
     }
@@ -1005,7 +1051,7 @@ fn setup<'a>(
         Some((states.into_iter().map(Mutex::new).collect(), ln_p))
     });
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
-        return Err("no exact derivatives of the joint likelihood for some subject".into());
+        return Err("no finite derivatives of the joint likelihood for some subject".into());
     };
     let (subjects, lnp) = subjects.into_iter().unzip();
     Ok(Setup { problems, places, subjects, lnp })
@@ -1173,7 +1219,7 @@ pub(crate) fn covariance_step(
             return Ok(CovStepOutcome::skipped());
         }
         let Some(done) = done.into_iter().collect::<Option<Vec<_>>>() else {
-            return Err("no exact derivatives of the joint likelihood at some draw".into());
+            return Err("no finite derivatives of the joint likelihood at some draw".into());
         };
         let zero = || DMatrix::<f64>::zeros(p, p);
         let (mut info, mut s, mut grid, mut grid_s, mut noise_s) =
@@ -1838,8 +1884,9 @@ mod tests {
 
     /// Every standard error against the grid, to `1e-3` relative, from modes `off` the true
     /// ones.
-    fn matches_the_grid(source: &str, off: f64) -> CovStepOutcome {
-        let (model, pop) = one_effect(source);
+    fn matches_the_grid(source: &str, off: f64, gradient: GradientMethod) -> CovStepOutcome {
+        let (mut model, pop) = one_effect(source);
+        model.gradient_method = gradient;
         let template = &model.default_params;
         let modes: Vec<DVector<f64>> = (pop.subjects.iter())
             .map(|subject| {
@@ -1855,14 +1902,11 @@ mod tests {
         let out =
             covariance_step(&x, template, &model, &pop, &modes, &[], &options).expect("served");
         let cov = out.matrix.clone().expect("matrix");
-        let mut worst = 0.0f64;
         for (a, exact) in grid_se(&model, &pop).into_iter().enumerate() {
             let got = cov[(a, a)].sqrt();
-            assert!(got.is_finite(), "coordinate {a}: {got}");
             println!("GRID coordinate {a}: {got} against {exact}");
-            worst = worst.max((got / exact - 1.0).abs());
+            assert!((got / exact - 1.0).abs() < 1e-3, "coordinate {a}: {got} against {exact}");
         }
-        assert!(worst < 1e-3, "{worst:e}");
         out
     }
 
@@ -1871,7 +1915,7 @@ mod tests {
     #[test]
     fn a_skewed_effect_distribution_matches_the_grid() {
         let source = one_effect_source("0.09 density gumbel", "TVCL * exp(ETA_CL)", "");
-        matches_the_grid(&source, 0.0);
+        matches_the_grid(&source, 0.0, GradientMethod::Auto);
     }
 
     /// A log-packed exponent keeps its closed form at modes that are only near.
@@ -1882,8 +1926,15 @@ mod tests {
             "TVCL * (WT / 70)^THETA_WT * exp(ETA_CL)",
             "  theta THETA_WT(0.75, 0.01, 3.0)\n",
         );
-        let out = matches_the_grid(&source, 2e-3);
+        let out = matches_the_grid(&source, 2e-3, GradientMethod::Auto);
         let said = out.warnings.iter().any(|w| w.contains("moves the typical value"));
         assert!(!said, "{:?}", out.warnings);
+    }
+
+    /// With `gradient = fd` the derivatives are differences, and the errors the same.
+    #[test]
+    fn differences_serve_where_there_are_no_exact_derivatives() {
+        let source = one_effect_source("0.09", "TVCL * exp(ETA_CL)", "");
+        matches_the_grid(&source, 0.0, GradientMethod::Fd);
     }
 }
