@@ -2636,10 +2636,98 @@ pub(crate) struct RunFeasibility {
     pub(crate) max_unconverged_frac: f64,
     /// `FitOptions::inner_maxiter`, quoted back in the remedy.
     pub(crate) inner_maxiter: usize,
+    /// What the ODE solver's tolerance does to this fit's rows; `None` when nothing integrates.
+    pub(crate) solver: Option<SolverError>,
     /// The user cancelled. Cancelled evaluations short-circuit at the top of the
     /// objective, *before* the feasible counter advances, so `feasible_evals == 0`
     /// then says nothing about the model and must not be reported as a defect.
     pub(crate) cancelled: bool,
+}
+
+/// The rows whose prediction the ODE solver gets wrong by more than they are allowed to scatter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SolverError {
+    /// The `ode_abstol` in force.
+    pub(crate) abstol: f64,
+    /// Scored Gaussian rows whose prediction moves by more than its residual SD when the solver
+    /// is tightened, and all of them. Past one SD the error outweighs the residual the row is
+    /// scored on, so its term of the individual objective is the solver's, not the data's.
+    pub(crate) rows: usize,
+    pub(crate) of: usize,
+}
+
+impl SolverError {
+    fn remedy(&self) -> String {
+        let seen = match self.rows {
+            0 => String::new(),
+            rows => format!(
+                " That is so here: at these estimates, with the random effects at 0, the solver \
+                 error of {rows} of {} predictions is larger than their residual SD. Check \
+                 whether such small observations are real: values below the assay's limit belong \
+                 in a censored row or left out.",
+                self.of,
+            ),
+        };
+        format!(
+            "First tighten `ode_abstol` (currently {:e}), the absolute error the ODE solver may \
+             make in each state: where a prediction is not well above it and the residual error \
+             is relative to the prediction, the individual objective is solver noise and no \
+             inner search can converge on it.{seen}",
+            self.abstol,
+        )
+    }
+}
+
+/// [`SolverError`] at `params` with every random effect at 0, against the solve of
+/// [`decrement_ode_override`]. An additive error is not looked at: its SD does not shrink with
+/// the prediction.
+pub(crate) fn solver_error(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
+) -> Option<SolverError> {
+    use crate::stats::likelihood::{self as lik, ekf_assimilated_value};
+    let tight = decrement_ode_override(model, options)?;
+    let abstol = model.integrator_spec()?.effective_solver_opts().abstol;
+    let (mut rows, mut of) = (0, 0);
+    for subject in &population.subjects {
+        let predict = || match model.n_kappa {
+            0 => lik::population_variance_preds(model, subject, &params.theta, model.n_eta),
+            k => {
+                let occasions = crate::stats::stacked_layout::group_count(subject);
+                lik::population_variance_preds_iov(
+                    model,
+                    subject,
+                    &params.theta,
+                    model.n_eta,
+                    k,
+                    occasions,
+                )
+            }
+        };
+        let Some(here) = predict() else { continue };
+        let accurate = {
+            let _tight = crate::ode::solver::arm_ode_solver_override(tight.clone());
+            predict().unwrap_or_default()
+        };
+        let keys = model.error_spec.obs_keys(subject);
+        let mult = model.ruv_obs_mult(subject, &params.theta);
+        for (j, (f, exact)) in here.iter().zip(&accurate).enumerate() {
+            if ekf_assimilated_value(model, subject, j).is_none() {
+                continue;
+            }
+            of += 1;
+            let var = lik::row_residual_variance(
+                model,
+                keys.get(j).copied().unwrap_or(0),
+                *exact,
+                &params.sigma.values,
+                &[],
+                mult.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
+                1.0,
+            );
+            rows += usize::from((f - exact).abs() > var.sqrt());
+        }
+    }
+    Some(SolverError { abstol, rows, of })
 }
 
 impl RunFeasibility {
@@ -2680,7 +2768,8 @@ fn lower_first(s: &str) -> String {
 /// `converged = true` with θ at `sqrt(lower·upper)` to 3e-9.
 ///
 /// The unconverged share is reported from the **worst** trial (what sizes `inner_maxiter`).
-/// Two cause arms: the **guard** (remedy `inner_maxiter` / `max_unconverged_frac`) and
+/// Two cause arms: the **guard** (remedy `ode_abstol` on an integrated model, then
+/// `inner_maxiter`; `max_unconverged_frac` only with what it costs) and
 /// **non-finite** objectives (the data/model remedy). The guard's start-rejection trigger
 /// cannot fire on an all-guarded run ([`adopt_warm_start`] never updates the cache, #1290;
 /// pinned by `adopt_warm_start_takes_only_feasible_improvements`), so it has no arm, and
@@ -2707,9 +2796,14 @@ pub(crate) fn no_feasible_eval_warning(
                 run.n_guard_rejected, run.max_unconverged, n_subj, run.max_unconverged_frac,
             ),
             format!(
-                "Raise `inner_maxiter` (currently {}) so the inner loop can reach the EBEs \
-                 within its budget, or raise `max_unconverged_frac` (`1.0` disables the guard) \
-                 to let the fit proceed with the unconverged subjects.",
+                "{} `inner_maxiter` (currently {}) so the inner loop can reach the EBEs within \
+                 its budget. Raising `max_unconverged_frac` (`1.0` disables the guard) is no \
+                 remedy: the objective is then scored away from the modes, and the fit can end at \
+                 wrong estimates with an OFV that looks better than the right one.",
+                match run.solver {
+                    Some(solver) => format!("{} If that does not help, raise", solver.remedy()),
+                    None => "Raise".to_string(),
+                },
                 run.inner_maxiter,
             ),
         )
@@ -8905,7 +8999,7 @@ fn optimize_nlopt_attempt_probed(
     // cancelled run returns `1e20` from the top of the objective *before* the feasible
     // counter advances, so its trace is infeasible by construction and says nothing about
     // the model (see [`RunFeasibility::no_feasible`]).
-    let feasibility = {
+    let mut feasibility = {
         let feasible_evals = plateau_tracker.lock().unwrap().2;
         let ebe_now = ebe_accum.lock().unwrap();
         RunFeasibility {
@@ -8916,6 +9010,7 @@ fn optimize_nlopt_attempt_probed(
             n_subj,
             max_unconverged_frac: options.max_unconverged_frac,
             inner_maxiter: options.inner_maxiter,
+            solver: None,
             cancelled: crate::cancel::is_cancelled(&options.cancel),
         }
     };
@@ -9377,6 +9472,9 @@ fn optimize_nlopt_attempt_probed(
     // rather than `Success` was restarted anyway). Placed *before* the covariance step and
     // the generic "did not converge" line, so the specific reason reaches the user
     // alongside both (the same ordering #1303 uses).
+    if feasibility.no_feasible() && feasibility.n_guard_rejected > 0 {
+        feasibility.solver = solver_error(model, population, &final_params, options);
+    }
     if let Some(w) = no_feasible_eval_warning(&mut converged, &feasibility) {
         warnings.push(w);
     }
