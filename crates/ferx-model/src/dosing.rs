@@ -496,13 +496,20 @@ pub fn periodic_state_g<T: crate::sens::num::PkNum>(
     let empty = vec![0.0; n];
     let start = start.first().map_or(Some(empty.clone()), |&start| value(start)(&empty))?;
     let mut found = from(&start);
+    // The state after the doses from an empty system, where the retry has run them.
+    let mut dosed = None;
     if let Err(lost) = found.as_ref() {
         // From where the doses themselves lead. Where the cycle's error hid the steady state, that is
         // worth a second search only if the doses have settled there.
-        let (mut before, mut last) = (start.clone(), start);
-        for _ in 0..SS_EQUILIBRATION_CYCLES {
+        let from_empty = start.iter().all(|&x| x == 0.0);
+        let (mut before, mut last, mut count) = (start.clone(), start, 0);
+        while count < SS_EQUILIBRATION_CYCLES {
             let Some(next) = rough(&last) else { break };
             before = std::mem::replace(&mut last, next);
+            count += 1;
+        }
+        if from_empty && count == SS_EQUILIBRATION_CYCLES {
+            dosed = Some(last.clone());
         }
         let (reltol, abstol) = tol.rough;
         let settled =
@@ -527,10 +534,17 @@ pub fn periodic_state_g<T: crate::sens::num::PkNum>(
          oscillating), or ode_reltol does not tell it from its neighbours. The returned SS \
          trough is the state after {SS_EQUILIBRATION_CYCLES} doses and is unreliable.",
     ));
-    let mut u = vec![T::from_f64(0.0); n];
-    for _ in 0..SS_EQUILIBRATION_CYCLES {
-        u = cycles[1](&u)?;
-    }
+    // A value has them already.
+    let u = match dosed.filter(|_| size_of::<T>() == size_of::<f64>()) {
+        Some(u) => u.into_iter().map(T::from_f64).collect(),
+        None => {
+            let mut u = vec![T::from_f64(0.0); n];
+            for _ in 0..SS_EQUILIBRATION_CYCLES {
+                u = cycles[1](&u)?;
+            }
+            u
+        }
+    };
     Some((u, Found::Iterated { map: 1, count: SS_EQUILIBRATION_CYCLES }))
 }
 
