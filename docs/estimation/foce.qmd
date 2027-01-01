@@ -997,11 +997,33 @@ the two ways a trial can be infeasible applied, because the remedies are not the
 
 | What the trace says | What to change |
 |---|---|
-| The EBE guard rejected the trials, with *N* of *M* subjects' inner loops unconverged | Raise `inner_maxiter` so the inner loop can reach the EBEs, or raise `max_unconverged_frac` (`1.0` disables the guard) to proceed with the unconverged subjects. |
+| The EBE guard rejected the trials, with *N* of *M* subjects' inner loops unconverged | For an integrated (`[odes]`) model, tighten [`ode_abstol`](#no-feasible-evaluation-abstol) first. Then raise `inner_maxiter` so the inner loop can reach the EBEs. Do not switch the guard off (`max_unconverged_frac = 1.0`) to get past it: the objective is then scored away from the modes. |
 | Every trial returned a non-finite objective | The guard never came into it. Find the record or parameter that poisons the objective, as for [`W_NONFINITE_OBJECTIVE`](../warnings.qmd#non-finite-objective). |
 
 A **cancelled** run is not reported this way: its evaluations short-circuit before the
 feasible-evaluation counter advances, so its trace is infeasible by construction.
+
+#### When the ODE solver is the cause {#no-feasible-evaluation-abstol}
+
+`ode_abstol` (`1e-6` by default, in the units of the states) is the absolute error the solver may make
+in each state. A prediction that is not well above it is mostly solver error. Under a residual error
+that is relative to the prediction that error is not small: a row is scored on its residual divided by
+an SD that shrinks with the prediction. The individual objective is then noise, and no search can
+converge on it. The warning counts the rows where this happens: those whose prediction, at the reported
+estimates with the random effects at 0, moves by more than its residual SD when the solver is tightened.
+
+Small observations are the usual reason, such as late samples after target-mediated clearance. On a
+simulated TMDD dataset with 36 of 320 values at `1e-6`, 11 of 40 subjects did not converge at the start:
+
+| | OFV at the start | result |
+|---|---|---|
+| default | 241.0 | rejected |
+| `max_unconverged_frac = 1.0` | 241.0 | ends at −497.7, not converged |
+| `ode_abstol = 1e-10` | 599.5 | ends at −174.9, converged |
+
+The lower OFV of the second row is solver noise. Values below the assay's limit are better declared as
+[censored](../model-file/bloq.qmd) or left out: without them the same model fits at
+the defaults.
 
 #### Reading such a run {#no-feasible-evaluation-reading}
 

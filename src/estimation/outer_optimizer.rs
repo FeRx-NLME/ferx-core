@@ -2636,10 +2636,98 @@ pub(crate) struct RunFeasibility {
     pub(crate) max_unconverged_frac: f64,
     /// `FitOptions::inner_maxiter`, quoted back in the remedy.
     pub(crate) inner_maxiter: usize,
+    /// What the ODE solver's tolerance does to this fit's rows; `None` when nothing integrates.
+    pub(crate) solver: Option<SolverError>,
     /// The user cancelled. Cancelled evaluations short-circuit at the top of the
     /// objective, *before* the feasible counter advances, so `feasible_evals == 0`
     /// then says nothing about the model and must not be reported as a defect.
     pub(crate) cancelled: bool,
+}
+
+/// The rows whose prediction the ODE solver gets wrong by more than they are allowed to scatter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SolverError {
+    /// The `ode_abstol` in force.
+    pub(crate) abstol: f64,
+    /// Scored Gaussian rows whose prediction moves by more than its residual SD when the solver
+    /// is tightened, and all of them. Past one SD the error outweighs the residual the row is
+    /// scored on, so its term of the individual objective is the solver's, not the data's.
+    pub(crate) rows: usize,
+    pub(crate) of: usize,
+}
+
+impl SolverError {
+    fn remedy(&self) -> String {
+        let seen = match self.rows {
+            0 => String::new(),
+            rows => format!(
+                " That is so here: at these estimates, with the random effects at 0, the solver \
+                 error of {rows} of {} predictions is larger than their residual SD. Check \
+                 whether such small observations are real: values below the assay's limit belong \
+                 in a censored row or left out.",
+                self.of,
+            ),
+        };
+        format!(
+            "First tighten `ode_abstol` (currently {:e}), the absolute error the ODE solver may \
+             make in each state: where a prediction is not well above it and the residual error \
+             is relative to the prediction, the individual objective is solver noise and no \
+             inner search can converge on it.{seen}",
+            self.abstol,
+        )
+    }
+}
+
+/// [`SolverError`] at `params` with every random effect at 0, against the solve of
+/// [`decrement_ode_override`]. An additive error is not looked at: its SD does not shrink with
+/// the prediction.
+pub(crate) fn solver_error(
+    model: &CompiledModel, population: &Population, params: &ModelParameters, options: &FitOptions,
+) -> Option<SolverError> {
+    use crate::stats::likelihood::{self as lik, ekf_assimilated_value};
+    let tight = decrement_ode_override(model, options)?;
+    let abstol = model.integrator_spec()?.effective_solver_opts().abstol;
+    let (mut rows, mut of) = (0, 0);
+    for subject in &population.subjects {
+        let predict = || match model.n_kappa {
+            0 => lik::population_variance_preds(model, subject, &params.theta, model.n_eta),
+            k => {
+                let occasions = crate::stats::stacked_layout::group_count(subject);
+                lik::population_variance_preds_iov(
+                    model,
+                    subject,
+                    &params.theta,
+                    model.n_eta,
+                    k,
+                    occasions,
+                )
+            }
+        };
+        let Some(here) = predict() else { continue };
+        let accurate = {
+            let _tight = crate::ode::solver::arm_ode_solver_override(tight.clone());
+            predict().unwrap_or_default()
+        };
+        let keys = model.error_spec.obs_keys(subject);
+        let mult = model.ruv_obs_mult(subject, &params.theta);
+        for (j, (f, exact)) in here.iter().zip(&accurate).enumerate() {
+            if ekf_assimilated_value(model, subject, j).is_none() {
+                continue;
+            }
+            of += 1;
+            let var = lik::row_residual_variance(
+                model,
+                keys.get(j).copied().unwrap_or(0),
+                *exact,
+                &params.sigma.values,
+                &[],
+                mult.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
+                1.0,
+            );
+            rows += usize::from((f - exact).abs() > var.sqrt());
+        }
+    }
+    Some(SolverError { abstol, rows, of })
 }
 
 impl RunFeasibility {
@@ -2680,7 +2768,8 @@ fn lower_first(s: &str) -> String {
 /// `converged = true` with θ at `sqrt(lower·upper)` to 3e-9.
 ///
 /// The unconverged share is reported from the **worst** trial (what sizes `inner_maxiter`).
-/// Two cause arms: the **guard** (remedy `inner_maxiter` / `max_unconverged_frac`) and
+/// Two cause arms: the **guard** (remedy `ode_abstol` on an integrated model, then
+/// `inner_maxiter`; `max_unconverged_frac` only with what it costs) and
 /// **non-finite** objectives (the data/model remedy). The guard's start-rejection trigger
 /// cannot fire on an all-guarded run ([`adopt_warm_start`] never updates the cache, #1290;
 /// pinned by `adopt_warm_start_takes_only_feasible_improvements`), so it has no arm, and
@@ -2707,9 +2796,14 @@ pub(crate) fn no_feasible_eval_warning(
                 run.n_guard_rejected, run.max_unconverged, n_subj, run.max_unconverged_frac,
             ),
             format!(
-                "Raise `inner_maxiter` (currently {}) so the inner loop can reach the EBEs \
-                 within its budget, or raise `max_unconverged_frac` (`1.0` disables the guard) \
-                 to let the fit proceed with the unconverged subjects.",
+                "{} `inner_maxiter` (currently {}) so the inner loop can reach the EBEs within \
+                 its budget. Raising `max_unconverged_frac` (`1.0` disables the guard) is no \
+                 remedy: the objective is then scored away from the modes, and the fit can end at \
+                 wrong estimates with an OFV that looks better than the right one.",
+                match run.solver {
+                    Some(solver) => format!("{} If that does not help, raise", solver.remedy()),
+                    None => "Raise".to_string(),
+                },
                 run.inner_maxiter,
             ),
         )
@@ -4950,6 +5044,15 @@ fn predicted_newton_step(
             )?
         }
     };
+    penalized_newton_step(&per_subject, init_params, x, bounds, nn_reg, priors)
+}
+
+/// [`bhhh_newton_step`] of the penalized objective at `x` from the subjects' gradient rows.
+fn penalized_newton_step(
+    per_subject: &[Vec<f64>], init_params: &ModelParameters, x: &[f64], bounds: &PackedBounds,
+    nn_reg: &crate::estimation::nn_reg::NnRegularizer,
+    priors: &crate::estimation::priors::PriorSet,
+) -> Option<(f64, Vec<f64>)> {
     let n = x.len();
     let theta = unpack_params(x, init_params).theta;
     let mut penalty_grad = vec![0.0; n];
@@ -4959,7 +5062,7 @@ fn predicted_newton_step(
     priors.add_gradient(x, &mut penalty_grad);
     priors.add_hessian(&mut |i, j, v| penalty_hess[(i, j)] += v);
     bhhh_newton_step(
-        &per_subject,
+        per_subject,
         &penalty_grad,
         &penalty_hess,
         x,
@@ -6212,8 +6315,8 @@ pub(crate) fn unprofiled_leg_settles(
 /// leg may still be descending.
 pub(crate) const UNPROFILED_FIRST_LEG_GAIN: f64 = POLISH_MIN_GAIN;
 
-/// The BHHH-predicted gain ([`predicted_remaining_gain`]) at or below which a #2462 leg ends
-/// at its first point instead of running to its own stop. Such a leg spent five or more
+/// The BHHH-predicted gain at or below which a #2462 leg ends instead of running to its own
+/// stop, asked at every point it has a gradient at. At its first point such a leg spent five or more
 /// evaluations at `UNPROFILED_VERIFY_INNER_TOL` to gain nothing: on the six FOCE/FOCEI
 /// examples at the default `inner_tol` every leg gained at most 5.3e-9 and ran 5 to 14
 /// evaluations, 5% to 40% of the fit.
@@ -6223,8 +6326,11 @@ pub(crate) const UNPROFILED_FIRST_LEG_GAIN: f64 = POLISH_MIN_GAIN;
 /// starts on the 4 × 4 × 3 grid around (42, 8, 3.2), the legs gained a median 13× and at
 /// most 735× their prediction (1.6e-9 predicted, 1.2e-6 gained), and a threshold of 1e-7
 /// left fits up to 2.9e-6 above NONMEM. The threshold therefore sits below every A2
-/// prediction (the smallest 1.4e-10) and keeps a 735× miss under 7.4e-8. Measured at the
-/// legs' first points (macOS arm64):
+/// prediction (the smallest 1.4e-10) and keeps a 735× miss under 7.4e-8. That is a measured
+/// figure, not a bound: with no more subjects than free parameters the decrement is the number
+/// of subjects, however small the gradient, until the `1e-10·λ_max` cut-off drops the gradient's
+/// direction, and the stop is then in effect a relative gradient test. Measured at the legs'
+/// first points (macOS arm64):
 ///
 /// | leg | predicted | gained |
 /// |---|---|---|
@@ -6237,7 +6343,7 @@ pub(crate) const UNPROFILED_FIRST_LEG_GAIN: f64 = POLISH_MIN_GAIN;
 /// run theirs as before.
 pub(crate) const UNPROFILED_LEG_SETTLED_PREDICTION: f64 = 1e-10;
 
-/// Does a leg end at its first point ([`UNPROFILED_LEG_SETTLED_PREDICTION`])? Not without a
+/// Does a leg end at this point ([`UNPROFILED_LEG_SETTLED_PREDICTION`])? Not without a
 /// prediction: a model the decrement is not formed for runs its leg as before.
 pub(crate) fn leg_settles_on_prediction(predicted_gain: Option<f64>) -> bool {
     predicted_gain.is_some_and(|g| g <= UNPROFILED_LEG_SETTLED_PREDICTION)
@@ -7498,6 +7604,8 @@ fn optimize_nlopt_attempt_probed(
             want_dx: warm_predictor,
             ..Default::default()
         };
+        // A leg reads the gradient's rows at a point it does not adopt too.
+        let mut leg_only = crate::estimation::sens_outer_gradient::ModeResponses::default();
         let mut grad = grad;
         if let Some(g) = grad.as_deref_mut() {
             // A rejected or non-finite point has no useful population gradient: steepest
@@ -7539,8 +7647,11 @@ fn optimize_nlopt_attempt_probed(
                         Some(&schedule_cache),
                     )
                 } else {
-                    let adopt =
-                        adopt_warm_start(guarded, ofv, state.best_ofv).then_some(&mut eta_dx);
+                    let adopt = if adopt_warm_start(guarded, ofv, state.best_ofv) {
+                        Some(&mut eta_dx)
+                    } else {
+                        in_verify_leg.then_some(&mut leg_only)
+                    };
                     let n_grad_evals = &mut state.n_grad_evals;
                     run_in_leg_scope(leg, || {
                         population_gradient_with_agq_evaluation(
@@ -7653,6 +7764,10 @@ fn optimize_nlopt_attempt_probed(
             }
         }
 
+        // The rows of the gradient a leg's optimizer was just handed.
+        let leg_rows = in_verify_leg.then(|| eta_dx.scores.take().or(leg_only.scores)).flatten();
+        #[cfg(test)]
+        let leg_rows = leg_rows.filter(|_| !LEG_SETTLE_OFF.with(|o| o.get()));
         // Update state. The EBE cache is adopted only when this eval improved on the
         // best objective seen; otherwise the incumbent's EBEs stay in place — kept
         // by skipping the `cached_etas` write, restored from the snapshot for the
@@ -7790,8 +7905,8 @@ fn optimize_nlopt_attempt_probed(
         // at its own tolerance; the leg copies it into `best_seen` when it ends. Mixing the
         // two tolerances in one tracker would keep a loose objective that is lower only by
         // its noise, and the next leg would restart from it.
-        // Set when this is a leg's first point and the leg ends on its prediction; applied
-        // after the basin probe below, which a latch would otherwise skip.
+        // Set when the leg ends on its prediction at this point; applied after the basin probe
+        // below, which a latch would otherwise skip.
         let mut leg_settled: Option<f64> = None;
         if in_verify_leg {
             if guarded {
@@ -7802,14 +7917,28 @@ fn optimize_nlopt_attempt_probed(
                 #[cfg(test)]
                 LEG_FEASIBLE_EVALS.with(|c| c.set(c.get() + 1));
                 leg_best.borrow_mut().observe(state.n_evals, xs, ofv, ofv_clean);
+                // A leg ends at a point that is predicted to gain at most
+                // `UNPROFILED_LEG_SETTLED_PREDICTION`: latched below, the optimizer is answered
+                // with the leg's best point and a zero gradient and stops within a couple of free
+                // evaluations. The prediction is from the gradient the optimizer follows, at the
+                // fit's own ODE tolerance: where that is zero the optimizer has arrived. The
+                // objective cannot say so, because the solver picks its steps from the
+                // parameters and the gradient holds them fixed, so the two disagree by the
+                // solver's error, far above the 1e-12 stop. A Michaelis–Menten fit spent 669
+                // evaluations there to gain 9e-7.
+                leg_settled = leg_rows
+                    .and_then(|r| {
+                        penalized_newton_step(&r, init_params, &x, &bounds, &nn_reg, &priors)
+                    })
+                    .map(|(gain, _)| gain)
+                    .filter(|&gain| leg_settles_on_prediction(Some(gain)));
                 if leg_first.get().is_none() {
                     leg_first.set(Some(ofv));
-                    // A leg whose first point is predicted to gain at most
-                    // `UNPROFILED_LEG_SETTLED_PREDICTION` ends here: latched below, the
-                    // optimizer is answered with this point and a zero gradient and
-                    // stops within a couple of free evaluations, and the leg settles
-                    // on its zero gain as it would have after its own stop.
-                    let predicted = best_solve_cl.lock().unwrap().as_ref().and_then(|inc| {
+                    // Its first point is asked at the incumbent's modes too, for a leg whose
+                    // gradient has no rows: a mixture's.
+                    let incumbent = best_solve_cl.lock().unwrap();
+                    let predicted = incumbent.as_ref().filter(|_| leg_settled.is_none());
+                    let predicted = predicted.and_then(|inc| {
                         (inc.xs.as_slice() == xs).then(|| {
                             let x_inc: Vec<f64> =
                                 inc.xs.iter().zip(&scale).map(|(v, s)| v * s).collect();
@@ -8051,7 +8180,7 @@ fn optimize_nlopt_attempt_probed(
             state.stagnation_stopped = true;
             if verbose {
                 eprintln!(
-                    "Eval {:>4}: verification leg ends at its first point — a Newton step \
+                    "Eval {:>4}: verification leg ends here — a Newton step \
                      from it is predicted to gain {gain:.2e} (BHHH Newton decrement, max \
                      {UNPROFILED_LEG_SETTLED_PREDICTION:e}).",
                     state.n_evals,
@@ -8870,7 +8999,7 @@ fn optimize_nlopt_attempt_probed(
     // cancelled run returns `1e20` from the top of the objective *before* the feasible
     // counter advances, so its trace is infeasible by construction and says nothing about
     // the model (see [`RunFeasibility::no_feasible`]).
-    let feasibility = {
+    let mut feasibility = {
         let feasible_evals = plateau_tracker.lock().unwrap().2;
         let ebe_now = ebe_accum.lock().unwrap();
         RunFeasibility {
@@ -8881,6 +9010,7 @@ fn optimize_nlopt_attempt_probed(
             n_subj,
             max_unconverged_frac: options.max_unconverged_frac,
             inner_maxiter: options.inner_maxiter,
+            solver: None,
             cancelled: crate::cancel::is_cancelled(&options.cancel),
         }
     };
@@ -9342,6 +9472,9 @@ fn optimize_nlopt_attempt_probed(
     // rather than `Success` was restarted anyway). Placed *before* the covariance step and
     // the generic "did not converge" line, so the specific reason reaches the user
     // alongside both (the same ordering #1303 uses).
+    if feasibility.no_feasible() && feasibility.n_guard_rejected > 0 {
+        feasibility.solver = solver_error(model, population, &final_params, options);
+    }
     if let Some(w) = no_feasible_eval_warning(&mut converged, &feasibility) {
         warnings.push(w);
     }
@@ -12222,14 +12355,15 @@ pub(crate) fn population_gradient_sens_mixed(
 /// With `want_eta_dx` it also returns each subject's mode response `dη̂ᵢ/dx` from its
 /// gradient's own recording
 /// (`adjoint::subject_adjoint_gradient_with_eta_dx_at`): the EBE warm-start predictor's
-/// Jacobians, without columns for a subject the response does not reach. The third element holds, per
-/// subject, the `η̂` a polished pass took its gradient at ([`adopt_polished_modes`]).
+/// Jacobians, without columns for a subject the response does not reach. The third element
+/// holds, per subject, the `η̂` a polished pass took its gradient at ([`adopt_polished_modes`]),
+/// the fourth its row of the gradient.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn population_gradient_sens_mixed_dx(
     x: &[f64], init_params: &ModelParameters, model: &CompiledModel, population: &Population,
     ehs: &[DVector<f64>], hms: &[DMatrix<f64>], bounds: &PackedBounds, options: &FitOptions,
     trial: OuterTrial<'_>, declines: &OuterFdDeclineLog, want_eta_dx: bool,
-) -> (Vec<f64>, Option<Vec<Vec<DVector<f64>>>>, Vec<Option<Vec<f64>>>) {
+) -> (Vec<f64>, Option<Vec<Vec<DVector<f64>>>>, Vec<Option<Vec<f64>>>, Vec<Vec<f64>>) {
     let np = x.len();
     let n_obs_total = population_n_obs(population);
     // One unpack for the population: every subject is at the same packed point.
@@ -12313,9 +12447,10 @@ pub(crate) fn population_gradient_sens_mixed_dx(
     }
     // A subject the response does not reach (declined, no data, a singular inner Hessian)
     // has no columns: it is predicted not to move.
-    let (dxs, polished): (Vec<_>, Vec<_>) =
-        filled.into_iter().map(|(_, dx, p)| (dx.unwrap_or_default(), p)).unzip();
-    (grad, want_eta_dx.then_some(dxs), polished)
+    let (rows, rest): (Vec<_>, Vec<_>) =
+        filled.into_iter().map(|(g, dx, p)| (g, (dx.unwrap_or_default(), p))).unzip();
+    let (dxs, polished): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
+    (grad, want_eta_dx.then_some(dxs), polished, rows)
 }
 
 /// One IOV subject's exact analytic packed outer gradient at the stacked mode
@@ -12379,14 +12514,15 @@ pub(crate) fn population_gradient_sens_iov_mixed(
 }
 
 /// [`population_gradient_sens_iov_mixed`] and, as [`population_gradient_sens_mixed_dx`]
-/// returns them, each subject's joint mode response `d[η̂, κ̂]/dx` (with `want_eta_dx`) and the
-/// stacked `[η̂, κ̂]` a polished pass took its gradient at ([`adopt_polished_modes`]).
+/// returns them, each subject's joint mode response `d[η̂, κ̂]/dx` (with `want_eta_dx`), the
+/// stacked `[η̂, κ̂]` a polished pass took its gradient at ([`adopt_polished_modes`]), and its row
+/// of the gradient.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn population_gradient_sens_iov_polished(
     x: &[f64], init_params: &ModelParameters, model: &CompiledModel, population: &Population,
     ehs: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], bounds: &PackedBounds,
     options: &FitOptions, trial: OuterTrial<'_>, declines: &OuterFdDeclineLog, want_eta_dx: bool,
-) -> (Vec<f64>, Option<Vec<Vec<DVector<f64>>>>, Vec<Option<Vec<f64>>>) {
+) -> (Vec<f64>, Option<Vec<Vec<DVector<f64>>>>, Vec<Option<Vec<f64>>>, Vec<Vec<f64>>) {
     let np = x.len();
     let n_obs_total = population_n_obs(population);
     // One unpack for the population: every subject is at the same packed point.
@@ -12458,14 +12594,15 @@ pub(crate) fn population_gradient_sens_iov_polished(
             grad[k] = 0.0;
         }
     }
+    let (rows, rest): (Vec<_>, Vec<_>) =
+        filled.into_iter().map(|(g, dx, p)| (g, (dx.unwrap_or_default(), p))).unzip();
     #[cfg_attr(not(test), allow(unused_mut))]
-    let (mut dxs, polished): (Vec<_>, Vec<_>) =
-        filled.into_iter().map(|(_, dx, p)| (dx.unwrap_or_default(), p)).unzip();
+    let (mut dxs, polished): (Vec<_>, Vec<_>) = rest.into_iter().unzip();
     #[cfg(test)]
     if let Some(dx) = DECLINED_RESPONSE.with(|c| c.get()).and_then(|i| dxs.get_mut(i)) {
         dx.clear();
     }
-    (grad, want_eta_dx.then_some(dxs), polished)
+    (grad, want_eta_dx.then_some(dxs), polished, rows)
 }
 
 /// Compute `d(OFV)/d(x) = 2 · Σᵢ d(NLL_i)/d(x)` by summing per-subject
@@ -12686,7 +12823,7 @@ fn population_gradient_with_agq_evaluation(
             // for out-of-scope ones — always `Some`, mirroring the non-IOV mixed path. A
             // single out-of-scope subject no longer drops the whole population to FD (and
             // so the reported `gradient_method` stays accurate) (#466 review round 2).
-            let (g, dx, polished) = population_gradient_sens_iov_polished(
+            let (g, dx, polished, rows) = population_gradient_sens_iov_polished(
                 x,
                 init_params,
                 model,
@@ -12702,6 +12839,7 @@ fn population_gradient_with_agq_evaluation(
             if let Some(slot) = eta_dx {
                 slot.polished = polished;
                 slot.eta_dx = dx;
+                slot.scores = declines.declined_indices().is_empty().then_some(rows);
             }
             Some(g)
         } else {
@@ -12711,7 +12849,7 @@ fn population_gradient_with_agq_evaluation(
             // below still guards it. This is the fix for focei-slsqp-fixed-ebe-gradient-bias:
             // one out-of-scope subject no longer drops the whole population to the biased
             // θ-only fixed-EBE fallback (`ad_population_gradient`).
-            let (g, dx, polished) = population_gradient_sens_mixed_dx(
+            let (g, dx, polished, rows) = population_gradient_sens_mixed_dx(
                 x,
                 init_params,
                 model,
@@ -12727,6 +12865,7 @@ fn population_gradient_with_agq_evaluation(
             if let Some(slot) = eta_dx {
                 slot.polished = polished;
                 slot.eta_dx = dx;
+                slot.scores = declines.declined_indices().is_empty().then_some(rows);
             }
             Some(g)
         };
