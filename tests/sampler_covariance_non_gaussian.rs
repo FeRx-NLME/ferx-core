@@ -27,6 +27,9 @@
 //! Before the fix the FOCEI objective's curvature was inverted at the samplers' estimates,
 //! where it is indefinite: SE(λ) = 4.2–9.8 under `r` and 1.3e4–4.1e4 under `rsr`.
 //!
+//! SAEM takes its standard errors from Louis' identity at its own likelihood (here a Gauss-Hermite
+//! grid over the one random effect), IMP and IMPMAP from the quadrature objective.
+//!
 //! This is the broad full-fit check. It compares each sampler's covariance at its *own* estimate
 //! with the oracle at the *MLE*, so its bands carry estimator location as well as covariance
 //! error. The precise check is the same-point anchor,
@@ -84,7 +87,8 @@ fn sampler_standard_errors_on_a_tte_model_match_the_exact_marginal() {
             assert_eq!(r.covariance_method, Some(cm), "{label}: the published estimator");
             assert_eq!(
                 r.warnings.iter().filter(|w| w.starts_with("W_COV_QUADRATURE_OBJECTIVE")).count(),
-                1,
+                // SAEM's standard errors are of its own likelihood, so no other objective to name.
+                usize::from(method != EstimationMethod::Saem),
                 "{label}: {:?}",
                 r.warnings
             );

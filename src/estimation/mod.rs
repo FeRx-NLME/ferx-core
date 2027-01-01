@@ -62,6 +62,7 @@ pub(crate) mod saem_moves;
 pub(crate) mod saem_newton;
 pub(crate) mod saem_objective;
 mod saem_score_step;
+pub(crate) mod saem_se;
 pub(crate) mod saem_shift;
 pub(crate) use ferx_model::estimation::saem_settings;
 pub mod sens_outer_gradient {

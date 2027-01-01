@@ -61,11 +61,9 @@ fn every_method_that_assumes_a_smooth_likelihood_warns_of_a_jump() {
         assert_eq!(got.contains("the OFV"), method != Vi, "VI reports none: {got}");
         // The last stage that estimates is the one that counts.
         assert!(said(&m, &pop, &[Saem, method]).is_some_and(|w| w.contains("Use method = saem")));
-        let after = said(&m, &pop, &[method, Saem]).expect("SAEM's standard errors");
-        assert!(after.contains("The estimates of SAEM allow"), "{after}");
-        assert!(!after.contains("Use method = saem"), "{after}");
+        assert_eq!(said(&m, &pop, &[method, Saem]), None, "SAEM's own likelihood");
     }
-    for method in [Saem, Imp, Impmap] {
+    for method in [Imp, Impmap] {
         let got = said(&m, &pop, &[method]).expect("its standard errors");
         assert!(got.contains("its standard errors do not"), "{got}");
         let options =
@@ -73,6 +71,7 @@ fn every_method_that_assumes_a_smooth_likelihood_warns_of_a_jump() {
         assert!(check_smooth_likelihood(&m, &pop, &options).is_none(), "no standard errors");
     }
     assert_eq!(said(&m, &pop, &[Bayes]), None);
+    assert_eq!(said(&m, &pop, &[Saem]), None);
 }
 
 /// A trailing evaluation gives the OFV, not the estimates.

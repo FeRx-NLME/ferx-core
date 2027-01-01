@@ -25,6 +25,11 @@ pub struct JumpSources {
     /// a lag moves it in `[odes]` alone, where a restart only bends the state.
     traced_conditions: Vec<bool>,
     traced_times: Vec<TracedTime>,
+    /// Per theta, whether it can move a condition or a time of a dose.
+    thetas: Vec<bool>,
+    /// Per theta, whether it can move a bend that a random effect reaches, in a parameter's own
+    /// expression.
+    bent: Vec<bool>,
 }
 
 /// A parameter that sets when a dose into `cmt` (1-based) starts or ends.
@@ -128,6 +133,25 @@ fn keeps_its_sign(statement: &[Token], model: &CompiledModel) -> bool {
         })
 }
 
+/// Where a parameter's slope can jump: the functions that only bend.
+const BENDS: &[&str] = &["min", "max", "abs"];
+
+/// Per `min`, `max` or `abs` of the statement, the names read in it.
+fn bend_groups(statement: &[Token]) -> impl Iterator<Item = HashSet<String>> + '_ {
+    statement.iter().enumerate().filter_map(|(i, t)| {
+        let bends = matches!(t, Token::Ident(n) if BENDS.iter().any(|b| n.eq_ignore_ascii_case(b)));
+        if !bends || statement.get(i + 1) != Some(&Token::LParen) {
+            return None;
+        }
+        let mut depth = 0;
+        let end = statement[i + 1..].iter().position(|t| {
+            depth += i32::from(*t == Token::LParen) - i32::from(*t == Token::RParen);
+            depth == 0
+        })?;
+        Some(read_names(&statement[i + 1..=i + 1 + end]).collect())
+    })
+}
+
 /// The model's sources of jumps, from the blocks it was compiled from; `None` says "all".
 pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Option<JumpSources> {
     // Per assigned name, what its lines read; and what the steps read.
@@ -137,6 +161,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
     // read; and the names a prediction or the likelihood reads.
     let mut compared: Vec<(HashSet<String>, HashSet<String>)> = Vec::new();
     let mut used: Vec<String> = Vec::new();
+    let mut bends: Vec<HashSet<String>> = Vec::new();
     let mut clock = false;
     for (ty, _, lines) in every_block_body(extracted) {
         // `[adaptive_dosing]` decides what a simulation gives; no likelihood reads it.
@@ -166,6 +191,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             if ty == "individual_parameters" {
                 let at = statement.iter().position(|t| *t == Token::Eq).unwrap_or(0);
                 assigned.extend(read_names(&statement[..at]));
+                bends.extend(bend_groups(statement));
             } else {
                 used.extend(read_names(statement));
             }
@@ -251,6 +277,31 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             traced_times.extend(named.map(|(_, p)| time(p, attr, f.cmt + 1, true)));
         }
     }
+    // The thetas that a set of names is followed to; all of them once one is not known.
+    let thetas_of = |mut todo: Vec<String>| {
+        let names = upper(&model.theta_names);
+        let mut out = vec![false; names.len()];
+        let mut seen = HashSet::new();
+        while let Some(name) = todo.pop() {
+            if let Some(k) = names.iter().position(|t| *t == name) {
+                out[k] = true;
+            } else if let Some(read) = reads.get(&name).filter(|_| !states.contains(&name)) {
+                todo.extend(read.iter().filter(|r| seen.insert((*r).clone())).cloned());
+            } else if !data.contains(&name) && !effects.contains(&name) {
+                out.fill(true);
+                break;
+            }
+        }
+        out
+    };
+    let times = traced_times.iter().map(|t| t.name.to_ascii_uppercase());
+    let thetas = thetas_of(switches.iter().cloned().chain(times).collect());
+    // A bend that no random effect reaches is at one place in the parameters, not in a posterior.
+    let reached = |g: &HashSet<String>| {
+        let (on, whole) = traced(g);
+        !whole || on.contains(&true)
+    };
+    let bent = thetas_of(bends.into_iter().filter(reached).flatten().collect());
     // A dose reads its lag, bioavailability, duration and rate by their names.
     used.extend(
         (model.indiv_param_names.iter().enumerate())
@@ -281,6 +332,8 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
                 all
             }),
         traced_times,
+        thetas,
+        bent,
     })
 }
 
@@ -306,6 +359,21 @@ impl CompiledModel {
         };
         let kappas = (0..occasions).flat_map(|_| n_eta..n_eta + n_kappa);
         (0..n_eta).chain(kappas).map(flag).collect()
+    }
+
+    /// Per theta, whether it can move a condition or a time of a dose, where a likelihood can
+    /// jump or bend. Where that cannot be told, every theta.
+    pub fn jump_thetas(&self) -> Vec<bool> {
+        let sources = self.jump_sources.as_ref();
+        sources.map_or_else(|| vec![true; self.theta_names.len()], |s| s.thetas.clone())
+    }
+
+    /// Per theta, whether it can move a `min`, `max` or `abs` in a parameter's own expression
+    /// that a random effect reaches, where the likelihood has no second derivative. Where that
+    /// cannot be told, every theta. A bend in `[odes]` or in an output equation is not followed.
+    pub fn bend_thetas(&self) -> Vec<bool> {
+        let sources = self.jump_sources.as_ref();
+        sources.map_or_else(|| vec![true; self.theta_names.len()], |s| s.bent.clone())
     }
 
     /// Where the likelihood of `subjects` is known not to be smooth in a random effect: a jump
@@ -374,5 +442,30 @@ impl CompiledModel {
                     _ => false,
                 },
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parser::model_parser::parse_model_string;
+
+    fn bent(individual: &str) -> Vec<bool> {
+        let source = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(40.0, 1.0, 500.0)\n  \
+             theta TVMIN(4.0, 0.1, 50.0)\n  omega ETA_CL ~ 0.25\n  sigma ADD ~ 0.1 (sd)\n\
+             [individual_parameters]\n{individual}\n[structural_model]\n  \
+             pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  DV ~ additive(ADD)\n"
+        );
+        parse_model_string(&source).expect("parse").bend_thetas()
+    }
+
+    /// The thetas of a bend that an effect reaches, and no others. Fails if `min` is not
+    /// collected, or if a bend without an effect counts.
+    #[test]
+    fn bend_thetas_are_those_of_a_bend_an_effect_reaches() {
+        let reached = bent("  CL = max(TVCL * exp(ETA_CL), TVMIN)\n  V = TVV");
+        assert_eq!(reached, [true, false, true]);
+        let no_effect = bent("  CL = TVCL * exp(ETA_CL)\n  V = max(TVV, TVMIN)");
+        assert_eq!(no_effect, [false, false, false]);
     }
 }

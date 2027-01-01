@@ -400,6 +400,7 @@ impl CovPlan<'_> {
     fn family(&self) -> Option<Family> {
         let ruv = self.ctx.model.residual_error_eta.is_some();
         let fam = match self.objective {
+            Objective::Joint => return None,
             Objective::Focei if ruv => Family::FoceiR,
             Objective::Focei => Family::Focei,
             Objective::Foce => Family::Foce,

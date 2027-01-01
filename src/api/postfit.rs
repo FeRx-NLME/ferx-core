@@ -1725,7 +1725,9 @@ pub(crate) fn theta_boundary_side(est: f64, lower: f64, upper: f64) -> Option<(&
 
 /// Free (non-fixed) theta estimates pinned to an optimizer bound, as
 /// `(name, estimate, effective_bound, side)` per hit.
-fn boundary_estimates(params: &ModelParameters) -> Vec<(String, f64, f64, &'static str)> {
+pub(crate) fn boundary_estimates(
+    params: &ModelParameters,
+) -> Vec<(String, f64, f64, &'static str)> {
     use crate::estimation::parameterization::theta_guard_is_internal;
     let mut hits = Vec::new();
     for i in 0..params.theta.len() {

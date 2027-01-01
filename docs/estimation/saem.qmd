@@ -1667,7 +1667,7 @@ After the SAEM iterations complete:
    data prefer the importance-sampling −2LL over the Laplace OFV when judging
    whether the additive term is real.
 3. **Reported OFV**: Report NONMEM's SAEM objective (`SAEMOBJ`, `saem_ofv = saem`, the default; not a likelihood) at the final estimates as `ofv`. The importance-sampled `−2 log L` (NONMEM `$EST METHOD=IMP EONLY=1`, `saem_ofv = imp`) is the explicit follow-up. There is no AIC or BIC for it (`aic` / `bic` are `None` / `null`, as NONMEM reports none); the FOCE/Laplace objective at the same estimates is kept as a separately labelled diagnostic (see [The reported OFV](#saem-reported-ofv))
-4. **Covariance Step**: Optionally compute standard errors via the covariance step's Hessian (same method as FOCE: the exact R matrix in scope, the finite-difference stencil outside it) — on the FOCEI objective for an all-Gaussian model, and on the quadrature marginal when the model has a non-Gaussian endpoint (see [below](#saem-covariance-non-gaussian))
+4. **Covariance Step**: Optionally compute standard errors via the covariance step's Hessian from SAEM's own likelihood (see [below](#saem-standard-errors))
 5. **Diagnostics**: Compute PRED, IPRED, CWRES, IWRES for each subject
 
 ### The reported OFV {#saem-reported-ofv}
@@ -1882,7 +1882,8 @@ reported values on a default fit.
 
 ### Covariance step on a non-Gaussian model {#saem-covariance-non-gaussian}
 
-SAEM, IMP and IMPMAP estimate the *exact* marginal likelihood. The covariance step
+IMP and IMPMAP estimate the *exact* marginal likelihood (so does SAEM, whose standard errors
+are [computed differently](#saem-standard-errors)). Their covariance step
 differentiates a deterministic objective at their estimate, and by default that objective is
 FOCEI's, a Laplace approximation. On an all-Gaussian model the two minima are close, which is
 what the NONMEM anchors of these methods pin. With a TTE, `[binary_model]` or CTMM endpoint
@@ -1891,7 +1892,7 @@ the FOCEI minimum at ω² = 0.29, so at the samplers' estimates the FOCEI R matr
 indefinite, and the eigenvalue floor turned it into standard errors of 4–10 under
 `covariance_method = r` and 1e4–4e4 under `rsr` (#1781).
 
-For `saem`, `imp` and `impmap` on such a model, R and S are now taken on the **7-node
+For `imp` and `impmap` on such a model, R and S are now taken on the **7-node
 adaptive Gauss–Hermite marginal** — the objective of `method = laplace, n_agq = 7`, which is
 the exact marginal to quadrature accuracy — and the fit carries a `W_COV_QUADRATURE_OBJECTIVE`
 note saying so. Seven nodes per random effect: on the example above the ω² standard error
@@ -1901,9 +1902,8 @@ with inter-occasion variability, or more than three random effects keeps the FOC
 and carries `W_COV_QUADRATURE_DECLINED`, whose remedy is to polish the estimate with a FOCEI
 stage.
 
-| `tte_exponential`, SE(λ) | `r` before | `r` after | `rsr` before | `rsr` after | `s` before | `s` after |
+| `tte_exponential`, SE(λ), `imp` / `impmap` | `r` before | `r` after | `rsr` before | `rsr` after | `s` before | `s` after |
 |---|---|---|---|---|---|---|
-| SAEM (λ = 0.03876) | 4.24 | 0.00859 | 1.3e4 | 0.00863 | 0.00854 | 0.00856 |
 | IMP (λ = 0.03385) | 8.82 | 0.00818 | 3.6e4 | 0.00821 | 0.00830 | 0.00817 |
 | IMPMAP (λ = 0.03359) | 9.76 | 0.00819 | 4.1e4 | 0.00823 | 0.00829 | 0.00815 |
 | exact marginal, at its minimum | | 0.00818 | | 0.00823 | | 0.00813 |
@@ -1914,19 +1914,20 @@ The exact-marginal row is computed outside ferx (brute-force quadrature over η)
 because its per-subject scores are now the quadrature marginal's rather than FOCEI's. Taken at
 each sampler's *own* estimate instead, the same oracle agrees with every routed `r`, `s` and
 `rsr` SE to about 2e-3 relative — the default `fd_hessian_step` sets that, not the node
-count. SAEM's
-row is the furthest off because its estimate is: its exact −2 log L is 166.879 against 166.527
-at the minimum, where IMP and IMPMAP are within 0.001.
+count.
+
+SAEM's [own standard errors](#saem-standard-errors) on the same data (λ = 0.03169) are 0.00832
+(`r`), 0.00813 (`s`) and 0.00852 (`rsr`), within 4% of the exact values at the minimum.
 
 Separately, wherever R needs an eigenvalue floor (it is indefinite, or has an eigenvalue
 under `max(1e-10·λ_max, 1e-12)`) at an estimate its objective was never
-minimised at — a SAEM, IMP, IMPMAP or VI estimate — `r` and `rsr` no longer invert the
+minimised at — an IMP, IMPMAP or VI estimate — `r` and `rsr` no longer invert the
 floored matrix (`rsr` squared the floor): the step returns `S⁻¹` instead and says so in
 `W_COV_NON_STATIONARY_ESTIMATE`, or fails with that code when S is singular too. On
 `examples/ctmm_pd_2state.ferx`, whose clearance and volume are not separately identified,
 that is what happens after SAEM: no method gives that model usable standard errors, and the
 step now says why instead of reporting SEs of 1e2–5e7.
-The same fallback applies to an all-Gaussian SAEM, IMP or VI fit whose R needs the floor.
+The same fallback applies to an all-Gaussian IMP or VI fit whose R needs the floor.
 There it is tested for which matrix it returns and how it is labelled, not yet against an
 external reference.
 
@@ -1973,51 +1974,135 @@ of 0.25, and `seed = 12345` on the block model 29 OFV above with 0.41.
 
 ### Standard errors at a SAEM estimate {#saem-standard-errors}
 
-The covariance step reads R and S off the FOCEI objective (or the quadrature marginal above)
-at SAEM's estimate. SAEM approximates its minimum stochastically, so on a weakly identified
-model the estimate can stop away from it even when both objectives share their minimum. On
-the 6-study `tests/data/mbma_placebo` model, η enters linearly with a fixed residual, so FOCEI
-*is* the exact likelihood (minimum −2 log L 97.07). Five SAEM runs (three seeds at the
-default length, two at 500 + 2000 iterations) stopped 1–11 units above that, all reporting
-`converged` ([#2536](https://github.com/FeRx-NLME/ferx-core/issues/2536); macOS arm64; on Linux
-the same runs stop 1.3–11.6 units above, seed 2 at 98.35 with a decrement of 1.46, which warns
-too). The cause was
-that model's one-line `BASE = TVE0 + PLACEBO + ETA_E0 + KAPPA_ARM`, which before
-[#2544](https://github.com/FeRx-NLME/ferx-core/issues/2544) left TVE0 un-mu-referenced.
-With TVE0 mu-referenced, SAEM on seeds 12345, 2, 3, 7, 11 lands at 97.33–98.39 for
-`E0 = TVE0 + ETA_E0` on a line of its own and, since #2544, at 97.21–98.88 for the
-one-line spelling (macOS arm64; per seed the two differ, since the sums associate
-differently, but the spread is the same —
-[Additive mu-references](#saem-mstep-additive)). The rows below are the one-line model
-before #2544, the shape a line whose theta is also read elsewhere still has:
+After SAEM the covariance step takes the observed information of SAEM's own likelihood at the
+estimate, not the curvature of the FOCEI, Laplace or quadrature objective. Louis' formula
+([Louis 1982](https://doi.org/10.1111/j.2517-6161.1982.tb01203.x)) writes it as expectations
+over each subject's random effects given the data:
 
-| fit | −2 log L | TVE0 | ω² | covariance step |
-|---|---|---|---|---|
-| FOCEI | 97.07 | 48.58 ± 0.95 | 4.81 ± 2.99 | computed |
-| SAEM, default seed | 107.92 | 43.85 | 30.3 | fails, `W_COV_NON_STATIONARY_ESTIMATE` |
-| SAEM, `seed = 2` | 102.10 | 46.65 ± 2.82 | 10.7 ± 14.8 | computed, `W_COV_NON_STATIONARY_ESTIMATE` (decrement 14.9) |
+$$I = E[-\partial^2 \log p(y, z)] - \mathrm{Cov}\big(\partial \log p(y, z)\big)$$
 
-Whether R is positive definite at such a point decides only which form of
-`W_COV_NON_STATIONARY_ESTIMATE` the step gives, not whether the estimate is stationary: the
-two SAEM rows are equally far from it. The default seed fails; at `seed = 2` the SEs are
-reported, with the gradient form of the warning ([above](#saem-stationarity); before
-[#2541](https://github.com/FeRx-NLME/ferx-core/issues/2541) they came with none). They are 3×
-(TVE0) and 5× (ω²) the FOCEI ones; do not report them as SEs of the fit. What
-works:
+Monolix and nlmixr2's SAEM use the same identity. ferx evaluates it so that only first
+derivatives of the predictions are needed wherever possible:
 
-- **`method = [saem, focei]`.** The FOCEI stage finishes at the FOCEI minimum and takes R
-  there. Its estimates and SEs are FOCEI's (on the model above, equal to a plain FOCEI fit to
-  six figures), not the SAEM estimate's. For an all-Gaussian model this is the fit to report
-  SEs from.
-- **`sir = true`** samples a proposal built from R with its eigenvalues made positive,
-  weighted by the FOCEI objective (FOCE without interaction), whose minimum need not be the
-  SAEM estimate. On the model above it ran with an effective sample size of 21 of
-  1000, and its TVE0 interval [45.1, 51.2] excludes the SAEM estimate, because the weights pull
-  towards the FOCEI minimum.
-- **`covariance_method = s`** needs more subjects than free parameters: S is a sum of one
-  rank-one term per subject. With 6 subjects and 24 free parameters it is singular at every
-  estimate, which the failure message states. `rsr` never inverts S but needs R positive
-  definite.
+- mu-referenced thetas and Ω are written in the prior alone and are in closed form;
+- the other quantities subtract a field times the score, $v \cdot \partial_z$, whose mean is
+  known from integration by parts. $v$ is built from the subject's mode, and removes most of the
+  Monte Carlo noise (the idea of the zero-variance control variates of
+  [Mira et al. 2013](https://doi.org/10.1007/s11222-012-9344-6); this particular field is
+  ferx's own);
+- a `[mixture]` model has the class as one more latent variable: the same expectations, per
+  class, weighted by the subject's posterior probability of the class;
+- every subject's effects are sampled at the estimates by two independent chains of the
+  [`ferx` kernel set](#saem-kernels) (population proposals, jumps between modes, HMC),
+  also after an `rw` or `nonmem` fit. It is the sampler of the fit and of
+  [`conddist`](#conddist-kernel).
+
+#### A posterior with more than one mode
+
+The jump proposes from a list of each subject's modes. Before sampling, the list is built as
+a `ferx` fit builds it: the mode from the subject's starting point, and then searches from
+draws of the effects' distribution, after 2, 4, 8, ... iterations up to the fit's number of
+iterations. Both chains start from that list, and a chain changes mode by a jump, weighed by
+the Metropolis ratio, so the share of draws in a mode is its share of the posterior.
+
+Not seen: a mode no search finds, typically one far out in the effects' distribution or one
+that holds about a percent of the posterior. On 25 fits of five flip-flop models, against
+exact integration, 20 of the 24 whose exact information is positive definite had every
+standard error within 10 % and the other four were 14 to 26 % off, from such modes or from too
+few draws. In the remaining fit ferx said that the information is not positive definite.
+
+#### How accurate, and when it stops
+
+A standard error from $N$ subjects has itself a sampling error, relative to its value, of about
+$1/\sqrt{2N}$, and that of a variance, which grows with the variance, of about $\sqrt{2/N}$.
+The computation adds its own error until its square is at most a tenth of the sampling error's
+square: the total is then 5 % wider.
+
+- **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
+  autocorrelation in a chain. Each chain starts with as many draws as its burn-in
+  (`saem_conddist_burnin`). It then takes as many as the measured error asks for, the error
+  falling as one over their number, at most twice as many before the next look, and at most
+  4000 draws per subject.
+- **Control variates.** For any polynomial $m$ of the effects,
+  $\Delta m - \nabla m \cdot \nabla U$ has mean zero over the subject's posterior
+  ($U = -\log p(y, z)$). Each quantity is regressed on these, with the coefficients taken from
+  the other chain, which leaves no bias
+  ([Mira et al. 2013](https://doi.org/10.1007/s11222-012-9344-6)). The degree, none included,
+  is the one of least generalised cross-validation score, up to 4 and up to 128 polynomials.
+  Effects along which the likelihood jumps get none. This is what makes a few hundred draws
+  enough where the information is a small difference of large terms.
+- **A likelihood that does not curve down.** Where $I$ is negative along some direction by
+  more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
+  drawing stops there.
+- **Report.** A warning lists the numerical error of every standard error. Read it as "at
+  least": it is estimated from the difference of the two chains, so what both miss alike, such
+  as a mode neither has visited, is not in it. A typical value whose closed form does not
+  verify is named in a warning too.
+
+At 4000 draws the standard errors are still reported, with a note, if the numerical error of
+each is below its sampling error; above it none are, which happens on models whose likelihood
+has very flat directions. 4000 is a bound on cost only.
+
+Where a score reads the bend of a `min`, `max` or `abs` in a parameter's own expression, as in
+`CL = max(TVCL * exp(ETA_CL), TVMIN)`, the likelihood has no second derivative there and no
+draws can average it. The standard errors are then those of `covariance_method = s`, from the
+scores alone, and a warning names the thetas. On three such models they agreed with the exact
+cross-product within 5 %. Bends written in `[odes]` or in a readout are not looked for.
+
+#### Against exact integration
+
+Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
+Carlo error. Against exact integration on the event, mixture and one- to five-effect example
+models most standard errors are within 5 %. The reported numerical error is itself an estimate
+from two chains and can be too small: the variance of the exponential event-time example came
+out 12 % low with 7 % reported, that of the absorption rate in the inter-occasion warfarin
+example 23 % high at one seed with 13 % reported.
+
+The [stationarity test](#saem-stationarity) is made with the gradient and information of this
+likelihood.
+
+`covariance_method = r` (default) inverts $I$, `s` the cross-product of the subjects' scores,
+`rsr` is the sandwich. If $I$ is not positive definite the standard errors of `s` are reported,
+with a warning; with fewer subjects than parameters `s` is singular and there are none.
+`analytic_cov_hessian` has no effect after SAEM.
+
+The estimates do not depend on the covariance step. Standard errors of existing SAEM fits
+change, by little on a well-determined Gaussian model. Where they differ more, the old ones
+came from an approximation: on `examples/iiv_on_ruv` the FOCEI standard error of the
+variance of the residual-error random effect is a third of the exact one, and on
+`examples/tte_gompertz` the 7-node quadrature previously used was off by up to 15 %.
+
+In 200 simulated warfarin-like data sets of 32 subjects the 95 % intervals held the true
+value in 91.5–95 % of sets for the typical values and 85–88 % for the variances, the same as
+FOCEI's. The lower coverage of the variances is that of a symmetric interval on this number
+of subjects.
+
+A lag time, or a condition on a random effect, can make the likelihood jump. The field $v$ is
+zero along such an effect; on a bolus with a lag
+time the standard errors agree with the exact ones to 2.5 %. A theta that moves a lag time or a
+switch needs a mu-referenced random effect (`ALAG = TVLAG * exp(ETA_LAG)`); without one no
+standard errors are reported.
+
+With [nested levels](../model-file/iov.qmd#nested-levels) the effects are one per group of
+each level, as in the fit; on a model linear in them the standard errors agree with the exact
+ones within their Monte Carlo error.
+
+Where there are no exact derivatives (`gradient = fd`, or a model outside their scope) central
+differences of the likelihood take their place. Under every method, densities with a kink or an
+edge that are not fitted on
+[normal scores](../model-file/random-effect-distributions.qmd) give no standard errors. A following
+estimation stage, as in `method = [saem, focei]`, reports that stage's estimates and standard
+errors.
+
+Standard errors describe the curvature at the estimate; they do not say whether SAEM reached
+the maximum of the likelihood.
+
+**`sir = true`** samples with these standard errors, but weighs its samples by the FOCEI (or
+FOCE) objective, not by SAEM's likelihood, and warns so: read its intervals as that
+objective's.
+
+A `block_sigma` correlation is held at its declared value by SAEM, so it has no standard error
+and SIR does not sample it.
 
 ## Conditional Distribution (conditional mode vs. distribution)
 
