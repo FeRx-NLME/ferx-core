@@ -1870,17 +1870,34 @@ derivatives of the predictions are needed wherever possible:
 - a `[mixture]` model has the class as one more latent variable: the same expectations, per
   class, weighted by the subject's posterior probability of the class;
 - a subject with at most two random effects is integrated by Gauss-Hermite quadrature around
-  its mode, without any noise. Larger subjects are sampled with the `hmc` kernel, from 250
-  draws each, doubling up to 4000, until the Monte Carlo error of the largest standard error is
-  below $1/\sqrt{2N}$, $N$ subjects (ferx's own rule).
+  its mode. Larger subjects, and any whose likelihood can jump, are sampled by two independent
+  chains of the `hmc` kernel.
+
+##### How accurate, and when it stops
+
+A standard error from $N$ subjects has itself a sampling variance of about $1/2N$, relative to
+its square. The computation adds its own error until that is at most a tenth of it,
+$\tau \le \sqrt{1/(20N)}$: the total is then 5 % wider, and a 95 % interval covers $0.022/N$
+less often.
+
+- **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
+  autocorrelation in a chain. Each chain starts with as many draws as its burn-in
+  (`saem_conddist_burnin`) and doubles, up to 4000 draws per subject.
+- **Quadrature.** 3, 5, 9, 17, … nodes per effect, until the rule before the last changes the
+  standard errors by less than the target.
+- **Report.** With draws, a warning lists the Monte Carlo error of every standard error. A
+  typical value whose closed form does not verify is named in a warning too.
+
+If the target is not reached, no standard errors are reported: this happens on models whose
+likelihood has very flat directions. 4000 is a bound on cost only.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
 likelihood.
 
 `covariance_method = r` (default) inverts $I$, `s` the cross-product of the subjects' scores,
-`rsr` is the sandwich. If $I$ is not positive definite the standard errors of `s` are
-reported, with a warning. If the draws do not reach the target, no standard errors are
-reported: this happens on models whose likelihood has very flat directions.
+`rsr` is the sandwich. If $I$ is not positive definite the standard errors of `s` are reported,
+with a warning; with fewer subjects than parameters `s` is singular and there are none.
+`analytic_cov_hessian` has no effect after SAEM.
 
 The estimates do not depend on the covariance step. Standard errors of existing SAEM fits
 change, by little on a well-determined Gaussian model. Where they differ more, the old ones
@@ -1912,13 +1929,9 @@ errors.
 Standard errors describe the curvature at the estimate; they do not say whether SAEM reached
 the maximum of the likelihood.
 
-**`sir = true`** weighs its parameter samples by SAEM's likelihood too. Each subject's random
-effects are drawn once at the estimates (50 of them, or quadrature nodes with at most two
-effects) and reweighted at each sample, after moving them with the parameters so that they stay
-where the posterior is. On warfarin the error of the OFV change is about 0.02 one standard error
-from the estimates. A run takes 1.1 s there, against 0.4 s with FOCEI's objective, and twice as
-long on an 80-subject mixture. Where SAEM's likelihood is not served, a warning says that the
-FOCEI objective was used, and why.
+**`sir = true`** samples with these standard errors, but weighs its samples by the FOCEI (or
+FOCE) objective, not by SAEM's likelihood, and warns so: read its intervals as that
+objective's.
 
 A `block_sigma` correlation is held at its declared value by SAEM, so it has no standard error
 and SIR does not sample it.

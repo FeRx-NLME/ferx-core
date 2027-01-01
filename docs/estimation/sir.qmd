@@ -21,8 +21,8 @@ SIR uses the maximum likelihood estimates and their covariance matrix as a propo
 2. **Importance weighting**: For each sample, compute the objective function value (OFV) and calculate an importance weight based on the ratio of the true likelihood to the proposal density
 3. **Resample**: Draw m vectors (with replacement) proportional to the importance weights
 
-After `method = saem` the likelihood is SAEM's own, not the FOCEI objective
-([SAEM](saem.qmd)).
+After `method = saem` the proposal comes from SAEM's standard errors, but the weights still
+use the FOCEI (or FOCE) objective, with a warning ([SAEM](saem.qmd)).
 
 The resampled vectors approximate the true parameter uncertainty distribution. Confidence intervals are derived from their empirical percentiles; [How the intervals are computed](#how-the-intervals-are-computed) gives the exact rule.
 
