@@ -1888,7 +1888,8 @@ less often.
 - **Report.** With draws, a warning lists the Monte Carlo error of every standard error. A
   typical value whose closed form does not verify is named in a warning too.
 
-If the target is not reached, no standard errors are reported: this happens on models whose
+At 4000 draws the standard errors are still reported, with a note, if their numerical error
+is below their sampling error $1/\sqrt{2N}$; above it none are, which happens on models whose
 likelihood has very flat directions. 4000 is a bound on cost only.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this

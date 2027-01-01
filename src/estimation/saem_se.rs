@@ -1263,9 +1263,9 @@ pub(crate) fn covariance_step(
     if !refused.is_empty() {
         let names: Vec<&str> = refused.iter().map(|&a| names[a].as_str()).collect();
         warnings.push(format!(
-            "SAEM standard errors: {} moves the typical value of a random effect, but the \
-             likelihood was not found to depend on it through that alone; it takes the path of \
-             a data parameter, which has more Monte Carlo error.",
+            "SAEM standard errors: {} moves the typical value of a random effect but has no \
+             closed form here; it takes the path of a data parameter, which is exact but has \
+             more Monte Carlo error where draws are used.",
             names.join(", ")
         ));
     }
@@ -1299,18 +1299,18 @@ pub(crate) fn covariance_step(
         true => format!("{} draws per subject", 2 * draws),
         false => format!("{nodes} quadrature nodes per effect"),
     };
-    let too_large = error.as_ref().and_then(|e| {
-        let worst = e.iter().copied().fold(0.0, f64::max);
-        (worst > target).then_some(worst)
-    });
-    if let Some(e) = too_large {
+    // Nothing is reported where the numerical error exceeds the sampling error itself.
+    let sampling_error = 1.0 / (2.0 * n_subjects as f64).sqrt();
+    let worst = error.as_ref().map(|e| e.iter().copied().fold(0.0, f64::max));
+    if let Some(e) = worst.filter(|&e| e > sampling_error) {
         return none(
             warnings,
             format!(
                 "SAEM standard errors: after {spent}, the most this pass takes, their \
-                 numerical error is still {:.0}% (target {:.1}%), so none are reported.",
+                 numerical error is still {:.0}%, above the {:.0}% by which they are uncertain \
+                 from the data, so none are reported.",
                 100.0 * e,
-                100.0 * target
+                100.0 * sampling_error
             ),
         );
     }
@@ -1341,11 +1341,15 @@ pub(crate) fn covariance_step(
     if let (Some(e), true, true) = (&error, cov.is_some(), sampled) {
         let list: Vec<String> =
             (names.iter().zip(e)).map(|(name, e)| format!("{name} {:.1}%", 100.0 * e)).collect();
+        let short = match worst.filter(|&e| e > target) {
+            Some(_) => format!(" The target of {:.1}% was not reached.", 100.0 * target),
+            None => String::new(),
+        };
         warnings.push(format!(
             "SAEM standard errors: their Monte Carlo error is {}; a standard error from \
-             {n_subjects} subjects is itself uncertain by about {:.0}%.",
+             {n_subjects} subjects is itself uncertain by about {:.0}%.{short}",
             list.join(", "),
-            100.0 / (2.0 * n_subjects as f64).sqrt()
+            100.0 * sampling_error
         ));
     }
     if cov.is_none() {
