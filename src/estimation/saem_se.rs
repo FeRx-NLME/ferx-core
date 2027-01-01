@@ -802,8 +802,8 @@ pub(crate) fn covariance_step(
         .map(|i| newton_decrement(&(score * 2.0), &(i * 0.5)));
     if let Some(d) = decrement.filter(|&d| decrement_is_non_stationary(d)) {
         warnings.push(format!(
-            "SAEM stopped short of its maximum likelihood estimate: a Newton step on its own \
-             likelihood is predicted to lower the OFV by {d:.2}. The standard errors are taken \
+            "W_COV_NON_STATIONARY_ESTIMATE: SAEM stopped short of the maximum of its likelihood: a Newton step \
+             on it is predicted to lower the OFV by {d:.2}. The standard errors are taken \
              at the reported estimates. Raise n_exploration / n_convergence."
         ));
     }
@@ -905,7 +905,7 @@ mod tests {
             let mut first: Option<DVector<f64>> = None;
             for &i in &nodes {
                 for &j in &nodes {
-                    let z = &mode + &root * DVector::from_column_slice(&[i, j]);
+                    let z = &mode + &local.root * DVector::from_column_slice(&[i, j]);
                     let eta = &z - &mu;
                     let gz = (&z - &y) * w + &precision * &eta;
                     let score = DVector::from_fn(6, |a, _| {
