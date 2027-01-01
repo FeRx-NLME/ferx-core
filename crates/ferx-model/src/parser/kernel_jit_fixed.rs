@@ -2,8 +2,8 @@
 //! time on the values, its derivatives by the implicit function theorem.
 //!
 //! A steady-state dose's state is the fixed point of the one-cycle map `P` (apply the dose,
-//! integrate one interval). How the value path finds it — the linear closed form, Anderson
-//! acceleration, or the pulse train to a tolerance — is a run-time search whose length depends
+//! integrate one interval). How the value path finds it — the linear closed form, Newton's
+//! method, or the pulse train to a tolerance — is a run-time search whose length depends
 //! on the values, so it cannot be unrolled into a recording. Its derivatives do not need the
 //! search: with `M = (I − J)⁻¹`, `J = ∂P/∂u` at `u*`, the step `Φ(u) = u + M(P(u) − u)` has
 //! `∂Φ/∂u = I − M(I − J) = 0` there, so starting from `u*` with no derivative the derivative

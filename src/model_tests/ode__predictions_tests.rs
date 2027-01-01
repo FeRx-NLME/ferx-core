@@ -7405,7 +7405,7 @@ fn ss_nonlinear_bolus_with_steady_state_uses_fallback() {
     let cycles = crate::dosing::last_ss_equilibration_cycles();
     assert!(
         (2..SS_EQUILIBRATION_CYCLES).contains(&cycles),
-        "a nonlinear disposition must fall back to the pulse train and converge inside the budget, \
+        "a nonlinear disposition must be solved for in several cycles, \
          ran {cycles} cycles"
     );
     let reference = bolus_ss_reference(&ode, &pk.values, &dose, 500);
@@ -7422,6 +7422,42 @@ fn ss_nonlinear_bolus_with_steady_state_uses_fallback() {
         !crate::dosing::last_ss_equilibration_warned(),
         "a converging nonlinear SS must not warn"
     );
+}
+
+/// Near saturation a steady state takes a thousand doses to build up, and the search finds it as it
+/// finds an early one: the trough in closed form, `K·ln(1 + D/u) + D = V·II`, for a bolus and, by a
+/// run of explicit doses, for an infusion.
+#[test]
+fn ss_near_saturation_is_the_closed_form() {
+    let ode = mm_disposition_spec();
+    let (dose, k, ii) = (100.0, 50.0, 12.0);
+    for v in [8.5_f64, 9.0, 10.0, 20.0, 40.0] {
+        let mut pk = PkParams::default();
+        pk.values[crate::types::PK_IDX_CL] = v;
+        pk.values[crate::types::PK_IDX_V] = k;
+        let record = DoseEvent::new(0.0, dose, 1, 0.0, true, ii);
+        let got = equilibrate_ss_state(&ode, &pk.values, &record, &ode.solver_opts, &[])[0];
+        let cycles = crate::dosing::last_ss_equilibration_cycles();
+        let want = dose / f64::exp_m1((v * ii - dose) / k);
+        println!("V {v}: {:.1e} after {cycles} cycles", got / want - 1.0);
+        assert!((got / want - 1.0).abs() < 1e-6, "V {v}: {got} against {want}");
+        assert!(cycles <= 40, "V {v}: {cycles} cycles");
+        assert!(!crate::dosing::last_ss_equilibration_warned());
+    }
+    let mut pk = PkParams::default();
+    pk.values[crate::types::PK_IDX_CL] = 10.0;
+    pk.values[crate::types::PK_IDX_V] = k;
+    let record = DoseEvent::new(0.0, dose, 1, 50.0, true, ii);
+    let got = equilibrate_ss_state(&ode, &pk.values, &record, &ode.solver_opts, &[])[0];
+    let mut want = 0.0;
+    for _ in 0..600 {
+        let pulse = make_subject(vec![DoseEvent::new(0.0, dose, 1, 50.0, false, 0.0)], vec![ii]);
+        let from =
+            OdeSpec { init_fn: Some(Box::new(move |_| vec![want])), ..mm_disposition_spec() };
+        want = ode_predictions(&from, &pk.values, &[], &[], &pulse)[0];
+    }
+    println!("infusion: {:.1e}", got / want - 1.0);
+    assert!((got / want - 1.0).abs() < 1e-4, "{got} against {want}");
 }
 
 /// #914 gap 2 (the newly-wired warning): a Michaelis–Menten **disposition** dosed *above capacity*
@@ -7511,7 +7547,7 @@ fn an_exact_ss_equilibration_clears_a_previous_runs_warning_flag() {
 
     // 3. The other entry point the flag can go stale through is the input-rate closed form,
     //    which `sens::ode_provider` calls directly rather than via `equilibrate_ss_pk_state`.
-    //    Reached here through the MM absorption spec at a rate the Anderson solve *can* settle.
+    //    Reached here through the MM absorption spec at a rate the search *can* settle.
     let _ = equilibrate_ss_state(&mm, &mm_pk.values, &over, &mm.solver_opts, &[]);
     assert!(crate::dosing::last_ss_equilibration_warned());
     let ir = mm_ss_absorption_spec();
@@ -7522,14 +7558,15 @@ fn an_exact_ss_equilibration_clears_a_previous_runs_warning_flag() {
     ir_pk.values[crate::types::PK_IDX_F] = 1.0;
     let in_cap = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 8.0);
     let prepared = prepare_input_rates(&ir, &ir_pk.values);
-    assert!(
-        equilibrate_ss_input_rate(&ir, &ir_pk.values, &in_cap, 1.0, &ir.solver_opts, &prepared)
-            .is_some(),
-        "this fixture must take the input-rate solve, not decline to the capped train"
+    let _ = equilibrate_ss_input_rate(&ir, &ir_pk.values, &in_cap, 1.0, &ir.solver_opts, &prepared);
+    assert_eq!(
+        crate::dosing::last_ss_equilibration_branch(),
+        crate::dosing::SsBranch::Newton,
+        "this fixture must be solved, not decline to the capped train"
     );
     assert!(
         !crate::dosing::last_ss_equilibration_warned(),
-        "the reset in `equilibrate_ss_input_rate_g` is missing: a converging input-rate solve \
+        "the reset in `periodic_state_g` is missing: a converging input-rate solve \
          reports the PREVIOUS capped run's warning as its own — the shape `sens::ode_provider` \
          hits, since it calls that helper directly"
     );
@@ -8440,12 +8477,12 @@ fn explicit_ss_run_in(
 
 /// #867 fix: a slowly-accumulating saturable (Michaelis–Menten) SS-absorption model whose plain
 /// pulse-train needs **more than the 50-cycle cap** to converge is nonetheless solved to the
-/// true periodic steady state by the Anderson-accelerated fixed point. The trough must (a) match
+/// true periodic steady state by Newton's method. The trough must (a) match
 /// a self-certified explicit run-in (the genuine SS), (b) be reached in fewer cycles than that
 /// run-in — and specifically inside the cap that would have left the plain iteration short — and
 /// (c) emit **no** non-convergence warning.
 #[test]
-fn ss_input_rate_heavy_accumulation_converges_via_anderson() {
+fn ss_input_rate_heavy_accumulation_is_solved_for() {
     // Proves convergence via the thread-local cycle counter (`last_ss_equilibration_cycles`),
     // not the process-global warning sink, so it needs no cross-test serialization.
     let ode = mm_ss_absorption_spec();
@@ -8472,28 +8509,26 @@ fn ss_input_rate_heavy_accumulation_converges_via_anderson() {
     );
 
     let prepared = prepare_input_rates(&ode, &pk.values);
-    let aa = equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared)
-        .expect("Anderson must converge for a disposition that admits a steady state");
-    // Anderson reached the fixed point in far fewer cycles than the plain run-in, and inside the
+    let aa = equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared);
+    // The search reached the fixed point in far fewer cycles than the plain run-in, and inside the
     // cap that left the plain iteration short.
     let aa_cycles = crate::dosing::last_ss_equilibration_cycles();
     assert!(
         (2..runin_cycles).contains(&aa_cycles),
-        "Anderson ({aa_cycles} cycles) must beat the plain run-in ({runin_cycles})"
+        "the search ({aa_cycles} cycles) must beat the plain run-in ({runin_cycles})"
     );
     // Matches the true periodic SS to solver precision (the 50-cap value would be materially low).
     let rel = (aa[0] - truth[0]).abs() / truth[0];
-    assert!(rel < 1e-2, "Anderson trough {:.3} vs run-in {:.3} (rel {rel:.2e})", aa[0], truth[0]);
+    println!("against the run-in: {rel:.1e} after {aa_cycles} cycles");
+    assert!(rel < 1e-2, "trough {:.3} vs run-in {:.3} (rel {rel:.2e})", aa[0], truth[0]);
 }
 
 /// #867 regression: a **deeply-saturated** over-capacity model (mean input just above `Vmax`,
 /// `Km` huge) has no periodic steady state, but the per-cycle surplus `Δ = (mean input − Vmax)·II`
-/// is tiny next to the single-period seed — so Anderson can extrapolate the divergent map to a
-/// huge (even negative) iterate where `Δ` hides beneath the magnitude-relative tolerance and
-/// false-trips convergence. Before the seed-scale residual + non-negativity guards these returned
-/// `Some(huge_or_negative)` with no warning; now every one must decline (`None`) so the caller
-/// warns. (The shallow `Km` case in `ss_input_rate_no_steady_state_warns` declined even without
-/// the guards — these are the cases that did not.)
+/// is tiny next to one cycle's response — so a search can reach a huge iterate where `Δ` hides
+/// beneath the magnitude-relative tolerance and false-trips convergence. Every one must decline
+/// to the train, which warns. (The shallow `Km` case in `ss_input_rate_no_steady_state_warns`
+/// declines without the bound on the amount — these are the cases that do not.)
 #[test]
 fn ss_input_rate_over_capacity_deep_saturation_declines() {
     // (vmax, km, ka, amt, ii): mean = amt/ii > vmax (no SS); Km huge (deep saturation) so the
@@ -8514,12 +8549,13 @@ fn ss_input_rate_over_capacity_deep_saturation_declines() {
         pk.values[crate::types::PK_IDX_F] = 1.0;
         let ss = DoseEvent::new(0.0, amt, 1, 0.0, true, ii);
         let prepared = prepare_input_rates(&ode, &pk.values);
-        let res =
+        let trough =
             equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared);
         assert!(
-            res.is_none(),
+            crate::dosing::last_ss_equilibration_branch() == crate::dosing::SsBranch::CappedTrain
+                && crate::dosing::last_ss_equilibration_warned(),
             "over-capacity vmax={vmax} km={km} amt={amt} (mean {:.2} > vmax) has no SS: the \
-             solve must decline, not return a spurious trough {res:?}",
+             solve must decline, not return a spurious trough {trough:?}",
             amt / ii
         );
     }
@@ -8527,7 +8563,7 @@ fn ss_input_rate_over_capacity_deep_saturation_declines() {
 
 /// #867 boundary: when the mean input rate meets or exceeds the maximum elimination rate
 /// (`amt/II = 6.25 > Vmax = 5`), *no* periodic steady state exists — the per-cycle map is not a
-/// contraction. The Anderson solve must decline (not manufacture a false fixed point or hang),
+/// contraction. The search must decline (not manufacture a false fixed point or hang),
 /// the caller falls to the capped pulse train, and the non-convergence warning fires.
 #[test]
 fn ss_input_rate_no_steady_state_warns() {
@@ -8538,13 +8574,6 @@ fn ss_input_rate_no_steady_state_warns() {
     pk.values[4] = 0.5; // ka
     pk.values[crate::types::PK_IDX_F] = 1.0;
     let ss = DoseEvent::new(0.0, 50.0, 1, 0.0, true, 8.0); // mean input 6.25 > Vmax 5
-
-    let prepared = prepare_input_rates(&ode, &pk.values);
-    assert!(
-        equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared)
-            .is_none(),
-        "no steady state exists (input ≥ Vmax): the solve must decline"
-    );
 
     let subj = make_subject(vec![ss], vec![1.0, 4.0, 7.9]);
     let preds = ode_predictions(&ode, &pk.values, &[], &[], &subj);
@@ -8567,13 +8596,13 @@ fn ss_input_rate_no_steady_state_warns() {
     );
 }
 
-/// The Anderson solve carries analytic sensitivities: run over a dual it must return the
+/// The search carries analytic sensitivities: run over a dual it must return the
 /// *implicit-function derivative* `∂u*/∂θ` of the fixed point, not merely the value (#867). This
 /// isolates that mechanism on a scalar nonlinear contraction `P(u; θ) = θ/(1 + u)` whose fixed
 /// point and derivative are known in closed form — `u* = (−1 + √(1+4θ))/2`,
 /// `∂u*/∂θ = 1/√(1+4θ)` — and cross-checks against a finite difference of the f64 solve. If the
-/// AA mixing coefficients (chosen on the value residual) were applied incorrectly to the dual
-/// jets, the derivative would be wrong even though the value converged.
+/// derivatives of the search itself were returned, they would be wrong even though the value
+/// converged.
 #[test]
 fn ss_input_rate_nonlinear_dual_gradient_matches_fd() {
     use crate::sens::dual2::Dual2;
@@ -8583,8 +8612,11 @@ fn ss_input_rate_nonlinear_dual_gradient_matches_fd() {
         let theta = Dual2::<1>::var(theta_val, 0);
         Some(vec![theta / (Dual2::<1>::constant(1.0) + u[0])])
     };
-    let u_star = anderson_ss_fixed_point_g::<Dual2<1>, _>(1, 1.0, 1e-12, 1e-14, &advance_dual)
-        .expect("a scalar contraction converges");
+    let tol = crate::dosing::CycleTolerance { tight: (1e-12, 1e-14), rough: (1e-12, 1e-14) };
+    let u_star = crate::dosing::periodic_state_g(&[1], 1.0, tol, &[&advance_dual, &advance_dual])
+        .expect("a scalar contraction converges")
+        .0;
+    assert_eq!(crate::dosing::last_ss_equilibration_branch(), crate::dosing::SsBranch::Newton);
     let analytic_deriv = 1.0 / (1.0 + 4.0 * theta_val).sqrt(); // 1/3
     assert!((u_star[0].value - 1.0).abs() < 1e-9, "fixed-point value {} != 1", u_star[0].value);
     // Exact to rounding: the Newton correction's difference-quotient Jacobian is only its
@@ -8598,36 +8630,36 @@ fn ss_input_rate_nonlinear_dual_gradient_matches_fd() {
     // Cross-check the dual derivative against a central FD of the f64 fixed point.
     let f64_fp = |th: f64| {
         let adv = |u: &[f64]| -> Option<Vec<f64>> { Some(vec![th / (1.0 + u[0])]) };
-        anderson_ss_fixed_point_g::<f64, _>(1, 1.0, 1e-12, 1e-14, &adv).unwrap()[0]
+        crate::dosing::periodic_state_g(&[1], 1.0, tol, &[&adv, &adv]).unwrap().0[0]
     };
     let h = 1e-6;
     let fd = (f64_fp(theta_val + h) - f64_fp(theta_val - h)) / (2.0 * h);
     assert!((u_star[0].grad[0] - fd).abs() < 1e-4, "dual ∂u*/∂θ {} vs FD {fd}", u_star[0].grad[0]);
 }
 
-/// #867 unit guards on `anderson_ss_fixed_point_g` itself (no ODE): a divergent map must be
-/// declined via the divergence ceiling / non-contraction, and the degenerate arguments return
-/// `None`. Uses synthetic scalar maps so it stays in the fast-test budget.
+/// Maps without a fixed point above zero must be declined: an expanding one and a constant
+/// surplus.
 #[test]
-fn anderson_declines_divergent_and_degenerate_maps() {
-    // Expanding affine map P(u) = 2u + 1: no fixed point above the seed, the iterate blows up
-    // past `diverged_ceiling` (or is caught as non-contracting) → None, never a false SS.
-    let diverging = |u: &[f64]| -> Option<Vec<f64>> { Some(vec![2.0 * u[0] + 1.0]) };
-    assert!(
-        anderson_ss_fixed_point_g::<f64, _>(1, 1.0, 1e-9, 1e-12, &diverging).is_none(),
-        "an expanding map has no periodic SS and must decline"
-    );
-    // A constant-surplus saturated map P(u) = u + 5: the value residual is a fixed 5 that never
-    // clears the seed-scale bound, so it must not false-converge to a huge iterate.
-    let surplus = |u: &[f64]| -> Option<Vec<f64>> { Some(vec![u[0] + 5.0]) };
-    assert!(
-        anderson_ss_fixed_point_g::<f64, _>(1, 1.0, 1e-9, 1e-12, &surplus).is_none(),
-        "a constant per-cycle surplus (no SS) must decline, not inflate to a false trough"
-    );
-    // Degenerate arguments.
-    let ok = |u: &[f64]| -> Option<Vec<f64>> { Some(vec![u[0]]) };
-    assert!(anderson_ss_fixed_point_g::<f64, _>(1, 0.0, 1e-9, 1e-12, &ok).is_none());
-    assert!(anderson_ss_fixed_point_g::<f64, _>(0, 1.0, 1e-9, 1e-12, &ok).is_none());
+fn a_map_without_a_steady_state_is_declined() {
+    let solved = |map: &dyn Fn(f64) -> f64| {
+        let cycle = |u: &[f64]| Some(vec![map(u[0])]);
+        let tol = crate::dosing::CycleTolerance { tight: (1e-9, 1e-12), rough: (1e-4, 1e-6) };
+        crate::dosing::periodic_state_g(&[1], 1.0, tol, &[&cycle, &cycle]).unwrap();
+        crate::dosing::last_ss_equilibration_branch() == crate::dosing::SsBranch::Newton
+    };
+    assert!(!solved(&|u| u + 5.0), "a constant surplus must not become a trough");
+    assert!(!solved(&|u| u + 5.0 + 1.0 / (1.0 + u)), "nor one that falls towards it");
+    assert!(solved(&|u| 0.5 * u + 1.0), "a contraction has one");
+    // Newton's steps alone do not settle here, where the slope turns beyond the steady state.
+    let hump = |u: f64| 2.0 + 0.92 * u * (-(u / 16.0).powi(6)).exp();
+    assert!(solved(&hump), "one before the slope turns");
+    // A solver's noise of 1e-8, near saturation: no step gets below it, and the search ends there.
+    let noise = std::cell::Cell::new(0);
+    let noisy = |u: f64| {
+        noise.set(noise.get() + 1);
+        (1.0 + 0.99 * u) * (1.0 + if noise.get() % 3 == 2 { -1e-8 } else { 1e-8 })
+    };
+    assert!(solved(&noisy), "one the solver knows to 1e-8");
 }
 
 /// Calibration guard for the `256·reltol` verification bound (#835): a `first_order(ka)`
@@ -8667,9 +8699,10 @@ fn ss_input_rate_linear_disposition_uses_fixed_point() {
     let ss = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 8.0);
 
     let prepared = prepare_input_rates(&ode, &pk.values);
-    assert!(
-        equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared)
-            .is_some(),
+    let _ = equilibrate_ss_input_rate(&ode, &pk.values, &ss, 1.0, &ode.solver_opts, &prepared);
+    assert_eq!(
+        crate::dosing::last_ss_equilibration_branch(),
+        crate::dosing::SsBranch::Exact,
         "a linear disposition must accept the closed-form SS fixed point at tight reltol"
     );
     // End-to-end: the full equilibration takes the fast path (one recorded cycle).
@@ -10157,8 +10190,7 @@ fn a_mid_record_ss_dose_lagged_past_the_interval_keeps_the_hazard_accrued_so_far
 }
 
 /// `SS=1` into a built-in absorption compartment (#719) equilibrates through
-/// `equilibrate_ss_input_rate` — a third branch, with its own exact solve and its own
-/// Anderson fallback. It reaches the accumulator by a different route than either bolus
+/// `equilibrate_ss_input_rate`, with a forced cycle of its own. It reaches the accumulator by a different route than either bolus
 /// branch, so it gets its own arm.
 #[cfg(feature = "survival")]
 #[test]
@@ -10180,9 +10212,8 @@ fn ss_into_an_input_rate_compartment_starts_the_hazard_clock_at_the_record() {
     assert_hazard_is_the_closed_form(&got, &times, "SS into first_order()");
 
     // The hazard assertion above is carried by the *fallback* path: with the joint branch left
-    // unmasked and unreduced, the exact solve is singular, the Anderson iteration cannot
-    // converge a row that grows every cycle, and `equilibrate_ss_input_rate` returns `None` —
-    // at which point the masked pulse train downstream produces the right `H` anyway. So the
+    // unmasked and unreduced, the exact solve is singular and so is the search, and the pulse
+    // train produces the right `H` anyway. So the
     // cycle count is what actually pins this branch: measured `1` (one linear solve), versus
     // the 50-cycle cap the pre-#1210 code reached.
     let cycles = crate::dosing::last_ss_equilibration_cycles();
@@ -10364,19 +10395,18 @@ fn a_nonlinear_joint_model_judges_convergence_on_the_pk_rows() {
     let got = chz_at(&ode, &pk, &subject, &times);
     assert_hazard_is_the_closed_form(&got, &times, "MM disposition, SS bolus");
 
-    // The equilibration this model actually ran. It must be the capped pulse train (the
-    // straddle: if a future change made this disposition take the exact solve, the arm would
-    // silently stop testing the train), and it must have early-stopped well inside the cap.
+    // The equilibration this model actually ran: the search, not the exact solve, well inside
+    // the cap.
     let cycles = crate::dosing::last_ss_equilibration_cycles();
     assert!(
         cycles > 1,
         "this fixture is meant to be nonlinear enough to decline the exact solve, but it took \
-         it ({cycles} cycle) — the pulse-train path is no longer under test here"
+         it ({cycles} cycle) — the search is no longer under test here"
     );
     assert!(
         cycles < crate::dosing::SS_EQUILIBRATION_CYCLES,
-        "the pulse train hit the {}-cycle cap ({cycles} cycles): the stop tracker is watching a \
-         row that never settles, which is what masking the accumulator prevents",
+        "{cycles} cycles, the cap is {}: the search is watching a row that never settles, which is \
+         what masking the accumulator prevents",
         crate::dosing::SS_EQUILIBRATION_CYCLES
     );
 }
@@ -12169,18 +12199,18 @@ fn ss_run_in_reads_the_cycle_local_tad_on_the_exact_solve() {
     );
 }
 
-/// #1139, the **capped pulse-train** window — the branch a *nonlinear* disposition takes
+/// #1139, the forced cycle of a *nonlinear* disposition, which is searched for
 /// when `periodic_ss_fixed_point_g` declines.
 ///
 /// The exact-solve arm above can no longer reach this branch after the fix, so it needs its
-/// own fixture, and a mutation of the train's anchor must redden **this** test and not that
+/// own fixture, and a mutation of its anchor must redden **this** test and not that
 /// one. `dA/dt = −k·A²·(1 + c·TAD)` is genuinely nonlinear yet still exactly solvable:
 /// `1/A(s) − 1/A(0) = k·Ψ(s)` with `Ψ(s) = s + c·s²/2`, so the one-cycle map is
 /// `A ↦ (A + D)/(1 + k·(A + D)·Ψ(II))` and its fixed point solves the quadratic
 /// `k·Ψ·x² − D·k·Ψ·x − D = 0` in `x = A + D`. Closed form on both counts — no second
 /// integrator, and no ferx twin that could agree with a wrong anchor.
 #[test]
-fn ss_run_in_reads_the_cycle_local_tad_on_the_capped_train() {
+fn ss_run_in_reads_the_cycle_local_tad_on_a_nonlinear_disposition() {
     let (k, c) = (0.02_f64, 0.03_f64);
     let (amt, ii) = (100.0_f64, 12.0_f64);
     // `k` is carried as CL with V = 1 so the RHS reads it out of an ordinary PK slot.
@@ -12194,8 +12224,8 @@ fn ss_run_in_reads_the_cycle_local_tad_on_the_capped_train() {
     let trough = equilibrate_ss_state(&ode, &pk.values, &dose, &ode.solver_opts, &[]);
     assert_eq!(
         crate::dosing::last_ss_equilibration_branch(),
-        crate::dosing::SsBranch::CappedTrain,
-        "this fixture must take the CAPPED TRAIN, not the exact solve — a quadratic RHS \
+        crate::dosing::SsBranch::Newton,
+        "this fixture must take the search, not the exact solve — a quadratic RHS \
          is what makes the linearity self-check decline, and if it stopped doing so this \
          test would silently cover the other branch"
     );
@@ -12404,8 +12434,8 @@ fn converged_train(
 /// compartment on a *linear* disposition takes `equilibrate_ss_input_rate`'s closed-form
 /// fixed point, whose one-cycle advance runs on the cycle-local clock.
 ///
-/// **The branch assertion is the point of this test, not decoration.** The three
-/// input-rate branches fall back to one another — exact → Anderson → capped train — so
+/// **The branch assertion is the point of this test, not decoration.** The branches fall
+/// back to one another — exact, search, capped train — so
 /// breaking the exact solve's clock makes it *decline* into a branch that is still correct,
 /// and a value-only assertion stays green. Measured: a mutation setting this window's
 /// anchor to `NaN` left the entire suite passing before the branch was observable.
@@ -12433,12 +12463,9 @@ fn ss_into_absorption_exact_solve_reads_the_cycle_local_tad() {
     let ss = ode_predictions(&ode, &pk.values, &[], &[], &ss_subj);
     assert_eq!(
         crate::dosing::last_ss_equilibration_branch(),
-        crate::dosing::SsBranch::InputRateExact,
-        "this fixture must take the EXACT **input-rate** solve — if it declines into \
-         Anderson or the capped train the answer is still right and this test silently \
-         stops covering the window it names. `InputRateExact` rather than `Exact`: the \
-         bolus/infusion closed form records the latter from a different function with \
-         different windows, and this assertion should not pass on it"
+        crate::dosing::SsBranch::Exact,
+        "this fixture must take the EXACT solve — if it declines into the search the answer is \
+         still right and this test silently stops covering the window it names"
     );
 
     let want = converged_train(&ode, &pk.values, 31, t_last, ii, amt, &obs);
@@ -12456,9 +12483,9 @@ fn ss_into_absorption_exact_solve_reads_the_cycle_local_tad() {
     }
 }
 
-/// #1139, the infusion windows of the **capped pulse train** — the same two clocks the
+/// #1139, the infusion windows of a **nonlinear** disposition — the same two clocks the
 /// exact solve's infusion cycle uses (`0` for the active window, `−T_inf` for the quiet
-/// one), on the branch a nonlinear disposition takes.
+/// one), on the branch it takes.
 ///
 /// The exact-solve infusion arm above cannot reach this branch, so a mutation of these two
 /// lines survives it; this test is what dies instead. The oracle is a converged explicit
@@ -12466,7 +12493,7 @@ fn ss_into_absorption_exact_solve_reads_the_cycle_local_tad() {
 /// subject's own dose list rather than from an active/quiet split — different code, same
 /// answer only if both clocks are right.
 #[test]
-fn ss_infusion_capped_train_keeps_the_pulse_clock() {
+fn ss_infusion_on_a_nonlinear_disposition_keeps_the_pulse_clock() {
     let (k, c) = (0.02_f64, 0.03_f64);
     let (amt, rate, ii, t_last) = (100.0_f64, 25.0_f64, 12.0_f64, 600.0_f64);
     let ode = run_in_spec(Box::new(move |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
@@ -12481,7 +12508,7 @@ fn ss_infusion_capped_train_keeps_the_pulse_clock() {
     let ss = ode_predictions(&ode, &pk.values, &[], &[], &make_subject(vec![ss_dose], obs.clone()));
     assert_eq!(
         crate::dosing::last_ss_equilibration_branch(),
-        crate::dosing::SsBranch::CappedTrain,
+        crate::dosing::SsBranch::Newton,
         "a quadratic RHS is what makes the linearity self-check decline; on the exact solve \
          this test would cover the other pair of infusion windows"
     );
@@ -12509,112 +12536,10 @@ fn ss_infusion_capped_train_keeps_the_pulse_clock() {
         let rel = (got - w).abs() / w;
         assert!(
             rel < 1e-8,
-            "capped-train SS infusion {got:.9} vs the explicit train {w:.9} at obs {j} \
+            "SS infusion {got:.9} vs the explicit train {w:.9} at obs {j} \
              (rel {rel:.3e})"
         );
     }
-}
-
-/// #1139, the **monotone** window — the one run-in clock that does not restart each cycle.
-///
-/// When the exact fixed point and the Anderson iteration both decline, the input-rate path
-/// falls back to an explicit pulse train integrated over `0 … n·II` in one monotone sweep.
-/// Its `TAD` anchor therefore has to *advance* with the segment: the pulse governing
-/// segment `m` sits at local `m·II`, taken from `tad_anchor_for` over the train's own
-/// synthetic dose list. A flat `0` reads `TAD = m·II + τ` — up to
-/// `SS_EQUILIBRATION_CYCLES − 1 = 49` whole dosing intervals wrong.
-///
-/// **This branch is the "no periodic steady state" fallback, and the test is built on that
-/// rather than around it.** `equilibrate_ss_input_rate` returns `None` — reaching here — only
-/// for a singular `I − M`, a non-finite intermediate, or `ρ ≥ 1`: mean input at or above
-/// maximum elimination, where no steady state exists to converge to (#867 warns about
-/// exactly this). The fixture is saturable Michaelis–Menten dosed above capacity, so its
-/// output is a *truncated accumulation*, not a trough, and comparing it against a
-/// "converged" train would be meaningless — the train does not converge either.
-///
-/// What it must equal instead is exact and checkable: `SS_EQUILIBRATION_CYCLES` run-in
-/// pulses plus the record's own dose is an explicit **51-dose** train ending at the same
-/// time. Measured, it reproduces that train to **6.7e-16** — bit-level — while the
-/// neighbouring lengths sit 1.5 % away per dose, so the comparison is sharp in the length
-/// dimension too. `with_full_ss_equilibration` pins the run-in at the full budget so the
-/// matching length is 51 and not whatever the #519 early stop happened to pick.
-///
-/// The branch assertion is load-bearing, not decoration: the three input-rate branches fall
-/// back to one another, the other two anchor their windows correctly, and a mutation of
-/// *this* window survives on either of them. Measured — that is how it survived before this
-/// assertion existed.
-#[test]
-fn ss_into_absorption_monotone_train_advances_the_tad_anchor_each_cycle() {
-    let (vm, km, v, ka, c) = (6.0_f64, 4.0_f64, 20.0_f64, 0.7_f64, 0.03_f64);
-    let (amt, ii, t_last) = (100.0_f64, 12.0_f64, 600.0_f64);
-    // Saturable elimination dosed above capacity (`VM·II = 72` against `AMT = 100`), so
-    // `ρ ≥ 1` and both the exact solve and Anderson decline. `VM`/`KM` ride in the CL/V
-    // slots so the RHS reads them out of ordinary PK slots.
-    let rhs = move |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
-        let (vmax, k_m) = (p[crate::types::PK_IDX_CL], p[crate::types::PK_IDX_V]);
-        let conc = y[0] / v;
-        dy[0] = -(vmax * conc / (k_m + conc)) * (1.0 + c * run_in_tad(p, t));
-    };
-    let mut ode = run_in_spec(Box::new(rhs));
-    ode.input_rate = vec![crate::pk::absorption::InputRateForcing {
-        cmt: 0,
-        kind: crate::pk::absorption::InputRateKind::FirstOrder,
-        arg_slots: vec![crate::types::PK_IDX_KA],
-        frac_slot: None,
-        lag_slot: None,
-    }];
-    let mut pk = pk_one(vm, km);
-    pk.values[crate::types::PK_IDX_KA] = ka;
-
-    let obs = vec![602.0, 605.0, 608.0, 611.0];
-    let ss_subj = make_subject(vec![DoseEvent::new(t_last, amt, 1, 0.0, true, ii)], obs.clone());
-    let ss = crate::dosing::with_full_ss_equilibration(|| {
-        ode_predictions(&ode, &pk.values, &[], &[], &ss_subj)
-    });
-    assert_eq!(
-        crate::dosing::last_ss_equilibration_branch(),
-        crate::dosing::SsBranch::InputRateTrain,
-        "this fixture must reach the MONOTONE input-rate train — the exact solve and \
-         Anderson both anchor their windows correctly, so on either of them a mutation of \
-         the monotone anchor survives"
-    );
-    assert_eq!(
-        crate::dosing::last_ss_equilibration_cycles(),
-        crate::dosing::SS_EQUILIBRATION_CYCLES,
-        "the forced full budget is what fixes the matching explicit length at 51"
-    );
-
-    let train = |n: usize| -> Vec<f64> {
-        let start = t_last - (n - 1) as f64 * ii;
-        let doses: Vec<DoseEvent> = (0..n)
-            .map(|m| DoseEvent::new(start + m as f64 * ii, amt, 1, 0.0, false, 0.0))
-            .collect();
-        ode_predictions(&ode, &pk.values, &[], &[], &make_subject(doses, obs.clone()))
-    };
-    let want = train(crate::dosing::SS_EQUILIBRATION_CYCLES + 1);
-    for (j, (&got, &w)) in ss.iter().zip(&want).enumerate() {
-        assert!(got.is_finite(), "monotone-train SS returned {got} at obs {j}");
-        // Realised error, measured: worst 6.745e-16 relative — the two walks integrate the
-        // same 51 pulses on the same clock. Bound at 1e-10, ~1.5e5 headroom, left that wide
-        // only for the adaptive solver's platform step drift (#990 / #1241).
-        let rel = (got - w).abs() / w;
-        assert!(
-            rel < 1e-10,
-            "monotone-train SS {got:.9} vs the explicit 51-dose train {w:.9} at obs {j} \
-             (rel {rel:.3e})"
-        );
-    }
-
-    // The straddle: the neighbouring lengths must be far away, or "equals a 51-dose train"
-    // is satisfied by any train and the comparison says nothing about the clock. Measured:
-    // 1.5 % per dose at these parameters.
-    let neighbour = train(crate::dosing::SS_EQUILIBRATION_CYCLES);
-    let gap = (want[0] - neighbour[0]).abs() / want[0];
-    assert!(
-        gap > 1e-3,
-        "a 50- and a 51-dose train differ by only {gap:.3e} here, so this fixture cannot \
-         tell the run-in's length or its clock apart from a neighbouring one"
-    );
 }
 
 /// The branch tag reports **`None`** when an equilibration bails out, rather than leaving
@@ -12671,28 +12596,11 @@ fn a_bailed_out_ss_equilibration_reports_no_branch() {
     );
 }
 
-/// The monotone run-in's `TAD` anchor is the same whether its lag slice is **empty** or a
-/// full-length vector of zeros.
-///
-/// Asked for by the #1263 review, and it pins a dependency that is otherwise invisible.
-/// `equilibrate_ss_pk_state`'s capped input-rate train hands `tad_anchor_for` a slice for a
-/// *synthetic* pulse list that is not `subject.doses`, and passes `&[]` for it. That is only
-/// correct because `tad_anchor_for` reads with `lag_at(i) = dose_lagtimes.get(i).copied()
-/// .unwrap_or(0.0)`; while it indexed, the same call needed a zero-filled `Vec<f64>` of
-/// length `n_pulses` or it panicked.
-///
-/// **What this does and does not cover.** It pins `tad_anchor_for`'s *contract* — that a
-/// short or empty lag slice reads as zero lag — which is what makes the run-in's `&[]` legal.
-/// It does **not** exercise the run-in: it calls `tad_anchor_for` directly, so re-introducing
-/// a zero-filled `Vec` at the call site would leave it green. Call-site coverage comes from
-/// `ss_into_absorption_monotone_train_advances_the_tad_anchor_each_cycle`, which drives the
-/// real branch; this exists because that fixture needs a saturable model dosed above its own
-/// capacity, and a contract this load-bearing should be checkable without one.
-///
-/// Both spellings are compared over every segment boundary the train actually uses, not
-/// just one, so a `.get()` that silently returned `None` past index 0 would still be caught.
+/// `tad_anchor_for` reads a short or empty lag slice as zero lag: the SDE filter, which applies no
+/// lag, hands it `&[]`. Compared at every boundary of a train, so a read that is right at index 0
+/// only is caught.
 #[test]
-fn ss_monotone_run_in_anchor_is_the_same_with_an_empty_lag_slice() {
+fn tad_anchor_reads_an_empty_lag_slice_as_no_lag() {
     let (amt, ii) = (100.0_f64, 12.0_f64);
     let n_pulses = crate::dosing::SS_EQUILIBRATION_CYCLES;
     let local_doses: Vec<DoseEvent> =
@@ -14396,8 +14304,7 @@ fn the_ss_equilibration_trough_is_bit_identical_under_the_reset_gate() {
         ]);
         let prepared = prepare_input_rates(&ode, &pk.values);
         let trough =
-            equilibrate_ss_input_rate(&ode, &pk.values, &dose, 1.0, &ode.solver_opts, &prepared)
-                .expect("linear disposition: closed-form fixed point");
+            equilibrate_ss_input_rate(&ode, &pk.values, &dose, 1.0, &ode.solver_opts, &prepared);
         let got: Vec<u64> = trough.iter().map(|x| x.to_bits()).collect();
         println!("{kind:?} trough {trough:?} bits {got:?}");
         assert_eq!(got, bits, "{kind:?}: SS trough moved (values {trough:?})");

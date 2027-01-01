@@ -15,7 +15,6 @@ use super::num::PkNum;
 use crate::pk::event_driven::{Event, EventKind, EventSchedule};
 use crate::pk::readouts::{Readout, ReadoutCursor};
 use crate::pk::topology::{Channel, PkTopology};
-use crate::sens::num::NonRecRead;
 use crate::types::{DoseEvent, PkModel, PkParams, Subject};
 
 /// Whether a clearance or central volume leaves the closed forms with no answer
@@ -843,83 +842,6 @@ pub(crate) fn active_rates_g<T: PkNum>(
 /// carries its dose-time `F` (`modeled_dose_inf_duals`, #419); without one the dose itself does.
 fn infusion_window_g<T: PkNum>(d: &DoseEvent, inf: Option<(T, T)>) -> (T, T) {
     inf.unwrap_or((T::from_f64(d.rate), T::from_f64(d.duration)))
-}
-
-/// Shared early-stop driver for the **dual** SS-equilibration loops (#519; #532 review #9/#10):
-/// refresh `cur` from the value parts (`PkNum::val`) of the dual state `u`, decide the stop on
-/// the *same* [`crate::dosing::ss_cycle_converged`] criterion the f64 predictor uses
-/// (from cycle 1 on), and roll `cur`→`prev` by swap — no per-cycle `O(n_states)` copy. Returns
-/// `true` to break. Used by the ODE provider's `equilibrate_ss_state_g` and by
-/// `equilibrate_ss_g`'s singular-`I − M` fallback (here) so the dual convergence logic lives in
-/// **one** place. Since #908 the analytical walk reaches this only when no periodic steady state
-/// exists; its ordinary path is the exact `(I − M)⁻¹·b` solve, which has no cycles to stop.
-///
-/// **Why decide on the value parts, not the derivative tails** (#532 review #2/#3): the goal is
-/// not a fully-converged sensitivity — it is a gradient *consistent with the value the optimizer
-/// is handed*. Stopping on the value parts makes the dual break on the *same cycle* the f64
-/// predictor would, so the returned dual state is exactly the AD derivative of the truncated f64
-/// value: `grad = ∂(truncated value)/∂θ`, with no value/gradient mismatch to stall the outer
-/// line search. The variational recursion shares the value iteration's monodromy, so the
-/// derivative tails contract at the same geometric rate — but they lag the value by a constant
-/// few cycles, so a small tail (~`1e-8` on a stressed scale-separated model, measured by the
-/// pre-#2093 `ode_provider_ss_nonlinear_fallback_early_stop_matches_full_budget`, retired in
-/// #2093) survives the value stop.
-/// That residual is
-/// 3–4 orders below the `1e-3` gradient-validation tolerance and NONMEM's SE-matching precision,
-/// so the surviving gradient is faithful for every reported purpose; chasing it to zero would
-/// add a constant per-evaluation cost on the gradient hot path for no observable benefit. A
-/// ULP-level disagreement between the separate f64 and dual value arithmetics can at most shift
-/// the stop by ±1 cycle, i.e. by the converged increment (≤ `1e-12` relative).
-pub fn ss_dual_cycle_should_stop<T: PkNum>(
-    cycle: usize, u: &[T], cur: &mut Vec<f64>, prev: &mut Vec<f64>, prev_t: &mut Vec<T>,
-) -> bool {
-    if T::RECORDS_BRANCHES {
-        return ss_cycle_converged_recorded(cycle, u, prev_t);
-    }
-    for (c, x) in cur.iter_mut().zip(u) {
-        *c = x.plain();
-    }
-    if cycle > 0
-        && crate::dosing::ss_cycle_converged(cur, prev, crate::dosing::SS_EQUILIBRATION_TOL)
-    {
-        return true;
-    }
-    std::mem::swap(cur, prev);
-    false
-}
-
-/// [`crate::dosing::ss_cycle_converged`] for a recording type (#2949): the same mixed
-/// `atol`/`rtol` test on the increment, spelled in `T` so each comparison is a guard the plan
-/// checks, not a value read that fails the recording. `prev` is the previous cycle's state as
-/// `T` (it moves with the point, so it cannot be a constant). A non-finite state never
-/// converges, as in the `f64` test.
-fn ss_cycle_converged_recorded<T: PkNum>(cycle: usize, u: &[T], prev: &mut Vec<T>) -> bool {
-    use crate::sens::num::BranchCmp as B;
-    #[cfg(any(test, feature = "test-support"))]
-    if crate::dosing::force_full_ss_equilibration() {
-        prev.clear();
-        prev.extend_from_slice(u);
-        return false;
-    }
-    let converged = cycle > 0 && prev.len() == u.len() && {
-        let tol = T::from_f64(crate::dosing::SS_EQUILIBRATION_TOL);
-        u.iter().all(|x| x.br_abs_lt(f64::INFINITY)) && {
-            let mut max_mag = T::from_f64(0.0);
-            for x in u {
-                let a = x.abs();
-                max_mag = T::select_if(B::Gt, a, max_mag, a, max_mag);
-            }
-            let atol = tol * max_mag;
-            u.iter()
-                .zip(prev.iter())
-                .all(|(&a, &b)| (a - b).abs().br_cmp(B::Le, tol * a.abs() + atol))
-        }
-    };
-    if !converged {
-        prev.clear();
-        prev.extend_from_slice(u);
-    }
-    converged
 }
 
 /// One pulse of an `SS=1` dose: a bolus with its `F`, or its infusion.

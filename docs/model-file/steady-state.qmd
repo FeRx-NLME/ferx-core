@@ -156,11 +156,8 @@ uses. `equilibrate_ss_state` (#914) therefore tries that first:
    the built-in-absorption branch (#835), and
    costs a handful of one-cycle integrations plus one `n×n` solve — no
    truncation, so a slow disposition is exact rather than tens of percent low.
-3. **Nonlinear fallback.** If the RHS is genuinely nonlinear the affine
-   self-check declines, and ferx falls back to expanding the pulse train
-   numerically — loop up to `N = 50` cycles of `(apply the dose; integrate
-   the rest of the cycle)` — with a non-convergence warning if the cap is
-   hit without settling (see below).
+3. **Nonlinear models.** The affine self-check declines, and the state is solved for
+   ([below](#ss-nonlinear)).
 4. Either way the compartment state equals the "just-before-the-next-pulse"
    steady state; normal-timeline handling resumes and the SS dose's own pulse
    is applied through the standard bolus/infusion path, taking the state from
@@ -181,8 +178,8 @@ During estimation, SS=1 `[odes]` dosing gets an **exact analytic FOCE/FOCEI grad
 (outer θ/Ω/σ and inner EBE), not finite differences. `equilibrate_ss_state_g` is the dual
 counterpart of `equilibrate_ss_state`: on the linear exact solve the derivative
 `∂(steady state)/∂(θ,η)` falls out of the `(I − M)⁻¹·b` linear solve directly (the
-implicit-function derivative, with no hand-assembled `dM`/`db`), and on the nonlinear fallback
-the *finite and explicit* pulse train propagates it cycle by cycle. Either way the analytic
+implicit-function derivative, with no hand-assembled `dM`/`db`), and for a nonlinear
+model it is the implicit derivative of the state the search found. Either way the analytic
 trough is the exact derivative of the predictor's trough (result-neutral, validated against
 the production predictor + finite differences, including the 2nd-order Hessian blocks used for
 covariance/SEs). Both SS **bolus** and SS **infusion** are covered, and SS composes with
@@ -283,25 +280,22 @@ periodic steady state exists: the unbounded accumulation is left out, the dose i
 once, and a warning says that the trough is unreliable. A peripheral compartment without
 exchange does not matter to a dose elsewhere: the steady state is the smaller model's.
 
-### When does the ODE path still expand the pulse train?
+### Nonlinear models {#ss-nonlinear}
 
-Only for a **nonlinear** disposition. A linear one — the overwhelmingly common case —
-takes the exact `(I − M)⁻¹·b` fixed point (#914) and never iterates; a saturable
-(Michaelis-Menten) or otherwise nonlinear RHS fails the affine self-check and falls back
-to the pulse train, exactly as the built-in-absorption branch falls back to an
-Anderson-accelerated iteration on a nonlinear disposition (#835/#867).
+A linear `[odes]` model takes the exact `(I − M)⁻¹·b` fixed point (#914). For any other, such as
+Michaelis-Menten elimination, TMDD or a turnover model, ferx solves for the state that one dosing
+cycle returns to where it was: Newton's method on the one-cycle map, known as the shooting method.
+It needs as many cycles whether the state builds up in 15 doses or in 1500, and it serves every
+estimation method, `predict()`, `simulate()` and the SDE filter alike.
 
-On that fallback the truncation tail after `N` cycles is `≈ exp(-N·λ_slow·II)`, where
-`λ_slow` is the **slowest** effective disposition rate constant — the governing quantity is
-`λ_slow·II`, not the number of compartments. ferx loops up to `N = 50` cycles with an early
-stop once the cycle-to-cycle change falls below `SS_EQUILIBRATION_TOL` (`1e-12` relative,
-`src/dosing.rs`, #519/#532). If the cap is reached without converging — a slowly-accumulating
-nonlinear disposition, or one dosed above its elimination capacity so no periodic steady state
-exists at all — the returned trough may be materially below the true SS, so ferx surfaces a
-**non-convergence warning** in `FitResult.warnings` / `SimulationOutput.warnings` rather than
-returning a silently truncated state (#867, extended to the ordinary bolus/infusion path by
-#914). If you need tighter accuracy for an unusually slow *nonlinear* PK, the cap has a single
-definition: `SS_EQUILIBRATION_CYCLES` in `src/dosing.rs`.
+Until this search, every nonlinear model without a built-in absorption function was dosed 50 times
+instead. With `VMAX = 9` and `KM = 50` at 100 mg every 12 h the steady state takes 1495 doses, and
+predictions were 26 % too low, with a warning.
+
+Where the dose rate exceeds the maximum elimination no steady state exists. The state after 50
+doses is then used, with a **non-convergence warning** in `FitResult.warnings` or
+`SimulationOutput.warnings` (#867). The search found the steady state up to 0.01 % below that limit;
+closer to it the same warning can appear although there is one.
 
 ### Cost comparison
 
@@ -309,7 +303,7 @@ definition: `SS_EQUILIBRATION_CYCLES` in `src/dosing.rs`.
 | ------------------- | ----------------------------------------- | ----- |
 | Analytical closed   | ~1 single-dose evaluation                 | Effectively free |
 | Event-driven exact  | `n + 4` propagator calls + one `n×n` solve (`n ≤ 4`) | Exact, and cheaper than the 50-cycle train it replaced |
-| ODE exact (linear)  | `~n + 2` RK45 one-cycle integrations + one `n×n` solve | Exact (#914); replaces the ~50× pulse train for the common linear disposition |
+| ODE exact (linear)  | `~n + 4` one-cycle integrations + one `n×n` solve | Exact (#914); replaces the ~50× pulse train for the common linear disposition |
 | ODE pulse (nonlinear fallback) | ≤ 50× RK45 segment integrations | Only when the RHS is nonlinear; early-stops for fast PK, warns if the cap is hit |
 
 SS doses are typically rare (one per subject at the start of a

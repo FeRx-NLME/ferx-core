@@ -155,8 +155,8 @@ the disposition carried in from those prior pulses (the trough) is the periodic
 steady state of the disposition. For a **linear** disposition (every built-in PK
 model) that trough is a closed form — `u_ss = (I − M)⁻¹·b`, with `M = e^{A·II}` one
 homogeneous cycle and `b` one forced cycle — so it costs a handful of ODE solves
-rather than iterating the pulse train (a nonlinear disposition self-detects and
-falls back to the iteration). Predictions therefore match an explicit long run-in
+rather than iterating the pulse train (a nonlinear disposition is solved for, see
+below). Predictions therefore match an explicit long run-in
 of the same schedule (to solver precision) and NONMEM's exact analytic `ADVAN2`
 steady state (see `tests/ss_absorption_nonmem_anchor.rs`). A closed-form
 `pk *_transit` / `*_ig` model with an `SS` dose reroutes to its ODE twin
@@ -165,27 +165,14 @@ automatically, exactly as for time-varying covariates and IOV.
 ::: {.callout-note}
 ## Saturable (nonlinear) disposition
 
-A nonlinear disposition (e.g. Michaelis–Menten) declines the linear closed form, so its
-periodic steady state is found by an **Anderson-accelerated solve** of the same one-cycle fixed
-point `u = P(u)` (#867). Across the clinical accumulation range this converges in a bounded handful
-of cycles even when the elimination half-life far exceeds `II` and the per-cycle carryover ratio
-approaches 1 — the regime where the earlier fixed-budget iteration silently stopped short and
-returned an `SS` trough biased low — so the trough (and its analytic sensitivities) are correct
-there. A case with **no periodic steady state** — a saturable drug whose mean input rate meets or
-exceeds its maximum elimination rate (phenytoin-like dosing above capacity), where the amount grows
-without bound — is declined and falls to the capped pulse train with a non-convergence warning
-(surfaced through `simulate()` / `fit()`; `predict()` returns the value without a warnings channel).
-An extreme genuinely-accumulating model that the bounded solve cannot converge degrades the same
-way rather than returning a silently-biased trough.
+The steady state of a nonlinear disposition (e.g. Michaelis–Menten) is solved for, however slowly
+it builds up: see [Nonlinear models](steady-state.qmd#ss-nonlinear). Where the mean input rate
+meets or exceeds the maximum elimination rate there is none, and a non-convergence warning says so
+(through `simulate()` / `fit()`; `predict()` returns the value without a warnings channel).
 :::
 
 `fit()` on an SS-absorption model works and converges, with **analytic** FOCEI sensitivities:
-the closed-form linear trough carries its `∂u_ss/∂(θ,η)` through the dual linear solve (#835), and
-the nonlinear Anderson solve carries them through the same fixed-point recursion plus a dual Newton
-derivative correction (#867) — not the FD-of-prediction fallback the earlier nonlinear case used.
-(The Newton correction's state-Jacobian `J_P` is itself a finite difference, so the nonlinear-SS
-gradient carries an `O(reltol/eps)` term amplified by `1/(1−ρ)`; it is accurate across the clinical
-range but loosens as `ρ → 1`.)
+the steady state's derivatives are those of the fixed point, linear (#835) or not (#867).
 
 ### Steady state with a lag, and into a `zero_order()` window {#ss-absorption-lag}
 

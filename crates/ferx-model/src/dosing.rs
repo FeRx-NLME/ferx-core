@@ -10,6 +10,8 @@
 //! - SS equilibration (`SS_EQUILIBRATION_*`, `ss_cycle_converged`, `SsStopTracker`):
 //!   the pulse-train fallback, shared by every SS loop so troughs can't drift apart.
 
+use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
+use crate::sens::num::NonRecRead;
 use crate::types::{DoseEvent, Subject};
 use std::borrow::Cow;
 
@@ -381,10 +383,298 @@ where
     }
 }
 
+/// One `II` of a dosing interval: the state at its end from the one at its start.
+pub type Cycle<'a, T> = &'a dyn Fn(&[T]) -> Option<Vec<T>>;
+
+/// How accurately the [`Cycle`]s of [`periodic_state`] are solved, as `(reltol, abstol)`: the forced
+/// one and the rough one, at the model's own options.
+#[derive(Clone, Copy)]
+pub struct CycleTolerance {
+    pub tight: (f64, f64),
+    pub rough: (f64, f64),
+}
+
+/// The steady state of a dosing interval, the one search of every `[odes]` model and its filter; the
+/// zero state where a cycle does not solve. Arguments: [`periodic_state_g`].
+///
+/// A recording type (#2786) records the steady state as one call: each cycle once, the search at run
+/// time on the values, the derivatives implicit.
+pub fn periodic_state<T: crate::sens::num::PkNum>(
+    stages: Vec<usize>, ii: f64, tol: CycleTolerance, cycles: &[Cycle<'_, T>],
+) -> Vec<T> {
+    let n = stages.last().copied().unwrap_or(0);
+    let found = if n == 0 {
+        None
+    } else if T::RECORDS_BRANCHES {
+        let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
+            Box::new(move |maps| periodic_state_g::<f64>(&stages, ii, tol, maps));
+        match T::ss_fixed_point(n, &[], &vec![0.0; n], cycles, solve) {
+            Some(found) => found,
+            None => unreachable!("a recording type records a fixed-point call"),
+        }
+    } else {
+        periodic_state_g(&stages, ii, tol, cycles).map(|(u, _)| u)
+    };
+    found.unwrap_or_else(|| vec![T::from_f64(0.0); n])
+}
+
+/// [`periodic_state`] on the values of `T`, and what the state is for a compiled plan's derivatives.
+/// `cycles` are the forced cycle, the same at the model's own tolerance and, for a model that may be
+/// linear, the unforced one. The closed form of a linear cycle ([`periodic_ss_fixed_point_g`])
+/// comes first, then the [`Shooting`] search, then the pulse train ([`pulse_train`]) with its
+/// warning.
+///
+/// The search goes through `stages`, each the number of leading entries it moves: one for a model,
+/// two for the filter, whose mean has no part in its variance. It starts on the rough cycle, which
+/// is cheap, and ends on the forced one with the same matrix.
+pub fn periodic_state_g<T: crate::sens::num::PkNum>(
+    stages: &[usize], ii: f64, tol: CycleTolerance, cycles: &[Cycle<'_, T>],
+) -> Option<(Vec<T>, Found)> {
+    let n = *stages.last()?;
+    let (forced, rough) = (cycles[0], cycles[1]);
+    // Neither search writes the warning observation: an earlier run's is not this one's (#1289).
+    record_ss_nonconvergence_warning(None);
+    if let Some(unforced) = cycles.get(2) {
+        let exact = periodic_ss_fixed_point_g(n, ii, tol.tight.0, tol.tight.1, unforced, forced);
+        if let Some(u) = exact {
+            record_ss_equilibration_cycles(1);
+            record_ss_equilibration_branch(SsBranch::Exact);
+            return Some((u, Found::Fixed(0)));
+        }
+    }
+    let mut u = vec![T::from_f64(0.0); n];
+    let mut cycles_run = 0;
+    let found = stages.iter().try_for_each(|&free| {
+        let mut search = Shooting { free, matrix: Vec::new(), one_cycle: 0.0, cycles: 0 };
+        // Where the rough cycle's error hides the steady state the tight one goes on from there.
+        let mut near = u.clone();
+        if tol.rough.0 > tol.tight.0 {
+            search.run(&mut near, tol.rough, rough);
+        }
+        if near.iter().all(|x| x.plain().is_finite()) {
+            u = near;
+        } else {
+            search.matrix.clear();
+        }
+        let found = search.run(&mut u, tol.tight, forced);
+        cycles_run += search.cycles;
+        found
+    });
+    if found.is_some() {
+        record_ss_equilibration_cycles(cycles_run);
+        record_ss_equilibration_branch(SsBranch::Newton);
+        // The search is on the values; a dual's derivatives are the fixed point's.
+        if u.iter().any(|x| x.jet_max_abs() > 0.0) {
+            u = newton_ss_derivative_correction_g(&u, n, &forced).unwrap_or(u);
+        }
+        return Some((u, Found::Fixed(0)));
+    }
+    record_ss_equilibration_branch(SsBranch::CappedTrain);
+    pulse_train(n, forced)
+}
+
+/// The shooting method for a periodic state: Newton's method on `cycle(z) − z = 0` (J. White,
+/// *Introduction to Numerical Simulation*, MIT 6.336J, 2003, lecture 16), its matrix measured by
+/// increments of `√reltol`, which balance the curvature with the solver's error. The matrix only
+/// steers the search. Under a saturable elimination the gap is convex and falls with the amount, so
+/// the steps from zero rise to the fixed point and never pass it.
+struct Shooting<T> {
+    /// The leading entries of the state it moves.
+    free: usize,
+    /// `I − ∂cycle/∂z` as last measured.
+    matrix: Vec<T>,
+    /// The largest entry one cycle leaves from the start of the search.
+    one_cycle: f64,
+    cycles: usize,
+}
+
+impl<T: crate::sens::num::PkNum> Shooting<T> {
+    /// Moves `z` to where `cycle` keeps it, until the error left is the `reltol` of it that the
+    /// cycle itself is solved to.
+    ///
+    /// Own choices: the matrix is measured again when at the last step's rate the old one would take
+    /// more cycles to the end than a new one costs; the last step is taken without a cycle to
+    /// check it, where that rate says that it ends; a step that widens the gap gives way to the
+    /// cycle's own.
+    ///
+    /// `None` where there is no steady state, which two bounds on the scale of `one_cycle` tell
+    /// (#867): an amount of `1/√reltol`, past which the solver's error hides what a cycle still
+    /// adds, and a gap above `√reltol` that even a new matrix does not close.
+    fn run(
+        &mut self, z: &mut [T], (reltol, abstol): (f64, f64), cycle: Cycle<'_, T>,
+    ) -> Option<()> {
+        use crate::math::PortableMath;
+        let free = self.free;
+        let size = |x: &[T]| x.iter().fold(0.0f64, |a, x| a.max(x.plain().abs()));
+        let gap_of = |z: &[T], image: &[T]| -> Vec<T> {
+            image[..free].iter().zip(z).map(|(&to, &from)| to - from).collect()
+        };
+        let solve = |matrix: &[T], gap: &[T]| {
+            crate::sens::linsolve::solve_linear_system_g(matrix, gap, free)
+        };
+        // A state that is not finite has no size to compare: it ends the search.
+        let cycle = |z: &[T]| cycle(z).filter(|image| image.iter().all(|x| x.plain().is_finite()));
+        let mut image = cycle(z)?;
+        self.cycles += 1;
+        if self.matrix.is_empty() {
+            self.one_cycle = size(&image[..free]);
+        }
+        let (mut before, mut measured) = (f64::INFINITY, false);
+        // The train's cap, for one state; a matrix of more states takes more cycles.
+        let most = self.cycles + (free + 1) * SS_EQUILIBRATION_CYCLES / 2;
+        while self.cycles < most {
+            let gap = gap_of(z, &image);
+            let left = size(&gap);
+            let rate = left / before;
+            let goal =
+                reltol * size(&z[..free]).max(size(&image[..free])) + f64::EPSILON * self.one_cycle;
+            if left == 0.0 {
+                return Some(());
+            }
+            let mut step = match self.matrix.is_empty() {
+                true => Vec::new(),
+                false => solve(&self.matrix, &gap)?,
+            };
+            // What the next step would leave.
+            let error = size(&step) * rate;
+            if before.is_finite() && rate < 1.0 && error <= goal {
+                z.iter_mut().zip(step).for_each(|(z, by)| *z = *z + by);
+                return Some(());
+            }
+            let steps = (error / goal).pln() / -rate.pln();
+            let slow = before.is_finite() && !(rate < 1.0 && steps <= (free + 1) as f64);
+            if slow && measured && rate > 0.5 && left <= reltol.sqrt() * self.one_cycle {
+                return Some(());
+            }
+            measured = slow || self.matrix.is_empty();
+            if measured {
+                self.matrix.resize(free * free, T::from_f64(0.0));
+                for k in 0..free {
+                    // The solver's error is `reltol` of this.
+                    let scale = size(&[z[k], image[k]]) + abstol / reltol;
+                    let by = if scale > 0.0 { scale * reltol.sqrt() } else { 1.0 };
+                    let from = z[k];
+                    z[k] = from + T::from_f64(by);
+                    let moved = cycle(z).map(|image| gap_of(z, &image));
+                    z[k] = from;
+                    for (r, (&to, &at)) in moved?.iter().zip(&gap).enumerate() {
+                        self.matrix[r * free + k] = (at - to) * T::from_f64(1.0 / by);
+                    }
+                }
+                self.cycles += free;
+                step = solve(&self.matrix, &gap)?;
+            }
+            before = left;
+            let train = image;
+            z.iter_mut().zip(step).for_each(|(z, by)| *z = *z + by);
+            image = cycle(z)?;
+            self.cycles += 1;
+            let closer = size(&gap_of(z, &image)) <= left;
+            if !closer {
+                z[..free].copy_from_slice(&train[..free]);
+                image = cycle(z)?;
+                self.cycles += 1;
+            }
+            let bounded = |x: &T| x.plain().abs() <= self.one_cycle / reltol.sqrt();
+            if !z[..free].iter().all(bounded) {
+                return None;
+            }
+        }
+        None
+    }
+}
+
+/// `cycle` applied from zero until the state stops moving by [`SsStopTracker`]'s criterion (read on
+/// the values) or [`SS_EQUILIBRATION_CYCLES`] are spent, with the #867 warning on a spent cap: the
+/// fixed point of `cycle`, or its last iterate.
+pub fn pulse_train<T: crate::sens::num::PkNum>(
+    n: usize, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
+) -> Option<(Vec<T>, Found)> {
+    let mut z = vec![T::from_f64(0.0); n];
+    let mut tracker = SsStopTracker::default();
+    let (mut converged, mut count) = (false, 0);
+    while !converged && count < SS_EQUILIBRATION_CYCLES {
+        z = cycle(&z)?;
+        let values: Vec<f64> = z.iter().map(|z| z.plain()).collect();
+        converged = tracker.should_stop(count, &values);
+        count += 1;
+    }
+    record_ss_equilibration_cycles(count);
+    let (prev, last, size) = tracker.recent_increments();
+    note_ss_nonconvergence_if_capped(converged, prev, last, size);
+    let found = if converged { Found::Fixed(0) } else { Found::Iterated { map: 0, count } };
+    Some((z, found))
+}
+
+/// One dual Newton correction of a value-converged iterate that snaps the **derivative**
+/// jets to the exact implicit-function derivative of the fixed point (#867):
+///
+/// ```text
+///   u_new = u* + (I − J_P)⁻¹ · (P(u*) − u*),    J_P = ∂P/∂u |_{u*}.
+/// ```
+///
+/// The search's own derivative is a by-product; over the dual `T` it cancels in this step, leaving `(I − J_P)⁻¹ P_θ`. `J_P` is a finite-difference
+/// Jacobian (`n + 1` solves) preconditioning [`SS_NEWTON_REFINEMENTS`] refinements, so `O(n)`.
+/// `None` on a singular `I − J_P` or failed solve.
+/// Non-recording: a recording type takes `T::ss_fixed_point` in the caller first.
+fn newton_ss_derivative_correction_g<T, FFor>(
+    u_star: &[T], n: usize, advance_forced: &FFor,
+) -> Option<Vec<T>>
+where
+    T: crate::sens::num::PkNum,
+    FFor: Fn(&[T]) -> Option<Vec<T>>,
+{
+    let g0 = advance_forced(u_star)?; // P(u*)
+    let residual: Vec<T> = (0..n).map(|i| g0[i] - u_star[i]).collect();
+    // FD state-Jacobian `J_P` at `u*`. The perturbation is a *real* bump on the state value (it
+    // carries no jet), so each column's dual parts are `∂J_P/∂(θ,η)` — exactly what the dual solve
+    // below needs to propagate the 2nd-order derivative. Relative step, floored for a near-zero
+    // trough; one-sided (reusing `g0`) keeps it to `n + 1` solves.
+    let scale = u_star.iter().fold(1e-8_f64, |m, x| m.max(x.plain().abs()));
+    let eps = 1e-5 * scale;
+    let mut i_minus_j = vec![T::from_f64(0.0); n * n];
+    for i in 0..n {
+        let mut up = u_star.to_vec();
+        up[i] = up[i] + T::from_f64(eps);
+        let gi = advance_forced(&up)?;
+        for r in 0..n {
+            let j_ri = (gi[r] - g0[r]) / T::from_f64(eps);
+            let delta_ri = T::from_f64(if r == i { 1.0 } else { 0.0 });
+            i_minus_j[r * n + i] = delta_ri - j_ri;
+        }
+    }
+    let step = crate::sens::linsolve::solve_linear_system_g::<T>(&i_minus_j, &residual, n)?;
+    let mut u_new: Vec<T> = (0..n).map(|i| u_star[i] + step[i]).collect();
+    if u_new.iter().any(|x| !x.plain().is_finite()) {
+        return None;
+    }
+    // The difference quotient's `J_P` is a preconditioner, not the answer: one step leaves the
+    // jets off by `(I − J̃)⁻¹(J − J̃)·du*`, the quotient's own `O(√ε)`-relative error. Iterating
+    // `u ← u + (I − J̃)⁻¹(P(u) − u)` keeps `P` exact in every dual part, so its fixed point is
+    // the exact implicit derivative of every order, reached at that rate per step: two more
+    // steps take a 1e-5 Jacobian error to rounding.
+    for _ in 0..SS_NEWTON_REFINEMENTS {
+        let g = advance_forced(&u_new)?;
+        let residual: Vec<T> = (0..n).map(|i| g[i] - u_new[i]).collect();
+        let step = crate::sens::linsolve::solve_linear_system_g::<T>(&i_minus_j, &residual, n)?;
+        for i in 0..n {
+            u_new[i] = u_new[i] + step[i];
+        }
+        if u_new.iter().any(|x| !x.plain().is_finite()) {
+            return None;
+        }
+    }
+    Some(u_new)
+}
+
+/// Refinement steps after [`newton_ss_derivative_correction_g`]'s first: each multiplies the
+/// jets' error by `‖(I − J̃)⁻¹(J − J̃)‖`, the difference-quotient Jacobian's relative error
+/// (`~1e-5`), so two reach rounding.
+const SS_NEWTON_REFINEMENTS: usize = 2;
+
 /// Whether the SS-equilibration trough has converged between two successive cycles. Shared
 /// by every f64 and dual path (the dual feeds its value parts, #519) so all stop on the same
-/// cycle and the truncated gradient is the derivative of the truncated value (see
-/// [`crate::sens::propagate::ss_dual_cycle_should_stop`]).
+/// cycle.
 ///
 /// Mixed test on the per-cycle **increment** (#532): `|cur − prev| ≤ tol·|cur| + tol·max_mag`.
 /// Testing the increment keeps a small compartment still in transit from passing for being
@@ -396,11 +686,6 @@ where
 /// A non-finite compartment never converges, so a blow-up runs the full budget and surfaces
 /// (`f64::max` would otherwise drop a `NaN`).
 pub fn ss_cycle_converged(cur: &[f64], prev: &[f64], tol: f64) -> bool {
-    // Test-only: force the full cycle budget to compare against the early stop (#532).
-    #[cfg(any(test, feature = "test-support"))]
-    if FORCE_FULL_SS_EQUILIBRATION.with(|c| c.get()) {
-        return false;
-    }
     if cur.iter().any(|x| !x.is_finite()) {
         return false;
     }
@@ -409,15 +694,7 @@ pub fn ss_cycle_converged(cur: &[f64], prev: &[f64], tol: f64) -> bool {
     cur.iter().zip(prev).all(|(&a, &b)| (a - b).abs() <= tol * a.abs() + atol)
 }
 
-/// The test-only full-budget switch, for the recording type's convergence test.
-#[cfg(any(test, feature = "test-support"))]
-pub fn force_full_ss_equilibration() -> bool {
-    FORCE_FULL_SS_EQUILIBRATION.with(|c| c.get())
-}
-
-/// Rolling prev-state tracker for the f64 SS-equilibration early stop, shared by the f64
-/// loops so they cannot drift apart (#532). The dual paths use
-/// [`crate::sens::propagate::ss_dual_cycle_should_stop`] with the same criterion.
+/// Rolling prev-state tracker for the SS-equilibration stop, read on the values.
 #[derive(Default)]
 pub struct SsStopTracker {
     prev: Vec<f64>,
@@ -488,9 +765,6 @@ thread_local! {
     /// How many times this thread cleared or drained the SS sink (test-only), so a test can
     /// assert a call does **not** drain it (#2071).
     static SS_SINK_DRAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-
-    /// When set, [`ss_cycle_converged`] never converges, forcing the full budget (#532).
-    static FORCE_FULL_SS_EQUILIBRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the most recent SS equilibration on this thread warned (test observation; see
@@ -544,17 +818,10 @@ pub enum SsBranch {
     None,
     /// The exact affine fixed point `(I − M)⁻¹·b` for a bolus or infusion dose (#914).
     Exact,
-    /// The same closed form on the **input-rate** (built-in absorption) path.
-    InputRateExact,
-    /// Anderson-accelerated iteration on the same one-cycle map, for a nonlinear
-    /// disposition into a built-in absorption compartment (#867).
-    Anderson,
-    /// The capped explicit pulse train, on a clock local to each cycle (bolus/infusion).
+    /// Newton's method on the one-cycle map.
+    Newton,
+    /// The capped pulse train.
     CappedTrain,
-    /// The capped explicit pulse train of the input-rate path, which unlike every other
-    /// window runs on a **monotone** clock `0 … n·II` and advances its `TAD` anchor per
-    /// segment (#1139).
-    InputRateTrain,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -572,21 +839,6 @@ pub fn last_ss_equilibration_branch() -> SsBranch {
 #[cfg(any(test, feature = "test-support"))]
 pub fn last_ss_equilibration_cycles() -> usize {
     LAST_SS_EQUILIBRATION_CYCLES.with(|c| c.get())
-}
-
-/// Run `f` with every SS-equilibration path forced to the full cycle budget (#532). A drop
-/// guard restores the prior value, so a panic or a nested call cannot leak the flag.
-#[cfg(any(test, feature = "test-support"))]
-pub fn with_full_ss_equilibration<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            FORCE_FULL_SS_EQUILIBRATION.with(|c| c.set(self.0));
-        }
-    }
-    let prev = FORCE_FULL_SS_EQUILIBRATION.with(|c| c.replace(true));
-    let _reset = Reset(prev);
-    f()
 }
 
 /// No-op in non-test builds (zero cost on the hot path).
