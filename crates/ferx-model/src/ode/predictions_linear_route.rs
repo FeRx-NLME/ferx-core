@@ -80,11 +80,10 @@ fn a_named_integrator_opts_a_linear_model_out() {
     }
 }
 
-/// The parse error for `ode_method = linear` on `odes` (optionally with an extra block).
-fn linear_error(odes: &str, extra_block: &str) -> String {
-    let src = format!("{}{extra_block}", source(odes, "  ode_method = linear"));
-    match parse_full_model(&src) {
-        Ok(_) => panic!("`ode_method = linear` must be refused on:\n{odes}\n{extra_block}"),
+/// The parse error for `ode_method = linear` on `odes`.
+fn linear_error(odes: &str) -> String {
+    match parse_full_model(&source(odes, "  ode_method = linear")) {
+        Ok(_) => panic!("`ode_method = linear` must be refused on:\n{odes}"),
         Err(e) => e,
     }
 }
@@ -101,7 +100,6 @@ fn ode_method_linear_names_why_a_model_cannot_take_the_exact_path() {
     let e = linear_error(
         "  d/dt(depot) = -KA * depot
   d/dt(central) = KA * depot - CL * central / (V + central)",
-        "",
     );
     assert!(e.contains("not linear in the states"), "{e}");
     assert!(e.contains(remedy), "{e}");
@@ -110,7 +108,6 @@ fn ode_method_linear_names_why_a_model_cannot_take_the_exact_path() {
     let e = linear_error(
         "  d/dt(depot) = -KA * depot
   d/dt(central) = KA * depot - (CL / V) * central * (1 + 0 * TIME)",
-        "",
     );
     assert!(e.contains("reads model time"), "{e}");
     assert!(e.contains(remedy), "{e}");
@@ -119,23 +116,22 @@ fn ode_method_linear_names_why_a_model_cannot_take_the_exact_path() {
     let e = linear_error(
         "  d/dt(depot) = 0 * depot
   d/dt(central) = first_order(ka=KA) - (CL / V) * central",
-        "",
     );
     assert!(e.contains("absorption input function"), "{e}");
     assert!(e.contains("depot state instead"), "{e}");
-    assert!(e.contains(remedy), "{e}");
-    assert!(e.starts_with(lead), "{e}");
-
-    let e = linear_error(LINEAR, "\n[diffusion]\n  central ~ 0.01\n");
-    assert!(e.contains("stochastic ([diffusion]) model"), "{e}");
     assert!(e.contains(remedy), "{e}");
     assert!(e.starts_with(lead), "{e}");
 }
 
 #[test]
 fn ode_method_linear_is_accepted_on_a_certified_model() {
-    parse_full_model(&source(LINEAR, "  ode_method = linear"))
-        .unwrap_or_else(|e| panic!("a linear model must accept `ode_method = linear`: {e}"));
+    for noise in ["", "\n[diffusion]\n  central ~ 0.01\n"] {
+        let src = source(LINEAR, "  ode_method = linear") + noise;
+        let model = parse_full_model(&src)
+            .unwrap_or_else(|e| panic!("a linear model must accept `ode_method = linear`: {e}"));
+        let opts = model.model.ode_spec.as_ref().expect("an [odes] model").effective_solver_opts();
+        assert_eq!(opts.method, OdeMethod::Linear, "{noise}");
+    }
 }
 
 #[test]

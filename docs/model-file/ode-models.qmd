@@ -318,9 +318,10 @@ A model is integrated instead when an equation
 - reads model time (`TIME`, `T`, `TAFD`, `TAD`);
 - uses an absorption input function (`first_order(...)`, `transit(...)`, `igd(...)`,
   `weibull(...)`, `zero_order(...)`) — write first-order absorption as a depot state, as
-  above, and it qualifies;
+  above, and it qualifies.
 
-or the model has a `[diffusion]` block. The decision is structural on purpose: a saturable
+A `[diffusion]` model takes this path too: its state variance then follows in closed form with
+the mean. The decision is structural on purpose: a saturable
 term evaluated far below its `KM` looks linear to any numerical test, and a model certified
 that way would be wrong exactly when a subject's concentration reaches `KM`.
 
