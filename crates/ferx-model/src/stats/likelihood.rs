@@ -1482,7 +1482,7 @@ pub fn obs_nll_subject_from_preds_with_semantics(
 /// which associates differently by ~1 ULP — and `* 1.0` is exact, so a plain model is
 /// bit-identical to the pre-#3126 formula.
 #[inline]
-pub(crate) fn row_residual_variance(
+pub fn row_residual_variance(
     model: &CompiledModel, key: usize, f: f64, sigma_values: &[f64],
     pairs: &[crate::types::ResidualCorrelation], mult_row: Option<&[f64]>, ruv_scale: f64,
 ) -> f64 {
@@ -1497,9 +1497,7 @@ pub(crate) fn row_residual_variance(
 /// row, a FREM covariate pseudo-observation, a non-Gaussian endpoint's row, a non-finite `DV`.
 /// The one predicate of the value filter ([`ekf_rows`]) and its recording
 /// (`record_sde_rows`), so both condition on the same records (#1285).
-pub(crate) fn ekf_assimilated_value(
-    model: &CompiledModel, subject: &Subject, j: usize,
-) -> Option<f64> {
+pub fn ekf_assimilated_value(model: &CompiledModel, subject: &Subject, j: usize) -> Option<f64> {
     let y = subject.observations.get(j).copied().filter(|y| y.is_finite())?;
     let censored = model.bloq_in_force().is_censored_row(subject.cens.get(j).copied().unwrap_or(0));
     let frem = subject.fremtype.get(j).is_some_and(|&ft| ft > 0);

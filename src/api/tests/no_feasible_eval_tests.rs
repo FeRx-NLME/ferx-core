@@ -72,7 +72,7 @@
 use super::*;
 use crate::api::nonfinite_objective_tests::{subject_with_dose_time, two_state_model};
 use crate::estimation::outer_optimizer::{
-    no_feasible_eval_warning, RunFeasibility, NO_FEASIBLE_EVAL_TOKEN,
+    no_feasible_eval_warning, solver_error, RunFeasibility, SolverError, NO_FEASIBLE_EVAL_TOKEN,
 };
 use crate::parser::model_parser::parse_model_string;
 use crate::types::{Optimizer, WarningCode, WarningSeverity};
@@ -988,6 +988,7 @@ fn fraction_run() -> RunFeasibility {
         n_subj: 10,
         max_unconverged_frac: 0.1,
         inner_maxiter: 3,
+        solver: None,
         cancelled: false,
     }
 }
@@ -1016,9 +1017,10 @@ fn a_cancelled_run_is_not_reported_as_infeasible() {
 }
 
 /// **U3 — the fraction arm.** Demotes, names the guard, quotes the share against
-/// `max_unconverged_frac`, and offers both knobs that actually move that trigger.
+/// `max_unconverged_frac`, offers the knob that lets the searches finish, and says what
+/// switching the guard off costs.
 #[test]
-fn the_fraction_trigger_names_the_share_and_both_knobs() {
+fn the_fraction_trigger_names_the_share_and_the_remedy() {
     let mut converged = true;
     let msg = no_feasible_eval_warning(&mut converged, &fraction_run()).expect("a warning");
     assert!(!converged, "the verdict must be demoted");
@@ -1039,10 +1041,63 @@ fn the_fraction_trigger_names_the_share_and_both_knobs() {
     assert!(!msg.contains("above `max_unconverged_frac`"), "{msg}");
     // The remedy sentence.
     assert!(msg.contains("Raise `inner_maxiter` (currently 3)"), "{msg}");
-    assert!(msg.contains("`1.0` disables the guard"), "{msg}");
+    assert!(msg.contains("`1.0` disables the guard) is no remedy"), "{msg}");
+    assert!(msg.contains("can end at wrong estimates"), "{msg}");
+    assert!(!msg.contains("ode_abstol"), "nothing integrates here: {msg}");
     // No mixed-cause clause, and no second remedy, when every trial was the guard's.
     assert!(!msg.contains("The remaining"), "{msg}");
     assert!(!msg.contains("For those"), "{msg}");
+}
+
+/// **U3b — an integrated model** is sent to `ode_abstol` before the inner budget, and told how
+/// many rows the solver's error drowns only when some are.
+#[test]
+fn the_guard_arm_of_an_integrated_model_names_the_solver_tolerance_first() {
+    let message = |rows| {
+        let solver = Some(SolverError { abstol: 1e-6, rows, of: 320 });
+        let run = RunFeasibility { solver, ..fraction_run() };
+        no_feasible_eval_warning(&mut true, &run).expect("a warning")
+    };
+    for rows in [0, 36] {
+        let msg = message(rows);
+        let at = |s: &str| msg.find(s).unwrap_or_else(|| panic!("{s:?} missing: {msg}"));
+        assert!(at("First tighten `ode_abstol` (currently 1e-6)") < at("raise `inner_maxiter`"));
+        assert!(at("raise `inner_maxiter`") < at("is no remedy"));
+        assert_eq!(msg.contains("of 320 predictions is larger"), rows > 0, "{msg}");
+    }
+    assert!(message(36).contains("error of 36 of 320 predictions"), "{}", message(36));
+}
+
+/// The rows [`solver_error`] counts: the one whose true prediction lies far below `ode_abstol`
+/// under a proportional error, and none once the solver is tight enough, under an additive
+/// error, for a censored row, or where the system is solved exactly.
+#[test]
+fn the_solver_error_counts_the_rows_it_outweighs() {
+    let count = |rhs: &str, error: &str, abstol: f64, censored: bool| {
+        let mut model = parse_model_string(&format!(
+            "[parameters]\n  theta TVK(0.5, 0.01, 10.0)\n  omega ETA_K ~ 0.04\n  \
+             sigma EPS ~ 0.1 (sd)\n[individual_parameters]\n  K = TVK * exp(ETA_K)\n\
+             [structural_model]\n  ode(states=[c])\n[odes]\n  d/dt(c) = {rhs}\n\
+             [scaling]\n  y = c\n[error_model]\n  DV ~ {error}(EPS)\n"
+        ))
+        .expect("parse");
+        model.ode_spec.as_mut().unwrap().solver_opts.abstol = abstol;
+        model.bloq_method = crate::types::BloqMethod::M3;
+        let mut pop = two_subjects();
+        for s in &mut pop.subjects {
+            s.obs_times = vec![1.0, 4.0, 60.0];
+            s.cens[2] = i8::from(censored);
+        }
+        solver_error(&model, &pop, &model.default_params, &FitOptions::default())
+            .map(|e| (e.abstol, e.rows, e.of))
+    };
+    // `c(60) = 100·exp(−30)` is 1e-11.
+    let nonlinear = "-K * c * (1.0 + 0.001 * c)";
+    assert_eq!(count(nonlinear, "proportional", 1e-6, false), Some((1e-6, 2, 6)));
+    assert_eq!(count(nonlinear, "proportional", 1e-16, false), Some((1e-16, 0, 6)));
+    assert_eq!(count(nonlinear, "proportional", 1e-6, true), Some((1e-6, 0, 4)));
+    assert_eq!(count(nonlinear, "additive", 1e-6, false), Some((1e-6, 0, 0)));
+    assert_eq!(count("-K * c", "proportional", 1e-6, false), None, "solved exactly");
 }
 
 /// **U4 — the non-finite arm.** When the guard never fired, every trial was infeasible
