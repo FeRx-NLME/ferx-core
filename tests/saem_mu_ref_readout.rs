@@ -56,6 +56,10 @@ fn a_second_reader_drops_the_mu_reference() {
         let read = unread.replace("[error_model]", "[scaling]\n  obs_scale = Q\n[error_model]");
         assert_eq!(referenced(&read), cl, "{q}");
     }
+    // A condition with the same constant on both sides reads nothing.
+    let flat = with("  Q = if (ETA_V > 0) 1.0 else 1.0")
+        .replace("[error_model]", "[scaling]\n  obs_scale = Q\n[error_model]");
+    assert_eq!(referenced(&flat), both);
     // One θ under two effects: the two φ carry it, and the shared-θ rule decides.
     let shared = plain.replace("TVV * exp", "TVCL * exp");
     assert_eq!(referenced(&shared), both);
@@ -176,7 +180,7 @@ fn the_data_read_beside_phi() {
         .replace(PK, &PK.replace("v=V", "v=V, f=F1"));
     assert_eq!(outside(&declined), [("ETA_CL".to_string(), vec!["TV2".to_string()])]);
 
-    // The θ whose closed form is withheld are named, for SAEM to average their maximiser.
+    // The θ whose closed form is withheld are named, for SAEM to step them on their score.
     let withheld = |text: &str| {
         let model = parse_full_model(text).expect("parses").model;
         let mut names: Vec<String> =
@@ -382,6 +386,13 @@ fn saem_stops_where_the_likelihood_is_flat_in_tvv() {
         };
         let fitted =
             fit(&parsed.model, &population, &parsed.model.default_params, &options).expect("fits");
+        // TVV lost its closed form, and the fit says how it is moved.
+        let about_tvv: Vec<&String> =
+            fitted.warnings.iter().filter(|w| w.contains("[TVV]")).collect();
+        assert!(
+            matches!(about_tvv[..], [w] if w.contains("stepped on the likelihood's score")),
+            "{about_tvv:?}"
+        );
         let omega = &fitted.omega;
         let values =
             [fitted.theta[0], fitted.theta[1], omega[(0, 0)], omega[(1, 1)], fitted.sigma[0]];

@@ -758,6 +758,9 @@ impl MuGraph<'_> {
                 out = self.leaves(idx);
                 out.theta.extend(spec.theta_indices().map(|t| (t, 1)));
             }
+            // Two equal constants: the condition picks nothing.
+            Expression::Conditional(_, t, f) if matches!((&**t, &**f), (Expression::Literal(a), Expression::Literal(b)) if a == b) =>
+                {}
             Expression::Conditional(c, t, f) => {
                 out = self.leaves(t);
                 out.or(&self.leaves(f));

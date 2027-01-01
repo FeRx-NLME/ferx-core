@@ -609,6 +609,20 @@ fn unanchored_theta_warnings(with_eta: &[String], without_eta: &[String]) -> Vec
     out
 }
 
+/// The advisory for the θ that lost a closed form and take the score step (`saem_score_step`).
+fn score_stepped_theta_warning(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "SAEM: estimated parameter(s) [{}] have no closed-form mu-reference because the data \
+             read them, or their ETA, beside the anchoring line. In the averaging phase they are \
+             stepped on the likelihood's score, which forgets a far start slowly where the data \
+             say little about them beyond the random effects. Compare seeds, or a longer \
+             `n_convergence`.",
+            names.join(", ")
+        )
+    })
+}
+
 /// Does this fit's numerical θ/σ M-step get the #1011 SA damping?
 ///
 /// Since #1415 the damping is opt-in (`mstep_damping` below 1.0; the default
@@ -5940,7 +5954,7 @@ pub fn run_saem(
             .chain(logit_messaged.iter())
             .filter_map(|&t| model.theta_names.get(t).map(String::as_str)),
     );
-    let (thetas_with_eta, thetas_without_eta) = crate::estimation::impmap::partition_by_eta(
+    let (mut thetas_with_eta, mut thetas_without_eta) = crate::estimation::impmap::partition_by_eta(
         model,
         crate::estimation::impmap::non_fixed_unanchored_thetas(
             model,
@@ -5953,7 +5967,13 @@ pub fn run_saem(
         .filter(|n| !already_explained.contains(n.as_str()))
         .collect(),
     );
-    let unanchored = unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta);
+    // The θ that lost a closed form are stepped on their score, which the two messages below
+    // would deny.
+    let on_score: Vec<String> = withheld.iter().map(|&t| model.theta_names[t].clone()).collect();
+    thetas_with_eta.retain(|n| !on_score.contains(n));
+    thetas_without_eta.retain(|n| !on_score.contains(n));
+    let mut unanchored = unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta);
+    unanchored.extend(score_stepped_theta_warning(&on_score));
     if !hmc.on {
         warnings.extend(unanchored.iter().cloned());
     }

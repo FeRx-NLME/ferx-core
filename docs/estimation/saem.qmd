@@ -562,10 +562,12 @@ effects: after $K$ averaging iterations about $\prod_k (1 - \gamma_k f)$ of the 
 is left, with $f$ the observed share of the information. At $f = 5\%$ that is about a third after
 the default 250 iterations; raise `n_convergence` to shrink it.
 
-Two such θ whose scores are strongly correlated make $J$ close to singular. There is no line
-search, since a test on the present draw would make the gain depend on it, so a first step can
-then overshoot and later ones advance slowly. Compare the estimates with a longer run, or with
-FOCEI, when a model has two such θ that are hard to tell apart.
+Two such θ can have strongly correlated scores, a clearance and a volume read from late samples
+for instance (−0.8 to −0.99 on test models), which makes $J$ close to singular. On those models
+the fits ended closer to the maximum on average than with the maximiser of a draw, but spread
+more between seeds, single seeds could end far off, and a far start was forgotten slowly. There
+is no line search, since a test on the present draw would make the gain depend on it. Compare
+several seeds, or raise `n_convergence`, for such a model.
 
 #### Additive mu-references {#saem-mstep-additive}
 
