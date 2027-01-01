@@ -296,8 +296,11 @@ fn predicted(cl: f64, v: f64, t: f64) -> f64 {
     100.0 / v * (-cl / v * t).exp()
 }
 
-/// The volume where `SEX` is 1, whatever TVV is.
+/// The volume the model fixes where `SEX` is 1, whatever TVV is.
 const V_FIXED: f64 = 30.0;
+/// The volume those subjects' data come from. Being another one, their η average away from zero,
+/// which a step that reads it into TVV turns into a bias.
+const V_FIXED_DATA: f64 = 22.0;
 
 /// `−ln L` of the data at `(TVCL, TVV)` by quadrature over both effects. Odd rows have `SEX = 1`.
 fn neg_log_likelihood(y: &[[f64; 4]], theta: [f64; 2], omega: [f64; 2], sigma: f64) -> f64 {
@@ -331,7 +334,8 @@ fn neg_log_likelihood(y: &[[f64; 4]], theta: [f64; 2], omega: [f64; 2], sigma: f
 
 /// The fitted TVV is where the likelihood's slope in it vanishes, where a covariate replaces the
 /// volume and the η stays on it. The mu-referenced step, which averages that η into TVV for every
-/// subject, gave 12.9 against 17.91 on such data.
+/// subject, stops near 12.9 here, three standard errors below the maximum at 17.4. Three seeds are
+/// averaged: one seed's TVV has a standard deviation of 0.25 here.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn saem_stops_where_the_likelihood_is_flat_in_tvv() {
@@ -341,7 +345,7 @@ fn saem_stops_where_the_likelihood_is_flat_in_tvv() {
         let sex = i % 2;
         let cl = 3.0 * (0.2 * normal(i, 0.618_033_988_749_895)).exp();
         let e = 0.3 * normal(i, 0.414_213_562_373_095);
-        let v = if sex == 1 { V_FIXED } else { 18.0 } * e.exp();
+        let v = if sex == 1 { V_FIXED_DATA } else { 18.0 } * e.exp();
         csv += &format!("{},0,.,1,100,1,1,{sex}\n", i + 1);
         let mut row = [0.0; 4];
         for (j, t) in TIMES.iter().enumerate() {
@@ -365,20 +369,29 @@ fn saem_stops_where_the_likelihood_is_flat_in_tvv() {
         );
     let parsed = parse_full_model(&text).expect("parses");
     let population = read_nonmem_csv(&path, None, None).expect("reads");
-    let options = FitOptions {
-        method: EstimationMethod::Saem,
-        saem_n_exploration: 300,
-        saem_n_convergence: 700,
-        saem_seed: Some(1),
-        run_covariance_step: false,
-        ..FitOptions::default()
-    };
-    let result =
-        fit(&parsed.model, &population, &parsed.model.default_params, &options).expect("fits");
-    let theta = [result.theta[0], result.theta[1]];
-    let omega = [result.omega[(0, 0)], result.omega[(1, 1)]];
-    let at =
-        |d: f64| neg_log_likelihood(&y, [theta[0], theta[1] * d.exp()], omega, result.sigma[0]);
+    // TVCL, TVV, both variances and sigma, averaged over the seeds.
+    let mut mean = [0.0; 5];
+    for seed in 1..=3 {
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_n_exploration: 300,
+            saem_n_convergence: 700,
+            saem_seed: Some(seed),
+            run_covariance_step: false,
+            ..FitOptions::default()
+        };
+        let fitted =
+            fit(&parsed.model, &population, &parsed.model.default_params, &options).expect("fits");
+        let omega = &fitted.omega;
+        let values =
+            [fitted.theta[0], fitted.theta[1], omega[(0, 0)], omega[(1, 1)], fitted.sigma[0]];
+        for (m, v) in mean.iter_mut().zip(values) {
+            *m += v / 3.0;
+        }
+    }
+    let [tvcl, tvv, om_cl, om_v, sigma] = mean;
+    let (theta, omega) = ([tvcl, tvv], [om_cl, om_v]);
+    let at = |d: f64| neg_log_likelihood(&y, [theta[0], theta[1] * d.exp()], omega, sigma);
     let h = 0.02;
     let (down, mid, up) = (at(-h), at(0.0), at(h));
     let slope = (up - down) / (2.0 * h);
@@ -388,7 +401,7 @@ fn saem_stops_where_the_likelihood_is_flat_in_tvv() {
          {:.2} standard errors off",
         theta[1],
         theta[0],
-        result.sigma[0],
+        sigma,
         slope / curvature.sqrt()
     );
     assert!(curvature > 0.0 && (slope / curvature.sqrt()).abs() < 0.5);

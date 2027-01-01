@@ -844,7 +844,7 @@ struct MuReach {
 /// their `φ` carry it, and the M-steps decide between them. `groups` are the covariate groups that
 /// survive the walk's caller; a retired or declined one reads its θ beside.
 fn mu_reach<'a>(
-    stmts: &'a [Statement], theta_names: &[String], eta_names: &[String], n_bsv: usize,
+    stmts: &'a [Statement], theta_names: &[String], eta_names: &[String],
     outside_idents: &HashSet<String>, anchors: &[Anchor<'a>], groups: &[(usize, &'a Statement)],
 ) -> MuReach {
     let roots = likelihood_names(stmts, outside_idents);
@@ -7046,15 +7046,8 @@ fn parse_model_or_twin(
         .iter()
         .filter_map(|(at, c)| Some((eta_of(&c.eta_name)?, &indiv_stmts[*at])))
         .collect();
-    let reach = mu_reach(
-        &indiv_stmts,
-        &theta_names,
-        &all_eta_names,
-        eta_names_bsv.len(),
-        &beside_phi,
-        &anchors,
-        &group_lines,
-    );
+    let reach =
+        mu_reach(&indiv_stmts, &theta_names, &all_eta_names, &beside_phi, &anchors, &group_lines);
     let (declined, mut covariate_mu_refs): (Vec<CovariateMuRef>, Vec<CovariateMuRef>) = groups_at
         .into_iter()
         .map(|(_, c)| c)
@@ -7715,7 +7708,6 @@ fn parse_model_or_twin(
             &indiv_stmts,
             &model.theta_names,
             &model.eta_names,
-            model.eta_names.len(),
             &outside_idents,
             &anchors,
             &[],

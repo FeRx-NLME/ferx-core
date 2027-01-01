@@ -537,13 +537,35 @@ These keep it: a use through the parameter itself (`obs_scale = V`, `KE = CL / V
 IMPMAP. Bayes draws it by the random walk with its shift move; its conjugate step still draws
 the other typical values.
 
-Under SAEM the numerical M-step gives such a θ the maximiser of the current draw, and the
-closed form it replaces averaged over the draws. So this θ is averaged too:
-$\theta_k = \theta_{k-1} + \gamma_k(\hat\theta_k - \theta_{k-1})$ with the usual SA step
-$\gamma_k$ (1 during exploration, where nothing changes). Its fixed point is
-$\mathrm{E}[\hat\theta] = \theta$, which differs from the likelihood's by a term of order
-$1/N$ in the number of subjects; `mstep_solver = score_sa` solves the score equation itself
-where the error model has a closed-form information. Other θ are stepped as before.
+Under SAEM such a θ has no sufficient statistic. The maximiser of one draw, or an average of
+those maximisers, has its fixed point where $\mathrm{E}[\hat\theta(z)] = \theta$, which is not the
+likelihood's maximum: it is off by a term of order $1/N$ *divided by the share of the
+information the data keep* after the random effects. So in the averaging phase the θ is stepped
+on its score instead:
+
+$$
+\theta_k = \theta_{k-1} + \gamma_k J_{k-1}^{-1} \sum_i s_i(z_k), \qquad
+J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i s_i s_i^\top - J_{k-1}\Big).
+$$
+
+$s_i$ is the gradient of subject $i$'s data log-likelihood at its draw, and $\alpha$ the run's
+step exponent. By Fisher's identity $\mathrm{E}[\sum_i s_i \mid y] = 0$ is the likelihood's score
+equation, and it is the fixed point for any positive definite $J$ that does not depend on the draw
+it scales, hence $J_{k-1}$. The exploration keeps the maximiser of the draw: far from the optimum
+the outer products overstate the curvature and the step hardly moves. This applies to SAEM with
+the default `mstep_solver`; `score_sa` already steps every θ on its score, IMP and IMPMAP keep
+their weighted maximiser, and a θ that moves a jump (a condition, `mod`, `floor`, a dose time)
+keeps the numerical M-step, since the score at a draw misses what crosses the jump.
+
+The step forgets the exploration slowly where the data say little about the θ beyond the random
+effects: after $K$ averaging iterations about $\prod_k (1 - \gamma_k f)$ of the starting error
+is left, with $f$ the observed share of the information. At $f = 5\%$ that is about a third after
+the default 250 iterations; raise `n_convergence` to shrink it.
+
+Two such θ whose scores are strongly correlated make $J$ close to singular. There is no line
+search, since a test on the present draw would make the gain depend on it, so a first step can
+then overshoot and later ones advance slowly. Compare the estimates with a longer run, or with
+FOCEI, when a model has two such θ that are hard to tell apart.
 
 #### Additive mu-references {#saem-mstep-additive}
 

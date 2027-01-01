@@ -6084,7 +6084,8 @@ pub fn run_saem(
     let mut score_sa: Option<MstepScoreSa> =
         if use_score_sa { Some(MstepScoreSa::new(n_theta, n_sigma)) } else { None };
     // `score_sa` already steps every θ on its score.
-    let mut score_step = (!withheld.is_empty() && !use_score_sa).then(|| ScoreStep::new(withheld));
+    let mut score_step =
+        (!withheld.is_empty() && !use_score_sa).then(|| ScoreStep::new(withheld, step_exponent));
     // Previous iterations' η draws, most recent first, at most
     // `mstep_draws - 1` of them. Held here rather than in `SaemState` because
     // nothing outside the M-step reads them — but every closed-form
@@ -7539,7 +7540,8 @@ pub fn run_saem(
             // Use a few more iterations after exploration, when the M-step is
             // expected to settle rather than find its basin.
             let mstep_maxiter = if k <= k1 { 3 } else { 5 };
-            // The withheld θ take their score step first and are pinned for every arm below.
+            // In the averaging phase the withheld θ take their score step first and are pinned for
+            // every arm below; in the exploration the arms move them and the step only collects.
             let (log_theta_lower, log_theta_upper) = {
                 let (mut lo, mut hi) = (log_theta_lower.clone(), log_theta_upper.clone());
                 if let Some(step) = score_step.as_mut() {
@@ -7549,7 +7551,7 @@ pub fn run_saem(
                     step.step(
                         &mut log_theta,
                         (&log_theta_lower, &log_theta_upper),
-                        gamma,
+                        (k > k1).then_some(gamma),
                         |at, lower, upper| {
                             let theta: Vec<f64> =
                                 (0..n_theta).map(|t| unpack_theta(t, at[t])).collect();
@@ -7564,7 +7566,7 @@ pub fn run_saem(
                             )
                         },
                     );
-                    for &t in &step.thetas {
+                    for &t in step.thetas.iter().filter(|_| k > k1) {
                         (lo[t], hi[t]) = (log_theta[t], log_theta[t]);
                     }
                 }
