@@ -51,25 +51,27 @@ use std::sync::Mutex;
 /// Purpose tag of this pass's random number streams.
 const STREAM_TAG: u64 = 555_000_000;
 
-/// Draws per subject before the reported error is first read. Not derived: at 100 and 200 draws
-/// the two halves of a chain reported two thirds of the true error on the 11-state model.
-const FIRST_DRAWS: usize = 250;
-
-/// Draws per subject of SIR's reweighted marginal, which pays each at every parameter sample.
-/// On warfarin the error of its `ΔOFV` has SD 0.015 one standard error from the estimates,
-/// and weights move by half that.
-const SIR_DRAWS: usize = 50;
-
-/// Importance draws for a class's marginal likelihood, and their spread in posterior SDs (our
-/// own choices): the weights of a near-normal posterior then differ little.
-const WEIGHT_DRAWS: usize = 2000;
-const WEIGHT_SPREAD: f64 = 1.3;
+/// Draws per subject at most, over both chains; a grid has at most as many nodes. A bound on
+/// cost alone: reaching it reports no standard errors, never less accurate ones.
+const MAX_DRAWS: usize = 4000;
 const WEIGHT_TAG: u64 = 0x5745_4947;
 
-/// Gauss-Hermite nodes per effect, by the number of effects, for a subject with at most two:
-/// its expectations are then integrals and no draws are needed. Checked against a dense grid
-/// on single-event subjects, whose posteriors are the least normal.
-const NODES: [usize; 2] = [31, 21];
+/// Nodes per effect of the first Gauss-Hermite rule, the smallest exact on a normal posterior
+/// for the products of two quadratic scores. The next has `2n − 1`.
+const FIRST_NODES: usize = 3;
+
+/// Effects up to which a subject is integrated on a grid: `n^d` is then fewer evaluations than
+/// the draws. A matter of cost only, both ways meet the same error target.
+const GRID_DIMS: usize = 2;
+
+/// Nodes per effect of the finest rule a subject of `d` effects takes.
+fn max_nodes(d: usize) -> usize {
+    let mut n = FIRST_NODES;
+    while (2 * n - 1).pow(d as u32) <= MAX_DRAWS {
+        n = 2 * n - 1;
+    }
+    n
+}
 
 /// What a free coordinate is to the prior of `z`.
 enum Coord {
@@ -360,16 +362,29 @@ impl Moments {
     }
 }
 
+/// Importance draws for a class's `ln ∫ e^{−U}`, half from the normal at the mode and half
+/// from the effects' own distribution (a defensive mixture, Hesterberg 1995): a weight is then
+/// at most twice the likelihood of the data, and the variance at most twice that of the better
+/// half alone (Owen & Zhou 2000). Half and half is the choice that keeps that factor smallest.
+struct Weights {
+    rng: StdRng,
+    logs: Vec<f64>,
+}
+
 struct Subj<'a> {
-    /// `ln ∫ e^{−U}` in its class; 0 without a mixture.
-    ln_m: f64,
-    /// `None`: integrated by quadrature.
-    chain: Option<Sampler<'a>>,
+    /// Two independent chains. `None`: integrated on a grid.
+    chain: Option<[Sampler<'a>; 2]>,
     local: Local,
+    /// The sums of each chain, or twice those of the grid.
     halves: [Sums; 2],
-    /// Its class, the posterior probability of it, and the derivatives of `−ln p(class)`.
+    /// `ln ∫ e^{−U}` in its class, per half; 0 without a mixture.
+    ln_m: [f64; 2],
+    /// Nodes per effect of the grid, and the sums and `ln_m` of the rule before it.
+    nodes: usize,
+    coarse: Option<(Sums, f64)>,
+    weights: Option<[Weights; 2]>,
+    /// Its class and the derivatives of `−ln p(class)`.
     class: usize,
-    weight: f64,
     pi: DVector<f64>,
     d2pi: DMatrix<f64>,
 }
@@ -487,7 +502,7 @@ impl Problem<'_> {
             .cholesky()
             .map_or_else(|| prior.precision.clone().try_inverse(), |chol| Some(chol.inverse()))?;
         // The mode, and points beside it for what has to hold away from it too.
-        let sd = DVector::from_fn(d, |k, _| 0.5 * c[(k, k)].max(0.0).sqrt());
+        let sd = DVector::from_fn(d, |k, _| c[(k, k)].max(0.0).sqrt());
         let most = typical.iter().map(|t| t.1.len()).max().unwrap_or(1);
         let mut at = vec![(mode.clone(), g.clone())];
         for point in 0..=most {
@@ -496,13 +511,15 @@ impl Problem<'_> {
                 1 => &mode - &sd,
                 k => {
                     let mut z = mode.clone();
-                    z[(k - 2) % d] += 2.0 * sd[(k - 2) % d];
+                    z[(k - 2) % d] += sd[(k - 2) % d];
                     z
                 }
             };
             let g = joint(&z, false)?.0;
             at.push((z, g));
         }
+        // Agreement to the noise of the derivatives. A closed form that passes is wrong by at
+        // most this relative amount; one that fails takes the data path, which is exact too.
         let near = |a: f64, b: f64| (a - b).abs() <= 1e-7 * (1.0 + b.abs());
         let mut coords: Vec<Coord> = closed;
         for (a, coord) in coords.iter_mut().enumerate() {
@@ -536,7 +553,9 @@ impl Problem<'_> {
             });
             let u_a = DVector::from_fn(at.len(), |n, _| at[n].1[a]);
             let svd = data_g.clone().svd(true, true);
-            let Ok(dmu) = svd.solve(&u_a, 1e-12 * svd.singular_values.max()) else { continue };
+            // The usual numerical rank (Golub & Van Loan); the result is checked below.
+            let rank = f64::EPSILON * at.len().max(m) as f64 * svd.singular_values.max();
+            let Ok(dmu) = svd.solve(&u_a, rank) else { continue };
             if !(&data_g * &dmu - &u_a).iter().zip(u_a.iter()).all(|(r, &u)| near(u + r, u)) {
                 continue;
             }
@@ -664,14 +683,14 @@ impl Problem<'_> {
         nll(self.model, &self.population.subjects[i], self.params, z)
     }
 
-    /// The Gauss-Hermite nodes about subject `i`'s mode with the logs of their weights, their
-    /// largest, and `ln ∫ e^{−U}`.
-    fn nodes(&self, i: usize, local: &Local) -> (Vec<(DVector<f64>, f64)>, f64, f64) {
+    /// The nodes of the `n`-point Gauss-Hermite rule about subject `i`'s mode with the logs of
+    /// their weights, their largest, and `ln ∫ e^{−U}`.
+    fn nodes(&self, i: usize, local: &Local, n: usize) -> (Vec<(DVector<f64>, f64)>, f64, f64) {
         let d = local.field.mode.len();
-        let (x, w) = gauss_hermite(NODES[d - 1]);
-        let nodes: Vec<(DVector<f64>, f64)> = (0..x.len().pow(d as u32))
-            .map(|n| {
-                let at = |k: usize| n / x.len().pow(k as u32) % x.len();
+        let (x, w) = gauss_hermite(n);
+        let nodes: Vec<(DVector<f64>, f64)> = (0..n.pow(d as u32))
+            .map(|m| {
+                let at = |k: usize| m / n.pow(k as u32) % n;
                 let xi = DVector::from_fn(d, |k, _| x[at(k)]);
                 let z = &local.field.mode + &local.root * &xi * std::f64::consts::SQRT_2;
                 let lw = (0..d).map(|k| w[at(k)].ln()).sum::<f64>() + xi.norm_squared()
@@ -680,61 +699,81 @@ impl Problem<'_> {
             })
             .collect();
         let top = nodes.iter().map(|n| n.1).fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = nodes.iter().map(|n| (n.1 - top).exp()).sum();
         let volume = 0.5 * d as f64 * std::f64::consts::LN_2
             + local.root.diagonal().iter().map(|v| v.ln()).sum::<f64>();
-        (nodes, top, top + total.ln() + volume)
+        let ln = ln_sum(nodes.iter().map(|n| n.1)) + volume;
+        (nodes, top, ln)
     }
 
-    /// `ln ∫ e^{−U}` of subject `i` by importance sampling from its mode, for the posterior
-    /// probability of a class too large to integrate.
-    fn sampled_marginal(&self, i: usize, local: &Local, seed: u64) -> f64 {
+    /// Adds draws to `w` until it has `n`, and returns `ln ∫ e^{−U}`.
+    fn weight_draws(&self, i: usize, local: &Local, w: &mut Weights, n: usize) -> f64 {
         let d = local.field.mode.len();
-        let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(seed, &[WEIGHT_TAG, i as u64]));
-        let log: Vec<f64> = (0..WEIGHT_DRAWS)
-            .map(|_| {
-                let xi = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
-                let z = &local.field.mode + &local.root * &xi * WEIGHT_SPREAD;
-                let lw = 0.5 * xi.norm_squared() - self.nll(i, &z);
-                if lw.is_finite() {
-                    lw
+        let half_ln_tau = 0.5 * std::f64::consts::TAU.ln();
+        let precision = &local.prior.precision;
+        let prior_root = precision.clone().cholesky().map(|c| c.l());
+        let Some(prior_root) = prior_root else { return f64::NAN };
+        let ln_det = |m: &DMatrix<f64>| m.diagonal().iter().map(|v| v.ln()).sum::<f64>();
+        while w.logs.len() < n {
+            for from_prior in [false, true] {
+                let xi = DVector::from_fn(d, |_, _| w.rng.sample::<f64, _>(StandardNormal));
+                let z = if from_prior {
+                    match prior_root.tr_solve_lower_triangular(&xi) {
+                        Some(z) => z,
+                        None => return f64::NAN,
+                    }
                 } else {
-                    f64::NEG_INFINITY
-                }
-            })
-            .collect();
-        let top = log.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let mean = log.iter().map(|v| (v - top).exp()).sum::<f64>() / WEIGHT_DRAWS as f64;
-        let volume = 0.5 * d as f64 * std::f64::consts::TAU.ln()
-            + d as f64 * WEIGHT_SPREAD.ln()
-            + local.root.diagonal().iter().map(|v| v.ln()).sum::<f64>();
-        top + mean.ln() + volume
+                    &local.field.mode + &local.root * &xi
+                };
+                let Some(a) = local.root.solve_lower_triangular(&(&z - &local.field.mode)) else {
+                    return f64::NAN;
+                };
+                let at_mode = -0.5 * a.norm_squared() - ln_det(&local.root);
+                let at_prior = -0.5 * z.dot(&(precision * &z)) + ln_det(&prior_root);
+                let q = ln_sum([at_mode, at_prior].into_iter())
+                    - std::f64::consts::LN_2
+                    - d as f64 * half_ln_tau;
+                let lw = -self.nll(i, &z) - q;
+                w.logs.push(if lw.is_finite() { lw } else { f64::NEG_INFINITY });
+            }
+        }
+        ln_sum(w.logs.iter().copied()) - (w.logs.len() as f64).ln()
     }
 
-    /// Subject `i`'s expectations by Gauss-Hermite quadrature around its mode, both halves the
-    /// same: there is no Monte Carlo error.
-    fn integrate(&self, i: usize, s: &mut Subj<'_>) -> Option<()> {
-        let local = &s.local;
-        let (nodes, top, _) = self.nodes(i, local);
+    /// Subject `i`'s expectations by the `n`-point rule, and `ln ∫ e^{−U}`.
+    fn integrate(&self, i: usize, local: &Local, n: usize) -> Option<(Sums, f64)> {
+        let (nodes, top, ln) = self.nodes(i, local, n);
         let total: f64 = nodes.iter().map(|n| (n.1 - top).exp()).sum();
         let mut sums = Sums::new(self.free.len());
         for (z, lw) in &nodes {
             // A node below rounding of the sum also need not be one the solver can take.
             let w = (lw - top).exp() / total;
-            if w > 1e-17 {
+            if w > f64::EPSILON {
                 let (gz, score) = self.scores(i, local, z)?;
                 self.weigh(i, local, z, gz, score, &mut sums, w)?;
             }
         }
-        s.halves = [sums.clone(), sums];
-        Some(())
+        Some((sums, ln))
     }
 
-    /// `block` more draws of subject `i`, the first half of them into the first half.
-    fn draw(&self, i: usize, s: &mut Subj<'_>, block: usize) -> Option<()> {
-        let Some(chain) = s.chain.as_mut() else {
-            return if s.halves[0].n > 0.0 { Some(()) } else { self.integrate(i, s) };
+    /// Brings subject `i` to `draws` draws per chain, or to the rule of `nodes` nodes.
+    fn draw(&self, i: usize, s: &mut Subj<'_>, draws: usize, nodes: usize) -> Option<()> {
+        let Some(chains) = s.chain.as_mut() else {
+            let nodes = nodes.min(max_nodes(s.local.field.mode.len()));
+            while s.nodes < nodes {
+                let n = if s.nodes == 0 { FIRST_NODES } else { 2 * s.nodes - 1 };
+                let (sums, ln) = self.integrate(i, &s.local, n)?;
+                let before = std::mem::replace(&mut s.halves, [sums.clone(), sums]);
+                s.coarse = (s.nodes > 0).then(|| (before[0].clone(), s.ln_m[0]));
+                s.ln_m = [if s.weights.is_some() { ln } else { 0.0 }; 2];
+                s.nodes = n;
+            }
+            return Some(());
         };
+        if let Some(weights) = s.weights.as_mut() {
+            for (ln_m, w) in s.ln_m.iter_mut().zip(weights) {
+                *ln_m = self.weight_draws(i, &s.local, w, draws);
+            }
+        }
         let p = self.free.len();
         let data = s.local.data();
         // Every coordinate closed or a lone residual scale: the transition that made the draw
@@ -742,25 +781,26 @@ impl Problem<'_> {
         let reuse = data.len() <= 1
             && (data.iter())
                 .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
-        for n in 0..block {
-            let subject = &self.population.subjects[i];
-            let z = DVector::from_vec(levels::compact(self.model, subject, chain.draw()));
-            let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
-                Some((gz, at, at_doubled)) => {
-                    // The closed `U_a` at fixed `η` plus `t·g` is the prior's own `t'Ω⁻¹η`,
-                    // the score at fixed `φ`.
-                    let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
-                        Coord::Data { scales: Some(n), .. } => {
-                            n - 8.0 / 3.0 * (at - at_doubled + n * std::f64::consts::LN_2)
-                        }
-                        c => s.local.prior.score(c, &z).unwrap_or(0.0),
-                    });
-                    (DVector::from_column_slice(gz), score)
-                }
-                None => self.scores(i, &s.local, &z)?,
-            };
-            let half = usize::from(n >= block - block / 2);
-            self.weigh(i, &s.local, &z, gz, score, &mut s.halves[half], 1.0)?;
+        for (chain, sums) in chains.iter_mut().zip(&mut s.halves) {
+            while sums.n < draws as f64 {
+                let subject = &self.population.subjects[i];
+                let z = DVector::from_vec(levels::compact(self.model, subject, chain.draw()));
+                let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
+                    Some((gz, at, at_doubled)) => {
+                        // The closed `U_a` at fixed `η` plus `t·g` is the prior's own
+                        // `t'Ω⁻¹η`, the score at fixed `φ`.
+                        let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
+                            Coord::Data { scales: Some(n), .. } => {
+                                n - 8.0 / 3.0 * (at - at_doubled + n * std::f64::consts::LN_2)
+                            }
+                            c => s.local.prior.score(c, &z).unwrap_or(0.0),
+                        });
+                        (DVector::from_column_slice(gz), score)
+                    }
+                    None => self.scores(i, &s.local, &z)?,
+                };
+                self.weigh(i, &s.local, &z, gz, score, sums, 1.0)?;
+            }
         }
         Some(())
     }
@@ -788,11 +828,19 @@ fn classes_of(x_hat: &[f64], params: &ModelParameters) -> Vec<(ModelParameters, 
 }
 
 /// What a pass over the subjects' posteriors runs on: a problem per class, where each of its
-/// free coordinates is among the fit's, and every subject's state in every class.
+/// free coordinates is among the fit's, every subject's state in every class and, of a
+/// mixture, its `ln p(class)`.
 struct Setup<'a> {
     problems: Vec<Problem<'a>>,
     places: Vec<Vec<usize>>,
     subjects: Vec<Vec<Mutex<Subj<'a>>>>,
+    lnp: Vec<Vec<f64>>,
+}
+
+/// Each class's posterior probability from `ln p(class)` and `ln ∫ e^{−U}` in it.
+fn posterior(joint: impl Iterator<Item = f64> + Clone) -> Vec<f64> {
+    let total = ln_sum(joint.clone());
+    joint.map(|v| (v - total).exp()).collect()
 }
 
 /// `Err`: why this model is not served, with nothing computed.
@@ -839,7 +887,9 @@ fn setup<'a>(
         mixture_ofv_cached(model, population, params, &tight, None, None)
     });
 
-    let subjects: Vec<Option<Vec<Mutex<Subj>>>> = crate::par::map(n_subjects, |i| {
+    let seed = sampling.saem_seed.unwrap_or(12345);
+    #[allow(clippy::type_complexity)]
+    let subjects: Vec<Option<(Vec<Mutex<Subj>>, Vec<f64>)>> = crate::par::map(n_subjects, |i| {
         let subject = &population.subjects[i];
         // `ln p(class)` and its derivatives in `θ`.
         let prior = match mixture {
@@ -852,7 +902,6 @@ fn setup<'a>(
             None => None,
         };
         let mut states = Vec::with_capacity(problems.len());
-        let mut marginals = Vec::with_capacity(problems.len());
         for (c, problem) in problems.iter().enumerate() {
             let _class = guard(c);
             let (eta, kappa) = match &modes {
@@ -862,44 +911,59 @@ fn setup<'a>(
             let mode = stacked_mode(model, subject, eta, kappa)?.into_owned();
             let mode = DVector::from_vec(levels::compact(model, subject, mode));
             let local = problem.local(i, mode)?;
-            let integrated = local.field.mode.len() <= NODES.len()
+            let integrated = local.field.mode.len() <= GRID_DIMS
                 && !problem.jumps(i, local.field.mode.len()).contains(&true);
-            if mixture.is_some() {
-                let seed = sampling.saem_seed.unwrap_or(12345);
-                marginals.push(if integrated {
-                    problem.nodes(i, &local).2
-                } else {
-                    problem.sampled_marginal(i, &local, seed)
-                });
-            }
             #[rustfmt::skip]
-            let chain = (!integrated).then(|| Sampler::new(
+            let chain = (!integrated).then(|| [0, 1].map(|h| Sampler::new(
                 model, population, i, problem.params, eta,
-                kappa.map_or(&[][..], Vec::as_slice), sampling, STREAM_TAG,
-            ));
+                kappa.map_or(&[][..], Vec::as_slice), sampling, STREAM_TAG + h,
+            )));
+            let weights = mixture.map(|_| {
+                [0, 1].map(|h| Weights {
+                    rng: StdRng::seed_from_u64(crate::rng::stream_seed(
+                        seed,
+                        &[WEIGHT_TAG + h, c as u64, i as u64],
+                    )),
+                    logs: Vec::new(),
+                })
+            });
             let q = problem.free.len();
-            states.push(Subj {
+            let mut state = Subj {
                 chain,
                 local,
                 halves: [Sums::new(q), Sums::new(q)],
+                ln_m: [0.0; 2],
+                nodes: 0,
+                coarse: None,
+                weights,
                 class: c,
-                weight: 1.0,
-                ln_m: marginals.get(c).copied().unwrap_or(0.0),
                 pi: DVector::zeros(p),
                 d2pi: DMatrix::zeros(p, p),
-            });
+            };
+            // A class's probability before any draw of its chains.
+            if mixture.is_some() {
+                if let Some(w) = state.weights.as_mut() {
+                    if state.chain.is_some() {
+                        for (ln_m, w) in state.ln_m.iter_mut().zip(w) {
+                            *ln_m = problem.weight_draws(i, &state.local, w, first_draws(sampling));
+                        }
+                    } else {
+                        state.ln_m = [problem.nodes(i, &state.local, 2 * FIRST_NODES - 1).2; 2];
+                    }
+                }
+            }
+            states.push(state);
         }
+        let mut ln_p = Vec::new();
         if let Some((lnp, (d1, d2))) = prior {
-            let joint: Vec<f64> = lnp.iter().zip(&marginals).map(|(a, b)| a + b).collect();
-            let top = joint.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let total: f64 = joint.iter().map(|v| (v - top).exp()).sum();
+            let weight =
+                posterior(states.iter().map(|s| lnp[s.class] + ln_sum(s.ln_m.into_iter())));
             let n_theta = params.theta.len();
             // `dθ/dx` and `d²θ/dx²`.
             let log = |a: usize| theta_packs_log(params.theta_lower[a]);
             let chain = |a: usize| if log(a) { params.theta[a] } else { 1.0 };
             for s in &mut states {
                 let c = s.class;
-                s.weight = (joint[c] - top).exp() / total;
                 for (u, &a) in free.iter().enumerate().filter(|(_, &a)| a < n_theta) {
                     s.pi[u] = -d1[c][a] * chain(a);
                     for (v, &b) in free.iter().enumerate().filter(|(_, &b)| b < n_theta) {
@@ -908,18 +972,27 @@ fn setup<'a>(
                     }
                 }
             }
-            if states.iter().any(|s| !s.weight.is_finite()) {
+            if weight.iter().any(|w| !w.is_finite()) {
                 return None;
             }
-            // A class the subject cannot be in adds nothing, and need not be sampled.
-            states.retain(|s| s.weight > 1e-12);
+            // A class whose probability is below rounding adds nothing.
+            let mut w = weight.iter();
+            states.retain(|_| w.next().is_some_and(|&w| w > f64::EPSILON));
+            ln_p = lnp;
         }
-        Some(states.into_iter().map(Mutex::new).collect())
+        Some((states.into_iter().map(Mutex::new).collect(), ln_p))
     });
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
         return Err("no exact derivatives of the joint likelihood for some subject".into());
     };
-    Ok(Setup { problems, places, subjects })
+    let (subjects, lnp) = subjects.into_iter().unzip();
+    Ok(Setup { problems, places, subjects, lnp })
+}
+
+/// Draws per chain of the first look: as many as its burn-in, so that the start weighs no
+/// more than the draws do. The error is unbiased at any number; it decides what follows.
+fn first_draws(sampling: &FitOptions) -> usize {
+    sampling.saem_conddist_burnin.max(1)
 }
 
 /// `U` of a subject at its effects `z`.
@@ -937,18 +1010,32 @@ fn nll(
     individual_nll_iov(model, subject, theta, eta, &kappas, omega, iov, &sigma.values)
 }
 
+/// Points of a subject's effects in one class, each with `ln` of its weight plus `U` at the
+/// estimates, their `ln Σ` of weighted likelihoods there and `ln ∫ e^{−U}` in the class.
+struct Points {
+    points: Vec<(DVector<f64>, f64)>,
+    at: f64,
+    ln_m: f64,
+}
+
 /// A subject's effects in one class with their weights, to score the likelihood elsewhere.
 struct Cloud {
     class: usize,
-    /// `ln ∫ e^{−U}` in the class; 0 without a mixture.
-    ln_m: f64,
     field: Field,
     /// `−∂μ/∂x`: how `η` moves at a fixed `φ = η + μ(x)`.
     typical: DMatrix<f64>,
-    /// Quadrature nodes or draws, each with `ln` of its weight plus `U` at the estimates.
-    points: Vec<(DVector<f64>, f64)>,
-    /// `ln Σ` of the weighted likelihoods at the estimates.
-    at_estimates: f64,
+    /// The two chains, or twice the grid.
+    halves: [Points; 2],
+    /// The grid before it.
+    coarse: Option<Points>,
+}
+
+/// `ln ∫ e^{−U}` of each part a subject's likelihood is read from.
+#[derive(Clone, Copy)]
+enum Part {
+    Both,
+    Half(usize),
+    Coarse,
 }
 
 fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
@@ -971,11 +1058,13 @@ pub(crate) struct Marginal<'a> {
 }
 
 impl<'a> Marginal<'a> {
-    /// `joint`: each subject's mode as SIR holds it, `η` then every `κ`. `Err`: why this model
-    /// is not served.
+    /// `joint`: each subject's mode as SIR holds it, `η` then every `κ`. Draws and nodes are
+    /// added until the error of `ln L` at each of `probes` is at most `target`. `Err`: why
+    /// this model is not served.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         params: &ModelParameters, model: &'a CompiledModel, population: &'a Population,
-        joint: &[DVector<f64>], options: &FitOptions,
+        joint: &[DVector<f64>], options: &FitOptions, probes: &[ModelParameters], target: f64,
     ) -> Result<Marginal<'a>, String> {
         let eta_hats: Vec<DVector<f64>> =
             joint.iter().map(|v| v.rows(0, model.n_eta).into_owned()).collect();
@@ -989,71 +1078,127 @@ impl<'a> Marginal<'a> {
         let free = estimated(params);
         let classes = classes_of(&x_hat, params);
         let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
-        let Setup { problems, subjects: subjects_states, .. } = setup(
+        let Setup { problems, subjects: states, .. } = setup(
             params, model, population, params, &classes, &free, &eta_hats, &kappas, &sampling,
         )?;
-        let clouds = crate::par::map(population.subjects.len(), |i| {
-            let subject = &population.subjects[i];
-            let mut clouds = Vec::with_capacity(subjects_states[i].len());
-            for state in &subjects_states[i] {
-                let state = &mut *state.lock().ok()?;
-                let problem = &problems[state.class];
-                let _class =
-                    model.mixture.is_some().then(|| MixtureClassGuard::enter(state.class + 1));
-                let points: Vec<(DVector<f64>, f64)> = match state.chain.as_mut() {
-                    None => {
-                        let (nodes, top, _) = problem.nodes(i, &state.local);
-                        // The nodes which carry the integral; each costs the same.
-                        (nodes.into_iter())
-                            .filter(|(_, lw)| *lw > top - 25.0)
-                            .map(|(z, lw)| {
-                                let u = problem.nll(i, &z);
-                                (z, lw + u)
-                            })
-                            .collect()
-                    }
-                    Some(chain) => (0..SIR_DRAWS)
-                        .map(|_| {
-                            let z = levels::compact(model, subject, chain.draw());
-                            let z = DVector::from_vec(z);
-                            let u = problem.nll(i, &z);
-                            (z, u)
-                        })
-                        .collect(),
-                };
-                let at_estimates = ln_sum(points.iter().map(|(z, w)| w - problem.nll(i, z)));
-                if !at_estimates.is_finite() {
-                    return None;
-                }
-                clouds.push(Cloud {
-                    class: state.class,
-                    ln_m: state.ln_m,
-                    field: state.local.field.clone(),
-                    typical: state.local.second.t.clone(),
-                    points,
-                    at_estimates,
-                });
-            }
-            Some(clouds)
-        });
-        let subjects = clouds.into_iter().collect::<Option<Vec<_>>>();
-        // `problems` and its states borrow `classes`.
-        let free: Vec<Vec<usize>> = problems.into_iter().map(|p| p.free).collect();
-        drop(subjects_states);
-        Ok(Marginal {
+        let packed: Vec<(Vec<f64>, Vec<usize>)> = (classes.iter().zip(&problems))
+            .map(|((_, x), problem)| (x.clone(), problem.free.clone()))
+            .collect();
+        let mut marginal = Marginal {
             model,
             population,
             theta: params.theta.clone(),
-            classes: classes.into_iter().map(|c| c.1).zip(free).collect(),
-            subjects: subjects.ok_or("no finite likelihood at the estimates for some subject")?,
-        })
+            classes: packed,
+            subjects: population.subjects.iter().map(|_| Vec::new()).collect(),
+        };
+        let (mut draws, mut nodes) = (first_draws(&sampling), 2 * FIRST_NODES - 1);
+        loop {
+            let clouds = crate::par::map(population.subjects.len(), |i| {
+                let subject = &population.subjects[i];
+                let mut clouds = Vec::with_capacity(states[i].len());
+                for (k, state) in states[i].iter().enumerate() {
+                    let state = &mut *state.lock().ok()?;
+                    let problem = &problems[state.class];
+                    let _class =
+                        model.mixture.is_some().then(|| MixtureClassGuard::enter(state.class + 1));
+                    let old = marginal.subjects[i].get(k);
+                    let at_points = |points: Vec<(DVector<f64>, f64)>, ln_m: f64| {
+                        let at = ln_sum(points.iter().map(|(z, w)| w - problem.nll(i, z)));
+                        at.is_finite().then_some(Points { points, at, ln_m })
+                    };
+                    let (halves, coarse) = match state.chain.as_mut() {
+                        None => {
+                            let n = nodes.min(max_nodes(state.local.field.mode.len()));
+                            let rule = |n: usize| {
+                                let (nodes, top, ln) = problem.nodes(i, &state.local, n);
+                                // Below rounding of the sum at the estimates.
+                                let points = (nodes.into_iter())
+                                    .filter(|(_, lw)| *lw > top + f64::EPSILON.ln())
+                                    .map(|(z, lw)| {
+                                        let u = problem.nll(i, &z);
+                                        (z, lw + u)
+                                    })
+                                    .collect();
+                                at_points(points, if state.weights.is_some() { ln } else { 0.0 })
+                            };
+                            ([rule(n)?, rule(n)?], Some(rule(n / 2 + 1)?))
+                        }
+                        Some(chains) => {
+                            if let Some(weights) = state.weights.as_mut() {
+                                for (ln_m, w) in state.ln_m.iter_mut().zip(weights) {
+                                    *ln_m = problem.weight_draws(i, &state.local, w, draws);
+                                }
+                            }
+                            let mut halves = Vec::with_capacity(2);
+                            for (h, chain) in chains.iter_mut().enumerate() {
+                                let mut points =
+                                    old.map_or_else(Vec::new, |c| c.halves[h].points.clone());
+                                while points.len() < draws {
+                                    let z = levels::compact(model, subject, chain.draw());
+                                    let z = DVector::from_vec(z);
+                                    let u = problem.nll(i, &z);
+                                    points.push((z, u));
+                                }
+                                halves.push(at_points(points, state.ln_m[h])?);
+                            }
+                            (halves.try_into().ok()?, None)
+                        }
+                    };
+                    clouds.push(Cloud {
+                        class: state.class,
+                        field: state.local.field.clone(),
+                        typical: state.local.second.t.clone(),
+                        halves,
+                        coarse,
+                    });
+                }
+                Some(clouds)
+            });
+            marginal.subjects = (clouds.into_iter().collect::<Option<Vec<_>>>())
+                .ok_or("no finite likelihood at the estimates for some subject")?;
+            // The Monte Carlo variance and the grid's bias, at the probe where they are
+            // largest.
+            let (mut variance, mut bias) = (0.0f64, 0.0f64);
+            for probe in probes {
+                let parts = [Part::Both, Part::Half(0), Part::Half(1), Part::Coarse];
+                let [all, a, b, coarse] = parts.map(|part| marginal.ratios(probe, part));
+                let v: f64 = a.iter().zip(&b).map(|(a, b)| 0.25 * (a - b).powi(2)).sum();
+                let c: f64 = all.iter().zip(&coarse).map(|(a, b)| a - b).sum();
+                (variance, bias) = (variance.max(v), bias.max(c.abs()));
+            }
+            let error = variance.sqrt() + bias;
+            let sampled =
+                states.iter().flatten().any(|s| s.lock().is_ok_and(|s| s.chain.is_some()));
+            let more = sampled && draws < MAX_DRAWS / 2;
+            let finer = bias > 0.0 && nodes < max_nodes(1);
+            if error.is_nan() || error <= target || !(more || finer) {
+                break;
+            }
+            if more && (variance.sqrt() >= bias || !finer) {
+                draws = (2 * draws).min(MAX_DRAWS / 2);
+            } else {
+                nodes = 2 * nodes - 1;
+            }
+            if options.verbose {
+                eprintln!("  SIR: error of ln L {error:.3}, target {target:.3}");
+            }
+        }
+        if options.verbose {
+            eprintln!("  SIR: {draws} draws per chain, {nodes} nodes per effect");
+        }
+        Ok(marginal)
     }
 
-    /// `−2 ln L(params) + 2 ln L(estimates)`. The points move with the parameters, at a fixed
-    /// `φ` for a typical value and then along the field, `z' = z + (T + v(z))·Δx`: an affine
-    /// change of variables, exact for any such map, which keeps the weights near one because
-    /// the points follow their posterior.
+    /// `−2 ln L(params) + 2 ln L(estimates)`.
     pub(crate) fn delta_ofv(&self, params: &ModelParameters) -> f64 {
+        -2.0 * self.ratios(params, Part::Both).iter().sum::<f64>()
+    }
+
+    /// Each subject's `ln L(params) − ln L(estimates)` from `part` of its points. The points
+    /// move with the parameters, at a fixed `φ` for a typical value and then along the field,
+    /// `z' = z + (T + v(z))·Δx`: an affine change of variables, exact for any such map, which
+    /// keeps the weights near one because the points follow their posterior.
+    fn ratios(&self, params: &ModelParameters, part: Part) -> Vec<f64> {
         let (model, mixture) = (self.model, self.model.mixture.as_ref());
         let at: Vec<(ModelParameters, DVector<f64>)> = (self.classes.iter().enumerate())
             .map(|(c, (x_hat, free))| {
@@ -1066,9 +1211,8 @@ impl<'a> Marginal<'a> {
                 (cp, dx)
             })
             .collect();
-        let mut total = 0.0;
-        for (i, clouds) in self.subjects.iter().enumerate() {
-            let subject = &self.population.subjects[i];
+        let mut out = Vec::with_capacity(self.subjects.len());
+        for (subject, clouds) in self.population.subjects.iter().zip(&self.subjects) {
             let lnp = |theta: &[f64]| {
                 mixture.map(|spec| eval_mixing_log_probs(spec, theta, &subject.covariates))
             };
@@ -1085,47 +1229,69 @@ impl<'a> Marginal<'a> {
                 }
                 let centre = &field.mode + (&field.l + &cloud.typical) * dx;
                 let volume = a.determinant().abs().ln();
-                let moved = ln_sum(cloud.points.iter().map(|(z, w)| {
-                    let z = &centre + &a * (z - &field.mode);
-                    let u = w - nll(model, subject, cp, &z);
-                    if u.is_nan() {
-                        f64::NEG_INFINITY
-                    } else {
-                        u
-                    }
-                }));
-                let ratio = moved - cloud.at_estimates + volume;
+                let [first, second] = &cloud.halves;
+                let parts = match part {
+                    Part::Both => vec![first, second],
+                    Part::Half(h) => vec![&cloud.halves[h]],
+                    Part::Coarse => match &cloud.coarse {
+                        Some(coarse) => vec![coarse],
+                        None => vec![first, second],
+                    },
+                };
+                let moved = ln_sum(
+                    (parts.iter().flat_map(|p| &p.points))
+                        .map(|(z, w)| {
+                            let z = &centre + &a * (z - &field.mode);
+                            let u = w - nll(model, subject, cp, &z);
+                            if u.is_nan() {
+                                f64::NEG_INFINITY
+                            } else {
+                                u
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                );
+                let ratio = moved - ln_sum(parts.iter().map(|p| p.at)) + volume;
                 let (before, after) = match (&then, &now) {
                     (Some(t), Some(n)) => {
-                        (t[cloud.class] + cloud.ln_m, n[cloud.class] + cloud.ln_m)
+                        let ln_m = ln_sum(parts.iter().map(|p| p.ln_m)) - (parts.len() as f64).ln();
+                        (t[cloud.class] + ln_m, n[cloud.class] + ln_m)
                     }
                     _ => (0.0, 0.0),
                 };
                 terms.push((before, after + ratio));
             }
-            total += ln_sum(terms.iter().map(|t| t.1)) - ln_sum(terms.iter().map(|t| t.0));
+            out.push(ln_sum(terms.iter().map(|t| t.1)) - ln_sum(terms.iter().map(|t| t.0)));
         }
-        -2.0 * total
+        out
     }
 }
 
-/// The largest relative Monte Carlo error of a standard error, from the two halves of every
-/// subject's chain: `√(Σᵢ (c'(I_i1 − I_i2)c)² / 4) / (2 C_aa)`, `c` column `a` of `C = I⁻¹`.
-fn monte_carlo_error(info: &DMatrix<f64>, halves: &[DMatrix<f64>]) -> Option<f64> {
-    // Integrated subjects only: an `I` that is not positive definite is then the estimate's,
-    // and no more work changes it.
-    if halves.iter().all(|d| d.iter().all(|&v| v == 0.0)) {
-        return Some(0.0);
+/// The relative Monte Carlo error and grid error of a standard error, each the largest over
+/// the coordinates. `halves` is the difference of each subject's information between its two
+/// independent halves, so `E (c'(I_i1 − I_i2)c)² / 4` is the variance of `c' I_i c` whatever
+/// the autocorrelation in a chain, and `c` column `a` of `C = I⁻¹` gives `δC_aa`. `grid` is
+/// the sum over subjects of what the last finer rule changed.
+fn errors(
+    info: &DMatrix<f64>, halves: &[DMatrix<f64>], grid: &DMatrix<f64>, sampled: bool,
+) -> Option<(f64, f64)> {
+    let Some(chol) = info.clone().cholesky() else {
+        // With a grid alone an `I` that is not positive definite is the estimate's once the
+        // rules agree.
+        return (!sampled).then(|| (0.0, grid.norm() / info.norm()));
+    };
+    let cov = chol.inverse();
+    let (mut mc, mut rule) = (0.0f64, 0.0f64);
+    for a in 0..cov.ncols() {
+        let c = cov.column(a);
+        let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
+        // `δ√C_aa / √C_aa = δC_aa / 2 C_aa`.
+        let scale = 2.0 * cov[(a, a)];
+        mc = mc.max(var.sqrt() / scale);
+        rule = rule.max(c.dot(&(grid * c)).abs() / scale);
     }
-    let cov = info.clone().cholesky()?.inverse();
-    let worst = (0..cov.ncols())
-        .map(|a| {
-            let c = cov.column(a);
-            let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
-            var.sqrt() / (2.0 * cov[(a, a)])
-        })
-        .fold(0.0, f64::max);
-    Some(worst).filter(|w| w.is_finite())
+    Some((mc, rule)).filter(|(a, b)| a.is_finite() && b.is_finite())
 }
 
 /// The covariance step of a SAEM estimate. `Err`: why this model is not served, with
@@ -1153,7 +1319,7 @@ pub(crate) fn covariance_step(
     // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
     let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
     let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
-    let Setup { problems, places, subjects } =
+    let Setup { problems, places, subjects, lnp } =
         setup(template, model, population, &params, &classes, &free, eta_hats, kappas, &sampling)?;
     let n_subjects = population.subjects.len();
     // A time or a switch moved by a theta through the prior alone leaves the likelihood given
@@ -1174,37 +1340,63 @@ pub(crate) fn covariance_step(
         ));
     }
 
-    // A standard error from `N` subjects is itself known to about `1/√(2N)`: draw until the
-    // Monte Carlo error is below that, in one block and then doubling, at most 16 blocks' worth
-    // (our own choice: an error four times the target after the first block still reaches it).
+    // A standard error from `N` subjects is itself uncertain by about `1/√(2N)`. An error of
+    // the computation of relative size `τ` lowers the coverage of a 95% interval by `0.44 τ²`,
+    // so at that size by `0.22/N`, and the two together are at most `√2` times the first.
     let target = 1.0 / (2.0 * n_subjects as f64).sqrt();
-    let max_draws = 16 * FIRST_DRAWS;
-    let mut drawn = 0;
+    let sampled = subjects.iter().flatten().any(|s| s.lock().is_ok_and(|s| s.chain.is_some()));
+    let (mut draws, mut nodes) = (first_draws(&sampling), 2 * FIRST_NODES - 1);
     let (info, score, s, error) = loop {
-        let block = if drawn == 0 { FIRST_DRAWS } else { drawn.min(max_draws - drawn) };
         let done = crate::par::map(n_subjects, |i| {
             if crate::cancel::is_cancelled(&options.cancel) {
                 return None;
             }
             let mut data = vec![false; p];
-            let mut halves = [0, 1].map(|_| Moments {
+            let zero = || Moments {
                 s: DVector::zeros(p),
                 ss: DMatrix::zeros(p, p),
                 q: DMatrix::zeros(p, p),
-            });
+            };
+            let mut states = Vec::with_capacity(subjects[i].len());
             for state in &subjects[i] {
                 let mut state = state.lock().ok()?;
                 let c = state.class;
                 let _class = guard(c);
-                problems[c].draw(i, &mut state, block)?;
+                problems[c].draw(i, &mut state, draws, nodes)?;
                 for (&a, coord) in places[c].iter().zip(&state.local.coords) {
                     data[a] |= matches!(coord, Coord::Data { .. });
                 }
-                for (half, sums) in halves.iter_mut().zip(&state.halves) {
-                    half.add(sums, state.weight, &places[c], &state.pi, &state.d2pi);
-                }
+                states.push(state);
             }
-            Some(estimates(&data, &halves))
+            // The two halves, and the subject as the rule before the last had it.
+            let weights = |ln_m: &dyn Fn(&Subj) -> f64| match lnp[i].is_empty() {
+                true => vec![1.0; states.len()],
+                false => posterior(states.iter().map(|s| lnp[i][s.class] + ln_m(s))),
+            };
+            let half = |h: usize| {
+                let mut m = zero();
+                for (state, w) in states.iter().zip(weights(&|s| s.ln_m[h])) {
+                    let c = state.class;
+                    m.add(&state.halves[h], w, &places[c], &state.pi, &state.d2pi);
+                }
+                m
+            };
+            let (g, info, diff) = estimates(&data, &[half(0), half(1)]);
+            let mut rule = DMatrix::zeros(p, p);
+            if states.iter().any(|s| s.coarse.is_some()) {
+                let coarse = || {
+                    let mut m = zero();
+                    let ln_m = |s: &Subj| s.coarse.as_ref().map_or(s.ln_m[0], |c| c.1);
+                    for (state, w) in states.iter().zip(weights(&ln_m)) {
+                        let c = state.class;
+                        let sums = state.coarse.as_ref().map_or(&state.halves[0], |c| &c.0);
+                        m.add(sums, w, &places[c], &state.pi, &state.d2pi);
+                    }
+                    m
+                };
+                rule = &info - estimates(&data, &[coarse(), coarse()]).1;
+            }
+            Some((g, info, diff, rule))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
             return Ok(CovStepOutcome::skipped());
@@ -1212,15 +1404,16 @@ pub(crate) fn covariance_step(
         let Some(done) = done.into_iter().collect::<Option<Vec<_>>>() else {
             return Err("no exact derivatives of the joint likelihood at some draw".into());
         };
-        drawn += block;
         let mut info = DMatrix::zeros(p, p);
         let mut score = DVector::zeros(p);
         let mut s = DMatrix::zeros(p, p);
+        let mut grid = DMatrix::zeros(p, p);
         let mut halves = Vec::with_capacity(n_subjects);
-        for (g, i, diff) in done {
+        for (g, i, diff, rule) in done {
             s.ger(1.0, &g, &g, 1.0);
             score += g;
             info += i;
+            grid += rule;
             halves.push(diff);
         }
         // Parameter priors are part of the objective that was minimised; `add_hessian` is of
@@ -1236,9 +1429,26 @@ pub(crate) fn covariance_step(
                 },
             );
         }
-        let error = monte_carlo_error(&info, &halves);
-        if drawn >= max_draws || error.is_some_and(|e| e <= target) {
-            break (info, score, s, error);
+        let error = errors(&info, &halves, &grid, sampled);
+        if options.verbose {
+            eprintln!(
+                "  [covariance] {draws} draws per chain, {nodes} nodes: error (draws, grid) \
+                 {error:?}, target {target:.3}"
+            );
+        }
+        // More of whichever errs more, while there is more to be had.
+        let more = sampled && draws < MAX_DRAWS / 2;
+        let finer = grid.iter().any(|&v| v != 0.0) && nodes < max_nodes(1);
+        let (mc, rule) = error.unwrap_or((f64::INFINITY, f64::INFINITY));
+        if mc + rule <= target || !(more || finer) {
+            break (info, score, s, error.map(|(a, b)| a + b));
+        }
+        let both = error.is_none();
+        if more && (both || mc >= rule || !finer) {
+            draws = (2 * draws).min(MAX_DRAWS / 2);
+        }
+        if finer && (both || mc < rule || !more) {
+            nodes = 2 * nodes - 1;
         }
     };
 
@@ -1247,11 +1457,12 @@ pub(crate) fn covariance_step(
     if !error.is_some_and(|e| e <= target) {
         let reached = error.map_or_else(
             || "the observed information is not positive definite".to_string(),
-            |e| format!("their Monte Carlo error is still {:.0}%", 100.0 * e),
+            |e| format!("their numerical error is still {:.0}%", 100.0 * e),
         );
         warnings.push(format!(
-            "SAEM standard errors: after {drawn} draws per subject, the most this pass takes, \
+            "SAEM standard errors: after {} draws per subject, the most this pass takes, \
              {reached} (target {:.0}%), so none are reported.",
+            2 * draws,
             100.0 * target
         ));
         return Ok(CovStepOutcome {
@@ -1308,9 +1519,6 @@ pub(crate) fn covariance_step(
              on it is predicted to lower the OFV by {d:.2}. The standard errors are taken \
              at the reported estimates. Raise n_exploration / n_convergence."
         ));
-    }
-    if options.verbose {
-        eprintln!("  [covariance] Louis' formula, {drawn} draws per subject");
     }
     let matrix = cov.map(|c| embed_free(&c, &free, n));
     Ok(CovStepOutcome {
@@ -1703,7 +1911,8 @@ mod tests {
         let (model, pop, modes) = beside_phi();
         let params = &model.default_params;
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
-        let marginal = Marginal::new(params, &model, &pop, &modes, &options).expect("served");
+        let marginal =
+            Marginal::new(params, &model, &pop, &modes, &options, &[], 0.0).expect("served");
         assert_eq!(marginal.delta_ofv(params), 0.0);
         let grid = |p: &ModelParameters| -> f64 {
             (pop.subjects.iter())

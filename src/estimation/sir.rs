@@ -1218,8 +1218,22 @@ fn run_sir_in_box(
     // After SAEM the draws are weighed by SAEM's own marginal, not by the objective of the
     // covariance step after other estimators.
     let mut why_not = None;
+    // Its error at one proposal SD along each parameter is the shift it puts into SIR's
+    // distribution, in SDs; it is held below `1/√n_resamples`, the sampling error of a mean
+    // of the reported resamples.
     let saem = (options.method == crate::types::EstimationMethod::Saem)
-        .then(|| saem_se::Marginal::new(params, model, population, eta_hats, options))
+        .then(|| {
+            let probes: Vec<ModelParameters> = (free_idx.iter().enumerate())
+                .filter_map(|(a, &i)| {
+                    let mut x = y_hat.clone();
+                    x[i] += proposal_chol.row(a).norm();
+                    from_draw_scale(&mut x, &logit_coords);
+                    screen_draw(&x, &bounds, params).ok()
+                })
+                .collect();
+            let target = 1.0 / (n_resamples as f64).sqrt();
+            saem_se::Marginal::new(params, model, population, eta_hats, options, &probes, target)
+        })
         .and_then(|m| {
             m.map_err(|why| {
                 why_not = Some(format!(
