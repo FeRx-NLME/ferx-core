@@ -9176,6 +9176,7 @@ pub fn ode_predictions_ekf_with_diffusion(
         subject,
         diffusion_var,
         |_, f| r_obs_fn(f),
+        None,
         |j| {
             let y = subject.observations.get(j).copied().filter(|y| y.is_finite());
             y.filter(|_| subject.cens.get(j).copied().unwrap_or(0) == 0)
@@ -9190,9 +9191,11 @@ pub fn ode_predictions_ekf_with_diffusion(
 /// `j` assimilates, `None` for a record the filter reads without conditioning on it.
 pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     ode: &OdeSpec, pk_params_flat: &[f64], subject: &Subject, diffusion_var: &[f64],
-    r_obs_fn: impl Fn(usize, f64) -> f64, y_of: impl Fn(usize) -> Option<f64>,
+    r_obs_fn: impl Fn(usize, f64) -> f64,
+    correlated: Option<crate::ode::ekf::ResidualCovariance<'_, f64>>,
+    y_of: impl Fn(usize) -> Option<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
-    use crate::ode::ekf::{solve_ekf_g, ProgramRhs};
+    use crate::ode::ekf::{solve_ekf_correlated_g, ProgramRhs};
 
     // Resolve modeled-RATE doses once (#324): `solve_ekf_g` reads `subject.doses` directly
     // and so needs concrete rate/duration.
@@ -9217,7 +9220,7 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     let program =
         ode.rhs_program.as_ref().expect("an SDE model's `[odes]` block is compiled into a program");
 
-    let pts = solve_ekf_g::<f64, _>(
+    let pts = solve_ekf_correlated_g::<f64, _>(
         &ProgramRhs(program),
         ode.n_states,
         // EKF/SDE path requires a single observable compartment index for
@@ -9233,6 +9236,7 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
         &subject.doses,
         &subject.obs_times,
         &r_of,
+        correlated,
         &|j, _| y_of(j),
         ode.effective_solver_opts(),
     );

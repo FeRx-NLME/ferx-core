@@ -5996,6 +5996,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         let result = dense_residual_data_gradient(
             model,
             subject,
+            theta,
             eta,
             sigma,
             residual_cov,
@@ -6351,56 +6352,57 @@ impl Solve {
 /// `M`, column-major. Under `frozen_var_preds` (non-interaction FOCE, #1722) `R` is constant.
 #[allow(clippy::too_many_arguments)]
 fn dense_residual_data_gradient(
-    model: &CompiledModel, subject: &Subject, eta: &[f64], sigma: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     sens: &[crate::sens::provider::ObsGrad], p_rows: &[crate::sens::provider::ObsGrad],
     (solve, d_theta): (&Solve, &mut Vec<f64>), mult: Option<&[Vec<f64>]>, err_keys: &[usize],
     n: usize, frozen_var_preds: Option<&[f64]>, m_out: Option<&mut Vec<f64>>,
 ) -> Option<Vec<f64>> {
-    use crate::stats::residual_error::{
-        compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
-        visit_dr_df_cov,
-    };
     let n_obs = sens.len();
     let ipreds: Vec<f64> = sens.iter().map(|o| o.f).collect();
+    if model.bloq_in_force().has_censored_row(&subject.cens) {
+        return joint_rows_gradient(
+            model,
+            subject,
+            theta,
+            eta,
+            sigma,
+            residual_cov,
+            sens,
+            (solve, d_theta),
+            n,
+        );
+    }
     let var_preds: &[f64] = frozen_var_preds.unwrap_or(&ipreds);
     // IIV on the residual (#2656): `R(η) = exp(2η_r)·R₀`, the objective's scale. A frozen
     // variance is `R⁰`, at every random effect zero, `η_r` included.
     let ruv_idx = model.residual_error_eta.filter(|_| frozen_var_preds.is_none());
     let ruv_scale = if ruv_idx.is_some() { model.residual_var_scale(eta) } else { 1.0 };
-    let mut r = match mult {
-        Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
-            &model.error_spec,
-            var_preds,
-            err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
-            sigma,
-            residual_cov,
-            mult,
-        ),
-        None => compute_r_matrix_with_correlations_cov(
-            &model.error_spec,
-            var_preds,
-            err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
-            sigma,
-            residual_cov,
-        ),
-    };
+    let mut r = crate::stats::residual_error::r_matrix_maybe_scaled(
+        &model.error_spec,
+        var_preds,
+        err_keys,
+        subject,
+        sigma,
+        residual_cov,
+        mult,
+    );
     if ruv_scale != 1.0 {
         r *= ruv_scale;
     }
-    // An SDE subject's EKF variances on the diagonal, unscaled (`dense_residual_data_term`).
-    for (m, p) in p_rows.iter().enumerate() {
-        r[(m, m)] += p.f;
+    // What the scale does not reach on the diagonal `P`: an SDE subject's EKF variances
+    // (`dense_residual_data_term`) and a FREM row's own.
+    let mut own: Vec<f64> = p_rows.iter().map(|p| p.f).collect();
+    if let Some(frem) = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    ) {
+        own.resize(n_obs, 0.0);
+        own.iter_mut().zip(frem).for_each(|(p, v)| *p = v.unwrap_or(*p));
+    }
+    for (m, p) in own.iter().enumerate() {
+        r[(m, m)] += p;
     }
     let chol = r.cholesky()?;
     let r_inv = chol.inverse();
@@ -6413,26 +6415,18 @@ fn dense_residual_data_gradient(
     let mut w: Vec<f64> = s.iter().map(|s| -s).collect();
     let mut vb = None;
     if frozen_var_preds.is_none() {
-        let mut v = DMatrix::<f64>::zeros(n_obs, n_obs);
-        let built = visit_dr_df_cov(
+        let mut v = crate::stats::residual_error::row_slopes_cov(
             &model.error_spec,
             &ipreds,
             err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
+            subject,
             sigma,
             residual_cov,
             mult,
-            &mut |m, i, j, d| {
-                let half = if i == j { 0.5 } else { 1.0 };
-                v[(if i == m { j } else { i }, m)] += half * ruv_scale * d;
-            },
         );
-        if !built {
-            return None;
+        v.transpose_mut();
+        if ruv_scale != 1.0 {
+            v *= ruv_scale;
         }
         let b = &r_inv * &v;
         for m in 0..n_obs {
@@ -6441,9 +6435,9 @@ fn dense_residual_data_gradient(
         vb = Some((v, b));
     }
     // The EKF variances' term `½(tr(R⁻¹∂P) − sᵀ∂P s)`, moved by η under a frozen variance too.
-    let w_p: Vec<f64> = (0..p_rows.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
+    let w_p: Vec<f64> = (0..own.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
     let mut grad: Vec<f64> = if solve.tape.is_some() {
-        w.extend(w_p.iter().map(|w| 0.5 * w));
+        w.extend(w_p.iter().take(p_rows.len()).map(|w| 0.5 * w));
         let mut grad = vec![0.0; n];
         *d_theta = solve.pull(&w, &mut grad)?;
         grad
@@ -6459,7 +6453,7 @@ fn dense_residual_data_gradient(
     // `η_r` moves no prediction and enters `R` directly: `R'_r = 2(R − P)`, so its traces are
     // `2n_obs − 2tr(R⁻¹P)` and `2rᵀs − 2sᵀPs` (#2656).
     if let Some(k) = ruv_idx {
-        let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.f).sum();
+        let p_part: f64 = own.iter().zip(&w_p).map(|(p, w)| w * p).sum();
         grad[k] += n_obs as f64 - residuals.dot(&s) - p_part;
     }
     let Some(m_out) = m_out.filter(|_| !solve.kept()) else { return Some(grad) };
@@ -6473,10 +6467,11 @@ fn dense_residual_data_gradient(
         m += g.tr_mul(&(half_w * &g));
         let mut trace: Vec<f64> =
             (0..n).map(|k| (0..n_obs).map(|i| 2.0 * b[(i, i)] * g[(i, k)]).sum()).collect();
-        if !p_rows.is_empty() {
+        if !own.is_empty() {
             // `R'_k` with a diagonal part, `Σ_m p_mk e_m e_mᵀ`; that of `η_r` is `−2P`.
             let p = DMatrix::from_fn(n_obs, n, |i, k| {
-                p_rows[i].df_deta[k] - if ruv_idx == Some(k) { 2.0 * p_rows[i].f } else { 0.0 }
+                p_rows.get(i).map_or(0.0, |p| p.df_deta[k])
+                    - if ruv_idx == Some(k) { 2.0 * own[i] } else { 0.0 }
             });
             let cross =
                 g.tr_mul(&(DMatrix::from_fn(n_obs, n_obs, |i, j| b[(j, i)] * r_inv[(i, j)]) * &p));
@@ -6496,6 +6491,45 @@ fn dense_residual_data_gradient(
         }
     }
     m_out.extend_from_slice(m.as_slice());
+    Some(grad)
+}
+
+/// [`dense_residual_data_gradient`] of a subject with M3-censored rows: the kernel's weights on
+/// the predictions (`stats::likelihood::joint_rows_weights`), and the FREM rows' own.
+#[allow(clippy::too_many_arguments)]
+fn joint_rows_gradient(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma: &[f64],
+    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    sens: &[crate::sens::provider::ObsGrad], (solve, d_theta): (&Solve, &mut Vec<f64>), n: usize,
+) -> Option<Vec<f64>> {
+    let f: Vec<f64> = sens.iter().map(|o| o.f).collect();
+    let mut parts = crate::stats::likelihood::joint_rows_weights(
+        model,
+        subject,
+        theta,
+        sigma,
+        residual_cov,
+        &f,
+        eta,
+    )?;
+    if let Some(frem) = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    ) {
+        for (j, v) in frem.iter().enumerate() {
+            v.iter().for_each(|v| parts.s[j] = (f[j] - subject.observations[j]) / v);
+        }
+    }
+    let mut grad = parts.q;
+    grad.resize(n, 0.0);
+    if solve.tape.is_some() {
+        *d_theta = solve.pull(&parts.s, &mut grad)?;
+    } else {
+        for (o, w) in sens.iter().zip(&parts.s) {
+            grad.iter_mut().zip(&o.df_deta).for_each(|(g, d)| *g += w * d);
+        }
+    }
     Some(grad)
 }
 
@@ -6707,23 +6741,18 @@ fn iov_gradient_from_rows(
     let err_keys = model.error_spec.obs_keys(subject);
     // A FREM covariate row has its own variance (`EPSCOV`), no slope of it in `f` and no
     // `iiv_on_ruv` scale, as in the pass without occasions and in the objective
-    // (`individual_nll_iov_frozen_in`), which scores a subject with such rows row by row.
+    // (`individual_nll_iov_frozen_in`).
     let frem_ov = crate::stats::likelihood::build_frem_r_override(
         model.frem_config.as_ref(),
         &subject.fremtype,
         sigma,
     );
-    let coupled = residual_cov.is_dense()
-        && iov_inner_residual_correlation(model, subject)
-        && !subject.fremtype.iter().any(|&ft| ft > 0);
-    // Censored rows are scored one by one, beside the coupled ones.
-    if coupled && model.bloq_in_force().has_censored_row(&subject.cens) {
-        return None;
-    }
+    let coupled = residual_cov.is_dense() && iov_inner_residual_correlation(model, subject);
     let mut grad = if coupled && !sens.is_empty() {
         dense_residual_data_gradient(
             model,
             subject,
+            theta,
             stacked_true,
             sigma,
             residual_cov,

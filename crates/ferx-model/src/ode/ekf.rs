@@ -182,7 +182,8 @@ impl<'a, T: VmNum, R: EkfRhs> Drift<'a, T, R> {
     }
 }
 
-/// `F·P + P·Fᵀ` of the pair `z`, into the variance of `dz`.
+/// `F·P + P·Fᵀ` of the pair `z`, into the variance of `dz`, and `F·c` of each column `c` it holds
+/// beyond the pair.
 fn spread<T: VmNum>(jac: &[T], z: &[T], dz: &mut [T], n: usize) {
     let fp = |i: usize, j: usize| {
         let row = (0..n).filter(|k| !structural_zero(jac[i * n + k]));
@@ -193,6 +194,11 @@ fn spread<T: VmNum>(jac: &[T], z: &[T], dz: &mut [T], n: usize) {
             dz[at(n, i, j)] = fp(i, j) + fp(j, i);
         }
         dz[at(n, i, i)] = T::from_f64(2.0) * fp(i, i);
+    }
+    let pair = at(n, n, 0);
+    for k in pair..z.len() {
+        let (i, column) = ((k - pair) % n, k - (k - pair) % n);
+        dz[k] = (0..n).fold(T::from_f64(0.0), |s, l| s + jac[i * n + l] * z[column + l]);
     }
 }
 
@@ -207,6 +213,23 @@ fn pair_of<T: VmNum>(u: &[T], p_mat: &[T]) -> Vec<T> {
     let lower = (0..n).flat_map(|i| (0..=i).map(move |j| p_mat[i * n + j]));
     u.iter().copied().chain(lower).collect()
 }
+
+/// An assimilated record as the filter needs it for a later one whose residual is correlated with
+/// its own: with `v` its innovation of variance `s`, independent of every earlier one.
+struct Innovation<T> {
+    /// The record and the state it read.
+    j: usize,
+    x: T,
+    v: T,
+    s: T,
+    /// `Cov(X, v)`, which the drift moves on as it moves the state.
+    state: Vec<T>,
+    /// `Cov(y, v_k)` of this record with each earlier innovation.
+    earlier: Vec<T>,
+}
+
+/// The covariance of the residuals of records `i` and `j` at their predictions.
+pub type ResidualCovariance<'a, T> = &'a dyn Fn(usize, T, usize, T) -> T;
 
 /// `P` of a solved pair, whole: a variance the solver leaves below zero, within its tolerance, is
 /// zero.
@@ -236,15 +259,24 @@ fn kalman_update<T: VmNum>(
     if s.br_cmp_c(BranchCmp::Le, 0.0) {
         return (p_mat.to_vec(), p_cc);
     }
-    // Gain K = P[:,obs_cmt] / S; update P⁺ = (I - K·eₒᵀ)·P, symmetrised.
-    let k: Vec<T> = (0..n).map(|i| p_mat[i * n + obs_cmt] / s).collect();
+    let col = (0..n).map(|i| p_mat[i * n + obs_cmt]);
+    (condition(p_mat, u, col, |j| p_mat[obs_cmt * n + j], s, innov, n), p_cc)
+}
+
+/// The mean `u` and covariance `P` given an innovation `innov` of variance `s` whose covariance
+/// with the state is `col` (and `row`): `K = col / s`, `P⁺ = P − K·row`, symmetrised.
+fn condition<T: VmNum>(
+    p_mat: &[T], u: &mut [T], col: impl Iterator<Item = T>, row: impl Fn(usize) -> T, s: T,
+    innov: T, n: usize,
+) -> Mat<T> {
+    let k: Vec<T> = col.map(|c| c / s).collect();
     for (ui, &ki) in u.iter_mut().zip(&k) {
         *ui = *ui + ki * innov;
     }
     let mut p_new = p_mat.to_vec();
     for i in 0..n {
         for j in 0..n {
-            p_new[i * n + j] = p_new[i * n + j] - k[i] * p_mat[obs_cmt * n + j];
+            p_new[i * n + j] = p_new[i * n + j] - k[i] * row(j);
         }
     }
     let half = T::from_f64(0.5);
@@ -254,7 +286,52 @@ fn kalman_update<T: VmNum>(
             out[i * n + j] = (p_new[i * n + j] + p_new[j * n + i]) * half;
         }
     }
-    (out, p_cc)
+    out
+}
+
+/// [`assimilate`] for a residual correlated with those of the records before it (Bryson and
+/// Johansen 1965, who carry the coloured noise as a state; here through the innovations, so that
+/// it holds for any residual covariance). The residual `ε` of record `j` given the past has the
+/// mean `Σ g_k·v_k/s_k` and the variance `R_jj − Σ g_k²/s_k`, `g_k = Cov(ε, v_k)`, and the
+/// covariance `−Σ Cov(X, v_k)·g_k/s_k` with the state.
+///
+/// `ipred` is the record's mean given the past, the residual's own included, and `p_obs` what the
+/// record's variance given the past exceeds the residual variance at `ipred` by: scored as
+/// independent rows, the pairs give the records' joint likelihood.
+#[allow(clippy::too_many_arguments)]
+fn assimilate_correlated<T: VmNum>(
+    u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T, y: T,
+    covariance: ResidualCovariance<'_, T>, past: &mut Vec<Innovation<T>>, n: usize,
+) -> EkfObsPoint<T> {
+    let zero = T::from_f64(0.0);
+    // Where the clamp of `h(x) = max(x_c, 0)` holds, the record reads no state.
+    let read = !u[obs_cmt].br_cmp_c(BranchCmp::Lt, 0.0);
+    let x = if read { u[obs_cmt] } else { zero };
+    let mut g: Vec<T> = Vec::with_capacity(past.len());
+    for w in past.iter() {
+        let direct = covariance(w.j, w.x, j, x);
+        g.push(
+            g.iter().zip(&w.earlier).zip(&*past).fold(direct, |a, ((&g, &l), k)| a - g * l / k.s),
+        );
+    }
+    let (mut mean, mut own, mut cross) = (x, r_of(j, x), vec![zero; n]);
+    for (w, &g) in past.iter().zip(&g) {
+        let k = g / w.s;
+        mean = mean + k * w.v;
+        own = own - k * g;
+        cross.iter_mut().zip(&w.state).for_each(|(c, &s)| *c = *c - k * s);
+    }
+    let mut s = own;
+    let mut earlier = g;
+    if read {
+        s = s + p_mat[obs_cmt * n + obs_cmt] + T::from_f64(2.0) * cross[obs_cmt];
+        cross.iter_mut().enumerate().for_each(|(i, c)| *c = *c + p_mat[i * n + obs_cmt]);
+        earlier.iter_mut().zip(&*past).for_each(|(e, w)| *e = *e + w.state[obs_cmt]);
+    }
+    let v = y - mean;
+    *p_mat = condition(p_mat, u, cross.iter().copied(), |j| cross[j], s, v, n);
+    past.push(Innovation { j, x, v, s, state: cross, earlier });
+    EkfObsPoint { ipred: mean, p_obs: s - r_of(j, mean) }
 }
 
 /// The pair `[u; P]` over `span` saved at `saveat`, in closed form where the system
@@ -615,9 +692,13 @@ impl<T: VmNum> EkfObsPoint<T> {
 /// integrated.
 fn assimilate<T: VmNum>(
     u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T,
-    y_of: &dyn Fn(usize, T) -> Option<T>, n: usize,
+    y_of: &dyn Fn(usize, T) -> Option<T>, correlated: Option<ResidualCovariance<'_, T>>,
+    past: &mut Vec<Innovation<T>>, n: usize,
 ) -> EkfObsPoint<T> {
     let x = u[obs_cmt];
+    if let (Some(c), Some(y)) = (correlated, y_of(j, x)) {
+        return assimilate_correlated(u, p_mat, obs_cmt, j, r_of, y, c, past, n);
+    }
     if x.br_cmp_c(BranchCmp::Lt, 0.0) {
         return EkfObsPoint { ipred: T::from_f64(0.0), p_obs: T::from_f64(0.0) };
     }
@@ -662,6 +743,32 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
     obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, y_of: &dyn Fn(usize, T) -> Option<T>,
     opts: OdeSolverOptions,
 ) -> Vec<EkfObsPoint<T>> {
+    solve_ekf_correlated_g(
+        rhs,
+        n_states,
+        obs_cmt_idx,
+        diffusion_var,
+        params,
+        dose_f_bio,
+        modeled,
+        initial_state,
+        doses,
+        obs_times,
+        r_of,
+        None,
+        y_of,
+        opts,
+    )
+}
+
+/// [`solve_ekf_g`] where `correlated` gives the covariance of two records' residuals.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_ekf_correlated_g<T: VmNum, R: EkfRhs>(
+    rhs: &R, n_states: usize, obs_cmt_idx: usize, diffusion_var: &[T], params: &[T],
+    dose_f_bio: &[T], modeled: &[Option<T>], initial_state: &[T], doses: &[DoseEvent],
+    obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, correlated: Option<ResidualCovariance<'_, T>>,
+    y_of: &dyn Fn(usize, T) -> Option<T>, opts: OdeSolverOptions,
+) -> Vec<EkfObsPoint<T>> {
     use std::collections::HashMap;
     let tf = T::from_f64;
 
@@ -676,6 +783,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         if initial_state.len() == n { initial_state.to_vec() } else { vec![T::from_f64(0.0); n] };
     let mut p_mat = zeros::<T>(n);
     let mut results = vec![EkfObsPoint::<T>::of(0.0); n_obs];
+    let mut past: Vec<Innovation<T>> = Vec::new();
 
     // The `[odes]` RHS reads TAFD and TAD from two clocks the walk anchors: the first dose
     // time for the whole subject, and the last effective dose time re-anchored per segment
@@ -867,6 +975,10 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                                 equilibrate_ss_ekf(&system, dose, dose_f_bio[di], inf[di]);
                             u.copy_from_slice(&u_ss);
                             p_mat = p_ss;
+                            // A state replaced by its steady state knows no earlier record.
+                            for w in &mut past {
+                                w.state.fill(tf(0.0));
+                            }
                         }
                         if !is_real_infusion(dose) {
                             let cmt_idx = dose.cmt_idx();
@@ -886,8 +998,17 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                     continue;
                 }
                 assimilated[obs_idx] = true;
-                results[obs_idx] =
-                    assimilate(&mut u, &mut p_mat, obs_cmt_idx, obs_idx, r_of, y_of, n);
+                results[obs_idx] = assimilate(
+                    &mut u,
+                    &mut p_mat,
+                    obs_cmt_idx,
+                    obs_idx,
+                    r_of,
+                    y_of,
+                    correlated,
+                    &mut past,
+                    n,
+                );
             }
         }
 
@@ -970,10 +1091,17 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                     at.into_iter().any(|&j| due(j, &assimilated))
                 })
                 .map_or(seg_saveat.len(), |i| i + 1);
+            // Beside the pair the transition matrix, by columns, while there are earlier
+            // innovations whose covariance with the state it moves.
+            let mut z = pair_of(&seg_u, &p_mat);
+            if !past.is_empty() {
+                z.extend((0..n * n).map(|k| tf(f64::from(k % (n + 1) == 0))));
+            }
+            let from: Vec<Vec<T>> = past.iter().map(|w| w.state.clone()).collect();
             let sol = integrate_pair(
                 &system,
                 &active,
-                &pair_of(&seg_u, &p_mat),
+                &z,
                 (seg_start, t_end_g),
                 anchors,
                 &seg_saveat[..reach],
@@ -984,6 +1112,13 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                 let t_pt = point_time(pt.t, t_end_g);
                 let mut u_pt = pt.u[..n].to_vec();
                 p_mat = variance_of(&pt.u, n);
+                let moved = pt.u[at(n, n, 0)..].chunks_exact(n);
+                for (w, from) in past.iter_mut().zip(&from) {
+                    w.state = vec![tf(0.0); n];
+                    for (column, &x) in moved.clone().zip(from) {
+                        w.state.iter_mut().zip(column).for_each(|(s, &c)| *s = *s + c * x);
+                    }
+                }
                 // Every record at this point, in record order. Two co-timed records the reader
                 // split by one ULP (#614, #1810) are two points of `saveat`, assimilated in turn.
                 let mut moved = false;
@@ -992,7 +1127,17 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                         continue;
                     }
                     assimilated[j] = true;
-                    results[j] = assimilate(&mut u_pt, &mut p_mat, obs_cmt_idx, j, r_of, y_of, n);
+                    results[j] = assimilate(
+                        &mut u_pt,
+                        &mut p_mat,
+                        obs_cmt_idx,
+                        j,
+                        r_of,
+                        y_of,
+                        correlated,
+                        &mut past,
+                        n,
+                    );
                     moved = true;
                 }
                 if i + 1 == seg_saveat.len() {

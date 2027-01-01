@@ -68,11 +68,13 @@ pub enum HostFn {
     /// The quantile of a random-effect density (`eta_density::quantile`), refined as
     /// [`Self::WeibullShape`].
     DensityQuantile,
+    /// The derivatives of one order of a normal orthant probability's log (`stats::orthant`).
+    LnOrthant,
 }
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
-    pub(crate) const ALL: [HostFn; 7] = [
+    pub(crate) const ALL: [HostFn; 8] = [
         HostFn::Spectral,
         HostFn::LuFactor,
         HostFn::RemEuclid,
@@ -80,6 +82,7 @@ impl HostFn {
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
         HostFn::DensityQuantile,
+        HostFn::LnOrthant,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
@@ -92,10 +95,18 @@ impl HostFn {
             HostFn::FrechetShape => 4,
             HostFn::NakagamiShape => 5,
             HostFn::DensityQuantile => 6,
+            HostFn::LnOrthant => 7,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
         Self::ALL[i as usize]
+    }
+    /// Drop from a call what enters the value of nothing, which a recording need not run: the
+    /// derivatives of `stats::orthant`.
+    pub(crate) fn value_only(self, args: &mut [f64]) {
+        if self == HostFn::LnOrthant {
+            crate::stats::orthant::value_only(args);
+        }
     }
     /// Run the analysis on `args`' values into `out` — or reuse the result of the same
     /// analysis on the same bits: one point's generator is analysed by its `f64` prediction and
@@ -162,8 +173,20 @@ impl HostFn {
                 out.clear();
                 out.push(crate::stats::eta_density::quantile::quantile_root(args));
             }
+            HostFn::LnOrthant => {
+                out.clear();
+                out.extend(crate::stats::orthant::ln_orthant_tensor(args));
+            }
         }
     }
+}
+
+/// A function of several numbers whose gradient has a closed formula ([`PkNum::by_gradient`]).
+pub trait ByGradient {
+    /// The function on plain numbers.
+    fn value(&self, x: &[f64]) -> f64;
+    /// Its gradient at `x`, where it has the value `value`.
+    fn gradient<T: PkNum>(&self, x: &[T], value: T) -> Vec<T>;
 }
 
 /// A scalar function given by its own jet: value and first four derivatives at a point
@@ -476,6 +499,26 @@ pub trait PkNum:
     /// derivative flows through them). A recording type (#2786) records a call that runs `f`
     /// again on every evaluation.
     fn host(f: HostFn, args: &[Self]) -> Vec<Self>;
+    /// `Dᵏ ln Pr(x)[along…]` of a normal orthant probability (`stats::orthant`), `k` the number
+    /// of directions.
+    fn ln_orthant(
+        structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
+    ) -> Self {
+        crate::stats::orthant::taylor(structure, m, x, along)
+    }
+    /// `ln Φ(x)`, its derivative `h = φ/Φ` and `a = x + h`, which below zero is far smaller than
+    /// either. As `h′ = −h·a` and `a′ = 1 − h·a`, a dual number has all from its base's, with one
+    /// evaluation of `Φ` whatever the order.
+    fn ln_cdf(self) -> [Self; 3] {
+        let h = self.jet_k(JetFn::LogNormCdf, 1);
+        [self.jet_k(JetFn::LogNormCdf, 0), h, self + h]
+    }
+    /// `f(x)` of a function given by its value on plain numbers and the formula of its gradient
+    /// ([`ByGradient`]): a dual number takes the value and the gradient on its base, so the value
+    /// is computed once whatever the order. `NaN` on every other type.
+    fn by_gradient<F: ByGradient>(_f: &F, _x: &[Self]) -> Self {
+        Self::from_f64(f64::NAN)
+    }
     /// `f(self)` for a function given by its jet ([`JetFn`]): the jet lifted, on every type
     /// but a recording one (#2786), which records one primitive.
     fn jet_unary(self, f: JetFn) -> Self;
@@ -999,6 +1042,13 @@ impl NonRecording for f64 {
 
 impl PkNum for f64 {
     const SECOND_ORDER: bool = false;
+    fn ln_cdf(self) -> [f64; 3] {
+        let [l, h, slope, ..] = JetFn::LogNormCdf.jet(self);
+        [l, h, if self < 0.0 { -slope / h } else { self + h }]
+    }
+    fn by_gradient<F: ByGradient>(f: &F, x: &[f64]) -> f64 {
+        f.value(x)
+    }
     /// Order 0 alone, one accumulator: the bits of `exprel_derivs`'s entry 0 whatever the
     /// orders asked (`exprel_k_is_exprel_derivs_order_for_order`), and a value has no jet.
     #[inline]

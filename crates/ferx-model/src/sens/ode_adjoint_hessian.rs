@@ -332,6 +332,10 @@ fn hessian_with(
     let (model, params) = (sc.model, sc.params);
     let n = x.len();
     let ctx = LikCtx::new(model, subject, params);
+    // The joint probability of censored rows has no second derivatives (`stats::orthant`).
+    if ctx.joint() {
+        return None;
+    }
     let so = stacked_omega(model, subject, template, params, sc.width);
     // A block's axes are few, so the reduced basis buys nothing: it goes along them.
     #[cfg(feature = "nn")]

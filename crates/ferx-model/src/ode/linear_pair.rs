@@ -52,6 +52,10 @@ impl<T: PkNum> Flow<T> {
                 out.push(times(&|k| half[i * n + k], j) + self.noise[i * n + j]);
             }
         }
+        // Columns beyond the pair, which only `Φ` moves.
+        for c in z[at(n, n, 0)..].chunks_exact(n) {
+            out.extend((0..n).map(|i| times(&|k| c[k], i)));
+        }
         out
     }
 }
