@@ -632,12 +632,20 @@ J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i I_i(z_k) - J_{k-1}\Big),
 $$
 
 (`$\gamma_k$` is the run's gain, 1 in the exploration.) $s_i$ and $I_i$ are the gradient and the expected information of subject $i$'s data
-log-likelihood at its draw, and $\alpha$ the run's step exponent. The step is taken in θ itself, also where the
+log-likelihood at its draw, and $\alpha$ the run's step exponent. This first step is Fisher
+scoring in θ and $\log\sigma$ together, of which θ is kept (σ has its own update): with $J$ in
+blocks, $J_{\theta\theta} - J_{\theta\sigma}J_{\sigma\sigma}^{-1}J_{\sigma\theta}$ stands for $J$
+and $s_\theta - J_{\theta\sigma}J_{\sigma\sigma}^{-1}s_\sigma$ for $s$. With σ held, a proportional
+error's information about the scale of the prediction $f$ is mostly what it says about the
+residual variance, so from a start where $f \ll y$ and σ is large the step is shorter by a factor
+of order $\sigma^2$ and the fit can stay there: only $f\sigma$ is well determined.
+
+The step is taken in θ itself, also where the
 optimizer holds $\log\theta$: with $\eta$ held, an additive or multiplicative $\phi$ is linear in
 θ, while in $\log\theta$ a wanted change $\Delta$ becomes $\theta e^{\Delta/\theta}$, which for a θ
 near zero is any size. In the exploration this step is halved until the draw's likelihood does
-not fall: σ is solved with θ held, and from a far start a step that made the fit worse would be
-taken up by σ, after which both run off. An inverse-logit of the whole line, `inv_logit(TVF + ETA_F)`, is linear in
+not fall, σ moving by its own part of the joint step: σ is solved with θ held, and from a far
+start a step that made the fit worse would be taken up by σ, after which both run off. An inverse-logit of the whole line, `inv_logit(TVF + ETA_F)`, is linear in
 $\theta + \eta$ and no exception. A probability-scale value with the logit taken inside,
 `inv_logit(logit(TVF) + ETA_F)`, is *not* linear in θ; there the bounds keep θ in $(0, 1)$ and the
 step is the Fisher scoring step of that scale. And with $\phi$ held,
@@ -674,6 +682,15 @@ the present draw's number: an emptying class cannot leave behind a long step.
 
 [^asis]: Yu Y, Meng X-L (2011). To center or not to center: that is not the question. *J Comput
     Graph Stat* 20:531-570. There for samplers, one parameterisation after the other.
+
+##### Where it can still stop short
+
+From starts several times off on a value that the data read strongly, a fit can still end in the
+region of large σ: the second step is held by the prior on the random effects, and the first
+moves the shape of the curve together with its scale. A `[mixture]` with very few subjects (six,
+say) can end the default 150 + 250 iterations with its classes overlapping and $\Omega$ too large,
+because a small $\Omega$ is approached slowly and the classes are drawn, not chosen. Compare
+seeds, and raise `n_exploration` and `n_convergence`.
 
 #### Additive mu-references {#saem-mstep-additive}
 
