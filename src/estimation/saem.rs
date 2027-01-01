@@ -907,7 +907,7 @@ fn data_scores(
     model: &CompiledModel, population: &Population, (theta, sigma): (&[f64], &[f64]),
     (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), classes: Option<&[usize]>, packs_log: &[bool],
     (lower, upper): (&[f64], &[f64]), schedules: &[Option<crate::pk::event_driven::EventSchedule>],
-    info: bool,
+    info: bool, memo: Option<EvalMemo<'_>>,
 ) -> Vec<DataScore> {
     let (n_theta, n_sigma) = (theta.len(), sigma.len());
     let pinned = |bound: &[f64]| [bound, &vec![0.0; n_sigma]].concat();
@@ -921,15 +921,16 @@ fn data_scores(
                 classes.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c[i] + 1));
             let (subject, eta) = (&population.subjects[i], &etas[i]);
             let schedule = schedules.get(i).and_then(|s| s.as_ref());
+            let memo = memo.map(|m| m.slot(i, 0));
             if model.n_kappa > 0 {
                 crate::estimation::fixed_eta_gradient::obs_nll_subject_score_iov(
                     model, subject, theta, sigma, eta, &kappas[i], packs_log, &lower, &upper,
-                    n_theta, n_sigma, scratch, info, None, schedule,
+                    n_theta, n_sigma, scratch, info, memo, schedule,
                 )
             } else {
                 crate::estimation::fixed_eta_gradient::obs_nll_subject_score(
                     model, subject, theta, sigma, eta, packs_log, &lower, &upper, n_theta, n_sigma,
-                    scratch, info, None, schedule,
+                    scratch, info, memo, schedule,
                 )
             }
         },
@@ -943,7 +944,7 @@ fn data_scores(
 fn centered_score(
     model: &CompiledModel, population: &Population, (theta, sigma): (&[f64], &[f64]),
     (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), omega: &DMatrix<f64>, pairs: &[Pair],
-    schedules: &[Option<crate::pk::event_driven::EventSchedule>],
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], memo: Option<EvalMemo<'_>>,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     // The forward step in μ.
     const H: f64 = 1e-6;
@@ -973,6 +974,7 @@ fn centered_score(
             H,
             scratch,
             schedule,
+            memo.map(|m| m.slot(i, 0)),
         )
     });
     let mut score = vec![0.0; m];
@@ -4053,6 +4055,20 @@ pub(crate) fn closed_form_mu_ref<'a>(
     model.mu_refs.get(eta_name).filter(|_| !beside.contains(eta_name))
 }
 
+/// The mu-references naming `theta`, with the η's index (`None` for a κ), whether or not the data
+/// also read θ or η beside them. For the score step alone (`saem_score_step`), which takes the
+/// score with the data's own reading in it and asks a reference only for its scale and its η.
+/// A closed-form step reads [`closed_form_mu_ref`].
+fn score_step_mu_refs<'a>(
+    model: &'a CompiledModel, theta: &'a str,
+) -> impl Iterator<Item = (Option<usize>, &'a crate::types::MuRef)> {
+    let etas = model.eta_names.iter().enumerate();
+    let etas = etas.filter_map(|(e, n)| Some((Some(e), model.mu_refs.get(n)?)));
+    let kappas = model.kappa_names.iter();
+    let kappas = kappas.filter_map(|n| Some((None, model.kappa_mu_refs.get(n)?)));
+    etas.chain(kappas).filter(move |(_, m)| m.theta_name == theta)
+}
+
 /// Split the model's mu-ref anchors into the closed-form-eligible pairs and the
 /// ones that have to fall back to the numerical M-step.
 ///
@@ -6169,14 +6185,14 @@ pub fn run_saem(
     let mut centered_step = score_step.as_ref().filter(|_| saem_mix.is_none()).map(|step| {
         let mut pairs: Vec<Pair> = Vec::new();
         for &theta in &step.thetas {
-            let name = &model.theta_names[theta];
-            let paired = model.eta_names.iter().enumerate().find(|(eta, n)| {
-                model.mu_refs.get(*n).is_some_and(|m| m.theta_name == *name)
-                    && pairs.iter().all(|p| p.eta != *eta)
-                    && !population.subjects.iter().any(|s| model.jump_axes(s)[*eta])
-            });
-            if let Some((eta, n)) = paired {
-                pairs.push(Pair { theta, eta, link: model.mu_refs[n].transform });
+            let paired = score_step_mu_refs(model, &model.theta_names[theta])
+                .filter_map(|(eta, m)| Some((eta?, m.transform)))
+                .find(|&(eta, _)| {
+                    pairs.iter().all(|p| p.eta != eta)
+                        && !population.subjects.iter().any(|s| model.jump_axes(s)[eta])
+                });
+            if let Some((eta, link)) = paired {
+                pairs.push(Pair { theta, eta, link });
             }
         }
         CenteredStep::new(pairs, step_exponent)
@@ -7698,9 +7714,43 @@ pub fn run_saem(
                     let sigma: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
                     let classes = saem_mix.as_ref().map(|m| m.classes.as_slice());
                     let draws = (&state.etas[..], &state.kappas[..]);
-                    // Both scores are taken at the same θ and draw.
-                    let theta_at: Vec<f64> =
+                    // Both scores are of this θ and draw, and in the natural θ.
+                    let mut theta: Vec<f64> =
                         (0..n_theta).map(|t| unpack_theta(t, log_theta[t])).collect();
+                    let theta_lower: Vec<f64> =
+                        (0..n_theta).map(|t| unpack_theta(t, log_theta_lower[t])).collect();
+                    let theta_upper: Vec<f64> =
+                        (0..n_theta).map(|t| unpack_theta(t, log_theta_upper[t])).collect();
+                    let theta_at = theta.clone();
+                    let natural = vec![false; n_theta];
+                    // The first score leaves the second its base predictions.
+                    let memo = centered_step.as_ref().and_then(|_| {
+                        PredMemo::for_solve(
+                            std::iter::repeat_n(1, population.subjects.len()),
+                            false,
+                            false,
+                        )
+                    });
+                    let memo = memo.as_ref().and_then(|m| m.begin(&theta_at));
+                    let held = step.step(
+                        &mut theta,
+                        (&theta_lower, &theta_upper),
+                        (k > k1).then_some(gamma),
+                        |at, lower, upper, info| {
+                            data_scores(
+                                model,
+                                population,
+                                (at, &sigma),
+                                draws,
+                                classes,
+                                &natural,
+                                (lower, upper),
+                                &schedules,
+                                info,
+                                memo.filter(|_| info),
+                            )
+                        },
+                    );
                     let centered_at = centered_step.as_ref().and_then(|c| {
                         centered_score(
                             model,
@@ -7710,47 +7760,33 @@ pub fn run_saem(
                             &state.omega_mat,
                             &c.pairs,
                             &schedules,
+                            memo,
                         )
                     });
-                    let held = step.step(
-                        &mut log_theta,
-                        (&log_theta_lower, &log_theta_upper),
-                        (k > k1).then_some(gamma),
-                        |at, lower, upper, info| {
-                            let theta: Vec<f64> =
-                                (0..n_theta).map(|t| unpack_theta(t, at[t])).collect();
-                            data_scores(
-                                model,
-                                population,
-                                (&theta, &sigma),
-                                draws,
-                                classes,
-                                &theta_packs_log_mask,
-                                (lower, upper),
-                                &schedules,
-                                info,
-                            )
-                        },
-                    );
                     if let (Some(c), Some((score, info))) = (centered_step.as_mut(), centered_at) {
                         let direction = c.step(&score, &info, &held);
                         let pairs = c.pairs.iter().zip(direction.into_iter().flatten());
                         for (p, d) in pairs.filter(|(_, d)| *d != 0.0) {
                             let t = p.theta;
-                            let from = unpack_theta(t, log_theta[t]);
-                            let to = p.theta_at(p.mu(from) + gamma * d);
-                            let packed = if theta_packs_log_mask[t] { to.pln() } else { to };
-                            if !packed.is_finite() {
+                            let from = p.mu(theta[t]);
+                            let to = p.theta_at(from + gamma * d);
+                            let to = to.clamp(theta_lower[t], theta_upper[t]);
+                            // `ψ` is held: η takes back what μ moved.
+                            let moved = p.mu(to) - from;
+                            if !moved.is_finite() {
                                 continue;
                             }
-                            log_theta[t] = packed.clamp(log_theta_lower[t], log_theta_upper[t]);
-                            // `ψ` is held: η takes back what μ moved.
-                            let moved = p.mu(unpack_theta(t, log_theta[t])) - p.mu(from);
+                            theta[t] = to;
                             state.etas.iter_mut().for_each(|e| e[p.eta] -= moved);
                             recentre_eta_draws(&mut extra_eta_draws, p.eta, moved);
                         }
                     }
                     for t in held {
+                        let packed = match theta_packs_log_mask[t] {
+                            true => theta[t].pln(),
+                            false => theta[t],
+                        };
+                        log_theta[t] = packed.clamp(log_theta_lower[t], log_theta_upper[t]);
                         (lo[t], hi[t]) = (log_theta[t], log_theta[t]);
                     }
                 }

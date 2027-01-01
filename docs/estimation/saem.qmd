@@ -549,7 +549,10 @@ J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i I_i(z_k) - J_{k-1}\Big),
 $$
 
 $s_i$ and $I_i$ being the gradient and the expected information of subject $i$'s data
-log-likelihood at its draw, and $\alpha$ the run's step exponent. And with $\phi$ held,
+log-likelihood at its draw, and $\alpha$ the run's step exponent. The step is taken in θ itself, also where the
+optimizer holds $\log\theta$: with $\eta$ held, an additive or multiplicative $\phi$ is linear in
+θ, while in $\log\theta$ a wanted change $\Delta$ becomes $\theta e^{\Delta/\theta}$, which for a θ
+near zero is any size. And with $\phi$ held,
 $\mu = g(\theta)$ moving and $\eta$ against it, on the same draw:
 
 $$

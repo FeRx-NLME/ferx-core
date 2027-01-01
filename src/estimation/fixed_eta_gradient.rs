@@ -979,7 +979,7 @@ fn exact_data_score(
 pub(crate) fn obs_nll_subject_along(
     model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64], eta: &[f64],
     kappas: &[Vec<f64>], moved: &[(Vec<f64>, Vec<f64>)], h: f64, pk_scratch: &mut EventPkParams,
-    schedule: Option<&crate::pk::event_driven::EventSchedule>,
+    schedule: Option<&crate::pk::event_driven::EventSchedule>, memo: Option<MemoSlot<'_>>,
 ) -> (Vec<f64>, Vec<f64>) {
     let mut predict = |theta: &[f64], eta: &[f64]| {
         if model.n_kappa > 0 {
@@ -992,10 +992,11 @@ pub(crate) fn obs_nll_subject_along(
             )
         }
     };
-    let base = predict(theta, eta);
+    // The score at this θ and η has already made these.
+    let base = memoized(memo, || predict(theta, eta));
     let rows: Vec<Vec<f64>> = moved
         .iter()
-        .map(|(t, e)| predict(t, e).iter().zip(&base).map(|(p, b)| (p - b) / h).collect())
+        .map(|(t, e)| predict(t, e).iter().zip(&base[..]).map(|(p, b)| (p - b) / h).collect())
         .collect();
     let errors = RowErrors::new(model, subject, theta, eta);
     let frem_ov = errors.frem(sigma_values);

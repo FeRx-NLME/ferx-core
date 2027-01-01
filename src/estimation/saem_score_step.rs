@@ -42,6 +42,12 @@
 //! stochastic approximation, which we have not found in the literature. Where η moves a jump, `ψ`
 //! held does not hold the likelihood's reading of η continuous, and only the first step is taken.
 //!
+//! Each step is taken on the scale on which its own problem is linear, however θ is packed. With η
+//! held, `ψ = g(g⁻¹(θ) + η)` is linear in θ itself for an additive and for a multiplicative
+//! reference (`θ e^η`), so the first step moves the natural θ; in `log θ` a wanted change `Δθ`
+//! would become `θ·e^{Δθ/θ}`, which near zero is any size. With `ψ` held the prior is quadratic in
+//! `μ`, so the second moves `μ`.
+//!
 //! Exploration keeps the maximiser of the draw.
 
 use crate::stats::likelihood::is_usable_subject_nll;
@@ -68,20 +74,20 @@ impl ScoreStep {
         Self { thetas, info, draws: 0, alpha }
     }
 
-    /// Take this draw into `J`, and with `gamma` step the packed θ on the `J` of the earlier ones.
+    /// Take this draw into `J`, and with `gamma` step the θ on the `J` of the earlier ones.
     /// `score(θ, lower, upper, information)` is each subject's [`DataScore`] at its draw, with no
     /// derivative where `lower == upper`. Returns the θ it holds: the others are left to the
     /// numerical M-step.
     pub(super) fn step(
-        &mut self, log_theta: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: Option<f64>,
+        &mut self, theta_now: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: Option<f64>,
         score: impl Fn(&[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
     ) -> Vec<usize> {
         let m = self.thetas.len();
-        let (mut lo, mut hi) = (log_theta.to_vec(), log_theta.to_vec());
+        let (mut lo, mut hi) = (theta_now.to_vec(), theta_now.to_vec());
         for &t in &self.thetas {
             (lo[t], hi[t]) = (lower[t], upper[t]);
         }
-        let at = score(log_theta, &lo, &hi, true);
+        let at = score(theta_now, &lo, &hi, true);
         let mut grad = vec![0.0; m];
         let mut draw = vec![0.0; m * m];
         for (nll, g, info) in &at {
@@ -121,8 +127,8 @@ impl ScoreStep {
             .copied()
             .filter(|&a| {
                 let t = self.thetas[a];
-                !(log_theta[t] <= lower[t] && grad[a] > 0.0)
-                    && !(log_theta[t] >= upper[t] && grad[a] < 0.0)
+                !(theta_now[t] <= lower[t] && grad[a] > 0.0)
+                    && !(theta_now[t] >= upper[t] && grad[a] < 0.0)
             })
             .collect();
         let held: Vec<usize> = held.iter().map(|&a| self.thetas[a]).collect();
@@ -135,7 +141,8 @@ impl ScoreStep {
         let unit =
             DMatrix::from_fn(n, n, |a, b| before[free[a] * m + free[b]] / (scale[a] * scale[b]));
         let eigen = unit.clone().symmetric_eigenvalues();
-        if !(eigen.min() > n as f64 * f64::EPSILON * eigen.max()) {
+        let floor = n as f64 * f64::EPSILON * eigen.max();
+        if eigen.min().partial_cmp(&floor) != Some(std::cmp::Ordering::Greater) {
             return Vec::new();
         }
         let rhs = DVector::from_fn(n, |a, _| -grad[free[a]] / scale[a]);
@@ -150,13 +157,13 @@ impl ScoreStep {
         // make the gain depend on the draw.
         let mut scale = gamma;
         for _ in 0..f64::MANTISSA_DIGITS {
-            let mut next = log_theta.to_vec();
+            let mut next = theta_now.to_vec();
             for (a, &c) in free.iter().enumerate() {
                 let t = self.thetas[c];
                 next[t] = (next[t] + scale * direction[a]).clamp(lower[t], upper[t]);
             }
             if score(&next, &next, &next, false).iter().all(|s| is_usable_subject_nll(s.0)) {
-                log_theta.copy_from_slice(&next);
+                theta_now.copy_from_slice(&next);
                 return held;
             }
             scale *= 0.5;
@@ -322,5 +329,96 @@ mod tests {
             assert!(thin.step(&mut theta, (&lower, &upper), Some(1.0), one).is_empty());
         }
         assert_eq!(theta, [0.0, 1.5]);
+    }
+
+    /// Six subjects, one dose, drawn with a level `TH·e^η` that is next to nothing (`TH = 0.001`).
+    const LEVEL_NEAR_ZERO: [[f64; 6]; 6] = [
+        [3.89268, 4.69956, 2.87178, 2.3905, 1.28746, 0.0742524],
+        [4.08813, 4.33862, 3.26485, 2.47218, 1.2561, 1.24956],
+        [5.1002, 4.80998, 4.38698, 3.71881, 1.8118, 0.995348],
+        [4.15895, 4.22472, 4.10154, 3.18545, 2.17666, 1.39071],
+        [2.51427, 2.68945, 2.61909, 2.60661, 0.413172, 0.75842],
+        [3.63589, 3.24619, 3.2065, 2.61125, 0.623178, 0.665152],
+    ];
+
+    /// `occasions` splits the samples in two, each its own occasion.
+    fn short_fit(
+        model: &str, occasions: bool, iterations: (usize, usize),
+    ) -> crate::types::FitResult {
+        let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,OCC\n");
+        for (i, row) in LEVEL_NEAR_ZERO.iter().enumerate() {
+            csv += &format!("{},0,.,1,100,1,1,1\n", i + 1);
+            for (j, (t, y)) in [0.5, 1.0, 2.0, 4.0, 8.0, 12.0].iter().zip(row).enumerate() {
+                csv += &format!("{},{t},{y},0,.,1,0,{}\n", i + 1, 1 + j / 3);
+            }
+        }
+        let file = format!("ferx_score_step_{occasions}_{}.csv", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        std::fs::write(&path, csv).expect("writes");
+        let occasion = occasions.then_some("OCC");
+        let population = crate::io::datareader::read_nonmem_csv(&path, None, occasion);
+        let population = population.expect("reads");
+        let _ = std::fs::remove_file(&path);
+        let parsed = crate::parser::model_parser::parse_full_model(model).expect("parses");
+        let options = crate::types::FitOptions {
+            method: crate::types::EstimationMethod::Saem,
+            saem_n_exploration: iterations.0,
+            saem_n_convergence: iterations.1,
+            saem_seed: Some(1),
+            run_covariance_step: false,
+            ..parsed.fit_options.clone()
+        };
+        crate::api::fit(&parsed.model, &population, &parsed.model.default_params, &options)
+            .expect("fits")
+    }
+
+    /// `TH·e^η`, with η also read beside it, and `TH` packed as its log.
+    const READ_BESIDE: &str = "
+[parameters]
+  theta TVCL(3.0, 0.1, 100.0)
+  theta TVV(20.0, 2.0, 200.0)
+  theta TH(0.5, 0.0, 50.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.09
+  omega ETA_P ~ 0.25
+  sigma ADD ~ 0.3 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  P = TH * exp(ETA_P)
+[structural_model]
+  ode(obs_cmt=central, states=[central])
+[odes]
+  d/dt(central) = -CL/V * central
+[scaling]
+  y = central / V + 5 * P + 0.3 * ETA_P * exp(-0.5 * TIME)
+[error_model]
+  DV ~ additive(ADD)
+";
+
+    fn stepped(fitted: &crate::types::FitResult) -> bool {
+        let warning = "stepped on the likelihood's score";
+        fitted.warnings.iter().any(|w| w.contains("[TH]") && w.contains(warning))
+    }
+
+    /// Stepped in `log TH`, a wanted change `Δ` is `TH·e^{Δ/TH}`: `TH` went to its bound of zero
+    /// and the residual SD to 17.7. The data were drawn with 0.3, and the optimum is 0.38.
+    #[test]
+    fn a_log_packed_theta_near_zero_is_stepped_in_its_natural_value() {
+        let fitted = short_fit(READ_BESIDE, false, (150, 250));
+        assert!(stepped(&fitted), "{:?}", fitted.warnings);
+        // Realised 0.40.
+        assert!(fitted.sigma[0].is_finite() && fitted.sigma[0] < 1.0, "{:?}", fitted.sigma);
+    }
+
+    /// With an occasion effect the scores go through the whole-subject path.
+    #[test]
+    fn the_score_step_runs_with_an_occasion_effect() {
+        let model = READ_BESIDE
+            .replace("  sigma ADD", "  kappa KAPPA_CL ~ 0.04\n  sigma ADD")
+            .replace("exp(ETA_CL)", "exp(ETA_CL + KAPPA_CL)");
+        let fitted = short_fit(&model, true, (10, 10));
+        assert!(stepped(&fitted), "{:?}", fitted.warnings);
+        assert!(fitted.ofv.is_finite() && fitted.theta[2] > 0.0, "{:?}", fitted.theta);
     }
 }
