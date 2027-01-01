@@ -5654,7 +5654,7 @@ mod tests {
         use crate::types::EstimationMethod as M;
         let at = |lambda: f64| {
             let (model, pop) = tte_exponential_at(lambda, 0.0715);
-            let out = step_at_init(&model, &pop, &opts_for(M::Saem, CovarianceMethod::Hessian));
+            let out = step_at_init(&model, &pop, &opts_for(M::Imp, CovarianceMethod::Hessian));
             let w: Vec<String> = out
                 .warnings
                 .iter()
@@ -5672,7 +5672,7 @@ mod tests {
         assert_eq!(w.len(), 1, "0.043: {w:?}");
         assert!(
             w[0].contains(
-                "the SAEM estimate is not a stationary point of the 7-node quadrature objective"
+                "the IMP estimate is not a stationary point of the 7-node quadrature objective"
             ),
             "{}",
             w[0]
@@ -5881,7 +5881,13 @@ mod tests {
         eprintln!("SE(log λ) on the 7-node marginal at SAEM's point: {se:.6}");
         assert!(se.is_finite() && (0.2422 - se).abs() < 0.03, "SE(log λ) = {se}");
 
-        for method in [M::Saem, M::Imp, M::Impmap] {
+        // SAEM takes the information of its own likelihood: here the same marginal, on more
+        // nodes.
+        let own = step_at_init(&model, &pop, &opts_for(M::Saem, h));
+        let own_se = own.matrix.expect("SAEM's I⁻¹")[(0, 0)].sqrt();
+        assert!((own_se - se).abs() < 1e-5, "SAEM: {own_se} against {se}");
+        assert_eq!(count_token(&own.warnings, QUADRATURE_OBJECTIVE_TOKEN), 0);
+        for method in [M::Imp, M::Impmap] {
             let out = step_at_init(&model, &pop, &opts_for(method, h));
             let label = format!("{method:?}");
             assert_eq!(out.matrix.as_ref(), Some(&direct.matrix), "{label}: the 7-node R⁻¹");
@@ -5935,15 +5941,10 @@ mod tests {
         let pop =
             crate::types::Population { subjects: full.subjects[..3].to_vec(), ..full.clone() };
         let h = CovarianceMethod::Hessian;
-        let saem = step_at_init(&model, &pop, &opts_for(M::Saem, h));
-        assert_eq!(
-            count_token(&saem.warnings, QUADRATURE_DECLINED_TOKEN),
-            1,
-            "{:?}",
-            saem.warnings
-        );
-        assert_eq!(count_token(&saem.warnings, QUADRATURE_OBJECTIVE_TOKEN), 0);
-        let declined = saem
+        let imp = step_at_init(&model, &pop, &opts_for(M::Imp, h));
+        assert_eq!(count_token(&imp.warnings, QUADRATURE_DECLINED_TOKEN), 1, "{:?}", imp.warnings);
+        assert_eq!(count_token(&imp.warnings, QUADRATURE_OBJECTIVE_TOKEN), 0);
+        let declined = imp
             .warnings
             .iter()
             .find(|w| w.starts_with(QUADRATURE_DECLINED_TOKEN))
@@ -6103,14 +6104,14 @@ mod tests {
             assert!(msg.contains("inter-occasion variability"), "{msg}");
         };
         // Direct S: the same matrix the unrouted step produces.
-        let s_opts = opts_for(M::Saem, CovarianceMethod::CrossProduct);
+        let s_opts = opts_for(M::Imp, CovarianceMethod::CrossProduct);
         let s = step_at_init(&model, &pop, &s_opts);
         declined(&s.warnings);
         assert_eq!(s.method, Some(CovarianceMethod::CrossProduct));
         let direct = success(cov_at_init(&model, &pop, &s_opts), "unrouted s");
         assert_eq!(s.matrix.as_ref(), Some(&direct.matrix), "the unchanged objective");
         // R clipped → S⁻¹ fallback, still on the unrouted objective.
-        let r = step_at_init(&model, &pop, &opts_for(M::Saem, CovarianceMethod::Hessian));
+        let r = step_at_init(&model, &pop, &opts_for(M::Imp, CovarianceMethod::Hessian));
         declined(&r.warnings);
         assert_eq!(count_token(&r.warnings, NON_STATIONARY_TOKEN), 1, "{:?}", r.warnings);
         assert_eq!(r.method, Some(CovarianceMethod::CrossProduct));
@@ -6118,7 +6119,7 @@ mod tests {
         // One subject: S singular as well → the step fails, and still says it was declined.
         let one =
             crate::types::Population { subjects: vec![pop.subjects[0].clone()], ..pop.clone() };
-        let failed = step_at_init(&model, &one, &opts_for(M::Saem, CovarianceMethod::Hessian));
+        let failed = step_at_init(&model, &one, &opts_for(M::Imp, CovarianceMethod::Hessian));
         declined(&failed.warnings);
         assert!(failed.matrix.is_none() && failed.method.is_none());
         assert!(
@@ -6168,7 +6169,7 @@ mod tests {
             &[],
         )
         .expect("data");
-        let opts = opts_for(M::Saem, CovarianceMethod::Hessian);
+        let opts = opts_for(M::Imp, CovarianceMethod::Hessian);
         let out = step_at_init(&model, &pop, &opts);
         assert_eq!(count_token(&out.warnings, QUADRATURE_OBJECTIVE_TOKEN), 0, "{:?}", out.warnings);
         assert_eq!(count_token(&out.warnings, QUADRATURE_DECLINED_TOKEN), 1, "{:?}", out.warnings);

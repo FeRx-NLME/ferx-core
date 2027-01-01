@@ -972,7 +972,9 @@ fn route_class_gradient(
 
 /// [`route_class_gradient`]'s map: for each coordinate of the class-`cls` layout, the
 /// mixture coordinate it lands on, `None` for the class layout's inert override tail.
-fn class_route(cls: usize, params: &ModelParameters, mp: &MixtureParams) -> Vec<Option<usize>> {
+pub(crate) fn class_route(
+    cls: usize, params: &ModelParameters, mp: &MixtureParams,
+) -> Vec<Option<usize>> {
     let seg = packed_segments(params);
     let mut dest: Vec<Option<usize>> = vec![None; seg.total()];
     for (j, d) in dest.iter_mut().enumerate().take(seg.theta) {

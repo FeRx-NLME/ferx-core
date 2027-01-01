@@ -4522,7 +4522,7 @@ pub(crate) fn check_profiled_levels(
 pub(crate) fn check_smooth_likelihood(
     model: &CompiledModel, population: &Population, options: &FitOptions,
 ) -> Option<Diagnostic> {
-    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, FoceI, Imp, Impmap, Laplace, Saem, Vi};
+    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, FoceI, Imp, Impmap, Laplace, Vi};
     let found = model.not_smooth(&population.subjects)?;
     use crate::types::DoseAttr;
     let what = match &found.parameter {
@@ -4554,7 +4554,7 @@ pub(crate) fn check_smooth_likelihood(
                      errors can be {off}. {advice}"
                 ));
             }
-            Saem | Imp | Impmap if found.jumps && options.run_covariance_step => {
+            Imp | Impmap if found.jumps && options.run_covariance_step => {
                 rest.push(format!(
                     "The estimates of {method} allow for that, its standard errors do not: they \
                      come from a FOCEI or Laplace objective, which assumes a smooth likelihood, \

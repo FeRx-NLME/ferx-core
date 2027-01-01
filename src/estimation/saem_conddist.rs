@@ -523,7 +523,6 @@ pub(crate) fn conditional_distribution(
     mixest: Option<&[usize]>, warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>],
     options: &FitOptions,
 ) -> (CondDist, Vec<String>) {
-    let n_subjects = population.subjects.len();
     let n_eta = model.n_eta;
     let maps = crate::stats::eta_density::model_effect_maps(model, &params.theta);
 

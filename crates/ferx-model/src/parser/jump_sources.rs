@@ -25,6 +25,8 @@ pub struct JumpSources {
     /// a lag moves it in `[odes]` alone, where a restart only bends the state.
     traced_conditions: Vec<bool>,
     traced_times: Vec<TracedTime>,
+    /// Per theta, whether it can move a condition or a time of a dose.
+    thetas: Vec<bool>,
 }
 
 /// A parameter that sets when a dose into `cmt` (1-based) starts or ends.
@@ -251,6 +253,24 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
             traced_times.extend(named.map(|(_, p)| time(p, attr, f.cmt + 1, true)));
         }
     }
+    let thetas = {
+        let names = upper(&model.theta_names);
+        let mut out = vec![false; names.len()];
+        let times = traced_times.iter().map(|t| t.name.to_ascii_uppercase());
+        let mut todo: Vec<String> = switches.iter().cloned().chain(times).collect();
+        let mut seen = HashSet::new();
+        while let Some(name) = todo.pop() {
+            if let Some(k) = names.iter().position(|t| *t == name) {
+                out[k] = true;
+            } else if let Some(read) = reads.get(&name).filter(|_| !states.contains(&name)) {
+                todo.extend(read.iter().filter(|r| seen.insert((*r).clone())).cloned());
+            } else if !data.contains(&name) && !effects.contains(&name) {
+                out.fill(true);
+                break;
+            }
+        }
+        out
+    };
     // A dose reads its lag, bioavailability, duration and rate by their names.
     used.extend(
         (model.indiv_param_names.iter().enumerate())
@@ -281,6 +301,7 @@ pub(crate) fn of_model(extracted: &ExtractedBlocks, model: &CompiledModel) -> Op
                 all
             }),
         traced_times,
+        thetas,
     })
 }
 
@@ -306,6 +327,13 @@ impl CompiledModel {
         };
         let kappas = (0..occasions).flat_map(|_| n_eta..n_eta + n_kappa);
         (0..n_eta).chain(kappas).map(flag).collect()
+    }
+
+    /// Per theta, whether it can move a jump or a kink of a likelihood: a condition, or a time
+    /// of a dose. Where that cannot be told, every theta.
+    pub fn jump_thetas(&self) -> Vec<bool> {
+        let sources = self.jump_sources.as_ref();
+        sources.map_or_else(|| vec![true; self.theta_names.len()], |s| s.thetas.clone())
     }
 
     /// Where the likelihood of `subjects` is known not to be smooth in a random effect: a jump

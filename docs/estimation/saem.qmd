@@ -1812,6 +1812,8 @@ derivatives of the predictions are needed wherever possible:
   Monte Carlo noise (the idea of the zero-variance control variates of
   [Mira et al. 2013](https://doi.org/10.1007/s11222-012-9344-6); this particular field is
   ferx's own);
+- a `[mixture]` model has the class as one more latent variable: the same expectations, per
+  class, weighted by the subject's posterior probability of the class;
 - a subject with at most two random effects is integrated by Gauss-Hermite quadrature around
   its mode, without any noise. Larger subjects are sampled with the `hmc` kernel, from 250
   draws each, doubling up to 4000, until the Monte Carlo error of the largest standard error is
@@ -1836,10 +1838,17 @@ value in 91.5–95 % of sets for the typical values and 85–88 % for the varian
 FOCEI's. The lower coverage of the variances is that of a symmetric interval on this number
 of subjects.
 
-Not served, reported as a warning without standard errors: `[mixture]` models, models with a
-lag time, `[diffusion]` models, non-normal random-effect distributions and nested occasion
-levels. A following estimation stage, as in `method = [saem, focei]`, reports that stage's
-estimates and standard errors.
+A lag time, or a condition on a random effect, can make the likelihood jump. The field $v$ is
+zero along such an effect, which is then never integrated by quadrature; on a bolus with a lag
+time the standard errors agree with the exact ones to 2.5 %. A theta that moves a lag time or a
+switch needs a mu-referenced random effect (`ALAG = TVLAG * exp(ETA_LAG)`); without one no
+standard errors are reported.
+
+Not served, reported as a warning without standard errors: `[diffusion]` models, nested
+occasion levels, and (as under every method) densities with a kink or an edge that are not
+fitted on [normal scores](../model-file/random-effect-distributions.qmd). A following
+estimation stage, as in `method = [saem, focei]`, reports that stage's estimates and standard
+errors.
 
 Standard errors describe the curvature at the estimate; they do not say whether SAEM reached
 the maximum of the likelihood. **`sir = true`** samples a proposal built from $I$, but weights

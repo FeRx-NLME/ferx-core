@@ -120,7 +120,7 @@ FOCE, FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI assume that a subject's
 | bolus, one compartment, 32 or 40 subjects | 10 | 2 to 462 |
 | first-order absorption, `KA` 8 or 25 per hour, 60 subjects | 8 | 2 to 33 |
 
-Use `method = saem` and score the fit with [`imp`](importance-sampling.qmd), for example `method = [saem, imp]` with `imp_eval_only = true`. The standard errors that SAEM, IMP and IMPMAP report come from a FOCEI or Laplace objective, so on a likelihood that jumps they can be far off as well.
+Use `method = saem` and score the fit with [`imp`](importance-sampling.qmd), for example `method = [saem, imp]` with `imp_eval_only = true`. [SAEM's standard errors](saem.qmd#saem-standard-errors) allow for a jump too. Those of IMP and IMPMAP come from a FOCEI or Laplace objective, so on a likelihood that jumps they can be far off.
 
 **Not covered**, so silent although the likelihood may not be smooth: a condition that ferx cannot follow to its random effects, such as one that compares a model state; a model with a block that ferx cannot read for this purpose, for example one that uses `mod`; a random effect on the bioavailability of an infusion with a given rate, which moves its end; and a `lag=` on a `weibull(...)` input.
 

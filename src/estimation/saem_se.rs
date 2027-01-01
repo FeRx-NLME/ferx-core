@@ -25,16 +25,24 @@ use crate::estimation::covariance::{
     invert_psd_with_floor_unit_free, published_covariance_method, s_singular_msg, stacked_mode,
     CoordUnits, CovStepOutcome,
 };
+use crate::estimation::mixture::{class_params, class_route, mixture_ofv_cached};
 use crate::estimation::parameterization::{
-    lower_tri_iter, pack_with_bounds, packed_segments, theta_packs_log, unpack_params, PackedStart,
+    lower_tri_iter, pack_params, pack_with_bounds, packed_segments, theta_packs_log, unpack_params,
+    PackedStart,
 };
 use crate::estimation::saem_conddist::Sampler;
+use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
 use crate::sens::ode_provider::adjoint::PackedPoint;
-use crate::stats::likelihood::individual_nll;
+use crate::stats::eta_density::{add_half_grad, add_half_grad_hess, stacked_groups, EtaDensity};
+use crate::stats::likelihood::{individual_nll, individual_nll_iov};
 use crate::types::*;
+use ferx_model::dist::StandardNormal;
 use ferx_model::internal::*;
 use nalgebra::{DMatrix, DVector};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::borrow::Cow;
 use std::ops::AddAssign;
 use std::sync::Mutex;
 
@@ -44,6 +52,12 @@ const STREAM_TAG: u64 = 555_000_000;
 /// Draws per subject before the reported error is first read. Not derived: at 100 and 200 draws
 /// the two halves of a chain reported two thirds of the true error on the 11-state model.
 const FIRST_DRAWS: usize = 250;
+
+/// Importance draws for a class's marginal likelihood, and their spread in posterior SDs (our
+/// own choices): the weights of a near-normal posterior then differ little.
+const WEIGHT_DRAWS: usize = 2000;
+const WEIGHT_SPREAD: f64 = 1.3;
+const WEIGHT_TAG: u64 = 0x5745_4947;
 
 /// Gauss-Hermite nodes per effect, by the number of effects, for a subject with at most two:
 /// its expectations are then integrals and no draws are needed. Checked against a dense grid
@@ -63,17 +77,38 @@ enum Coord {
     Data { sigma: bool, scales: Option<f64> },
 }
 
-/// `N(0, LL')` on the effects: `L⁻¹` and `Ω⁻¹`.
+/// `N(0, LL')` on the effects, `L⁻¹` and `Ω⁻¹`, and what non-normal distributions add to its
+/// `−ln`: half the correction `c`, over these groups and at these `θ`.
 struct Prior {
     li: DMatrix<f64>,
     precision: DMatrix<f64>,
+    shape: Option<(Vec<EtaDensity>, Vec<f64>)>,
 }
 
 impl Prior {
-    /// `∂U/∂x_a` at the effects `eta`, for a coordinate of the prior.
+    /// `∂/∂η` of `−ln p(η)`.
+    fn gradient(&self, eta: &DVector<f64>) -> DVector<f64> {
+        let mut g = &self.precision * eta;
+        if let Some((groups, theta)) = &self.shape {
+            add_half_grad(groups, eta.as_slice(), &self.precision, theta, g.as_mut_slice());
+        }
+        g
+    }
+
+    /// `∂²/∂η²` of `−ln p(η)`.
+    fn curvature(&self, eta: &DVector<f64>) -> Cow<'_, DMatrix<f64>> {
+        let Some((groups, theta)) = &self.shape else { return Cow::Borrowed(&self.precision) };
+        let mut h = self.precision.clone();
+        let mut unused = vec![0.0; eta.len()];
+        add_half_grad_hess(groups, eta.as_slice(), &self.precision, theta, &mut unused, &mut h);
+        Cow::Owned(h)
+    }
+
+    /// `∂U/∂x_a` at the effects `eta`, for a coordinate of the prior. An Ω entry is that of
+    /// normal effects; the step checks it against the model before it uses it.
     fn score(&self, c: &Coord, eta: &DVector<f64>) -> Option<f64> {
         match c {
-            Coord::Mu(t, _) => Some(t.dot(&(&self.precision * eta))),
+            Coord::Mu(t, _) => Some(t.dot(&self.gradient(eta))),
             Coord::Omega(a, _) => {
                 let u = &self.li * eta;
                 Some(a.trace() - u.dot(&(a * &u)))
@@ -85,7 +120,7 @@ impl Prior {
     /// `∂²U/∂z∂x_a`, for a coordinate of the prior.
     fn cross(&self, c: &Coord, eta: &DVector<f64>) -> Option<DVector<f64>> {
         match c {
-            Coord::Mu(t, _) => Some(&self.precision * t),
+            Coord::Mu(t, _) => Some(self.curvature(eta).as_ref() * t),
             Coord::Omega(a, _) => Some(-self.li.tr_mul(&((a + a.transpose()) * (&self.li * eta)))),
             Coord::Data { .. } => None,
         }
@@ -140,11 +175,15 @@ impl Second {
     /// `U_ab` for `b` of the prior, from the draw's cross derivatives `w` (one column each).
     fn at(&self, prior: &Prior, eta: &DVector<f64>, w: &DMatrix<f64>) -> DMatrix<f64> {
         let a = self.t.tr_mul(w);
-        let mut u = &a + a.transpose() - &self.mu;
+        let mu = match prior.shape {
+            None => Cow::Borrowed(&self.mu),
+            Some(_) => Cow::Owned(self.t.transpose() * prior.curvature(eta).as_ref() * &self.t),
+        };
+        let mut u = &a + a.transpose() - mu.as_ref();
         let z = &prior.li * eta;
         // `−(∂²μ/∂x²)'Ω⁻¹η`, which is the score again.
         for &k in &self.curved {
-            u[(k, k)] += self.t.column(k).dot(&(&prior.precision * eta));
+            u[(k, k)] += self.t.column(k).dot(&prior.gradient(eta));
         }
         for (i, j, quad, k) in &self.omega {
             u[(*i, *j)] += z.dot(&(quad * &z)) + k;
@@ -183,13 +222,16 @@ impl Field {
 struct Sums {
     n: f64,
     s: DVector<f64>,
+    /// Of `S`.
+    g: DVector<f64>,
     ss: DMatrix<f64>,
     q: DMatrix<f64>,
 }
 
 impl Sums {
     fn new(p: usize) -> Sums {
-        Sums { n: 0.0, s: DVector::zeros(p), ss: DMatrix::zeros(p, p), q: DMatrix::zeros(p, p) }
+        let (v, m) = (DVector::zeros(p), DMatrix::zeros(p, p));
+        Sums { n: 0.0, s: v.clone(), g: v, ss: m.clone(), q: m }
     }
 
     /// One draw or node of weight `w` and its `q`.
@@ -198,6 +240,7 @@ impl Sums {
         self.n += w;
         self.ss.ger(w, &tilde, &draw.score, 1.0);
         self.s += tilde * w;
+        self.g += &draw.score * w;
         self.q += q * w;
     }
 }
@@ -260,21 +303,53 @@ impl Local {
 /// A subject's score, its information and the difference of the information's two halves.
 /// `data[a]`: `U_ab` of a coordinate that reaches the data is complete only in the row of
 /// another such coordinate, so a mixed pair takes that orientation.
-fn estimates(data: &[bool], h: &[Sums; 2]) -> (DVector<f64>, DMatrix<f64>, DMatrix<f64>) {
+fn estimates(data: &[bool], h: &[Moments; 2]) -> (DVector<f64>, DMatrix<f64>, DMatrix<f64>) {
     let p = data.len();
     let orient = |j: DMatrix<f64>| {
         let j =
             DMatrix::from_fn(p, p, |a, b| if data[b] && !data[a] { j[(b, a)] } else { j[(a, b)] });
         (&j + j.transpose()) * 0.5
     };
-    let mean = h.each_ref().map(|h| &h.s / h.n);
-    let part = |k: usize| &h[k].q / h[k].n - &h[k].ss / h[k].n;
+    let part = |k: usize| &h[k].q - &h[k].ss;
     // `E S E S'` from the two halves of the chain: no bias from the autocorrelation within one.
-    let product = &mean[0] * mean[1].transpose();
+    let product = &h[0].s * h[1].s.transpose();
     let info = orient((part(0) + part(1)) * 0.5 + (&product + product.transpose()) * 0.5);
-    let one = |k: usize| part(k) + &mean[k] * mean[k].transpose();
+    let one = |k: usize| part(k) + &h[k].s * h[k].s.transpose();
     let diff = orient(one(0) - one(1));
-    ((&mean[0] + &mean[1]) * 0.5, info, diff)
+    ((&h[0].s + &h[1].s) * 0.5, info, diff)
+}
+
+/// `E S~`, `E S~ S'` and `E q` of a subject in the free coordinates of the fit, over its classes.
+struct Moments {
+    s: DVector<f64>,
+    ss: DMatrix<f64>,
+    q: DMatrix<f64>,
+}
+
+impl Moments {
+    /// Adds a class of posterior probability `w`: `to` places its coordinates, `pi` and
+    /// `d2pi` are the derivatives of `−ln p(class)`.
+    fn add(&mut self, sums: &Sums, w: f64, to: &[usize], pi: &DVector<f64>, d2pi: &DMatrix<f64>) {
+        let p = self.s.len();
+        let place = |v: &DVector<f64>| {
+            let mut out = DVector::zeros(p);
+            for (k, &a) in to.iter().enumerate() {
+                out[a] += v[k];
+            }
+            out
+        };
+        let (tilde, plain) = (place(&sums.s) / sums.n, place(&sums.g) / sums.n);
+        for (k, &a) in to.iter().enumerate() {
+            for (j, &b) in to.iter().enumerate() {
+                self.ss[(a, b)] += w * sums.ss[(k, j)] / sums.n;
+                self.q[(a, b)] += w * sums.q[(k, j)] / sums.n;
+            }
+        }
+        self.ss.ger(w, &tilde, pi, 1.0);
+        self.ss.ger(w, pi, &(&plain + pi), 1.0);
+        self.s += (tilde + pi) * w;
+        self.q += d2pi * w;
+    }
 }
 
 struct Subj<'a> {
@@ -282,6 +357,11 @@ struct Subj<'a> {
     chain: Option<Sampler<'a>>,
     local: Local,
     halves: [Sums; 2],
+    /// Its class, the posterior probability of it, and the derivatives of `−ln p(class)`.
+    class: usize,
+    weight: f64,
+    pi: DVector<f64>,
+    d2pi: DMatrix<f64>,
 }
 
 struct Problem<'a> {
@@ -348,13 +428,20 @@ impl Problem<'_> {
                             .any(|c| &c.eta_name == eta && c.theta_names.contains(name))
                 };
                 let etas: Vec<usize> = (0..n_eta).filter(|&j| reads(&model.eta_names[j])).collect();
-                if !etas.is_empty() {
+                if etas.is_empty() {
+                    // The parser finds no mu reference through a distribution's map: try each
+                    // such effect, the values decide.
+                    let mapped = model.eta_densities.iter().flat_map(|d| d.etas().iter());
+                    typical.extend(mapped.map(|&j| (k, vec![j])));
+                } else {
                     typical.push((k, etas));
                 }
                 Coord::Data { sigma: false, scales: None }
             })
             .collect();
-        Some((coords, typical, Prior { li, precision }))
+        let groups = stacked_groups(model, occasions.len()).into_owned();
+        let shape = (!groups.is_empty()).then(|| (groups, params.theta.clone()));
+        Some((coords, typical, Prior { li, precision, shape }))
     }
 
     /// A subject's coordinates and field at its mode. A coordinate keeps its closed form only
@@ -419,9 +506,12 @@ impl Problem<'_> {
         // which also gives `∂μ`, and the Hessian has the prior's own second derivative.
         for (a, etas) in &typical {
             let (a, m) = (*a, etas.len());
+            if matches!(coords[a], Coord::Mu(..)) {
+                continue;
+            }
             let data_g = DMatrix::from_fn(at.len(), m, |n, j| {
                 let (z, g) = &at[n];
-                g[p + etas[j]] - prior.precision.row(etas[j]).transpose().dot(z)
+                g[p + etas[j]] - prior.gradient(z)[etas[j]]
             });
             let u_a = DVector::from_fn(at.len(), |n, _| at[n].1[a]);
             let svd = data_g.clone().svd(true, true);
@@ -437,8 +527,8 @@ impl Problem<'_> {
             let found = h[(a, a)]
                 + 2.0 * (0..d).map(|k| h[(a, p + k)] * t[k]).sum::<f64>()
                 + t.dot(&(&hz * &t));
-            let flat = t.dot(&(&prior.precision * &t));
-            let score = t.dot(&(&prior.precision * &mode));
+            let flat = t.dot(&(prior.curvature(&mode).as_ref() * &t));
+            let score = t.dot(&prior.gradient(&mode));
             let bend = [(false, flat), (true, flat + score)];
             if let Some(&(bend, _)) = bend.iter().find(|(_, want)| near(found, *want)) {
                 coords[a] = Coord::Mu(t, bend);
@@ -461,7 +551,12 @@ impl Problem<'_> {
                 _ => {}
             }
         }
-        let field = Field::new(mode, &c, &b, &curve);
+        let mut field = Field::new(mode, &c, &b, &curve);
+        // Integration by parts needs a likelihood that is continuous along the effect.
+        for (k, _) in (self.model.jump_axes(subject).iter().enumerate()).filter(|(_, &j)| j) {
+            field.l.row_mut(k).fill(0.0);
+            field.b.iter_mut().for_each(|b| b.row_mut(k).fill(0.0));
+        }
         let second = Second::new(&coords, &prior);
         let root = c.clone().cholesky()?.l();
         Some(Local { coords, prior, second, field, root, dirs })
@@ -532,26 +627,71 @@ impl Problem<'_> {
         Some(())
     }
 
-    /// Subject `i`'s expectations by Gauss-Hermite quadrature around its mode, both halves the
-    /// same: there is no Monte Carlo error.
-    fn integrate(&self, i: usize, s: &mut Subj<'_>) -> Option<()> {
-        let local = &s.local;
+    /// `U` of subject `i` at its stacked effects `z`.
+    fn nll(&self, i: usize, z: &DVector<f64>) -> f64 {
+        let (model, subject) = (self.model, &self.population.subjects[i]);
+        let (theta, omega, sigma) = (&self.params.theta, &self.params.omega, &self.params.sigma);
+        let (eta, kappas) = z.as_slice().split_at(model.n_eta);
+        if model.n_kappa == 0 {
+            return individual_nll(model, subject, theta, eta, omega, &sigma.values);
+        }
+        let kappas: Vec<Vec<f64>> = kappas.chunks(model.n_kappa).map(<[f64]>::to_vec).collect();
+        let iov = self.params.omega_iov.as_ref();
+        individual_nll_iov(model, subject, theta, eta, &kappas, omega, iov, &sigma.values)
+    }
+
+    /// The Gauss-Hermite nodes about subject `i`'s mode with the logs of their weights, their
+    /// largest, and `ln ∫ e^{−U}`.
+    fn nodes(&self, i: usize, local: &Local) -> (Vec<(DVector<f64>, f64)>, f64, f64) {
         let d = local.field.mode.len();
         let (x, w) = gauss_hermite(NODES[d - 1]);
-        let subject = &self.population.subjects[i];
-        let (theta, omega, sigma) = (&self.params.theta, &self.params.omega, &self.params.sigma);
         let nodes: Vec<(DVector<f64>, f64)> = (0..x.len().pow(d as u32))
             .map(|n| {
                 let at = |k: usize| n / x.len().pow(k as u32) % x.len();
                 let xi = DVector::from_fn(d, |k, _| x[at(k)]);
                 let z = &local.field.mode + &local.root * &xi * std::f64::consts::SQRT_2;
-                let u =
-                    individual_nll(self.model, subject, theta, z.as_slice(), omega, &sigma.values);
-                let lw = (0..d).map(|k| w[at(k)].ln()).sum::<f64>() + xi.norm_squared() - u;
+                let lw = (0..d).map(|k| w[at(k)].ln()).sum::<f64>() + xi.norm_squared()
+                    - self.nll(i, &z);
                 (z, if lw.is_finite() { lw } else { f64::NEG_INFINITY })
             })
             .collect();
         let top = nodes.iter().map(|n| n.1).fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = nodes.iter().map(|n| (n.1 - top).exp()).sum();
+        let volume = 0.5 * d as f64 * std::f64::consts::LN_2
+            + local.root.diagonal().iter().map(|v| v.ln()).sum::<f64>();
+        (nodes, top, top + total.ln() + volume)
+    }
+
+    /// `ln ∫ e^{−U}` of subject `i` by importance sampling from its mode, for the posterior
+    /// probability of a class too large to integrate.
+    fn sampled_marginal(&self, i: usize, local: &Local, seed: u64) -> f64 {
+        let d = local.field.mode.len();
+        let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(seed, &[WEIGHT_TAG, i as u64]));
+        let log: Vec<f64> = (0..WEIGHT_DRAWS)
+            .map(|_| {
+                let xi = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
+                let z = &local.field.mode + &local.root * &xi * WEIGHT_SPREAD;
+                let lw = 0.5 * xi.norm_squared() - self.nll(i, &z);
+                if lw.is_finite() {
+                    lw
+                } else {
+                    f64::NEG_INFINITY
+                }
+            })
+            .collect();
+        let top = log.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = log.iter().map(|v| (v - top).exp()).sum::<f64>() / WEIGHT_DRAWS as f64;
+        let volume = 0.5 * d as f64 * std::f64::consts::TAU.ln()
+            + d as f64 * WEIGHT_SPREAD.ln()
+            + local.root.diagonal().iter().map(|v| v.ln()).sum::<f64>();
+        top + mean.ln() + volume
+    }
+
+    /// Subject `i`'s expectations by Gauss-Hermite quadrature around its mode, both halves the
+    /// same: there is no Monte Carlo error.
+    fn integrate(&self, i: usize, s: &mut Subj<'_>) -> Option<()> {
+        let local = &s.local;
+        let (nodes, top, _) = self.nodes(i, local);
         let total: f64 = nodes.iter().map(|n| (n.1 - top).exp()).sum();
         let mut sums = Sums::new(self.free.len());
         for (z, lw) in &nodes {
@@ -628,18 +768,8 @@ pub(crate) fn covariance_step(
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> Result<CovStepOutcome, String> {
     let timer = std::time::Instant::now();
-    if template.mixture.is_some() {
-        return Err("a [mixture] model".into());
-    }
     if model.has_nested_levels() {
         return Err("nested occasion levels".into());
-    }
-    if model.has_lagtime() {
-        return Err("a model with a lag time".into());
-    }
-    // The closed forms take the random effects to be normal.
-    if !model.eta_densities.is_empty() || !model.kappa_densities.is_empty() {
-        return Err("a non-normal random-effect distribution".into());
     }
     if model.is_sde() {
         return Err("a [diffusion] model".into());
@@ -654,12 +784,6 @@ pub(crate) fn covariance_step(
     let PackedStart { fixed, .. } = pack_with_bounds(template);
     let free: Vec<usize> = (0..n).filter(|&i| !fixed[i]).collect();
     let p = free.len();
-    let params = unpack_params(x_hat, template);
-    let pt = PackedPoint::new(template, x_hat).ok_or("a parameter vector of another shape")?;
-    let doubled = params.sigma.values.iter().map(|s| 2.0 * s).collect();
-    // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
-    let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
-    let problem = Problem { model, template, population, params, pt, free: free.clone(), doubled };
     if p == 0 {
         return Ok(CovStepOutcome {
             matrix: Some(DMatrix::zeros(n, n)),
@@ -668,23 +792,147 @@ pub(crate) fn covariance_step(
             ..CovStepOutcome::skipped()
         });
     }
-
+    let params = unpack_params(x_hat, template);
     let n_subjects = population.subjects.len();
-    let subjects: Vec<Option<Mutex<Subj>>> = crate::par::map(n_subjects, |i| {
+
+    // A mixture is a latent class beside the effects: each class is a problem of its own, in its
+    // own coordinates, each of which is one of the fit's.
+    let mixture = model.mixture.as_ref().zip(params.mixture.as_ref());
+    let classes: Vec<(ModelParameters, Vec<f64>)> = match mixture {
+        Some((_, mp)) => (0..mp.omega.len())
+            .map(|c| {
+                let cp = class_params(&params, c);
+                let x = pack_params(&cp);
+                (cp, x)
+            })
+            .collect(),
+        None => vec![(params.clone(), x_hat.to_vec())],
+    };
+    let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
+    // The posterior is the same whatever kernel fitted it: `hmc` wherever it serves.
+    let sampling = FitOptions { saem_kernel: SaemKernel::Hmc, ..options.clone() };
+    let mut problems = Vec::with_capacity(classes.len());
+    // Per class, where each of its free coordinates is among the fit's.
+    let mut places: Vec<Vec<usize>> = Vec::with_capacity(classes.len());
+    for (c, (cp, x)) in classes.iter().enumerate() {
+        let route = match mixture {
+            Some((_, mp)) => class_route(c, &params, mp),
+            None => (0..n).map(Some).collect(),
+        };
+        let (own, to): (Vec<usize>, Vec<usize>) = (route.iter().enumerate())
+            .filter_map(|(k, &d)| Some((k, free.iter().position(|&f| Some(f) == d)?)))
+            .unzip();
+        let template = if mixture.is_some() { cp } else { template };
+        let pt = PackedPoint::new(template, x).ok_or("a parameter vector of another shape")?;
+        let doubled = cp.sigma.values.iter().map(|s| 2.0 * s).collect();
+        let params = cp.clone();
+        problems.push(Problem { model, template, population, params, pt, free: own, doubled });
+        places.push(to);
+    }
+    // The subjects' modes in each class.
+    let modes = mixture.map(|_| {
+        let tight = FitOptions {
+            inner_tol: options.effective_cov_inner_tol(model.uses_closed_form_ltbs_inner()),
+            ..options.clone()
+        };
+        mixture_ofv_cached(model, population, &params, &tight, None, None)
+    });
+
+    let subjects: Vec<Option<Vec<Mutex<Subj>>>> = crate::par::map(n_subjects, |i| {
         let subject = &population.subjects[i];
-        let mode = stacked_mode(model, subject, &eta_hats[i], kappas.get(i))?;
-        let local = problem.local(i, DVector::from_column_slice(&mode))?;
-        let integrated = model.n_kappa == 0 && local.field.mode.len() <= NODES.len();
-        #[rustfmt::skip]
-        let chain = (!integrated).then(|| Sampler::new(
-            model, population, i, &problem.params, &eta_hats[i],
-            kappas.get(i).map_or(&[][..], Vec::as_slice), &sampling, STREAM_TAG,
-        ));
-        Some(Mutex::new(Subj { chain, local, halves: [Sums::new(p), Sums::new(p)] }))
+        // `ln p(class)` and its derivatives in `θ`.
+        let prior = match mixture {
+            Some((spec, _)) => {
+                let cov = &subject.covariates;
+                let lnp = eval_mixing_log_probs(spec, &params.theta, cov);
+                let derivs = mixing_logp_derivs(model, spec, &params.theta, cov, true)?;
+                Some((lnp, derivs))
+            }
+            None => None,
+        };
+        let mut states = Vec::with_capacity(problems.len());
+        let mut marginals = Vec::with_capacity(problems.len());
+        for (c, problem) in problems.iter().enumerate() {
+            let _class = guard(c);
+            let (eta, kappa) = match &modes {
+                Some((eval, m)) => (&eval.etas_by_class[c][i], m.kappas[c].get(i)),
+                None => (&eta_hats[i], kappas.get(i)),
+            };
+            let mode = stacked_mode(model, subject, eta, kappa)?;
+            let local = problem.local(i, DVector::from_column_slice(&mode))?;
+            let integrated =
+                local.field.mode.len() <= NODES.len() && !model.jump_axes(subject).contains(&true);
+            if mixture.is_some() {
+                let seed = options.saem_seed.unwrap_or(12345);
+                marginals.push(if integrated {
+                    problem.nodes(i, &local).2
+                } else {
+                    problem.sampled_marginal(i, &local, seed)
+                });
+            }
+            #[rustfmt::skip]
+            let chain = (!integrated).then(|| Sampler::new(
+                model, population, i, &problem.params, eta,
+                kappa.map_or(&[][..], Vec::as_slice), &sampling, STREAM_TAG,
+            ));
+            let q = problem.free.len();
+            states.push(Subj {
+                chain,
+                local,
+                halves: [Sums::new(q), Sums::new(q)],
+                class: c,
+                weight: 1.0,
+                pi: DVector::zeros(p),
+                d2pi: DMatrix::zeros(p, p),
+            });
+        }
+        if let Some((lnp, (d1, d2))) = prior {
+            let joint: Vec<f64> = lnp.iter().zip(&marginals).map(|(a, b)| a + b).collect();
+            let top = joint.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let total: f64 = joint.iter().map(|v| (v - top).exp()).sum();
+            let n_theta = params.theta.len();
+            // `dθ/dx` and `d²θ/dx²`.
+            let log = |a: usize| theta_packs_log(params.theta_lower[a]);
+            let chain = |a: usize| if log(a) { params.theta[a] } else { 1.0 };
+            for s in &mut states {
+                let c = s.class;
+                s.weight = (joint[c] - top).exp() / total;
+                for (u, &a) in free.iter().enumerate().filter(|(_, &a)| a < n_theta) {
+                    s.pi[u] = -d1[c][a] * chain(a);
+                    for (v, &b) in free.iter().enumerate().filter(|(_, &b)| b < n_theta) {
+                        let second = if a == b && log(a) { d1[c][a] * chain(a) } else { 0.0 };
+                        s.d2pi[(u, v)] = -(d2[c][a * n_theta + b] * chain(a) * chain(b) + second);
+                    }
+                }
+            }
+            if states.iter().any(|s| !s.weight.is_finite()) {
+                return None;
+            }
+            // A class the subject cannot be in adds nothing, and need not be sampled.
+            states.retain(|s| s.weight > 1e-12);
+        }
+        Some(states.into_iter().map(Mutex::new).collect())
     });
     let Some(subjects) = subjects.into_iter().collect::<Option<Vec<_>>>() else {
         return Err("no exact derivatives of the joint likelihood for some subject".into());
     };
+    // A time or a switch moved by a theta through the prior alone leaves the likelihood given
+    // the effects as it was; read by the data, its second derivative would miss the jump.
+    let movers = model.jump_thetas();
+    let read = subjects.iter().flatten().filter_map(|s| s.lock().ok()).find_map(|s| {
+        let c = s.class;
+        (places[c].iter().zip(&s.local.coords))
+            .find(|(&a, coord)| {
+                movers.get(free[a]) == Some(&true)
+                    && matches!(coord, Coord::Data { sigma: false, .. })
+            })
+            .map(|(&a, _)| model.theta_names[free[a]].clone())
+    });
+    if let Some(name) = read {
+        return Err(format!(
+            "{name}, which moves a lag time or a switch and has no mu-referenced random effect"
+        ));
+    }
 
     // A standard error from `N` subjects is itself known to about `1/√(2N)`: draw until the
     // Monte Carlo error is below that, in one block and then doubling, at most 16 blocks' worth
@@ -698,11 +946,25 @@ pub(crate) fn covariance_step(
             if crate::cancel::is_cancelled(&options.cancel) {
                 return None;
             }
-            let mut state = subjects[i].lock().ok()?;
-            problem.draw(i, &mut state, block)?;
-            let data: Vec<bool> =
-                state.local.coords.iter().map(|c| matches!(c, Coord::Data { .. })).collect();
-            Some(estimates(&data, &state.halves))
+            let mut data = vec![false; p];
+            let mut halves = [0, 1].map(|_| Moments {
+                s: DVector::zeros(p),
+                ss: DMatrix::zeros(p, p),
+                q: DMatrix::zeros(p, p),
+            });
+            for state in &subjects[i] {
+                let mut state = state.lock().ok()?;
+                let c = state.class;
+                let _class = guard(c);
+                problems[c].draw(i, &mut state, block)?;
+                for (&a, coord) in places[c].iter().zip(&state.local.coords) {
+                    data[a] |= matches!(coord, Coord::Data { .. });
+                }
+                for (half, sums) in halves.iter_mut().zip(&state.halves) {
+                    half.add(sums, state.weight, &places[c], &state.pi, &state.d2pi);
+                }
+            }
+            Some(estimates(&data, &halves))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
             return Ok(CovStepOutcome::skipped());
@@ -878,7 +1140,7 @@ mod tests {
         let root = c.clone().cholesky().unwrap().l();
 
         for multiple in [0.0, 1.0, 2.5] {
-            let prior = Prior { li: li.clone(), precision: precision.clone() };
+            let prior = Prior { li: li.clone(), precision: precision.clone(), shape: None };
             let coords = coords();
             let mut b = DMatrix::zeros(2, 6);
             let mut curve = vec![DMatrix::zeros(2, 2); 6];
@@ -928,9 +1190,137 @@ mod tests {
                 }
             }
             let data = [false, false, false, false, false, true];
-            let (_, info, _) = estimates(&data, &[sums.clone(), sums]);
+            let halves = [0, 1].map(|_| {
+                let mut m = Moments {
+                    s: DVector::zeros(6),
+                    ss: DMatrix::zeros(6, 6),
+                    q: DMatrix::zeros(6, 6),
+                };
+                let none = (DVector::zeros(6), DMatrix::zeros(6, 6));
+                m.add(&sums, 1.0, &[0, 1, 2, 3, 4, 5], &none.0, &none.1);
+                m
+            });
+            let (_, info, _) = estimates(&data, &halves);
             let off = (&info - &truth).amax();
             assert!(off < 1e-5, "field x{multiple}: {off:e}\n{info}{truth}");
         }
+    }
+
+    fn load(source: &str, data: &str) -> (CompiledModel, Population) {
+        let model = crate::parser::model_parser::parse_model_string(source).expect("parse");
+        let (pop, _) = crate::api::read_population_for(&model, &None, data, None, None, None, &[])
+            .expect("data");
+        (model, pop)
+    }
+
+    /// The covariance step at the model's initial values.
+    fn at_init(model: &CompiledModel, pop: &Population) -> Result<CovStepOutcome, String> {
+        let template = &model.default_params;
+        let etas = vec![DVector::zeros(model.n_eta); pop.subjects.len()];
+        let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
+        let x = pack_params(template);
+        covariance_step(&x, template, model, pop, &etas, &[], &options)
+    }
+
+    /// `∂U` and `∂²U` of `subject_joint_derivatives` against differences of `U`.
+    #[test]
+    fn the_joint_derivatives_match_differences() {
+        let source = std::fs::read_to_string("examples/warfarin.ferx").expect("model");
+        let (model, pop) = load(&source, "data/warfarin.csv");
+        let template = &model.default_params;
+        let x0 = pack_params(template);
+        let (n, d) = (x0.len(), model.n_eta);
+        let eta0 = [0.1, -0.05, 0.2];
+        let subject = &pop.subjects[0];
+        let value = |at: &[f64]| {
+            let p = unpack_params(&at[..n], template);
+            individual_nll(&model, subject, &p.theta, &at[n..], &p.omega, &p.sigma.values)
+        };
+        let dirs: Vec<(Option<usize>, Vec<f64>)> = (0..n + d)
+            .map(|k| {
+                let eta = (0..d).map(|j| f64::from(k == n + j)).collect();
+                ((k < n).then_some(k), eta)
+            })
+            .collect();
+        let exact = |at: &[f64], second| {
+            let pt = PackedPoint::new(template, &at[..n]).expect("shape");
+            subject_joint_derivatives(&model, subject, &pt, &at[n..], &dirs, second).expect("scope")
+        };
+        let mut at = x0.clone();
+        at.extend(eta0);
+        let (g, h) = exact(&at, true);
+        let h = h.expect("second");
+        let step = 1e-5;
+        for a in 0..n + d {
+            let moved = |s: f64| {
+                let mut v = at.clone();
+                v[a] += s * step;
+                v
+            };
+            let (up, down) = (moved(1.0), moved(-1.0));
+            let fd = (value(&up) - value(&down)) / (2.0 * step);
+            assert!((g[a] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "g[{a}] {} {fd}", g[a]);
+            let (gu, gd) = (exact(&up, false).0, exact(&down, false).0);
+            for b in 0..n + d {
+                let fd = (gu[b] - gd[b]) / (2.0 * step);
+                assert!((h[(a, b)] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "h[{a},{b}] {fd}");
+            }
+        }
+    }
+
+    /// Two classes, one effect: the exact information of the mixture marginal, computed outside
+    /// ferx (a 1601-point grid per subject and class, differenced twice).
+    #[test]
+    fn a_mixture_is_louis_over_the_class_and_the_effects() {
+        let source = "[parameters]
+  theta TVCL1(1.191357, 0.01, 100.0)
+  theta TVCL2(2.536101, 0.01, 100.0)
+  theta TVV(9.901126, 0.1, 1000.0)
+  theta MIXL(-0.123329, -10.0, 10.0)
+  omega ETA_CL ~ 0.062139
+  sigma EPS ~ 0.098954 (sd)
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+  omega(2) ETA_CL ~ 0.283597
+  sigma(2) EPS ~ 0.2 (sd) FIX
+[individual_parameters]
+  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)
+  V  = TVV
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(EPS)
+";
+        let (model, pop) = load(source, "nonmem_anchor/mix_override_se.csv");
+        let cov = at_init(&model, &pop).expect("served").matrix.expect("matrix");
+        let template = &model.default_params;
+        let omega2 = packed_segments(template).mixture_omega_start();
+        // Packed coordinate, `d natural / d packed`, exact standard error.
+        for (at, scale, exact) in [
+            (0, 1.191357, 0.0546871),
+            (1, 2.536101, 0.240713),
+            (2, 9.901126, 0.0759291),
+            (3, 1.0, 0.267081),
+            (4, 2.0 * 0.062139, 0.0179722),
+            (5, 0.098954, 0.00595774),
+            (omega2, 2.0 * 0.283597, 0.0689768),
+        ] {
+            let got = cov[(at, at)].sqrt() * scale;
+            assert!((got / exact - 1.0).abs() < 1e-4, "coordinate {at}: {got} against {exact}");
+        }
+    }
+
+    /// A lag time with no random effect moves a jump the data read.
+    #[test]
+    fn a_lag_time_without_an_effect_is_refused() {
+        let source = std::fs::read_to_string("examples/warfarin.ferx")
+            .expect("model")
+            .replace("theta TVKA", "theta TVLAG(0.3, 0.01, 5.0)\n  theta TVKA")
+            .replace("[structural_model]", "  ALAG = TVLAG\n\n[structural_model]")
+            .replace("ka=KA)", "ka=KA, lagtime=ALAG)");
+        let (model, pop) = load(&source, "data/warfarin.csv");
+        let reason = at_init(&model, &pop).err().expect("refused");
+        assert!(reason.starts_with("TVLAG, which moves a lag time"), "{reason}");
     }
 }
