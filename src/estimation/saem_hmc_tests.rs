@@ -2,8 +2,8 @@
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
 use super::{
-    likeliest_class, possible, restart, second_try, tolerance, transition, tried_again, Chain,
-    Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
+    from_population, likeliest_class, possible, restart, second_try, tolerance, transition,
+    tried_again, Chain, Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
 use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
 use crate::estimation::saem::{mh_steps, MhScratch};
@@ -1094,7 +1094,68 @@ fn hmc_samples_the_exact_posterior() {
             })
             .collect();
         assert_moments(label, &draws, &mean, &cov);
+
+        // Proposals from the population alone, from a start far out.
+        let z: Vec<f64> = prior_sd.iter().map(|sd| 2.0 * sd).collect();
+        let mut chain = Chain { nll: target.nll(&z), z, at: None };
+        let draws: Vec<Vec<f64>> = (0..400_000)
+            .map(|_| {
+                from_population(&mut chain, &target, &mut rng);
+                chain.z.clone()
+            })
+            .collect();
+        assert!((chain.nll - target.nll(&chain.z)).abs() < 1e-9, "{label}: the chain's value");
+        assert_moments(&format!("{label}, population"), &draws[1000..], &mean, &cov);
     }
+}
+
+/// One late sample after a dose: a small volume cleared fast and a large one fit it alike. A
+/// trajectory stays on its side; with a proposal from the population each side gets its mass.
+#[test]
+fn proposals_from_the_population_cross_between_modes() {
+    let text = MODEL
+        .replace("  omega ETA_CL ~ 0.09\n", "")
+        .replace("TVCL * exp(ETA_CL)", "TVCL")
+        .replace("ETA_V ~ 0.05", "ETA_V ~ 0.25")
+        .replace("PROP ~ 0.04", "ADD ~ 0.02 (sd)")
+        .replace("proportional(PROP)", "additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let late = Subject {
+        obs_times: vec![8.0],
+        observations: vec![1.4],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let target = target(&model, &late, p);
+    // The prediction is largest at `V = CL·t = 24`, above the sample: the valley. The mass beyond it,
+    // by quadrature.
+    let valley = 1.2_f64.ln();
+    let grid: Vec<(f64, f64)> =
+        (-3000..=3000).map(|k| k as f64 * 1e-3).map(|z| (z, (-target.nll(&[z])).exp())).collect();
+    let all: f64 = grid.iter().map(|g| g.1).sum();
+    let above = grid.iter().filter(|g| g.0 > valley).map(|g| g.1).sum::<f64>() / all;
+    assert!((0.1..0.9).contains(&above), "two modes of mass: {above}, valley at {valley}");
+
+    let at = Posterior::at(&model, &late, p, None, None, &FitOptions::default()).expect("served");
+    let share = |population: bool| {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let n = 20_000;
+        let over = (0..n).filter(|_| {
+            if population {
+                from_population(&mut chain, &target, &mut rng);
+            }
+            transition(&mut chain, &at.l, &target, &mut rng);
+            chain.z[0] > valley
+        });
+        over.count() as f64 / n as f64
+    };
+    let alone = share(false);
+    assert!(alone.min(1.0 - alone) < 1e-3, "a trajectory crossed: {alone}");
+    let with = share(true);
+    assert!((with - above).abs() < 0.03, "{with} above the valley for {above}");
 }
 
 /// A chain does not leave the basin it starts in, so the start is the lowest mode. In the
@@ -1849,6 +1910,14 @@ fn both_kernels_sample_a_nested_posterior() {
         })
         .collect();
     assert_moments("hmc", &draws, &mean, &cov);
+
+    let draws: Vec<Vec<f64>> = (0..400_000)
+        .map(|_| {
+            from_population(&mut chain, &target, &mut rng);
+            chain.z.clone()
+        })
+        .collect();
+    assert_moments("population", &draws, &mean, &cov);
 
     let mut kappas = vec![vec![0.0; 2]; 2];
     let mut nll = target.nll(&[0.0; 3]);

@@ -611,7 +611,7 @@ pub(crate) fn transition(
 /// the others held: all at once hardly ever fit the data of every occasion.
 pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut impl Rng) -> bool {
     let Target { model, subject, omega, omega_iov, theta, .. } = *target;
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<(Vec<usize>, usize)> = Vec::new();
     if model.n_eta > 0 {
         blocks.push(((0..model.n_eta).collect(), 0));
     }
@@ -626,15 +626,20 @@ pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut 
         return false;
     };
     let of_kappas = omega_iov.filter(|_| at >= model.n_eta);
-    let l = &of_kappas.unwrap_or(omega).chol;
-    let l = l.select_rows(&effects).select_columns(&effects);
+    let all = &of_kappas.unwrap_or(omega).chol;
+    let l = match effects.len() == all.nrows() {
+        true => Cow::Borrowed(all),
+        false => Cow::Owned(all.select_rows(&effects).select_columns(&effects)),
+    };
     let normal = DVector::from_fn(effects.len(), |_, _| rng.sample::<f64, _>(StandardNormal));
-    let mut block = (&l * normal).as_slice().to_vec();
+    let mut block = (&*l * normal).as_slice().to_vec();
     let densities = match of_kappas {
         None => Cow::Borrowed(&model.eta_densities[..]),
         Some(_) => levels::block_densities(model, &effects),
     };
-    eta_density::redraw_latents(&densities, &(&l * l.transpose()), theta, &mut block, rng);
+    if !densities.is_empty() {
+        eta_density::redraw_latents(&densities, &(&*l * l.transpose()), theta, &mut block, rng);
+    }
     let mut z = chain.z.clone();
     z[at..at + block.len()].copy_from_slice(&block);
     let nll = target.nll(&z);
