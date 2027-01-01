@@ -63,7 +63,8 @@
 //! In the exploration each iteration maximises its own draw, and the first step is halved until
 //! that draw's likelihood does not fall (a generalised EM step). σ is solved with these θ held, so
 //! a step that made the fit worse would be taken up by σ, the data would lose their say about θ,
-//! and both run off. With θ and then σ each not lowering the likelihood, σ cannot grow that way.
+//! and both run off. With θ and then σ each not lowering the likelihood, σ cannot grow that
+//! way; the second step is not tested, so this is no proof that σ never runs away.
 //! In the averaging phase there is no such test, which would make the gain depend on the draw.
 
 use crate::stats::likelihood::is_usable_subject_nll;
