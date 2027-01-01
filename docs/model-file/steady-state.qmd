@@ -285,17 +285,28 @@ exchange does not matter to a dose elsewhere: the steady state is the smaller mo
 A linear `[odes]` model takes the exact `(I − M)⁻¹·b` fixed point (#914). For any other, such as
 Michaelis-Menten elimination, TMDD or a turnover model, ferx solves for the state that one dosing
 cycle returns to where it was: Newton's method on the one-cycle map, known as the shooting method.
-It needs as many cycles whether the state builds up in 15 doses or in 1500, and it serves every
-estimation method, `predict()`, `simulate()` and the SDE filter alike.
+It serves every estimation method, `predict()`, `simulate()` and the SDE filter alike. How many
+doses the state takes to build up hardly matters: the search takes a few cycles far from
+saturation and a few dozen next to it.
 
 Until this search, every nonlinear model without a built-in absorption function was dosed 50 times
 instead. With `VMAX = 9` and `KM = 50` at 100 mg every 12 h the steady state takes 1495 doses, and
 predictions were 26 % too low, with a warning.
 
-Where the dose rate exceeds the maximum elimination no steady state exists. The state after 50
-doses is then used, with a **non-convergence warning** in `FitResult.warnings` or
-`SimulationOutput.warnings` (#867). The search found the steady state up to 0.01 % below that limit;
-closer to it the same warning can appear although there is one.
+The state after 50 doses is still used where no steady state is found, always with a
+**non-convergence warning** in `FitResult.warnings` or `SimulationOutput.warnings` (#867):
+
+- The dose rate exceeds the maximum elimination, so that none exists.
+- Doses lead away from the steady state, as in a steep delayed feedback whose states keep
+  oscillating.
+- The dose rate is so close to the maximum elimination that the error of the ODE solver hides the
+  steady state. How close depends on `KM`, as a large `KM` lets the amount rise further.
+
+The search starts from the state that `init(...)` gives, and from an empty system without it. Only
+a model with several steady states depends on that. The Friberg model of myelosuppression is one:
+beside the steady state with cells it has an empty one. NONMEM starts its search from
+empty compartments with `SS = 1` and from the amounts at the record with `SS = 3` (PREDPP guide,
+chapter V); ferx takes `init(...)` with `SS = 1`.
 
 ### Cost comparison
 

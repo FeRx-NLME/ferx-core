@@ -565,8 +565,7 @@ impl ChzProjection {
 /// hazard into `H(0)` (#1210).
 ///
 /// Measured by mutation: [`restore_chz`] alone keeps `H` correct. The mask matters where the
-/// capped pulse train judges convergence on the whole state ([`SsStopTracker`]): an unmasked
-/// accumulator never settles and burns all [`SS_EQUILIBRATION_CYCLES`]
+/// search moves the whole state: an unmasked accumulator never settles
 /// (`a_nonlinear_joint_model_judges_convergence_on_the_pk_rows`). The copy in
 /// [`ss_state_at_phase_pk`] has no killing test and is kept for uniformity. No-op without an
 /// `[event_model]`.
@@ -626,7 +625,7 @@ pub fn restore_chz(ode: &crate::ode::OdeSpec, u: &mut [f64], chz_before: &[f64])
 pub fn periodic_state_pk<T: crate::sens::num::PkNum>(
     ode: &crate::ode::OdeSpec, ii: f64, opts: &OdeSolverOptions,
     unforced: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>,
-    forced: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>,
+    forced: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>, start: Option<&dyn Fn() -> Vec<T>>,
 ) -> Vec<T> {
     // Always through the projection — the identity without an accumulator, so bit-identical
     // there — so each number type instantiates the inner solve once, not once per branch.
@@ -646,7 +645,12 @@ pub fn periodic_state_pk<T: crate::sens::num::PkNum>(
     let cycles: [crate::dosing::Cycle<'_, T>; 3] = [&tight, &rough, &alone];
     let known_nonlinear = ode.rhs_program.as_ref().is_some_and(|p| !p.is_affine_in_states());
     let cycles = if known_nonlinear { &cycles[..2] } else { &cycles[..] };
-    proj.embed(&crate::dosing::periodic_state(vec![proj.n_pk_rows()], ii, tol, cycles))
+    let start = start.map(|start| {
+        let proj = &proj;
+        move |_: &[T]| Some(proj.project(&start()))
+    });
+    let start = start.as_ref().map(|start| start as crate::dosing::Cycle<'_, T>);
+    proj.embed(&crate::dosing::periodic_state(vec![proj.n_pk_rows()], ii, tol, cycles, start))
 }
 
 /// Extended parameters for **one window** of a steady-state run-in (#1139).
@@ -818,6 +822,7 @@ pub fn equilibrate_ss_input_rate_lagged(
     )
     .holding(chz);
     let forced_jac_c = forced_jac(ode, &held, segment_autonomous(ode, prepared, true));
+    let start = || ode.initial_state(pk_params_flat);
     periodic_state_pk::<f64>(
         ode,
         ii,
@@ -838,6 +843,7 @@ pub fn equilibrate_ss_input_rate_lagged(
                 opts,
             )
         },
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<f64>),
     )
 }
 
@@ -883,7 +889,7 @@ pub fn equilibrate_ss_pk_state(
     // overwrites it; every bail-out is then honestly reported as "no branch ran".
     crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::None);
     // Same reasoning for the warning observation (#1289): the exact affine fixed point and the
-    // input-rate closed form below return without ever reaching `note_ss_nonconvergence_if_capped`,
+    // input-rate closed form below return without ever reaching `note_ss_warning`,
     // so without this an earlier capped run's warning would be reported as *this* call's answer.
     crate::dosing::record_ss_nonconvergence_warning(None);
     let n = ode.n_states;
@@ -976,7 +982,9 @@ pub fn equilibrate_ss_pk_state(
                 .map(|p| p.u.clone())
         }
     };
-    periodic_state_pk(ode, dose.ii, opts, &advance_unforced, &advance_forced)
+    let start = || ode.initial_state(pk_params_flat);
+    let start = ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<f64>);
+    periodic_state_pk(ode, dose.ii, opts, &advance_unforced, &advance_forced, start)
 }
 
 /// One steady-state infusion cycle's own forcing from phase 0 to `phase` (≤ `II`), from `u0`:

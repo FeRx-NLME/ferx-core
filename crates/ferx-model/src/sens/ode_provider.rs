@@ -1909,12 +1909,14 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
             }
         }
     };
+    let start = || init_seed(ode, params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
     crate::ode::predictions::periodic_state_pk::<T>(
         ode,
         dose.ii,
         opts,
         &advance_unforced,
         &advance_forced,
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<T>),
     )
 }
 
@@ -2071,12 +2073,14 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
             }
             stretch(&y, at, T::from_f64(ii), opts)
         };
+    let start = || init_seed(ode, params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
     crate::ode::predictions::periodic_state_pk::<T>(
         ode,
         ii,
         opts,
         &|u0, opts| advance(&disposition, &pj_disposition, u0, opts),
         &advance_forced,
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<T>),
     )
 }
 

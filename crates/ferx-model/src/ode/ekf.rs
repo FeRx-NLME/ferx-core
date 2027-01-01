@@ -457,7 +457,8 @@ fn point_time<T: VmNum>(t: f64, end: T) -> T {
 /// Returns the zero pair for the shapes the ODE run-in also declines: `II ≤ 0` or a compartment
 /// outside the state vector.
 fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
-    system: &System<'_, T, R>, dose: &DoseEvent, f_bio: T, (inf_rate, t_inf): (T, T),
+    system: &System<'_, T, R>, initial_state: &[T], dose: &DoseEvent, f_bio: T,
+    (inf_rate, t_inf): (T, T),
 ) -> (Vec<T>, Mat<T>) {
     let n = system.q_diag.len();
     let opts = crate::ode::predictions::ss_equilibration_opts(system.opts);
@@ -523,7 +524,13 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
     let tol = crate::dosing::CycleTolerance { tight, rough };
     let (tight, rough) = (|z: &[T]| cycle(z, &settling), |z: &[T]| cycle(z, system));
     let stages = vec![n, at(n, n, 0)];
-    let z = crate::dosing::periodic_state(stages, dose.ii, tol, &[&tight, &rough]);
+    let start = |empty: &[T]| {
+        let mut z = empty.to_vec();
+        z[..initial_state.len()].copy_from_slice(initial_state);
+        Some(z)
+    };
+    let start = (!initial_state.is_empty()).then_some(&start as crate::dosing::Cycle<'_, T>);
+    let z = crate::dosing::periodic_state(stages, dose.ii, tol, &[&tight, &rough], start);
     (z[..n].to_vec(), variance_of(&z, n))
 }
 
@@ -861,8 +868,13 @@ pub fn solve_ekf_correlated_g<T: VmNum, R: EkfRhs>(
                         // record's own dose then lands on it below (bolus) or through
                         // `active_infusions` (infusion), exactly as on the ODE path.
                         if dose.ss && dose.ii > 0.0 {
-                            let (u_ss, p_ss) =
-                                equilibrate_ss_ekf(&system, dose, dose_f_bio[di], inf[di]);
+                            let (u_ss, p_ss) = equilibrate_ss_ekf(
+                                &system,
+                                initial_state,
+                                dose,
+                                dose_f_bio[di],
+                                inf[di],
+                            );
                             u.copy_from_slice(&u_ss);
                             p_mat = p_ss;
                             // A state replaced by its steady state knows no earlier record.
