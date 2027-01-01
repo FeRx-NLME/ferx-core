@@ -466,6 +466,12 @@ So since #2462 every such stop that would be reported converged is first checked
 - the stagnation guard off, and
 - the EBEs of its first evaluation solved from the incumbent's own modes (#2549).
 
+The leg ends at the first point where a Newton step on its own gradient is predicted to gain at most
+1e-10. An ODE fit needs that stop: the solver chooses its steps from the parameters, the gradient
+holds them fixed, so the objective and its gradient disagree by the solver's error, and a search that
+goes by the objective can keep rejecting the point where the gradient is zero. Simulated fits spent up
+to 4,469 evaluations of a leg that way, to gain 1.3e-6.
+
 A leg **settles** the stop when it lowered its own objective by at most 3e-5. The first leg also
 settles when it lowered it by at most 1e-3, the objective's noise floor (#2507): it ran to its own
 stop at the tight tolerance, which is what the leg exists to provide, and a second leg from there

@@ -6546,7 +6546,7 @@ pub(crate) mod outer_fd_fallback {
         let mut hms = vec![ebe.h_matrix.clone()];
         let log = OuterFdDeclineLog::new(1);
         log.force_decline(0);
-        let (g, _, polished) = population_gradient_sens_mixed_dx(
+        let (g, _, polished, _) = population_gradient_sens_mixed_dx(
             &x,
             params,
             model,
@@ -15596,6 +15596,41 @@ fn a_leg_predicted_to_gain_nothing_ends_at_its_first_point() {
     assert_eq!(evals, 1, "the leg scores its first point only");
     assert!(ran_evals > 1, "the fixture's leg must search when not settled: {ran_evals}");
     // The leg the rule cuts short gains nothing: the two fits report one objective.
+    assert!((settled.ofv - ran.ofv).abs() < 1e-9, "{} vs {}", settled.ofv, ran.ofv);
+}
+
+/// The same on an integrated model, where the leg's own stop is far below what the objective
+/// resolves: a joint PK-TTE ODE fit's leg starts where its gradient is zero, ends there, and
+/// reports the objective the leg reached when left to run.
+#[test]
+fn an_ode_leg_ends_where_its_own_gradient_is_zero() {
+    let src = include_str!("../../examples/pktte_joint.ferx");
+    let (model, pop, opts) = load_iov_fixture(src, "data/pktte_joint.csv", usize::MAX);
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        interaction: true,
+        optimizer: Optimizer::NloptLbfgs,
+        outer_maxiter: 200,
+        ..opts
+    };
+    let fit = |settle: bool| {
+        LEG_SETTLE_OFF.with(|o| o.set(!settle));
+        LEG_FEASIBLE_EVALS.with(|c| c.set(0));
+        let (r, legs) = with_verify_leg(true, || {
+            optimize_population(&model, &pop, &model.default_params, &opts)
+        });
+        LEG_SETTLE_OFF.with(|o| o.set(false));
+        (r, legs, LEG_FEASIBLE_EVALS.with(|c| c.get()))
+    };
+    let (settled, legs, evals) = fit(true);
+    let (ran, _, ran_evals) = fit(false);
+    eprintln!(
+        "{:.10} in {evals} leg evaluation(s); ran {:.10} in {ran_evals}",
+        settled.ofv, ran.ofv
+    );
+    assert!(settled.converged && legs.len() == 1, "{legs:?} {:?}", settled.warnings);
+    assert_eq!(evals, 1, "the leg scores its first point only");
+    assert!(ran_evals > 5, "the fixture's leg must search when left to run: {ran_evals}");
     assert!((settled.ofv - ran.ofv).abs() < 1e-9, "{} vs {}", settled.ofv, ran.ofv);
 }
 
