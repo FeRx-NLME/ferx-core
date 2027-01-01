@@ -313,9 +313,7 @@ pub fn compute_npde_npd_diag(
             let mut ruv_mult_by_class: Vec<Option<Option<Vec<Vec<f64>>>>> =
                 vec![None; classes.n_classes()];
             let draw_correlations = crate::api::draw_correlations(model, params);
-            let correlated_draw = draw_correlations.is_dense()
-                && n_obs > 0
-                && !subject.fremtype.iter().any(|&ft| ft > 0);
+            let correlated_draw = draw_correlations.is_dense() && n_obs > 0;
             // IOV (#734): the per-occasion κ draw needs the subject's occasion
             // groups in the exact order `predict_iov` indexes its `kappas`
             // argument by. A function of the subject alone, so this side builds
@@ -417,8 +415,6 @@ pub fn compute_npde_npd_diag(
                 // (cross-endpoint `L2` / same time) need the dense `R`; a
                 // per-row draw would score them as independent, and reading
                 // the model's ρ would score a fitted model at its declaration.
-                // Same gate as `simulate()`: FREM covariate rows sit outside
-                // `R`, so such a subject keeps the per-row draw.
                 if correlated_draw {
                     let eps = crate::api::correlated_residual_draw(
                         model,

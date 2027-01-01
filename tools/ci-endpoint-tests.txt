@@ -30,6 +30,7 @@ discrete_tad
 dose_compartment_routing
 dtmm_nonmem_anchor
 endpoint_lead_clock_nonmem_anchor
+focei_laplace_classes
 kappa_correlation_auto_lbfgs_fits
 kmmc_survfit_reference
 lagged_zero_order_break_times
@@ -60,6 +61,7 @@ reset_band_dose_nonmem_anchor
 reset_clock_nonmem_anchor
 reset_record_tie_nonmem_anchor
 rtte_survfit_reference
+saem_mu_ref_readout
 sampler_covariance_non_gaussian
 source_row
 ss_chz_nonmem_anchor

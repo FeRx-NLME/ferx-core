@@ -450,6 +450,11 @@ tangent, by forward over reverse through the same recorder and kernel
 carry `∂²f/∂η²` on an inner η-dual, so the fourth derivative `∂²H/∂x²` needs is exact too.
 That case is what used to keep `method = laplace` on the finite-difference stencil.
 
+One term has no second derivatives: the joint probability of M3-censored rows under a
+correlated residual ([residual correlation](../model-file/residual-correlation.qmd)). A
+subject with such rows enters with central differences of its exact gradient, the mode
+solved again at each point.
+
 Outside the analytic scope the covariance step uses finite differences of the objective.
 Under AGQ that is expensive: the stencil needs `~2·n_free²` **reconverged population
 objectives**, and every one of them sweeps the whole `n_agq^d` node grid for every

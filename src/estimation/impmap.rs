@@ -40,7 +40,9 @@ use ferx_model::internal::*;
 use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
-use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupStepInput};
+use crate::estimation::covariate_mu_ref::{
+    resolve_covariate_mu_groups, thetas_beside_dropped_groups, GroupStepInput,
+};
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov_memo, obs_nll_subject_into_iov_with_schedule, obs_nll_subject_score,
     obs_nll_subject_score_iov,
@@ -63,8 +65,8 @@ use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, pack_params, EmPacking};
 use crate::estimation::pred_memo::{memoized, EvalMemo, MemoSlot, PredMemo};
 use crate::estimation::saem::{
-    classify_mixture_mu_ref_pairs, classify_mu_ref_pairs, floor_omega_diagonal, fold_nll_grad,
-    get_mixture_mu_ref_pairs, mixture_mu_shifts, mstep_budget, mstep_initial_step,
+    classify_mixture_mu_ref_pairs, classify_mu_ref_pairs, closed_form_mu_ref, floor_omega_diagonal,
+    fold_nll_grad, get_mixture_mu_ref_pairs, mixture_mu_shifts, mstep_budget, mstep_initial_step,
     mu_ref_pairs_for_cov_groups, MixtureMuRefPairs, MuRefPairs, MSTEP_FTOL_ABS, MSTEP_FTOL_REL,
 };
 use crate::pk::event_driven::EventSchedule;
@@ -928,8 +930,22 @@ pub(crate) fn theta_is_mu_ref_anchor_mask(
     model: &CompiledModel, cov_group_thetas: &[usize], class_mu_ref_thetas: &[usize],
 ) -> Vec<bool> {
     use std::collections::HashSet;
-    let mut with_eta: HashSet<&str> =
-        model.mu_refs.values().map(|m| m.theta_name.as_str()).collect();
+    // A multi-θ typical value whose group the run did not resolve reads its θ beside any other.
+    let resolved =
+        |n: &String| cov_group_thetas.iter().any(|&t| model.theta_names.get(t) == Some(n));
+    let beside: HashSet<&str> = model
+        .covariate_mu_refs
+        .iter()
+        .filter(|s| !s.theta_names.iter().all(resolved))
+        .flat_map(|s| s.theta_names.iter().map(String::as_str))
+        .collect();
+    let mut with_eta: HashSet<&str> = model
+        .eta_names
+        .iter()
+        .filter_map(|e| closed_form_mu_ref(model, e))
+        .map(|m| m.theta_name.as_str())
+        .filter(|t| !beside.contains(t))
+        .collect();
     // Every theta of a covariate mu-reference group (#619) is an anchor: the
     // group step moves it through its eta's population of individual values.
     // Like `class_mu_ref_thetas`, these are the thetas of the groups the run
@@ -1031,7 +1047,8 @@ pub(crate) fn imp_unanchored_theta_warnings(
              an ETA, but not as a mu-referenced typical value. The closed-form mu-reference \
              shift needs `log P = log TVP + ETA_P`, linear in the ETA; a transformed ETA \
              (Box-Cox, power), a parameter inside that transform, one scaling the ETA, or a \
-             covariate coefficient leaves no closed-form shift. They are therefore estimated \
+             covariate coefficient, or data that read the parameter or its ETA beside that line leaves \
+             no closed-form shift. They are therefore estimated \
              solely through the importance-weighted M-step, which is biased for \
              weakly-identified parameters and may converge to the wrong value. This is \
              expected for such a model and no reason to remove the transform: cross-check the \
@@ -1618,8 +1635,12 @@ fn run_mcem(
     );
     warnings.extend(imp_unanchored_theta_warnings(label, &thetas_with_eta, &thetas_without_eta));
 
-    let mu_ref_pairs: Vec<(usize, usize)> =
-        mu_ref_pairs.into_iter().filter(|(_t, e)| !cov_group_etas.contains(e)).collect();
+    // A θ that a group this run does not take reads has no closed form either.
+    let beside_groups = thetas_beside_dropped_groups(model, &cov_mu_groups);
+    let mu_ref_pairs: Vec<(usize, usize)> = mu_ref_pairs
+        .into_iter()
+        .filter(|(t, e)| !cov_group_etas.contains(e) && !beside_groups.contains(t))
+        .collect();
     let identity_packed_log: Vec<usize> =
         identity_packed_log.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
     let log_packed_logit: Vec<usize> =
@@ -3171,7 +3192,11 @@ fn run_mcem_mixture(
         identity_packed_log: identity_packed,
         log_packed_logit: log_packed_logit_mix,
     } = if options.mu_referencing {
-        classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask)
+        let mut split = classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask);
+        // No groups under a mixture: a multi-θ typical value holds no φ there.
+        let beside = thetas_beside_dropped_groups(model, &[]);
+        split.eligible.retain(|p| p.theta_idx.iter().all(|t| !beside.contains(t)));
+        split
     } else {
         MixtureMuRefPairs {
             eligible: Vec::new(),

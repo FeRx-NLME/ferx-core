@@ -304,7 +304,12 @@ fn check_model_options_reads_the_options_bloq_method() {
     let codes = |bloq: Option<BloqMethod>| -> Vec<String> {
         crate::api::check_model_options(
             &model,
-            &FitOptions { bloq_method: bloq, ..Default::default() },
+            &FitOptions {
+                bloq_method: bloq,
+                // FOCEI and Laplace fit the combination.
+                method: EstimationMethod::Foce,
+                ..Default::default()
+            },
         )
         .into_iter()
         .map(|d| d.code.to_string())

@@ -2708,6 +2708,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     let serial = |rho: f64| ResidualCov {
         pairs: &[],
         serial: Some(SerialCov { kind: ResidualSerialKind::Cs, rho }),
+        frem: None,
     };
     let ebe = |subject: &Subject| {
         let opts = FitOptions { method: EstimationMethod::FoceI, ..Default::default() };

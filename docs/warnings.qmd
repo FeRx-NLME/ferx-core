@@ -214,7 +214,7 @@ reports each one it can reach, so the two do not disagree:
 | Refusal | `code()` | `ferx check` |
 |---|---|---|
 | a `[mixture]` model: `init_params` with no per-class Ω/Σ | `E_PARAM_SHAPE` | — |
-| a `[mixture]` model: `n_agq > 1`, an estimator not wired for it, `bayes` with per-class overrides | `E_MIXTURE_METHOD` | yes |
+| a `[mixture]` model: an estimator not wired for it, `bayes` with per-class overrides | `E_MIXTURE_METHOD` | yes |
 | repeated-event records out of order, interval-censored, … | `E_RTTE_RECORDS` | with `--data` |
 | single-event records of one subject that overlap in time at risk, a record after the event, a reset inside a delayed entry (drug-driven hazard) | `E_TTE_RECORDS` | with `--data` |
 | a binary DV outside {0, 1} | `E_BINARY_STATE` | with `--data` |

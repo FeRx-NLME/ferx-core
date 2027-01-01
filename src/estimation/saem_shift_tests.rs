@@ -9,7 +9,14 @@ use nalgebra::DMatrix;
 /// Posteriors at `modes`; the step reads nothing else of them.
 fn at_modes(modes: &[Vec<f64>]) -> Vec<Posterior> {
     let l = DMatrix::identity(2, 2);
-    modes.iter().map(|m| Posterior { mode: m.clone(), l: l.clone(), laplace: true }).collect()
+    let of = |m: &Vec<f64>| Posterior {
+        mode: m.clone(),
+        h: l.clone(),
+        l: l.clone(),
+        laplace: true,
+        prior: DMatrix::zeros(2, 2),
+    };
+    modes.iter().map(of).collect()
 }
 
 fn run(

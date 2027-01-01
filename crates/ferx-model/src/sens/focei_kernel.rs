@@ -23,11 +23,13 @@
 //! predictions carry `G`, so its tangents are exactly `Σ_m G_mk ∂R/∂f_m`.
 #![allow(clippy::needless_range_loop)]
 
+use crate::cold_sort::ColdSort;
 use crate::sens::jet::DualT;
 use crate::sens::linsolve::structural_zero;
 #[cfg(test)]
 use crate::sens::num::NonRecording;
 use crate::sens::num::{wsum3, BranchCmp, PkNum};
+use crate::stats::orthant::Structure;
 use crate::stats::residual_error::{
     coupled_entries, couples_rows, coupling_terms, eval_fmag, slot_fmag, Coupling, LoadingForm,
     RBlocks, ResidualCov,
@@ -287,6 +289,14 @@ pub struct LikCtx<'a> {
 /// The most σ loadings one row has: the residual-error owner's bound.
 const MAX_LOADINGS: usize = crate::stats::residual_error::MAX_SIGMA_LOADINGS;
 
+/// [`row_loadings_g`] of a row on endpoint `key` of an SDE model, whose rows have one shape.
+pub(crate) fn serial_loadings<T: PkNum>(
+    model: &CompiledModel, key: usize, n_sigma: usize, f: T, mult: Option<&[T]>,
+) -> Vec<(usize, T)> {
+    let (loads, n) = row_loadings_g(&model.error_spec, key, n_sigma, n_sigma, f, mult);
+    loads[..n].to_vec()
+}
+
 /// A row's σ loadings at prediction `f`, as generic values: a constant slot's
 /// `1`, a proportional slot's `f` — raised to `sign(f)·|f|^p` under a
 /// `power(...)` exponent — and a `LogCombined` additive slot's `exp(−f)` (#2729),
@@ -401,18 +411,31 @@ impl<'a> LikCtx<'a> {
         }
     }
 
-    /// Both `F` and `l` take the dense-`R` form when `R` can couple rows and the subject
-    /// has no censored or FREM rows (`foce_subject_nll` and
-    /// `individual_nll_into_prepared_with_schedule_frozen`); otherwise both score it row
-    /// by row, with the live correlated variance.
-    ///
-    /// A FREM row is any `FREMTYPE > 0`, mapped by `[frem]` or not: production's own test
-    /// (`subject.fremtype.iter().any(|&ft| ft > 0)`, `stats::likelihood`), so an unmapped
-    /// non-zero `FREMTYPE` is scored row by row here too (#2093 review).
+    /// Whether `R` couples rows in `F` and `l`; the rows it does not hold (`own`) are
+    /// scored one by one beside it.
     pub fn dense(&self) -> bool {
-        self.couples()
-            && !self.subject.fremtype.iter().any(|&ft| ft > 0)
-            && !(0..self.subject.observations.len()).any(|j| self.censored(j).is_some())
+        self.couples() || (self.cov.is_dense() && self.any_censored())
+    }
+
+    fn any_censored(&self) -> bool {
+        (0..self.subject.observations.len()).any(|j| self.censored(j).is_some())
+    }
+
+    /// Whether the subject has M3-censored rows in a correlated `R`: their probability given the
+    /// quantified rows is one term (`censored_l`).
+    pub fn joint(&self) -> bool {
+        self.dense() && self.any_censored()
+    }
+
+    /// Whether `R`'s Gaussian block holds row `j`.
+    fn held(&self, j: usize) -> bool {
+        !self.own(j) && self.censored(j).is_none()
+    }
+
+    /// Whether row `j` is scored by itself: every row without a coupling `R`, and beside one a
+    /// FREM row (a covariate's value, with its own variance).
+    pub(crate) fn own(&self, j: usize) -> bool {
+        !self.dense() || self.frem_row(j).is_some()
     }
 
     /// A FREM covariate pseudo-observation row: `(θ index, η index, covariate σ index)`
@@ -420,11 +443,7 @@ impl<'a> LikCtx<'a> {
     #[inline]
     pub fn frem_row(&self, j: usize) -> Option<(usize, usize, usize)> {
         let fc = self.model.frem_config.as_ref()?;
-        let ft = self.subject.fremtype.get(j).copied().unwrap_or(0);
-        if ft == 0 {
-            return None;
-        }
-        fc.fremtype_to_indices.get(&ft).map(|&(ti, ei)| (ti, ei, fc.covariate_sigma_index))
+        fc.row(self.subject, j).map(|(ti, ei)| (ti, ei, fc.covariate_sigma_index))
     }
 
     /// Row `j`'s η-sensitivity in FOCE's marginal: its `G_j`, a FREM row's unit `η_e` column.
@@ -467,6 +486,9 @@ impl<'a> LikCtx<'a> {
     fn loadings<T: PkNum>(
         &self, j: usize, f: T, p: &ParT<T>,
     ) -> ([(usize, T); MAX_LOADINGS], usize) {
+        if self.frem_row(j).is_some() {
+            return ([(0, T::from_f64(0.0)); MAX_LOADINGS], 0);
+        }
         row_loadings_g(
             &self.model.error_spec,
             self.keys[j],
@@ -495,8 +517,39 @@ impl<'a> LikCtx<'a> {
         (v.v.v * ruv, v.v.g[0] * ruv, v.g[0].g[0] * ruv)
     }
 
+    /// The angle of row `j`'s two loadings `c_s·σ_s` (0 of a single one) from the one that does not read the
+    /// prediction, or from the second where both do.
+    fn loading_angle<T: PkNum>(&self, j: usize, f: T, p: &ParT<T>) -> Option<T> {
+        let shape =
+            self.model.error_spec.loading_shape(self.keys[j], self.params.sigma.values.len());
+        let (l, n) = self.loadings(j, f, p);
+        let l: Vec<T> = l[..n].iter().map(|&(i, c)| c * p.sigma[i]).collect();
+        let (a, b) = match l[..] {
+            [_] => return Some(T::from_f64(0.0)),
+            [a, b] => (a, b),
+            _ => return None,
+        };
+        let first = shape.first().is_some_and(|s| s.1 != LoadingForm::Prop);
+        let (over, under) = if first { (b, a) } else { (a, b) };
+        // Both orders turn alike in every row, so the angles between rows are those of one frame.
+        Some((over / under).jet_unary(crate::sens::num::JetFn::Atan))
+    }
+
+    /// The correlation `C(ρ)` a `correlation` line gives rows `j` and `k`.
+    fn serial_coefficient<T: PkNum>(&self, j: usize, k: usize, p: &ParT<T>) -> Option<T> {
+        let pair = (j.min(k), j.max(k));
+        let entry = self.coupled_entries()?.iter().find(|e| (e.0, e.1) == pair)?;
+        match entry.2 {
+            Coupling::Serial(shape) => Some(shape.coefficient(p.serial_rho?)),
+            Coupling::Sigma => None,
+        }
+    }
+
     /// Row `j`'s σ slots, in the order of its loadings (the values are not set).
     pub(crate) fn loading_slots(&self, j: usize) -> Vec<(usize, f64)> {
+        if self.frem_row(j).is_some() {
+            return Vec::new();
+        }
         let shape =
             self.model.error_spec.loading_shape(self.keys[j], self.params.sigma.values.len());
         shape.iter().map(|&(i, _)| (i, 0.0)).collect()
@@ -678,7 +731,7 @@ fn m3_terms<T: PkNum>(y: f64, f: T, v: T, d: T, d2: T, cens: i8) -> (T, T, T, T)
 pub fn focei_f_grad<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<(T, Vec<T>)> {
-    let (fv, grad, _) = focei_parts(ctx, f, g, eta, p)?;
+    let (fv, grad, _) = focei_parts(ctx, f, g, eta, p, None, true)?;
     Some((fv, grad))
 }
 
@@ -695,17 +748,13 @@ pub struct NonGauss<T> {
 /// `(F, ∇_η l)` of the objective of a subject carrying non-Gaussian records: production's
 /// one form for both interaction settings — the conditional Gaussian rows plus `ng`, with
 /// `H̃`'s `½·c̃ᵀc̃` and censored curvature only under `interaction` (FOCE omits them).
-/// `None` on a dense residual (production's non-Gaussian path is the diagonal one) or a
-/// failed factorisation.
+/// `None` on a failed factorisation.
 #[cfg(feature = "survival")]
 pub fn focei_f_grad_ng<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: &NonGauss<T>,
     interaction: bool,
 ) -> Option<(T, Vec<T>)> {
-    if ctx.dense() {
-        return None;
-    }
-    let (fv, grad, _) = focei_rows_k(ctx, f, g, eta, p, Some(ng), interaction)?;
+    let (fv, grad, _) = focei_parts(ctx, f, g, eta, p, Some(ng), interaction)?;
     Some((fv, grad))
 }
 
@@ -717,19 +766,23 @@ pub fn focei_f_grad_ng<T: PkNum>(
 pub fn foce_f_grad_density<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<(T, Vec<T>)> {
-    if ctx.dense() {
-        let (fv, grad, _) = focei_coupled(ctx, f, g, eta, p, false)?;
-        return Some((fv, grad));
-    }
-    let (fv, grad, _) = focei_rows_k(ctx, f, g, eta, p, None, false)?;
+    let (fv, grad, _) = focei_parts(ctx, f, g, eta, p, None, false)?;
     Some((fv, grad))
+}
+
+/// `F` of the conditional objective (`focei_parts`).
+pub fn conditional_f<T: PkNum>(
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
+    interaction: bool,
+) -> Option<T> {
+    Some(focei_parts(ctx, f, g, eta, p, ng, interaction)?.0)
 }
 
 /// FOCEI's Gauss–Newton Hessian `H̃` (the AGQ Gauss–Newton anchor).
 pub fn focei_htilde<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
 ) -> Option<Vec<Vec<T>>> {
-    Some(focei_parts(ctx, f, g, eta, p)?.2)
+    Some(focei_parts(ctx, f, g, eta, p, None, true)?.2)
 }
 
 /// [`focei_htilde`] without its factorisation: the expected information of one subject over any
@@ -742,21 +795,38 @@ pub fn focei_information<T: PkNum>(
     let rr = ctx.model.residual_error_eta;
     if ctx.dense() {
         let r = CoupledR::new(ctx, f, eta, p, None)?;
-        let mut ht = prior_parts(ctx, eta, p).base;
+        let mut ht = focei_row_parts(ctx, f, eta, p, None, true)?.base;
         r.curvature(&mut ht, g, rr, true);
+        if ctx.joint() {
+            add_censored_curvature(ctx, f, g, eta, p, &mut ht)?;
+        }
         return Some(ht);
     }
     Some(focei_row_parts(ctx, f, eta, p, None, true)?.curvature(g, rr))
 }
 
-/// `(F, ∇_η l, H̃)`.
+/// `(F, ∇_η l, H̃)` of the conditional objective: the rows scored by themselves, and beside
+/// them a coupling `R`'s, `½(rᵀR⁻¹r + log|R|)`. FOCE's form (`interaction = false`) leaves the
+/// variance's curvature out of `H̃`.
 fn focei_parts<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>,
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
+    interaction: bool,
 ) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
+    let mut parts = focei_row_parts(ctx, f, eta, p, ng, interaction)?;
+    let rr = ctx.model.residual_error_eta;
     if ctx.dense() {
-        return focei_coupled(ctx, f, g, eta, p, true);
+        let r = CoupledR::new(ctx, f, eta, p, None)?;
+        parts.f0 = parts.f0 + T::from_f64(0.5) * (r.quad() + r.log_det);
+        r.curvature(&mut parts.base, g, rr, interaction);
+        r.add_grad(ctx, &mut parts.grad);
+        if ctx.joint() {
+            let l = censored_l(ctx, f, eta, p)?;
+            parts.f0 = parts.f0 + T::from_f64(0.5) * l;
+            add_censored_grad(ctx, f, g, eta, p, &mut parts.grad)?;
+            add_censored_curvature(ctx, f, g, eta, p, &mut parts.base)?;
+        }
     }
-    focei_rows_k(ctx, f, g, eta, p, None, true)
+    parts.reduce(g, rr)
 }
 
 /// An uncensored Gaussian row's `ℓ = r²/V + log V` at prediction `fd` with variance `vd`
@@ -937,14 +1007,6 @@ pub fn prior_of<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> T {
     ctx.prior(eta, p)
 }
 
-/// `(F, ∇_η l, H̃)` of the diagonal conditional objective.
-fn focei_rows_k<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, ng: Option<&NonGauss<T>>,
-    interaction: bool,
-) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
-    focei_row_parts(ctx, f, eta, p, ng, interaction)?.reduce(g, ctx.model.residual_error_eta)
-}
-
 /// `focei_rows` at the dual width the subject needs: direction 0 is the prediction, then
 /// `η_r` under RUV IIV, then the row's `p_obs` under an SDE.
 pub fn focei_row_parts<T: PkNum>(
@@ -956,14 +1018,6 @@ pub fn focei_row_parts<T: PkNum>(
         (true, false) | (false, true) => focei_rows::<T, 2>(ctx, f, eta, p, rr, ng, interaction),
         (true, true) => focei_rows::<T, 3>(ctx, f, eta, p, rr, ng, interaction),
     }
-}
-
-/// [`RowParts`] without any row's own part: the prior's (and a density group's) `f0`, `base` and
-/// `q`, for a residual covariance that couples rows.
-pub(crate) fn prior_parts<T: PkNum>(ctx: &LikCtx, eta: &[T], p: &ParT<T>) -> RowParts<T> {
-    let f0 = T::from_f64(0.5) * ctx.prior(eta, p);
-    let zeros = vec![T::from_f64(0.0); eta.len()];
-    RowParts::new(ctx, f0, &[], Vec::new(), Default::default(), (&[], &zeros), eta, p, None)
 }
 
 /// The diagonal conditional objective with its matrix algebra left out: what the rows, the prior
@@ -1107,7 +1161,8 @@ impl<T: PkNum> RowParts<T> {
 /// `η_r` (`K = 2` only under RUV IIV). Mirrors `foce_subject_nll_interaction` /
 /// `gaussian_foce_accum` term for term, with `H̃ = Σ aᵀa/V + ½·c̃ᵀc̃ + cens_hess + Ω⁻¹`;
 /// `interaction = false` drops `½·c̃ᵀc̃` and the censored curvature (production's FOCE form
-/// beside a non-Gaussian term), and `ng` adds that term (see [`NonGauss`]).
+/// beside a non-Gaussian term), and `ng` adds that term (see [`NonGauss`]). The rows a coupling
+/// `R` holds are left out (`LikCtx::own`).
 #[allow(clippy::too_many_arguments)]
 fn focei_rows<T: PkNum, const K: usize>(
     ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, rr: Option<usize>, ng: Option<&NonGauss<T>>,
@@ -1140,7 +1195,7 @@ fn focei_rows<T: PkNum, const K: usize>(
     let mut gamma = beta.clone();
     // What the rows add to `H̃`'s diagonal: a FREM row's `1/V` at its `η_e`, `η_r`'s own terms.
     let mut diag = vec![c(0.0); nn];
-    for j in 0..n {
+    for j in (0..n).filter(|&j| ctx.own(j)) {
         let y = ctx.subject.observations[j];
         if let Some(row) = ctx.frem_row(j) {
             // FREM: prediction θ_i + η_e (unit η-sensitivity), fixed variance; no RUV
@@ -1447,6 +1502,8 @@ struct CoupledR<T> {
     res: Vec<T>,
     z: Vec<T>,
     log_det: T,
+    /// The rows it holds; the others are zero in all of the above.
+    held: Vec<usize>,
 }
 
 impl<T: PkNum> CoupledR<T> {
@@ -1457,6 +1514,7 @@ impl<T: PkNum> CoupledR<T> {
         let n = ctx.n();
         let vf = frozen.unwrap_or(f);
         let scale = frozen.is_none().then_some(eta);
+        let held: Vec<usize> = (0..n).filter(|&j| ctx.held(j)).collect();
         let rows: Vec<_> = (0..n).map(|j| ctx.covariance_row(j, vf[j], scale, p)).collect();
         let mut r = vec![vec![zero; n]; n];
         let mut u = r.clone();
@@ -1482,8 +1540,14 @@ impl<T: PkNum> CoupledR<T> {
             r[k][j] = r[j][k];
         }
         let blk = blk.finish();
+        let mut res = vec![zero; n];
+        held.iter().for_each(|&j| res[j] = T::from_f64(ctx.subject.observations[j]) - f[j]);
+        for j in (0..n).filter(|&j| !ctx.held(j)) {
+            detach(&mut r, &blk, j);
+            detach(&mut u, &blk, j);
+            r[j][j] = T::from_f64(1.0);
+        }
         let l = chol_blocks(&r, &blk)?;
-        let res: Vec<T> = (0..n).map(|j| T::from_f64(ctx.subject.observations[j]) - f[j]).collect();
         let z = chol_solve_blocks(&l, &res, &blk);
         let log_det = chol_logdet(&l);
         // `P = L⁻ᵀL⁻¹`.
@@ -1504,13 +1568,16 @@ impl<T: PkNum> CoupledR<T> {
                 pm[j][i] = pm[i][j];
             }
         }
+        for j in (0..n).filter(|&j| !ctx.held(j)) {
+            pm[j][j] = zero;
+        }
         let slopes = frozen.is_none().then(|| {
             let w = in_blocks(&blk, |i, j| {
                 wsum3(0.0, blk.rows(i).iter().map(|&k| (one, u[i][k], pm[k][j])))
             });
             [u, w]
         });
-        Some(CoupledR { blk, p: pm, slopes, p_obs, res, z, log_det })
+        Some(CoupledR { blk, p: pm, slopes, p_obs, res, z, log_det, held })
     }
 
     fn quad(&self) -> T {
@@ -1564,7 +1631,7 @@ impl<T: PkNum> CoupledR<T> {
                     w[m][m] - wsum3(0.0, off)
                 })
                 .collect();
-            for i in 0..n {
+            for &i in &self.held {
                 let tr = blk.rows(i).iter().map(|&j| (two, pr0[i][j], pr0[j][i]));
                 base[r][r] = base[r][r] + wsum3(0.0, tr);
             }
@@ -1576,32 +1643,338 @@ impl<T: PkNum> CoupledR<T> {
         }
     }
 
-    /// `∇_η l`: `∂l/∂f = −z − z∘(Uz) + diag W` on `G`, the prior's, and `n − rᵀz` at `η_r`.
-    fn grad(&self, ctx: &LikCtx, g: &[Vec<T>], eta: &[T], p: &ParT<T>) -> Vec<T> {
+    /// Its share of `∇_η l`: `∂l/∂f = −z − z∘(Uz) + diag W` on `G`, and `n − rᵀz` at `η_r`.
+    fn add_grad(&self, ctx: &LikCtx, parts: &mut GradParts<T>) {
         let one = T::from_f64(1.0);
-        let mut parts = prior_parts(ctx, eta, p).grad;
-        parts.s = self.z.iter().map(|&z| -z).collect();
+        for &m in &self.held {
+            parts.s[m] = -self.z[m];
+        }
         if let Some([u, w]) = &self.slopes {
-            for (m, s) in parts.s.iter_mut().enumerate() {
+            for &m in &self.held {
                 let uz = self.blk.rows(m).iter().map(|&k| (one, u[m][k], self.z[k]));
-                *s = *s - self.z[m] * wsum3(0.0, uz) + w[m][m];
+                parts.s[m] = parts.s[m] - self.z[m] * wsum3(0.0, uz) + w[m][m];
             }
             if let Some(r) = ctx.model.residual_error_eta {
                 // `tr((P − z·zᵀ)·R₀)`.
-                let filter = self.p_obs.iter().enumerate();
-                let filter = filter.map(|(m, &v)| (one, v, self.p[m][m] - self.z[m] * self.z[m]));
-                parts.q[r] = parts.q[r] + T::from_f64(self.z.len() as f64)
+                let filter =
+                    |&m: &usize| (one, self.p_obs[m], self.p[m][m] - self.z[m] * self.z[m]);
+                parts.q[r] = parts.q[r] + T::from_f64(self.held.len() as f64)
                     - self.quad()
-                    - wsum3(0.0, filter);
+                    - wsum3(0.0, self.held.iter().map(filter));
             }
         }
         if ctx.sde {
             let half = T::from_f64(0.5);
-            let var = self.z.iter().enumerate();
-            parts.s.extend(var.map(|(m, &z)| half * (self.p[m][m] - z * z)));
+            for &m in &self.held {
+                parts.s[ctx.n() + m] = half * (self.p[m][m] - self.z[m] * self.z[m]);
+            }
         }
-        parts.assemble(g)
     }
+}
+
+/// Row and column `j` of `m` zeroed within its block.
+fn detach<T: PkNum>(m: &mut [Vec<T>], blk: &RBlocks, j: usize) {
+    for &k in blk.rows(j) {
+        m[j][k] = T::from_f64(0.0);
+        m[k][j] = T::from_f64(0.0);
+    }
+}
+
+/// The coupled rows' weights in `∇_η l`, on plain numbers: the quantified ones' and the censored
+/// ones'.
+pub fn add_coupled_weights(
+    ctx: &LikCtx, f: &[f64], eta: &[f64], p: &ParT<f64>, parts: &mut GradParts<f64>,
+) -> Option<()> {
+    CoupledR::new(ctx, f, eta, p, None)?.add_grad(ctx, parts);
+    if ctx.joint() {
+        add_censored_weights(ctx, f, eta, p, parts)?;
+    }
+    Some(())
+}
+
+/// `−2 ln Pr(the censored rows beyond their limits | the quantified rows)` of the rows of a
+/// correlated `R`: Beal's M3 (2001) where the residuals are dependent. The likelihood of a
+/// subject is the density of its quantified rows times this joint probability
+/// (Jacqmin-Gadda et al. 2000, *Biostatistics* 1:355); without correlation it is the product of
+/// the rows' `Φ`.
+fn censored_l<T: PkNum>(ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>) -> Option<T> {
+    censored_l_with(ctx, f, eta, p, crate::stats::orthant::ln_orthant)
+}
+
+/// [`censored_l`] with `ln_p` for the probability of a run from its limits and correlations.
+fn censored_l_with<T: PkNum>(
+    ctx: &LikCtx, f: &[T], eta: &[T], p: &ParT<T>, mut ln_p: impl FnMut(Structure, &[T], &[T]) -> T,
+) -> Option<T> {
+    let (mut r, blk) = ctx.r_matrix(f, p);
+    scale_blocks(&mut r, &blk, ctx.ruv_scale(eta));
+    let (zero, two) = (T::from_f64(0.0), T::from_f64(2.0));
+    let dot = |a: &[T], b: &[T]| a.iter().zip(b).fold(zero, |s, (&a, &b)| s + a * b);
+    // A right-censored row is the left-censored one of the negated residual.
+    let sign = |j: usize| T::from_f64(if ctx.censored(j) == Some(-1) { -1.0 } else { 1.0 });
+    let res = |j: usize| T::from_f64(ctx.subject.observations[j]) - f[j];
+    let mut l = zero;
+    for run in censored_runs(ctx, &blk)? {
+        let own_block = blk.rows(run.rows[0]).iter().copied();
+        let given: Vec<usize> = own_block.filter(|&j| ctx.held(j)).collect();
+        let sub: Vec<Vec<T>> =
+            given.iter().map(|&i| given.iter().map(|&j| r[i][j]).collect()).collect();
+        let lg = chol(&sub)?;
+        let solve = |v: &dyn Fn(usize) -> T| -> Vec<T> {
+            let mut x: Vec<T> = Vec::with_capacity(given.len());
+            for (i, &j) in given.iter().enumerate() {
+                let s = (0..i).fold(v(j), |s, k| s - lg[i][k] * x[k]);
+                x.push(s / lg[i][i]);
+            }
+            x
+        };
+        let z = solve(&res);
+        let n = run.rows.len();
+        let common = matches!(run.structure, Structure::TwoCommon { .. });
+        if common || matches!(run.structure, Structure::Recursion { two: true, .. }) {
+            // The joint density of the quantified rows and the event, less their own density.
+            let sd: Vec<T> = run.rows.iter().map(|&j| r[j][j].sqrt()).collect();
+            let at = |(&j, &sd): (&usize, &T)| res(j) / sd * sign(j);
+            let limits: Vec<T> = run.rows.iter().zip(&sd).map(at).collect();
+            let turns: Option<Vec<T>> =
+                run.rows.iter().map(|&j| ctx.loading_angle(j, f[j], p)).collect();
+            let turns = turns?;
+            let half_turn = |i: usize| {
+                let turned = ctx.censored(run.rows[i]) == Some(-1);
+                T::from_f64(if turned { std::f64::consts::PI } else { 0.0 })
+            };
+            let angle = |i: usize| turns[i] + half_turn(i);
+            let rest: Vec<T> = if common {
+                (0..n).map(angle).chain(p.serial_rho).collect()
+            } else {
+                let correlations: Option<Vec<T>> =
+                    run.rows.windows(2).map(|w| ctx.serial_coefficient(w[0], w[1], p)).collect();
+                let turn = |i: usize| angle(i + 1) - angle(i);
+                correlations?.into_iter().chain((0..n - 1).map(turn)).collect()
+            };
+            let own = (0..given.len()).fold(dot(&z, &z), |s, i| s + two * lg[i][i].ln());
+            let own =
+                run.rows.iter().zip(&sd).filter(|(&j, _)| ctx.held(j)).fold(own, |s, (_, sd)| {
+                    s - two * sd.ln()
+                        + T::from_f64(crate::math::PortableMath::pln(2.0 * std::f64::consts::PI))
+                });
+            l = l - two * ln_p(run.structure, &limits, &rest) - own;
+            continue;
+        }
+        let w: Vec<Vec<T>> = run.rows.iter().map(|&c| solve(&|j| r[j][c])).collect();
+        let sd = |i: usize| (r[run.rows[i]][run.rows[i]] - dot(&w[i], &w[i])).sqrt();
+        let sd: Vec<T> = (0..n).map(sd).collect();
+        let limit = |(i, &c): (usize, &usize)| (res(c) - dot(&w[i], &z)) / sd[i] * sign(c);
+        let limits: Vec<T> = run.rows.iter().enumerate().map(limit).collect();
+        let correlation = |&(i, k): &(usize, usize)| {
+            let (a, b) = (run.rows[i], run.rows[k]);
+            (r[a][b] - dot(&w[i], &w[k])) / (sd[i] * sd[k]) * sign(a) * sign(b)
+        };
+        let pairs: Vec<T> = run.pairs().iter().map(correlation).collect();
+        l = l - two * ln_p(run.structure, &limits, &pairs);
+    }
+    Some(l)
+}
+
+/// Censored rows whose residuals depend on each other given the quantified ones; under two
+/// processes with the quantified rows between and around them.
+struct CensoredRun {
+    rows: Vec<usize>,
+    structure: Structure,
+}
+
+/// One Markov process over censored rows alone.
+const CHAIN: Structure = Structure::Recursion { observed: 0, two: false };
+
+impl CensoredRun {
+    /// The pairs of rows whose correlations the structure reads.
+    fn pairs(&self) -> Vec<(usize, usize)> {
+        match self.structure {
+            Structure::Recursion { .. } => (1..self.rows.len()).map(|i| (i - 1, i)).collect(),
+            Structure::Common | Structure::TwoCommon { .. } => vec![(0, 1)],
+            Structure::Three => vec![(0, 1), (0, 2), (1, 2)],
+        }
+    }
+}
+
+/// The subject's [`CensoredRun`]s; `None` where one has no structure [`ln_orthant`] serves:
+/// more than three rows whose residuals are neither a Markov process nor equally correlated.
+///
+/// The residuals of rows with one σ are that σ's process times their loadings. Under `ar1` and
+/// `car1` it is Markov, so a quantified row separates the censored ones on its two sides, and
+/// what lies between is Markov given both. Under `cs` the rows stay equally correlated given
+/// any of them. With two σ each has a process of its own ([`same_slot_covariance`]): a
+/// quantified row then fixes one combination of the two and separates nothing.
+///
+/// [`ln_orthant`]: crate::stats::orthant::ln_orthant
+/// [`same_slot_covariance`]: crate::stats::residual_error
+fn censored_runs(ctx: &LikCtx, blk: &RBlocks) -> Option<Vec<CensoredRun>> {
+    use crate::types::ResidualSerialKind as Kind;
+    let mut runs = Vec::new();
+    let kind = ctx.model.residual_serial.as_ref().map(|s| s.kind);
+    let censored = |j: usize| ctx.censored(j).is_some();
+    for first in (0..ctx.n()).filter(|&j| ctx.dense() && !ctx.own(j) && blk.rows(j)[0] == j) {
+        let mut rows = blk.rows(first).to_vec();
+        if !rows.iter().any(|&j| censored(j)) {
+            continue;
+        }
+        let slots = |j: usize| ctx.loading_slots(j).iter().map(|s| s.0).collect::<Vec<_>>();
+        let alike = rows.iter().all(|&j| slots(j) == slots(first));
+        let n_slots = if alike { slots(first).len() } else { 0 };
+        let markov = n_slots > 0 && matches!(kind, Some(Kind::Ar1 | Kind::Car1));
+        if markov {
+            let time = |j: usize| {
+                crate::types::written_time(&ctx.subject.obs_times, &ctx.subject.obs_raw_times, j)
+            };
+            rows.cold_sort_by(&|a: &usize, b: &usize| time(*a).total_cmp(&time(*b)).then(a.cmp(b)));
+        }
+        let several = rows.iter().filter(|&&j| censored(j)).count() > 3;
+        let positive = |s: &crate::types::ResidualSerial| ctx.params.theta[s.rho_theta] >= 0.0;
+        let equal =
+            kind == Some(Kind::Cs) && ctx.model.residual_serial.as_ref().is_some_and(positive);
+        let side = |j: usize| ctx.censored(j) == Some(-1);
+        let of_censored = || rows.iter().copied().filter(|&j| censored(j)).map(side);
+        let one_side = of_censored().all(|s| s) || !of_censored().any(|s| s);
+        if ((markov && n_slots == 2) || (equal && (n_slots == 2 || (n_slots == 1 && !one_side))))
+            && several
+            && rows.len() <= crate::stats::orthant::MOST_ROWS
+        {
+            let bit = |(i, &j): (usize, &usize)| u128::from(ctx.held(j)) << i;
+            let observed = rows.iter().enumerate().map(bit).fold(0, |a, b| a | b);
+            let structure = match markov {
+                true => Structure::Recursion { observed, two: true },
+                false => Structure::TwoCommon { observed },
+            };
+            runs.push(CensoredRun { rows, structure });
+            continue;
+        }
+        let one = n_slots == 1;
+        let parts: Vec<Vec<usize>> = if markov && one {
+            rows.split(|&j| !censored(j)).map(<[usize]>::to_vec).collect()
+        } else {
+            vec![rows.into_iter().filter(|&j| censored(j)).collect()]
+        };
+        for rows in parts.into_iter().filter(|r| !r.is_empty()) {
+            let equal = equal && one && one_side;
+            let structure = match rows.len() {
+                0..=2 => CHAIN,
+                3 => Structure::Three,
+                _ if markov && one => CHAIN,
+                _ if equal => Structure::Common,
+                _ => return None,
+            };
+            runs.push(CensoredRun { rows, structure });
+        }
+    }
+    Some(runs)
+}
+
+/// The most records of a residual block with two sigmas and more than three censored rows.
+pub const MOST_TWO_SIGMA_ROWS: usize = crate::stats::orthant::MOST_ROWS;
+
+/// Whether every censored row of the subject has its joint probability (`censored_runs`).
+pub fn censored_rows_served(ctx: &LikCtx) -> bool {
+    let mut blk = RBlocks::singletons(ctx.n());
+    let Some(entries) = ctx.coupled_entries() else { return false };
+    entries.iter().for_each(|&(j, k, _)| blk.join(j, k));
+    censored_runs(ctx, &blk.finish()).is_some()
+}
+
+/// `½∇_η` of [`censored_l`], the predictions moving along `g`, into `parts.q`.
+fn add_censored_grad<T: PkNum>(
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, parts: &mut GradParts<T>,
+) -> Option<()> {
+    let half = T::from_f64(0.5);
+    let pd = p.map_rows(|x| DualT { v: x, g: [T::from_f64(0.0)] });
+    for a in 0..eta.len() {
+        let moved =
+            |(j, &v): (usize, &T)| DualT { v, g: [g.get(j).map_or(T::from_f64(0.0), |g| g[a])] };
+        let fd: Vec<DualT<1, T>> = f.iter().enumerate().map(moved).collect();
+        let l = censored_l(ctx, &fd, &seed(eta, a), &pd)?;
+        parts.q[a] = parts.q[a] + half * l.g[0];
+    }
+    Some(())
+}
+
+/// `x` with the unit jet in direction `a`.
+fn seed<T: PkNum>(x: &[T], a: usize) -> Vec<DualT<1, T>> {
+    let unit = |k: usize| T::from_f64((k == a) as u8 as f64);
+    x.iter().enumerate().map(|(k, &v)| DualT { v, g: [unit(k)] }).collect()
+}
+
+/// `½∇` of [`censored_l`] over the predictions into `parts.s` and over the residual scale's
+/// effect into `parts.q`, on plain numbers: one reverse sweep per run, and the limits' and
+/// correlations' own derivatives by lanes.
+fn add_censored_weights(
+    ctx: &LikCtx, f: &[f64], eta: &[f64], p: &ParT<f64>, parts: &mut GradParts<f64>,
+) -> Option<()> {
+    const LANES: usize = 4;
+    let mut swept: Vec<(f64, Vec<f64>)> = Vec::new();
+    censored_l_with(ctx, f, eta, p, |structure, b, r| {
+        swept.push(crate::stats::orthant::ln_orthant_gradient(structure, b, r));
+        swept[swept.len() - 1].0
+    })?;
+    let rows: Vec<usize> = (0..ctx.n()).filter(|&j| !ctx.own(j)).collect();
+    let scale = ctx.model.residual_error_eta;
+    let n = rows.len() + usize::from(scale.is_some());
+    let pd = p.map_rows(|x| DualT { v: x, g: [0.0; LANES] });
+    for start in (0..n).step_by(LANES) {
+        let still = |x: &[f64]| -> Vec<DualT<LANES, f64>> {
+            x.iter().map(|&v| DualT { v, g: [0.0; LANES] }).collect()
+        };
+        let (mut fd, mut ed) = (still(f), still(eta));
+        for l in 0..LANES.min(n - start) {
+            match rows.get(start + l) {
+                Some(&j) => fd[j].g[l] = 1.0,
+                None => ed[scale?].g[l] = 1.0,
+            }
+        }
+        let mut runs = swept.iter();
+        let l = censored_l_with(ctx, &fd, &ed, &pd, |_, b, r| {
+            let (v, by) = runs.next().expect("the same runs");
+            let x = b.iter().chain(r);
+            let along = |l: usize| x.clone().zip(by).map(|(x, d)| x.g[l] * d).sum();
+            DualT { v: *v, g: std::array::from_fn(along) }
+        })?;
+        for k in 0..LANES.min(n - start) {
+            match rows.get(start + k) {
+                Some(&j) => parts.s[j] += 0.5 * l.g[k],
+                None => parts.q[scale?] += 0.5 * l.g[k],
+            }
+        }
+    }
+    Some(())
+}
+
+/// The censored rows' part of `H̃`: `½∇²` of [`censored_l`] over the random effects, the
+/// predictions taken as linear in them, as [`m3_terms`] takes a row's.
+fn add_censored_curvature<T: PkNum>(
+    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, base: &mut [Vec<T>],
+) -> Option<()> {
+    let zero = T::from_f64(0.0);
+    let unit = |k: usize, a: usize| T::from_f64((k == a) as u8 as f64);
+    let pd = p.map_rows(d2_const);
+    let along =
+        |x: T, a: T, b: T| D2::<T> { v: DualT { v: x, g: [b] }, g: [DualT { v: a, g: [zero] }] };
+    for a in 0..base.len() {
+        for b in 0..=a {
+            let fd: Vec<D2<T>> = f
+                .iter()
+                .enumerate()
+                .map(|(j, &x)| match g.get(j) {
+                    Some(g) => along(x, g[a], g[b]),
+                    None => d2_const(x),
+                })
+                .collect();
+            let ed: Vec<D2<T>> =
+                eta.iter().enumerate().map(|(k, &x)| along(x, unit(k, a), unit(k, b))).collect();
+            let h = T::from_f64(0.5) * censored_l(ctx, &fd, &ed, &pd)?.g[0].g[0];
+            base[a][b] = base[a][b] + h;
+            if a != b {
+                base[b][a] = base[b][a] + h;
+            }
+        }
+    }
+    Some(())
 }
 
 /// The matrix with `f`'s entries inside `blk`'s blocks and structural zeros between them.
@@ -1612,20 +1985,6 @@ fn in_blocks<T: PkNum>(blk: &RBlocks, f: impl Fn(usize, usize) -> T) -> Vec<Vec<
         blk.rows(i).iter().for_each(|&j| row[j] = f(i, j));
     }
     m
-}
-
-/// Coupled-row FOCEI: `(F, ∇_η l, H̃)`, `F = ½(rᵀR⁻¹r + log|R| + ηᵀΩ⁻¹η + log|Ω| + log|H̃|)`.
-/// FOCE's conditional form under a density (#1716) leaves the `½·tr` out of `H̃`
-/// (`interaction = false`).
-fn focei_coupled<T: PkNum>(
-    ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, interaction: bool,
-) -> Option<(T, Vec<T>, Vec<Vec<T>>)> {
-    let r = CoupledR::new(ctx, f, eta, p, None)?;
-    let RowParts { f0, base: mut ht, .. } = prior_parts(ctx, eta, p);
-    r.curvature(&mut ht, g, ctx.model.residual_error_eta, interaction);
-    let ld = chol(&ht).map(|l| chol_logdet(&l))?;
-    let fv = f0 + T::from_f64(0.5) * (r.quad() + r.log_det + ld);
-    Some((fv, r.grad(ctx, g, eta, p), ht))
 }
 
 /// One row's inner data term: `r²/V + ln V` (Gaussian), `−2·log Φ(z)` (M3-censored,
@@ -1681,17 +2040,27 @@ pub fn data_l<T: PkNum>(
         let n = ctx.n();
         let (mut r, blk) = ctx.r_matrix(vf, p);
         scale_blocks(&mut r, &blk, ruv);
+        let mut own = if ctx.joint() { censored_l(ctx, f, eta, p)? } else { c(0.0) };
+        let mut res = vec![c(0.0); n];
         for j in 0..n {
-            r[j][j] = r[j][j] + ctx.extra(f, j);
+            if !ctx.held(j) {
+                if ctx.own(j) {
+                    own = own + row_l(ctx, j, f[j], vf[j], c(0.0), ruv, eta, p)?;
+                }
+                detach(&mut r, &blk, j);
+                r[j][j] = c(1.0);
+            } else {
+                r[j][j] = r[j][j] + ctx.extra(f, j);
+                res[j] = c(ctx.subject.observations[j]) - f[j];
+            }
         }
         let l = chol_blocks(&r, &blk)?;
-        let res: Vec<T> = (0..n).map(|j| c(ctx.subject.observations[j]) - f[j]).collect();
         let z = chol_solve_blocks(&l, &res, &blk);
         let mut data = chol_logdet(&l);
         for j in 0..n {
             data = data + res[j] * z[j];
         }
-        return Some(data);
+        return Some(own + data);
     }
     let mut data = c(0.0);
     for j in 0..ctx.n() {
@@ -1964,7 +2333,15 @@ pub fn inner_grad<T: PkNum>(
     ctx: &LikCtx, f: &[T], g: &[Vec<T>], eta: &[T], p: &ParT<T>, frozen: Option<&[T]>,
 ) -> Option<Vec<T>> {
     if ctx.dense() {
-        return Some(CoupledR::new(ctx, f, eta, p, frozen)?.grad(ctx, g, eta, p));
+        let mut parts = match frozen {
+            Some(fz) => frozen_grad_parts(ctx, f, eta, p, fz)?,
+            None => focei_row_parts(ctx, f, eta, p, None, true)?.grad,
+        };
+        CoupledR::new(ctx, f, eta, p, frozen)?.add_grad(ctx, &mut parts);
+        if ctx.joint() {
+            add_censored_grad(ctx, f, g, eta, p, &mut parts)?;
+        }
+        return Some(parts.assemble(g));
     }
     let Some(fz) = frozen else {
         return Some(focei_f_grad(ctx, f, g, eta, p)?.1);
@@ -1983,7 +2360,7 @@ pub fn frozen_grad_parts<T: PkNum>(
     let n = ctx.n();
     let mut dl = vec![c(0.0); f.len()];
     let mut explicit = vec![c(0.0); eta.len()];
-    for j in 0..n {
+    for j in (0..n).filter(|&j| ctx.own(j)) {
         let mut el: Vec<DualT<1, T>> = eta.iter().map(|&x| lift(x)).collect();
         if let Some((_, e, _)) = ctx.frem_row(j) {
             el[e].g[0] = c(1.0);

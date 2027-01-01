@@ -343,6 +343,31 @@ impl Stack {
         err_keys: Option<&[usize]>, ruv_mult: Option<&[Vec<f64>]>, pred_recycle: &mut Vec<f64>,
         eta_work: &mut DVector<f64>, prior_work: &mut DVector<f64>,
     ) -> f64 {
+        // The calls below score `R` at the declared `block_sigma` correlations, not the live ones.
+        if self.is_iov() && model.residual_is_dense() {
+            let Some(layout) =
+                crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject)
+            else {
+                return SUBJECT_SENTINEL_NLL;
+            };
+            let cells = saem_levels::stacked(model, subject, b);
+            let kappas: Vec<&[f64]> = cells[self.n_eta..].chunks(self.n_kappa).collect();
+            return crate::stats::likelihood::individual_nll_iov_frozen_in(
+                model,
+                subject,
+                &layout,
+                &params.theta,
+                &b[..self.n_eta],
+                &kappas,
+                &params.omega,
+                params.omega_iov.as_ref(),
+                &params.sigma.values,
+                model.residual_cov_at(params),
+                scratch,
+                None,
+                None,
+            );
+        }
         if !self.is_iov() {
             return individual_nll_into_prepared_with_schedule(
                 model,
@@ -754,8 +779,8 @@ pub(crate) fn agq_subject_term_with_work(
         uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
-    let stack = Stack::new(model, params, kappas.len());
-    let b_hat = stack_mode(eta_hat, kappas);
+    let stack = Stack::new(model, params, kappas.len()).on_axes(model, subject, params);
+    let b_hat = saem_levels::compact(model, subject, stack_mode(eta_hat, kappas));
     agq_subject_evaluate(
         model,
         subject,
@@ -953,8 +978,10 @@ fn agq_population_evaluate_impl(
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
             let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let stack = Stack::new(model, params, subj_kappas.len());
-            let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+            let stack =
+                Stack::new(model, params, subj_kappas.len()).on_axes(model, subject, params);
+            let cells = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+            let b_hat = saem_levels::compact(model, subject, cells);
             let cached_schedule = schedules.and_then(|s| s[i].as_ref());
             let local_schedule =
                 if cached_schedule.is_none() { cacheable_schedule(model, subject) } else { None };
@@ -1320,8 +1347,9 @@ impl<'a> SubjectScoreContext<'a> {
         {
             return None;
         }
-        let stack = Stack::new(self.model, &p, ebe.kappas.len());
-        let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
+        let stack = Stack::new(self.model, &p, ebe.kappas.len()).on_axes(self.model, subject, &p);
+        let cells = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
+        let b = saem_levels::compact(self.model, subject, cells);
         let nll = agq_subject_nll(
             self.model,
             subject,

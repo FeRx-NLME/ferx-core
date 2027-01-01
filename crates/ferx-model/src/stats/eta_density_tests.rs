@@ -631,7 +631,8 @@ fn effect_quantiles_are_the_closed_forms() {
 /// `fit_refusal` refuses exactly the kinds with a kink or an edge, and exactly under the
 /// methods whose reported objective reads the prior's curvature: FOCE, the GN pair and
 /// SAEM's `saem_ofv = focei` under the random walk. FOCEI, Laplace and VI's Laplace objective
-/// run on the twin in normal scores; IMP, SAEM's own objectives, Bayes and VI's default run every kind. The
+/// run on the twin in normal scores; IMP, SAEM's own objectives, Bayes and VI's default run
+/// every kind. The
 /// refusal names the ETA.
 /// Dies under: any kind dropped from, added to or swapped in `has_kink_or_edge`, or a
 /// method added to or dropped from the gate.

@@ -876,10 +876,14 @@ impl Tr {
     /// A host call on `args`: run now for the values, and recorded to run again on every
     /// evaluation. Its outputs carry no derivative.
     fn host_call(f: crate::sens::num::HostFn, args: &[Self]) -> Vec<Self> {
-        let vals: Vec<f64> = args.iter().map(|x| x.v).collect();
+        let mut vals: Vec<f64> = args.iter().map(|x| x.v).collect();
         let mut out = Vec::new();
+        let constant = args.iter().all(|x| !x.dep);
+        if !constant {
+            f.value_only(&mut vals);
+        }
         f.run(&vals, &mut out);
-        if args.iter().all(|x| !x.dep) {
+        if constant {
             return out.into_iter().map(Self::k).collect();
         }
         for x in args {

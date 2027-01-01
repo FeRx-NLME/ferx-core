@@ -1596,7 +1596,26 @@ pub fn record_sde_rows<T: VmNum>(
             T::from_f64(1.0)
         }
     };
-    let pts = crate::ode::ekf::solve_ekf_g::<T, _>(
+    let correlated = match &model.residual_serial {
+        Some(s) => Some(crate::stats::residual_error::serial_covariance_g(
+            model,
+            subject,
+            sigma,
+            *th.get(s.rho_theta)?,
+            ruv,
+            |j, f| {
+                crate::sens::focei_kernel::serial_loadings(
+                    model,
+                    keys.get(j).copied().unwrap_or(0),
+                    sigma.len(),
+                    f,
+                    rows.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
+                )
+            },
+        )?),
+        None => None,
+    };
+    let pts = crate::ode::ekf::solve_ekf_correlated_g::<T, _>(
         &crate::ode::ekf::ProgramRhs(ode.rhs_program.as_ref()?),
         ode.n_states,
         ode.obs_cmt_idx()?,
@@ -1608,6 +1627,7 @@ pub fn record_sde_rows<T: VmNum>(
         &resolved.doses,
         &resolved.obs_times,
         &r_of,
+        correlated.as_ref().map(|c| c as crate::ode::ekf::ResidualCovariance<'_, T>),
         &|j, _| crate::stats::likelihood::ekf_assimilated_value(model, subject, j).map(T::from_f64),
         ode.effective_solver_opts(),
     );

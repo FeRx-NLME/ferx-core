@@ -6159,6 +6159,15 @@ pub struct FremConfig {
     pub covariate_sigma_index: usize,
 }
 
+impl FremConfig {
+    /// The `(θ, η)` of observation `j`'s prediction where it is a covariate's
+    /// pseudo-observation: the one test for a row the residual covariance does not hold.
+    pub(crate) fn row(&self, subject: &Subject, j: usize) -> Option<(usize, usize)> {
+        let kind = subject.fremtype.get(j).filter(|&&t| t > 0)?;
+        self.fremtype_to_indices.get(kind).copied()
+    }
+}
+
 /// Inner-loop (per-subject EBE) gradient method.
 ///
 /// The inner optimizer is BFGS; what differs across variants is how the
@@ -7181,6 +7190,22 @@ impl CompiledModel {
     pub(crate) fn residual_cov_with<'a>(
         &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
     ) -> crate::stats::residual_error::ResidualCov<'a> {
+        // An SDE model's filter conditions each row on those before it, its `correlation` line
+        // included (`ekf_rows`): the rows it leaves to score are independent.
+        match self.is_sde() {
+            true => crate::stats::residual_error::ResidualCov {
+                pairs,
+                serial: None,
+                frem: self.frem_config.as_ref(),
+            },
+            false => self.residual_draw_cov(pairs, theta),
+        }
+    }
+
+    /// The covariance of the residual errors themselves, which a simulation draws.
+    pub fn residual_draw_cov<'a>(
+        &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
+    ) -> crate::stats::residual_error::ResidualCov<'a> {
         let serial = self.residual_serial.as_ref().map(|s| {
             crate::stats::residual_error::SerialCov {
                 kind: s.kind,
@@ -7190,7 +7215,8 @@ impl CompiledModel {
                 rho: theta.get(s.rho_theta).copied().unwrap_or(f64::NAN),
             }
         });
-        crate::stats::residual_error::ResidualCov { pairs, serial }
+        let frem = self.frem_config.as_ref();
+        crate::stats::residual_error::ResidualCov { pairs, serial, frem }
     }
 
     /// Can this model's residual covariance `R` couple two observation rows? The
