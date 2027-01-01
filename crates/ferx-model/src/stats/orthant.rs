@@ -274,10 +274,12 @@ struct Nodes<T> {
     gain: Vec<[f64; 2]>,
 }
 
-/// The transitions of a [`recursion`] from the nodes `(e, h)` of one `e`: per new `e` and old `h`,
-/// and per old and new `h`, the factor and its scaled distance from the mean.
+/// Where a node of a [`recursion`] leads in the next row: the nodes `e` it reaches, each with the
+/// density there times the node's weight and its deviation `u`; the range `near` of second
+/// coordinates, and the same along it.
 struct Step<T> {
-    along: Vec<[T; 2]>,
+    along: Vec<(usize, [T; 2])>,
+    near: std::ops::Range<usize>,
     beside: Vec<[T; 2]>,
 }
 
@@ -286,6 +288,9 @@ struct Step<T> {
 fn ladder<T: PkNum>(x: T, d: T, n: usize, shift: f64, out: &mut Vec<[T; 2]>) {
     let c = T::from_f64;
     let half = c(0.5);
+    if n == 0 {
+        return;
+    }
     let start = out.len();
     let at = |k: usize| x + d * c(k as f64);
     out.extend((0..n).map(|k| [c(0.0), at(k)]));
@@ -376,19 +381,40 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
     // at the mode. Times that tangent a node's mass bounds its share of the whole, by which it
     // may be dropped, and stays near 1 beside an outlying row. The factors are taken out again
     // where the row passes on, so they enter no derivative.
+    let slopes: Vec<[f64; 2]> = (0..m)
+        .map(|i| {
+            if i + 1 == m {
+                return [0.0; 2];
+            }
+            let ([e, h, _], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
+            let (r, s) = (r[i].plain(), spread[i].plain());
+            let to = [cs * e + sn * h, cs * h - sn * e];
+            let u = [0, 1].map(|l| r * (top[i + 1][l] - r * to[l]) / (s * s));
+            [cs * u[0] - sn * u[1], cs * u[1] + sn * u[0]]
+        })
+        .collect();
     let tangent: Vec<Vec<f64>> = (0..m)
         .map(|i| {
-            let slope = if i + 1 < m {
-                let ([e, h, _], [cs, sn]) = (top[i], turned[i].map(|t| t.plain()));
-                let (r, s) = (r[i].plain(), spread[i].plain());
-                let to = [cs * e + sn * h, cs * h - sn * e];
-                let u = [0, 1].map(|l| r * (top[i + 1][l] - r * to[l]) / (s * s));
-                [cs * u[0] - sn * u[1], cs * u[1] + sn * u[0]]
-            } else {
-                [0.0; 2]
-            };
             let nodes = grid[i].at.iter().flat_map(|e| across.iter().map(move |h| (e[0], h)));
-            nodes.map(|(e, h)| (slope[0] * (e.plain() - top[i][0]) + slope[1] * h).pexp()).collect()
+            let at = |(e, h): (T, &f64)| {
+                let t = (slopes[i][0] * (e.plain() - top[i][0]) + slopes[i][1] * h).pexp();
+                // So far from the mode that the node has no share.
+                if t.is_finite() {
+                    t
+                } else {
+                    0.0
+                }
+            };
+            nodes.map(at).collect()
+        })
+        .collect();
+    // A node of row `i` at `(e, h)` leads to a normal density of the step's deviation, which the
+    // next row's tangent moves to another centre. Of the next row's nodes those within
+    // `√TAIL` deviations of it are kept; or as far beyond the nearest, where none is.
+    let ends: Vec<[f64; 2]> = (grid.iter())
+        .map(|g| {
+            let e = g.at.iter().map(|e| e[0].plain());
+            [e.clone().fold(f64::INFINITY, f64::min), e.fold(f64::NEG_INFINITY, f64::max)]
         })
         .collect();
     // The means of `(e, h)` after a step.
@@ -396,29 +422,36 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         let ([cs, sn], h) = (turned[i], c(h));
         [r[i] * (cs * e + sn * h), r[i] * (cs * h - sn * e)]
     };
-    let step = |i: usize, e: T| -> Step<T> {
-        let (sd, n_e) = (spread[i], grid[i + 1].at.len());
-        let mut along = Vec::with_capacity(n_e * n_h);
-        let rise = r[i] * turned[i][1] * c(h_step) / sd;
-        for &[y, w] in &grid[i + 1].at {
-            let from = along.len();
-            let at = mean(i, e, top[i][1] + across[0])[0];
-            ladder((y - at) / sd, -rise, n_h, base[i][0], &mut along);
-            along[from..].iter_mut().for_each(|a| a[0] = a[0] * w);
+    let step = |i: usize, e: T, h: f64| -> Step<T> {
+        let sd = spread[i];
+        let width = sd.plain();
+        let to = mean(i, e, h);
+        let centre = [0, 1].map(|l| to[l].plain() + width * width * slopes[i + 1][l]);
+        let reach = |c: f64, [low, high]: [f64; 2]| {
+            let beyond = (low - c).max(c - high).max(0.0);
+            (beyond * beyond + TAIL * width * width).sqrt()
+        };
+        let far = reach(centre[0], ends[i + 1]);
+        let along = (grid[i + 1].at.iter().enumerate())
+            .filter(|(_, e)| (e[0].plain() - centre[0]).abs() <= far)
+            .map(|(k, &[y, w])| {
+                let u = (y - to[0]) / sd;
+                (k, [(c(base[i][0]) - half * u * u).exp() * w, u])
+            })
+            .collect();
+        if !two {
+            return Step { along, near: 0..1, beside: vec![[one, zero]] };
         }
-        let mut beside = Vec::with_capacity(n_h * n_h);
-        for h in across.iter().map(|h| top[i][1] + h) {
-            match two {
-                true => {
-                    let from = beside.len();
-                    let x = (c(top[i + 1][1] + across[0]) - mean(i, e, h)[1]) / sd;
-                    ladder(x, c(h_step) / sd, n_h, base[i][1], &mut beside);
-                    beside[from..].iter_mut().for_each(|b| b[0] = b[0] * c(h_step));
-                }
-                false => beside.push([one, zero]),
-            }
-        }
-        Step { along, beside }
+        let low = top[i + 1][1] + across[0];
+        let far = reach(centre[1], [low, low + h_step * (n_h - 1) as f64]);
+        let from = ((centre[1] - far - low) / h_step).ceil().max(0.0) as usize;
+        let end = (((centre[1] + far - low) / h_step).floor() + 1.0).max(0.0) as usize;
+        let near = from.min(n_h)..end.clamp(from.min(n_h), n_h);
+        let mut beside = Vec::with_capacity(near.len());
+        let first = (c(low + h_step * near.start as f64) - to[1]) / sd;
+        ladder(first, c(h_step) / sd, near.len(), base[i][1], &mut beside);
+        beside.iter_mut().for_each(|b| b[0] = b[0] * c(h_step));
+        Step { along, near, beside }
     };
     let scale = |i: usize| match two {
         true => c(norm) / (spread[i] * spread[i]),
@@ -445,19 +478,13 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
             next = vec![zero; grid[i + 1].at.len() * n_h];
             let by_e = f.chunks_exact(n_h).zip(tangent[i].chunks_exact(n_h));
             for (&[e, _], (f, tangent)) in grid[i].at.iter().zip(by_e) {
-                if f.iter().all(|&f| negligible(f)) {
-                    continue;
-                }
-                let s = step(i, e);
-                for (b, &f) in f.iter().enumerate() {
-                    if negligible(f) {
-                        continue;
-                    }
+                for (b, &f) in f.iter().enumerate().filter(|(_, &f)| !negligible(f)) {
                     let f = f / c(tangent[b]);
-                    let to = &s.beside[b * n_h..(b + 1) * n_h];
-                    for (row, along) in next.chunks_exact_mut(n_h).zip(s.along.chunks_exact(n_h)) {
-                        let fp = f * along[b][0];
-                        row.iter_mut().zip(to).for_each(|(o, q)| *o = *o + fp * q[0]);
+                    let s = step(i, e, top[i][1] + across[b]);
+                    for &(k, [p, _]) in &s.along {
+                        let fp = f * p;
+                        let row = &mut next[k * n_h..(k + 1) * n_h][s.near.clone()];
+                        row.iter_mut().zip(&s.beside).for_each(|(o, q)| *o = *o + fp * q[0]);
                     }
                 }
             }
@@ -493,30 +520,26 @@ fn recursion<T: PkNum>(m: usize, observed: u128, two: bool, x: &[T], sweep: bool
         let mut h_bar = vec![zero; f.len()];
         let (mut by_spread, mut by_r, mut by_turn) = (zero, zero, zero);
         for (a, &[e, _]) in grid[i].at.iter().enumerate() {
-            if f[a * n_h..(a + 1) * n_h].iter().all(|&f| negligible(f)) {
-                continue;
-            }
-            let s = step(i, e);
             for (b, h) in across.iter().map(|h| top[i][1] + h).enumerate() {
                 if negligible(f[a * n_h + b]) {
                     continue;
                 }
-                let to = &s.beside[b * n_h..(b + 1) * n_h];
-                let along = s.along.iter().skip(b).step_by(n_h);
+                let s = step(i, e, h);
                 let k = k / c(tangent[i][a * n_h + b]);
                 let weight = f[a * n_h + b] * k;
                 // Sums over the new nodes of `g·p·q`, and with `u₁`, `u₂`, `u₁² + u₂²`.
                 let mut sums = [zero; 4];
-                for ((row, &[p, u]), by) in by_mass.chunks_exact(n_h).zip(along).zip(&mut by_next) {
+                for &(next, [p, u]) in &s.along {
+                    let row = &by_mass[next * n_h..(next + 1) * n_h][s.near.clone()];
                     let mut t = [zero; 3];
-                    for (&g, &[q, v]) in row.iter().zip(to) {
+                    for (&g, &[q, v]) in row.iter().zip(&s.beside) {
                         let gq = g * q;
                         t = [t[0] + gq, t[1] + gq * v, t[2] + gq * v * v];
                     }
                     let [t0, t1, t2] = t.map(|t| t * p);
                     let u0 = u * t0;
                     sums = [sums[0] + t0, sums[1] + u0, sums[2] + t1, sums[3] + u * u0 + t2];
-                    *by = *by - weight * u0 / spread[i];
+                    by_next[next] = by_next[next] - weight * u0 / spread[i];
                 }
                 h_bar[a * n_h + b] = sums[0] * k;
                 let [m1, m2] = mean(i, e, h);
@@ -1126,7 +1149,8 @@ impl<T: PkNum> Shared<T> {
     }
 }
 
-/// The most nodes [`common`] takes to a side: `r` within about 1e-8 of 1.
+/// The most nodes [`common`] visits, past which the integral is `NaN` (own choice). Only an `r` next
+/// to 1 needs as many, and two-sided limits under two processes the most.
 const MOST_NODES: i64 = 100_000;
 
 /// The integral of [`Shared`] over its nodes, and what its derivatives take: per row the means of
@@ -1250,14 +1274,17 @@ fn common<T: PkNum>(
         let (across, unit) = (point(0, j)[0], factor[0][0] * steps[0]);
         [((-reach - across) / unit) as i64, ((reach - across) / unit) as i64]
     };
-    if lines.max(nodes(0)[1]) > MOST_NODES {
-        return nan();
-    }
     let mut means = Means::new(z.len());
     // Along each line of the grid out from the middle, until the integrand is in its tail. It is
     // unimodal along every line, and largest on a line at the ridge of the middle ones.
+    let left = std::cell::Cell::new(MOST_NODES);
     let mut line = |j: i64, from: i64| -> Option<i64> {
-        let at = |i: i64| plain.ln(point(i, j), |_, _| {});
+        // Out of nodes, every walk ends.
+        let visit = || {
+            left.set(left.get() - 1);
+            left.get() > 0
+        };
+        let at = |i: i64| if visit() { plain.ln(point(i, j), |_, _| {}) } else { f64::NAN };
         let [low, high] = nodes(j);
         let mut top = from.clamp(low, high.max(low));
         while top < high && at(top + 1) > at(top) {
@@ -1267,14 +1294,18 @@ fn common<T: PkNum>(
             top -= 1;
         }
         let inside = |ln: f64| ln > -0.5 * TAIL;
-        let _ = (top..=high).find(|&i| !inside(means.add(&of, point(i, j), sweep)));
-        let _ = (low..top).rev().find(|&i| !inside(means.add(&of, point(i, j), sweep)));
+        let _ = (top..=high).find(|&i| !(visit() && inside(means.add(&of, point(i, j), sweep))));
+        let _ =
+            (low..top).rev().find(|&i| !(visit() && inside(means.add(&of, point(i, j), sweep))));
         inside(at(top)).then_some(top)
     };
     if let Some(top) = line(0, 0) {
         for side in [1, -1] {
             let _ = (1..=lines).try_fold(top, |top, j| line(side * j, top));
         }
+    }
+    if left.get() <= 0 {
+        return nan();
     }
     let (area, dims) = match angle {
         Some(_) => (steps[0] * steps[1] * factor[0][0] * factor[1][1], 2.0),

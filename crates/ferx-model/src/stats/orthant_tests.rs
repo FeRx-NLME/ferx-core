@@ -245,6 +245,12 @@ fn the_cost_of_the_derivatives() {
             println!("two {two}, m {m}, S_{k}, order {order}: {:.1?}", t.elapsed() / 20);
         }
     }
+    for r in [0.9, 0.97, 0.99] {
+        let x = [&[-1.0, 0.5, -1.2, -0.3, -1.4][..], &[r; 4], &[0.1; 4]].concat();
+        let t = std::time::Instant::now();
+        assert!(two_processes(5, 0, &x, true).0.is_finite());
+        println!("grid, m 5, r {r}: {:.1?}", t.elapsed());
+    }
 }
 
 /// The two forms of a chain of two processes, value and gradient, with observed rows between the
@@ -382,12 +388,16 @@ fn wild_arguments_end_in_a_number_or_nan() {
         if m == 3 {
             args.push((Structure::Three, vec![r[0], r[0] * r[1], r[1]]));
         }
+        // Correlations next to 1: an end, whatever it is.
+        let next = 1.0 - 10f64.powf(-3.0 - 6.0 * u());
+        args.push((Structure::Common, vec![next]));
+        args.push((Structure::TwoCommon { observed }, [&turn[..], &[next]].concat()));
         for (structure, rest) in args {
             let (v, by) = ln_orthant_gradient(structure, &b, &rest);
             assert!(!v.is_infinite(), "{structure:?}, {b:?}, {rest:?}: {v}");
             assert!(!by.iter().any(|g| g.is_infinite()), "{structure:?}, {b:?}, {rest:?}: {by:?}");
             calls += 1;
-            nans += usize::from(v.is_nan() && far <= 40.0);
+            nans += usize::from(v.is_nan() && far <= 40.0 && rest.iter().all(|r| *r < 0.999));
         }
     }
     println!("{calls} calls, {nans} NaN within 40, {:.1?}", clock.elapsed());

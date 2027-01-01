@@ -147,11 +147,19 @@ their predictions. More than three censored rows of one subject are refused with
 - `cs` with a correlation that may fall below 0.
 - a `block_sigma` over more than three endpoints.
 
-With four or more censored rows the probability is least accurate where neighbouring
-rows correlate by 0.9 or more *and* lie many standard deviations beyond their limits:
-`-2 log L` was off by 1e-4 at a correlation of 0.97 and limits of about 4 standard
-deviations. At 0.97 and 12 it can fail. Such a subject scores as impossible, and if it
-still does at the final estimates, `W_NONFINITE_OBJECTIVE` names it.
+With four or more censored rows two things depend on how strongly neighbouring rows
+correlate:
+
+- *Time.* With two sigmas under `ar1` or `car1`, one evaluation of one subject with five
+  censored rows took 0.1 s at a correlation of 0.5, 0.5 s at 0.9 and 1.5 s at 0.99, and a
+  fit evaluates every subject many times. One sigma is faster; otherwise give `ρ` an
+  upper bound, such as `theta RHO(0.5, 0, 0.9)`.
+- *Accuracy*, where the rows also lie many standard deviations beyond their limits:
+  `-2 log L` was off by up to 4e-5 at a correlation of 0.9 and by up to 1e-3 at 0.97.
+
+`cs` with two sigmas, limits on both sides and `ρ` above about 0.9999 can exceed the
+work ferx allows. Such a subject scores as impossible, and if it still does at the final
+estimates, `W_NONFINITE_OBJECTIVE` names it.
 
 In an SDE model the extended Kalman filter conditions each residual on the
 records before it, together with the state it is correlated with after an update
