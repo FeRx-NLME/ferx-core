@@ -616,9 +616,8 @@ fn score_stepped_theta_warning(names: &[String]) -> Option<String> {
     (!names.is_empty()).then(|| {
         format!(
             "SAEM: estimated parameter(s) [{}] have no closed-form mu-reference because the data \
-             read them, or their ETA, beside the anchoring line. In the averaging phase they are \
-             stepped on the likelihood's score (under `hmc`, moved by the joint step). Compare \
-             seeds.",
+             read them, or their ETA, beside the anchoring line. They are stepped on the \
+             likelihood's score (under `hmc`, moved by the joint step). Compare seeds.",
             names.join(", ")
         )
     })
@@ -937,27 +936,39 @@ fn data_scores(
     )
 }
 
-/// The `ψ`-held score of `saem_score_step` at this draw and its information, over `pairs`: the
-/// prior's `Ω⁻¹η` less the data's derivative along `μ` up and `η` down. `None` where Ω has no
-/// inverse.
+/// The `ψ`-held score of `saem_score_step` at this draw, its information and the subjects each of
+/// `pairs` sums over: the prior's `Ω⁻¹η` less the data's derivative along `μ` up and `η` down.
+/// Under a mixture each subject is scored in its drawn class, with that class's Ω. `None` where an
+/// Ω has no inverse.
 #[allow(clippy::too_many_arguments)]
-fn centered_score(
+pub(super) fn centered_score(
     model: &CompiledModel, population: &Population, (theta, sigma): (&[f64], &[f64]),
-    (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), omega: &DMatrix<f64>, pairs: &[Pair],
+    (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), omegas: &[&DMatrix<f64>],
+    classes: Option<&[usize]>, pairs: &[Pair],
     schedules: &[Option<crate::pk::event_driven::EventSchedule>], memo: Option<EvalMemo<'_>>,
-) -> Option<(Vec<f64>, Vec<f64>)> {
+) -> Option<(Vec<f64>, Vec<f64>, Vec<usize>)> {
     // The forward step in μ.
     const H: f64 = 1e-6;
     let m = pairs.len();
-    let precision = omega.clone().cholesky()?.inverse();
+    let precision: Vec<DMatrix<f64>> = omegas
+        .iter()
+        .map(|o| (*o).clone().cholesky().map(|c| c.inverse()))
+        .collect::<Option<_>>()?;
     let n = population.subjects.len().min(etas.len());
+    let class_of = |i: usize| classes.map_or(0, |c| c[i]);
+    let expected = information_scope_gap(model).is_none() && model.frem_config.is_none();
     let data = crate::par::map_init(n, EventPkParams::default, |scratch, i| {
+        let _class =
+            classes.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c[i] + 1));
         let moved: Vec<(Vec<f64>, Vec<f64>)> = pairs
             .iter()
             .map(|p| {
                 let (mut t, mut e) = (theta.to_vec(), etas[i].clone());
-                t[p.theta] = p.theta_at(p.mu(theta[p.theta]) + H);
-                e[p.eta] -= H;
+                // Another class's line: its η stays.
+                if p.covers(class_of(i)) {
+                    t[p.theta] = p.theta_at(p.mu(theta[p.theta]) + H);
+                    e[p.eta] -= H;
+                }
                 (t, e)
             })
             .collect();
@@ -975,19 +986,36 @@ fn centered_score(
             scratch,
             schedule,
             memo.map(|m| m.slot(i, 0)),
+            expected,
         )
     });
-    let mut score = vec![0.0; m];
-    let mut info: Vec<f64> =
-        (0..m * m).map(|k| n as f64 * precision[(pairs[k / m].eta, pairs[k % m].eta)]).collect();
-    for ((grad, fisher), eta) in data.into_iter().zip(etas) {
+    let mut members = vec![0; m];
+    let mut in_class = vec![vec![0usize; m * m]; precision.len()];
+    for i in 0..n {
         for (a, p) in pairs.iter().enumerate() {
+            members[a] += usize::from(p.covers(class_of(i)));
+            for (b, q) in pairs.iter().enumerate() {
+                let both = p.covers(class_of(i)) && q.covers(class_of(i));
+                in_class[class_of(i)][a * m + b] += usize::from(both);
+            }
+        }
+    }
+    let mut score = vec![0.0; m];
+    let mut info: Vec<f64> = (0..m * m)
+        .map(|k| {
+            let at = (pairs[k / m].eta, pairs[k % m].eta);
+            precision.iter().zip(&in_class).map(|(p, n)| n[k] as f64 * p[at]).sum()
+        })
+        .collect();
+    for (i, ((grad, fisher), eta)) in data.into_iter().zip(etas).enumerate() {
+        for (a, p) in pairs.iter().enumerate().filter(|(_, p)| p.covers(class_of(i))) {
+            let precision = &precision[class_of(i)];
             let prior: f64 = (0..eta.len()).map(|e| precision[(p.eta, e)] * eta[e]).sum();
             score[a] += prior - grad[a];
         }
         info.iter_mut().zip(fisher).for_each(|(j, v)| *j += v);
     }
-    Some((score, info))
+    Some((score, info, members))
 }
 
 /// Robbins-Monro blend of the σ half of the numerical M-step result, taken on
@@ -5811,10 +5839,26 @@ pub fn run_saem(
     // The class-switched pairs the E-step's orbit move translates (#2458). Empty
     // under IOV (dropped above) and for a mixture with only class-shared anchors,
     // where the orbit is the identity and the chain is today's z | η Gibbs alone.
+    // The move holds each subject's individual parameters and scores every class's member with
+    // the whole joint density, so it is exact whatever the data read beside them: a withheld
+    // reference has no closed form, and moves classes all the same.
+    let withheld_switched = model
+        .indiv_param_partials
+        .withheld_mixture_refs()
+        .iter()
+        .filter(|_| options.mu_referencing && n_kappa == 0 && saem_mix.is_some())
+        .filter_map(|r| {
+            let eta_idx = model.eta_names.iter().position(|n| *n == r.eta_name)?;
+            let theta_idx = (r.theta_names.iter())
+                .map(|t| model.theta_names.iter().position(|n| n == t))
+                .collect::<Option<Vec<_>>>()?;
+            Some(MixtureMuRefPair { eta_idx, theta_idx, transform: MuTransform::Log })
+        });
     let mix_orbit_pairs: Vec<MixtureMuRefPair> = mix_mu_ref_pairs
         .iter()
-        .filter(|p| !crate::estimation::saem_mixture::is_class_shared(p))
         .cloned()
+        .chain(withheld_switched)
+        .filter(|p| !crate::estimation::saem_mixture::is_class_shared(p))
         .collect();
     // A class-switched log-mu-ref pair the orbit does *not* move: its class chain
     // is the barely-moving z | η one, so the fit can stay near its start (#2458).
@@ -6178,24 +6222,36 @@ pub fn run_saem(
     let mut score_sa: Option<MstepScoreSa> =
         if use_score_sa { Some(MstepScoreSa::new(n_theta, n_sigma)) } else { None };
     // `score_sa` already steps every θ on its score.
-    let mut score_step =
-        (!withheld.is_empty() && !use_score_sa).then(|| ScoreStep::new(withheld, step_exponent));
+    let mut score_step = (!withheld.is_empty() && !use_score_sa)
+        .then(|| ScoreStep::new(withheld, step_exponent, saem_mix.is_some()));
     // The θ of the score step whose line adds an η to them, for its `ψ`-held step: one η each,
-    // none that moves a jump, and not under mixtures, whose Ω and η differ by class.
-    let mut centered_step = score_step.as_ref().filter(|_| saem_mix.is_none()).map(|step| {
+    // none that moves a jump. Under a mixture the line and its η are a class's own.
+    let mut centered_step = score_step.as_ref().map(|step| {
         let mut pairs: Vec<Pair> = Vec::new();
         for &theta in &step.thetas {
-            let paired = score_step_mu_refs(model, &model.theta_names[theta])
-                .filter_map(|(eta, m)| Some((eta?, m.transform)))
-                .find(|&(eta, _)| {
-                    pairs.iter().all(|p| p.eta != eta)
+            let name = &model.theta_names[theta];
+            // A `MIXNUM`-switched line serves the classes that name θ in its slot.
+            let switched = model.indiv_param_partials.withheld_mixture_refs().iter().map(|r| {
+                let classes = r.theta_names.iter().enumerate().filter(|(_, t)| *t == name);
+                let mask = classes.fold(0u64, |mask, (c, _)| mask | 1 << c.min(63));
+                let eta = model.eta_names.iter().position(|e| *e == r.eta_name);
+                (eta, MuTransform::Log, mask)
+            });
+            let shared = score_step_mu_refs(model, name)
+                .filter_map(|(eta, m)| Some((eta, m.transform, u64::MAX)));
+            let paired = switched
+                .chain(shared.map(|(eta, link, classes)| (eta, link, classes)))
+                .filter_map(|(eta, link, classes)| Some((eta?, link, classes)))
+                .find(|&(eta, _, classes)| {
+                    classes != 0
+                        && pairs.iter().all(|p| p.eta != eta || p.classes & classes == 0)
                         && !population.subjects.iter().any(|s| model.jump_axes(s)[eta])
                 });
-            if let Some((eta, link)) = paired {
-                pairs.push(Pair { theta, eta, link });
+            if let Some((eta, link, classes)) = paired {
+                pairs.push(Pair { theta, eta, link, classes });
             }
         }
-        CenteredStep::new(pairs, step_exponent)
+        CenteredStep::new(pairs, step_exponent, saem_mix.is_some())
     });
     // Previous iterations' η draws, most recent first, at most
     // `mstep_draws - 1` of them. Held here rather than in `SaemState` because
@@ -7705,8 +7761,7 @@ pub fn run_saem(
             // Use a few more iterations after exploration, when the M-step is
             // expected to settle rather than find its basin.
             let mstep_maxiter = if k <= k1 { 3 } else { 5 };
-            // In the averaging phase the withheld θ take their score step first and are pinned for
-            // every arm below; in the exploration the arms move them and the step only collects.
+            // The withheld θ take their score step first and are pinned for every arm below.
             let (log_theta_lower, log_theta_upper) = {
                 let (mut lo, mut hi) = (log_theta_lower.clone(), log_theta_upper.clone());
                 // Under hmc the joint step moves these θ with the effects along the modes' response.
@@ -7735,7 +7790,7 @@ pub fn run_saem(
                     let held = step.step(
                         &mut theta,
                         (&theta_lower, &theta_upper),
-                        (k > k1).then_some(gamma),
+                        gamma,
                         |at, lower, upper, info| {
                             data_scores(
                                 model,
@@ -7751,34 +7806,37 @@ pub fn run_saem(
                             )
                         },
                     );
+                    let omegas: Vec<&DMatrix<f64>> = match saem_mix.as_ref() {
+                        Some(m) => (0..m.n_classes).map(|c| &m.class_omega(c).matrix).collect(),
+                        None => vec![&state.omega_mat],
+                    };
                     let centered_at = centered_step.as_ref().and_then(|c| {
                         centered_score(
                             model,
                             population,
                             (&theta_at, &sigma),
                             draws,
-                            &state.omega_mat,
+                            &omegas,
+                            classes,
                             &c.pairs,
                             &schedules,
                             memo,
                         )
                     });
-                    if let (Some(c), Some((score, info))) = (centered_step.as_mut(), centered_at) {
-                        let direction = c.step(&score, &info, &held);
-                        let pairs = c.pairs.iter().zip(direction.into_iter().flatten());
-                        for (p, d) in pairs.filter(|(_, d)| *d != 0.0) {
-                            let t = p.theta;
-                            let from = p.mu(theta[t]);
-                            let to = p.theta_at(from + gamma * d);
-                            let to = to.clamp(theta_lower[t], theta_upper[t]);
-                            // `ψ` is held: η takes back what μ moved.
-                            let moved = p.mu(to) - from;
-                            if !moved.is_finite() {
-                                continue;
-                            }
-                            theta[t] = to;
-                            state.etas.iter_mut().for_each(|e| e[p.eta] -= moved);
-                            recentre_eta_draws(&mut extra_eta_draws, p.eta, moved);
+                    if let (Some(c), Some((score, info, members))) =
+                        (centered_step.as_mut(), centered_at)
+                    {
+                        if let Some(direction) = c.step(&score, &info, &members, &held) {
+                            let draws =
+                                std::iter::once(&mut state.etas).chain(extra_eta_draws.iter_mut());
+                            c.apply(
+                                &direction,
+                                gamma,
+                                &mut theta,
+                                (&theta_lower, &theta_upper),
+                                draws,
+                                classes,
+                            );
                         }
                     }
                     for t in held {

@@ -20,8 +20,16 @@
 //! observed one: the step is a damped Gauss-Newton step on the draw's likelihood and does not
 //! overshoot. The outer products `s_i s_i′` have the same expectation over data sets, but on one
 //! they rank at most `N`, and with few subjects or nearly equal scores the step they give is longer
-//! by any factor. A likelihood without `I_i`, or a `J` without full numerical rank, leaves its θ to
-//! the numerical M-step.
+//! by any factor. Where the likelihood has no `I_i` (M3, a correlated residual, TTE, counts) the
+//! outer products are nevertheless what there is: a `J_A` short of rank makes its θ wait, and `J_B`
+//! stays at least `N Ω⁻¹`, so the second step is at most of the order of the shift `mean η`. A `J_A`
+//! of full rank built from expected information that is nevertheless deficient leaves its θ to the
+//! numerical M-step.
+//!
+//! Under a mixture the class is part of the complete data, so everything is a class's own: its Ω,
+//! its mu-references and its subjects. The number of them changes from draw to draw, so `J` is
+//! averaged per member and read back times the present draw's members ([`Average`]): it and the
+//! score are then sums over the same subjects, and an emptying class cannot leave a long step.
 //!
 //! That step moves θ with η held, and covers the *observed* share `f` of the complete information
 //! in one go, which is small where the data fix `ψ = g(g⁻¹(θ) + η)` well. The same draw has a
@@ -48,7 +56,9 @@
 //! would become `θ·e^{Δθ/θ}`, which near zero is any size. With `ψ` held the prior is quadratic in
 //! `μ`, so the second moves `μ`.
 //!
-//! Exploration keeps the maximiser of the draw.
+//! Both steps run on every iteration, as the closed-form shift they stand in for does. With them
+//! only in the averaging phase, a θ that tells two mixture classes apart moved too slowly through
+//! the exploration and the classes merged.
 
 use crate::stats::likelihood::is_usable_subject_nll;
 use crate::types::MuTransform;
@@ -59,27 +69,68 @@ use nalgebra::{DMatrix, DVector};
 /// the likelihood has it and it was asked for.
 pub(super) type DataScore = (f64, Vec<f64>, Option<Vec<f64>>);
 
+/// The SA average of `J` over the draws so far, weights `k^-α`, row-major. Per member (under a
+/// mixture, whose classes change size from draw to draw) an entry is held divided by
+/// `√(n_a n_b)`, the numbers of subjects the draw's score of each coordinate sums over, and read
+/// back times the present draw's: `J` and the score are then sums over the same number of
+/// subjects, so an emptying class cannot leave a long step behind.
+struct Average {
+    value: Vec<f64>,
+    draws: Vec<usize>,
+    alpha: f64,
+    per_member: bool,
+}
+
+impl Average {
+    fn new(n: usize, alpha: f64, per_member: bool) -> Self {
+        Self { value: vec![0.0; n * n], draws: vec![0; n * n], alpha, per_member }
+    }
+
+    /// Whether the draws so far say anything about coordinate `a`.
+    fn informs(&self, a: usize) -> bool {
+        let m = self.draws.len().isqrt();
+        self.value[a * m + a] > 0.0
+    }
+
+    /// Take `draw` in, and return the `J` of the draws before it in the units of `members`.
+    fn take(&mut self, draw: &[f64], members: &[usize]) -> Vec<f64> {
+        let m = members.len();
+        let unit: Vec<f64> = (0..m * m)
+            .map(|k| match self.per_member {
+                true => ((members[k / m] * members[k % m]) as f64).sqrt(),
+                false => 1.0,
+            })
+            .collect();
+        let before = self.value.iter().zip(&unit).map(|(v, u)| v * u).collect();
+        for (((j, n), &o), &u) in self.value.iter_mut().zip(&mut self.draws).zip(draw).zip(&unit) {
+            if u > 0.0 {
+                *n += 1;
+                *j += (*n as f64).ppowf(-self.alpha) * (o / u - *j);
+            }
+        }
+        before
+    }
+}
+
 pub(super) struct ScoreStep {
     /// The θ it moves.
     pub(super) thetas: Vec<usize>,
-    /// SA average of the information at the draws so far, over `thetas`.
-    info: Vec<f64>,
-    draws: usize,
-    alpha: f64,
+    /// `J` of the draws so far, over `thetas`.
+    info: Average,
 }
 
 impl ScoreStep {
-    pub(super) fn new(thetas: Vec<usize>, alpha: f64) -> Self {
-        let info = vec![0.0; thetas.len() * thetas.len()];
-        Self { thetas, info, draws: 0, alpha }
+    pub(super) fn new(thetas: Vec<usize>, alpha: f64, per_member: bool) -> Self {
+        let info = Average::new(thetas.len(), alpha, per_member);
+        Self { thetas, info }
     }
 
-    /// Take this draw into `J`, and with `gamma` step the θ on the `J` of the earlier ones.
+    /// Take this draw into `J`, and step the θ by `gamma` on the `J` of the earlier ones.
     /// `score(θ, lower, upper, information)` is each subject's [`DataScore`] at its draw, with no
     /// derivative where `lower == upper`. Returns the θ it holds: the others are left to the
     /// numerical M-step.
     pub(super) fn step(
-        &mut self, theta_now: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: Option<f64>,
+        &mut self, theta_now: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: f64,
         score: impl Fn(&[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
     ) -> Vec<usize> {
         let m = self.thetas.len();
@@ -90,41 +141,43 @@ impl ScoreStep {
         let at = score(theta_now, &lo, &hi, true);
         let mut grad = vec![0.0; m];
         let mut draw = vec![0.0; m * m];
+        let mut members = vec![0; m];
+        // A likelihood without an expected information: the scores' outer products, whose mean
+        // over data is the same (Bartlett), in its place.
+        let expected = at.iter().all(|s| s.2.is_some());
         for (nll, g, info) in &at {
-            let Some(info) = info.as_ref().filter(|_| is_usable_subject_nll(*nll)) else {
+            if !is_usable_subject_nll(*nll) {
                 return Vec::new();
-            };
-            // Row-major over the packed `[θ | σ]` the gradient is over.
+            }
             let n = g.len();
             for (a, &i) in self.thetas.iter().enumerate() {
                 grad[a] += g[i];
+                members[a] += usize::from(g[i] != 0.0);
                 for (b, &j) in self.thetas.iter().enumerate() {
-                    draw[a * m + b] += info[i * n + j];
+                    draw[a * m + b] += match info {
+                        Some(info) if expected => info[i * n + j],
+                        _ => g[i] * g[j],
+                    };
                 }
             }
         }
         if !draw.iter().chain(&grad).all(|v| v.is_finite()) {
             return Vec::new();
         }
-        let before = self.info.clone();
-        self.draws += 1;
-        let weight = (self.draws as f64).ppowf(-self.alpha);
-        for (j, o) in self.info.iter_mut().zip(draw) {
-            *j += weight * (o - *j);
-        }
-        let Some(gamma) = gamma else {
-            return Vec::new();
-        };
+        // A class with no member in this draw says nothing now: its θ waits, and is still ours.
+        let informed: Vec<bool> = (0..m).map(|a| self.info.informs(a)).collect();
+        let before = self.info.take(&draw, &members);
         // The θ the earlier draws inform. On a bound with the step pointing out it stays there.
         let held: Vec<usize> = (0..m)
             .filter(|&a| {
                 let t = self.thetas[a];
-                lower[t] < upper[t] && before[a * m + a] > 0.0
+                lower[t] < upper[t] && informed[a]
             })
             .collect();
         let free: Vec<usize> = held
             .iter()
             .copied()
+            .filter(|&a| before[a * m + a] > 0.0)
             .filter(|&a| {
                 let t = self.thetas[a];
                 !(theta_now[t] <= lower[t] && grad[a] > 0.0)
@@ -141,13 +194,16 @@ impl ScoreStep {
         let unit =
             DMatrix::from_fn(n, n, |a, b| before[free[a] * m + free[b]] / (scale[a] * scale[b]));
         let eigen = unit.clone().symmetric_eigenvalues();
+        // The outer products of few subjects are short of rank by construction: θ waits where it
+        // is. The maximiser of one draw is what this step replaces.
+        let waits = |held: Vec<usize>| if expected { Vec::new() } else { held };
         let floor = n as f64 * f64::EPSILON * eigen.max();
         if eigen.min().partial_cmp(&floor) != Some(std::cmp::Ordering::Greater) {
-            return Vec::new();
+            return waits(held);
         }
         let rhs = DVector::from_fn(n, |a, _| -grad[free[a]] / scale[a]);
         let Some(solved) = unit.cholesky().map(|c| c.solve(&rhs)) else {
-            return Vec::new();
+            return waits(held);
         };
         let direction = DVector::from_fn(n, |a, _| solved[a] / scale[a]);
         if !direction.iter().all(|v| v.is_finite()) {
@@ -178,9 +234,15 @@ pub(super) struct Pair {
     pub(super) theta: usize,
     pub(super) eta: usize,
     pub(super) link: MuTransform,
+    /// The mixture classes whose line this is, one bit each; all of them without a mixture.
+    pub(super) classes: u64,
 }
 
 impl Pair {
+    pub(super) fn covers(&self, class: usize) -> bool {
+        self.classes >> class.min(63) & 1 == 1
+    }
+
     pub(super) fn mu(&self, theta: f64) -> f64 {
         match self.link {
             MuTransform::Log => theta.pln(),
@@ -201,35 +263,30 @@ impl Pair {
 /// The step with `ψ` held: `J_B` of the earlier draws over [`Self::pairs`].
 pub(super) struct CenteredStep {
     pub(super) pairs: Vec<Pair>,
-    info: Vec<f64>,
-    draws: usize,
-    alpha: f64,
+    info: Average,
 }
 
 impl CenteredStep {
-    pub(super) fn new(pairs: Vec<Pair>, alpha: f64) -> Self {
-        let info = vec![0.0; pairs.len() * pairs.len()];
-        Self { pairs, info, draws: 0, alpha }
+    pub(super) fn new(pairs: Vec<Pair>, alpha: f64, per_member: bool) -> Self {
+        let info = Average::new(pairs.len(), alpha, per_member);
+        Self { pairs, info }
     }
 
     /// Take this draw's `J_B` and return `J⁻¹ s_B` in μ over the pairs in `moved`, zero elsewhere,
     /// on the `J` of the earlier draws. `score` is `s_B` and `draw` the draw's information, both
-    /// over all pairs, row-major.
+    /// over all pairs, row-major; `members` the subjects each pair sums over in this draw.
     pub(super) fn step(
-        &mut self, score: &[f64], draw: &[f64], moved: &[usize],
+        &mut self, score: &[f64], draw: &[f64], members: &[usize], moved: &[usize],
     ) -> Option<Vec<f64>> {
         if !score.iter().chain(draw).all(|v| v.is_finite()) {
             return None;
         }
         let m = self.pairs.len();
-        let before = self.info.clone();
-        self.draws += 1;
-        let weight = (self.draws as f64).ppowf(-self.alpha);
-        for (j, o) in self.info.iter_mut().zip(draw) {
-            *j += weight * (o - *j);
-        }
-        let free: Vec<usize> = (0..m).filter(|&a| moved.contains(&self.pairs[a].theta)).collect();
-        if free.is_empty() || self.draws == 1 {
+        let before = self.info.take(draw, members);
+        let free: Vec<usize> = (0..m)
+            .filter(|&a| moved.contains(&self.pairs[a].theta) && before[a * m + a] > 0.0)
+            .collect();
+        if free.is_empty() {
             return None;
         }
         let info = DMatrix::from_fn(free.len(), free.len(), |a, b| before[free[a] * m + free[b]]);
@@ -240,6 +297,33 @@ impl CenteredStep {
             out[a] = v;
         }
         out.iter().all(|v| v.is_finite()).then_some(out)
+    }
+
+    /// Move each pair's `μ` by `gamma` times its `direction`, within θ's bounds, with `ψ` held:
+    /// the η of the subjects the pair covers take back what `μ` moved, in every one of `draws`.
+    pub(super) fn apply<'a>(
+        &self, direction: &[f64], gamma: f64, theta: &mut [f64], (lower, upper): (&[f64], &[f64]),
+        draws: impl Iterator<Item = &'a mut Vec<Vec<f64>>>, classes: Option<&[usize]>,
+    ) {
+        let mut moved = Vec::with_capacity(self.pairs.len());
+        for (p, d) in self.pairs.iter().zip(direction) {
+            let t = p.theta;
+            let from = p.mu(theta[t]);
+            let to = p.theta_at(from + gamma * d).clamp(lower[t], upper[t]);
+            let by = p.mu(to) - from;
+            if by != 0.0 && by.is_finite() {
+                theta[t] = to;
+                moved.push((p, by));
+            }
+        }
+        for draw in draws {
+            for (i, eta) in draw.iter_mut().enumerate() {
+                let class = classes.map_or(0, |c| c[i]);
+                for &(p, by) in moved.iter().filter(|(p, _)| p.covers(class)) {
+                    eta[p.eta] -= by;
+                }
+            }
+        }
     }
 }
 
@@ -270,39 +354,40 @@ mod tests {
         let n = y.len() as f64;
         let s_a: f64 = y.iter().zip(&eta).map(|(y, e)| (y - mu - e) / s).sum();
         let s_b: f64 = eta.iter().map(|e| e / w).sum();
-        let mut centered =
-            CenteredStep::new(vec![Pair { theta: 0, eta: 0, link: MuTransform::Identity }], 0.6);
-        assert!(centered.step(&[s_b], &[n / w], &[0]).is_none(), "no J from earlier draws");
-        let b = centered.step(&[s_b], &[n / w], &[0]).expect("a step");
+        let mut centered = CenteredStep::new(
+            vec![Pair { theta: 0, eta: 0, link: MuTransform::Identity, classes: u64::MAX }],
+            0.6,
+            false,
+        );
+        assert!(centered.step(&[s_b], &[n / w], &[3], &[0]).is_none(), "no J from earlier draws");
+        let b = centered.step(&[s_b], &[n / w], &[3], &[0]).expect("a step");
         let total = s_a / (n / s) + b[0];
         // Realised 4e-16.
         assert!((total - (4.0 - mu)).abs() < 1e-12, "{total}");
     }
 
-    /// The step stops where the summed score is zero, whatever `J` estimates; the first draw and
-    /// an exploration draw only collect; a bound holds.
+    /// The step stops where the summed score is zero, whatever `J` estimates; the first draw only
+    /// collects; a bound holds.
     #[test]
     fn the_score_step_stops_at_the_score_equation() {
         let (lower, upper) = ([-50.0; 2], [50.0; 2]);
-        let mut step = ScoreStep::new(vec![0], 0.6);
+        let mut step = ScoreStep::new(vec![0], 0.6, false);
         let mut theta = [0.0, 1.5];
-        step.step(&mut theta, (&lower, &upper), Some(1.0), score);
+        step.step(&mut theta, (&lower, &upper), 1.0, score);
         assert_eq!(theta, [0.0, 1.5], "no J from earlier draws");
-        step.step(&mut theta, (&lower, &upper), None, score);
-        assert_eq!(theta, [0.0, 1.5], "collects only");
         for _ in 0..500 {
-            step.step(&mut theta, (&lower, &upper), Some(1.0), score);
+            step.step(&mut theta, (&lower, &upper), 1.0, score);
         }
         assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         assert_eq!(theta[1], 1.5, "not one of its θ");
 
         // Two θ, one of them steep, from near the solution: far from it an outer-product `J`
-        // hardly moves, which is why the exploration keeps the maximiser.
-        let mut both = ScoreStep::new(vec![0, 1], 0.6);
+        // hardly moves.
+        let mut both = ScoreStep::new(vec![0, 1], 0.6, false);
         let mut theta = [3.0, 7.0];
         for k in 1..20000 {
             let gamma = if k < 10000 { 1.0 } else { 1.0 / (k - 9999) as f64 };
-            both.step(&mut theta, (&lower, &upper), Some(gamma), score);
+            both.step(&mut theta, (&lower, &upper), gamma, score);
         }
         let grad: Vec<f64> = (0..2)
             .map(|t| score(&theta, &lower, &upper, true).iter().map(|s| s.1[t]).sum())
@@ -310,23 +395,34 @@ mod tests {
         // Realised 2.7e-3, from about 6e2 at the start.
         assert!(grad.iter().all(|g| g.abs() < 1e-2), "{theta:?} {grad:?}");
 
-        let mut held = ScoreStep::new(vec![0], 0.6);
+        let mut held = ScoreStep::new(vec![0], 0.6, false);
         let mut theta = [0.0, 1.5];
         for _ in 0..50 {
-            held.step(&mut theta, (&lower, &[2.5, 50.0]), Some(1.0), score);
+            held.step(&mut theta, (&lower, &[2.5, 50.0]), 1.0, score);
         }
         assert_eq!(theta[0], 2.5);
 
-        // Without an information, or with one of rank one over two θ, nothing is held.
+        // A likelihood without an information steps on the outer products of the scores. With
+        // fewer subjects than θ they are short of rank: both are held and wait. An information
+        // of rank one over two θ leaves them to the numerical M-step.
         let blind = |t: &[f64], l: &[f64], u: &[f64], w: bool| -> Vec<DataScore> {
             score(t, l, u, w).into_iter().map(|(n, g, _)| (n, g, None)).collect()
         };
+        let few = |t: &[f64], l: &[f64], u: &[f64], w: bool| blind(t, l, u, w)[..1].to_vec();
         let one = |t: &[f64], l: &[f64], u: &[f64], w: bool| score(t, l, u, w)[..1].to_vec();
+        let new = |thetas| ScoreStep::new(thetas, 0.6, false);
+        let mut outer = new(vec![0]);
+        let mut theta = [3.0, 1.5];
+        for _ in 0..500 {
+            outer.step(&mut theta, (&lower, &upper), 1.0, blind);
+        }
+        assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         let mut theta = [0.0, 1.5];
-        let (mut none, mut thin) = (ScoreStep::new(vec![0], 0.6), ScoreStep::new(vec![0, 1], 0.6));
-        for _ in 0..3 {
-            assert!(none.step(&mut theta, (&lower, &upper), Some(1.0), blind).is_empty());
-            assert!(thin.step(&mut theta, (&lower, &upper), Some(1.0), one).is_empty());
+        let (mut short, mut thin) = (new(vec![0, 1]), new(vec![0, 1]));
+        for k in 0..3 {
+            let held = short.step(&mut theta, (&lower, &upper), 1.0, few);
+            assert_eq!(held.len(), if k == 0 { 0 } else { 2 });
+            assert!(thin.step(&mut theta, (&lower, &upper), 1.0, one).is_empty());
         }
         assert_eq!(theta, [0.0, 1.5]);
     }
@@ -345,14 +441,23 @@ mod tests {
     fn short_fit(
         model: &str, occasions: bool, iterations: (usize, usize),
     ) -> crate::types::FitResult {
+        let times = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0];
+        fit_rows(model, &times, &LEVEL_NEAR_ZERO, occasions, iterations, 1)
+    }
+
+    /// A SAEM fit of one 100 mg dose per subject, `rows` observed at `times`.
+    fn fit_rows<const N: usize>(
+        model: &str, times: &[f64], rows: &[[f64; N]], occasions: bool, iterations: (usize, usize),
+        seed: u64,
+    ) -> crate::types::FitResult {
         let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,OCC\n");
-        for (i, row) in LEVEL_NEAR_ZERO.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate() {
             csv += &format!("{},0,.,1,100,1,1,1\n", i + 1);
-            for (j, (t, y)) in [0.5, 1.0, 2.0, 4.0, 8.0, 12.0].iter().zip(row).enumerate() {
+            for (j, (t, y)) in times.iter().zip(row).enumerate() {
                 csv += &format!("{},{t},{y},0,.,1,0,{}\n", i + 1, 1 + j / 3);
             }
         }
-        let file = format!("ferx_score_step_{occasions}_{}.csv", std::process::id());
+        let file = format!("ferx_score_step_{occasions}_{N}_{}.csv", std::process::id());
         let path = std::env::temp_dir().join(file);
         std::fs::write(&path, csv).expect("writes");
         let occasion = occasions.then_some("OCC");
@@ -364,7 +469,7 @@ mod tests {
             method: crate::types::EstimationMethod::Saem,
             saem_n_exploration: iterations.0,
             saem_n_convergence: iterations.1,
-            saem_seed: Some(1),
+            saem_seed: Some(seed),
             run_covariance_step: false,
             ..parsed.fit_options.clone()
         };
@@ -420,5 +525,229 @@ mod tests {
         let fitted = short_fit(&model, true, (10, 10));
         assert!(stepped(&fitted), "{:?}", fitted.warnings);
         assert!(fitted.ofv.is_finite() && fitted.theta[2] > 0.0, "{:?}", fitted.theta);
+    }
+
+    /// `TVV` read beside the switched line, so neither typical volume has a closed form. Where the
+    /// classes merge, ω²_V takes the difference between them. With the score steps only after the
+    /// exploration they merge under `rw` on the ten subjects, and without the class move under
+    /// `hmc` on the six.
+    #[test]
+    fn the_classes_of_a_switched_typical_value_read_beside_stay_apart() {
+        let model = "
+[parameters]
+  theta TVCL(3.0, 0.1, 100.0)
+  theta TVV(20.0, 2.0, 300.0)
+  theta TVV2(START, 2.0, 300.0)
+  theta MIXL(0.3, -4.0, 4.0)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ PRIOR
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = if (MIXNUM == 1) TVV * exp(ETA_V) else TVV2 * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[scaling]
+  obs_scale = (TVV/20)^0.5
+[mixture]
+  nsub = 2
+  logit(1) = MIXL
+[error_model]
+  DV ~ proportional(PROP)
+";
+        let rows = [
+            [5.80951, 3.88174, 2.90651, 1.30375],
+            [3.45511, 2.7823, 1.77178, 0.661355],
+            [1.49188, 1.69454, 1.19008, 0.679761],
+            [1.35572, 1.72057, 1.73213, 1.01456],
+            [4.24421, 2.73294, 1.68, 1.16712],
+            [4.79195, 2.46047, 1.15661, 0.239759],
+            [3.76409, 3.06029, 1.84118, 0.695087],
+            [1.09782, 1.60347, 1.29987, 0.890555],
+            [1.74711, 2.134, 1.67913, 1.22567],
+            [5.30621, 1.67615, 1.04598, 0.222134],
+        ];
+        let six = [
+            [5.24901, 3.07201, 1.37602, 0.519597],
+            [3.4469, 2.66621, 1.80307, 0.876139],
+            [3.44799, 1.70607, 0.333533, 0.0520342],
+            [7.45622, 2.73939, 0.701531, 0.0735413],
+            [5.24205, 2.60502, 1.00398, 0.368624],
+            [2.90274, 2.64482, 0.952736, 0.161607],
+        ];
+        let with = |start: &str, prior: &str, kernel: &str| {
+            model.replace("START", start).replace("PRIOR", prior)
+                + &format!("[fit_options]\n  method = saem\n  saem_kernel = {kernel}\n")
+        };
+        let times = [0.5, 3.0, 7.0, 12.0];
+        let cases = [
+            ("rw", fit_rows(&with("40.0", "0.04", "rw"), &times, &rows, false, (150, 250), 1)),
+            ("hmc", fit_rows(&with("30.0", "0.09", "hmc"), &times, &six, false, (150, 250), 2)),
+        ];
+        for (kernel, fitted) in cases {
+            // Realised 0.002 and 0.002; merged, 0.23 and 0.06.
+            let omega = fitted.omega[(1, 1)];
+            assert!(omega < 0.02, "{kernel}: {omega} {:?}", fitted.theta);
+        }
+    }
+
+    /// An emptying class: `J` of draws with four members, then one with one, whose score is that
+    /// one subject's. The step is the subject's own ratio, not four times it.
+    #[test]
+    fn a_class_j_is_scaled_to_the_subjects_the_score_sums_over() {
+        let pair = Pair { theta: 0, eta: 0, link: MuTransform::Identity, classes: 1 };
+        for (per_member, expected) in [(true, 0.5), (false, 0.125)] {
+            let mut c = CenteredStep::new(vec![pair], 0.6, per_member);
+            c.step(&[0.0], &[8.0], &[4], &[0]);
+            let b = c.step(&[1.0], &[2.0], &[1], &[0]).expect("a step");
+            assert!((b[0] - expected).abs() < 1e-12, "{per_member} {b:?}");
+        }
+        // A draw without a member says nothing, neither to `J` nor to the step after it.
+        let mut c = CenteredStep::new(vec![pair], 0.6, true);
+        c.step(&[0.0], &[0.0], &[0], &[0]);
+        c.step(&[0.0], &[8.0], &[4], &[0]);
+        let b = c.step(&[1.0], &[2.0], &[1], &[0]).expect("a step");
+        assert!((b[0] - 0.5).abs() < 1e-12, "{b:?}");
+    }
+
+    /// `ψ = g(g⁻¹(θ) + η)` is what it was, for the subjects of the pair's class alone.
+    #[test]
+    fn the_centered_step_holds_psi() {
+        let pair = Pair { theta: 0, eta: 0, link: MuTransform::Log, classes: 2 };
+        let c = CenteredStep::new(vec![pair], 0.6, true);
+        let (mut theta, mut etas) = ([2.0], vec![vec![0.3], vec![-0.2]]);
+        let draws = std::iter::once(&mut etas);
+        c.apply(&[0.5], 0.4, &mut theta, (&[0.1], &[10.0]), draws, Some(&[0, 1]));
+        assert!((theta[0] - 2.0 * 0.2_f64.exp()).abs() < 1e-12);
+        assert_eq!(etas[0], [0.3]);
+        assert!((theta[0] * etas[1][0].exp() - 2.0 * (-0.2_f64).exp()).abs() < 1e-12);
+        // On a bound η takes back the realised move only.
+        let draws = std::iter::once(&mut etas);
+        c.apply(&[50.0], 1.0, &mut theta, (&[0.1], &[10.0]), draws, Some(&[0, 1]));
+        assert_eq!(theta[0], 10.0);
+        assert!((theta[0] * etas[1][0].exp() - 2.0 * (-0.2_f64).exp()).abs() < 1e-12);
+    }
+
+    /// `s_B` of one θ, `TVV` read beside its η, against central differences of the complete log
+    /// density with `ψ` held, for likelihoods with and without an expected information.
+    #[test]
+    fn the_psi_held_score_is_the_derivative_of_the_complete_log_density() {
+        use crate::types::BloqMethod;
+        use ferx_model::internal::*;
+        let text = |extra: &str, v: &str, error: &str| {
+            format!(
+                "[parameters]
+  theta TVCL(3.0, 0.1, 100.0)
+  theta TVV(20.0, 2.0, 300.0)
+  theta TVV2(40.0, 2.0, 300.0)
+  theta MIXL(0.3, -4.0, 4.0)
+  theta RHO(0.3, -0.9, 0.9)
+  omega ETA_CL ~ 0.09
+  omega ETA_V ~ 0.09
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  {v}
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[scaling]
+  obs_scale = (TVV/20)^0.5
+{extra}[error_model]
+  DV ~ proportional(PROP)
+{error}"
+            )
+        };
+        let plain = "V = TVV * exp(ETA_V)";
+        let switched = "V = if (MIXNUM == 1) TVV * exp(ETA_V) else TVV2 * exp(ETA_V)";
+        let mixture = "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n";
+        let cases = [
+            ("gaussian", text("", plain, ""), None, u64::MAX),
+            ("m3", text("", plain, ""), None, u64::MAX),
+            ("ar1", text("", plain, "  correlation ar1(RHO) by ID\n"), None, u64::MAX),
+            ("mixture", text(mixture, switched, ""), Some([0usize, 1, 0, 1]), 1),
+        ];
+        let read = |censored: bool| {
+            let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV,CENS\n");
+            for i in 0..4 {
+                csv += &format!("{},0,.,1,100,1,1,0\n", i + 1);
+                for (j, (t, y)) in [(0.5, 4.6), (3.0, 3.1), (12.0, 0.6)].iter().enumerate() {
+                    let y = y * (1.0 + 0.1 * i as f64);
+                    csv +=
+                        &format!("{},{t},{y},0,.,1,0,{}\n", i + 1, usize::from(censored && j == 2));
+                }
+            }
+            let path = std::env::temp_dir()
+                .join(format!("ferx_psi_held_{censored}_{}.csv", std::process::id()));
+            std::fs::write(&path, csv).expect("writes");
+            let population = crate::io::datareader::read_nonmem_csv(&path, None, None);
+            let population = population.expect("reads");
+            let _ = std::fs::remove_file(&path);
+            population
+        };
+        let etas: Vec<Vec<f64>> =
+            vec![vec![0.1, -0.2], vec![-0.3, 0.25], vec![0.2, 0.15], vec![0.0, -0.1]];
+        for (name, text, classes, mask) in cases {
+            let mut model =
+                crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+            if name == "m3" {
+                model.bloq_method = BloqMethod::M3;
+            }
+            let model = &model;
+            let mut population = read(name == "m3");
+            crate::stats::residual_error::assign_residual_groups(model, &mut population);
+            let theta = model.default_params.theta.clone();
+            let sigma = model.default_params.sigma.values.clone();
+            let omega = model.default_params.omega.matrix.clone();
+            let classes = classes.as_ref().map(|c| &c[..]);
+            let omegas = vec![&omega; 1 + usize::from(classes.is_some())];
+            let pair = Pair { theta: 1, eta: 1, link: MuTransform::Log, classes: mask };
+            let (score, info, members) = crate::estimation::saem::centered_score(
+                model,
+                &population,
+                (&theta, &sigma),
+                (&etas, &[]),
+                &omegas,
+                classes,
+                &[pair],
+                &[],
+                None,
+            )
+            .expect("an Ω with an inverse");
+            let precision = omega.clone().cholesky().expect("PD").inverse();
+            let log_density = |mu_shift: f64| -> f64 {
+                let mut scratch = crate::pk::EventPkParams::default();
+                let mut total = 0.0;
+                for (i, subject) in population.subjects.iter().enumerate() {
+                    let class = classes.map_or(0, |c| c[i]);
+                    if !pair.covers(class) {
+                        continue;
+                    }
+                    let _class = classes
+                        .map(|_| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
+                    let (mut t, mut e) = (theta.clone(), etas[i].clone());
+                    t[1] *= mu_shift.exp();
+                    e[1] -= mu_shift;
+                    let nll = crate::stats::likelihood::obs_nll_subject_into(
+                        model,
+                        subject,
+                        &t,
+                        &sigma,
+                        model.residual_cov_theta(&t),
+                        &e,
+                        &mut scratch,
+                    );
+                    let e = nalgebra::DVector::from_column_slice(&e);
+                    total -= nll + 0.5 * e.dot(&(&precision * &e));
+                }
+                total
+            };
+            let h = 1e-4;
+            let fd = (log_density(h) - log_density(-h)) / (2.0 * h);
+            let n = if classes.is_some() { 2 } else { 4 };
+            assert_eq!(members, [n], "{name}");
+            // Realised below 1e-5 of the score.
+            assert!((score[0] - fd).abs() < 1e-4 * fd.abs(), "{name}: {} against {fd}", score[0]);
+            assert!(info[0] >= n as f64 * precision[(1, 1)], "{name}: {}", info[0]);
+        }
     }
 }
