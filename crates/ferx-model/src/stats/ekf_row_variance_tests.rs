@@ -17,6 +17,7 @@
 use super::*;
 use crate::parser::model_parser::parse_model_string;
 use crate::types::DoseEvent;
+use approx::assert_relative_eq;
 
 /// The two-state SDE fixture of `sens::ode_adjoint_tests::SDE_ONE_CPT`, with the error line,
 /// extra `[parameters]` lines and an optional trailing block substituted.
@@ -440,7 +441,8 @@ fn ekf_objective_sees_autocorrelation_the_variance_inflated_one_did_not() {
     let (a, b) = (with([1.0, 1.0, 1.0]), with([1.0, -1.0, 1.0]));
     let rows = |s: &Subject| p_obs(&m, s, &[0.0], &p.sigma.values);
     let (pa, pb) = (rows(&a), rows(&b));
-    assert_eq!(pa, pb, "premise: on a linear additive model p_obs does not see the data");
+    // Premise: on a linear additive model `p_obs` sees the data through the solver's steps alone.
+    pa.iter().zip(&pb).for_each(|(a, b)| assert_relative_eq!(a, b, max_relative = 1e-9));
     let r = p.sigma.values[0] * p.sigma.values[0];
     let old = |s: &Subject, pv: &[f64]| -> f64 {
         s.observations

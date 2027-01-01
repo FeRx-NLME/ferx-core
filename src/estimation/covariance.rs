@@ -6,6 +6,7 @@
 //! `pop_nll`/`pop_nll_opts` (imported below).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::estimation::cov_diagnostics::{
@@ -1472,6 +1473,91 @@ fn analytic_cov_axes(
     (!free.is_empty() && free.len() < n).then_some(free)
 }
 
+/// Whether a subject's objective contains a joint probability of censored rows
+/// (`stats::orthant`), which has a gradient and no second derivatives.
+fn censored_rows_couple(model: &CompiledModel, subject: &Subject) -> bool {
+    model.residual_is_dense() && model.bloq_in_force().has_censored_row(&subject.cens)
+}
+
+/// `subject_adjoint_cov_block_with_gradient_at`, or, for a subject whose censored rows share a
+/// joint probability, [`differenced_cov_block`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subject_cov_block(
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters,
+    pt: &crate::sens::ode_provider::adjoint::PackedPoint<'_>, x: &[f64], b: &[f64],
+    objective: crate::sens::ode_provider::adjoint::Objective, axes: &[usize], options: &FitOptions,
+) -> Option<(Vec<f64>, DMatrix<f64>)> {
+    if !censored_rows_couple(model, subject) {
+        return crate::sens::ode_provider::adjoint::subject_adjoint_cov_block_with_gradient_at(
+            model, subject, pt, b, objective, axes,
+        );
+    }
+    // A central difference of a gradient known to `noise` is best at a step of its cube root
+    // (Nocedal and Wright 2006, section 8.1). The modes are solved to 1e-10, and an integrated
+    // model's gradient is no better than its solver's tolerance.
+    let tol = options.inner_tol.min(1e-10);
+    let noise = model.integrator_spec().map_or(tol, |s| s.effective_solver_opts().reltol.max(tol));
+    differenced_cov_block(
+        model,
+        subject,
+        template,
+        x,
+        b,
+        objective,
+        axes,
+        &FitOptions { inner_tol: tol, inner_restarts: 0, ..options.clone() },
+        noise.pcbrt(),
+    )
+}
+
+/// The Hessian of a subject's objective along `axes` by central differences of its exact
+/// gradient, the mode re-solved from `b` at every point, and the gradient at `x`. Coordinate `a`
+/// moves by `fd_step(eps, x_a, floor_a)`.
+#[allow(clippy::too_many_arguments)]
+fn differenced_cov_block(
+    model: &CompiledModel, subject: &Subject, template: &ModelParameters, x: &[f64], b: &[f64],
+    objective: crate::sens::ode_provider::adjoint::Objective, axes: &[usize], options: &FitOptions,
+    eps: f64,
+) -> Option<(Vec<f64>, DMatrix<f64>)> {
+    use crate::sens::ode_provider::adjoint::{subject_adjoint_gradient_at, PackedPoint};
+    let gradient = |x: &[f64]| -> Option<DVector<f64>> {
+        if crate::cancel::is_cancelled(&options.cancel) {
+            return None;
+        }
+        let params = unpack_params(x, template);
+        let mu_k = compute_mu_k(model, &params.theta, options.mu_referencing);
+        let ebe = find_ebe_for_stage(
+            model,
+            subject,
+            &params,
+            options.inner_maxiter,
+            options.inner_tol,
+            Some(b),
+            Some(&mu_k),
+            0,
+            options,
+        );
+        let mode = stacked_mode(model, subject, &ebe.eta, Some(&ebe.kappas))?;
+        let pt = PackedPoint::new(template, x)?;
+        let g = subject_adjoint_gradient_at(model, subject, &pt, &mode, objective)?;
+        let g = DVector::from_iterator(axes.len(), axes.iter().map(|&a| g[a]));
+        g.iter().all(|v| v.is_finite()).then_some(g)
+    };
+    let floor = fd_step_floors(template, model);
+    let mut columns = Vec::with_capacity(axes.len());
+    for &a in axes {
+        let h = fd_step(eps, x[a], floor[a]);
+        let at = |h: f64| {
+            let mut moved = x.to_vec();
+            moved[a] += h;
+            gradient(&moved)
+        };
+        columns.push((at(h)? - at(-h)?) / (2.0 * h));
+    }
+    let hessian = DMatrix::from_columns(&columns);
+    Some((gradient(x)?.as_slice().to_vec(), (&hessian + hessian.transpose()) * 0.5))
+}
+
 /// Assemble the exact analytic R-matrix (#436): `Σᵢ ∂²Fᵢ/∂x²` in packed coordinates, scaled to
 /// the OFV convention, for as much of the population as is in scope. Held coordinates' rows and
 /// columns are `0` ([`analytic_cov_axes`]), as on the FD stencil route.
@@ -1501,11 +1587,10 @@ pub(super) fn analytic_cov_assembly_with_gradient(
     model: &CompiledModel, population: &Population, template: &ModelParameters, x_hat: &[f64],
     eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> (AnalyticCovAssembly, Option<Vec<f64>>) {
-    use crate::sens::ode_provider::adjoint::{
-        subject_adjoint_cov_block_with_gradient_at, subject_adjoint_cov_hessian_with_gradient_at,
-    };
+    use crate::sens::ode_provider::adjoint::subject_adjoint_cov_hessian_with_gradient_at;
     let n = x_hat.len();
     let free_axes = analytic_cov_axes(model, template, n);
+    let every: Vec<usize> = (0..n).collect();
     let Some(per_subject) = per_subject_adjoint(
         model,
         population,
@@ -1516,10 +1601,11 @@ pub(super) fn analytic_cov_assembly_with_gradient(
         options,
         |subject, pt, b, objective| {
             // The adjoint's profile Hessian (`Uᵀ∇²Ψ U`): every objective, either anchor.
-            let (h, g) = match &free_axes {
+            let coupled = censored_rows_couple(model, subject).then_some(&every);
+            let (h, g) = match free_axes.as_ref().or(coupled) {
                 Some(axes) => {
-                    let (g, block) = subject_adjoint_cov_block_with_gradient_at(
-                        model, subject, pt, b, objective, axes,
+                    let (g, block) = subject_cov_block(
+                        model, subject, template, pt, x_hat, b, objective, axes, options,
                     )?;
                     if block.nrows() != axes.len() || block.ncols() != axes.len() {
                         return None;
@@ -2174,8 +2260,10 @@ pub(crate) fn compute_covariance_for(
     let Some(tight) = cov_ode_override(model, options) else {
         return at_fit_tolerance(false).expect("a step that may take any route always completes");
     };
+    // A differenced gradient carries the integration's noise too ([`differenced_cov_block`]).
     if needs_r(options.covariance_method)
         && predicted_r_route(model, options) == PredictedRRoute::Analytic
+        && !population.subjects.iter().any(|s| censored_rows_couple(model, s))
     {
         if let Some(out) = at_fit_tolerance(true) {
             return out;
@@ -2698,7 +2786,19 @@ fn covariance_step(
     let (mut hess, fd_scope): (DMatrix<f64>, Option<FdScope>) = match assembly {
         AnalyticCovAssembly::Full(h) => {
             if options.verbose {
-                eprintln!("  [covariance] analytic R-matrix (third-order sensitivities, #436)");
+                let coupled =
+                    population.subjects.iter().filter(|s| censored_rows_couple(model, s)).count();
+                let all = population.subjects.len();
+                match coupled {
+                    0 => eprintln!(
+                        "  [covariance] analytic R-matrix (third-order sensitivities, #436)"
+                    ),
+                    n => eprintln!(
+                        "  [covariance] R-matrix: differences of the exact gradient for {n} of \
+                         {all} subjects (censored rows of a correlated residual), exact second \
+                         derivatives for the others"
+                    ),
+                }
             }
             (h, None)
         }
@@ -4188,13 +4288,29 @@ thread_local! {
 /// When the gate is closed, returns an empty outcome (`matrix = None`,
 /// `wall_time_secs = 0.0`, no warnings) — exactly what the old inline `else` arm
 /// produced. `pre_msg` is only evaluated/printed when the gate is open.
+///
+/// `ofv`: what the estimator scores its estimates at (VI: its bound). Where that is not usable
+/// ([`ofv_is_valid`](crate::estimation::outer_policy::ofv_is_valid)) no step is run: it would
+/// invert the curvature of something that was rejected there. The step's own solves can be
+/// finite at such a point (they are tighter and take more steps), and then it returned standard
+/// errors for a fit that has no objective, at many times the cost of the fit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_covariance_step(
-    x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
-    eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>], kappas: &[Vec<DVector<f64>>],
-    options: &FitOptions, pre_msg: Option<&str>,
+    ofv: f64, x_hat: &[f64], template: &ModelParameters, model: &CompiledModel,
+    population: &Population, eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
+    kappas: &[Vec<DVector<f64>>], options: &FitOptions, pre_msg: Option<&str>,
 ) -> CovStepOutcome {
     if options.run_covariance_step && !crate::cancel::is_cancelled(&options.cancel) {
+        if !crate::estimation::outer_policy::ofv_is_valid(ofv) {
+            return CovStepOutcome {
+                warnings: vec![format!(
+                    "Covariance step failed: the objective at the estimates is not usable \
+                     ({ofv:?}), so it has no curvature to take standard errors from. SE \
+                     estimates not available."
+                )],
+                ..CovStepOutcome::skipped()
+            };
+        }
         #[cfg(test)]
         COVARIANCE_STEPS_RUN.lock().unwrap().push(population as *const Population as usize);
         // The step records plans of its own (third-order layouts) and keeps none of the
@@ -4207,16 +4323,7 @@ pub(crate) fn run_covariance_step(
         crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
         out
     } else {
-        CovStepOutcome {
-            matrix: None,
-            wall_time_secs: 0.0,
-            warnings: Vec::new(),
-            sir_fallback_proposal: None,
-            // No step ran, so no estimator to name (#1382).
-            method: None,
-            newton_decrement: None,
-            non_stationary_optimum: false,
-        }
+        CovStepOutcome::skipped()
     }
 }
 
@@ -7163,3 +7270,7 @@ mod tests {
 #[cfg(test)]
 #[path = "covariance_multidose_fd_tests.rs"]
 mod multidose_fd_tests;
+
+#[cfg(test)]
+#[path = "covariance_censored_rows_tests.rs"]
+mod censored_rows_tests;

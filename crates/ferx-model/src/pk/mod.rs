@@ -11,6 +11,7 @@ pub mod three_compartment;
 pub mod topology;
 pub mod two_compartment;
 
+use crate::math::PortableMath;
 use crate::types::{
     CompiledModel, DoseAttrMap, DoseEvent, PkModel, PkParams, ScalingSpec, Subject,
 };
@@ -781,6 +782,7 @@ pub fn add_analytical_init_with(
     // Under IOV, each (origin, occasion)'s decay parameters, once.
     let mut decays: std::collections::HashMap<(usize, u32), PkParams> =
         std::collections::HashMap::new();
+    let (mut at, mut reads) = (Vec::new(), Vec::new());
     for (i, (t, side)) in points.enumerate() {
         let (origin, row) = init_origin_side(subject, t_first, t, side);
         if t < origin || (t == origin && side == readouts::ReadSide::Before) {
@@ -801,88 +803,67 @@ pub fn add_analytical_init_with(
             }
             None => pk,
         };
-        for (init, &a0) in model.analytical_init.iter().zip(a0s.iter()) {
-            if a0 == 0.0 || !a0.is_finite() {
-                continue;
-            }
-            if let Some(pred) = preds.get_mut(i) {
-                *pred += analytical_init_concentration(
-                    model.pk_model,
-                    init.cmt,
-                    a0,
-                    t - origin,
-                    decay_pk,
-                );
-            }
+        if a0s.iter().any(|&a| a != 0.0) && i < preds.len() {
+            at.push(i);
+            reads.push((k, t - origin, crate::sens::propagate::PkDual::of(decay_pk)));
         }
+    }
+    let cmts: Vec<usize> = model.analytical_init.iter().map(|x| x.cmt).collect();
+    let laid: Vec<Vec<f64>> = snaps.into_iter().map(|s| s.map_or(vec![], |s| s.1)).collect();
+    for (i, c) in at.into_iter().zip(init_concentrations_g(model.pk_model, &cmts, &laid, &reads)) {
+        preds[i] += c;
     }
 }
 
-/// Closed-form central concentration at `t` from an initial amount `a0` in compartment
-/// `cmt` (1-based) at t=0, with `F = 1`. Supports central and (oral) depot; peripheral
-/// inits are rejected at parse time, so any other `cmt` returns 0.
-pub fn analytical_init_concentration(
-    pk_model: PkModel, cmt: usize, a0: f64, t: f64, p: &PkParams,
-) -> f64 {
-    // Delegate to the generic form at `T = f64`; the single formula dispatch
-    // lives there so the Dual2/Dual2 sensitivity path (#524) cannot drift from
-    // the f64 prediction.
-    analytical_init_concentration_g::<f64>(
-        pk_model,
-        cmt,
-        a0,
-        t,
-        p.cl(),
-        p.v(),
-        p.q(),
-        p.v2(),
-        p.ka(),
-        p.q3(),
-        p.v3(),
-    )
-}
-
-/// Generic form of [`analytical_init_concentration`] over `PkNum`: in `Dual2` it gives
-/// the exact `∂C/∂A₀`, `∂C/∂(CL,V,…)` for the analytic provider (#524). `F = 1`; returns 0
-/// for unsupported compartments.
-#[allow(clippy::too_many_arguments)]
-pub fn analytical_init_concentration_g<T: crate::sens::num::PkNum>(
-    pk_model: PkModel, cmt: usize, a0: T, t: T, cl: T, v: T, q: T, v2: T, ka: T, q3: T, v3: T,
-) -> T {
-    use crate::sens::one_cpt::{one_cpt_iv_bolus_amt_g, one_cpt_oral_amt_g};
-    use crate::sens::three_cpt::{three_cpt_iv_bolus_amt_g, three_cpt_oral_amt_g};
-    use crate::sens::two_cpt::{two_cpt_iv_bolus_amt_g, two_cpt_oral_amt_g};
-
-    let one = T::from_f64(1.0);
-    // Central is cmt 2 for oral models (depot is cmt 1), cmt 1 for IV models.
+/// The central concentrations from initial amounts alone, with `F = 1`: `laid[k][i]` is the
+/// amount origin `k` puts into compartment `cmts[i]` (1-based), and each of `reads` the origin it
+/// is counted from, the time since and the parameters it decays with. Supports central and a
+/// first-order depot; peripheral inits are rejected at parse time and count for nothing, as a
+/// non-finite amount does. One walk in the modes of the disposition
+/// (`crate::sens::modal_state::ModalStates`) for predictions (`T = f64`) and every
+/// recording of them.
+pub fn init_concentrations_g<T: crate::sens::num::PkNum>(
+    pk_model: PkModel, cmts: &[usize], laid: &[Vec<T>],
+    reads: &[(usize, f64, crate::sens::propagate::PkDual<T>)],
+) -> Vec<T> {
+    use crate::sens::propagate::cl_or_v_degenerate_g;
+    let zero = T::from_f64(0.0);
+    // An absorption without a state of its own leaves the disposition.
+    let model = match pk_model {
+        PkModel::OneCptTransit | PkModel::OneCptIg => PkModel::OneCptIv,
+        PkModel::TwoCptTransit | PkModel::TwoCptIg => PkModel::TwoCptIv,
+        m => m,
+    };
     let central = if pk_model.is_oral() { 2 } else { 1 };
-
-    if cmt == central {
-        // IV-bolus impulse directly into the central compartment.
-        match pk_model {
-            PkModel::OneCptIv
-            | PkModel::OneCptOral
-            | PkModel::OneCptTransit
-            | PkModel::OneCptIg => one_cpt_iv_bolus_amt_g(a0, t, cl, v),
-            PkModel::TwoCptIv
-            | PkModel::TwoCptOral
-            | PkModel::TwoCptTransit
-            | PkModel::TwoCptIg => two_cpt_iv_bolus_amt_g(a0, t, cl, v, q, v2),
-            PkModel::ThreeCptIv | PkModel::ThreeCptOral => {
-                three_cpt_iv_bolus_amt_g(a0, t, cl, v, q, v2, q3, v3)
+    let slot = |cmt: usize| match cmt {
+        c if c == central => Some(usize::from(model.is_oral())),
+        1 if model.is_oral() => Some(0),
+        _ => None,
+    };
+    let pks = reads.iter().map(|r| &r.2);
+    let mut walk = crate::sens::modal_state::ModalStates::over(model, false, pks);
+    let mut states: Vec<Option<_>> = laid.iter().map(|_| None).collect();
+    let at: Vec<Option<usize>> = reads
+        .iter()
+        .map(|&(k, t, ref pk)| {
+            if cl_or_v_degenerate_g(pk.cl, pk.v) {
+                return None;
             }
-        }
-    } else if pk_model.is_oral() && cmt == 1 {
-        // Pre-loaded depot amount: first-order absorption into central, F=1.
-        match pk_model {
-            PkModel::OneCptOral => one_cpt_oral_amt_g(a0, t, cl, v, ka, one),
-            PkModel::TwoCptOral => two_cpt_oral_amt_g(a0, t, cl, v, q, v2, ka, one),
-            PkModel::ThreeCptOral => three_cpt_oral_amt_g(a0, t, cl, v, q, v2, q3, v3, ka, one),
-            _ => T::from_f64(0.0),
-        }
-    } else {
-        T::from_f64(0.0)
-    }
+            if states[k].is_none() {
+                for (&cmt, &a) in cmts.iter().zip(&laid[k]) {
+                    if let Some(slot) = slot(cmt).filter(|_| a.br_abs_lt(f64::INFINITY)) {
+                        states[k] = Some(walk.bolus(states[k].take(), slot, a, pk));
+                    }
+                }
+            }
+            let from = walk.branch(&states[k]);
+            let s = walk.flow(from, T::from_f64(t), pk, &[None; 4])?;
+            Some(walk.read(&s))
+        })
+        .collect();
+    let of: Vec<usize> = (0..at.len()).filter(|&j| at[j].is_some()).collect();
+    let read = walk.finish_with(&mut |i, x| x / reads[of[i]].2.v);
+    at.iter().map(|at| at.map_or(zero, |i| read[i])).collect()
 }
 
 /// Validate that every observed CMT has an entry in the model's `ScalingSpec::PerCmt` map, or
@@ -1650,13 +1631,20 @@ pub fn apply_log_transform(model: &CompiledModel, preds: &mut [f64]) {
     }
 }
 
-/// The LTBS log transform, generic over `T: PkNum`, shared by the `f64` predictor and the
-/// dual walks (#438 review #4 / #451): `p.max(LTBS_FLOOR).ln()` for `f64`. `guard_floor`
-/// floors `NaN` too (like `f64::max`); dual callers that must keep a `NaN` visible
-/// pre-check it.
+/// The LTBS log transform `ln(max(p, LTBS_FLOOR))`, generic over `T: PkNum`: the one copy the
+/// `f64` predictor and every sensitivity walk run (#438 review #4 / #451). At or below the
+/// floor the prediction is clamped to a constant, so its derivatives vanish (#460 review). A
+/// `NaN` stays `NaN`: `f64::max` would turn the prediction of a failed solve into the finite
+/// `ln(LTBS_FLOOR)`, which scores as a value (#449 review).
 #[inline]
 pub fn ltbs_log_g<T: crate::sens::num::PkNum>(p: T) -> T {
-    p.guard_floor(LTBS_FLOOR).ln()
+    if p.br_cmp_c(crate::sens::num::BranchCmp::Gt, LTBS_FLOOR) {
+        p.ln()
+    } else if p.br_is_nan() {
+        p
+    } else {
+        T::from_f64(LTBS_FLOOR.pln())
+    }
 }
 
 /// IOV predictions with per-dose occasion accounting (#104): per-event PK parameters carry
@@ -2848,9 +2836,6 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
     // A transit subject the closed form can't serve routes to its ODE twin (which ignores
     // the cached analytical `schedule`); every other model is unchanged (#486).
     let model = effective_model_for_eval(model, subject, theta, eta);
-    let has_tv = subject.has_tv_covariates();
-    let uses_time = model_uses_time_anywhere(model);
-
     let mut preds = if model.is_algebraic() {
         // Compartment-free model (#811): the readout is the prediction; these zeros are
         // overwritten by `apply_analytic_readout`.
@@ -2861,7 +2846,7 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
         // ODE path. Resets (EVID=3/4) need the state-propagating event-driven
         // walker too, even without time-varying covariates — the plain
         // `ode_predictions` loop has no reset event.
-        if has_tv || subject.has_state_events() || uses_time {
+        if !ode_single_pass(model, subject) {
             compute_event_pk_params_into(model, subject, theta, eta, scratch);
             crate::ode::predictions::event_driven_walk(
                 ode,
@@ -2982,3 +2967,6 @@ pub fn compute_predictions_with_tv_recycle_with_schedule(
 #[cfg(test)]
 #[path = "iov_scratch_tests.rs"]
 mod iov_scratch_tests;
+#[cfg(test)]
+#[path = "walk_reference_tests.rs"]
+mod walk_reference_tests;

@@ -89,6 +89,10 @@ objective — same analytic gradient, same covariance step, same code — into a
 Gauss–Hermite quadrature. Prefer `n_agq = 1` when you want a
 NONMEM-`LAPLACIAN`-comparable fit or a baseline to raise `n_agq` from.
 
+Laplace and quadrature at any `n_agq` assume a likelihood that is smooth in the random effects.
+A random effect on the lag time of a bolus, or in a condition, breaks that:
+see [A likelihood that jumps](foce.qmd#likelihood-not-smooth).
+
 It is the cheapest quadrature configuration — one node, no grid. It still costs more
 per iteration than FOCEI, which needs no second derivatives of the prediction: on
 warfarin it takes fewer objective evaluations than FOCEI (27 against 30) but about 1.5× its
@@ -402,8 +406,11 @@ the easy `pk1` fits read a predicted gain far below `1e-3` and stop as before.
 A leg whose line search fails without gaining, while the decrement still predicts more
 than `1e-3`, has not verified the stop, and the fit is **not reported as converged**, with
 a warning naming the predicted gain (#2585). That is the signature of an objective that is
-not smooth at the stop: some subjects' conditional modes switch between local minima as the
-parameters move, so the line search meets jumps its gradient cannot see. The failure, not
+not smooth at the stop, so the line search meets jumps its gradient cannot see. There are two
+causes. On a model that integrates an ODE, suspect the solver's error in the second derivatives
+first: refit with `ode_reltol` and `ode_abstol` 100 times smaller
+([why](../model-file/fit-options.qmd#ode-abstol-laplace)). Otherwise some subjects' conditional
+modes switch between local minima as the parameters move. The failure, not
 the decrement's size, is the test: near an optimum the decrement overstates what is left
 (0.41 predicted 0.003 OFV from `pk2_big`'s optimum, where the legs end on their tolerance).
 
@@ -442,6 +449,11 @@ tangent, by forward over reverse through the same recorder and kernel
 ([the R-matrix](foce.qmd#sensitivity-assembly)). Under the exact anchor the predictions
 carry `∂²f/∂η²` on an inner η-dual, so the fourth derivative `∂²H/∂x²` needs is exact too.
 That case is what used to keep `method = laplace` on the finite-difference stencil.
+
+One term has no second derivatives: the joint probability of M3-censored rows under a
+correlated residual ([residual correlation](../model-file/residual-correlation.qmd)). A
+subject with such rows enters with central differences of its exact gradient, the mode
+solved again at each point.
 
 Outside the analytic scope the covariance step uses finite differences of the objective.
 Under AGQ that is expensive: the stencil needs `~2·n_free²` **reconverged population

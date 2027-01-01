@@ -22,6 +22,7 @@ use crate::stats::likelihood::{chol_log_det, compute_r_tilde, is_usable_subject_
 use crate::types::*;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 
 /// The #1006 post-fit warning carried by a **pure** Gauss-Newton run that ends
@@ -789,6 +790,7 @@ pub fn run_foce_gn(
 
         // Pure GN — skip FOCEI polish, go directly to covariance step
         let out = crate::estimation::covariance::run_covariance_step(
+            gn_ofv_clean,
             &x,
             &gn_params,
             model,
@@ -957,6 +959,7 @@ pub fn run_foce_gn(
 
     // ---- Covariance step ----
     let out = crate::estimation::covariance::run_covariance_step(
+        final_ofv,
         &final_packed,
         &final_params,
         model,
@@ -1365,6 +1368,10 @@ fn subject_nll_pop_grad_analytical(
     } else {
         Vec::new()
     };
+    let r_point = use_pop_var.then_some(pop_preds.as_slice());
+    if crate::stats::likelihood::variance_preds_missing(model, subject, r_point) {
+        return None;
+    }
     let r_pred_point: &[f64] = if use_pop_var { &pop_preds } else { &f0 };
     // #484/#1029: the per-observation magnitude rides the sigma loadings, so the
     // Sheiner–Beal `R̃` is built from the same variance the FOCE marginal scores.
@@ -1816,7 +1823,7 @@ fn subject_nll_pop_grad_analytical_laplace(
     for j in 0..n_obs {
         let r = r_diag[j];
         let e = err[j];
-        data_ll += e * e / r + r.ln();
+        data_ll += e * e / r + r.pln();
     }
     let eta_prior = eta_hat.dot(&(&omega.inv * eta_hat));
     let log_det_omega = omega.log_det;
@@ -3375,6 +3382,46 @@ mod tests {
         );
     }
 
+    /// A subject with no prediction at `η = 0`, where FOCE holds the residual variance, has no
+    /// score at an `η̂` whose predictions are fine. Mutation: the check on `pop_preds` dropped,
+    /// which scores it with a variance of 1e-12.
+    #[test]
+    fn a_missing_population_prediction_has_no_foce_score() {
+        let mut model = make_model();
+        let template = model.default_params.clone();
+        let population = make_population();
+        let (x, bounds) = (pack_params(&template), compute_bounds(&template));
+        let options = FitOptions { interaction: false, ..FitOptions::default() };
+        let h = nalgebra::DMatrix::from_vec(3, 1, vec![2.0, 1.5, 0.8]);
+        let eta = DVector::from_vec(vec![0.1]);
+        let score = |m: &CompiledModel| {
+            subject_nll_pop_grad_analytical(
+                &x,
+                &template,
+                m,
+                &population,
+                0,
+                &eta,
+                &h,
+                &bounds,
+                &options,
+            )
+        };
+        assert!(score(&model).is_some());
+        model.pk_param_fn = Box::new(|theta: &[f64], eta: &[f64], _: &HashMap<String, f64>, _| {
+            let mut p = PkParams::default();
+            p.values[0] = if eta[0] == 0.0 { f64::NAN } else { theta[0] * eta[0].exp() };
+            p.values[1] = theta[1];
+            p
+        });
+        let at = |e: f64| {
+            let (s, th) = (&population.subjects[0], &template.theta);
+            crate::pk::compute_predictions_with_tv(&model, s, th, &[e])
+        };
+        assert!(at(0.1).iter().all(|f| f.is_finite()) && at(0.0).iter().all(|f| f.is_nan()));
+        assert!(score(&model).is_none());
+    }
+
     /// Verify that the analytical gradient is correct when H is non-zero —
     /// exercises the `h_cols_solved` path and the omega diagonal formula with
     /// non-trivial eta-to-obs mapping.
@@ -4491,7 +4538,7 @@ mod tests {
             &options,
         );
         assert!(
-            (nll - nll_ref).abs() < 1e-12,
+            (nll - nll_ref).abs() < 1e-14 * nll_ref.abs(), // measured 2.1e-16 relative
             "Laplace block-omega nll mismatch: {nll} vs {nll_ref}"
         );
 

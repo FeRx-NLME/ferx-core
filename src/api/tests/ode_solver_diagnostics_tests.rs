@@ -352,12 +352,12 @@ fn an_abort_names_the_budget_that_caused_it() {
     assert_eq!(entry.details.as_ref().unwrap()["stiff_aborted_segments"], serde_json::json!(4));
 }
 
-/// Review follow-up (#1080): a rejected escalation must not be reported as freeze-padding. The
+/// Review follow-up (#1080): a rejected escalation must not be reported as clamped steps. The
 /// guard re-solved the segment explicitly, so the trajectory the caller received was not the
 /// clamped one — and since a stall *is* the rejection trigger, every rejection would otherwise
 /// carry that false claim.
 #[test]
-fn a_rejected_escalations_clamps_do_not_claim_freeze_padding() {
+fn a_rejected_escalations_clamps_are_not_reported_as_the_results() {
     let stats = OdeSolverStats {
         min_step_clamped_steps: 12,
         discarded_clamped_steps: 12,
@@ -521,7 +521,7 @@ fn a_jet_rejection_says_the_derivatives_overflowed_not_that_the_method_failed() 
     assert!(!msg.contains("of those"), "{msg}");
     // Beside an ordinary rejection (here also a failed fallback) the solver-knob advice is
     // still true of those segments, so it stays — the other side of the #1347 gate.
-    assert!(msg.contains("consider a different ode_method"), "{msg}");
+    assert!(msg.contains("onsider a different ode_method"), "{msg}");
     // A clause literal wrapped without `\` continuations reaches the user as runs of
     // indentation. This is what caught it (#1207 review); every clause here is checked.
     assert!(!msg.contains("  "), "no run of blank space may reach a user: {msg}");
@@ -551,7 +551,7 @@ fn a_jet_rejection_alone_is_a_warning_not_an_info_note() {
     // The jet clause says a different ode_method will not help; the general solver-knob
     // advice must not follow it and say the opposite (#1347).
     assert!(msg.contains("will not help"), "{msg}");
-    assert!(!msg.contains("consider a different ode_method"), "{msg}");
+    assert!(!msg.contains("onsider a different ode_method"), "{msg}");
     assert!(!msg.contains("ode_reltol"), "{msg}");
 }
 
@@ -1190,8 +1190,8 @@ fn the_solver_knob_advice_is_attached_only_to_counters_it_applies_to() {
 // | diverged + a rejection the fallback repaired  | `…_dropped_only_when_every_…`, leg 3         |
 // | diverged + a finite budgeted abort            | `…_dropped_only_when_every_…`, leg 4         |
 // | diverged + a jet-only rejection               | `…_dropped_only_when_every_…`, leg 5         |
-// | finite freeze-pad only                        | `a_finite_freeze_pad_message_is_unchanged…`  |
-// | diverged at segment entry (no clamps)         | `a_divergence_at_segment_entry_…`            |
+// | finite stop only                              | `a_finite_stop_message_is_pinned_whole`      |
+// | entered non-finite, alone and after a stop    | `segments_entered_non_finite_…`              |
 // | auto discarded, fallback also diverged        | leg 1 (its stats are exactly that shape)     |
 // | pass label                                    | leg 1, over every phase                      |
 
@@ -1271,8 +1271,8 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
             .expect("a warning");
     assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
     assert!(msg.contains("1 returned segment(s) stopped"), "{msg}");
-    assert!(msg.contains("consider a different ode_method"), "{msg}");
-    assert!(msg.contains("freeze-padded with the last state"), "{msg}");
+    assert!(msg.contains("onsider a different ode_method"), "{msg}");
+    assert!(msg.contains("stability-limited"), "{msg}");
     assert!(
         msg.contains("The diverged segment(s) are not an ode_method or tolerance problem"),
         "{msg}"
@@ -1298,14 +1298,14 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
     .expect("a warning");
     assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
     assert!(msg.contains("rk45, which auto fell back to, integrated 1 of them,"), "{msg}");
-    assert!(msg.contains("consider a different ode_method"), "{msg}");
+    assert!(msg.contains("onsider a different ode_method"), "{msg}");
     // The other side of leg 1's diagnosis gate (#1577 review, row 2): with a repaired rejection
     // present, the diagnosis is true again and must still be said.
     assert!(msg.contains("the stiff method it picked could not integrate them"), "{msg}");
 
     // Leg 4 — a divergence beside a finite segment cut short by `ode_stiff_abort_after`, with
     // no ordinary unfinished remainder (`2 − 1 aborted − 1 diverged = 0`). The aborted segment
-    // is finite and freeze-padded, so the knob advice and the stability-limited reading are
+    // stopped on a finite state, so the knob advice and the stability-limited reading are
     // true of it and must survive (#1577 review, row 1 — the `aborted == 0` conjunct).
     let aborted = OdeSolverStats {
         min_step_clamped_steps: 5,
@@ -1320,7 +1320,7 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
     assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
     assert!(msg.contains("1 segment(s) were abandoned early"), "{msg}");
     assert!(!msg.contains("returned segment(s) stopped"), "{msg}");
-    assert!(msg.contains("consider a different ode_method"), "{msg}");
+    assert!(msg.contains("onsider a different ode_method"), "{msg}");
     assert!(msg.contains("stability-limited"), "{msg}");
 
     // Leg 5 — a divergence beside a jet-only rejection from a sensitivity solve. The jet
@@ -1338,34 +1338,106 @@ fn the_solver_advice_is_dropped_only_when_every_damaged_segment_diverged() {
             .expect("a warning");
     assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
     assert!(msg.contains("naming a different ode_method will not help"), "{msg}");
-    assert!(!msg.contains("consider a different ode_method"), "{msg}");
+    assert!(!msg.contains("onsider a different ode_method"), "{msg}");
 }
 
-/// A divergence that stopped a segment which *entered* non-finite takes no clamped steps worth
-/// reporting — nothing was integrated — so the message must not invent a clamp count, while the
-/// diverged clause stays. Mutation that reddens it: an unconditional clamp clause.
+/// Segments handed a non-finite state were never integrated. Alone they are the finding (a dose
+/// or an initial condition that is not finite), with no solver advice and no clamp count; after
+/// a segment that ran out of steps they are its consequence, and only that segment is named, as
+/// a stop and not as a divergence. Mutations: count them as diverged; subtract them from
+/// nothing; report them beside the stop.
 #[test]
-fn a_divergence_at_segment_entry_names_no_clamps() {
-    let stats =
-        OdeSolverStats { unfinished_segments: 1, diverged_segments: 1, ..Default::default() };
-    let (msg, _) =
-        ode_solver_diagnostics_warning(&stats, &FitOptions::default(), SolverStatsPhase::Predict)
-            .expect("a warning");
-    assert!(msg.contains("1 returned segment(s) had a state"), "{msg}");
+fn segments_entered_non_finite_are_named_only_when_nothing_stopped_before_them() {
+    let warn = |stats: OdeSolverStats| {
+        let (opts, phase) = (FitOptions::default(), SolverStatsPhase::Predict);
+        ode_solver_diagnostics_warning(&stats, &opts, phase).expect("a warning").0
+    };
+    let alone = OdeSolverStats {
+        unfinished_segments: 3,
+        entered_non_finite_segments: 3,
+        ..Default::default()
+    };
+    let msg = warn(alone);
+    assert!(msg.contains("3 segment(s) were handed a state that was already non-finite"), "{msg}");
     assert!(!msg.contains("clamped"), "{msg}");
+    assert!(!msg.contains("returned segment(s)"), "{msg}");
     for unwanted in ADVICE_A_DIVERGENCE_MUST_NOT_GET {
         assert!(!msg.contains(unwanted), "must not say {unwanted:?}: {msg}");
     }
+    let after = warn(OdeSolverStats { unfinished_segments: 4, ..alone });
+    assert!(after.contains("1 returned segment(s) stopped"), "{after}");
+    assert!(after.contains("a larger ode_max_steps"), "{after}");
+    assert!(!after.contains("non-finite"), "{after}");
 }
 
-/// With no divergence the message is today's, byte for byte — #1539 adds a clause and gates
-/// advice, and neither may leak into a finite freeze-pad. Pinned whole rather than by fragment,
-/// so a stray space from the split clamp clause fails it too.
+/// The fit's own line: nothing where every solve finished, both counts otherwise, the budget,
+/// and what a user can change. A divergence counts on neither side. The text classifies as the
+/// entry does.
+#[test]
+fn the_fits_unfinished_solves_line_gives_both_counts_and_the_remedy() {
+    use crate::api::postfit::unfinished_solves_warning;
+    let at = |unfinished, diverged| OdeSolverStats {
+        unfinished_segments: unfinished,
+        diverged_segments: diverged,
+        ..Default::default()
+    };
+    assert!(unfinished_solves_warning(0, &at(0, 0), 500, true).is_none());
+    assert!(unfinished_solves_warning(0, &at(2, 2), 500, true).is_none(), "divergences alone");
+    for (during, stats, n, says) in [
+        (7, at(0, 0), 0, "Every solve at the final estimates finished"),
+        (
+            7,
+            at(3, 1),
+            2,
+            "some predictions (PRED or IPRED) of the subjects they belong to may be NaN",
+        ),
+        (0, at(2, 0), 2, "without its individual predictions a subject has no usable objective"),
+    ] {
+        let (msg, entry) =
+            unfinished_solves_warning(during, &stats, 500, false).expect("a warning");
+        let head = format!(
+            "W_ODE_SOLVE_UNFINISHED: {during} ODE solve(s) during the fit and {n} at the final \
+             estimates"
+        );
+        assert!(msg.starts_with(&head), "{msg}");
+        let advice = [
+            "ode_max_steps (500)",
+            "Raise ode_max_steps",
+            "loosen ode_reltol",
+            "rodas5p",
+            "a state reaches 0",
+        ];
+        for want in [says].into_iter().chain(advice) {
+            assert!(msg.contains(want), "missing {want:?}: {msg}");
+        }
+        // The advice for FOCE's solve at η = 0 is one more sentence, there and nowhere else.
+        let (foce, _) = unfinished_solves_warning(during, &stats, 500, true).expect("a warning");
+        let more = " FOCE without interaction also needs the solve at eta = 0; where only that \
+                    one stops, method = focei avoids it.";
+        assert!(foce.contains(more) && !msg.contains("focei"), "{foce}");
+        assert_eq!(foce.replace(more, ""), msg);
+        for m in [&msg, &foce] {
+            assert!(!m.contains('\n') && !m.contains("  "), "one line: {m}");
+        }
+        let details = entry.details.as_ref().unwrap();
+        assert_eq!(details["unfinished_during_fit"], serde_json::json!(during));
+        assert_eq!(details["unfinished_at_estimates"], serde_json::json!(n));
+        let read_back = crate::types::classify_warning(&msg);
+        assert_eq!(
+            (read_back.severity, read_back.category),
+            (entry.severity, entry.category),
+            "{msg}"
+        );
+    }
+}
+
+/// With no divergence the message carries no divergence clause and no divergence advice. Pinned
+/// whole rather than by fragment, so a stray space from the split clamp clause fails it too.
 ///
 /// Mutations that redden it: attach the diverged advice unconditionally; drop the clamp
 /// clause's `reading` half when nothing diverged.
 #[test]
-fn a_finite_freeze_pad_message_is_unchanged_by_the_divergence_clause() {
+fn a_finite_stop_message_is_pinned_whole() {
     let stats =
         OdeSolverStats { min_step_clamped_steps: 5, unfinished_segments: 1, ..Default::default() };
     let (msg, entry) =
@@ -1376,15 +1448,13 @@ fn a_finite_freeze_pad_message_is_unchanged_by_the_divergence_clause() {
         "W_ODE_SOLVER_DIAGNOSTICS: the ODE solver did not integrate cleanly at the supplied \
          parameters (ode_method = auto): 5 step(s) clamped at the minimum step size — the \
          local-error test failed and the step was accepted anyway because dt could not shrink \
-         further, so those segments are stability-limited rather than accuracy-limited, and \
-         any output times left in a segment the solver could not finish are freeze-padded with \
-         the last state (finite, but not integrated); 1 returned segment(s) stopped before \
-         their requested end time and freeze-padded the remaining output times with the last \
-         state — they exhausted ode_max_steps, or could not form a step at the minimum step \
-         size; segments abandoned by ode_stiff_abort_after are counted in their own clause \
-         instead of this one. Counters are from this predict() pass over all subjects. For the \
-         segments that did integrate, consider a different ode_method, a looser ode_reltol / \
-         ode_abstol, or checking the parameter estimates that produce these dynamics."
+         further, so those segments are stability-limited rather than accuracy-limited; 1 \
+         returned segment(s) stopped before their requested end time, so every output time \
+         after that point is NaN — they exhausted ode_max_steps, or could not form a step at \
+         the minimum step size; segments abandoned by ode_stiff_abort_after are counted in \
+         their own clause instead of this one. Counters are from this predict() pass over all \
+         subjects. Consider a different ode_method, a larger ode_max_steps, a looser \
+         ode_reltol / ode_abstol, or checking the parameter estimates that produce these dynamics."
     );
     assert!(!msg.contains("non-finite"), "{msg}");
     assert_eq!(entry.details.as_ref().unwrap()["diverged_segments"], serde_json::json!(0));

@@ -3,7 +3,9 @@ pub(crate) use crate::estimation::inner_settings::{
 };
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
+use crate::estimation::clean_scan::{CleanScan, Scan};
 use crate::estimation::inner_metric::{
     stacked_prior_inverse, GaussNewton, Metric, Mode, StructuredMetric, MODE_SLACK,
 };
@@ -23,6 +25,7 @@ use crate::stats::likelihood::{
 
 #[cfg(test)]
 use crate::stats::likelihood::{individual_nll_into_with_schedule, individual_nll_iov};
+use crate::stats::residual_error::{RowVariance, RowVariances};
 use crate::stats::stacked_layout::{iov_route, kappa_group_count, kappa_range, stacked_width};
 use crate::types::*;
 use nalgebra::{DMatrix, DVector, DVectorView};
@@ -148,7 +151,7 @@ pub(crate) fn gradient_route_summary(
 ) -> String {
     let (mut analytic, mut fd) = (0usize, 0usize);
     // On the pool: an IOV subject's route probe records a real gradient (see
-    // `fd_fallback_warning_skipping`).
+    // `fd_fallback_warning`).
     let subjects = &population.subjects;
     let theta = &model.default_params.theta;
     let routes = crate::par::map(subjects.len(), |i| {
@@ -210,7 +213,10 @@ pub(crate) fn iov_inner_subject_route(
         model,
         subject,
         theta,
-        &model.default_params.sigma.values,
+        &crate::sens::ode_provider::adjoint::filter_sigma(
+            &model.default_params.sigma.values,
+            &model.default_params.residual_correlations,
+        ),
         &stacked,
     )
 }
@@ -262,10 +268,6 @@ pub(crate) fn iov_fd_reason(model: &CompiledModel, subject: &Subject) -> &'stati
     if !crate::sens::ode_provider::adjoint::recorder_in_scope(model) {
         return "model outside IOV analytic scope";
     }
-    // `iov_inner_rule`'s FREM clause: the IOV marginal refuses the subject's FREM rows.
-    if crate::stats::likelihood::iov_refuses_frem(model, subject) {
-        return "FREM rows (the IOV marginal refuses them)";
-    }
     // A nested-level subject never given its cells has no compact axes (#1082): every
     // recording declines it (`StackedLayout::sens_of` is `None`), on every model class.
     if crate::stats::nested_levels::unprepared(model, subject) {
@@ -287,21 +289,11 @@ pub(crate) fn iov_fd_reason(model: &CompiledModel, subject: &Subject) -> &'stati
 /// Uses the actual light provider at the prior mode (`η = 0`) so it catches the
 /// *per-point* fallbacks (modeled-duration, SS+reset, oral infusion) that the
 /// coarse model-level [`resolve_gradient_method`] does not.
-#[cfg(test)]
 pub(crate) fn fd_fallback_warning(
     model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Option<String> {
-    fd_fallback_warning_skipping(model, population, theta, false)
-}
-
-/// [`fd_fallback_warning`] for a fit whose every stage skips a refused IOV subject's EBE search
-/// (`refused_skipped`, [`InnerSolvePolicy::skip_refused`]): that subject runs no gradient, so it
-/// is not counted as finite-difference.
-pub(crate) fn fd_fallback_warning_skipping(
-    model: &CompiledModel, population: &Population, theta: &[f64], refused_skipped: bool,
-) -> Option<String> {
     if model.n_kappa != 0 {
-        return iov_fd_fallback_warning(model, population, theta, refused_skipped);
+        return iov_fd_fallback_warning(model, population, theta);
     }
     // No random effects: there is no inner EBE problem, so no inner gradient of either
     // kind to report. Probing `subject_eta_grad` anyway counts every subject of an
@@ -366,10 +358,7 @@ pub(crate) fn fd_fallback_warning_skipping(
             ));
         }
         if n_shape > 0 {
-            reasons.push(format!(
-                "{n_shape} have a shape no analytic recorder serves, e.g. an SDE or a \
-                 per-CMT `obs_scale`"
-            ));
+            reasons.push(format!("{n_shape} have a shape no analytic recorder serves"));
         }
         let reason_text = reasons.join("; ");
         Some(format!(
@@ -431,12 +420,15 @@ fn subject_inner_runs_fd(
         return false;
     }
     // A scope probe: an SDE recording reads σ, whose value does not change what records.
-    let sigma = &model.default_params.sigma.values;
-    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, sigma, eta).is_none()
+    let p = &model.default_params;
+    let sigma =
+        crate::sens::ode_provider::adjoint::filter_sigma(&p.sigma.values, &p.residual_correlations);
+    crate::sens::ode_provider::adjoint::exact_obs_grads(model, subject, theta, &sigma, eta)
+        .is_none()
 }
 
 fn iov_fd_fallback_warning(
-    model: &CompiledModel, population: &Population, theta: &[f64], refused_skipped: bool,
+    model: &CompiledModel, population: &Population, theta: &[f64],
 ) -> Option<String> {
     let n_total = population.subjects.len();
     let mut n_fd = 0usize;
@@ -445,10 +437,6 @@ fn iov_fd_fallback_warning(
     let subjects = &population.subjects;
     let fd_reasons = crate::par::map(subjects.len(), |i| {
         let subject = &subjects[i];
-        // A refused subject's search is skipped, so it runs no gradient of either kind.
-        if refused_skipped && crate::stats::likelihood::iov_refuses_frem(model, subject) {
-            return None;
-        }
         // A subject with no observations has a prior-only inner problem and no data gradient of
         // either kind (`subject_inner_runs_fd`'s rule); the route is `None` for its empty list.
         if subject.obs_times.is_empty() && subject.obs_records.is_empty() {
@@ -726,7 +714,11 @@ fn analytic_inner_seed_hessian(
         let hint = std::mem::take(obs_grad_recycle);
         let _ = (schedule, hint);
         // An SDE subject's EKF variance rows follow its predictions.
-        let sigma = model.is_sde().then_some(params.sigma.values.as_slice());
+        let filter = crate::sens::ode_provider::adjoint::filter_sigma(
+            &params.sigma.values,
+            &params.residual_correlations,
+        );
+        let sigma: Option<&[f64]> = model.is_sde().then_some(&filter);
         if let Some(rows) = crate::sens::ode_provider::adjoint::exact_obs_grads_in(
             model,
             subject,
@@ -740,6 +732,8 @@ fn analytic_inner_seed_hessian(
             let mut gradient = vec![0.0; model.n_eta];
             let m3 = matches!(model.bloq_in_force(), crate::types::BloqMethod::M3);
             let mut valid = sens.len() == n_obs && p_rows.len() == sigma.map_or(0, |_| n_obs);
+            let plain = mult.is_none() && !model.residual_is_dense();
+            let mut variances = RowVariances::new(&model.error_spec, &params.sigma.values, plain);
             for (j, obs) in sens.iter().enumerate() {
                 if !valid || obs.df_deta.len() != model.n_eta {
                     valid = false;
@@ -750,7 +744,7 @@ fn analytic_inner_seed_hessian(
                 // Same rule as the ordinary gradient: a CENS flag is a censored kernel
                 // only under `bloq_method = m3`; otherwise the row scores Gaussian.
                 let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
-                let Some((coef, _, coef_p)) = residual_inner_obs(
+                let Some((coef, _, coef_p, _)) = residual_inner_obs(
                     model,
                     err_keys[j],
                     subject.observations[j],
@@ -762,6 +756,7 @@ fn analytic_inner_seed_hessian(
                     cens,
                     frozen_var_preds.map(|f0| f0[j]),
                     p_row.map_or(0.0, |p| p.f),
+                    variances.at(err_keys[j]),
                 ) else {
                     valid = false;
                     break;
@@ -857,7 +852,16 @@ pub(crate) fn analytic_terminal_work(
     // `∂f/∂η` and the exact Hessian from one tape-free recording each.
     use crate::sens::ode_provider::adjoint::{exact_eta_jacobian, exact_inner_hessian};
     let (mut jac, h) = (
-        exact_eta_jacobian(model, subject, &params.theta, &params.sigma.values, eta)?,
+        exact_eta_jacobian(
+            model,
+            subject,
+            &params.theta,
+            &crate::sens::ode_provider::adjoint::filter_sigma(
+                &params.sigma.values,
+                &params.residual_correlations,
+            ),
+            eta,
+        )?,
         exact_inner_hessian(model, subject, params, eta)?,
     );
     if jac.nrows() != subject.obs_times.len() {
@@ -985,20 +989,6 @@ impl EbeVariance {
     }
 }
 
-/// Whether a stage running `options` scores an IOV subject with FREM rows as the constant
-/// `IOV_FREM_REFUSAL_NLL` (the FOCE-family marginal, quadrature excluded: its integrand scores
-/// the subject itself), so that subject's EBE search changes nothing ([`InnerSolvePolicy::skip_refused`]).
-pub(crate) fn skips_refused_subjects(options: &crate::types::FitOptions) -> bool {
-    use crate::types::EstimationMethod;
-    matches!(
-        options.method,
-        EstimationMethod::Foce
-            | EstimationMethod::FoceI
-            | EstimationMethod::FoceGn
-            | EstimationMethod::FoceGnHybrid
-    ) && options.agq_nodes().is_none()
-}
-
 /// Per-call inner-solve policy: the BFGS seed and whether to retain the terminal exact
 /// Hessian (see `find_ebe_impl`). `Default` is the historical solve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1060,15 +1050,6 @@ pub(crate) struct InnerSolvePolicy {
     /// tolerance, left it 1.7e-6 above NONMEM and unconverged after four verification legs
     /// (+8.6e-8 converged unseeded). `false`, the `Default`, seeds as `seed` says.
     pub(crate) unseeded_iov_warm: bool,
-    /// Do not search an IOV subject the marginal refuses (FREM rows under κ,
-    /// [`crate::stats::likelihood::iov_refuses_frem`]): the stage's objective is the constant
-    /// `IOV_FREM_REFUSAL_NLL` whatever its EBE is, so the search is wasted work — and its
-    /// inner objective scores the FREM rows differently from the marginal, so it was the one
-    /// finite-difference route left under κ. The subject reports η̂ = κ̂ = 0 and no
-    /// finite-difference gradient. Set by [`Self::for_stage`] for the FOCE family without
-    /// quadrature, whose objective is that constant; quadrature, IMP and the rest keep the
-    /// solve. `false`, the `Default`, solves.
-    pub(crate) skip_refused: bool,
     /// Restart from a small kick of each informative coordinate of the returned EBE and keep a
     /// lower mode ([`kink::kick_restarts`], #3159), where a second mode a barrier away is
     /// otherwise reported as the subject's EBE. `[fit_options] inner_kick`, in every stage
@@ -1100,7 +1081,6 @@ impl InnerSolvePolicy {
             init_is_warm: false,
             keep_certified_start: false,
             unseeded_iov_warm: false,
-            skip_refused: skips_refused_subjects(options),
             kick: options.inner_kick,
             settling: false,
         }
@@ -1219,7 +1199,7 @@ fn cold_eta_seed(
 /// gradient norms up to 2.4e7, which left `InnerLoopStats::n_unconverged`,
 /// `max_unconverged_frac` and AGQ's per-subject acceptance structurally blind to them.
 ///
-/// [`Self::certify`] accepts the returned point by the first of three tests that holds:
+/// [`Self::certify`] accepts the returned point by the first of four tests that holds:
 ///
 /// 1. **Gradient norm** — `grad_norm_metric(∇l(η̂), stop_precond) < tol`, with the same gradient
 ///    closure and metric the BFGS stop used (so FREM's preconditioned stop, #406, stays
@@ -1256,10 +1236,16 @@ fn cold_eta_seed(
 ///    at most `INNER_FTOL_REL·(1 + |f|)` while the gradient norm at least halves, #2270), so the
 ///    flag always belongs to the returned point (the #1337 rule).
 ///
+/// 4. **Minimum on a kink** — on an exact objective that can have one (`may_kink`): the slope
+///    jumps at the point, the gradients on its sides cancel and nothing lower is found beside it
+///    ([`kink::kink_minimum`], #3774). Tests 1 to 3 often cannot pass there (test 2 can, from
+///    the flatter side, at a loose `tol`), and the guard then rejected starting estimates at
+///    which every subject was at its mode.
+///
 /// A point that passes none of them is reported **unconverged**. It is not necessarily the
 /// point handed in: test 2 may have moved it by the Newton steps it accepted before failing
-/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); only a failed
-/// polish leaves it as test 2 left it (#2589).
+/// (`x⁴` from `x = 1` with `max_iter = 1` comes back uncertified at `x = 2/3`); a failed polish
+/// or test 4 leaves it as test 2 left it (#2589).
 pub(crate) struct FallbackCertifier<'a> {
     /// The inner search's own gradient closure — the one BFGS used, so the two agree.
     pub(crate) grad: &'a dyn Fn(&[f64]) -> Vec<f64>,
@@ -1269,6 +1255,8 @@ pub(crate) struct FallbackCertifier<'a> {
     pub(crate) stop_precond: Option<&'a [f64]>,
     /// Per-iterate objective-stall predicate (see `inner_stall_enabled_at`).
     pub(crate) stall_at: &'a dyn Fn(&[f64]) -> bool,
+    /// Whether the objective can have a kink ([`kink::may_kink`]): test 4 runs.
+    pub(crate) may_kink: bool,
     pub(crate) n: usize,
     pub(crate) max_iter: usize,
     pub(crate) tol: f64,
@@ -1290,6 +1278,19 @@ impl FallbackCertifier<'_> {
     /// certified.
     pub(crate) fn certify(&self, obj: &dyn Fn(&[f64]) -> f64, x: &mut Vec<f64>) -> bool {
         self.certify_within(obj, x, &|_| true)
+    }
+
+    /// Certifies the point a multi-start or kick put in place of `from`, the point this solve had
+    /// certified or refused: a descent's own exit cannot pass on a kink (#3774). Returns whether
+    /// it ran, since it may have moved `x`. Only where test 4 runs; elsewhere the exit stands.
+    fn certify_adopted(
+        &self, obj: &dyn Fn(&[f64]) -> f64, from: &[f64], x: &mut Vec<f64>, exit: &mut InnerExit,
+    ) -> bool {
+        let run = self.may_kink && !exit.converged() && x != from && !(self.stall_at)(x);
+        if run {
+            *exit = InnerExit::certified(self.certify(obj, x));
+        }
+        run
     }
 
     /// A Nelder–Mead recovery from `seed`, certified: NM runs on its own stopping rule, then
@@ -1412,7 +1413,11 @@ impl FallbackCertifier<'_> {
             )
         };
         if !ok || !polished.iter().all(|v| v.is_finite()) || !admissible(&polished) {
-            return false;
+            if !self.may_kink || (self.stall_at)(x) {
+                return false;
+            }
+            let at_kink = kink::kink_minimum(obj, self.grad, x).filter(|p| admissible(p));
+            return at_kink.map(|p| *x = p).is_some();
         }
         // No objective comparison against the handed-in point: both drivers take only steps
         // that pass the Armijo test along a descent direction (`backtracking_line_search`), or
@@ -1821,6 +1826,67 @@ struct EvalRoute {
     /// The fused gradient pass's value is bit-equal to the native objective there: closed form
     /// and one the plan scores bit-equal (`plan_value_bit_equal`).
     fused_native: bool,
+    /// The objective steps an ODE by a method that may stay explicit ([`steps_explicitly`]): the
+    /// pass's value is the native one's bits where its run did ([`explicit_run`]).
+    explicit: bool,
+}
+
+impl EvalRoute {
+    fn of(eff: &CompiledModel, subject: &Subject) -> Self {
+        let ode = eff.ode_spec.is_some();
+        EvalRoute {
+            ode,
+            fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff, subject),
+            explicit: ode && steps_explicitly(eff) && fixed_timeline(eff, subject),
+        }
+    }
+
+    /// `pass`, a gradient pass here that leaves its value in `value`, and whether that value is
+    /// the native objective's, bit for bit.
+    fn value_is_native<R>(self, pass: impl FnOnce() -> R) -> (R, bool) {
+        if !self.explicit {
+            return (pass(), self.fused_native);
+        }
+        let (r, stats) = crate::ode::solver::with_solver_stats(pass);
+        (r, explicit_run(&stats))
+    }
+}
+
+/// Whether `model`'s `[odes]` objective is stepped by an explicit method, or by `auto`, which
+/// stays explicit until its probe says otherwise. The compiled steps are then the native ones
+/// operation for operation; a Rosenbrock stage's exact Jacobian takes another tangent rule for a
+/// division and `ln` (~1e-15), and the matrix exponential's onset arithmetic is its own.
+fn steps_explicitly(model: &CompiledModel) -> bool {
+    use crate::ode::OdeMethod::{Auto, Rk45, Vern7};
+    !model.is_sde()
+        && model
+            .ode_spec
+            .as_ref()
+            .is_some_and(|o| matches!(o.effective_solver_opts().method, Auto | Rk45 | Vern7))
+}
+
+/// Whether `subject`'s events lie at times no parameter moves, and none starts from a steady state.
+/// Only then do the plan's steps start and end on the native ones' very times: a lag moves the
+/// value by up to 9e-13 of itself, and a steady state is found to its own tolerance (5e-5).
+fn fixed_timeline(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.has_dose_lag()
+        && !(model.has_bioavailability() && subject.has_rate_defined_infusion())
+        && !subject.doses.iter().any(|d| d.ss || d.rate_mode != RateMode::Fixed)
+}
+
+/// Whether what `stats` counted is integrations by explicit steps alone, none of which the
+/// objective's own walk would have to report ([`clean_run`]).
+fn explicit_run(stats: &crate::ode::OdeSolverStats) -> bool {
+    stats.attempted_steps > 0 && stats.auto_stiff_segments == 0 && clean_run(stats)
+}
+
+/// Whether nothing was counted that a later reader of the counters must meet again: an
+/// unfinished segment, a clamped step (the finite-difference gradient, [`ebe_gradient_fd`]) or an
+/// abandoned timeline (the fit's report).
+fn clean_run(stats: &crate::ode::OdeSolverStats) -> bool {
+    stats.kept_unfinished_segments() == 0
+        && stats.kept_clamped_steps() == 0
+        && stats.abandoned_non_finite_timeline == 0
 }
 
 #[cfg(test)]
@@ -1841,8 +1907,7 @@ impl EvalRoute {
         #[cfg(test)]
         EVAL_ROUTE_LOG.with(|l| l.borrow_mut().push(eta.iter().map(|v| v.to_bits()).collect()));
         let eff = crate::pk::effective_model_for_eval(model, subject, theta, eta);
-        let ode = eff.ode_spec.is_some();
-        EvalRoute { ode, fused_native: !ode && crate::stats::likelihood::plan_value_bit_equal(eff) }
+        EvalRoute::of(eff, subject)
     }
 }
 
@@ -1863,23 +1928,16 @@ impl EvalRoute {
 fn inner_stall_enabled_at_iov(
     model: &CompiledModel, subject: &Subject, theta: &[f64], stacked_eta: &[f64],
 ) -> bool {
-    iov_eval_route(model, subject, theta, stacked_eta).0
+    iov_eval_route(model, subject, theta, stacked_eta).ode
 }
 
-/// `(ode, fused_native)` at one IOV iterate ([`iov_eval_route`]).
-type IovRoute = (bool, bool);
-
-/// The IOV inner solve's route at one stacked iterate `[η_bsv, κ_g0.., κ_g1..]` (η in true
-/// space): `(ode, fused_native)`. `ode` is [`inner_stall_enabled_at_iov`]'s predicate; `fused_native`
-/// whether the fused gradient pass's value is bit-equal to the native objective there — the
-/// model actually evaluated is closed form and one the plan scores bit-equal
-/// ([`crate::stats::likelihood::plan_value_bit_equal`]), as [`EvalRoute`] without IOV.
+/// The IOV inner solve's [`EvalRoute`] at one stacked iterate `[η_bsv, κ_g0.., κ_g1..]` (η in
+/// true space).
 fn iov_eval_route(
     model: &CompiledModel, subject: &Subject, theta: &[f64], stacked_eta: &[f64],
-) -> IovRoute {
+) -> EvalRoute {
     let eff = crate::pk::effective_model_for_eval_iov(model, subject, theta, stacked_eta);
-    let ode = eff.ode_spec.is_some();
-    (ode, !ode && crate::stats::likelihood::plan_value_bit_equal(eff))
+    EvalRoute::of(eff, subject)
 }
 
 /// Find Empirical Bayes Estimates (EBEs) for a single subject via BFGS.
@@ -2198,7 +2256,6 @@ pub(crate) fn find_ebe_for_stage_with_prev(
             ebe_variance: EbeVariance::for_options(stage, model),
             screen: stage.inner_screen,
             twin_seed: stage.inner_twin_seed,
-            skip_refused: skips_refused_subjects(stage),
             kick: stage.inner_kick,
             ..InnerSolvePolicy::default()
         }
@@ -2288,9 +2345,9 @@ pub(crate) fn find_ebe_cached_from(
 thread_local! {
     /// Plan values `find_ebe_solve` has put in an objective memo.
     pub(crate) static MEMO_PLAN_PUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The subset of [`MEMO_PLAN_PUTS`] whose evaluated model was an ODE twin — plan
-    /// values the memo must never hold next to native ones. Always 0 by construction.
-    pub(crate) static MEMO_PLAN_PUTS_NON_NATIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Those of [`MEMO_PLAN_PUTS`] where the evaluated model was an ODE: the point and the value,
+    /// which must be the native objective's bits.
+    pub(crate) static MEMO_ODE_PUTS: RefCell<Vec<(Vec<f64>, f64)>> = const { RefCell::new(Vec::new()) };
     pub(crate) static EBE_SOLVES_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -2678,10 +2735,6 @@ fn find_ebe_routed(
     // dose-only occasion counts, #3233),
     // optimize over the flat vector [bsv_eta (n_eta), kappa_1 (n_kappa), ..., kappa_K (n_kappa)].
     if iov_route(model, subject) {
-        let refused = crate::stats::likelihood::iov_refuses_frem(model, subject);
-        if policy.skip_refused && refused {
-            return refused_iov_ebe(model, subject);
-        }
         let ebe = find_ebe_iov_seeded(
             model,
             subject,
@@ -2693,8 +2746,7 @@ fn find_ebe_routed(
             restarts,
             policy.ebe_variance,
             policy.init_is_mode,
-            // A refused subject's zeros are `refused_iov_ebe`'s placeholder, not a solve.
-            policy.init_is_warm && !refused,
+            policy.init_is_warm,
             if policy.unseeded_iov_warm { InnerHessianSeed::None } else { policy.seed },
             policy.kick,
             policy.settling,
@@ -2712,10 +2764,10 @@ fn find_ebe_routed(
 
     // The two cold solves screen the same Sobol starts on the same objective, and a screen
     // descent reads neither solve's incumbent: the first one's descents are handed to the
-    // second through this cell, local to the call, so nothing outlives it (an unwind
-    // included) or reaches another subject.
-    let screen_share: RefCell<Option<Vec<ScreenDescent>>> = RefCell::new(None);
-    let solve = |cold_seed: bool, share: Option<&RefCell<Option<Vec<ScreenDescent>>>>| {
+    // second, with the values both have walked, through this, local to the call, so nothing
+    // outlives it (an unwind included) or reaches another subject.
+    let cold_share = ColdShare::default();
+    let solve = |cold_seed: bool, share: Option<&ColdShare>| {
         find_ebe_solve(
             model,
             subject,
@@ -2754,7 +2806,7 @@ fn find_ebe_routed(
     // policy says it came from a solve.
     let genuinely_warm = policy.is_warm(eta_init);
     let both = !(genuinely_warm || policy.seed == InnerHessianSeed::None);
-    let share = both.then_some(&screen_share);
+    let share = both.then_some(&cold_share);
     let normal = solve(false, share).expect("an unforced solve always returns a result");
     if !both {
         return normal;
@@ -2838,6 +2890,49 @@ fn same_bits(k: &[u64], e: &[f64]) -> bool {
     k.len() == e.len() && k.iter().zip(e).all(|(&b, &x)| b == x.to_bits())
 }
 
+/// The value of every walk a search integrated, by the exact bits of its point: the objective is a
+/// pure function of the point there, so a point met again (a screened start, a probe) is not
+/// integrated again. A walk that kept an unfinished segment or a clamped step is not held: the
+/// finite-difference gradient reads those counters ([`ebe_gradient_fd`]) and must meet them again.
+/// Nor is one that abandoned a timeline: the fit reports how many did.
+/// It goes with the solve, and a full one takes no more.
+#[derive(Default)]
+struct Walked(RefCell<std::collections::HashMap<Vec<u64>, f64>>);
+
+impl Walked {
+    /// A memory bound only: 0.3 MB at 30 random effects.
+    const MAX: usize = 1024;
+
+    /// The value held for `e`, or `walk`'s. A model whose value drives no solver
+    /// ([`crate::stats::likelihood::plan_value_bit_equal`]) is evaluated again for less than
+    /// holding its values costs.
+    fn or_walk(
+        &self, model: &CompiledModel, subject: &Subject, e: &[f64], walk: impl FnOnce() -> f64,
+    ) -> f64 {
+        if crate::stats::likelihood::plan_value_bit_equal(model, subject) {
+            return walk();
+        }
+        let key: Vec<u64> = e.iter().map(|x| x.to_bits()).collect();
+        if let Some(&v) = self.0.borrow().get(&key) {
+            return v;
+        }
+        let (v, stats) = crate::ode::solver::with_solver_stats(walk);
+        let mut held = self.0.borrow_mut();
+        if clean_run(&stats) && held.len() < Self::MAX {
+            held.insert(key, v);
+        }
+        v
+    }
+}
+
+/// What the two cold solves of [`find_ebe_routed`] share.
+#[derive(Default)]
+struct ColdShare {
+    /// The first one's screen descents.
+    screen: RefCell<Option<Vec<ScreenDescent>>>,
+    walked: Walked,
+}
+
 /// One inner solve. `cold_seed = false` is the normal solve: the policy's Hessian seed is
 /// used only on a genuinely warm start. `cold_seed = true` forces the seed onto a cold start,
 /// and returns `None` without solving when the seed declines (a policy without one, not the
@@ -2856,9 +2951,9 @@ fn find_ebe_solve(
     schedule: Option<&pk::event_driven::EventSchedule>,
     policy: InnerSolvePolicy,
     cold_seed: bool,
-    // `find_ebe_impl`'s two cold solves share one screen: the first fills the cell with its
-    // descents, the second takes them. `None`: screen for this solve alone.
-    screen_share: Option<&RefCell<Option<Vec<ScreenDescent>>>>,
+    // `find_ebe_impl`'s two cold solves share one screen, the first filling the cell with its
+    // descents and the second taking them, and their walks. `None`: for this solve alone.
+    share: Option<&ColdShare>,
     // Where a predicted `eta_init` came from ([`find_ebe_cached_from`]).
     predicted_from: Option<PredictedFrom<'_>>,
 ) -> Option<EbeResult> {
@@ -2969,6 +3064,9 @@ fn find_ebe_solve(
         EbeVariance::Conditional => None,
     };
     let frozen = frozen_var_preds.as_deref();
+    if crate::stats::likelihood::variance_preds_missing(model, subject, frozen) {
+        return Some(undefined_ebe(model, subject, &eta, Vec::new()));
+    }
 
     // Objective evaluated directly at eta_true (the optimiser variable).
     //
@@ -3028,6 +3126,8 @@ fn find_ebe_solve(
     // repeat is worth skipping; a closed form re-walks for less than the lookup costs.
     let best_walk: RefCell<KeptWalks> = RefCell::new(KeptWalks::default());
     let track_walks = model.ode_spec.is_some();
+    let own = Walked::default();
+    let walked = share.map_or(&own, |s| &s.walked);
     let obj = |e: &[f64]| -> f64 {
         if let Some(v) = memo_get(e) {
             return v;
@@ -3038,24 +3138,16 @@ fn find_ebe_solve(
             return v;
         }
         let held = best_walk.borrow().held(e);
-        let v = if let Some(v) = held {
-            v
-        } else {
-            let v = obj_uncached(e);
-            best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
-            v
-        };
+        let v = held.unwrap_or_else(|| {
+            walked.or_walk(model, subject, e, || {
+                let v = obj_uncached(e);
+                best_walk.borrow_mut().offer(e, v, &pred_recycle.borrow());
+                v
+            })
+        });
         memo_put(e, v);
         v
     };
-    // A predicted start out of the model's domain starts at the mode it was predicted from
-    // ([`find_ebe_cached_from`]); memoised, so the search's first evaluation reuses it. Out of
-    // the domain is what the objective reports there: not finite, or on the
-    // `SUBJECT_SENTINEL_NLL` rail it maps an undefined point to.
-    if let Some(fallback) = fallback_start.filter(|f| f.len() == eta.len()) {
-        start_at_fallback_if_unusable(obj(&eta), &mut eta, fallback);
-    }
-
     // No random effects: the mode is the empty vector and `H` has no columns, so there is
     // nothing to search, seed or certify — only the objective at it. Without this the solve
     // still ran its seed, gradient and `H` passes per subject per evaluation, each on an
@@ -3112,7 +3204,6 @@ fn find_ebe_solve(
         r
     };
     let stall_at = |e: &[f64]| route_at(e).ode;
-    let enable_stall = stall_at(&eta);
     // Whether the gradient pass's fused value at `e` is bit-equal to the native objective there:
     // the model *actually evaluated* at `e` is closed form (not a transit/IG twin the search has
     // crossed into) and one the plan scores bit-equal (`plan_value_bit_equal`). The memo must
@@ -3136,6 +3227,9 @@ fn find_ebe_solve(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         INNER_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1, c.get().2 + 1)));
+        if !has_value(&obj, e) {
+            return no_gradient(n_eta);
+        }
         ebe_gradient_fd(&obj, e, None, n_eta, integrating_step.filter(|_| stall_at(e)))
     };
     // The gradient a fused pass ([`PrimeFn`]) took at the exact bits of its point.
@@ -3174,43 +3268,44 @@ fn find_ebe_solve(
             k.clear();
         }
         let mut extras = extras.borrow_mut();
-        match analytic_eta_nll_value_gradient_with_schedule(
-            model,
-            subject,
-            &params.theta,
-            e,
-            &params.omega,
-            &params.sigma.values,
-            // Live ρ (#847) — the same value `obj` above scores, so the BFGS
-            // gradient and objective can never disagree about the residual R.
-            model.residual_cov_at(params),
-            schedule,
-            mult.as_deref(),
-            err_keys.as_ref(),
-            &mut obs_grad_recycle.borrow_mut(),
-            &mut grad_eta_work.borrow_mut(),
-            &mut grad_prior_work.borrow_mut(),
-            frozen,
-            Some(&mut *extras),
-        ) {
+        let pass = || {
+            analytic_eta_nll_value_gradient_with_schedule(
+                model,
+                subject,
+                &params.theta,
+                e,
+                &params.omega,
+                &params.sigma.values,
+                // Live ρ (#847) — the same value `obj` above scores, so the BFGS
+                // gradient and objective can never disagree about the residual R.
+                model.residual_cov_at(params),
+                schedule,
+                mult.as_deref(),
+                err_keys.as_ref(),
+                &mut obs_grad_recycle.borrow_mut(),
+                &mut grad_eta_work.borrow_mut(),
+                &mut grad_prior_work.borrow_mut(),
+                frozen,
+                Some(&mut *extras),
+            )
+        };
+        let (g, native) = route_at(e).value_is_native(pass);
+        match g {
             Some(g) => {
                 // The objective's value at `e`, from the pass that just took its gradient:
                 // the search's next `obj(e)` is a memo hit instead of a second walk.
                 //
-                // Not on an ODE objective (`enable_stall`): there the plan's compiled integration
-                // and the native one differ in the last bits (the Rosenbrock stages' exact `J`
-                // takes another tangent rule for a division and `ln`, ~1e-15 relative, 0.2% of
-                // an mm fit's gradient points), and the memo must hold one engine's values for
-                // the line search to compare. Aligning the rules instead costs mm +19%
-                // instructions and moves its iterates; skipping the put costs +0.3%.
-                // Decided at this evaluation's `e` (see `fused_value_native_at`), not once per
-                // solve: a transit/IG solve can cross into its ODE twin partway through.
-                if let Some(v) = extras.value.filter(|_| fused_value_native_at(e)) {
+                // Where the pass took an implicit step the two engines differ in the last bits
+                // ([`steps_explicitly`]), and the memo must hold one engine's values for the
+                // line search to compare: aligning the rules instead costs mm +19% instructions
+                // and moves its iterates. Decided at this evaluation, not once per solve: `auto`
+                // probes each segment, and a transit/IG solve can cross into its ODE twin.
+                if let Some(v) = extras.value.filter(|_| native) {
                     #[cfg(test)]
                     {
                         MEMO_PLAN_PUTS.with(|c| c.set(c.get() + 1));
                         if route_at(e).ode {
-                            MEMO_PLAN_PUTS_NON_NATIVE.with(|c| c.set(c.get() + 1));
+                            MEMO_ODE_PUTS.with(|c| c.borrow_mut().push((e.to_vec(), v)));
                         }
                     }
                     memo_put(e, v);
@@ -3265,7 +3360,6 @@ fn find_ebe_solve(
     // #2968 counted as accepted 84% of the time, so a per-subject acceptance-rate rule would not
     // rescue it.
     let fuse_eligible = use_analytic
-        && !enable_stall
         && !opted_out
         && !model.residual_cov_at(params).is_dense()
         && model.frem_config.is_none()
@@ -3290,7 +3384,6 @@ fn find_ebe_solve(
         // gradient stays parked for the `grad(e)` the driver takes anyway).
         memo_get(e)
     };
-    let prime: Option<&PrimeFn<'_>> = fuse_eligible.then_some(&prime_fn as &PrimeFn<'_>);
     let gauss_newton = GaussNewton {
         model,
         subject,
@@ -3327,6 +3420,38 @@ fn find_ebe_solve(
         !matches!(inner_optimizer_mode(), crate::types::InnerOptimizer::NelderMead)
             && !inner_use_lbfgs(n_eta, metric.is_some());
     let warm_start = policy.is_warm(eta_init);
+    let seeded =
+        seed_kind != InnerHessianSeed::None && dense_bfgs_route && (warm_start || cold_seed);
+    // The Hessian carried from the mode this warm start was predicted from, where it seeds.
+    let carried_seed = carried_seed.filter(|h| {
+        seed_kind == InnerHessianSeed::Exact
+            && warm_start
+            && !cold_seed
+            && h.nrows() == n_eta
+            && h.ncols() == n_eta
+    });
+    // Whether a seed's own pass takes the start's gradient below.
+    let fresh_seed = seeded && carried_seed.is_none();
+    // A predicted start out of the model's domain starts at the mode it was predicted from
+    // ([`find_ebe_cached_from`]); memoised, so the search's first evaluation reuses it. Out of
+    // the domain is what the objective reports there: not finite, or on the
+    // `SUBJECT_SENTINEL_NLL` rail it maps an undefined point to.
+    if let Some(fallback) = fallback_start.filter(|f| f.len() == eta.len()) {
+        // The search takes the gradient here whatever the value is, unless the start is given up:
+        // taken first, its pass answers for the value too. Whether it was differenced says
+        // nothing of a search from another start.
+        let taken = fd_taken.get();
+        if route_at(&eta).explicit && use_analytic && !fresh_seed {
+            let g = agrad(&eta);
+            *primed.borrow_mut() = Some((eta.iter().map(|v| v.to_bits()).collect(), g));
+        }
+        if start_at_fallback_if_unusable(obj(&eta), &mut eta, fallback) {
+            fd_taken.set(taken);
+        }
+    }
+    let enable_stall = stall_at(&eta);
+    let prime: Option<&PrimeFn<'_>> =
+        (fuse_eligible && !enable_stall).then_some(&prime_fn as &PrimeFn<'_>);
     // Every Nelder–Mead end point below is certified on stationarity with the gradient,
     // metric and stall predicate this BFGS used — never on NM's own simplex spread (#1527).
     let cert = FallbackCertifier {
@@ -3334,6 +3459,7 @@ fn find_ebe_solve(
         precond: precond.as_deref(),
         stop_precond,
         stall_at: &stall_at,
+        may_kink: kink::may_kink(model, subject, policy.kick),
         n: n_eta,
         max_iter,
         tol,
@@ -3342,10 +3468,7 @@ fn find_ebe_solve(
     // seed pass and no search (`InnerSolvePolicy::keep_certified_start`).
     let start_certified =
         policy.keep_certified_start && warm_start && cert.certifies_in_place(&obj, &eta);
-    let seed = (!start_certified
-        && seed_kind != InnerHessianSeed::None
-        && dense_bfgs_route
-        && (warm_start || cold_seed))
+    let seed = (!start_certified && seeded)
         .then(|| {
             // The incumbent's exact inner Hessian at the mode this warm start was predicted
             // from, carried from its gradient pass (#2549), stands in for a fresh one at the
@@ -3353,13 +3476,7 @@ fn find_ebe_solve(
             // step is still the Newton step the prediction approximates and the search ends
             // at the same mode, without a second-order recording per warm solve.
             // It honours the same declines as a fresh one (`inner_seed_declined`).
-            if let Some(h) = carried_seed.filter(|h| {
-                seed_kind == InnerHessianSeed::Exact
-                    && warm_start
-                    && !cold_seed
-                    && h.nrows() == n_eta
-                    && h.ncols() == n_eta
-            }) {
+            if let Some(h) = carried_seed {
                 return (!inner_seed_declined(model, subject)).then(|| (h.clone(), None));
             }
             let fresh = analytic_inner_seed_hessian(
@@ -3385,8 +3502,8 @@ fn find_ebe_solve(
     // the buffer are the `exact_obs_grads_in` recording at exactly this `eta`, the one
     // `ebe_h_matrix` would repeat. They are held for the terminal Jacobian like an analytic
     // gradient's, so a warm solve that returns its start records the subject once, not
-    // twice. Any other seed (the carried Hessian, the full one, a light pass that declined
-    // after writing) leaves rows that are not this point's, or none: the key is cleared.
+    // twice. Any other pass (the full one, a light one that declined after writing) leaves rows
+    // that are not this point's, or none: the key is cleared. The carried Hessian takes no pass.
     {
         let fused_rows = use_analytic && matches!(seed, Some((_, Some(_))));
         let mut held = rows_at.borrow_mut();
@@ -3394,7 +3511,7 @@ fn find_ebe_solve(
             let key = held.get_or_insert_with(Vec::new);
             key.clear();
             key.extend(eta.iter().map(|v| v.to_bits()));
-        } else if let Some(k) = held.as_mut() {
+        } else if let Some(k) = held.as_mut().filter(|_| fresh_seed) {
             k.clear();
         }
     }
@@ -3513,6 +3630,7 @@ fn find_ebe_solve(
 
     let mut ebe_exit = if bfgs_converged { result } else { InnerExit::certified(nm_converged) };
     let mut nll = obj(&eta);
+    let primary_end = eta.clone();
 
     // ── Guarded multi-start inner EBE (`[fit_options] inner_restarts`) ──────
     // A multimodal individual objective traps a single warm-started BFGS in
@@ -3533,7 +3651,8 @@ fn find_ebe_solve(
     // placeholder the outer loop's first evaluation passes): the outer loop warm-starts
     // the inner EBE from the previous iteration's mode, so once the basin is picked at
     // iteration 0 the warm start carries it forward — no re-scan every outer eval
-    // (~12× slower). So the scan runs on each cold solve only: the pre-flight
+    // (~12× slower). So the scan runs on cold solves only, and not again where it found
+    // nothing ([`CleanScan`]): the pre-flight
     // (`freeze_flat_thetas`), the first evaluation of each optimizer leg (a #1565 basin
     // restart is a new leg, from a fresh all-zero cache) and the final cold re-solve, each
     // under both Hessian metrics when the policy is seeded (`find_ebe_impl`). A fit's first
@@ -3560,7 +3679,16 @@ fn find_ebe_solve(
     // rather than the solves in which one ran (#2589).
     let mut screen_moved = false;
     let mut twin_moved = false;
-    if restarts > 0 && !policy.is_warm(eta_init) {
+    // A multi-start an earlier pass of the fit ran at this point, and that kept this mode, is
+    // not run again ([`CleanScan`]). A mode this search did not certify is always checked.
+    let certified = ebe_exit.is_mode();
+    let scan = (restarts > 0 && !policy.is_warm(eta_init)).then(|| {
+        let scan = Scan::new(model, params, &eta, restarts, &policy, max_iter, tol);
+        (CleanScan::of(model, subject), scan)
+    });
+    if let Some((clean, scan)) =
+        scan.filter(|(clean, scan)| !(certified && clean.answers(scan, &params.omega)))
+    {
         #[cfg(test)]
         {
             EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
@@ -3635,7 +3763,7 @@ fn find_ebe_solve(
         // `inner_screen = 0`, at the price of `N` objective evaluations and up to
         // `SCREEN_MAX_DESCENTS` descents per cold solve.
         if policy.screen > 0 {
-            let shared = screen_share.and_then(|c| c.borrow_mut().take());
+            let shared = share.and_then(|c| c.screen.borrow_mut().take());
             let descents: Vec<ScreenDescent> = match shared {
                 Some(d) => d,
                 None => {
@@ -3655,8 +3783,8 @@ fn find_ebe_solve(
                         metric,
                         &mut known,
                     );
-                    if let Some(c) = screen_share {
-                        *c.borrow_mut() = Some(d.clone());
+                    if let Some(c) = share {
+                        *c.screen.borrow_mut() = Some(d.clone());
                     }
                     d
                 }
@@ -3732,6 +3860,9 @@ fn find_ebe_solve(
             }
         }
         MULTISTART_PROFILE.record(twin_moved, screen_moved, axis_moved);
+        if !(twin_moved || screen_moved || axis_moved) {
+            clean.keep(scan);
+        }
     }
 
     // Kick restarts around the incumbent (#3159): a second mode a barrier away. Each probe is
@@ -3786,6 +3917,10 @@ fn find_ebe_solve(
             ebe_exit = ok;
             used_fallback = false;
         }
+    }
+
+    if cert.certify_adopted(&obj, &primary_end, &mut eta, &mut ebe_exit) {
+        nll = obj(&eta);
     }
 
     // ── Runaway-EBE guard (#958) ───────────────────────────────────────────
@@ -3950,7 +4085,10 @@ fn ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
-                &params.sigma.values,
+                &crate::sens::ode_provider::adjoint::filter_sigma(
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                ),
                 eta,
             )
             .filter(|rows| rows.len() == subject.obs_times.len())
@@ -3977,7 +4115,10 @@ fn ebe_h_matrix(
                     model,
                     subject,
                     &params.theta,
-                    &params.sigma.values,
+                    &crate::sens::ode_provider::adjoint::filter_sigma(
+                        &params.sigma.values,
+                        &params.residual_correlations,
+                    ),
                     eta,
                 )
             })
@@ -4196,6 +4337,18 @@ fn find_ebe_iov_seeded(
     // ODE+IOV cache's, a nested subject's) restarts κ at 0, which the multi-start still scans.
     let joint = warm.is_some_and(|w| w.len() == n_flat);
     let warm_start = is_warm_start(eta_init, init_is_mode || (init_is_warm && joint));
+    // A cold start, the outer loop's all-zero placeholder included, has each FREM η at its
+    // covariate row's own value; see [`cold_eta_seed`]. All zeros without FREM.
+    let cold_seed = cold_eta_seed(model, subject, params, n_eta);
+    if !warm_start {
+        x.iter_mut().zip(&cold_seed).for_each(|(x, s)| *x += s);
+    }
+    // The cold point the recoveries below restart from: the prior mode under that seed, κ = 0.
+    let cold_point = || {
+        let mut cold = vec![0.0; n_flat];
+        cold.iter_mut().zip(mu.iter().zip(&cold_seed)).for_each(|(c, (m, s))| *c = m + s);
+        cold
+    };
     #[cfg(test)]
     with_recording(|r| {
         r.starts.push(IovStart {
@@ -4227,6 +4380,11 @@ fn find_ebe_iov_seeded(
         EbeVariance::Conditional => None,
     };
     let frozen = frozen_var_preds.as_deref();
+    if crate::stats::likelihood::variance_preds_missing(model, subject, frozen) {
+        let eta: Vec<f64> = x[..n_eta].iter().zip(&mu).map(|(p, m)| p - m).collect();
+        let kappas = to_kappas(&x).iter().map(|k| DVector::from_column_slice(k)).collect();
+        return undefined_ebe(model, subject, &eta, kappas);
+    }
     let schedule_cached = cacheable_schedule_iov_cached(model, subject);
     let schedule = schedule_cached.as_ref().as_ref();
 
@@ -4257,7 +4415,7 @@ fn find_ebe_iov_seeded(
     };
     // The objective memo of `find_ebe_solve` (#3088): the native values the search scored, and
     // the values the gradient pass scored with them where those are bit-equal to the native
-    // objective (`route_at(..).1` below), so the line search's `obj(x)` after a `grad(x)` is a
+    // objective (`EvalRoute::value_is_native`), so the line search's `obj(x)` after a `grad(x)` is a
     // lookup instead of a second walk of the subject.
     let memo: RefCell<Vec<(Vec<u64>, f64)>> = RefCell::new(Vec::with_capacity(OBJ_MEMO));
     let memo_get = |p: &[f64]| -> Option<f64> {
@@ -4272,16 +4430,17 @@ fn find_ebe_iov_seeded(
         key.extend(p.iter().map(|x| x.to_bits()));
         m.push((key, v));
     };
+    let walked = Walked::default();
     let obj = |p: &[f64]| -> f64 {
         if let Some(v) = memo_get(p) {
             return v;
         }
-        let v = obj_uncached(p);
+        let v = walked.or_walk(model, subject, p, || obj_uncached(p));
         memo_put(p, v);
         v
     };
 
-    // IOV models are not FREM, so no inner preconditioner (identity H0). Use the exact
+    // No inner preconditioner (identity H0). Use the exact
     // analytic stacked-η gradient when the ODE IOV provider serves this model (one
     // provider eval per inner step vs ~2·n_flat+1 predictions for FD, and exact → fewer
     // steps); per-step FD fallback if a given (θ, stacked-η) is out of provider scope.
@@ -4319,8 +4478,8 @@ fn find_ebe_iov_seeded(
     //
     // One decision per evaluated point ([`iov_eval_route`]), shared by the stall stop and the
     // fused-value checks, as `find_ebe_solve`'s `route_at`.
-    let route_cache: RefCell<Option<(Vec<u64>, IovRoute)>> = RefCell::new(None);
-    let route_at = |p: &[f64]| -> IovRoute {
+    let route_cache: RefCell<Option<(Vec<u64>, EvalRoute)>> = RefCell::new(None);
+    let route_at = |p: &[f64]| -> EvalRoute {
         let mut c = route_cache.borrow_mut();
         let same =
             |k: &[u64]| k.len() == p.len() && k.iter().zip(p).all(|(&b, &x)| b == x.to_bits());
@@ -4340,7 +4499,7 @@ fn find_ebe_iov_seeded(
         *c = Some((p.iter().map(|v| v.to_bits()).collect(), r));
         r
     };
-    let stall_at = |p: &[f64]| route_at(p).0;
+    let stall_at = |p: &[f64]| route_at(p).ode;
     // Custom / time-varying residual-magnitude (#484/#576): η-independent, so
     // computed once per subject here rather than inside `agrad` (see `find_ebe`).
     let mult = model.ruv_obs_mult(subject, &params.theta);
@@ -4389,6 +4548,9 @@ fn find_ebe_iov_seeded(
         fd_taken.set(fd_taken.get() + 1);
         #[cfg(test)]
         IOV_AGRAD_ROUTE.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        if !has_value(&obj, p) {
+            return no_gradient(n_flat);
+        }
         ebe_gradient_fd(&obj, p, Some(&mu), n_flat, integrating_step.filter(|_| stall_at(p)))
     };
     // The gradient a fused trial ([`PrimeFn`]) took at the exact bits of its point.
@@ -4437,26 +4599,30 @@ fn find_ebe_iov_seeded(
             stacked_true.extend(to_kappas(p).into_iter().flatten());
         }
         let mut extras = extras.borrow_mut();
-        match analytic_eta_nll_value_gradient_iov_frozen(
-            model,
-            subject,
-            layout,
-            &params.theta,
-            &stacked_true,
-            &params.omega,
-            omega_iov,
-            &params.sigma.values,
-            mult.as_deref(),
-            frozen,
-            &mut obs_grad_recycle.borrow_mut(),
-            model.residual_cov_at(params),
-            Some(&mut *extras),
-        ) {
+        let pass = || {
+            analytic_eta_nll_value_gradient_iov_frozen(
+                model,
+                subject,
+                layout,
+                &params.theta,
+                &stacked_true,
+                &params.omega,
+                omega_iov,
+                &params.sigma.values,
+                mult.as_deref(),
+                frozen,
+                &mut obs_grad_recycle.borrow_mut(),
+                model.residual_cov_at(params),
+                Some(&mut *extras),
+            )
+        };
+        let (g, native) = route_at(p).value_is_native(pass);
+        match g {
             Some(g) => {
                 // The objective's value at `p` from the pass that just took its gradient, where
-                // it is the native value bit for bit (`route_at`): the search's next `obj(p)` is
+                // it is the native value bit for bit: the search's next `obj(p)` is
                 // a memo hit instead of a second walk (#3088).
-                if let Some(v) = extras.value.filter(|_| route_at(p).1) {
+                if let Some(v) = extras.value.filter(|_| native) {
                     #[cfg(test)]
                     IOV_MEMO_FUSED_PUTS.with(|c| c.set(c.get() + 1));
                     memo_put(p, v);
@@ -4583,7 +4749,7 @@ fn find_ebe_iov_seeded(
         key.1 = g;
     };
     let prime_fn = |p: &[f64]| -> Option<f64> {
-        if !route_at(p).1 {
+        if !route_at(p).fused_native {
             return None;
         }
         park_gradient(p);
@@ -4674,8 +4840,7 @@ fn find_ebe_iov_seeded(
     // (the final inner loop, an `outer_maxiter = 0` re-evaluation) scored a handful of
     // subjects thousands of −2LL units too high, while the warm-started trajectory (whose
     // BFGS converges within `tol` from the previous mode) never saw it. The reported OFV
-    // sat 9 300 above the value the optimizer had minimised. IOV + FREM is unsupported
-    // (`foce_subject_nll_iov` returns a sentinel for it), so the FREM-only "take NM
+    // sat 9 300 above the value the optimizer had minimised. The FREM-only "take NM
     // unconditionally to re-center the proposal" arm of the non-IOV path has no twin here.
     // Nelder–Mead end points are certified on stationarity with this solve's own gradient and
     // stall predicate, never on NM's simplex spread (#1527). No `stop_precond`: the IOV BFGS
@@ -4685,6 +4850,7 @@ fn find_ebe_iov_seeded(
         precond: None,
         stop_precond: None,
         stall_at: &stall_at,
+        may_kink: kink::may_kink(model, subject, kick),
         n: n_flat,
         max_iter,
         tol,
@@ -4699,8 +4865,7 @@ fn find_ebe_iov_seeded(
     let bfgs_converged = primary.converged();
     let (nm_converged, mut used_fallback) = if !bfgs_converged {
         let partial = x.clone();
-        let mut cold = vec![0.0; n_flat];
-        cold[..n_eta].copy_from_slice(&mu);
+        let cold = cold_point();
         if skip_ode_iov_nm_fallback(model) {
             (false, false)
         } else {
@@ -4749,10 +4914,10 @@ fn find_ebe_iov_seeded(
     // on cold solves only; the probes are objective evaluations, `2` per seed. The Sobol
     // screen and the twin seed stay off this path.
     let mut iov_scan_moved = false;
+    let primary_end = x.clone();
     if restarts > 0 && !warm_start {
         #[cfg(test)]
         EBE_MULTISTARTS_STARTED.with(|n| n.set(n.get() + 1));
-        let descent = x.clone();
         let mut axis_moved = false;
         let mut nll = obj(&x);
         let mut known = Vec::new();
@@ -4834,7 +4999,16 @@ fn find_ebe_iov_seeded(
         // Only a move of the κ block is a κ mode the outer cache must hold (#3386): a scan
         // that found a deeper η mode alone leaves κ to a descent from 0, as before #3176.
         iov_scan_moved = axis_moved
-            && kappa_block_moved(&descent, &x, &mu, n_eta, n_kappa, k_occasions, nested, params);
+            && kappa_block_moved(
+                &primary_end,
+                &x,
+                &mu,
+                n_eta,
+                n_kappa,
+                k_occasions,
+                nested,
+                params,
+            );
     }
 
     // Kick restarts around the incumbent (#3159), on the flat `[ψ, κ_1, …, κ_K]`. Each probe is
@@ -4891,12 +5065,13 @@ fn find_ebe_iov_seeded(
         }
     }
 
+    cert.certify_adopted(&obj, &primary_end, &mut x, &mut ebe_exit);
+
     let runaway_limit = RUNAWAY_EBE_MAHA_PER_ETA * n_flat as f64;
     if !skip_ode_iov_nm_fallback(model)
         && iov_prior_maha(&x, &mu, n_eta, n_kappa, k_occasions, nested, params) > runaway_limit
     {
-        let mut seed = vec![0.0; n_flat];
-        seed[..n_eta].copy_from_slice(&mu);
+        let seed = cold_point();
         // Certified on stationarity, polish held inside the runaway limit (#1527).
         let (cold, cold_ok) = cert.nelder_mead_recover(&obj, seed, &|p| {
             iov_prior_maha(p, &mu, n_eta, n_kappa, k_occasions, nested, params) <= runaway_limit
@@ -4946,30 +5121,6 @@ fn find_ebe_iov_seeded(
     }
 }
 
-/// The EBE reported for a subject the IOV marginal refuses when its search is skipped
-/// ([`InnerSolvePolicy::skip_refused`]): the prior mode, η̂ = κ̂ = 0, with a zero `H` and the
-/// refusal objective. Nothing was searched, so no gradient of either kind ran.
-fn refused_iov_ebe(model: &CompiledModel, subject: &Subject) -> EbeResult {
-    let k_occasions = crate::stats::stacked_layout::group_count(subject);
-    EbeResult {
-        eta: DVector::zeros(model.n_eta),
-        h_matrix: DMatrix::zeros(subject.obs_times.len(), model.n_eta),
-        fd_h_redone: false,
-        terminal_hessian: None,
-        ipreds: None,
-        converged: true,
-        used_fallback: false,
-        nm_polished: false,
-        nll: crate::stats::likelihood::IOV_FREM_REFUSAL_NLL,
-        kappas: (0..k_occasions).map(|_| DVector::zeros(model.n_kappa)).collect(),
-        hard_reject: false,
-        screen_moved: false,
-        twin_moved: false,
-        kink_stall: false,
-        iov_scan_moved: false,
-    }
-}
-
 /// Is the IOV solve's η-gradient (and its H) analytic for this subject? The guards are
 /// explained where `find_ebe_iov` reads this.
 pub(crate) fn analytic_iov_inner_supported(
@@ -4986,10 +5137,6 @@ fn iov_inner_rule(model: &CompiledModel, subject: &Subject, has_omega_iov: bool)
     // a TTE + IOV model would then report an analytic label and run FD. A subject with no
     // Gaussian rows needs no recorder at all.
     (crate::sens::ode_provider::adjoint::recorder_in_scope(model) || subject.obs_times.is_empty())
-        // The IOV marginal refuses a subject's FREM rows (its inner objective scores them
-        // by the covariate variance over the *PK* prediction, which is not the kernel's
-        // `θ_i + η_e` row), so no exact inner gradient is the gradient of what is solved.
-        && !crate::stats::likelihood::iov_refuses_frem(model, subject)
         && has_omega_iov
         && !analytic_inner_common_bail(model)
         && non_gaussian_eta_grad_served(model, subject)
@@ -5015,7 +5162,10 @@ fn iov_ebe_h_matrix(
                 model,
                 subject,
                 &params.theta,
-                &params.sigma.values,
+                &crate::sens::ode_provider::adjoint::filter_sigma(
+                    &params.sigma.values,
+                    &params.residual_correlations,
+                ),
                 &stacked_hat,
             )
         })
@@ -5529,7 +5679,7 @@ pub(crate) fn ruv_data_dterm(eps: f64, v: f64) -> f64 {
 /// ([`analytic_eta_nll_gradient_with_schedule`]) and IOV
 /// ([`analytic_eta_nll_gradient_iov`]) inner gradients, so the residual-eta
 /// convention (scaling + the M3-censored vs Gaussian branch) lives in one place.
-/// Returns `(coef, ruv_term)`: every η gets `∂nll/∂η_k += coef·∂f/∂η_k`, and (when
+/// Returns `(coef, ruv_term, coef_p, v)`, `v` the row's variance: every η gets `∂nll/∂η_k += coef·∂f/∂η_k`, and (when
 /// `iiv_on_ruv` is active) the residual-eta axis gets `∂nll/∂η_ruv += ruv_term`. A
 /// quantified row uses the Gaussian coef + `1 − ε²/v`; an M3-censored row the single
 /// kernel eval's `h·m` (coef) + `h·z` (column). `None` on a non-positive variance.
@@ -5546,22 +5696,32 @@ pub(crate) fn ruv_data_dterm(eps: f64, v: f64) -> f64 {
 /// taken at `f₀` and is a constant of the search, so `dv_df = 0` and the coefficient
 /// reduces to the weighted residual `−ε/v` (or the censored `h·m` at `dv_df = 0`).
 /// Callers pass `ruv_active = false` with it — `R⁰` carries no `η_ruv` scale.
+///
+/// `row`: the endpoint's variance where it is all of the row's ([`row_variances`]).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn residual_inner_obs(
     model: &CompiledModel, cmt: usize, y: f64, f: f64, sigma: &[f64], mult: Option<&[f64]>,
     ruv_scale: f64, ruv_active: bool, cens: i8, f_frozen: Option<f64>, p: f64,
-) -> Option<(f64, f64, f64)> {
+    row: Option<RowVariance>,
+) -> Option<(f64, f64, f64, f64)> {
     let f_var = f_frozen.unwrap_or(f);
-    let mut v = match mult {
-        Some(m) => model.residual_variance_at_scaled(cmt, f_var, sigma, Some(m)),
-        None => model.residual_variance_at(cmt, f_var, sigma),
+    let (mut v, mut dv_df) = match (row, mult) {
+        (Some(r), _) => {
+            let (v, d, _) = r.rd2(f_var);
+            (v, d)
+        }
+        (None, Some(m)) => (
+            model.residual_variance_at_scaled(cmt, f_var, sigma, Some(m)),
+            model.error_spec.dvar_df_scaled(cmt, f, sigma, m),
+        ),
+        (None, None) => {
+            (model.residual_variance_at(cmt, f_var, sigma), model.error_spec.dvar_df(cmt, f, sigma))
+        }
     };
-    let mut dv_df = match (f_frozen, mult) {
-        (Some(_), _) => 0.0,
-        (None, Some(m)) => model.error_spec.dvar_df_scaled(cmt, f, sigma, m),
-        (None, None) => model.error_spec.dvar_df(cmt, f, sigma),
-    };
+    if f_frozen.is_some() {
+        dv_df = 0.0;
+    }
     if ruv_active {
         v *= ruv_scale;
         dv_df *= ruv_scale;
@@ -5591,7 +5751,7 @@ fn residual_inner_obs(
         let eps = y - f;
         (obs_gaussian_dterm_coef(y, f, v, dv_df), ruv_term, 0.5 * (1.0 / v - eps * eps / (v * v)))
     };
-    Some((coef, ruv_term, coef_p))
+    Some((coef, ruv_term, coef_p, v))
 }
 
 /// Censored data-term f-coefficient `∂(−logΦ)/∂f = h·m`. Production computes it
@@ -5739,11 +5899,26 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     if !non_gaussian_eta_grad_served(model, subject) {
         return None;
     }
+    // The recorder fills the caller's buffer in place (one per subject, reused across
+    // iterations), handed back below on every exit.
+    let _ = cached_schedule;
+    let recycle = obs_grad_recycle;
+    let mut solve = Solve::open(
+        model,
+        subject,
+        None,
+        theta,
+        sigma,
+        eta,
+        residual_cov.pairs,
+        extras.as_deref_mut(),
+        recycle,
+    )?;
     // CTMM (#759): exact, via `∂Q/∂(θ,η)` over `Dual2` chained through the Van Loan Fréchet
     // derivative of `expm`. The objective's `2×` on the data term and the outer `½` cancel,
     // so this enters at 1× — the same scale `ctmm_subject_eta_grad` returns.
     #[cfg(feature = "markov")]
-    let ctmm_grad: Option<Vec<f64>> = if model.has_ctmm() {
+    let ctmm_grad: Option<Vec<f64>> = if solve.events.is_none() && model.has_ctmm() {
         Some(crate::markov::endpoint::ctmm_subject_eta_grad(model, subject, theta, eta)?.1)
     } else {
         None
@@ -5751,7 +5926,7 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // Binary (#2024): exact, via `∂lp/∂(θ,η)` over `Dual2` times the closed-form Bernoulli
     // score `(p − y)`; the same 1× scale as the CTMM block.
     #[cfg(feature = "survival")]
-    let discrete_grad: Option<Vec<f64>> = if model.has_discrete() {
+    let discrete_grad: Option<Vec<f64>> = if solve.events.is_none() && model.has_discrete() {
         Some(crate::categorical::discrete_subject_eta_grad(model, subject, theta, eta)?.1)
     } else {
         None
@@ -5759,12 +5934,13 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // TTE: exact, the analytic hazard's parameters over a first-order η-dual through the
     // survival curves; the same 1× scale.
     #[cfg(feature = "survival")]
-    let tte_grad: Option<Vec<f64>> =
-        if subject.obs_records.iter().any(|r| matches!(r, crate::types::ObsRecord::Event { .. })) {
-            Some(crate::survival::tte_subject_eta_grad(model, subject, theta, eta)?.1)
-        } else {
-            None
-        };
+    let tte_grad: Option<Vec<f64>> = if solve.events.is_none()
+        && subject.obs_records.iter().any(|r| matches!(r, crate::types::ObsRecord::Event { .. }))
+    {
+        Some(crate::survival::tte_subject_eta_grad(model, subject, theta, eta)?.1)
+    } else {
+        None
+    };
     #[cfg(feature = "survival")]
     let fold_nongaussian = |grad: &mut [f64]| {
         if let Some(g) = &tte_grad {
@@ -5785,6 +5961,10 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         }
     };
 
+    if solve.kept() && subject.obs_times.is_empty() {
+        solve.close(extras?, vec![0.0; model.n_eta], Vec::new(), Some(0.0), sigma, theta.len());
+        return Some(Vec::new());
+    }
     // No Gaussian observations ⇒ no Gaussian data term and (for an endpoint-only fit) no PK
     // model for the provider to evaluate. The gradient is prior + non-Gaussian; return it
     // directly rather than asking a provider that has nothing to compute.
@@ -5807,25 +5987,8 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
         return Some(grad);
     }
 
-    // First-order recorder (value + ∂f/∂η only); the inner gradient never
-    // needs second-order or θ blocks.
-    // The recorder fills the caller's buffer in place (one per subject, reused across
-    // iterations), handed back below on every exit.
-    let _ = cached_schedule;
-    let mut sens = std::mem::take(obs_grad_recycle);
     // An SDE subject's EKF variance rows follow its predictions (`p_rows` below).
-    if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
-        model,
-        subject,
-        None,
-        theta,
-        model.is_sde().then_some(sigma),
-        eta,
-        &mut sens,
-    ) {
-        *obs_grad_recycle = sens;
-        return None;
-    }
+    let sens = std::mem::take(&mut solve.rows);
     let (f_rows, p_rows) = sens.split_at(subject.observations.len());
     // Fold the non-Gaussian block into whichever Gaussian branch runs below.
     #[cfg(feature = "survival")]
@@ -5839,35 +6002,46 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     // assumes a diagonal R. Route the dense-R generalisation here — it serves both the
     // analytical and the ODE (`Dual2`) inner path, since `sens` carries `∂f/∂η` for both.
     if residual_cov.is_dense() {
-        eta_work.as_mut_slice().copy_from_slice(eta);
-        prior_work.gemv(1.0, &omega.inv, eta_work, 0.0);
-        let prior = prior_work.as_mut_slice();
-        crate::stats::eta_density::add_half_grad(
-            &model.eta_densities,
-            eta,
-            &omega.inv,
-            theta,
-            prior,
-        );
+        let mut d_theta = Vec::new();
         let result = dense_residual_data_gradient(
             model,
             subject,
+            theta,
             eta,
             sigma,
             residual_cov,
             f_rows,
             p_rows,
+            (&solve, &mut d_theta),
             mult,
             err_keys,
             model.n_eta,
             frozen_var_preds,
-            extras.map(|e| &mut e.dense_m),
+            extras.as_deref_mut().map(|e| &mut e.dense_m),
         )
         .map(|mut g| {
-            g.iter_mut().zip(&*prior).for_each(|(g, p)| *g += p);
-            add_nongaussian(g)
+            if !solve.kept() {
+                eta_work.as_mut_slice().copy_from_slice(eta);
+                prior_work.gemv(1.0, &omega.inv, eta_work, 0.0);
+                let prior = prior_work.as_mut_slice();
+                crate::stats::eta_density::add_half_grad(
+                    &model.eta_densities,
+                    eta,
+                    &omega.inv,
+                    theta,
+                    prior,
+                );
+                g.iter_mut().zip(&*prior).for_each(|(g, p)| *g += p);
+                g = add_nongaussian(g);
+            }
+            g
         });
-        *obs_grad_recycle = sens;
+        if solve.kept() {
+            solve.rows = sens;
+            solve.close(extras?, result?, d_theta, None, sigma, theta.len());
+            return Some(Vec::new());
+        }
+        *recycle = sens;
         return result;
     }
     let n_eta = model.n_eta;
@@ -5909,18 +6083,22 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     {
         value_ok &= model.endpoints.is_empty();
     }
-    let mut data_ll = 0.0_f64;
+    let score_rows = value_ok || solve.kept();
+    let mut data_rows = crate::stats::residual_error::GaussianRows::default();
+    let plain = mult.is_none() && !model.residual_is_dense();
+    let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
+    // The rows' weights in the gradient, the predictions' then the EKF variances'.
+    let mut w = solve.weights(sens.len());
     for (j, obs) in f_rows.iter().enumerate() {
         if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
-            let coef = -(subject.observations[j] - obs.f) / v;
-            for k in 0..n_eta {
-                grad[k] += coef * obs.df_deta[k];
-            }
+            let e = subject.observations[j] - obs.f;
+            solve.weigh(&mut w, j, -e / v, obs, &mut grad);
+            data_rows.add(e, v);
             continue;
         }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         let p = p_rows.get(j);
-        let (coef, ruv_term, coef_p) = residual_inner_obs(
+        let (coef, ruv_term, coef_p, v) = residual_inner_obs(
             model,
             err_keys[j],
             subject.observations[j],
@@ -5932,42 +6110,29 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
             cens,
             frozen_var_preds.map(|f0| f0[j]),
             p.map_or(0.0, |p| p.f),
+            variances.at(err_keys[j]),
         )?;
-        for k in 0..n_eta {
-            grad[k] += coef * obs.df_deta[k];
-        }
+        solve.weigh(&mut w, j, coef, obs, &mut grad);
         if let Some(p) = p {
-            for k in 0..n_eta {
-                grad[k] += coef_p * p.df_deta[k];
-            }
+            solve.weigh(&mut w, f_rows.len() + j, coef_p, p, &mut grad);
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
-        if value_ok {
+        if score_rows {
             // The objective's own row term (`individual_nll_into_prepared_with_schedule_frozen`):
-            // the same variance, the same expression.
-            let f_var = frozen_var_preds.map_or(obs.f, |f0| f0[j]);
-            let v_resid = match mult.and_then(|m| m.get(j)).map(Vec::as_slice) {
-                Some(m) => model.error_spec.variance_at_scaled(
-                    err_keys[j],
-                    f_var,
-                    sigma,
-                    residual_cov.pairs,
-                    m,
-                ),
-                None => model.error_spec.variance_at_with_correlations(
-                    err_keys[j],
-                    f_var,
-                    sigma,
-                    residual_cov.pairs,
-                ),
-            } * ruv_scale;
-            let v = v_resid + p.map_or(0.0, |p| p.f);
-            let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.ln();
+            // the same variance (a subject with correlated rows is not scored here), the same
+            // expression.
+            data_rows.add(subject.observations[j] - obs.f, v);
         }
     }
+    let d_theta = solve.pull(&w, &mut grad)?;
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
+    }
+    if solve.kept() {
+        solve.rows = sens;
+        let value = (!m3).then(|| 0.5 * data_rows.total());
+        solve.close(extras?, grad, d_theta, value, sigma, theta.len());
+        return Some(Vec::new());
     }
     // Prior: ∂/∂η ½ η'Ω⁻¹η = Ω⁻¹η, plus a density group's ½∇c (#1716).
     eta_work.as_mut_slice().copy_from_slice(eta);
@@ -5983,16 +6148,16 @@ pub(crate) fn analytic_eta_nll_value_gradient_with_schedule(
     for (k, g) in grad.iter_mut().enumerate() {
         *g += prior_work[k];
     }
-    if let Some(out) = extras {
+    if let Some(out) = extras.as_deref_mut() {
         if value_ok {
             let density =
                 crate::stats::eta_density::correction(&model.eta_densities, eta, &omega.inv, theta);
-            let nll = 0.5 * (eta_prior + density + omega.log_det + data_ll);
+            let nll = 0.5 * (eta_prior + density + omega.log_det + data_rows.total());
             out.value = nll.is_finite().then_some(nll);
         }
     }
     let result = Some(add_nongaussian(grad));
-    *obs_grad_recycle = sens;
+    *recycle = sens;
     result
 }
 
@@ -6004,6 +6169,181 @@ pub(crate) struct PassExtras {
     /// Under a cross-row residual covariance, the data part of the structured metric's `M`
     /// ([`super::inner_metric`]), column-major.
     pub(super) dense_m: Vec<f64>,
+    /// Whether the pass leaves its [`Solve`] in `solve`, and how it takes derivatives.
+    pub(crate) keep: Keep,
+    /// The solve to weigh instead of making one, and the one kept.
+    pub(crate) solve: Option<Solve>,
+}
+
+/// What a pass keeps of its solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Keep {
+    #[default]
+    Nothing,
+    /// The predictions with their `∂f/∂η`, one forward direction per effect.
+    Rows,
+    /// The predictions with the forward itself: one reverse gives the derivatives in every effect
+    /// and every θ.
+    Tape,
+    /// [`Keep::Tape`] whose reverse is left for later: the value alone.
+    Value,
+}
+
+/// A subject's predictions at one `(θ, z)`, with what takes weights on them back to both, and the
+/// data term there: `−log p(y | θ, z)` and its derivatives at the residual error it was last
+/// weighed with. The predictions do not depend on Ω and σ, nor on a move of a mu-referenced θ
+/// that its η undoes.
+pub(crate) struct Solve {
+    keep: Keep,
+    rows: Vec<crate::sens::provider::ObsGrad>,
+    tape: Option<Box<crate::sens::ode_provider::adjoint::ObsPull>>,
+    /// The non-Gaussian records' term and its gradients in the η and in θ.
+    events: Option<(f64, Vec<f64>, Vec<f64>)>,
+    /// The σ of the derivatives; `None` while they are left for later.
+    pub(crate) weighed: Option<Vec<f64>>,
+    /// `None` where the pass does not score the rows (censored or correlated ones).
+    pub(crate) data: Option<f64>,
+    pub(crate) d_z: Vec<f64>,
+    /// In raw θ, through the predictions and the events; empty for [`Keep::Rows`]. After a move of
+    /// a mu-referenced θ still that in every other one.
+    pub(crate) d_theta: Vec<f64>,
+}
+
+thread_local! {
+    /// The row buffers of dropped [`Solve`]s, each row's `∂f/∂η` with it, for the next ones: an
+    /// estimator makes and drops a solve per gradient.
+    static SPARE_ROWS: RefCell<Vec<Vec<crate::sens::provider::ObsGrad>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+impl Drop for Solve {
+    fn drop(&mut self) {
+        let rows = std::mem::take(&mut self.rows);
+        if rows.is_empty() {
+            return;
+        }
+        let _ = SPARE_ROWS.try_with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() < 8 {
+                s.push(rows);
+            }
+        });
+    }
+}
+
+impl Solve {
+    /// The solve a pass works on: the one handed in, or a new one with its rows in `recycle`.
+    /// `None` where the engine serves no gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        model: &CompiledModel, subject: &Subject,
+        layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], sigma: &[f64],
+        eta: &[f64], pairs: &[crate::types::ResidualCorrelation], extras: Option<&mut PassExtras>,
+        recycle: &mut Vec<crate::sens::provider::ObsGrad>,
+    ) -> Option<Self> {
+        use crate::sens::ode_provider::adjoint as adj;
+        let mut keep = Keep::Nothing;
+        if let Some(e) = extras {
+            keep = e.keep;
+            if let Some(mut kept) = e.solve.take() {
+                kept.keep = keep;
+                return Some(kept);
+            }
+        }
+        let events = (keep != Keep::Nothing && !subject.obs_records.is_empty())
+            .then(|| adj::non_gaussian_score(model, subject, theta, &eta[..model.n_eta]));
+        let events = match events {
+            Some(e) => Some(e?),
+            None => None,
+        };
+        let mut rows = match keep {
+            Keep::Nothing => std::mem::take(recycle),
+            _ => SPARE_ROWS.with(|s| s.borrow_mut().pop()).unwrap_or_default(),
+        };
+        let filter = crate::sens::ode_provider::adjoint::filter_sigma(sigma, pairs);
+        let sde: Option<&[f64]> = model.is_sde().then_some(&filter);
+        let mut tape = None;
+        let served = if subject.obs_times.is_empty() {
+            rows.clear();
+            true
+        } else if matches!(keep, Keep::Tape | Keep::Value) {
+            tape = adj::exact_obs_values_kept(model, subject, layout, theta, eta, &mut rows)
+                .map(Box::new);
+            tape.is_some()
+        } else {
+            adj::exact_obs_grads_into(model, subject, layout, theta, sde, eta, &mut rows)
+        };
+        if !served {
+            *recycle = rows;
+            return None;
+        }
+        let (d_z, d_theta) = (Vec::new(), Vec::new());
+        Some(Self { keep, rows, tape, events, weighed: None, data: None, d_z, d_theta })
+    }
+
+    fn kept(&self) -> bool {
+        self.keep != Keep::Nothing
+    }
+
+    /// The weights on `rows` rows that [`Self::weigh`] collects: none without a tape.
+    fn weights(&self, rows: usize) -> Vec<f64> {
+        vec![0.0; if self.tape.is_some() { rows } else { 0 }]
+    }
+
+    /// Row `j`'s weight `w`: kept for the reverse ([`Self::pull`]), or, where the row has its own
+    /// `∂f/∂η`, `w` times that added to `grad` at once.
+    #[inline]
+    fn weigh(
+        &self, weights: &mut [f64], j: usize, w: f64, row: &crate::sens::provider::ObsGrad,
+        grad: &mut [f64],
+    ) {
+        if self.tape.is_some() {
+            weights[j] = w;
+        } else {
+            grad.iter_mut().zip(&row.df_deta).for_each(|(g, d)| *g += w * d);
+        }
+    }
+
+    /// Add `Σ_j w_j ∂row_j/∂z` over the kept weights to `grad`, and give the same in θ, by one
+    /// reverse; nothing without a tape, or while the reverse is left for later.
+    fn pull(&self, weights: &[f64], grad: &mut [f64]) -> Option<Vec<f64>> {
+        match &self.tape {
+            Some(tape) if self.keep != Keep::Value => tape.pull(weights, grad),
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// End a kept pass: the data term's value (`rows`: the Gaussian rows' share) and derivatives
+    /// (`d_z`, `d_theta`: likewise) with the events' added, and the solve into `extras`.
+    fn close(
+        mut self, extras: &mut PassExtras, mut d_z: Vec<f64>, mut d_theta: Vec<f64>,
+        rows: Option<f64>, sigma: &[f64], n_theta: usize,
+    ) {
+        self.data = rows.map(|v| v + self.events.as_ref().map_or(0.0, |e| e.0));
+        if self.keep != Keep::Value {
+            if self.rows.is_empty() && self.keep == Keep::Tape {
+                // Nothing predicted, so nothing taped.
+                d_theta = vec![0.0; n_theta];
+            }
+            if let Some((_, d_eta, d_th)) = &self.events {
+                d_z.iter_mut().zip(d_eta).for_each(|(a, b)| *a += b);
+                d_theta.iter_mut().zip(d_th).for_each(|(a, b)| *a += b);
+            }
+            (self.d_z, self.d_theta) = (d_z, d_theta);
+            self.weighed = Some(sigma.to_vec());
+        }
+        extras.solve = Some(self);
+    }
+
+    /// The value of the non-Gaussian records' term.
+    pub(crate) fn events(&self) -> Option<f64> {
+        self.events.as_ref().map(|e| e.0)
+    }
+
+    /// The predictions.
+    pub(crate) fn preds(&self) -> Vec<f64> {
+        self.rows.iter().map(|r| r.f).collect()
+    }
 }
 
 /// The data term's η-gradient under a cross-row residual covariance `R` (`block_sigma` #627, a
@@ -6022,56 +6362,57 @@ pub(crate) struct PassExtras {
 /// `M`, column-major. Under `frozen_var_preds` (non-interaction FOCE, #1722) `R` is constant.
 #[allow(clippy::too_many_arguments)]
 fn dense_residual_data_gradient(
-    model: &CompiledModel, subject: &Subject, eta: &[f64], sigma: &[f64],
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     sens: &[crate::sens::provider::ObsGrad], p_rows: &[crate::sens::provider::ObsGrad],
-    mult: Option<&[Vec<f64>]>, err_keys: &[usize], n: usize, frozen_var_preds: Option<&[f64]>,
-    m_out: Option<&mut Vec<f64>>,
+    (solve, d_theta): (&Solve, &mut Vec<f64>), mult: Option<&[Vec<f64>]>, err_keys: &[usize],
+    n: usize, frozen_var_preds: Option<&[f64]>, m_out: Option<&mut Vec<f64>>,
 ) -> Option<Vec<f64>> {
-    use crate::stats::residual_error::{
-        compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
-        visit_dr_df_cov,
-    };
     let n_obs = sens.len();
     let ipreds: Vec<f64> = sens.iter().map(|o| o.f).collect();
+    if model.bloq_in_force().has_censored_row(&subject.cens) {
+        return joint_rows_gradient(
+            model,
+            subject,
+            theta,
+            eta,
+            sigma,
+            residual_cov,
+            sens,
+            (solve, d_theta),
+            n,
+        );
+    }
     let var_preds: &[f64] = frozen_var_preds.unwrap_or(&ipreds);
     // IIV on the residual (#2656): `R(η) = exp(2η_r)·R₀`, the objective's scale. A frozen
     // variance is `R⁰`, at every random effect zero, `η_r` included.
     let ruv_idx = model.residual_error_eta.filter(|_| frozen_var_preds.is_none());
     let ruv_scale = if ruv_idx.is_some() { model.residual_var_scale(eta) } else { 1.0 };
-    let mut r = match mult {
-        Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
-            &model.error_spec,
-            var_preds,
-            err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
-            sigma,
-            residual_cov,
-            mult,
-        ),
-        None => compute_r_matrix_with_correlations_cov(
-            &model.error_spec,
-            var_preds,
-            err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
-            sigma,
-            residual_cov,
-        ),
-    };
+    let mut r = crate::stats::residual_error::r_matrix_maybe_scaled(
+        &model.error_spec,
+        var_preds,
+        err_keys,
+        subject,
+        sigma,
+        residual_cov,
+        mult,
+    );
     if ruv_scale != 1.0 {
         r *= ruv_scale;
     }
-    // An SDE subject's EKF variances on the diagonal, unscaled (`dense_residual_data_term`).
-    for (m, p) in p_rows.iter().enumerate() {
-        r[(m, m)] += p.f;
+    // What the scale does not reach on the diagonal `P`: an SDE subject's EKF variances
+    // (`dense_residual_data_term`) and a FREM row's own.
+    let mut own: Vec<f64> = p_rows.iter().map(|p| p.f).collect();
+    if let Some(frem) = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    ) {
+        own.resize(n_obs, 0.0);
+        own.iter_mut().zip(frem).for_each(|(p, v)| *p = v.unwrap_or(*p));
+    }
+    for (m, p) in own.iter().enumerate() {
+        r[(m, m)] += p;
     }
     let chol = r.cholesky()?;
     let r_inv = chol.inverse();
@@ -6084,26 +6425,18 @@ fn dense_residual_data_gradient(
     let mut w: Vec<f64> = s.iter().map(|s| -s).collect();
     let mut vb = None;
     if frozen_var_preds.is_none() {
-        let mut v = DMatrix::<f64>::zeros(n_obs, n_obs);
-        let built = visit_dr_df_cov(
+        let mut v = crate::stats::residual_error::row_slopes_cov(
             &model.error_spec,
             &ipreds,
             err_keys,
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            &subject.obs_rgroup,
+            subject,
             sigma,
             residual_cov,
             mult,
-            &mut |m, i, j, d| {
-                let half = if i == j { 0.5 } else { 1.0 };
-                v[(if i == m { j } else { i }, m)] += half * ruv_scale * d;
-            },
         );
-        if !built {
-            return None;
+        v.transpose_mut();
+        if ruv_scale != 1.0 {
+            v *= ruv_scale;
         }
         let b = &r_inv * &v;
         for m in 0..n_obs {
@@ -6112,21 +6445,28 @@ fn dense_residual_data_gradient(
         vb = Some((v, b));
     }
     // The EKF variances' term `½(tr(R⁻¹∂P) − sᵀ∂P s)`, moved by η under a frozen variance too.
-    let w_p: Vec<f64> = (0..p_rows.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
-    let mut grad: Vec<f64> = (0..n)
-        .map(|k| {
-            let f_part: f64 = sens.iter().zip(&w).map(|(o, w)| w * o.df_deta[k]).sum();
-            let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.df_deta[k]).sum();
-            f_part + 0.5 * p_part
-        })
-        .collect();
+    let w_p: Vec<f64> = (0..own.len()).map(|m| r_inv[(m, m)] - s[m] * s[m]).collect();
+    let mut grad: Vec<f64> = if solve.tape.is_some() {
+        w.extend(w_p.iter().take(p_rows.len()).map(|w| 0.5 * w));
+        let mut grad = vec![0.0; n];
+        *d_theta = solve.pull(&w, &mut grad)?;
+        grad
+    } else {
+        (0..n)
+            .map(|k| {
+                let f_part: f64 = sens.iter().zip(&w).map(|(o, w)| w * o.df_deta[k]).sum();
+                let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.df_deta[k]).sum();
+                f_part + 0.5 * p_part
+            })
+            .collect()
+    };
     // `η_r` moves no prediction and enters `R` directly: `R'_r = 2(R − P)`, so its traces are
     // `2n_obs − 2tr(R⁻¹P)` and `2rᵀs − 2sᵀPs` (#2656).
     if let Some(k) = ruv_idx {
-        let p_part: f64 = p_rows.iter().zip(&w_p).map(|(p, w)| w * p.f).sum();
+        let p_part: f64 = own.iter().zip(&w_p).map(|(p, w)| w * p).sum();
         grad[k] += n_obs as f64 - residuals.dot(&s) - p_part;
     }
-    let Some(m_out) = m_out else { return Some(grad) };
+    let Some(m_out) = m_out.filter(|_| !solve.kept()) else { return Some(grad) };
     let g = DMatrix::from_fn(n_obs, n, |m, k| sens[m].df_deta[k]);
     let mut m = g.tr_mul(&(&r_inv * &g));
     if let Some((v, b)) = vb {
@@ -6137,10 +6477,11 @@ fn dense_residual_data_gradient(
         m += g.tr_mul(&(half_w * &g));
         let mut trace: Vec<f64> =
             (0..n).map(|k| (0..n_obs).map(|i| 2.0 * b[(i, i)] * g[(i, k)]).sum()).collect();
-        if !p_rows.is_empty() {
+        if !own.is_empty() {
             // `R'_k` with a diagonal part, `Σ_m p_mk e_m e_mᵀ`; that of `η_r` is `−2P`.
             let p = DMatrix::from_fn(n_obs, n, |i, k| {
-                p_rows[i].df_deta[k] - if ruv_idx == Some(k) { 2.0 * p_rows[i].f } else { 0.0 }
+                p_rows.get(i).map_or(0.0, |p| p.df_deta[k])
+                    - if ruv_idx == Some(k) { 2.0 * own[i] } else { 0.0 }
             });
             let cross =
                 g.tr_mul(&(DMatrix::from_fn(n_obs, n_obs, |i, j| b[(j, i)] * r_inv[(i, j)]) * &p));
@@ -6160,6 +6501,45 @@ fn dense_residual_data_gradient(
         }
     }
     m_out.extend_from_slice(m.as_slice());
+    Some(grad)
+}
+
+/// [`dense_residual_data_gradient`] of a subject with M3-censored rows: the kernel's weights on
+/// the predictions (`stats::likelihood::joint_rows_weights`), and the FREM rows' own.
+#[allow(clippy::too_many_arguments)]
+fn joint_rows_gradient(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma: &[f64],
+    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    sens: &[crate::sens::provider::ObsGrad], (solve, d_theta): (&Solve, &mut Vec<f64>), n: usize,
+) -> Option<Vec<f64>> {
+    let f: Vec<f64> = sens.iter().map(|o| o.f).collect();
+    let mut parts = crate::stats::likelihood::joint_rows_weights(
+        model,
+        subject,
+        theta,
+        sigma,
+        residual_cov,
+        &f,
+        eta,
+    )?;
+    if let Some(frem) = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    ) {
+        for (j, v) in frem.iter().enumerate() {
+            v.iter().for_each(|v| parts.s[j] = (f[j] - subject.observations[j]) / v);
+        }
+    }
+    let mut grad = parts.q;
+    grad.resize(n, 0.0);
+    if solve.tape.is_some() {
+        *d_theta = solve.pull(&parts.s, &mut grad)?;
+    } else {
+        for (o, w) in sens.iter().zip(&parts.s) {
+            grad.iter_mut().zip(&o.df_deta).for_each(|(g, d)| *g += w * d);
+        }
+    }
     Some(grad)
 }
 
@@ -6248,7 +6628,7 @@ pub(crate) fn analytic_eta_nll_gradient_iov_frozen(
 /// finite value; `None` otherwise (the caller takes the native objective there). Under
 /// `frozen_var_preds` each row's variance is taken at `f₀[j]`, as the native objective does.
 #[allow(clippy::too_many_arguments)]
-fn analytic_eta_nll_value_gradient_iov_frozen(
+pub(crate) fn analytic_eta_nll_value_gradient_iov_frozen(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
     theta: &[f64], stacked_true: &[f64], omega_bsv: &crate::types::OmegaMatrix,
     omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
@@ -6279,26 +6659,26 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
     // No Gaussian rows ⇒ no Gaussian data term and nothing to record (an endpoint-only
     // subject: its inner gradient is the prior plus the non-Gaussian terms below).
     // Otherwise the recording fills the caller's buffer in place, handed back on every exit.
-    let mut rows = std::mem::take(obs_grad_recycle);
-    if subject.obs_times.is_empty() {
-        rows.clear();
-    } else if !crate::sens::ode_provider::adjoint::exact_obs_grads_into(
+    let mut solve = Solve::open(
         model,
         subject,
         Some(layout),
         theta,
-        model.is_sde().then_some(sigma),
+        sigma,
         stacked_true,
-        &mut rows,
-    ) {
-        *obs_grad_recycle = rows;
-        return None;
-    }
+        // An SDE model has no IOV.
+        &[],
+        extras.as_deref_mut(),
+        obs_grad_recycle,
+    )?;
+    let rows = std::mem::take(&mut solve.rows);
+    let mut data = DataTerm::default();
     let grad = iov_gradient_from_rows(
         model,
         subject,
         layout,
         &rows,
+        (&solve, &mut data),
         theta,
         stacked_true,
         &axes,
@@ -6308,10 +6688,23 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
         mult,
         frozen_var_preds,
         residual_cov,
-        extras,
+        extras.as_deref_mut(),
     );
-    *obs_grad_recycle = rows;
+    if solve.kept() && grad.is_some() {
+        solve.rows = rows;
+        solve.close(extras?, data.d_z, data.d_theta, data.value, sigma, theta.len());
+    } else {
+        *obs_grad_recycle = rows;
+    }
     grad
+}
+
+/// The Gaussian rows' share of a [`Solve`]'s data term.
+#[derive(Default)]
+struct DataTerm {
+    value: Option<f64>,
+    d_z: Vec<f64>,
+    d_theta: Vec<f64>,
 }
 
 /// The body of [`analytic_eta_nll_gradient_iov_frozen`] over the recorded rows `sens`
@@ -6322,15 +6715,15 @@ fn analytic_eta_nll_value_gradient_iov_frozen(
 #[allow(clippy::too_many_arguments)]
 fn iov_gradient_from_rows(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
-    sens: &[crate::sens::provider::ObsGrad], theta: &[f64], stacked_true: &[f64], axes: &[f64],
-    omega_bsv: &crate::types::OmegaMatrix, omega_iov: &crate::types::OmegaMatrix, sigma: &[f64],
-    mult: Option<&[Vec<f64>]>, frozen_var_preds: Option<&[f64]>,
-    residual_cov: crate::stats::residual_error::ResidualCov<'_>,
+    rows: &[crate::sens::provider::ObsGrad], (solve, data): (&Solve, &mut DataTerm), theta: &[f64],
+    stacked_true: &[f64], axes: &[f64], omega_bsv: &crate::types::OmegaMatrix,
+    omega_iov: &crate::types::OmegaMatrix, sigma: &[f64], mult: Option<&[Vec<f64>]>,
+    frozen_var_preds: Option<&[f64]>, residual_cov: crate::stats::residual_error::ResidualCov<'_>,
     mut extras: Option<&mut PassExtras>,
 ) -> Option<Vec<f64>> {
     let n_eta = layout.n_eta();
     // An SDE subject's EKF variance rows (BSV-only filter: their κ columns are zero).
-    let (sens, p_rows) = sens.split_at(sens.len().min(subject.observations.len()));
+    let (sens, p_rows) = rows.split_at(rows.len().min(subject.observations.len()));
     let n_stacked = layout.n_axes();
     // IIV on residual error (`iiv_on_ruv`, #474) for IOV models: every residual variance
     // scales by `s = exp(2·η_ruv)` (η_ruv lives in the BSV block of the stacked vector),
@@ -6356,20 +6749,26 @@ fn iov_gradient_from_rows(
     let m3 = matches!(model.bloq_in_force(), crate::types::BloqMethod::M3);
     // #658: per-observation residual endpoint keys (covariate selector or CMT).
     let err_keys = model.error_spec.obs_keys(subject);
+    // A FREM covariate row has its own variance (`EPSCOV`), no slope of it in `f` and no
+    // `iiv_on_ruv` scale, as in the pass without occasions and in the objective
+    // (`individual_nll_iov_frozen_in`).
+    let frem_ov = crate::stats::likelihood::build_frem_r_override(
+        model.frem_config.as_ref(),
+        &subject.fremtype,
+        sigma,
+    );
     let coupled = residual_cov.is_dense() && iov_inner_residual_correlation(model, subject);
-    // Censored rows are scored one by one, beside the coupled ones.
-    if coupled && model.bloq_in_force().has_censored_row(&subject.cens) {
-        return None;
-    }
     let mut grad = if coupled && !sens.is_empty() {
         dense_residual_data_gradient(
             model,
             subject,
+            theta,
             stacked_true,
             sigma,
             residual_cov,
             sens,
             p_rows,
+            (solve, &mut data.d_theta),
             mult,
             err_keys.as_ref(),
             n_stacked,
@@ -6393,14 +6792,23 @@ fn iov_gradient_from_rows(
         && !model.residual_cov_theta(theta).is_dense()
         && omega_bsv.log_det.is_finite()
         && omega_iov.log_det.is_finite();
-    let mut data_ll = 0.0_f64;
+    let mut data_rows = crate::stats::residual_error::GaussianRows::default();
+    let plain = mult.is_none() && !model.residual_is_dense();
+    let mut variances = RowVariances::new(&model.error_spec, sigma, plain);
+    let mut w = solve.weights(if coupled { 0 } else { rows.len() });
     for (j, obs) in sens.iter().enumerate().filter(|_| !coupled) {
+        if let Some(v) = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
+            let e = subject.observations[j] - obs.f;
+            solve.weigh(&mut w, j, -e / v, obs, &mut grad);
+            data_rows.add(e, v);
+            continue;
+        }
         let cens = if m3 { subject.cens.get(j).copied().unwrap_or(0) } else { 0 };
         // The residual logic is shared with the non-IOV inner via `residual_inner_obs`
         // so the two cannot drift (Gaussian coef + `1 − ε²/v`, or the M3-censored `h·m`).
         // The signed `cens` makes right-censored rows use the upper tail.
         let p = p_rows.get(j);
-        let (coef, ruv_term, coef_p) = residual_inner_obs(
+        let (coef, ruv_term, coef_p, v) = residual_inner_obs(
             model,
             err_keys[j],
             subject.observations[j],
@@ -6412,26 +6820,29 @@ fn iov_gradient_from_rows(
             cens,
             frozen_var_preds.map(|f0| f0[j]),
             p.map_or(0.0, |p| p.f),
+            variances.at(err_keys[j]),
         )?;
-        for (k, g) in grad.iter_mut().enumerate() {
-            *g += coef * obs.df_deta[k] + p.map_or(0.0, |p| coef_p * p.df_deta[k]);
+        solve.weigh(&mut w, j, coef, obs, &mut grad);
+        if let Some(p) = p {
+            solve.weigh(&mut w, sens.len() + j, coef_p, p, &mut grad);
         }
         ruv_grad += ruv_term; // 0 unless `iiv_on_ruv`
-        if value_ok {
+        if value_ok || solve.kept() {
             // `individual_nll_iov_frozen_in`'s row term, the same expression: the variance at
             // `f₀[j]` under a frozen variance (where `ruv_scale` is 1, as there).
-            let v = model.residual_variance_at_scaled(
-                err_keys[j],
-                frozen_var_preds.map_or(obs.f, |f0| f0[j]),
-                sigma,
-                mult.and_then(|m| m.get(j)).map(Vec::as_slice),
-            ) * ruv_scale;
-            let resid = subject.observations[j] - obs.f;
-            data_ll += resid * resid / v + v.ln();
+            data_rows.add(subject.observations[j] - obs.f, v);
         }
+    }
+    if !coupled {
+        data.d_theta = solve.pull(&w, &mut grad)?;
     }
     if let Some(r) = ruv_idx {
         grad[r] += ruv_grad;
+    }
+    if solve.kept() {
+        data.d_z = grad;
+        data.value = (!coupled && !m3).then(|| 0.5 * data_rows.total());
+        return Some(Vec::new());
     }
     // The non-Gaussian data terms (TTE, binary, CTMM), at 1× as in the objective. Their
     // expressions read only the BSV η (a κ is rejected in an endpoint at parse), which
@@ -6494,7 +6905,7 @@ fn iov_gradient_from_rows(
                 + omega_bsv.log_det
                 + kappa_prior
                 + (layout.n_groups() as f64) * omega_iov.log_det
-                + data_ll);
+                + data_rows.total());
         out.value = nll.is_finite().then_some(nll);
     }
     Some(grad)
@@ -6757,6 +7168,12 @@ impl InnerExit {
     fn converged(self) -> bool {
         matches!(self, Self::Converged | Self::NmMoved | Self::KinkStall)
     }
+
+    /// Whether the end point is certified as a mode: converged, and not by a stall at a large
+    /// gradient ([`Self::KinkStall`]).
+    fn is_mode(self) -> bool {
+        matches!(self, Self::Converged | Self::NmMoved)
+    }
 }
 
 /// Inner EBE minimization with an externally-provided gradient (analytic
@@ -6816,7 +7233,11 @@ fn inner_minimize_with_prime(
         // reported converged, 108 of 177 at a gradient norm above 1e-3 (up to 12.4 on
         // `schnider`). Certify the end point as the fallback does, whatever NM's own flag.
         nelder_mead_minimize(obj, x, n, max_iter, tol);
-        let cert = FallbackCertifier { grad, precond, stop_precond, stall_at, n, max_iter, tol };
+        // Not test 4: a point it would accept fails here, and the solve that keeps the point
+        // certifies it (`argmin_inner_fallback`, `FallbackCertifier::certify_adopted`).
+        let may_kink = false;
+        let cert =
+            FallbackCertifier { grad, precond, stop_precond, stall_at, may_kink, n, max_iter, tol };
         let mut end = x.to_vec();
         let exit = match cert.certify_moved(obj, &mut end) {
             None => InnerExit::Failed,
@@ -7736,8 +8157,7 @@ const SCREEN_MIN_OMEGA_DIST: f64 = 0.5;
 /// Add the end point of a descent, objective `nll`, to the modes a multi-start knows. A stall at a
 /// large gradient ([`InnerExit::KinkStall`]) is no mode to stop at.
 pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll: f64) {
-    let certified = matches!(exit, InnerExit::Converged | InnerExit::NmMoved);
-    if certified && !known.iter().any(|k| k.at == end) {
+    if exit.is_mode() && !known.iter().any(|k| k.at == end) {
         known.push(Mode { at: end.to_vec(), nll });
     }
 }
@@ -7745,7 +8165,7 @@ pub(super) fn note_mode(known: &mut Vec<Mode>, exit: InnerExit, end: &[f64], nll
 /// The #2013 screen's descents: [`screen_walk`] over [`screen_pool`], each descent one inner
 /// minimisation, which returns a mode of `known` it is on its way to and adds a new one. Each ends
 /// at a mode whatever the solve's incumbent and its metric are, so the two cold solves of
-/// `find_ebe_impl` share them (`find_ebe_solve`'s `screen_share`).
+/// `find_ebe_impl` share them ([`ColdShare`]).
 #[allow(clippy::too_many_arguments)]
 fn screen_descents(
     obj: &dyn Fn(&[f64]) -> f64, agrad: &dyn Fn(&[f64]) -> Vec<f64>,
@@ -7933,7 +8353,7 @@ fn flip_flop_twin_start(
         return None;
     }
     let k = cl / v;
-    let delta = (k / ka).ln();
+    let delta = (k / ka).pln();
     if !delta.is_finite() || delta.abs() <= TWIN_LOG_TOL {
         return None;
     }
@@ -7953,7 +8373,7 @@ fn flip_flop_twin_start(
         if movers.next().is_some() {
             return None;
         }
-        let unit = (moved_by[j][slot] / base[slot]).ln();
+        let unit = (moved_by[j][slot] / base[slot]).pln();
         let only_slot = (0..base.len()).all(|s| s == slot || same(moved_by[j][s], base[s]));
         ((unit - 1.0).abs() <= TWIN_LOG_TOL && only_slot).then_some(j)
     };
@@ -7965,7 +8385,7 @@ fn flip_flop_twin_start(
     start[j_v] += delta;
     start[j_ka] += delta;
     let twin = pk_at(&start);
-    let lands = |slot: usize, want: f64| (twin[slot] / want).ln().abs() <= TWIN_LOG_TOL;
+    let lands = |slot: usize, want: f64| (twin[slot] / want).pln().abs() <= TWIN_LOG_TOL;
     let rest_kept =
         (0..base.len()).all(|s| s == PK_IDX_V || s == PK_IDX_KA || same(twin[s], base[s]));
     // A depot `init(...)` amount is a dose like any other only while it does not read
@@ -7996,7 +8416,7 @@ fn twin_has_non_pk_eta_reader(model: &CompiledModel) -> bool {
 
 /// `‖a − b‖` in the prior's Ω⁻¹ metric: the #2013 screen's test that a descent reached a
 /// different mode, not the incumbent's basin again.
-fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
+pub(super) fn omega_distance(a: &[f64], b: &[f64], omega: &crate::types::OmegaMatrix) -> f64 {
     let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
     ebe_prior_maha(&d, omega).sqrt()
 }
@@ -8529,7 +8949,7 @@ const ODE_FD_GRADIENT_STEP_RELTOL: f64 = crate::ode::solver::DEFAULT_RELTOL;
 /// `1e-3` at the default, so the default-tolerance TMDD figures above stand. At an `ode_reltol`
 /// looser than the default the step stays at `1e-3`, a direction no fit has measured.
 fn integrating_fd_step(reltol: f64) -> f64 {
-    (ODE_FD_GRADIENT_STEP * (reltol / ODE_FD_GRADIENT_STEP_RELTOL).cbrt())
+    (ODE_FD_GRADIENT_STEP * (reltol / ODE_FD_GRADIENT_STEP_RELTOL).pcbrt())
         .clamp(FD_GRADIENT_STEP, ODE_FD_GRADIENT_STEP)
 }
 
@@ -8552,6 +8972,18 @@ fn model_integrating_fd_step(model: &CompiledModel) -> Option<f64> {
 /// Central finite difference gradient (optimized step size)
 fn gradient_fd(obj: &dyn Fn(&[f64]) -> f64, x: &[f64], n: usize) -> Vec<f64> {
     gradient_fd_step(obj, x, None, n, FD_GRADIENT_STEP)
+}
+
+/// The gradient where the objective has no value: none, which ends a search there. A difference
+/// between two such points is that same zero, at the price of `4n` failed solves, and next to the
+/// domain it is the height of the `1e20` rail over the step length, not a slope.
+fn no_gradient(n: usize) -> Vec<f64> {
+    vec![0.0; n]
+}
+
+/// Whether the objective has a value at `x`.
+fn has_value(obj: &dyn Fn(&[f64]) -> f64, x: &[f64]) -> bool {
+    crate::stats::likelihood::is_usable_subject_nll(obj(x))
 }
 
 /// The inner search's FD gradient: [`gradient_fd`] on an objective that never integrates, the
@@ -8670,9 +9102,8 @@ fn fd_jacobian_ode_override(
 /// one subject's work, on one worker.
 ///
 /// A tighter solve can fail where the fit's own does not, and a failed one need not look
-/// failed: a segment that runs out of `ode_max_steps` or `ode_stiff_abort_after` is padded with
-/// its last state, and a step force-accepted at `min_dt` finishes the segment over the error
-/// test, so either way the difference stays finite without meeting the tolerance. So the pass
+/// failed: a step force-accepted at `min_dt` finishes the segment over the error test, so the
+/// difference stays finite without meeting the tolerance. So the pass
 /// is accepted only if it is finite and the trajectories it **kept** have no unfinished segment
 /// and no clamped step. An `auto` attempt the guard discarded and re-solved cleanly does not
 /// count against it. Otherwise it is redone at the fit's own settings with the same step, and
@@ -9032,10 +9463,13 @@ pub(crate) fn run_inner_loop_predicted_map_cached<T: Send + Default>(
 /// `pk2_big` under Laplace (#2585, ten `PERT = 0.3` starts) taking the lower one changed
 /// which starts ended in a poor optimum without changing how many (one went from −3485.208
 /// to −2688.01), the path dependence the predictor's smoothness argument predicts.
-fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64]) {
-    if !crate::stats::likelihood::is_usable_subject_nll(at_start) {
+/// Returns whether it did.
+fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64]) -> bool {
+    let given_up = !crate::stats::likelihood::is_usable_subject_nll(at_start);
+    if given_up {
         eta.copy_from_slice(fallback);
     }
+    given_up
 }
 
 /// Whether an inner solve failed outright from its start: hard-rejected there, or ending on
@@ -9046,6 +9480,33 @@ fn start_at_fallback_if_unusable(at_start: f64, eta: &mut [f64], fallback: &[f64
 /// trajectory (`mm` 62 → 67 outer iterations, `ctmm_pd_2state` 130 → 145).
 fn solve_failed(ebe: &EbeResult) -> bool {
     ebe.hard_reject || !crate::stats::likelihood::is_usable_subject_nll(ebe.nll)
+}
+
+/// The result of a search with no objective at any `η`: FOCE's residual variance is held at the
+/// prediction for `η = 0`, and that solve did not finish
+/// ([`variance_preds_missing`](crate::stats::likelihood::variance_preds_missing)). It is what a
+/// search ends on whose individual solve fails everywhere: the start, unconverged, with no `H`.
+/// The marginals make the same check, so none scores this start as if it were a mode.
+fn undefined_ebe(
+    model: &CompiledModel, subject: &Subject, eta: &[f64], kappas: Vec<DVector<f64>>,
+) -> EbeResult {
+    EbeResult {
+        eta: DVector::from_column_slice(eta),
+        h_matrix: DMatrix::from_element(subject.obs_times.len(), model.n_eta, f64::NAN),
+        fd_h_redone: false,
+        terminal_hessian: None,
+        ipreds: None,
+        converged: false,
+        used_fallback: false,
+        nm_polished: false,
+        nll: SUBJECT_SENTINEL_NLL,
+        kappas,
+        hard_reject: false,
+        screen_moved: false,
+        twin_moved: false,
+        kink_stall: false,
+        iov_scan_moved: false,
+    }
 }
 
 /// What a subject skipped by a cooperative cancel reports in place of its EBE (#574).

@@ -30,6 +30,7 @@
 //! early stopping would simply trade under-convergence for a noisy last iterate.
 
 use ferx_model::internal::{CompiledModelInternal, EtaDensityInternal};
+use ferx_model::math::PortableMath;
 
 use crate::stats::stacked_layout::{kappa_offset, stacked_width};
 use nalgebra::DVector;
@@ -483,7 +484,7 @@ fn write_omega_block(
     for (slot, (i, j)) in
         crate::estimation::parameterization::lower_tri_iter(omega.dim(), diagonal).enumerate()
     {
-        x[start + slot] = if i == j { l[(i, j)].max(1e-10).ln() } else { l[(i, j)] };
+        x[start + slot] = if i == j { l[(i, j)].max(1e-10).pln() } else { l[(i, j)] };
     }
 }
 
@@ -908,7 +909,7 @@ pub fn run_vi(
         // apply the same information twice, exactly as for Ω above.
         let sigma_next = sigma_mstep.and_then(|k| {
             let slot = layout.sigma_start() + k;
-            closed_form_sigma(x[slot].exp(), grad_x[slot], n_obs_total)
+            closed_form_sigma(x[slot].pexp(), grad_x[slot], n_obs_total)
         });
         if let Some(k) = sigma_mstep {
             grad_x[layout.sigma_start() + k] = 0.0;
@@ -917,7 +918,7 @@ pub fn run_vi(
         if let (Some(k), Some(next)) = (sigma_mstep, sigma_next) {
             // Packed as `ln σ` (see `pack_params`). Written before `clamp_to_bounds` so the
             // maximizer still picks up the σ runaway guard every other estimator gets.
-            x[layout.sigma_start() + k] = next.ln();
+            x[layout.sigma_start() + k] = next.pln();
         }
         // Project *before* the closed-form Ω is written below, not after. The two
         // blocks want different treatment: `θ`/`σ` are stepped by Adam and need the
@@ -940,7 +941,12 @@ pub fn run_vi(
 
         if options.vi_omega_update == ViOmegaUpdate::ClosedForm {
             let (omega, omega_iov) = closed_form_omega(fams, &phis, &k_occasions, init_params);
+            // A density's ω is not a second moment: keep it for its own step below, which
+            // cannot start from a width that puts its prior at zero.
+            let kept: Vec<(usize, f64)> =
+                density_owned_slots(model, init_params).iter().map(|&i| (i, x[i])).collect();
             write_closed_form_omegas(&mut x, &omega, omega_iov.as_ref(), init_params, &layout);
+            kept.into_iter().for_each(|(i, v)| x[i] = v);
         }
         density_vi_mstep(
             model,
@@ -1069,6 +1075,10 @@ pub fn run_vi(
     // set them (θ, including a density's shape θ, is already `x_final`'s).
     if model.has_densities() {
         let mut xf = crate::estimation::parameterization::pack_params(&final_params);
+        // From the averaged iterate, not the second moment above (see the loop).
+        for i in density_owned_slots(model, init_params) {
+            xf[i] = x_final[i];
+        }
         density_vi_mstep(
             model,
             fams,
@@ -1218,6 +1228,12 @@ pub fn run_vi(
         &eta_means,
         &kappa_means,
     );
+    // `ofv` is `NaN` here by design, so the gate on it below is not asked: the bound is what
+    // was minimised, and one held at the failed-subject value is flat, which reads as settled.
+    warnings.extend(crate::estimation::outer_optimizer::gate_converged_on_objective(
+        &mut converged,
+        2.0 * final_eval.neg_elbo,
+    ));
     let bad_basin_stop = if let Some(warning) = bad_basin_warning(&mut converged, &tightness) {
         warnings.push(warning);
         true
@@ -1291,6 +1307,7 @@ pub fn run_vi(
     // non-terminal stage of a chain — so a `method = [vi, focei]` run pays for it
     // once, at the end.
     let cov_out = crate::estimation::covariance::run_covariance_step(
+        2.0 * final_eval.neg_elbo,
         &packed_final,
         &final_params,
         model,

@@ -302,20 +302,20 @@ ID,TIME,AMT,DV,CMT,EVID,MDV,DROP
     /// subject (4), a later event (5, closed by the event on row 6) or a later censor (7,
     /// closed by the censor on row 8) flushes it. Mutations: a censor flushed by an event or
     /// by a censor taking the flushing row (5 reads 6, 7 reads 8), an interval its left
-    /// bound.
+    /// bound. Subjects 4 and 5 are start-stop records (`TENTRY`), so `fit()` accepts them.
     #[test]
     fn tte_rows_have_no_row_in_simulate_and_their_record_row_in_sdtab() {
         let csv = "\
-ID,TIME,DV,EVID,AMT,CMT,MDV
-1,7.25,1,0,0,2,0
-2,2,0,0,0,2,0
-2,5,2,0,0,2,0
-3,30,0,0,0,2,0
-4,3,0,0,0,2,0
-4,8,1,0,0,2,0
-5,2,0,0,0,2,0
-5,4,0,0,0,2,0
-5,6,1,0,0,2,0
+ID,TIME,DV,EVID,AMT,CMT,MDV,TENTRY
+1,7.25,1,0,0,2,0,0
+2,2,0,0,0,2,0,0
+2,5,2,0,0,2,0,0
+3,30,0,0,0,2,0,0
+4,3,0,0,0,2,0,0
+4,8,1,0,0,2,0,3
+5,2,0,0,0,2,0,0
+5,4,0,0,0,2,0,2
+5,6,1,0,0,2,0,4
 ";
         let dir = tempfile::tempdir().unwrap();
         let p = prepare(dir.path(), TTE_MODEL, csv);
@@ -323,10 +323,13 @@ ID,TIME,DV,EVID,AMT,CMT,MDV
             p.population.subjects.iter().map(|s| s.record_rows.as_slice()).collect();
         assert_eq!(records, [&[1][..], &[3], &[4], &[5, 6], &[7, 8, 9]]);
 
+        // `simulate()` takes one record per subject on a single-event CMT (#3797).
+        let mut one_record = p.population.clone();
+        one_record.subjects.retain(|s| s.obs_records.len() == 1);
         let sims =
-            ferx_core::simulate_with_seed(&p.parsed.model, &p.population, &p.init_params, 1, 3)
+            ferx_core::simulate_with_seed(&p.parsed.model, &one_record, &p.init_params, 1, 3)
                 .unwrap();
-        assert!(!sims.is_empty());
+        assert_eq!(sims.len(), 3);
         assert!(sims.iter().all(|s| s.row.is_none()), "a sampled TTE row has no ROW");
 
         let sd: Vec<f64> = sdtab_rows(&p).iter().map(|r| r["ROW"]).collect();

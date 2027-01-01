@@ -1894,8 +1894,7 @@ const ODE_IOV_ONE_KAPPA: &str = r#"
 
 /// Worst gap between the adjoint's IOV AGQ gradient and a Richardson difference of
 /// production's population AGQ objective (`agq_population_nll`, which stacks `[η, κ]` per
-/// occasion) with the stacked EBE re-solved at every point. `tests::fd_oracle_agq` cannot
-/// serve IOV: its production objective is the non-IOV `agq_subject_objective_anchored`.
+/// occasion) with the stacked EBE re-solved at every point.
 pub(super) fn fd_oracle_agq_iov(m: &CompiledModel, s: &Subject, n_agq: usize, exact: bool) -> f64 {
     use crate::types::{HessianAnchor, Population};
     let pop = Population {
@@ -3025,15 +3024,16 @@ fn ss_window_gaps(
 /// jet — the window's derivative twice on a linear disposition (whose exact segment takes a
 /// span's jet), a wrong `TAD` jet on any: ∂f/∂η 1.0 / 1.1 / 0.35 off FD (D1 / R1 / F1, linear),
 /// 0.10–0.13 under `TAD`. The lagged seed extended its quiet leg by the window's jet as well:
-/// 0.42–0.77. Measured now on Linux: ∂f/∂η ≤ 1.5e-10, gradient ≤ 7.4e-9 over the cells.
+/// 0.42–0.77. Measured now on Linux: ∂f/∂η ≤ 3.2e-10, gradient ≤ 8.2e-9 over the cells.
 /// (`R1`'s saturable lag cell is left out: its FOCEI EBE has two modes 0.07 apart in `η_R1`,
 /// between which the reconverged oracle jumps under a 1e-3 step; its ∂f/∂η at the moved
 /// parameters' EBE is 5.6e-11 and its values match production to 8e-13.)
 ///
 /// Per PR (#3665: 163 s of the core coverage run) only the cells that caught a named defect
 /// run, on every case: SS linear (the window's jet twice), SS under `TAD`, SS lagged (the
-/// seed's quiet leg) and the `II = 2` overlap. The saturable and control cells run under
-/// `slow-tests` ([`oracle_cells`]).
+/// seed's quiet leg), the `II = 2` overlap, and `TAD` under an overlap at `II = 4` (#3786: the
+/// anchor moved to a multiple of `II` at the window's end, so ∂f/∂η was up to 1.8 times FD). The
+/// saturable and control cells and `TAD` at `II = 2` run under `slow-tests` ([`oracle_cells`]).
 #[test]
 fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverged_fd() {
     for case in ["D1", "R1", "F1"] {
@@ -3049,8 +3049,10 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
             (false, false, false, true, 2.0),
             (true, false, false, true, 4.0),
             (false, false, true, true, 4.0),
+            (false, true, false, true, 4.0),
+            (false, true, false, true, 2.0),
         ];
-        for (mm, tad, lag, ss, ii) in oracle_cells(cells, &[1, 2, 5, 8]) {
+        for (mm, tad, lag, ss, ii) in oracle_cells(cells, &[1, 2, 5, 8, 11]) {
             if case == "R1" && mm && lag {
                 continue;
             }
@@ -3065,6 +3067,37 @@ fn steady_state_over_a_moving_infusion_window_on_the_ode_walk_matches_reconverge
             );
         }
     }
+}
+
+/// Steady-state pulses that overlap more than `PULSES_INDIVIDUAL` times: 21 with `D1 = 5` h every
+/// 0.25 h. One entry then carries the count, and every derivative with it.
+#[test]
+fn many_overlapping_steady_state_pulses_match_reconverged_fd() {
+    for case in ["D1", "R1"] {
+        let (jac, grad) = ss_window_gaps(case, false, false, false, false, true, 0.25);
+        assert!(jac < 2e-9, "{case}: ∂f/∂η {jac:.2e}");
+        assert!(grad < 1e-7, "{case}: gradient {grad:.2e}");
+    }
+}
+
+/// A search that drives a modeled rate toward 0 makes the infusion outlast its interval any
+/// number of times over. A recording that listed every running pulse held an addition for each in
+/// every segment: 83,333 pulses took 1.2 GB for one subject, and a fit used all memory.
+#[test]
+fn a_recording_does_not_grow_with_the_overlapping_steady_state_pulses() {
+    let m = ss_window_model("D1", false, false, false, false);
+    let s = ss_window_subject(&m, "D1", true, 12.0);
+    let d1 = m.theta_names.iter().position(|n| n == "TVD1").expect("the duration");
+    // Hours of infusion every 12 h: all but two of the pulses end after the last sample.
+    let size = |hours: f64| {
+        let mut theta = m.default_params.theta.clone();
+        theta[d1] = hours;
+        let run = plan_forward(&m, &s, None, &theta, &probe_eta(m.n_eta), terms::layout1(m.n_eta));
+        run.expect("the subject records and serves").0.n_insts()
+    };
+    let (few, many) = (size(2_400.0), size(240_000.0));
+    // 2094 and 2490: the search for the ends in reach takes a step more per doubling.
+    assert!(many < 2 * few, "{few} instructions at 200 pulses, {many} at 20000");
 }
 
 /// The same windows on the closed-form event walk, with and without `SS=1`. A recording
@@ -4442,8 +4475,7 @@ fn one_sided_jacobian(
 /// two coincident breaks reads them as a single break does (arrivals landed, ends still
 /// contributing). `∂f/∂η` against the one-sided second-order difference of the production
 /// predictor, which is how the kinked cells are read. Mutations, each failing this test:
-/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g` (the covariate-change
-/// cells); `obs_group_reading` returning the state unflowed (the sample cells).
+/// dropping the `rec_right` / `rec_left` handling in `propagate_bounds_g`.
 #[test]
 fn breaks_on_a_fixed_record_are_served_and_match_one_sided_fd() {
     for ode in [false, true] {
@@ -5057,8 +5089,7 @@ fn route_lagged_zero_order_ss_model(tad: bool) -> CompiledModel {
 /// the SS train and the gap is O(1).
 #[test]
 fn ss_dose_into_a_route_lagged_zero_order_window_matches_reconverged_fd() {
-    const TIMES_ALL: [f64; 12] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 13.0, 15.0, 17.5, 20.0, 24.0];
-    const TIMES_TAD: [f64; 9] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 12.3, 12.6];
+    const TIMES: [f64; 12] = [0.4, 1.0, 3.0, 4.6, 6.0, 9.0, 11.9, 13.0, 15.0, 17.5, 20.0, 24.0];
     for tad in [false, true] {
         let m = route_lagged_zero_order_ss_model(tad);
         let s = subject(
@@ -5067,26 +5098,16 @@ fn ss_dose_into_a_route_lagged_zero_order_window_matches_reconverged_fd() {
                 DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0),
                 DoseEvent::new(12.0, 100.0, 1, 0.0, false, 0.0),
             ],
-            // The `TAD` cell stays inside the SS dose's first cycle (`< lag + II`): the walk's
-            // `TAD` anchor does not follow an SS dose's later cycle starts (`tad_referent`'s
-            // "arrival plus whole cycles"), so past the first wrap a dose of another lag
-            // re-anchors differently from the value path -- the `TAD`-with-a-lagged-SS-dose gap,
-            // independent of where the lag is spelled (measured: gap 2e-2 from t = 15).
-            if tad { &TIMES_TAD[..] } else { &TIMES_ALL[..] },
+            &TIMES,
             &[0.1, -0.08, 0.05],
         );
         let label = format!("route-lagged zero-order SS tad={tad}");
         let jac = jacobian_gap(&m, &s, &probe_eta(m.n_eta), &label);
+        let grad = parity(&m, &s);
+        eprintln!("{label}: ∂f/∂η {jac:.2e}; FOCEI gradient vs reconverged FD {grad:.2e}");
         assert!(jac < 2e-9, "{label}: ∂f/∂η {jac:.2e}");
-        // The FOCEI gradient is asserted without the `TAD` clock only: with it, the first-cycle
-        // observations give ∂f/∂η 5.8e-11 but a gradient 2.4e-5 off reconverged FD (measured,
-        // Linux) -- the `TAD`-with-a-lagged-SS-dose gap, open, not asserted away.
-        if !tad {
-            let grad = parity(&m, &s);
-            eprintln!("{label}: ∂f/∂η {jac:.2e}; FOCEI gradient vs reconverged FD {grad:.2e}");
-            // Measured 7.7e-8 on Linux.
-            assert!(grad < 1e-6, "{label}: gradient {grad:.2e}");
-        }
+        // Measured on Linux: 6.3e-9, and 7.4e-9 with `TAD`.
+        assert!(grad < 1e-7, "{label}: gradient {grad:.2e}");
     }
 }
 
@@ -5562,8 +5583,7 @@ fn an_iov_lagged_infusion_into_a_weibull_or_transit_kernel_matches_reconverged_f
 }
 
 /// One `SS=1` bolus at 0 (`II = 12`, an estimated lag of about 0.4 h) and nothing else, observed
-/// across four cycles: after the lagged arrival every later cycle start is a virtual pulse that
-/// `TAD` re-anchors to, with no real dose to take over the anchor.
+/// to 40 h: `TAD` counts from the lagged arrival throughout, with no later dose to take it over.
 fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
     let first = DoseEvent::new(0.0, 100.0, 1, if inf { 5.0 } else { 0.0 }, true, 12.0);
     subject(
@@ -5577,12 +5597,12 @@ fn ss_only_subject(m: &CompiledModel, inf: bool) -> Subject {
     )
 }
 
-/// A lagged `SS=1` dose into a `TAD`-reading right-hand side, observed past its first cycle: the
-/// walk's `TAD` anchor follows every later cycle start (a virtual pulse before the record, and
-/// each cycle after the lagged arrival), as `dosing::tad_referent` does for the value.
+/// A lagged `SS=1` dose into a `TAD`-reading right-hand side, observed past `II`: the walk's `TAD`
+/// anchor is the previous cycle's pulse up to the lagged arrival and that arrival after it, as
+/// `dosing::tad_referent` gives the value.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
-fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
+fn a_lagged_ss_dose_anchors_tad_at_its_arrival_past_ii() {
     // ~77 s for the three cells locally; the plain-`TAD` bolus is contained in the combined
     // clock's bolus, so it runs under `slow-tests` only.
     let cells = oracle_cells(
@@ -5598,8 +5618,7 @@ fn a_lagged_ss_dose_re_anchors_tad_at_every_later_cycle() {
         let m = clock_model(factor, true);
         let s = ss_only_subject(&m, inf);
         let (jac, grad) = measure(&m, &s, &[0, 1, 2, 3], &label);
-        // Measured on Linux (dev profile): dF/dEta <= 1.6e-11, FOCEI gradient <= 9.8e-8. Without
-        // the per-cycle anchor the gradient is 0.1 .. 1.3 off from the first cycle on.
+        // Measured on Linux (dev profile): dF/dEta <= 1.6e-11, FOCEI gradient <= 9.8e-8.
         assert!(jac < 2e-10 && grad < 1e-6, "{label}: {jac:.2e} / {grad:.2e}");
     }
 }
@@ -5657,11 +5676,10 @@ fn the_individual_parameter_scope_clause_is_only_reachable_by_a_hand_built_spec(
 }
 
 /// An SS dose into a built-in absorption kernel (`zero_order` / `first_order`, with a compartment
-/// `ALAG1` or a per-route `lag=`) on a right-hand side reading `TAD`, observed across four
-/// cycles: served by the plan, ∂f/∂η and the FOCEI gradient against reconverged FD. The route
-/// lag of the zero-order kernel moves its window, not the SS dose's arrival, so only its
-/// compartment-lag cells have the lagged-SS anchor; the route cells are the control that the
-/// per-cycle anchor leaves an unlagged SS dose unchanged.
+/// `ALAG1` or a per-route `lag=`) on a right-hand side reading `TAD`, observed to 36 h: served by
+/// the plan, ∂f/∂η and the FOCEI gradient against reconverged FD. The route lag of the zero-order
+/// kernel moves its window, not the SS dose's arrival, so only its compartment-lag cells have the
+/// lagged-SS anchor; the route cells are the unlagged control.
 #[test]
 fn ss_into_absorption_with_a_lag_on_a_tad_rhs_matches_reconverged_fd() {
     let times = [0.4, 4.0, 6.5, 10.5, 13.5, 16.0, 19.0, 22.5, 26.5, 28.0, 31.0, 36.5];
@@ -5683,8 +5701,7 @@ fn ss_into_absorption_with_a_lag_on_a_tad_rhs_matches_reconverged_fd() {
         assert!(s.has_periodic_ss_dose());
         let (jac, grad) = measure(&m, &s, &[0, 2, 3], label);
         // Measured on Linux (dev profile): dF/dEta <= 4.8e-8, FOCEI gradient <= 4.2e-8 (the
-        // first-order rows, whose periodic sum the value path truncates at 1e-10 relative);
-        // 1.8e-2 / 0.46 off on the zero-order compartment-lag row without the per-cycle anchor.
+        // first-order rows, whose periodic sum the value path truncates at 1e-10 relative).
         assert!(jac < 5e-7 && grad < 5e-7, "{label}: {jac:.2e} / {grad:.2e}");
     }
 }
@@ -6109,7 +6126,7 @@ const MR_JAC_BOUND: f64 = 1.5e-10;
 const MR_GRAD_BOUND: f64 = 1.5e-7;
 
 /// The plan's value pass is the value path's bits, and serving it at all says the plan holds
-/// no solver loop (`plan_values` declines a plan that is not `chunks_only`, and the default
+/// no solver loop (`plan_values` declines a plan that is not `is_exact`, and the default
 /// RK45 twin of these models is one). Mutation: the hook in `record_ode` removed -> the ODE
 /// twin is recorded, `plan_values` declines and the model is "not served".
 #[test]
@@ -6616,6 +6633,713 @@ fn an_ss_infusion_longer_than_its_interval_under_a_lag_matches_reconverged_fd() 
             assert_no_plan_failure(&m, &s, label);
             // ~100×: the Laplace oracle's floor here is far below the FOCEI one.
             assert!(lap < 5e-10, "{label}: Laplace gradient vs reconverged FD {lap:.2e}");
+        }
+    }
+}
+
+// ---- what a reverse is not asked for: held θ, and states nothing reads --------------------
+
+/// One place a θ enters by: the model, its subject, and the θ that enters there alone.
+struct Place {
+    label: &'static str,
+    src: String,
+    doses: Vec<DoseEvent>,
+    live: &'static str,
+}
+
+/// A drug amount, a response it drives, a response of its own with the only random effect, and
+/// `auc`, which nothing reads. Every θ but `TVKOWN` so reaches the predictions beside no effect,
+/// where a dropped edge cannot hide behind an effect that takes the same path.
+fn place_src(theta: &str, indiv: &str, structure: &str) -> String {
+    let own = |name: &str, line: &str| {
+        let given = indiv.contains(&format!("  {name} ="));
+        if given {
+            String::new()
+        } else {
+            line.to_string()
+        }
+    };
+    format!(
+        "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+         theta TVKIN(2.0, 0.01, 50.0)\n  theta TVKOUT(0.4, 0.01, 5.0)\n  \
+         theta TVKOWN(0.5, 0.01, 5.0)\n{theta}  omega ETA ~ 0.09\n  \
+         sigma PROP_ERR ~ 0.1 (sd)\n[individual_parameters]\n{}  V = TVV\n  KIN = TVKIN\n  \
+         KOUT = TVKOUT\n{}{indiv}[structural_model]\n  \
+         ode(states=[central, resp, own, auc])\n[odes]\n{structure}  \
+         d/dt(central) = -CL/V * central\n  \
+         d/dt(resp) = KIN - KOUT * (1 + central/V) * resp\n  \
+         d/dt(own) = 1 - KOWN * own * own\n  d/dt(auc) = central/V - 0.02 * auc * auc\n\
+         [scaling]\n  y = resp + central/V + own\n[error_model]\n  \
+         DV ~ proportional(PROP_ERR)\n",
+        own("CL", "  CL = TVCL\n"),
+        own("KOWN", "  KOWN = TVKOWN * exp(ETA)\n"),
+    )
+}
+
+/// The places a θ can enter by, each beside no random effect.
+fn places() -> Vec<Place> {
+    let bolus = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    let two = || vec![bolus(0.0), bolus(8.0)];
+    let modeled = |m: RateMode| {
+        vec![
+            DoseEvent::modeled(0.0, 100.0, 1, false, 0.0, m),
+            DoseEvent::modeled(8.0, 100.0, 1, false, 0.0, m),
+        ]
+    };
+    let place = |label, src, doses, live| Place { label, src, doses, live };
+    let plain = || place_src("", "", "");
+    let init =
+        |structure: &str| place_src("  theta TVA0(20.0, 1.0, 100.0)\n", "  A0 = TVA0\n", structure);
+    vec![
+        place("right-hand side", plain(), two(), "TVCL"),
+        place(
+            "bioavailability",
+            place_src("  theta TVF(0.8, 0.1, 5.0)\n", "  F1 = TVF\n", ""),
+            two(),
+            "TVF",
+        ),
+        place(
+            "lag",
+            place_src("  theta TVL(0.5, 0.01, 5.0)\n", "  LAGTIME = TVL\n", ""),
+            two(),
+            "TVL",
+        ),
+        place(
+            "duration",
+            place_src("  theta TVD(2.0, 0.1, 9.0)\n", "  D1 = TVD\n", ""),
+            modeled(RateMode::ModeledDuration),
+            "TVD",
+        ),
+        place(
+            "rate",
+            place_src("  theta TVR(40.0, 1.0, 900.0)\n", "  R1 = TVR\n", ""),
+            modeled(RateMode::ModeledRate),
+            "TVR",
+        ),
+        place("init", init("  init(central) = A0\n"), two(), "TVA0"),
+        place("reset", init("  init(central) = A0\n"), two(), "TVA0"),
+        place(
+            "steady state",
+            plain(),
+            vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0), bolus(8.0)],
+            "TVCL",
+        ),
+        place(
+            "absorption",
+            place_src("  theta TVKA(0.7, 0.01, 9.0)\n", "  KA = TVKA\n", "")
+                .replace("d/dt(central) = ", "d/dt(central) = first_order(ka=KA) "),
+            two(),
+            "TVKA",
+        ),
+        place(
+            "scaling",
+            place_src("  theta TVS(1.5, 0.1, 9.0)\n", "  SC = TVS\n", "")
+                .replace("y = resp", "y = SC * resp"),
+            two(),
+            "TVS",
+        ),
+        place(
+            "error model",
+            place_src("  theta TVM(1.5, 0.1, 9.0)\n", "", "").replace(
+                "proportional(PROP_ERR)",
+                "proportional(PROP_ERR * (if (TIME > 5.0) TVM else 1.0))",
+            ),
+            two(),
+            "TVM",
+        ),
+        place(
+            "covariate",
+            place_src("  theta TVW(0.75, 0.01, 2.0)\n", "  CL = TVCL * (WT/70)^TVW\n", "")
+                + "[covariates]\n  WT continuous\n",
+            two(),
+            "TVW",
+        ),
+        place(
+            "occasion",
+            plain()
+                .replace("  omega ETA ~ 0.09\n", "  omega ETA ~ 0.09\n  kappa KAP ~ 0.04\n")
+                .replace("exp(ETA)", "exp(ETA + KAP)")
+                + "[fit_options]\n  iov_column = OCC\n",
+            two(),
+            "TVCL",
+        ),
+        place(
+            "switch",
+            place_src("  theta TVT(1.6, 0.1, 9.0)\n", "  THR = TVT\n", "").replace(
+                "KOUT * (1 + central/V) * resp",
+                "(if (central/V > THR) 2 * KOUT else KOUT) * resp",
+            ),
+            two(),
+            "TVT",
+        ),
+        place("stiff", plain() + "[fit_options]\n  ode_method = rodas5p\n", two(), "TVCL"),
+    ]
+}
+
+/// The place's model and subject.
+fn placed(p: &Place, src: &str) -> (CompiledModel, Subject) {
+    let m = tight(parse_model_string(src).unwrap_or_else(|e| panic!("{}: {e}\n{src}", p.label)));
+    let times = [1.0, 3.0, 6.0, 7.5, 9.0, 12.0, 14.0, 20.0];
+    let mut s = subject_shell(p.doses.clone(), &times);
+    s.observations = (0..times.len()).map(|j| 3.0 + 0.4 * (1.3 * j as f64).sin()).collect();
+    if p.label == "reset" {
+        s.reset_times = vec![7.0];
+    }
+    if p.label == "covariate" {
+        let wt = |t: f64| HashMap::from([("WT".to_string(), if t > 7.0 { 95.0 } else { 60.0 })]);
+        s.covariates = wt(0.0);
+        s.dose_covariates = s.doses.iter().map(|d| wt(d.time)).collect();
+        s.obs_covariates = times.iter().map(|&t| wt(t)).collect();
+    }
+    if m.n_kappa > 0 {
+        s.occasions = times.iter().map(|&t| 1 + u32::from(t > 7.9)).collect();
+        s.dose_occasions = vec![1, 2];
+    }
+    (m, s)
+}
+
+/// What production takes from the reverses at an η off the mode: the packed gradient of FOCEI
+/// and of FOCE, and the covariance step's gradient and Hessian block along `axes`.
+fn from_reverses(m: &CompiledModel, s: &Subject, axes: &[usize], label: &str) -> [Vec<f64>; 3] {
+    reverses_at(m, s, &m.default_params, axes, label)
+}
+
+/// [`from_reverses`] for the template `p`.
+fn reverses_at(
+    m: &CompiledModel, s: &Subject, p: &ModelParameters, axes: &[usize], label: &str,
+) -> [Vec<f64>; 3] {
+    let x = pack_params(p);
+    let eta = probe_eta(m.n_eta + 2 * m.n_kappa);
+    let grad = |inter: bool| {
+        subject_adjoint_packed_gradient(m, s, p, &x, &eta, inter)
+            .unwrap_or_else(|| panic!("{label}: the gradient is served"))
+    };
+    let pt = PackedPoint::new(p, &x).expect("in range");
+    let (mut g, h) =
+        subject_adjoint_cov_block_with_gradient_at(m, s, &pt, &eta, Objective::Focei, axes)
+            .unwrap_or_else(|| panic!("{label}: the Hessian block is served"));
+    g.extend(h.iter());
+    let at = |g: Vec<f64>| axes.iter().map(|&i| g[i]).collect::<Vec<_>>();
+    [at(grad(true)), at(grad(false)), g]
+}
+
+/// The bytes the subject's plan keeps for its reverse.
+fn kept_bytes(m: &CompiledModel, s: &Subject) -> usize {
+    let theta = &m.default_params.theta;
+    let eta = probe_eta(m.n_eta + 2 * m.n_kappa);
+    let (rec, _, axes, lay) = resolve(m, s, theta, &eta, None).expect("resolves");
+    let f64s = crate::sens::num::vm::Layout::F64;
+    let (_, _, fwd) =
+        plan_forward_in(rec, s, lay.as_deref(), theta, None, &axes, f64s).expect("a plan");
+    fwd.tape_bytes()
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    assert!(v.iter().all(|x| x.is_finite()), "{v:?}");
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+/// A fit that holds θ (FIX) gets, for everything it estimates, the gradient and Hessian block of
+/// one that holds none, bit for bit, wherever the θ enters: with all but the θ of the place held
+/// (which then reaches the likelihood by that path alone), with the θ of the place held, and with
+/// every θ held. And it keeps less for its reverse. Mutations, each dropping the wanted mark on
+/// one edge: a segment's initial state, its captures, its outputs, its jumps (switch), a
+/// sub-plan's slots (steady state), an instruction's second operand.
+#[test]
+fn held_theta_leave_every_other_adjoint_bit_for_bit() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let infused = |t: f64| DoseEvent::new(t, 100.0, 1, 50.0, false, 0.0);
+    let pk = "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+              theta TVX(0.8, 0.01, 5.0)\n  omega ETA ~ 0.09\n  sigma S ~ 0.1 (sd)\n\
+              [individual_parameters]\n  CL = TVCL\n  V = TVV * exp(ETA)\n";
+    let diffusion = Place {
+        label: "diffusion",
+        src: format!(
+            "{pk}  F1 = TVX\n[structural_model]\n  ode(obs_cmt=central, states=[central])\n\
+             [odes]\n  d/dt(central) = -CL/V * central\n[diffusion]\n  central ~ 0.3\n\
+             [error_model]\n  DV ~ additive(S)\n"
+        ),
+        doses: vec![infused(0.0), infused(8.0)],
+        live: "TVX",
+    };
+    let closed_form = Place {
+        label: "closed form",
+        src: format!(
+            "{pk}  KA = TVX\n[structural_model]\n  pk one_cpt_oral(cl=CL, v=V, ka=KA)\n\
+             [error_model]\n  DV ~ proportional(S)\n"
+        ),
+        doses: places().remove(0).doses,
+        live: "TVX",
+    };
+    for p in places().into_iter().chain([diffusion, closed_form]) {
+        // Of the ODE plans, whose predictions some of the states reach by no random effect.
+        let plan_bytes = |m: &CompiledModel, s: &Subject| match p.label {
+            "diffusion" | "closed form" => 0,
+            _ => kept_bytes(m, s),
+        };
+        let (m, s) = placed(&p, &p.src);
+        let one = std::slice::from_ref(&s);
+        let names = &m.default_params.theta_names;
+        let n = names.len();
+        let at = names.iter().position(|t| t == p.live).expect("the place's θ");
+        let n_x = pack_params(&m.default_params).len();
+        let sets: [(&str, Vec<bool>); 3] = [
+            ("the others", (0..n).map(|i| i != at).collect()),
+            ("this one", (0..n).map(|i| i == at).collect()),
+            ("every one", vec![true; n]),
+        ];
+        // Variances and residual errors that are FIX as well: no adjoint of theirs is a plan's.
+        let mut fixed = m.default_params.clone();
+        fixed.omega_fixed.fill(true);
+        fixed.sigma_fixed.fill(true);
+        for (which, held) in sets {
+            let label = format!("{}, {which} held", p.label);
+            let axes: Vec<usize> = (0..n_x).filter(|&i| i >= n || !held[i]).collect();
+            let (all, full) = {
+                let _fit = kj::register(&m, one);
+                (from_reverses(&m, &s, &axes, &label), plan_bytes(&m, &s))
+            };
+            let (some, own) = {
+                let _fit = kj::register_held(&m, one, &held);
+                (reverses_at(&m, &s, &fixed, &axes, &label), plan_bytes(&m, &s))
+            };
+            for (what, (a, b)) in ["FOCEI", "FOCE", "Hessian"].iter().zip(all.iter().zip(&some)) {
+                assert_eq!(bits(a), bits(b), "{label}, {what}: {a:?} against {b:?}");
+            }
+            if !held[at] {
+                assert!(all[0][0].abs() > 1e-9, "{label}: the θ moves the objective");
+            }
+            assert!(own <= full, "{label}: kept {own} of {full}");
+            if which == "every one" && full > 0 {
+                assert!(own < full, "{label}: kept {own} of {full}");
+            }
+        }
+    }
+}
+
+/// The same for a mixture's class, whose individual parameters read a θ of their own: per class,
+/// the plan's reverse with one class's `CL` held.
+#[test]
+fn a_held_theta_of_one_mixture_class_leaves_the_others() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let src = place_src(
+        "  theta TVCL2(9.0, 0.1, 100.0)\n  theta P1(0.4, 0.01, 0.99)\n",
+        "  CL = if (MIXNUM == 1) TVCL else TVCL2\n",
+        "",
+    )
+    .replace(
+        "[individual_parameters]\n",
+        "[mixture]\n  nsub = 2\n  p(1) = P1\n[individual_parameters]\n",
+    );
+    let place = Place { label: "mixture", src, doses: places().remove(0).doses, live: "TVCL" };
+    let (m, s) = placed(&place, &place.src);
+    let theta = &m.default_params.theta;
+    let n = theta.len();
+    let eta = probe_eta(m.n_eta);
+    let l0 = crate::sens::num::vm::Layout::F64;
+    let reverse = |cls: usize| {
+        let _class = crate::parser::model_parser::MixtureClassGuard::enter(cls);
+        let (plan, f, fwd) = plan_forward_in(&m, &s, None, theta, None, &eta, l0).expect("a plan");
+        let (mut u, mut th) = (vec![0.0; eta.len()], vec![0.0; n]);
+        assert!(plan.reverse_from(&fwd, l0, 1, &mut u, &mut th, &vec![1.0; f.len()]));
+        (u, th)
+    };
+    let one = std::slice::from_ref(&s);
+    let names = &m.default_params.theta_names;
+    for (cls, own) in [(1, "TVCL"), (2, "TVCL2")] {
+        let (u, th) = {
+            let _fit = kj::register(&m, one);
+            reverse(cls)
+        };
+        for held in ["TVCL", "TVCL2"] {
+            let flags: Vec<bool> = names.iter().map(|t| t == held).collect();
+            let _fit = kj::register_held(&m, one, &flags);
+            let (hu, hth) = reverse(cls);
+            assert_eq!(bits(&u), bits(&hu), "class {cls}, {held} held");
+            for i in 0..n {
+                if !flags[i] {
+                    assert_eq!(th[i].to_bits(), hth[i].to_bits(), "{cls}, {held}: {}", names[i]);
+                }
+                assert_eq!(
+                    th[i] != 0.0,
+                    names[i] == own || !names[i].starts_with("TVCL") && names[i] != "P1"
+                );
+            }
+        }
+    }
+}
+
+/// Two fits of one model and subject at a time, which hold different θ: each gets its own
+/// gradient, whichever asks, on a thread that serves both in turn; and a computation inside a fit
+/// that holds none of its θ does not join it. A thread that runs no fit has every slope, and one
+/// that carries a fit's id has that fit's plans. Mutations: what is held read off the first entry
+/// found, whoever's it is (`SubjectKey::new`); the held θ left out of the plan's key's
+/// scope (`joins` on the fit alone), and the thread's last plan kept without its fit
+/// (`HotKey::fit`).
+#[test]
+fn two_fits_that_hold_other_theta_do_not_share_plans() {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+    let p = places().remove(0);
+    let (m, s) = placed(&p, &p.src);
+    let one = std::slice::from_ref(&s);
+    let n = m.default_params.theta.len();
+    let (x, eta) = (pack_params(&m.default_params), probe_eta(m.n_eta));
+    let grad = || {
+        subject_adjoint_packed_gradient(&m, &s, &m.default_params, &x, &eta, true).expect("served")
+    };
+    let all = {
+        let _fit = kj::register(&m, one);
+        grad()
+    };
+    let flags = |k: usize| (0..n).map(|i| i == k).collect::<Vec<_>>();
+    let _a = kj::register_held(&m, one, &flags(0));
+    let a = kj::current_fit();
+    let _b = kj::register_held(&m, one, &flags(1));
+    let b = kj::current_fit();
+    assert_ne!(a, b, "another set of held θ is another fit");
+    for _ in 0..2 {
+        for (fit, held) in [(a, 0), (b, 1)] {
+            let g = kj::in_fit(fit, grad);
+            for i in (0..n).filter(|&i| i != held) {
+                assert_eq!(g[i].to_bits(), all[i].to_bits(), "fit holding {held}: θ[{i}]");
+            }
+        }
+    }
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            assert_eq!(bits(&grad()), bits(&all), "on a thread that runs no fit");
+            let key = |fit| kj::in_fit(fit, || kj::SubjectKey::new(&m, &s, m.n_eta, n));
+            assert!(key(a) != key(b) && key(a) != key(0), "a worker carries its fit's");
+        });
+    });
+    let _none = kj::register(&m, one);
+    assert_eq!(bits(&grad()), bits(&all), "inside a fit, holding none");
+}
+
+/// A state no prediction is reached from keeps its value and nothing else: the gradients and the
+/// Hessian are, bit for bit, those of the same model with `1e-200 * auc` added to its readout,
+/// which rounds away: the state is read and every derivative of it is taken; wherever a θ enters, and where the
+/// state is read after all, by one path only (another endpoint's early record, the derivative of
+/// a state that is read, a switch), nothing is dropped. Mutations: a state read only in an earlier
+/// segment, or only through another state's derivative, taken for unread (`reach::unread` on
+/// the last segment alone, without `needed_states`).
+#[test]
+fn an_unread_state_leaves_every_adjoint_bit_for_bit() {
+    let two = places().remove(0).doses;
+    let y = "  y = resp + central/V + own";
+    let mut cells: Vec<(Place, bool)> = places().into_iter().map(|p| (p, true)).collect();
+    let mut read = |label, src: String| {
+        cells.push((Place { label, src, doses: two.clone(), live: "TVCL" }, false));
+    };
+    let plain = || place_src("", "", "");
+    read(
+        "another endpoint",
+        plain().replace(y, "  y[CMT=1] = resp + central/V + own\n  y[CMT=2] = 1 + auc"),
+    );
+    read("a read state's derivative", plain().replace("= 1 - KOWN", "= 1 + 0.1 * auc - KOWN"));
+    read("a switch", plain().replace("d/dt(own) = 1 -", "d/dt(own) = (if (auc > 1.5) 2 else 1) -"));
+    let auc = plain().replace("central/V - 0.02 * auc * auc", "central/V");
+    cells.push((Place { label: "area", src: auc, doses: two.clone(), live: "TVCL" }, true));
+    for (p, unread) in cells {
+        let twin = if p.label == "another endpoint" {
+            p.src.replace(
+                "  y[CMT=1] = resp + central/V + own",
+                "  y[CMT=1] = resp + central/V + own + 1e-200 * auc",
+            )
+        } else {
+            p.src.replace("+ own\n[error", "+ own + 1e-200 * auc\n[error")
+        };
+        assert_ne!(twin, p.src, "{}", p.label);
+        let run = |src: &str| {
+            let (m, mut s) = placed(&p, src);
+            if p.label == "another endpoint" {
+                s.obs_cmts[1] = 2;
+            }
+            let axes: Vec<usize> = (0..pack_params(&m.default_params).len()).collect();
+            (from_reverses(&m, &s, &axes, p.label), kept_bytes(&m, &s))
+        };
+        let ((own, kept), (full, whole)) = (run(&p.src), run(&twin));
+        for (what, (a, b)) in ["FOCEI", "FOCE", "Hessian"].iter().zip(own.iter().zip(&full)) {
+            assert_eq!(bits(a), bits(b), "{}, {what}: {a:?} against {b:?}", p.label);
+        }
+        eprintln!("{}: kept {kept} of {whole}", p.label);
+        // A reverse needs no value of a state that enters linearly: an area keeps nothing anyway.
+        // Where the right-hand side switches, every state is taken for read.
+        let less = unread && !["area", "switch"].contains(&p.label);
+        assert_eq!(kept < whole, less, "{}: kept {kept} of {whole}", p.label);
+    }
+}
+
+// ---- breaks that nearly share an instant (#3764) -----------------------------------------
+
+/// The model of the near-tie cells: `pk one_cpt_iv` or its ODE twin with an estimated infusion
+/// rate `R1`, lag `ALAG1` and bioavailability `F1`, each with an η where it is estimated
+/// (`ETA_CL`, then these in this order). `WT` scales the clearance and differs between records, so
+/// that every closed-form cell takes the event walk: with constant covariates a lagged bolus is
+/// superposed.
+fn near_tie_model(ode: bool, rate: bool, lag: bool, f: bool) -> CompiledModel {
+    let mut theta = String::from("  theta TVCL(3.0, 0.01, 100)\n  theta TVV(30, 0.1, 1000)\n");
+    let mut omega = String::from("  omega ETA_CL ~ 0.1\n");
+    let mut indiv = String::from("  CL = TVCL*(WT/70)*exp(ETA_CL)\n  V = TVV\n");
+    for (on, name, start) in [(rate, "R1", 3.0), (lag, "ALAG1", 0.5), (f, "F1", 1.0)] {
+        if on {
+            theta += &format!("  theta TV{name}({start}, 0.001, 1000)\n");
+            omega += &format!("  omega ETA_{name} ~ 0.1\n");
+            indiv += &format!("  {name} = TV{name}*exp(ETA_{name})\n");
+        }
+    }
+    let structure = if ode {
+        "  ode(states=[central])\n[odes]\n  d/dt(central) = -CL/V * central\n[scaling]\n  y = central / V\n"
+    } else {
+        "  pk one_cpt_iv(cl=CL, v=V)\n"
+    };
+    let src = format!(
+        "[parameters]\n{theta}{omega}  sigma PROP ~ 0.15 (sd)\n[individual_parameters]\n{indiv}\
+         [structural_model]\n{structure}[covariates]\n  WT continuous\n[error_model]\n  DV ~ proportional(PROP)\n"
+    );
+    tight(parse_model_string(&src).unwrap())
+}
+
+/// A pair of breaks close to each other at the η a plan is recorded at, and apart at the η it
+/// then meets.
+struct NearTie {
+    label: &'static str,
+    /// Which of `R1`, `ALAG1`, `F1` the model estimates.
+    estimates: [bool; 3],
+    doses: Vec<DoseEvent>,
+    obs: Vec<f64>,
+    /// A covariate-change record (`EVID=2`).
+    record: Option<f64>,
+    /// The values of `R1`, `ALAG1` or `F1` (the one that moves) at the two points.
+    recorded: f64,
+    met: f64,
+    /// Whether the two points have the same order of breaks, so that the recorded plan serves
+    /// the second one; it must decline it otherwise.
+    same_order: bool,
+}
+
+fn near_tie_cells() -> Vec<NearTie> {
+    let ss = || vec![DoseEvent::modeled(0.0, 100.0, 1, true, 12.0, RateMode::ModeledRate)];
+    let obs = || vec![0.5, 1.0, 2.0, 4.0, 6.0, 9.0, 11.9];
+    let rate = |label, d0: f64, d1: f64, same_order| NearTie {
+        label,
+        estimates: [true, false, false],
+        doses: ss(),
+        obs: obs(),
+        record: None,
+        recorded: 100.0 / d0,
+        met: 100.0 / d1,
+        same_order,
+    };
+    let bolus = |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0);
+    // `0 + 2` h, then drug left for the later samples.
+    let window = || vec![DoseEvent::new(0.0, 100.0, 1, 50.0, false, 0.0)];
+    // A lag `1e-10` h below or above 0.5 h, then 0.25 h further that way; `at` is sampled.
+    let lag = |label, doses, side: i32, at: f64| NearTie {
+        label,
+        estimates: [false, true, false],
+        doses,
+        obs: vec![1.0, at, at + 0.8, 8.0],
+        record: None,
+        recorded: 0.5 + 1e-10 * f64::from(side),
+        met: 0.5 + 0.25 * f64::from(side),
+        same_order: true,
+    };
+    vec![
+        // A 33 h steady-state window every 12 h: earlier pulses stop at 21 h and at 9 h.
+        rate("a pulse ends just before a sample", 33.0 - 1e-10, 32.5, true),
+        rate("a pulse ends before a sample, then just before it", 32.5, 33.0 - 1e-10, true),
+        rate("a pulse ends just after a sample", 33.0 + 1e-10, 33.5, true),
+        rate("a pulse ends just before a sample, then after it", 33.0 - 1e-10, 33.5, false),
+        rate("a pulse ends just after the dose", 24.0 + 1e-10, 24.4, true),
+        rate("a pulse ends after the dose, then just after it", 24.4, 24.0 + 1e-10, true),
+        // The pulse still running at the last sample (11.9 h) stops at 11.95 h, then at 11 h.
+        rate("a pulse ends past the last sample, then before it", 23.95, 23.0, false),
+        // The pulse's end and a fixed bolus: with no lag the bolus is a break of its own.
+        NearTie {
+            doses: ss().into_iter().chain([bolus(9.0)]).collect(),
+            obs: vec![1.0, 4.0, 8.0, 10.0, 11.9],
+            ..rate("a pulse ends just before a bolus", 33.0 - 1e-10, 32.5, true)
+        },
+        NearTie {
+            doses: ss().into_iter().chain([bolus(9.0)]).collect(),
+            obs: vec![1.0, 4.0, 8.0, 10.0, 11.9],
+            ..rate("a pulse ends just after a bolus", 33.0 + 1e-10, 33.5, true)
+        },
+        lag("a lagged bolus arrives just before a sample", vec![bolus(0.0), bolus(5.0)], -1, 5.5),
+        lag("a lagged bolus arrives just after a sample", vec![bolus(0.0), bolus(5.0)], 1, 5.5),
+        lag("a lagged window ends just before a sample", window(), -1, 2.5),
+        lag("a lagged window ends just after a sample", window(), 1, 2.5),
+        NearTie {
+            record: Some(2.5),
+            ..lag("a lagged window ends just before a covariate change", window(), -1, 2.2)
+        },
+        NearTie {
+            record: Some(2.5),
+            ..lag("a lagged window ends just after a covariate change", window(), 1, 2.2)
+        },
+        NearTie {
+            record: Some(5.5),
+            ..lag(
+                "a lagged bolus arrives just before a covariate change",
+                vec![bolus(0.0), bolus(5.0)],
+                -1,
+                5.2,
+            )
+        },
+        NearTie {
+            record: Some(5.5),
+            ..lag(
+                "a lagged bolus arrives just after a covariate change",
+                vec![bolus(0.0), bolus(5.0)],
+                1,
+                5.2,
+            )
+        },
+        // The arrival, a sample and a steady-state record all within 1e-12 h: the arriving dose
+        // is not yet reset at its own time.
+        NearTie {
+            label: "a lagged bolus arrives just before a sample and a steady-state record",
+            estimates: [false, true, false],
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(5.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(8.0, 100.0, 1, 0.0, true, 12.0),
+            ],
+            obs: vec![4.0, 8.0 - 3e-13, 9.0, 14.0],
+            record: None,
+            recorded: 3.0 - 6e-13,
+            met: 2.5,
+            same_order: true,
+        },
+        // `20.7 + 0.9` lies one rounding step before 21.6: the window's end and the next
+        // arrival, a tie on paper. `F1` moves the end away from the arrival.
+        NearTie {
+            label: "a window end one rounding step before the next arrival",
+            estimates: [false, true, true],
+            doses: vec![
+                DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0),
+                DoseEvent::new(20.7, 90.0, 1, 100.0, false, 0.0),
+                DoseEvent::new(21.6, 90.0, 1, 100.0, false, 0.0),
+            ],
+            obs: vec![10.0, 21.4, 22.7, 24.7, 28.7],
+            record: None,
+            recorded: 1.0,
+            met: 0.8,
+            same_order: true,
+        },
+    ]
+}
+
+/// A plan recorded where two breaks nearly share an instant is right wherever its guards hold,
+/// and the plain prediction is the reference (#3764). The walk used to take breaks within
+/// `1e-9` h for one instant and to guard only their order, so a plan recorded with a pulse's
+/// end `1e-10` h before a sample served every earlier end without the time in between: 14 % off
+/// at 11.9 h. Each cell records at one η and meets the other: the plan serves it where the order
+/// of the breaks is the same and declines it where it is not, and values and `∂f/∂η` of whatever
+/// serves match the plain prediction and its difference at the second point. The ODE
+/// twin's walk guards its own tolerances, so there only the values and derivatives are checked.
+///
+/// Mutations, each failing this test: a `1e-9` h tolerance back in
+/// `compute_propagation_bounds`' merge, in `propagate_bounds_g`'s break positions, its left edge,
+/// its record edges, or its two groupings of coincident breaks together (either one alone
+/// changes nothing); `active_rates_g` deciding at the midpoint (the rounding-step
+/// cell); the reach of `ResetGate::at_segment_indexed` back to `EVENT_MATCH_TOL` (the
+/// steady-state record cell); the first pulse end past the last event left out of the guards
+/// (the last-sample cell).
+#[test]
+fn a_plan_recorded_at_a_near_tie_is_right_where_it_serves() {
+    for ode in [false, true] {
+        for c in near_tie_cells() {
+            let label = format!("{} / {}", if ode { "ODE" } else { "closed form" }, c.label);
+            let [rate, lag, f] = c.estimates;
+            let m = near_tie_model(ode, rate, lag, f);
+            let theta = m.default_params.theta.clone();
+            // The moving parameter is the last one estimated, its θ and η with it.
+            let eta_at = |v: f64| {
+                let mut eta = vec![0.0; m.n_eta];
+                eta[m.n_eta - 1] = (v / theta[theta.len() - 1]).ln();
+                eta
+            };
+            let (recorded, met) = (eta_at(c.recorded), eta_at(c.met));
+            let mut s = subject_shell(c.doses.clone(), &c.obs);
+            let wt = |v: f64| HashMap::from([("WT".to_string(), v)]);
+            s.covariates = wt(70.0);
+            s.dose_covariates = vec![wt(70.0); s.doses.len()];
+            s.obs_covariates = (0..c.obs.len()).map(|j| wt(70.0 + 5.0 * j as f64)).collect();
+            if let Some(t) = c.record {
+                s.pk_only_times = vec![t];
+                s.pk_only_raw_times = vec![t];
+                s.pk_only_covariates = vec![wt(140.0)];
+                s.pk_only_occasions = vec![1];
+            }
+            let layout = terms::layout1(m.n_eta);
+            let lanes = layout.lanes();
+            let plain = |eta: &[f64]| crate::pk::compute_predictions_with_tv(&m, &s, &theta, eta);
+            let worst_value = |du: &[f64], eta: &[f64]| {
+                let want = plain(eta);
+                let mut worst = 0.0f64;
+                for (j, w) in want.iter().enumerate() {
+                    let got = du[j * lanes];
+                    assert!(got.is_finite() && w.is_finite(), "{label}: {got} vs {w}");
+                    worst = worst.max((got - w).abs() / w.abs().max(1e-3));
+                }
+                worst
+            };
+
+            let (plan, du, _) = plan_forward(&m, &s, None, &theta, &recorded, layout)
+                .unwrap_or_else(|| panic!("{label}: no plan at the recorded point"));
+            let at_recorded = worst_value(&du, &recorded);
+            // The plan itself at the second point, not one recorded there.
+            if !ode {
+                let mut u = vec![0.0; m.n_eta * lanes];
+                let mut p = vec![0.0; theta.len() * lanes];
+                for k in 0..m.n_eta {
+                    u[k * lanes] = met[k];
+                    u[k * lanes + 1 + k] = 1.0;
+                }
+                for (j, &v) in theta.iter().enumerate() {
+                    p[j * lanes] = v;
+                }
+                let own = serve_forward(&plan, layout, &u, &p, c.obs.len());
+                assert_eq!(own.is_some(), c.same_order, "{label}: the recorded plan serves");
+            }
+            let (_, du, _) = plan_forward(&m, &s, None, &theta, &met, layout)
+                .unwrap_or_else(|| panic!("{label}: no plan at the second point"));
+            let at_met = worst_value(&du, &met);
+            // At a near tie the central difference would cross it: the second-order difference
+            // toward the recorded point, whose breaks have the same order.
+            let near_met = rate && [33.0, 24.0].iter().any(|d| (100.0 / c.met - d).abs() < 1e-6);
+            let h = 1e-6;
+            let fd = if near_met {
+                let toward = recorded[m.n_eta - 1] - met[m.n_eta - 1];
+                one_sided_jacobian(&m, &s, &theta, &met, toward.signum())
+            } else {
+                DMatrix::from_fn(c.obs.len(), m.n_eta, |j, k| {
+                    let at = |d: f64| {
+                        let mut e = met.clone();
+                        e[k] += d;
+                        plain(&e)[j]
+                    };
+                    (at(h) - at(-h)) / (2.0 * h)
+                })
+            };
+            let mut jac = 0.0f64;
+            for j in 0..c.obs.len() {
+                for k in 0..m.n_eta {
+                    let (got, fd) = (du[j * lanes + 1 + k], fd[(j, k)]);
+                    assert!(got.is_finite() && fd.is_finite(), "{label}: {got} vs {fd}");
+                    jac = jac.max((got - fd).abs() / (1.0 + fd.abs()));
+                }
+            }
+            eprintln!("{label}: values {at_recorded:.1e} {at_met:.1e}, dF/dEta vs FD {jac:.1e}");
+            // Measured (macOS): values equal to the bit in the closed form, <= 3.0e-14 in the ODE;
+            // derivatives <= 1.1e-9, and 9.6e-8 at a near tie (the difference's own error).
+            let value_tol = if ode { 1e-11 } else { 1e-14 };
+            let jac_tol = if near_met { 1e-6 } else { 1e-8 };
+            assert!(at_recorded < value_tol, "{label}: at the recorded point {at_recorded:.2e}");
+            assert!(at_met < value_tol, "{label}: at the second point {at_met:.2e}");
+            assert!(jac < jac_tol, "{label}: dF/dEta vs FD {jac:.2e}");
         }
     }
 }

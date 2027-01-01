@@ -52,11 +52,14 @@
 //! put.
 
 use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupMember};
+use crate::estimation::saem::closed_form_mu_ref;
 use crate::parser::model_parser::{BinOp, Expression};
 use crate::types::{CompiledModel, ModelParameters, MuTransform, OmegaMatrix, Population, Subject};
+use ferx_model::dist::StandardNormal;
+use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{Cholesky, DMatrix, DVector};
 use rand::{Rng, RngExt};
-use rand_distr::StandardNormal;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -73,6 +76,8 @@ enum MuRow<'m> {
     /// A covariate mu-reference member: `μ = g(A_i(θ))`, with the indices of
     /// the thetas its typical value reads.
     Member(GroupMember<'m>, Vec<usize>),
+    /// An η whose θ the data read beside `φ`: not re-centred, its θ on the random walk.
+    Beside,
 }
 
 impl MuRow<'_> {
@@ -81,12 +86,13 @@ impl MuRow<'_> {
             MuRow::Anchor { theta_idx } => {
                 let t = theta[*theta_idx];
                 if t > 0.0 {
-                    t.ln()
+                    t.pln()
                 } else {
                     f64::NAN
                 }
             }
             MuRow::Member(m, _) => m.mu(theta, subject),
+            MuRow::Beside => 0.0,
         }
     }
 }
@@ -101,14 +107,14 @@ pub(crate) struct BetaCoord {
 impl BetaCoord {
     fn to_beta(self, theta: f64) -> f64 {
         if self.log {
-            theta.ln()
+            theta.pln()
         } else {
             theta
         }
     }
     fn to_theta(self, beta: f64) -> f64 {
         if self.log {
-            beta.exp()
+            beta.pexp()
         } else {
             beta
         }
@@ -159,7 +165,7 @@ impl<'m> MuDesign<'m> {
         // Plain log anchors on a free theta.
         let mut anchor: Vec<Option<usize>> = vec![None; n_eta];
         for (ei, ename) in model.eta_names.iter().enumerate() {
-            if let Some(mr) = model.mu_refs.get(ename) {
+            if let Some(mr) = closed_form_mu_ref(model, ename) {
                 if mr.log_transformed() {
                     if let Some(ti) = model.theta_names.iter().position(|t| t == &mr.theta_name) {
                         if is_free(ti) {
@@ -228,6 +234,14 @@ impl<'m> MuDesign<'m> {
             }
         }
 
+        // The move is Metropolis-corrected, so it runs for the others: a zero row is exact.
+        let beside = model.indiv_param_partials.beside_phi();
+        for (row, ename) in rows.iter_mut().zip(&model.eta_names) {
+            let log = model.mu_refs.get(ename).is_some_and(|m| m.log_transformed());
+            if row.is_none() && log && beside.contains(ename) {
+                *row = Some(MuRow::Beside);
+            }
+        }
         let rows: Vec<MuRow<'m>> = rows.into_iter().collect::<Option<Vec<_>>>()?;
         // Drop anchor coordinates no row reads any more (an anchor superseded
         // by its eta's group, whose theta the group did not keep).
@@ -439,7 +453,7 @@ impl<'m> MuDesign<'m> {
         if !log_alpha.is_finite() && log_alpha != f64::INFINITY {
             return (DrawOutcome::RejectedMetropolis, log_alpha);
         }
-        if log_alpha < 0.0 && rng.random::<f64>().ln() >= log_alpha {
+        if log_alpha < 0.0 && rng.random::<f64>().pln() >= log_alpha {
             return (DrawOutcome::RejectedMetropolis, log_alpha);
         }
         for (eta, e) in etas.iter_mut().zip(etas_new) {
@@ -463,6 +477,7 @@ fn design_reads(rows: &[MuRow<'_>], t: usize) -> bool {
     rows.iter().any(|r| match r {
         MuRow::Anchor { theta_idx } => *theta_idx == t,
         MuRow::Member(_, ts) => ts.contains(&t),
+        MuRow::Beside => false,
     })
 }
 

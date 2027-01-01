@@ -22,7 +22,9 @@
 //! it contributes 0 and skips its evaluation.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
+use crate::estimation::mstep_newton::ValueGradInfo;
 use crate::estimation::nn_theta_gradient::NnGradPlan;
 use crate::estimation::pred_memo::{memoized, MemoSlot};
 use crate::pk::EventPkParams;
@@ -65,6 +67,216 @@ fn obs_dvar_dlogsigma(
         Some(m) => model.error_spec.dvar_dlogsigma_scaled(err_key, k, f, sigma_values, m),
         None => model.error_spec.dvar_dlogsigma(err_key, k, f, sigma_values),
     }
+}
+
+/// The residual error of a subject's rows at one θ and η: which row takes which variance.
+struct RowErrors<'a> {
+    model: &'a CompiledModel,
+    fremtype: &'a [u16],
+    /// The residual endpoint of each row, a covariate selector or its CMT (#658).
+    keys: std::borrow::Cow<'a, [usize]>,
+    /// The residual-magnitude multipliers (#484/#1029), functions of θ, covariates and TIME, never
+    /// of η.
+    mult: Option<Vec<Vec<f64>>>,
+    /// The `iiv_on_ruv` factor `exp(2·η_ruv)` (#409).
+    ruv_scale: f64,
+}
+
+/// One row's variance `v`, what `iiv_on_ruv` scales it by, and its σ where it is a FREM covariate
+/// row, which scores against that σ and not the PK residual error.
+#[derive(Clone, Copy)]
+struct RowVariance {
+    v: f64,
+    scale: f64,
+    frem: Option<f64>,
+}
+
+impl<'a> RowErrors<'a> {
+    fn new(model: &'a CompiledModel, subject: &'a Subject, theta: &[f64], eta: &[f64]) -> Self {
+        Self {
+            model,
+            fremtype: &subject.fremtype,
+            keys: model.error_spec.obs_keys(subject),
+            mult: model.ruv_obs_mult(subject, theta),
+            ruv_scale: model.residual_var_scale(eta),
+        }
+    }
+
+    /// The variances of the FREM covariate rows at σ (`build_frem_r_override`).
+    fn frem(&self, sigma: &[f64]) -> Option<Vec<Option<f64>>> {
+        let config = self.model.frem_config.as_ref();
+        crate::stats::likelihood::build_frem_r_override(config, self.fremtype, sigma)
+    }
+
+    fn mult(&self, j: usize) -> Option<&[f64]> {
+        self.mult.as_ref().map(|m| m[j].as_slice())
+    }
+
+    /// Row `j`'s variance at the prediction `f`, `frem` from [`Self::frem`]. The guard protects
+    /// `ln 0` only: a valid small variance stays as it is (#2441).
+    fn at(&self, j: usize, f: f64, sigma: &[f64], frem: &Option<Vec<Option<f64>>>) -> RowVariance {
+        let frem = frem.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
+        let scale = if frem.is_some() { 1.0 } else { self.ruv_scale };
+        let v = match frem {
+            Some(v) => v.max(1e-12),
+            None => crate::stats::residual_error::guard_variance(
+                self.model.residual_variance_at_scaled(self.keys[j], f, sigma, self.mult(j))
+                    * scale,
+            ),
+        };
+        RowVariance { v, scale, frem }
+    }
+
+    /// `∂V_j/∂f_j`; zero for a FREM covariate row.
+    fn d_f(&self, j: usize, f: f64, sigma: &[f64], row: RowVariance) -> f64 {
+        let spec = &self.model.error_spec;
+        match (row.frem, self.mult(j)) {
+            (Some(_), _) => 0.0,
+            (None, Some(m)) => spec.dvar_df_scaled(self.keys[j], f, sigma, m) * row.scale,
+            (None, None) => spec.dvar_df(self.keys[j], f, sigma) * row.scale,
+        }
+    }
+
+    /// `∂V_j/∂(ln σ_k)`; zero unless `σ_k` enters row `j`'s endpoint.
+    fn d_log_sigma(&self, j: usize, k: usize, f: f64, sigma: &[f64], row: RowVariance) -> f64 {
+        let (key, mult) = (self.keys[j], self.mult(j));
+        obs_dvar_dlogsigma(self.model, key, k, f, sigma, mult, row.frem) * row.scale
+    }
+}
+
+/// The score in `ln σ_k` over rows with `errors`, and each row's `∂V_j/∂(ln σ_k)`.
+fn sigma_score(
+    errors: &RowErrors<'_>, k: usize, preds: &[f64], sigma: &[f64], rows: &[RowVariance],
+    residuals: &[f64],
+) -> (f64, Vec<f64>) {
+    let dv = |j: usize| errors.d_log_sigma(j, k, preds[j], sigma, rows[j]);
+    let dv: Vec<f64> = (0..rows.len()).map(dv).collect();
+    let grad = (0..rows.len()).map(|j| dv[j] * d_nll_d_v(residuals[j], rows[j].v)).sum();
+    (grad, dv)
+}
+
+/// The score of the Gaussian rows in every `ln σ_k`, at predictions `preds`.
+pub(crate) fn sigma_scores(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &[f64],
+    sigma: &[f64],
+) -> Vec<f64> {
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem = errors.frem(sigma);
+    let rows: Vec<_> =
+        preds.iter().enumerate().map(|(j, &f)| errors.at(j, f, sigma, &frem)).collect();
+    let residuals: Vec<f64> = subject.observations.iter().zip(preds).map(|(y, f)| y - f).collect();
+    (0..sigma.len()).map(|k| sigma_score(&errors, k, preds, sigma, &rows, &residuals).0).collect()
+}
+
+/// Row by row, the score's factor in `V`: `∂(½ ln V + ½ r²/V)/∂V`.
+fn d_nll_d_v(resid: f64, v: f64) -> f64 {
+    0.5 * (1.0 / v - resid * resid / (v * v))
+}
+
+/// A numerical M-step that moves σ alone: every draw's rows at the predictions, which no σ moves.
+/// The value, the score and the expected information are those of [`obs_nll_subject_score`] with
+/// every θ pinned, without its per-θ parts and its set-up per evaluation.
+pub(crate) struct SigmaRows<'a> {
+    /// Per draw the observations, the predictions and the rows' errors.
+    draws: Vec<(&'a [f64], Vec<f64>, RowErrors<'a>)>,
+}
+
+impl<'a> SigmaRows<'a> {
+    /// `draws` rows in all, `of(i)` the subject, the η and the predictions of the `i`-th.
+    pub(crate) fn new<'e>(
+        model: &'a CompiledModel, theta: &[f64], draws: usize,
+        of: impl Fn(usize) -> (&'a Subject, &'e [f64], Vec<f64>) + Sync,
+    ) -> Self {
+        let draws = crate::par::map(draws, |i| {
+            let (subject, eta, preds) = of(i);
+            (subject.observations.as_slice(), preds, RowErrors::new(model, subject, theta, eta))
+        });
+        Self { draws }
+    }
+
+    /// The sum over the draws at σ, in `ln σ` of the `free` ones. Without `info` the value alone.
+    pub(crate) fn score(&self, sigma: &[f64], free: &[usize], info: bool) -> ValueGradInfo {
+        let m = free.len();
+        let per = crate::par::map(self.draws.len(), |i| {
+            let mut out = ValueGradInfo { val: 0.0, grad: vec![], info: vec![] };
+            if info {
+                (out.grad, out.info) = (vec![0.0; m], vec![0.0; m * m]);
+            }
+            let (observations, preds, errors) = &self.draws[i];
+            let frem = errors.frem(sigma);
+            let mut dv = vec![0.0; out.grad.len()];
+            for (j, (y, &f)) in observations.iter().zip(preds).enumerate() {
+                let row = errors.at(j, f, sigma, &frem);
+                let (v, resid) = (row.v, y - f);
+                out.val += 0.5 * (v.pln() + resid * resid / v);
+                for (dv, &k) in dv.iter_mut().zip(free) {
+                    *dv = errors.d_log_sigma(j, k, f, sigma, row);
+                }
+                for a in 0..dv.len() {
+                    out.grad[a] += dv[a] * d_nll_d_v(resid, v);
+                    for b in 0..m {
+                        out.info[a * m + b] += 0.5 * dv[a] * dv[b] / (v * v);
+                    }
+                }
+            }
+            out
+        });
+        let mut sum = ValueGradInfo { val: 0.0, grad: vec![0.0; m], info: vec![0.0; m * m] };
+        for one in per {
+            sum.val += one.val;
+            sum.grad.iter_mut().zip(&one.grad).for_each(|(a, b)| *a += b);
+            sum.info.iter_mut().zip(&one.info).for_each(|(a, b)| *a += b);
+        }
+        sum
+    }
+}
+
+/// Whether a subject's rows are scored one by one, each observed.
+fn by_row(model: &CompiledModel) -> bool {
+    !matches!(model.bloq_in_force(), BloqMethod::M3) && !model.residual_is_dense()
+}
+
+/// The part of a subject's `−log p(y | η)` that σ is in, at the predictions, for every residual
+/// error.
+pub(crate) fn sigma_nll(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], preds: &[f64],
+    sigma: &[f64],
+) -> f64 {
+    if by_row(model) {
+        let errors = RowErrors::new(model, subject, theta, eta);
+        let draws = vec![(subject.observations.as_slice(), preds.to_vec(), errors)];
+        return SigmaRows { draws }.score(sigma, &[], false).val;
+    }
+    let cov = model.residual_cov_theta(theta);
+    obs_nll_subject_from_preds(model, subject, preds, theta, sigma, cov, eta)
+}
+
+/// A subject's score in `ln σ` of the `free` ones at `z = [η, κ…]`, for every residual error, and
+/// the scale of a step on it: the expected information of its rows as if each were observed and
+/// independent. A step's fixed point is where the score is zero, whatever the scale, and
+/// `sigma_scoring_step` shortens one that is too long.
+pub(crate) fn sigma_score_info(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], z: &[f64], preds: &[f64],
+    sigma: &[f64], free: &[usize],
+) -> ValueGradInfo {
+    let eta = &z[..model.n_eta];
+    let exact = (!by_row(model)).then(|| match exact_data_score(model, subject, theta, sigma, z) {
+        Some((_, _, d)) => free.iter().map(|&k| sigma[k] * d[k]).collect(),
+        None => {
+            let nll = |k: usize, by: f64| {
+                let mut sigma = sigma.to_vec();
+                sigma[k] *= by;
+                sigma_nll(model, subject, theta, eta, preds, &sigma)
+            };
+            let h = 1e-5;
+            free.iter().map(|&k| (nll(k, 1.0 + h) - nll(k, 1.0 - h)) / (2.0 * h)).collect()
+        }
+    });
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let rows = SigmaRows { draws: vec![(subject.observations.as_slice(), preds.to_vec(), errors)] };
+    let mut out = rows.score(sigma, free, true);
+    out.grad = exact.unwrap_or(out.grad);
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -153,24 +365,22 @@ fn obs_nll_subject_iov_from_preds(
     eta: &[f64],
 ) -> f64 {
     use crate::stats::likelihood::m3_logcdf;
+    if model.residual_is_dense() {
+        // A `block_sigma` pairs rows: the one-level data term, on these predictions.
+        let cov = model.residual_cov_theta(theta);
+        return crate::stats::likelihood::obs_nll_subject_from_preds(
+            model,
+            subject,
+            preds,
+            theta,
+            sigma_values,
+            cov,
+            eta,
+        );
+    }
     let m3 = matches!(model.bloq_in_force(), BloqMethod::M3);
-    // FREM covariate pseudo-observations (FREMTYPE > 0) use the covariate sigma
-    // (EPSCOV), not the PK residual error — otherwise their near-zero residuals
-    // drag PROP/ADD toward zero. See build_frem_r_override.
-    let frem_ov = crate::stats::likelihood::build_frem_r_override(
-        model.frem_config.as_ref(),
-        &subject.fremtype,
-        sigma_values,
-    );
-    // IIV on residual error (#409): scale the PK residual variance by
-    // exp(2·η_ruv); FREM rows keep their own variance.
-    let ruv_scale = model.residual_var_scale(eta);
-    // #484/#1029: per-observation residual-magnitude multiplier (θ/covariate/TIME
-    // only, never η), so the M-step scores the same variance the E-step and every
-    // other estimator does.
-    let ruv_mult = model.ruv_obs_mult(subject, theta);
-    // #658: per-observation residual endpoint keys (covariate selector or CMT).
-    let err_keys = model.error_spec.obs_keys(subject);
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem = errors.frem(sigma_values);
     let mut total_nll = 0.0_f64;
     for j in 0..subject.observations.len() {
         // The *variance* guard protects log(0) in the M-step objective (#2441: only
@@ -182,22 +392,12 @@ fn obs_nll_subject_iov_from_preds(
         // then disagreed on the same model (#2440). A non-finite prediction maps to
         // the 1e20 sentinel below instead.
         let f = preds[j];
-        let v = match frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
-            Some(vv) => vv.max(1e-12),
-            None => crate::stats::residual_error::guard_variance(
-                model.residual_variance_at_scaled(
-                    err_keys[j],
-                    f,
-                    sigma_values,
-                    ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                ) * ruv_scale,
-            ),
-        };
+        let v = errors.at(j, f, sigma_values, &frem).v;
         let cens = subject.cens.get(j).copied().unwrap_or(0);
         if m3 && cens != 0 {
             total_nll += -m3_logcdf(subject.observations[j], f, v.sqrt(), cens);
         } else {
-            total_nll += 0.5 * (v.ln() + (subject.observations[j] - f).powi(2) / v);
+            total_nll += 0.5 * (v.pln() + (subject.observations[j] - f).powi(2) / v);
         }
     }
 
@@ -380,11 +580,9 @@ pub(crate) fn obs_nll_subject_score_iov(
     memo: Option<MemoSlot<'_>>, schedule: Option<&crate::pk::event_driven::EventSchedule>,
 ) -> (f64, Vec<f64>, Option<Vec<f64>>) {
     let n = n_theta + n_sigma;
-    // IOV + block_sigma is fitted by FOCE/FOCEI only (#979); the estimators that reach
-    // this path are refused it up front (E_BLOCK_SIGMA_IOV_UNSUPPORTED), so
-    // `residual_correlations` is never set here — only M3 (and TTE, under the
-    // `survival` feature) need the full-FD fallback.
-    let fd_all = matches!(model.bloq_in_force(), BloqMethod::M3);
+    // M3, a dense `R` (`block_sigma`, fitted here by SAEM) and, under the `survival`
+    // feature, TTE are not the per-row chain below: they take the whole-NLL branch.
+    let fd_all = matches!(model.bloq_in_force(), BloqMethod::M3) || model.residual_is_dense();
     // Non-Gaussian endpoints take this whole-NLL branch too: the per-prediction chain below
     // is Gaussian-only and would zero the hazard parameters' gradients, while the exact
     // score adds the records' own term.
@@ -478,57 +676,27 @@ pub(crate) fn obs_nll_subject_score_iov(
             model, subject, theta, eta, kappas, pk_scratch, schedule,
         )
     });
-    // FREM covariate rows use EPSCOV, not the PK residual error (see
-    // build_frem_r_override); their variance is η-independent so dvar_df = 0.
-    let frem_ov = crate::stats::likelihood::build_frem_r_override(
-        model.frem_config.as_ref(),
-        &subject.fremtype,
-        sigma_values,
-    );
-    // IIV on residual error (#409): per-subject `exp(2·η_ruv)` scale on the PK
-    // residual variance (FREM rows excluded). η_ruv is a BSV eta, indexed into
-    // `eta`.  See the non-IOV `obs_nll_subject_grad` for the score-consistency
-    // argument behind scaling V, dV/df, and dV/dlogσ together.
-    let ruv_scale = model.residual_var_scale(eta);
-    // #484/#1029: per-observation residual-magnitude multiplier. It rides the
-    // sigma loadings, so V, ∂V/∂f, and ∂V/∂log σ all take their `_scaled` forms
-    // together — the same score-consistency argument as `ruv_scale` below.
-    let ruv_mult = model.ruv_obs_mult(subject, theta);
-    // #658: per-observation residual endpoint keys (covariate selector or CMT).
-    let err_keys = model.error_spec.obs_keys(subject);
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem_ov = errors.frem(sigma_values);
 
     let mut nll_base = 0.0_f64;
     let mut all_preds_base = vec![0.0f64; n_obs];
     let mut residuals = vec![0.0f64; n_obs];
-    let mut variances = vec![0.0f64; n_obs];
+    let mut rows = Vec::with_capacity(n_obs);
     let mut d_nll_d_f = vec![0.0f64; n_obs];
-    let mut obs_var_scale = vec![1.0f64; n_obs];
     let mut dv_df_obs = vec![0.0f64; if want_fisher { n_obs } else { 0 }];
 
     for j in 0..n_obs {
-        let cmt = err_keys[j];
         let f = preds[j];
-        let mult_j = ruv_mult.as_ref().map(|m| m[j].as_slice());
-        let frem_vj = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
-        let s = if frem_vj.is_some() { 1.0 } else { ruv_scale };
-        obs_var_scale[j] = s;
-        let v = match frem_vj {
-            Some(vv) => vv.max(1e-12),
-            None => crate::stats::residual_error::guard_variance(
-                model.residual_variance_at_scaled(cmt, f, sigma_values, mult_j) * s,
-            ),
-        };
+        let row = errors.at(j, f, sigma_values, &frem_ov);
+        let v = row.v;
         let resid = subject.observations[j] - f;
-        nll_base += 0.5 * (v.ln() + resid * resid / v);
+        nll_base += 0.5 * (v.pln() + resid * resid / v);
         all_preds_base[j] = f;
         residuals[j] = resid;
-        variances[j] = v;
-        let dv_df = match (frem_vj, mult_j) {
-            (Some(_), _) => 0.0,
-            (None, Some(m)) => model.error_spec.dvar_df_scaled(cmt, f, sigma_values, m) * s,
-            (None, None) => model.error_spec.dvar_df(cmt, f, sigma_values) * s,
-        };
-        d_nll_d_f[j] = -resid / v + 0.5 * dv_df * (1.0 / v - resid * resid / (v * v));
+        rows.push(row);
+        let dv_df = errors.d_f(j, f, sigma_values, row);
+        d_nll_d_f[j] = -resid / v + dv_df * d_nll_d_v(resid, v);
         if want_fisher {
             dv_df_obs[j] = dv_df;
         }
@@ -564,16 +732,16 @@ pub(crate) fn obs_nll_subject_score_iov(
         // beside it. A magnitude-free model keeps the exact legacy chain, so no
         // existing fit changes numerically (#484/#1029).
         let mut d_obs_nll = 0.0_f64;
-        if ruv_mult.is_some() {
+        if errors.mult.is_some() {
             let mult_p = model.ruv_obs_mult(subject, &theta_p);
             let nll_p = crate::stats::residual_error::gaussian_obs_nll_scaled(
                 &model.error_spec,
-                &err_keys,
+                &errors.keys,
                 &subject.observations,
                 &preds_p,
                 sigma_values,
                 &model.residual_correlations,
-                ruv_scale,
+                errors.ruv_scale,
                 frem_ov.as_deref(),
                 mult_p.as_deref(),
             );
@@ -634,64 +802,19 @@ pub(crate) fn obs_nll_subject_score_iov(
     }
 
     // Sigma gradient: analytical — same formula as non-IOV, summed over all obs.
+    let mut dv_dlogsigma: Vec<Vec<f64>> = vec![Vec::new(); n];
     for k in 0..n_sigma {
         let i = n_theta + k;
-        if lower[i] == upper[i] {
-            continue;
+        if lower[i] != upper[i] {
+            (grad[i], dv_dlogsigma[i]) =
+                sigma_score(&errors, k, &all_preds_base, sigma_values, &rows, &residuals);
         }
-        let g: f64 = (0..n_obs)
-            .map(|j| {
-                let f = all_preds_base[j];
-                let v = variances[j];
-                let resid = residuals[j];
-                // d(v_j)/d(log sigma_k); zero unless sigma_k enters obs j's
-                // endpoint, so per-CMT each sigma picks up only its own
-                // endpoint's observations. The #484/#1029 magnitude rides slot
-                // k's loading, so it scales this derivative by m_k² — the same
-                // `_scaled` pairing V/∂V∂f already take above.
-                let frem_vj = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
-                let ratio = obs_dvar_dlogsigma(
-                    model,
-                    err_keys[j],
-                    k,
-                    f,
-                    sigma_values,
-                    ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                    frem_vj,
-                ) * obs_var_scale[j];
-                0.5 * ratio * (1.0 / v - resid * resid / (v * v))
-            })
-            .sum();
-        grad[i] = g;
     }
 
     if !(fisher_ok && exact) {
         return (nll_base, grad, None);
     }
-    // `∂V_j/∂(log σ_k)` per free σ coordinate: the same factor the σ score above sums, the
-    // magnitude included (#3064 review r1).
-    let mut dv_dlogsigma: Vec<Vec<f64>> = vec![Vec::new(); n];
-    for k in 0..n_sigma {
-        let i = n_theta + k;
-        if lower[i] == upper[i] {
-            continue;
-        }
-        dv_dlogsigma[i] = (0..n_obs)
-            .map(|j| {
-                let frem_vj = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
-                obs_dvar_dlogsigma(
-                    model,
-                    err_keys[j],
-                    k,
-                    all_preds_base[j],
-                    sigma_values,
-                    ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                    frem_vj,
-                ) * obs_var_scale[j]
-            })
-            .collect();
-    }
-    let fisher = assemble_fisher(n, n_theta, &variances, &dv_df_obs, &df_packed, &dv_dlogsigma);
+    let fisher = assemble_fisher(n, n_theta, &rows, &dv_df_obs, &df_packed, &dv_dlogsigma);
     (nll_base, grad, Some(fisher))
 }
 
@@ -851,14 +974,14 @@ fn exact_data_score(
 
 /// The expected (Fisher) information of one subject's frozen-η Gaussian objective, row-major
 /// `n × n` in the packed coordinates, from the per-observation pieces both score functions
-/// hold: variances `V_j`, `dV_j/df_j` (`dv_df_obs`), the packed `∂f_j/∂x_a` rows (`df_packed`,
+/// hold: the rows' variances `V_j`, `dV_j/df_j` (`dv_df_obs`), the packed `∂f_j/∂x_a` rows (`df_packed`,
 /// empty for a pinned coordinate) and `∂V_j/∂(log σ_k)` (`dv_dlogsigma`, indexed by packed
 /// coordinate). Shared by the non-IOV and IOV scores so the two cannot drift.
 fn assemble_fisher(
-    n: usize, n_theta: usize, variances: &[f64], dv_df_obs: &[f64], df_packed: &[Vec<f64>],
+    n: usize, n_theta: usize, rows: &[RowVariance], dv_df_obs: &[f64], df_packed: &[Vec<f64>],
     dv_dlogsigma: &[Vec<f64>],
 ) -> Vec<f64> {
-    let n_obs = variances.len();
+    let n_obs = rows.len();
     // I_ab = Σ_j [ (∂f_j/∂a)(∂f_j/∂b)/V_j + ½ (∂V_j/∂a)(∂V_j/∂b)/V_j² ], with
     // ∂V_j/∂θ_a = (dV_j/df_j)·(∂f_j/∂θ_a) and ∂V_j/∂(log σ_k) the analytic
     // `dvar_dlogsigma` above. Symmetric and PSD by construction; a pinned
@@ -890,7 +1013,7 @@ fn assemble_fisher(
             let fb = df_packed.get(b).map(|v| v.as_slice()).unwrap_or(&[]);
             let mut acc = 0.0f64;
             for j in 0..n_obs {
-                let v = variances[j];
+                let v = rows[j].v;
                 let mean_term = match (fa.get(j), fb.get(j)) {
                     (Some(&x), Some(&y)) => x * y / v,
                     _ => 0.0,
@@ -1046,59 +1169,28 @@ fn obs_nll_subject_grad_impl(
     let mut nll_base = 0.0f64;
     let n_obs = subject.observations.len();
 
-    // FREM covariate rows use EPSCOV, not the PK residual error (see
-    // build_frem_r_override); their variance is η-independent so dvar_df = 0.
-    let frem_ov = crate::stats::likelihood::build_frem_r_override(
-        model.frem_config.as_ref(),
-        &subject.fremtype,
-        sigma_values,
-    );
-
-    // IIV on residual error (#409): per-subject scale on the PK residual
-    // variance (`exp(2·η_ruv)`). FREM covariate rows are not scaled, so we hold
-    // a per-obs scale and apply it consistently to V, dV/df, and dV/dlogσ so the
-    // analytical score stays exact.
-    let ruv_scale = model.residual_var_scale(eta);
-    // #484/#1029: per-observation residual-magnitude multiplier, applied to V,
-    // dV/df, and dV/dlogσ together for the same score-consistency reason as
-    // `ruv_scale`.
-    let ruv_mult = model.ruv_obs_mult(subject, theta);
-    // #658: per-observation residual endpoint keys (covariate selector or CMT).
-    let err_keys = model.error_spec.obs_keys(subject);
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem_ov = errors.frem(sigma_values);
 
     // per-obs residual, variance, d(obs_nll)/d(f_j), and the variance scale used.
     let mut residuals = vec![0.0f64; n_obs];
-    let mut variances = vec![0.0f64; n_obs];
+    let mut rows = Vec::with_capacity(n_obs);
     let mut d_nll_d_f = vec![0.0f64; n_obs];
-    let mut obs_var_scale = vec![1.0f64; n_obs];
     // `dV_j/df_j`, kept per observation only for the expected information
     // (#1458): the gradient itself folds it into `d_nll_d_f` on the spot.
     let mut dv_df_obs = vec![0.0f64; if want_fisher { n_obs } else { 0 }];
 
     for j in 0..n_obs {
-        let cmt = err_keys[j];
         let f = preds_base[j];
-        let mult_j = ruv_mult.as_ref().map(|m| m[j].as_slice());
-        let frem_vj = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
-        let s = if frem_vj.is_some() { 1.0 } else { ruv_scale };
-        obs_var_scale[j] = s;
-        let v = match frem_vj {
-            Some(vv) => vv.max(1e-12),
-            None => crate::stats::residual_error::guard_variance(
-                model.residual_variance_at_scaled(cmt, f, sigma_values, mult_j) * s,
-            ),
-        };
+        let row = errors.at(j, f, sigma_values, &frem_ov);
+        let v = row.v;
         let resid = subject.observations[j] - f;
-        nll_base += 0.5 * (v.ln() + resid * resid / v);
+        nll_base += 0.5 * (v.pln() + resid * resid / v);
         residuals[j] = resid;
-        variances[j] = v;
+        rows.push(row);
         // d(obs_nll_j)/d(f_j) = -resid/V + 0.5 * (dV/df) * (1/V - resid²/V²)
-        let dv_df = match (frem_vj, mult_j) {
-            (Some(_), _) => 0.0,
-            (None, Some(m)) => model.error_spec.dvar_df_scaled(cmt, f, sigma_values, m) * s,
-            (None, None) => model.error_spec.dvar_df(cmt, f, sigma_values) * s,
-        };
-        d_nll_d_f[j] = -resid / v + 0.5 * dv_df * (1.0 / v - resid * resid / (v * v));
+        let dv_df = errors.d_f(j, f, sigma_values, row);
+        d_nll_d_f[j] = -resid / v + dv_df * d_nll_d_v(resid, v);
         if want_fisher {
             dv_df_obs[j] = dv_df;
         }
@@ -1159,16 +1251,16 @@ fn obs_nll_subject_grad_impl(
         // channel — so difference the whole Gaussian NLL instead (the IOV twin
         // of this fork carries the same reasoning). Magnitude-free models keep
         // the exact legacy chain and are numerically unchanged.
-        if ruv_mult.is_some() {
+        if errors.mult.is_some() {
             let mult_p = model.ruv_obs_mult(subject, &theta_p);
             let nll_p = crate::stats::residual_error::gaussian_obs_nll_scaled(
                 &model.error_spec,
-                &err_keys,
+                &errors.keys,
                 &subject.observations,
                 &preds_p,
                 sigma_values,
                 &model.residual_correlations,
-                ruv_scale,
+                errors.ruv_scale,
                 frem_ov.as_deref(),
                 mult_p.as_deref(),
             );
@@ -1249,62 +1341,24 @@ fn obs_nll_subject_grad_impl(
         );
     }
 
-    // `∂V_j/∂(log σ_k)` per free σ coordinate, kept for the information only.
-    let mut dv_dlogsigma: Vec<Vec<f64>> = vec![Vec::new(); if fisher_ok { n } else { 0 }];
+    // `∂V_j/∂(log σ_k)` per free σ coordinate, for the information.
+    let mut dv_dlogsigma: Vec<Vec<f64>> = vec![Vec::new(); n];
 
     // Sigma gradient: analytical.
     // d(obs_nll)/d(log_sigma_k) = Σ_j 0.5 * ratio_jk * (1/V_j - resid_j²/V_j²)
     // where ratio_jk = sigma_k * dV_j/d_sigma_k.
     for k in 0..n_sigma {
         let i = n_theta + k;
-        if lower[i] == upper[i] {
-            continue;
+        if lower[i] != upper[i] {
+            (grad[i], dv_dlogsigma[i]) =
+                sigma_score(&errors, k, &preds_base, sigma_values, &rows, &residuals);
         }
-        // ratio = d(V_j)/d(log sigma_k); zero unless sigma_k enters obs j's
-        // endpoint (so per-CMT each sigma sums only over its own endpoint's
-        // observations). The #484/#1029 magnitude rides slot k's loading,
-        // scaling this derivative by m_k².
-        let ratio_at = |j: usize| -> f64 {
-            let frem_vj = frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x);
-            obs_dvar_dlogsigma(
-                model,
-                err_keys[j],
-                k,
-                preds_base[j],
-                sigma_values,
-                ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                frem_vj,
-            )
-        };
-        if fisher_ok {
-            let mut dvi = vec![0.0f64; n_obs];
-            let mut g = 0.0f64;
-            for j in 0..n_obs {
-                let v = variances[j];
-                let resid = residuals[j];
-                let ratio = ratio_at(j) * obs_var_scale[j];
-                dvi[j] = ratio;
-                g += 0.5 * ratio * (1.0 / v - resid * resid / (v * v));
-            }
-            grad[i] = g;
-            dv_dlogsigma[i] = dvi;
-            continue;
-        }
-        let g: f64 = (0..n_obs)
-            .map(|j| {
-                let v = variances[j];
-                let resid = residuals[j];
-                let ratio = ratio_at(j) * obs_var_scale[j];
-                0.5 * ratio * (1.0 / v - resid * resid / (v * v))
-            })
-            .sum();
-        grad[i] = g;
     }
 
     if !fisher_ok {
         return (nll_base, grad, None);
     }
 
-    let fisher = assemble_fisher(n, n_theta, &variances, &dv_df_obs, &df_packed, &dv_dlogsigma);
+    let fisher = assemble_fisher(n, n_theta, &rows, &dv_df_obs, &df_packed, &dv_dlogsigma);
     (nll_base, grad, Some(fisher))
 }

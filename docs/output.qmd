@@ -63,7 +63,7 @@ A CSV file with per-observation diagnostics, one row per observation per subject
 | `PMIX_1` … `PMIX_K` | Mixture fits only: the subject's posterior probability of each of the `K` classes; blank, like `MIXEST`, on binary, count and time-to-event rows |
 | *kappa names* | Models with [nested levels](model-file/iov.qmd#nested-levels-output) only: one column per kappa, the estimate for the row's own group at that level |
 | `TAFD` | Time after first dose (of the occasion, after a reset); negative before it, `NaN` when neither the occasion nor the rest of its [restart period](model-file/ode-models.qmd#time-after-reset) has a dose. Filled on binary, count and time-to-event rows too |
-| `TAD` | Time after most recent dose (SS-aware; with a lag time, after its arrival). A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose, and after a reset that restarts `TIME` before that period's first dose; never negative. Binary, count and time-to-event rows follow the same rules |
+| `TAD` | Time after most recent dose (with a lag time, after its arrival). After an `SS=1` dose it keeps counting past `II` until the data give the next dose. A dose counts only once it is applied before the row, the same history the row's `PRED` comes from: a dose at the row's `TIME` counts when its record comes first, as in NONMEM. A trough listed before its dose reads the time since the previous dose, not `0`, and an `ADDL` dose whose computed time lands a rounding error after the row counts as after it. `NaN` before the first dose, and after a reset that restarts `TIME` before that period's first dose; never negative. Binary, count and time-to-event rows follow the same rules |
 | *`[derived]` names* | One column per expression in the `[derived]` block |
 | *`[output]` names* | Covariates and individual parameters declared in `[output]` |
 | `COXSNELL` | Time-to-event rows only: Cox–Snell residual `ΔH`; omitted without a TTE endpoint |
@@ -431,7 +431,7 @@ absent when there is nothing to list.
 
 A fit with `n_starts > 1` adds a `multi_start:` block before
 `covariance_matrix:`. A single-start fit has none. This one is
-`examples/mm_multistart.ferx` with `start_sigma = 1.5` (macOS arm64; two of
+`examples/mm_multistart.ferx` with `start_sigma = 1.5` (two of
 the eight rows shown):
 
 ```yaml
@@ -443,15 +443,15 @@ multi_start:
   n_not_converged: 0
   n_failed: 0
   compared: ofv
-  best: -221.877049
+  best: -221.877048
   agree_within: 1.0
   n_compared: 8
-  n_within: 7
-  range: 5.273825
+  n_within: 6
+  range: 5.800653
   starts:
-    - {start: 0, ofv: -221.877048, converged: true, status: converged, n_iterations: 84, wall_time_secs: 1.318677, selected: false, theta: [7.457722, 22.146652, 18.475210, 2.414018]}
+    - {start: 0, ofv: -221.877048, converged: true, status: converged, n_iterations: 67, wall_time_secs: 0.845718, selected: false, theta: [7.457668, 22.146476, 18.475223, 2.414019]}
     # ... starts 1 to 3
-    - {start: 4, ofv: -216.603223, converged: true, status: converged, n_iterations: 334, wall_time_secs: 2.698044, selected: false, theta: [50.000000, 40.137733, 3.919750, 0.361034]}
+    - {start: 4, ofv: -216.884475, converged: true, status: converged, n_iterations: 206, wall_time_secs: 3.372691, selected: false, theta: [50.000000, 37.476347, 3.818952, 0.358963]}
     # ... starts 5 to 7
 ```
 

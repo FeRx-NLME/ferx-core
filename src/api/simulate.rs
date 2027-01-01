@@ -5,11 +5,10 @@ use crate::api::adaptive_inputs::SuppliedSubject;
 use crate::diagnostics::{first_error, EngineError};
 use crate::pk;
 use crate::propensity_match::MatchMethod;
-use crate::stats::residual_error::{
-    compute_r_matrix_with_correlations_cov, compute_r_matrix_with_correlations_scaled_cov,
-};
+use crate::stats::residual_error::r_matrix_maybe_scaled;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use rand::{RngExt, SeedableRng};
 
@@ -171,13 +170,25 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
     #[cfg(feature = "survival")]
     for subject in &population.subjects {
         for record in &subject.obs_records {
-            let crate::types::ObsRecord::Event { entry_time, .. } = record else {
+            let crate::types::ObsRecord::Event { entry_time, time, .. } = record else {
                 continue;
             };
             if *entry_time > h {
+                // After a reset that restarts `TIME` the entry is not the number in the file.
+                let written = crate::model_checks::written_entry(subject, *entry_time, *time);
+                let moved = (written - entry_time).abs() > 1e-6;
+                let entry_time = if moved { *entry_time } else { written };
+                let clock = if moved {
+                    format!(
+                        ", which is TENTRY={written} after a reset that restarts TIME: the \
+                         horizon counts from the subject's first period"
+                    )
+                } else {
+                    String::new()
+                };
                 return Err(crate::entry_refusals::simulate_horizon(format!(
                     "{option_name} ({h}) is below subject '{}' entry_time \
-                     ({entry_time}); the administrative horizon must be ≥ every \
+                     ({entry_time}{clock}); the administrative horizon must be ≥ every \
                      subject's entry time",
                     subject.id
                 )));
@@ -207,6 +218,8 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
 ///   a shared-horizon multi-stream draw);
 /// - **EVID-3/4 resets** are rejected — a reset would disturb the hazard clock
 ///   mid-stream.
+///
+/// On a **single-event** endpoint a subject may have one record per CMT (#3797).
 ///
 /// For **ODE-accumulated (joint PK-TTE)** endpoints, a model with no such endpoint is
 /// otherwise unaffected (returns `Ok`).
@@ -247,6 +260,24 @@ pub(crate) fn validate_tte_simulatable(
         ))
     };
     use crate::types::{EndpointLikelihood, HazardSpec, ObsRecord, TteRecurrence};
+
+    // `simulate_tte` draws one time per record, each a competing cause, so several records of
+    // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
+    // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
+    let one_record_per_subject = || {
+        let mut records = crate::model_checks::single_event_records(model, population);
+        match records.find(|(_, _, spans)| spans.len() > 1) {
+            None => Ok(()),
+            Some((subject, cmt, spans)) => Err(tte_not_simulatable(format!(
+                "simulation draws one event time per record, but subject '{}' has {} records on \
+                 single-event endpoint CMT={cmt}, so its event times would be wrong. Give the \
+                 subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first \
+                 TENTRY to its last TIME",
+                subject.id,
+                spans.len()
+            ))),
+        }
+    };
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators
     // (`survival::simulate_rtte_stream`, `simulate_ode_rtte_stream`) handle a single
@@ -337,7 +368,7 @@ pub(crate) fn validate_tte_simulatable(
     if !model.endpoints.values().any(|e| {
         matches!(e, EndpointLikelihood::Tte { hazard: HazardSpec::OdeAccumulated { .. }, .. })
     }) {
-        return Ok(());
+        return one_record_per_subject();
     }
     match horizon {
         Some(h) if h.is_finite() && h > 0.0 => {}
@@ -349,6 +380,17 @@ pub(crate) fn validate_tte_simulatable(
         }
     }
     for subject in &population.subjects {
+        // A start-stop record of a single-event endpoint enters late, its subject does not when
+        // another starts at 0. A repeated-event stream enters at its first record.
+        let starts_at_zero = |on: &usize| {
+            let single = matches!(
+                model.endpoints.get(on),
+                Some(EndpointLikelihood::Tte { recurrence: TteRecurrence::Single, .. })
+            );
+            single && subject.obs_records.iter().any(
+                |r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if cmt == on && *entry_time <= 0.0),
+            )
+        };
         if !subject
             .obs_records
             .iter()
@@ -366,7 +408,7 @@ pub(crate) fn validate_tte_simulatable(
         if let Some(ObsRecord::Event { entry_time, .. }) = subject
             .obs_records
             .iter()
-            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0))
+            .find(|r| matches!(r, ObsRecord::Event { cmt, entry_time, .. } if is_ode_tte(cmt) && *entry_time > 0.0 && !starts_at_zero(cmt)))
         {
             return Err(tte_not_simulatable(format!(
                 "ODE-accumulated TTE simulation does not support left truncation \
@@ -376,7 +418,7 @@ pub(crate) fn validate_tte_simulatable(
             )));
         }
     }
-    Ok(())
+    one_record_per_subject()
 }
 
 /// Reject a `params` value that cannot drive an IOV (`kappa`) simulation.
@@ -1178,7 +1220,7 @@ fn emit_subject_rows<R: rand::Rng>(
     eta_slice: &[f64],
     draw: usize,
     sim: usize,
-    normal: rand_distr::Normal<f64>,
+    normal: ferx_model::dist::StandardNormal,
     horizon: Option<f64>,
     rng: &mut R,
     results: &mut Vec<SimulationResult>,
@@ -1236,19 +1278,11 @@ fn emit_subject_rows<R: rand::Rng>(
     // multivariate residual vector from the dense `R` that estimation already
     // builds (`compute_r_matrix_with_correlations`), so the simulated data
     // reproduces the fitted covariance instead of independent per-row draws.
-    // FREM covariate pseudo-observations don't participate in the correlation
-    // (mirrors the `has_frem_rows` gate in
-    // `stats/likelihood.rs::individual_nll_into_with_schedule`). That gate also
-    // carries a `!has_censored_m3` term we deliberately drop here: it exists so
-    // the likelihood's M3 BLOQ integral falls back to the scalar path, whereas
     // simulate() draws the residual first and applies censoring afterwards, so a
-    // to-be-censored row should still be drawn from the correlated R. (A
-    // `block_sigma` + M3 model is rejected at fit by `check_model_options`
-    // regardless, so the two paths can only differ on an unfitted fixed model.)
-    let has_frem_rows = subject.fremtype.iter().any(|&ft| ft > 0);
+    // to-be-censored row is drawn from the correlated R too.
     // The **live** correlations (#847), resolved once in `draw_correlations`.
     let draw_correlations = draw_correlations(model, params);
-    if draw_correlations.is_dense() && !has_frem_rows && !ipreds.is_empty() {
+    if draw_correlations.is_dense() && !ipreds.is_empty() {
         emit_correlated_residual_rows(
             model,
             subject,
@@ -1387,10 +1421,11 @@ struct DrawnPrediction {
 pub(crate) fn draw_correlations<'a>(
     model: &'a CompiledModel, params: &'a ModelParameters,
 ) -> crate::stats::residual_error::ResidualCov<'a> {
-    if model.residual_cov_at(params).is_dense() {
-        model.residual_cov_at(params)
+    let live = model.residual_draw_cov(&params.residual_correlations, &params.theta);
+    if live.is_dense() {
+        live
     } else {
-        model.residual_cov_theta(&params.theta)
+        model.residual_draw_cov(&model.residual_correlations, &params.theta)
     }
 }
 
@@ -1410,43 +1445,29 @@ pub(crate) fn correlated_residual_draw<R: rand::Rng>(
     model: &CompiledModel, subject: &Subject, sigma_values: &[f64],
     /* live correlations, resolved by the caller */
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>, normal: rand_distr::Normal<f64>, rng: &mut R,
+    ruv_mult: Option<&[Vec<f64>]>, normal: ferx_model::dist::StandardNormal, rng: &mut R,
 ) -> DVector<f64> {
     let err_keys = model.error_spec.obs_keys(subject);
     // A `correlation` line's blocks are the subject's `obs_rgroup`: assigned once per
     // call by `simulate_inner_with_draw`, and by `fitted_population` for NPDE (#1081).
-    let obs_rgroup: &[u32] = &subject.obs_rgroup;
-    let mut r = match ruv_mult {
-        Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
-            &model.error_spec,
-            ipreds,
-            err_keys.as_ref(),
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            obs_rgroup,
-            sigma_values,
-            residual_cov,
-            mult,
-        ),
-        None => compute_r_matrix_with_correlations_cov(
-            &model.error_spec,
-            ipreds,
-            err_keys.as_ref(),
-            &subject.obs_times,
-            &subject.obs_raw_times,
-            &subject.occasions,
-            &subject.obs_l2,
-            obs_rgroup,
-            sigma_values,
-            residual_cov,
-        ),
-    };
+    let mut r = r_matrix_maybe_scaled(
+        &model.error_spec,
+        ipreds,
+        err_keys.as_ref(),
+        subject,
+        sigma_values,
+        residual_cov,
+        ruv_mult,
+    );
     if ruv_scale != 1.0 {
         r *= ruv_scale;
     }
     let n = ipreds.len();
+    // A FREM pseudo-observation has its own variance, independent of the residuals.
+    for j in (0..n).filter(|&j| !residual_cov.holds(subject, j)) {
+        r[(j, j)] =
+            model.sim_residual_variance(subject, j, ipreds[j], sigma_values, &[], 1.0, None);
+    }
     // z ~ N(0, Iₙ); the correlated residual is a matrix square-root factor of R
     // times z (`Cov(F·z) = F·Fᵀ = R`).
     let z = DVector::from_iterator(n, (0..n).map(|_| rng.sample(normal)));
@@ -1485,8 +1506,8 @@ pub(crate) fn emit_correlated_residual_rows<R: rand::Rng>(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters,
     /* live correlations, resolved by the caller */
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, ipreds: &[f64], ruv_scale: f64,
-    ruv_mult: Option<&[Vec<f64>]>, draw: usize, sim: usize, normal: rand_distr::Normal<f64>,
-    rng: &mut R, results: &mut Vec<SimulationResult>,
+    ruv_mult: Option<&[Vec<f64>]>, draw: usize, sim: usize,
+    normal: ferx_model::dist::StandardNormal, rng: &mut R, results: &mut Vec<SimulationResult>,
 ) {
     let eps = correlated_residual_draw(
         model,
@@ -1540,7 +1561,7 @@ pub(crate) fn pick_mixture_class(logp: &[f64], u: f64) -> usize {
     let mut cumulative = 0.0;
     let mut last_possible = 0;
     for (k, lp) in logp.iter().enumerate() {
-        let p = lp.exp();
+        let p = lp.pexp();
         if p > 0.0 {
             last_possible = k;
         }
@@ -1746,7 +1767,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     warnings: &mut Vec<String>, flip_flop: &mut SimulatedFlipFlopTally,
     degenerate: &mut DegenerateHazardTally, mut table: Option<&mut SimulatedParameters>,
 ) -> Result<Vec<SimulationResult>, EngineError> {
-    use rand_distr::Normal;
+    use ferx_model::dist::StandardNormal;
 
     // Single chokepoint for every `simulate*` variant (both `simulate_inner` and
     // the propensity path funnel through here). Guard the modeled-`RATE` dose
@@ -1817,7 +1838,7 @@ fn simulate_inner_with_draw<R: rand::Rng>(
     // in the observations the draw is about to simulate anyway.
     first_error(&check_simulation_data(model, population))?;
 
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let n_eta = model.n_eta;
     // η is drawn from the declared Ω, a zero η exactly 0 (#1605), not from `chol`; on a
     // `[mixture]` model from the Ω of the class each subject draws (#2163).

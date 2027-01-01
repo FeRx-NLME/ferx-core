@@ -112,13 +112,64 @@ is handed.
 
 ## Scope
 
-The line is fitted by `method = foce` and `focei` only. Refused, each with
-`E_RESIDUAL_CORRELATION_SCOPE` naming the method or feature:
+The line is fitted by `method = focei` and `laplace`, at any `n_agq`, and by
+`method = foce` and `saem`. SAEM estimates `ρ` in its numerical M-step, as a θ
+without a random effect. Refused, each with `E_RESIDUAL_CORRELATION_SCOPE` naming
+the method or feature:
 
-- every other method (`saem`, `imp`, `impmap`, `laplace`, `vi`, `gn`, `bayes`,
-  and a chain that passes through one), and `n_agq > 1`;
-- `bloq_method = m3`, FREM, time-to-event / binary / categorical / Markov
-  endpoints, `[mixture]`, and SDE (`[diffusion]`) models.
+- every other method (`imp`, `impmap`, `vi`, `gn`, `bayes`, and a chain
+  that passes through one);
+- under `foce` and `saem` only: `bloq_method = m3`, FREM, time-to-event / binary / categorical /
+  Markov endpoints, `[mixture]`, and SDE (`[diffusion]`) models.
+
+FREM pseudo-observations and event records are independent of the residuals given
+the random effects, so their terms stand beside the correlated rows' one.
+
+**Censored rows.** Beal's M3 gives each censored row the probability of lying
+beyond its limit, on its own, which assumes independent residuals. Under a
+`correlation` line or a `block_sigma` the likelihood of a subject is the density
+of its quantified rows times the *joint* probability of its censored rows given
+the quantified ones (Jacqmin-Gadda et al., 2000, *Biostatistics* 1:355). At
+correlation 0 it is Beal's product. The probability is computed by iterated
+one-dimensional quadrature: a nested integral for up to three rows, and beyond
+that a forward recursion along an `ar1` or `car1` process or one integral over the
+common part of a `cs` group (Dunnett and Sobel, 1955, *Biometrika* 42:258). With a
+combined error model each sigma has its own process with the same `ρ`, and the
+recursion and the integral run over the two together, which takes longer. The
+covariance step takes differences of the exact gradient for these subjects. The same
+standard deviation written with one sigma,
+`additive(EPS * sqrt((B * IPRED)^2 + A^2))`, is one process and fast, but another
+correlation model: two rows then correlate by the structure's value whatever
+their predictions. More than three censored rows of one subject are refused with
+`E_CENSORED_CORRELATION` in these cases:
+
+- two sigmas and a residual block of more than 104 records.
+- `cs` with a correlation that may fall below 0.
+- a `block_sigma` over more than three endpoints.
+
+With four or more censored rows two things depend on how strongly neighbouring rows
+correlate:
+
+- *Time.* With two sigmas under `ar1` or `car1`, one evaluation of one subject with five
+  censored rows took 0.1 s at a correlation of 0.5, 0.5 s at 0.9 and 1.5 s at 0.99, and a
+  fit evaluates every subject many times. One sigma is faster; otherwise give `ρ` an
+  upper bound, such as `theta RHO(0.5, 0, 0.9)`.
+- *Accuracy*, where the rows also lie many standard deviations beyond their limits:
+  `-2 log L` was off by up to 4e-5 at a correlation of 0.9 and by up to 1e-3 at 0.97.
+
+`cs` with two sigmas, limits on both sides and `ρ` above about 0.9999 can exceed the
+work ferx allows. Such a subject scores as impossible, and if it still does at the final
+estimates, `W_NONFINITE_OBJECTIVE` names it.
+
+In an SDE model the extended Kalman filter conditions each residual on the
+records before it, together with the state it is correlated with after an update
+(the coloured-noise filter of Bryson and Johansen, 1965, *IEEE Trans. Autom.
+Control* 10:4, written through the innovations so that it holds for every
+structure). `IPRED` is then the one-step-ahead prediction of the record, with the
+part of its residual that the earlier records predict. For a linear model the
+objective is that of the joint normal density of the records. Process noise and
+serial correlation both make neighbouring records alike, so sparse data may
+not tell them apart.
 
 The parser refuses it with a per-CMT or covariate-selected (`if … else`) error
 model, and next to a `block_sigma`, which is a different residual correlation
@@ -133,7 +184,7 @@ the one refusal [below](#with-kappa-and-nested-levels).
 ## With kappa and nested levels
 
 A model with `kappa`, at one level (`iov_column`, or a single `level`) or at
-nested levels, fits the line by FOCE and FOCEI (#1082). The marginal
+nested levels, fits the line by FOCE, FOCEI and Laplace (#1082). The marginal
 linearizes over every random effect of the subject, so `R̃ = H Σ_b Hᵀ + R`
 holds each level's block of `Σ_b` and the line's dense `R`.
 
@@ -200,8 +251,8 @@ This is the NONMEM model with one `EPS` shared within a group through `L2` and a
   iiv_on_ruv = ETA_RUV
 ```
 
-`iiv_on_ruv` needs an interaction method and a `correlation` line needs `foce` or
-`focei`, so the combination is fitted by `method = focei` only: `foce` refuses with
+`iiv_on_ruv` needs an interaction method, so the combination is fitted by
+`method = focei`, `laplace` and `saem`: `foce` refuses with
 `E_IIV_ON_RUV_METHOD`, and the other methods with `E_RESIDUAL_CORRELATION_SCOPE`.
 `kappa` and nested levels compose with it. Both loops and the covariance step stay
 exact and analytic. CWRES and NPDE use the scaled `R`, and IWRES divides by the

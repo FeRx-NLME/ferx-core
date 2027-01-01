@@ -144,10 +144,12 @@ fn an_explicit_none_still_stops_short_on_the_fixture() {
         "parameter_scaling = none reached {:.4}: the fixture no longer shows the defect",
         r.ofv
     );
-    // Measured 303.0625 with the probe off.
+    // Where it stops is chance: over 24 starts moved by a relative 1e-12 it is 302.13 to 311.16.
+    // That it stops short is not: none of them is within the tolerance the scaled fits meet
+    // (`assert_at_min`), the nearest is 0.55 off.
     let r = mixture(Optimizer::Bobyqa, ParameterScaling::None);
     assert!(
-        r.ofv > MIXTURE_MIN + 0.5,
+        r.ofv > MIXTURE_MIN + TOL,
         "mixture, parameter_scaling = none reached {:.4}: the fixture no longer shows the \
          defect",
         r.ofv

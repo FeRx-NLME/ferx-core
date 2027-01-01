@@ -74,7 +74,9 @@
 //! instead, and a sparse (Smolyak) rule is the real answer for `d = 5..8` (issue #251).
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
+use crate::estimation::saem_levels;
 use crate::sens::ode_provider::adjoint::ModeOut;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use nalgebra::{DMatrix, DVector};
@@ -269,7 +271,25 @@ impl Stack {
 
     /// Dimension of the integration variable.
     fn d(&self) -> usize {
-        stacked_width(self.n_eta, self.n_kappa, self.n_occ)
+        self.omega_joint_inv.nrows()
+    }
+
+    /// Under nested levels the integral is over one κ block per group of each level
+    /// ([`saem_levels`]), not one per cell.
+    fn on_axes(
+        mut self, model: &CompiledModel, subject: &Subject, params: &ModelParameters,
+    ) -> Self {
+        if model.has_nested_levels() && self.is_iov() {
+            let n = saem_levels::width(model, subject);
+            self.omega_joint_inv = saem_levels::prior(model, params, subject, n).0;
+            let sd = |v: f64| v.max(0.0).sqrt();
+            self.prior_sd.truncate(self.n_eta);
+            let iov = params.omega_iov.as_ref().expect("is_iov");
+            for (ks, _) in saem_levels::kappa_blocks(model, subject, n) {
+                self.prior_sd.extend(ks.iter().map(|&k| sd(iov.matrix[(k, k)])));
+            }
+        }
+        self
     }
 
     fn is_iov(&self) -> bool {
@@ -323,6 +343,31 @@ impl Stack {
         err_keys: Option<&[usize]>, ruv_mult: Option<&[Vec<f64>]>, pred_recycle: &mut Vec<f64>,
         eta_work: &mut DVector<f64>, prior_work: &mut DVector<f64>,
     ) -> f64 {
+        // The calls below score `R` at the declared `block_sigma` correlations, not the live ones.
+        if self.is_iov() && model.residual_is_dense() {
+            let Some(layout) =
+                crate::stats::stacked_layout::StackedLayout::sens_of_cached(model, subject)
+            else {
+                return SUBJECT_SENTINEL_NLL;
+            };
+            let cells = saem_levels::stacked(model, subject, b);
+            let kappas: Vec<&[f64]> = cells[self.n_eta..].chunks(self.n_kappa).collect();
+            return crate::stats::likelihood::individual_nll_iov_frozen_in(
+                model,
+                subject,
+                &layout,
+                &params.theta,
+                &b[..self.n_eta],
+                &kappas,
+                &params.omega,
+                params.omega_iov.as_ref(),
+                &params.sigma.values,
+                model.residual_cov_at(params),
+                scratch,
+                None,
+                None,
+            );
+        }
         if !self.is_iov() {
             return individual_nll_into_prepared_with_schedule(
                 model,
@@ -344,6 +389,21 @@ impl Stack {
             );
         }
         let eta = &b[..self.n_eta];
+        if model.has_nested_levels() {
+            let cells = saem_levels::stacked(model, subject, b);
+            let kappas: Vec<&[f64]> = cells[self.n_eta..].chunks(self.n_kappa).collect();
+            return crate::stats::likelihood::individual_nll_iov_with_scratch(
+                model,
+                subject,
+                &params.theta,
+                eta,
+                &kappas,
+                &params.omega,
+                params.omega_iov.as_ref(),
+                &params.sigma.values,
+                scratch,
+            );
+        }
         const INLINE_OCCASIONS: usize = 16;
         #[cfg(test)]
         let force_legacy = LEGACY_KAPPA_SLICE_ALLOCATION.load(std::sync::atomic::Ordering::Relaxed);
@@ -403,7 +463,7 @@ fn fd_posterior_hessian(
         |b: &[f64]| -> f64 { stack.nll_at(model, subject, params, b, scratch, schedule) };
 
     let steps: Vec<f64> =
-        (0..d).map(|i| (f64::EPSILON.powf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
+        (0..d).map(|i| (f64::EPSILON.ppowf(0.25) * stack.prior_sd[i]).max(1e-4)).collect();
 
     let f0 = nll_at(b_hat);
     let mut h = DMatrix::<f64>::zeros(d, d);
@@ -472,7 +532,10 @@ fn anchor_hessian(
     match anchor {
         HessianAnchor::Exact => {
             if let Some(h) = crate::sens::ode_provider::adjoint::exact_inner_hessian(
-                model, subject, params, b_hat,
+                model,
+                subject,
+                params,
+                &saem_levels::stacked(model, subject, b_hat),
             ) {
                 return Some(h);
             }
@@ -483,7 +546,8 @@ fn anchor_hessian(
             })
         }
         HessianAnchor::GaussNewton => {
-            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, b_hat)
+            let cells = saem_levels::stacked(model, subject, b_hat);
+            crate::sens::ode_provider::adjoint::exact_htilde(model, subject, params, &cells)
         }
     }
 }
@@ -607,7 +671,7 @@ fn agq_subject_evaluate(
         &mut scratch,
         schedule,
     );
-    let nll = 0.5 * d as f64 * PI.ln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
+    let nll = 0.5 * d as f64 * PI.pln() + 0.5 * proposal.log_det_inv_scale - logsumexp(&terms);
     if nll.is_finite() {
         nll
     } else {
@@ -685,18 +749,6 @@ fn agq_terms(
     }
 }
 
-/// [`agq_subject_nll`] under a chosen Hessian anchor (`Exact` is Laplace's).
-#[cfg(test)]
-pub(crate) fn agq_subject_objective_anchored(
-    model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta_hat: &[f64],
-    n_agq: usize, anchor: HessianAnchor,
-) -> f64 {
-    let stack = Stack::new(model, params, 0);
-    let (nodes, weights) = gauss_hermite(n_agq);
-    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
-    agq_subject_nll(model, subject, params, &stack, eta_hat, &nodes, &log_weights, anchor, None)
-}
-
 /// One subject's term of [`agq_population_nll`] at its joint mode `(η̂, κ̂)`: the same
 /// stacked mode, rule and [`agq_subject_evaluate`] call as the population sum, with no
 /// hoisted schedule or retained Hessian, so a caller summing it over subjects reproduces
@@ -724,11 +776,11 @@ pub(crate) fn agq_subject_term_with_work(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
-    let stack = Stack::new(model, params, kappas.len());
-    let b_hat = stack_mode(eta_hat, kappas);
+    let stack = Stack::new(model, params, kappas.len()).on_axes(model, subject, params);
+    let b_hat = saem_levels::compact(model, subject, stack_mode(eta_hat, kappas));
     agq_subject_evaluate(
         model,
         subject,
@@ -805,14 +857,15 @@ fn agq_population_nll_impl(
     let log_weights = if cached_log_weights_enabled() {
         cached_log_weights
     } else {
-        uncached_log_weights = weights.iter().map(|w| w.ln()).collect::<Vec<_>>();
+        uncached_log_weights = weights.iter().map(|w| w.pln()).collect::<Vec<_>>();
         &uncached_log_weights
     };
     let per_subject: Vec<f64> = crate::par::map(population.subjects.len(), |i| {
         let subject = &population.subjects[i];
         let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        let stack = Stack::new(model, params, subj_kappas.len());
-        let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let stack = Stack::new(model, params, subj_kappas.len()).on_axes(model, subject, params);
+        let cells = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+        let b_hat = saem_levels::compact(model, subject, cells);
         let schedule = schedules.and_then(|s| s[i].as_ref());
         agq_subject_evaluate(
             model,
@@ -916,7 +969,7 @@ fn agq_population_evaluate_impl(
     declines: Option<&crate::estimation::outer_optimizer::OuterFdDeclineLog>,
 ) -> PopulationEvaluation {
     let (nodes, weights) = gauss_hermite(n_nodes);
-    let log_weights: Vec<f64> = weights.iter().map(|w| w.ln()).collect();
+    let log_weights: Vec<f64> = weights.iter().map(|w| w.pln()).collect();
     let context = SubjectScoreContext::new(model, template, x, options, bounds, false)
         .with_declines(declines);
 
@@ -925,8 +978,10 @@ fn agq_population_evaluate_impl(
         crate::par::map(population.subjects.len(), |i| {
             let subject = &population.subjects[i];
             let subj_kappas = kappas.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            let stack = Stack::new(model, params, subj_kappas.len());
-            let b_hat = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+            let stack =
+                Stack::new(model, params, subj_kappas.len()).on_axes(model, subject, params);
+            let cells = stack_mode(eta_hats[i].as_slice(), subj_kappas);
+            let b_hat = saem_levels::compact(model, subject, cells);
             let cached_schedule = schedules.and_then(|s| s[i].as_ref());
             let local_schedule =
                 if cached_schedule.is_none() { cacheable_schedule(model, subject) } else { None };
@@ -1098,7 +1153,7 @@ impl<'a> SubjectScoreContext<'a> {
             options,
             bounds,
             nodes: nodes.to_vec(),
-            log_weights: weights.iter().map(|w| w.ln()).collect(),
+            log_weights: weights.iter().map(|w| w.pln()).collect(),
             fixed: crate::estimation::parameterization::packed_fixed_mask(template),
             force_fd: force_fd || !analytic_gradient_available(model),
             fd_inner_tol: crate::estimation::inner_optimizer::stencil_inner_tol(options.inner_tol),
@@ -1292,8 +1347,9 @@ impl<'a> SubjectScoreContext<'a> {
         {
             return None;
         }
-        let stack = Stack::new(self.model, &p, ebe.kappas.len());
-        let b = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
+        let stack = Stack::new(self.model, &p, ebe.kappas.len()).on_axes(self.model, subject, &p);
+        let cells = stack_mode(ebe.eta.as_slice(), &ebe.kappas);
+        let b = saem_levels::compact(self.model, subject, cells);
         let nll = agq_subject_nll(
             self.model,
             subject,
@@ -1792,7 +1848,7 @@ mod tests {
         let (expected_nodes, expected_weights) = gauss_hermite(3);
         assert_eq!(nodes_a, expected_nodes);
         assert_eq!(weights_a, expected_weights);
-        assert_eq!(logs_a, weights_a.iter().map(|w| w.ln()).collect::<Vec<_>>());
+        assert_eq!(logs_a, weights_a.iter().map(|w| w.pln()).collect::<Vec<_>>());
     }
 
     /// Weights sum to `√π = ∫ e^{−x²} dx`, and the rule is exact for polynomials up to

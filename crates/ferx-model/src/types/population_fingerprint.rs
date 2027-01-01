@@ -33,6 +33,10 @@ use super::{DoseEvent, InfusionDef, ObsRecord, Population, RateMode, Subject};
 /// `Subject` from the same file, since a fingerprint stored before the change would
 /// otherwise read as a population mismatch on a file that did not change.
 ///
+/// Not when the reader stops giving doses it should never have given (#1609, #3762): the
+/// fit used those doses, so the mismatch is real, and a bump would drop the check for
+/// every stored fit.
+///
 /// - `1`: #1685.
 /// - `2`: #1809. The reader keeps `EVID=2` and `EVID=0, MDV=1` times on every
 ///   subject (`pk_only_times`). A scheme-1 fingerprint is treated as absent, with a

@@ -273,7 +273,7 @@ pub fn one_cpt_infusion_ss_g<T: PkNum>(
     if dur <= 0.0 {
         return one_cpt_iv_bolus_ss_g(amt, t, ii, cl, v);
     }
-    mode_infusion_ss(cl / v, T::from_f64(rate) / v, dur, ii, t)
+    mode_infusion_ss(cl / v, T::from_f64(rate) / v, T::from_f64(dur), ii, t)
 }
 
 // ── One disposition mode ─────────────────────────────────────────────────────
@@ -304,45 +304,61 @@ pub fn mode_infusion<T: PkNum>(lam: T, r_v: T, dur: T, t: T) -> T {
 pub fn mode_dose<T: PkNum>(dose: &DoseEvent, lam: T, t: T) -> T {
     let (rate, dur, ii) = (T::from_f64(dose.rate), dose.duration, dose.ii);
     match (dose.is_infusion() && dur > 0.0, dose.ss && ii > 0.0) {
-        (true, true) => mode_infusion_ss(lam, rate, dur, ii, t),
+        (true, true) => mode_infusion_ss(lam, rate, T::from_f64(dur), ii, t),
         (true, false) => mode_infusion(lam, rate, T::from_f64(dur), t),
         (false, true) => T::from_f64(dose.amt) * (-(lam * t)).exp() * ss_factor(lam, ii),
         (false, false) => T::from_f64(dose.amt) * (-(lam * t)).exp(),
     }
 }
 
+/// How many pulses of a steady-state infusion of length `dur` every `ii` still run `t` after the
+/// newest began, and how long ago the last one that no longer runs ended. The count is the
+/// integer `N ≥ 0` with `dur − N·II < t ≤ dur − (N−1)·II` (just `t > dur` at `N = 0`), one more
+/// than `⌊(dur − t)/II⌋`; a recording counts through guards (#2949). The time is
+/// `t − dur + N·II`, floored at 0: where `dur` is so long that rounding exceeds an interval, it
+/// would come out negative and overflow the exponentials it enters (#3761).
+pub fn running_pulses<T: PkNum>(dur: T, ii: f64, t: T) -> (f64, T) {
+    let left = dur - t;
+    let whole =
+        if T::RECORDS_BRANCHES { left.br_floor_div(ii) } else { (left.plain() / ii).floor() };
+    let n = (whole + 1.0).max(0.0);
+    (n, (t - dur + T::from_f64(n * ii)).guard_floor(0.0))
+}
+
 /// [`mode_infusion`] at steady state (interval `ii`), for any `dur` — including overlapping
-/// pulses (`dur > ii`), where the `N` pulses still infusing at phase `t` are summed one by one
-/// (`N` depends on `t` only through its value, a locally-constant integer seeded as a
-/// constant) and the ended train decays geometrically.
-pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: f64, ii: f64, t: T) -> T {
-    if dur == f64::INFINITY {
-        // Endless pulses reach no steady state (and would be summed one by one below).
+/// pulses (`dur > ii`), where `N ≥ 1` pulses still infuse at phase `t` and the last to end did so
+/// `e` ago ([`running_pulses`]; `N` is a locally-constant integer, seeded as a constant). The
+/// geometric sums over the running and the ended pulses together are
+///
+/// `r_v·(N + (e^{−λe} − e^{−λt})/(1 − e^{−λ·II}))/λ`
+///
+/// at the cost of one pulse whatever `N` is (a search tries durations of 1e20 h, #3761). Through
+/// `φ(x) = (1 − e^{−λx})/λ` the bracket neither cancels nor has a pole at small `λ·II`, where the
+/// value itself grows as `r_v·dur/(λ·II)`; its subtraction loses no digits either: at least one
+/// pulse always runs, so the bracket is at least a third of its terms' sum. `λ ≤ 0` has no steady
+/// state and gives 0 ([`ss_factor`]).
+pub fn mode_infusion_ss<T: PkNum>(lam: T, r_v: T, dur: T, ii: f64, t: T) -> T {
+    use crate::sens::num::BranchCmp as B;
+    if dur.br_cmp_c(B::Eq, f64::INFINITY) {
+        // Endless pulses reach no steady state.
         return T::from_f64(f64::NAN);
     }
-    let (s, dd) = (ss_factor(lam, ii), T::from_f64(dur));
-    let infused = r_v * dd * one_minus_exp_rel(lam * dd);
-    if dur > ii {
-        let n_active = if T::RECORDS_BRANCHES {
-            // A recording counts through guards, not a value (#2949): `N` is the integer with
-            // `dur − N·II < t ≤ dur − (N−1)·II` (just `t > dur` at `N = 0`), i.e. one more than
-            // `⌊(dur − t)/II⌋`, whose two comparisons `br_floor_div` records.
-            ((T::from_f64(dur) - t).br_floor_div(ii) + 1.0).max(0.0)
-        } else {
-            (((dur - t.plain()) / ii).floor() + 1.0).max(0.0)
-        };
-        let active = (0..n_active as usize).fold(T::from_f64(0.0), |acc, j| {
-            let tj = t + T::from_f64(j as f64 * ii);
-            acc + r_v * tj * one_minus_exp_rel(lam * tj)
-        });
-        return active + infused * (-(lam * (t - dd + T::from_f64(n_active * ii)))).exp() * s;
+    let s = ss_factor(lam, ii);
+    if dur.br_cmp_c(B::Gt, ii) {
+        let (n, ended) = running_pulses(dur, ii, t);
+        if n > 0.0 {
+            let phi = |x: T| x * one_minus_exp_rel(lam * x);
+            let whole = T::from_f64(n) * phi(T::from_f64(ii));
+            return r_v * s * (whole + phi(t) - phi(ended));
+        }
     }
-    // Past pulses (n ≥ 1) are always "after-infusion".
-    let past = infused * (-(lam * (t + T::from_f64(ii - dur)))).exp() * s;
-    if t.br_cmp_c(crate::sens::num::BranchCmp::Le, dur) {
+    let infused = r_v * dur * one_minus_exp_rel(lam * dur);
+    if t.br_cmp(B::Le, dur) {
+        // Past pulses (n ≥ 1) are always "after-infusion".
+        let past = infused * (-(lam * (t + (T::from_f64(ii) - dur)))).exp() * s;
         r_v * t * one_minus_exp_rel(lam * t) + past
     } else {
-        infused * (-(lam * (t - dd))).exp() * s
+        infused * (-(lam * (t - dur))).exp() * s
     }
 }
 
@@ -765,6 +781,148 @@ pub mod tests {
             "  → Dual2<8> is {:.1}x slower than Dual2<4> for oral (provider over-seeds)\n",
             o8 / o4
         );
+    }
+
+    /// `mode_infusion_ss` at unit rate on `Dual2` over `(λ, dur, t)`, as value, gradient and upper
+    /// Hessian triangle.
+    fn ss_infusion_jet(lam: f64, dur: f64, ii: f64, t: f64) -> [f64; 10] {
+        let x = [Dual2::<3>::var(lam, 0), Dual2::var(dur, 1), Dual2::var(t, 2)];
+        flat(mode_infusion_ss(x[0], Dual2::constant(1.0), x[1], ii, x[2]))
+    }
+
+    fn flat(f: Dual2<3>) -> [f64; 10] {
+        let ([a, b, c], h) = (f.grad, f.hess);
+        [f.value, a, b, c, h[0][0], h[0][1], h[0][2], h[1][1], h[1][2], h[2][2]]
+    }
+
+    /// The largest gap between two such jets, each entry relative to `scale`: the value over the
+    /// powers of the times the entry differentiates by, and no less than the entry itself.
+    fn worst_gap(got: [f64; 10], want: [f64; 10], lam: f64, dur: f64, ii: f64) -> f64 {
+        let v = want[0];
+        // One interval's share of the train is what `dur` and `t` move.
+        let u = (1.0 / lam).min(v);
+        let scale = [
+            v,
+            v / lam,
+            u / ii,
+            u / ii,
+            v / lam / lam,
+            u / ii / lam,
+            u / ii / lam,
+            u * lam / ii,
+            u * lam / ii,
+            u * lam / ii,
+        ];
+        let mut worst = 0.0;
+        for i in 0..10 {
+            let gap = (got[i] - want[i]).abs() / scale[i].max(want[i].abs());
+            assert!(gap.is_finite(), "entry {i} at λ {lam} dur {dur}: {} vs {}", got[i], want[i]);
+            if gap > worst {
+                worst = gap;
+            }
+        }
+        worst
+    }
+
+    /// Overlapping steady-state pulses against mpmath (80 digits): the running pulses summed one
+    /// by one and the ended train as its geometric series, at `II = 12` and unit rate, with first
+    /// and second derivatives by differences at that precision. `λ·II` from 1e-9, where the plain
+    /// `N + (…)/(1 − e^{−λ·II})` loses its digits, to 900, where `e^{λ·II}` overflows.
+    /// `(λ, dur, t, N, [f, f_λ, f_d, f_t, f_λλ, f_λd, f_λt, f_dd, f_dt, f_tt])`.
+    #[test]
+    #[rustfmt::skip]
+    fn overlapping_ss_infusion_matches_the_high_precision_reference() {
+        let cases: [(f64, f64, f64, f64, [f64; 10]); 14] = [
+        (8.333333333333334e-11, 30.0, 5.0, 3.0, [30000000000.999996, -3.5999999999999993e+20, 999999999.5833333, 0.49999999991666666, 8.639999999999997e+30, -1.1999999999999998e+19, -1.0000000002083334, 0.08333333329861112, -0.08333333329861112, -4.1666666659722225e-11]),
+        (8.333333333333334e-11, 3600.5, 0.25, 301.0, [3600499999999.9995, -4.3205999999999994e+22, 999999999.5208333, 0.9583333333333334, 1.0369439999999997e+33, -1.1999999999999998e+19, -7.819733796296298e-11, 0.08333333329340278, -0.08333333329340278, -7.986111111111112e-11]),
+        (8.333333333333334e-06, 13.0, 1.5, 1.0, [130000.41667120943, -15599999999.454872, 10000.458339670107, -0.08333680559341199, 3743999999999998.0, -1199999999.2395906, -0.41667575215928365, 0.08333715283058424, -0.08333715283058424, 6.944733799451e-07]),
+        (8.333333333333334e-06, 600.25, 11.0, 50.0, [6002499.898438522, -720299999999.8773, 9999.604170334262, -0.020832486987681566, 1.7287199999999997e+17, -1199999999.559881, 0.10156045640945825, 0.08333003475278553, -0.08333003475278553, 1.7360405823067973e-07]),
+        (0.0025, 12.5, 0.25, 2.0, [416.6678396080654, -166666.19750504344, 32.85636210622903, 0.9583304009798366, 133333333.31541032, -13332.454600680567, -0.002345845456725295, 0.08214090526557256, -0.08214090526557256, -0.0023958260024495915]),
+        (0.0025, 12.5, 0.75, 1.0, [416.8967835637751, -166666.287131772, 33.81469250720886, -0.04224195890943776, 133333332.88183728, -13332.456946526025, -0.23106573434506794, 0.08453673126802215, -0.08453673126802215, 0.00010560489727359439]),
+        (0.09999999999999999, 20.0, 3.0, 2.0, [16.504995793486145, -164.91304463503903, 0.7106199064982825, 0.34950042065138553, 3332.717181054952, -8.649774317929534, -0.01369132998224565, 0.07106199064982824, -0.07106199064982824, -0.03495004206513855]),
+        (0.09999999999999999, 1000.0, 7.0, 83.0, [833.495004206514, -8335.086955364963, 1.060120327149668, -0.34950042065138553, 166667.2828189451, -8.66346564791178, 0.01369132998224565, 0.1060120327149668, -0.1060120327149668, 0.03495004206513855]),
+        (0.09999999999999999, 3600.5, 11.9, 300.0, [3000.223205903779, -30003.75433889959, 0.45766510133159044, -0.0223205903778807, 600082.9773721815, -7.584496140755205, 0.15222798617989008, 0.045766510133159036, -0.045766510133159036, 0.00223205903778807]),
+        (3.3333333333333335, 12.001, 0.0005, 2.0, [0.3004995835647184, -0.09000012486119786, 4.255440749488498e-18, 0.9983347214509387, 0.054000000041614614, -5.106316127348724e-17, -0.0004991673607254691, 1.4184802498294996e-17, -1.4184802498294996e-17, -3.3277824048364626]),
+        (3.3333333333333335, 50.0, 11.75, 4.0, [1.2000000000000022, -0.3600000000000231, 7.681204685202084e-15, -7.671429324484686e-15, 0.2160000000002325, -7.489174568072032e-14, 7.477688519229089e-14, 2.5604015617340282e-14, -2.5604015617340282e-14, 2.557143108161562e-14]),
+        (75.0, 30.0, 5.0, 3.0, [0.04, -0.0005333333333333334, 0.0, 0.0, 1.4222222222222222e-05, 0.0, 0.0, 0.0, 0.0, -1.034261955190604e-161]),
+        (75.0, 30.0, 7.0, 2.0, [0.02666666666666667, -0.00035555555555555557, 2.6786369618080778e-33, -2.6786369618080778e-33, 9.481481481481481e-06, -2.6786369618080778e-33, 2.6786369618080778e-33, 2.0089777213560585e-31, -2.0089777213560585e-31, 2.0089777213560585e-31]),
+            // No pulse running and `dur > II`: the ended train alone, `λ·t = 40` after its last.
+            (0.09999999999999999, 36.5, 400.0, 0.0, [2.2782532670584403e-15, -8.604920710684362e-13, 2.339047758571121e-16, -2.2782532670584401e-16, 3.253532916932426e-10, -8.623417734223861e-14, 8.377095383978516e-14, 2.339047758571121e-17, -2.339047758571121e-17, 2.2782532670584398e-17]),
+        ];
+        let mut worst = 0.0;
+        for (lam, dur, t, n, want) in cases {
+            assert_eq!(running_pulses(dur, 12.0, t).0, n, "dur {dur} t {t}");
+            let gap = worst_gap(ss_infusion_jet(lam, dur, 12.0, t), want, lam, dur, 12.0);
+            eprintln!("λ {lam:e} dur {dur} t {t}: relative error {gap:e}");
+            if gap > worst { worst = gap; }
+        }
+        // Measured 8.2e-15 (a second derivative by `t`; values 4.5e-16).
+        assert!(worst < 5e-14, "worst relative error {worst:e}");
+    }
+
+    /// The closed form against the pulse-by-pulse sum it replaced (#3761), with first and second
+    /// derivatives, for 1 to 300 running pulses. The times are exact in binary, so neither side
+    /// rounds `t + n·II`.
+    #[test]
+    fn overlapping_ss_infusion_equals_the_pulse_by_pulse_sum() {
+        type D = Dual2<3>;
+        let (ii, mut worst, mut counts) = (12.0, 0.0, std::collections::BTreeSet::new());
+        for lam in [1e-3, 0.1, 2.0] {
+            for m in 1..=300 {
+                for (r, t) in [(0.5, 0.25), (0.5, 7.0), (11.0, 7.0), (11.0, 11.75)] {
+                    let dur = f64::from(m) * ii + r;
+                    let x = [D::var(lam, 0), D::var(dur, 1), D::var(t, 2)];
+                    let n = running_pulses(dur, ii, t).0;
+                    counts.insert(n as usize);
+                    let one = D::constant(1.0);
+                    let running = (0..n as usize).fold(D::constant(0.0), |acc, j| {
+                        acc + mode_infusion(x[0], one, x[1], x[2] + D::constant(j as f64 * ii))
+                    });
+                    let ended = mode_infusion(x[0], one, x[1], x[2] + D::constant(n * ii));
+                    let want = flat(running + ended * ss_factor(x[0], ii));
+                    let gap = worst_gap(ss_infusion_jet(lam, dur, ii, t), want, lam, dur, ii);
+                    if gap > worst {
+                        worst = gap;
+                    }
+                }
+            }
+        }
+        assert!((1..=300).all(|n| counts.contains(&n)), "{counts:?}");
+        eprintln!("closed form vs pulse-by-pulse sum: worst relative gap {worst:e}");
+        // Measured 1.6e-15.
+        assert!(worst < 2e-14, "worst relative gap {worst:e}");
+    }
+
+    /// Durations an inner search steps to (2.7e20 h was logged) cost what one pulse does, and
+    /// read the train's mean `dur/(λ·II)`, whose phase no longer shows; an endless one, or one
+    /// that is no number, reads `NaN`. The reading runs on its own thread, so the pulse-by-pulse
+    /// sum fails here at the limit instead of holding the suite (#3761). Mutation: drop the floor
+    /// in `running_pulses` -> 6e-4 off at λ = 0.001 and dur 2.8265625e20, where the elapsed
+    /// time rounds to -32768 h.
+    #[test]
+    fn a_huge_ss_infusion_duration_is_read_at_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for dur in [1e12, 1e15, 4.7e17, 2.7e20, 2.8265625e20, 1.7031250000000002e25, 1e100] {
+                for t in [0.0, 0.5, 11.9] {
+                    for lam in [1e-3, 0.1, 5.0] {
+                        let _ = tx.send((dur, lam, t, ss_infusion_jet(lam, dur, 12.0, t)));
+                    }
+                }
+            }
+        });
+        for _ in 0..7 * 3 * 3 {
+            let (dur, lam, t, got) = rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a steady-state infusion that long is still being summed");
+            let mean = dur / (lam * 12.0);
+            // Measured 7.0e-12, at 1e12 h: what is left of the phase, one pulse in 1e11.
+            assert!((got[0] / mean - 1.0).abs() < 1e-10, "dur {dur} λ {lam} t {t}: {got:?}");
+            assert!(got.iter().all(|x| x.is_finite()), "dur {dur} λ {lam} t {t}: {got:?}");
+        }
+        for dur in [f64::INFINITY, f64::NAN] {
+            assert!(mode_infusion_ss(0.1, 1.0, dur, 12.0, 0.5).is_nan(), "dur {dur}");
+        }
     }
 
     /// Coverage + correctness for the `one_cpt_conc_g` dispatcher across every

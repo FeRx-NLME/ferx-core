@@ -671,6 +671,7 @@ impl Drop for SsRunScope {
     fn drop(&mut self) {
         if let Some((id, _)) = &self.0 {
             drop_ss_run(*id);
+            crate::ode::solver::drop_unfinished_solves(*id);
         }
     }
 }
@@ -690,15 +691,31 @@ pub fn note_ss_nonconvergence_if_capped(
     // Recorded on every call so a converged run clears an earlier warning (#1289).
     record_ss_nonconvergence_warning(warning.as_deref());
     if let Some(msg) = warning {
-        // No fit collecting (every search): no second lock on the note path.
-        if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
-            let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
-            if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
-                set.insert(msg.clone());
-            }
-        }
-        ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
+        note_ss_warning(msg);
     }
+}
+
+/// Note that a closed form's `SS=1` dose has no steady state: a compartment it reaches never
+/// empties, so what earlier doses would have left there is left out.
+pub fn note_no_steady_state() {
+    let msg = "Steady-state (SS=1) dose without a steady state: a compartment never empties at \
+               these parameters (a clearance or an absorption rate of zero, or a dose into a \
+               peripheral compartment without exchange), so its accumulation is unbounded and is \
+               left out: the dose counts once. The returned SS trough is unreliable.";
+    record_ss_nonconvergence_warning(Some(msg));
+    note_ss_warning(msg.to_owned());
+}
+
+/// Hand `msg` to the fit collecting its notes at the estimates and to the run's set.
+fn note_ss_warning(msg: String) {
+    // No fit collecting (every search): no second lock on the note path.
+    if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
+        if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
+            set.insert(msg.clone());
+        }
+    }
+    ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
 }
 
 /// The fits collecting the notes of their pass at the reported estimates, and those notes
@@ -1151,7 +1168,8 @@ pub fn ss_residual_infusions_g<G: crate::sens::num::PkNum>(
 /// (a modeled infusion rate driven toward 0 makes `x ~ 1e11` and the loop `~1e10` long). The
 /// count is estimated from the value, then pinned by the two boundary comparisons the loop
 /// made at its end (`x > (n−1)·ii`, `¬ x > n·ii`), recorded as branches like the loop's.
-/// Saturates at `usize::MAX` for an `x` no finite count reaches.
+/// Saturates at `usize::MAX − 1` for an `x` no finite count reaches: a walk adds the dose's own
+/// pulse to it, and past `usize::MAX` that count would wrap to no pulse at all (#3761).
 pub fn count_gt_multiples<G: crate::sens::num::PkNum>(x: G, ii: f64) -> usize {
     use crate::sens::num::BranchCmp::Gt;
     debug_assert!(ii > 0.0, "count_gt_multiples needs an interval, got {ii}");
@@ -1161,7 +1179,7 @@ pub fn count_gt_multiples<G: crate::sens::num::PkNum>(x: G, ii: f64) -> usize {
     // value-read-ok: an estimate; the two comparisons recorded below pin `n`, the value is not a decision
     let v = x.probe_value();
     let mut n = if v.is_finite() { (v / ii).ceil() as usize } else { usize::MAX };
-    n = n.max(1);
+    n = n.clamp(1, usize::MAX - 1);
     // The loop's own arithmetic `n as f64 * ii`; correct the estimate by rounding.
     if n < (1usize << 52) {
         while n > 1 && v <= (n - 1) as f64 * ii {
@@ -1349,10 +1367,12 @@ pub const TAD_EPS: f64 = 1e-12;
 ///
 /// Three cases:
 ///
-/// * **The dose has arrived** (`t ≥ dose.time + lag`). An ordinary dose is measured from its
-///   own arrival. A **steady-state** dose describes a periodic pulse train, so the elapsed
-///   time folds back into `[0, II)` — as though virtual pulses had landed at
-///   `dose.time + lag + k·II`.
+/// * **The dose has arrived** (`t ≥ dose.time + lag`). It is measured from its own arrival, a
+///   **steady-state** dose too: `SS=1` puts the pulse train *before* the record, and no pulse
+///   follows the dose's own unless the data give one. Until #3786 the elapsed time was folded
+///   into `[0, II)` as though pulses kept landing at `dose.time + lag + k·II`. The state got
+///   none of them, and the integrators read the anchor only at a segment start, so where the
+///   fold took effect depended on the sample times.
 /// * **A steady-state dose's pre-arrival window** (`dose.time ≤ t < dose.time + lag`) —
 ///   #1126, and the case this function exists for. Since #1121 the periodic state is loaded
 ///   at the dose **record** and flows to the lagged arrival, so the state there is real: it
@@ -1372,13 +1392,13 @@ pub const TAD_EPS: f64 = 1e-12;
 ///
 /// # `ss_seed_phase` is not `rem_euclid`, and the difference is the whole point
 ///
-/// The post-arrival branch's `elapsed.rem_euclid(dose.ii)` would *also* return
-/// `dose.time + lag − II` for a negative `elapsed` — for `0 < lag ≤ II`. It stops agreeing at
+/// Wrapping the (negative) time since the arrival, `t − (t − arrival).rem_euclid(dose.ii)`,
+/// *also* gives `dose.time + lag − II` for `0 < lag ≤ II`. It stops agreeing at
 /// `lag > II`, where [`ss_seed_phase`] **clamps** to `0` on NONMEM evidence
 /// (`nonmem_anchor/results/ss_lag_ge_ii.tab`, measured in #1121) while `rem_euclid` wraps:
-/// at `lag = 15, II = 12` they are `9.0` apart. Reaching the pre-arrival window by relaxing
-/// the post-arrival filter — #1126's own suggested shortcut — gets that case wrong, and gets
-/// it wrong silently, because the two agree everywhere a test written for `lag < II` looks.
+/// at `lag = 15, II = 12` they are `9.0` apart. That spelling, #1126's own suggested shortcut,
+/// gets that case wrong, and gets it wrong silently, because the two agree everywhere a test
+/// written for `lag < II` looks.
 ///
 /// Under the clamp `TAD` runs `0 … lag` across the window and so exceeds `II`. That is what
 /// the clamp *means*: the pulse lands on the record and nothing intervenes before the real
@@ -1391,7 +1411,7 @@ pub fn tad_referent(dose: &DoseEvent, lag: f64, t: f64) -> Option<f64> {
 /// [`tad_referent`] for a lag and a time of any type (#2786): **the** implementation, which the
 /// `f64` form above is the plain instance of, so the dual walk's `TAD` anchor (a recording or a
 /// jet carrying `∂TAD/∂lag = −1`) cannot drift from the value's. A recording type decides every
-/// comparison through its branch API and the wrap through [`wrap_into_period_g`].
+/// comparison through its branch API.
 #[inline]
 pub fn tad_referent_g<G: crate::sens::num::PkNum>(dose: &DoseEvent, lag: G, t: G) -> Option<G> {
     tad_referent_with(dose, lag, t, TAD_EPS)
@@ -1406,9 +1426,6 @@ fn tad_referent_with<G: crate::sens::num::PkNum>(
     use crate::sens::num::BranchCmp::Le;
     let arrival = G::from_f64(dose.time) + lag;
     if arrival.br_cmp(Le, t + G::from_f64(slack)) {
-        if dose.ss && dose.ii > 0.0 {
-            return Some(t - wrap_into_period_g(t - arrival, dose.ii));
-        }
         return Some(arrival);
     }
     if ss_seeded_at_record_g(dose, lag) && G::from_f64(dose.time).br_cmp(Le, t + G::from_f64(slack))
@@ -1416,21 +1433,6 @@ fn tad_referent_with<G: crate::sens::num::PkNum>(
         return Some(G::from_f64(dose.time) - ss_seed_phase_g(dose, lag));
     }
     None
-}
-
-/// `x.rem_euclid(ii)` (`ii > 0`) for a value of any type: the value `x − m·ii` with `m =
-/// ⌊x / ii⌋`, `∂/∂x = 1` and no derivative in `m` (a whole number the value fixes). A plain
-/// number takes the remainder `f64::rem_euclid` gives, bit for bit (`x − x.value_only()` is the
-/// zero that keeps `x`'s jet, so the value is the remainder itself); a recording type counts
-/// the periods through [`PkNum::br_floor_div`], whose two comparisons it guards.
-///
-/// [`PkNum::br_floor_div`]: crate::sens::num::PkNum::br_floor_div
-#[inline]
-pub fn wrap_into_period_g<G: crate::sens::num::PkNum>(x: G, ii: f64) -> G {
-    match x.nonrec_val() {
-        Some(v) => (x - x.value_only()) + G::from_f64(v.rem_euclid(ii)),
-        None => x - G::from_f64(x.br_floor_div(ii) * ii),
-    }
 }
 
 /// `TAD` at `t` — [`tad_referent`]'s rule folded over a dose list, `NaN` when no dose has a
@@ -1558,7 +1560,7 @@ pub fn evid_reset_live(record: f64, reset_floor: f64) -> bool {
 /// the PK, was most of a fit. Every query here returns a **superset** of the doses the old
 /// scan acted on, in ascending dose order, and the callers run the unchanged per-dose code
 /// over that subset. A skipped dose is one the old loop provably did nothing for (no rate,
-/// no break, no boundary within the match tolerance), so the walks take the same branches
+/// no break, no boundary at a time the walk looks at), so the walks take the same branches
 /// and do the same arithmetic in the same order: values are bit-identical.
 ///
 /// Built from one `(doses, dose_lagtimes)` pair and valid only for it. Times, `ss`/`ii`
@@ -1689,9 +1691,9 @@ impl DoseIndex {
     }
 
     /// Every dose with an arrival or window end within a margin of `[lo, hi]`, ascending
-    /// and deduplicated: a superset of the doses that have a moving boundary within the
-    /// walks' `1e-9` match tolerance of any time in `[lo, hi]`. The margin is far wider
-    /// than that tolerance, so rounding in the subtraction can never drop a match.
+    /// and deduplicated: a superset of the doses that have a moving boundary in
+    /// `[lo, hi]`, which the walks then match to their breaks by equality (#3764). The margin
+    /// is far wider than a rounding step, so none can be dropped.
     pub fn near_moving_points(&self, lo: f64, hi: f64) -> Vec<usize> {
         let margin = 1e-6 * (1.0 + lo.abs().max(hi.abs()));
         let (lo, hi) = (lo - margin, hi + margin);
@@ -1889,7 +1891,7 @@ mod dose_index_tests {
         }
     }
 
-    /// Every dose the walks' `1e-9` boundary match can pick within `[lo, hi]` is a
+    /// Every dose with a boundary in `[lo, hi]`, or up to `1e-9` outside it, is a
     /// candidate, and the candidates come ascending and once each — the order the scan's
     /// first match depends on.
     #[test]
@@ -2082,7 +2084,8 @@ mod tad_referent_tests {
         );
         // … and the arrival itself restarts the cycle.
         assert_eq!(tad(&d, 3.0, 483.0), Some(0.0));
-        assert_eq!(tad(&d, 3.0, 485.0), Some(2.0), "back on the post-arrival fold");
+        assert_eq!(tad(&d, 3.0, 485.0), Some(2.0), "measured from the arrival");
+        assert_eq!(tad(&d, 3.0, 497.0), Some(14.0), "and past II: no pulse lands at 495");
     }
 
     /// Before the dose **record** an `SS=1` row contributes nothing: `SS=1` establishes steady
@@ -2114,7 +2117,7 @@ mod tad_referent_tests {
         assert_eq!(tad(&d, lag, 495.0), Some(0.0), "the real arrival");
 
         // What the rejected spelling would have returned, computed here rather than
-        // described: the post-arrival branch's wrap, evaluated inside the window.
+        // described: the time since the arrival, wrapped into `[0, II)`.
         let wrapped = 480.0 - (480.0 - (480.0 + lag)).rem_euclid(ii);
         assert_eq!(wrapped, 471.0);
         assert_eq!(
@@ -2144,16 +2147,19 @@ mod tad_referent_tests {
         assert_eq!(tad(&d1, 3.0, 27.0), Some(0.0), "…and everything once it does");
     }
 
-    /// `lag = 0` leaves no window to have a referent for, so the answer is the fold that stood
-    /// before #1126, exactly. Pinned because the new branch must not fire here: every caller
-    /// that has no lagtime concept (`ode::ekf`, the capped input-rate train) passes an empty
-    /// lag slice, and this is what makes those call sites provably unchanged.
+    /// `lag = 0` leaves no pre-arrival window: the referent is the record itself, and it stays
+    /// there past `II` (#3786). `SS=1` gives one dose and none after it, so `TAD` keeps
+    /// counting until the data give the next one.
+    ///
+    /// Mutation: fold the elapsed time into `[0, II)` and the rows at 492 and 510 read `0`
+    /// and `6`.
     #[test]
-    fn a_zero_lagtime_is_the_pre_1126_fold_exactly() {
+    fn tad_after_a_lone_ss_dose_keeps_counting_past_ii() {
         let d = ss_dose();
         assert_eq!(tad(&d, 0.0, 480.0), Some(0.0));
         assert_eq!(tad(&d, 0.0, 485.0), Some(5.0));
-        assert_eq!(tad(&d, 0.0, 492.0), Some(0.0), "one full interval on");
+        assert_eq!(tad(&d, 0.0, 492.0), Some(12.0), "one full interval on");
+        assert_eq!(tad(&d, 0.0, 510.0), Some(30.0));
         assert_eq!(tad_referent(&d, 0.0, 479.9), None);
     }
 
@@ -2167,8 +2173,9 @@ mod tad_referent_tests {
         // Inside the SS dose's pre-arrival window the SS referent (471) outranks the
         // ordinary dose's arrival (3), so the fold must pick it rather than the max time.
         assert_eq!(tad_at(&doses, &[3.0, 3.0], 481.0), 10.0);
-        // Past the SS arrival it is back on the periodic fold.
+        // Past the SS arrival it is measured from there, beyond `II` too (#3786).
         assert_eq!(tad_at(&doses, &[3.0, 3.0], 485.0), 2.0);
+        assert_eq!(tad_at(&doses, &[3.0, 3.0], 498.0), 15.0);
         // A short slice means zero lag on the remaining doses, and `&[]` means all of them.
         assert_eq!(tad_at(&doses, &[3.0], 485.0), 5.0, "dose 1 unlagged: pulse at 480");
         assert_eq!(tad_at(&doses, &[], 485.0), 5.0);
@@ -2197,14 +2204,10 @@ mod tad_referent_tests {
 
         let mut nan_ii = ss_dose();
         nan_ii.ii = f64::NAN;
-        // `ii > 0.0` is false for NaN, so this takes the ordinary-dose arm and never reaches
-        // `rem_euclid(NaN)`.
         assert_eq!(tad_referent(&nan_ii, 3.0, 485.0), Some(483.0));
 
         let mut inf_ii = ss_dose();
         inf_ii.ii = f64::INFINITY;
-        // `elapsed.rem_euclid(inf)` is `elapsed` for a positive elapsed, so the referent is
-        // the arrival — finite, not NaN.
         assert_eq!(tad_referent(&inf_ii, 3.0, 485.0), Some(483.0));
 
         // The whole point: had any of the above returned `Some(NaN)`, this fold would have
@@ -2270,18 +2273,12 @@ mod tad_referent_tests {
              has stopped meaning anything"
         );
 
-        // ### The steady-state arm, which is the half that is literally duplicated
+        // ### The steady-state arm
         //
-        // `Subject::data_tad`'s SS branch is `obs_t - elapsed.rem_euclid(d.ii)` — the same
-        // expression as [`tad_referent`]'s, character for character. The non-SS rows above
-        // do not reach it, and neither does #1273's own `subject_time_after_dose_is_the_data_tad`
-        // (two plain doses). So until this block, the one genuinely copy-pasted line between
-        // the two kernels was compared by nothing at all.
-        //
-        // The two cannot be collapsed: `data_tad` needs a tie-convention switch this function
-        // has no use for, and this function needs a lag argument and the seeded pre-arrival
-        // branch `data_tad` has no use for. They stay two — so the periodic fold they share
-        // is pinned here instead, over a full cycle plus the wrap.
+        // The two kernels cannot be collapsed: `data_tad` needs a tie-convention switch this
+        // function has no use for, and this function needs a lag argument and the seeded
+        // pre-arrival branch `data_tad` has no use for. They stay two, so their answer after an
+        // `SS=1` dose is compared here, past `II` too (#3786).
         let ss_subject = Subject {
             id: "1".into(),
             doses: vec![ss_dose()],
@@ -2296,17 +2293,13 @@ mod tad_referent_tests {
         let ss_theirs: Vec<f64> = (0..ss_subject.obs_times.len())
             .map(|j| ss_subject.time_after_dose_at_or_before(j))
             .collect();
-        assert_eq!(
-            ss_mine, ss_theirs,
-            "the periodic SS fold is written out in both kernels; they must not drift"
-        );
-        // And the fixture has to actually wrap, or it is comparing two functions on a
-        // monotone ramp where any fold agrees.
+        assert_eq!(ss_mine, ss_theirs, "the two kernels must not drift after an SS=1 dose");
         assert_eq!(ss_mine[0], 0.0, "the record itself");
         // 491.5, not 491.9: `491.9 - 480.0` is `11.899999999999977` in binary, so a
         // literal `11.9` here fails on the float and not on the fold. Halves are exact.
-        assert_eq!(ss_mine[3], 11.5, "just before the next virtual pulse");
-        assert_eq!(ss_mine[4], 0.0, "…and the wrap back to zero at II");
+        assert_eq!(ss_mine[3], 11.5, "just before II");
+        assert_eq!(ss_mine[4], 12.0, "…and on past it: no dose lands there");
+        assert_eq!(ss_mine[5], 15.0);
     }
 
     /// #3422 T6: the reporting fold counts a dose only once the engine has applied it, an
@@ -2359,7 +2352,7 @@ mod tad_referent_tests {
         let d = DoseEvent::new(480.0, 100.0, 1, 0.0, true, 0.0);
         assert_eq!(tad_referent(&d, 3.0, 481.0), None, "not yet arrived");
         assert_eq!(tad(&d, 3.0, 483.0), Some(0.0));
-        assert_eq!(tad(&d, 3.0, 500.0), Some(17.0), "no wrap without an interval");
+        assert_eq!(tad(&d, 3.0, 500.0), Some(17.0));
     }
 }
 
@@ -2548,7 +2541,7 @@ mod residual_pulse_count_tests {
         assert_eq!(count_gt_multiples(6.0, 12.0), loop_count(6.0, 12.0));
         assert_eq!(count_gt_multiples(30.0, 12.0), loop_count(30.0, 12.0));
         assert_eq!(count_gt_multiples(1e6, 12.0), loop_count(1e6, 12.0));
-        assert_eq!(count_gt_multiples(1e300, 12.0), usize::MAX);
+        assert_eq!(count_gt_multiples(1e300, 12.0), usize::MAX - 1);
         // And through the dose entry point: `RATE = 1e-9` makes `T_inf = 1e11`, `n ~ 8.3e9`.
         let d = DoseEvent::new(0.0, 100.0, 1, 1e-9, true, 12.0);
         let (first, n) = ss_residual_infusions_g(&d, 0.0, d.duration);
@@ -2618,19 +2611,15 @@ mod residual_pulse_count_tests {
 
 #[cfg(test)]
 mod tad_referent_g_tests {
-    use super::{tad_referent, tad_referent_g, wrap_into_period_g, TAD_EPS};
+    use super::{tad_referent, tad_referent_g, TAD_EPS};
     use crate::sens::dual2::Dual2;
     use crate::types::DoseEvent;
 
-    /// The rule as `tad_referent` was written before it became the `f64` instance of
-    /// [`tad_referent_g`] -- the reference the instance must still equal bit for bit.
+    /// The rule written out in plain `f64` -- the reference the `f64` instance of
+    /// [`tad_referent_g`] must equal bit for bit.
     fn reference(dose: &DoseEvent, lag: f64, t: f64) -> Option<f64> {
         let arrival = dose.time + lag;
         if arrival <= t + TAD_EPS {
-            if dose.ss && dose.ii > 0.0 {
-                let elapsed = t - arrival;
-                return Some(t - elapsed.rem_euclid(dose.ii));
-            }
             return Some(arrival);
         }
         if super::ss_seeded_at_record(dose, lag) && dose.time <= t + TAD_EPS {
@@ -2639,16 +2628,15 @@ mod tad_referent_g_tests {
         None
     }
 
-    /// Both ends of the walk's anchor fold: the `f64` instance is the old rule bit for bit (on
+    /// Both ends of the walk's anchor fold: the `f64` instance is that rule bit for bit (on
     /// dyadic and non-dyadic `II`, before the record, in the seeded window, past the arrival
     /// and at later cycles, with `lag` below, at and above `II`), and over `Dual2` the value is
     /// the same number with the lag's jet: `∂referent/∂lag = +1` where the referent follows the
     /// arrival or the seed's previous pulse (`d.time - (II - lag)`), `0` where the phase is
-    /// clamped (`lag >= II`), and `∂/∂t = 0` for a wrapped steady-state referent. The derivative
+    /// clamped (`lag >= II`), and `∂/∂t = 0`. The derivative
     /// is checked against a central difference of the `f64` rule, away from its kinks.
-    /// Mutations: no wrap at later cycles (`elapsed` for `wrap_into_period_g`) -> the bit
-    /// comparison and the later-cycle `∂/∂t` fail; `Lt` for the clamp in `ss_seed_phase_g` ->
-    /// the `lag >= II` jet row fails.
+    /// Mutations: a wrap into `[0, II)` past the arrival (#3786) -> the bit comparison fails;
+    /// `Lt` for the clamp in `ss_seed_phase_g` -> the `lag >= II` jet row fails.
     #[test]
     fn the_generic_referent_is_the_f64_rule_and_carries_the_lag_jet() {
         for ii in [12.0, 7.3, 0.1 + 0.2] {
@@ -2675,12 +2663,7 @@ mod tad_referent_g_tests {
                         let h = 1e-6;
                         let near = |a: f64, b: f64| (a - b).abs() < 10.0 * h;
                         let arrival = d.time + lag;
-                        let kink = near(t, arrival)
-                            || near(t, d.time)
-                            || (ss
-                                && ((t - arrival) / ii - ((t - arrival) / ii).round()).abs()
-                                    < 1e-5)
-                            || near(lag, ii);
+                        let kink = near(t, arrival) || near(t, d.time) || near(lag, ii);
                         if kink {
                             continue;
                         }
@@ -2697,21 +2680,6 @@ mod tad_referent_g_tests {
                         );
                     }
                 }
-            }
-        }
-    }
-
-    /// The wrap alone: a plain number takes `f64::rem_euclid`'s remainder bit for bit, and a
-    /// negative or sub-period value wraps the same way.
-    #[test]
-    fn the_period_wrap_is_rem_euclid_bit_for_bit() {
-        for ii in [12.0, 7.3, 0.3] {
-            for x in [-30.5, -0.2, 0.0, 0.2, 7.3, 11.99, 12.0, 25.7, 479.123] {
-                assert_eq!(
-                    wrap_into_period_g(x, ii).to_bits(),
-                    f64::rem_euclid(x, ii).to_bits(),
-                    "x {x} ii {ii}"
-                );
             }
         }
     }

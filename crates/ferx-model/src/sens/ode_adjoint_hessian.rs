@@ -35,6 +35,7 @@
 
 use super::*;
 use crate::estimation::parameterization::{packed_segments, rho_packed_start, theta_packs_log};
+use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
 use crate::sens::focei_kernel::{chol_logdet, focei_htilde, OmegaT};
 use crate::sens::num::vm::Layout;
@@ -208,20 +209,6 @@ fn cov_hessian(
     model: &CompiledModel, subject: &Subject, pt: &PackedPoint<'_>, eta_hat: &[f64],
     objective: Objective, sel: HessianSel<'_>,
 ) -> Option<HessianOut> {
-    if super::marginal_refused(model, subject, objective) {
-        // The refusal sentinel is constant: its Hessian is the zero matrix.
-        let n = pt.x.len();
-        return match sel {
-            HessianSel::Full => Some(HessianOut::Full(DMatrix::zeros(n, n), Some(vec![0.0; n]))),
-            HessianSel::Diag(axes) => {
-                Some(HessianOut::Diag(vec![0.0; axes.len()], Some(vec![0.0; axes.len()])))
-            }
-            HessianSel::Block(axes) => Some(HessianOut::Block(
-                vec![0.0; axes.len()],
-                DMatrix::zeros(axes.len(), axes.len()),
-            )),
-        };
-    }
     let sc = super::scope(model, subject, pt, eta_hat)?;
     hessian_with(&sc, subject, pt.template, pt.x, objective, sel)
 }
@@ -345,6 +332,10 @@ fn hessian_with(
     let (model, params) = (sc.model, sc.params);
     let n = x.len();
     let ctx = LikCtx::new(model, subject, params);
+    // The joint probability of censored rows has no second derivatives (`stats::orthant`).
+    if ctx.joint() {
+        return None;
+    }
     let so = stacked_omega(model, subject, template, params, sc.width);
     // A block's axes are few, so the reduced basis buys nothing: it goes along them.
     #[cfg(feature = "nn")]
@@ -1031,7 +1022,7 @@ impl<'a> CovPlan<'a> {
         let nz = nn_z.map_or(0, |z| z.iter().map(Vec::len).sum());
         let n_th = template.theta.len();
         let logp = |m: usize| theta_packs_log(template.theta_lower[m]);
-        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].exp() } else { x[m] }).collect();
+        let th: Vec<f64> = (0..n_th).map(|m| if logp(m) { x[m].pexp() } else { x[m] }).collect();
         let d1: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 1.0 }).collect();
         let d2: Vec<f64> = (0..n_th).map(|m| if logp(m) { th[m] } else { 0.0 }).collect();
         let second = matches!(objective, Objective::Agq { exact: true, .. });
@@ -1193,6 +1184,11 @@ impl<'a> CovPlan<'a> {
         }
     }
 
+    /// The σ and ρ slots of an SDE subject's filter plan.
+    pub(super) fn filter_sigma(&self) -> std::borrow::Cow<'_, [f64]> {
+        super::filter_sigma(&self.sc.params.sigma.values, &self.sc.params.residual_correlations)
+    }
+
     /// Run an SDE subject's filter plan (its predictions then its variances, `record_sde_rows`,
     /// #1285; parameter slots a prediction plan's — θ, and under the reduced basis the network
     /// outputs — then σ) at `(θ, σ, eta)` along `eta_t`; σ's tangent along a direction moving
@@ -1214,7 +1210,8 @@ impl<'a> CovPlan<'a> {
             }
         }
         let layout = Layout { tan: kt as u8, ..base };
-        let sigma = self.sc.params.sigma.values.as_slice();
+        let filter = self.filter_sigma();
+        let sigma: &[f64] = &filter;
         let mut params = self.pred_values();
         params.extend_from_slice(sigma);
         let p_t = |i: usize, a: usize| self.param_t(lanes, i, a);
@@ -1297,7 +1294,7 @@ impl<'a> CovPlan<'a> {
         // its variances, from one plan (#1285).
         let base = Layout { n: pn as u16, m: nq as u16, th: false, wide: false, tan: 0 };
         let n_par = self.th.len() + self.nz;
-        let n_sig = self.sc.params.sigma.values.len();
+        let n_sig = self.filter_sigma().len();
         let pred = if n_obs > 0 && !model.is_sde() {
             Some(self.plan_run(
                 PlanKey::Pred,
@@ -1924,8 +1921,7 @@ impl<'a> CovPlan<'a> {
             return None;
         }
         let n_th = self.th.len();
-        let s0 = packed_segments(self.template).sigma_start();
-        let sigma = self.sc.params.sigma.values.as_slice();
+        let slot = |k| super::filter_sigma_chain(self.template, &self.sc.params, k);
         if tangent {
             // Per direction `a`: θ's value adjoint's tangent `a` through dθ/dx, and (on the
             // axis `a` moves) its value adjoint through d²θ/dx² — the reverse over forward's
@@ -1941,10 +1937,10 @@ impl<'a> CovPlan<'a> {
                     } else if i - n_th < self.nz {
                         row[self.nx + (i - n_th)] += pa;
                     } else {
-                        let k = i - n_th - self.nz;
-                        row[s0 + k] += pa * sigma[k];
-                        if r.dir_x[a] == Some(s0 + k) {
-                            row[s0 + k] += pv * sigma[k];
+                        let (x, d1, d2) = slot(i - n_th - self.nz);
+                        row[x] += pa * d1;
+                        if r.dir_x[a] == Some(x) {
+                            row[x] += pv * d2;
                         }
                     }
                 }
@@ -1976,12 +1972,12 @@ impl<'a> CovPlan<'a> {
                     // A network output under the reduced basis.
                     row[self.nx + (i - n_th)] += pv;
                 } else {
-                    // An SDE variance plan's σ = exp(x), after the outputs: dσ/dx = d²σ/dx² = σ.
-                    let k = i - n_th - self.nz;
-                    row[s0 + k] += pv * sigma[k];
+                    // An SDE variance plan's σ and ρ, after the outputs ([`filter_sigma`]).
+                    let (x, d1, d2) = slot(i - n_th - self.nz);
+                    row[x] += pv * d1;
                     for t in 0..kt {
-                        if r.dir_x[t] == Some(s0 + k) {
-                            row[s0 + k] += pb[i * l + lb + t] * sigma[k];
+                        if r.dir_x[t] == Some(x) {
+                            row[x] += pb[i * l + lb + t] * d2;
                         }
                     }
                 }

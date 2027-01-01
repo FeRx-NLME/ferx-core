@@ -143,7 +143,7 @@ fn analytical_central_init_matches_ode_init() {
 /// baseline while `F` also scales the oral dose.
 ///
 /// If either engine ever started applying `F` to its seed, this diverges — the
-/// analytical `add_analytical_init` impulse is F-bypassed (`analytical_init_concentration`
+/// analytical `add_analytical_init` impulse is F-bypassed (`init_concentrations_g`
 /// propagates with `F = 1`) and `OdeSpec::initial_state` writes the raw value, so
 /// today they coincide. NONMEM agrees with both
 /// (`nonmem_anchor/odes_init_dose_attr_f_{A,B}.ctl`, #1046).
@@ -267,7 +267,7 @@ fn predict_iov_carries_analytical_init() {
 }
 
 // ── Multi-compartment central baselines (issue #521 review) ──────────────────
-// The 2-/3-cpt branches of `analytical_init_concentration` had no coverage; the
+// The 2-/3-cpt branches of `init_concentrations_g` had no coverage; the
 // shipped tests above are all 1-cpt. These exercise the central IV-bolus impulse
 // for 2-cpt and 3-cpt against hand-written ODE twins.
 

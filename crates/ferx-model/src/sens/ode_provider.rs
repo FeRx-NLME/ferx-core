@@ -17,8 +17,8 @@
 //! has a derivative.
 //!
 //! **Not supported** (the subject's gradient falls back to finite differences): an expression
-//! `obs_scale` combined with LTBS, steady state combined with a time-dependent (`TIME`/`TAD`) RHS,
-//! and IOV combined with FREM. Steady state into a `zero_order` window, or with an absorption
+//! `obs_scale` combined with LTBS, and steady state combined with a time-dependent (`TIME`/`TAD`)
+//! RHS. Steady state into a `zero_order` window, or with an absorption
 //! lagtime, is rejected upstream.
 //!
 //! **Historical names.** Before #2093 these walks also fed a forward sensitivity provider
@@ -54,12 +54,6 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     let Some(program) = ode.rhs_program.as_ref() else {
         return false;
     };
-    // A gap clock's anchor (#3507) is written into its PK slot by the value walks only; the
-    // dual walks read the slot from the parameter program, where it is `0`, so the model takes
-    // finite differences until they carry it.
-    if !ode.gap_clocks().is_empty() {
-        return false;
-    }
     // An `init(...)` seeds the walks through its compiled program (`init_seed`); one without
     // it has no exact seed, so the model declines to the FD fallback.
     if ode.init_fn.is_some() && !program.has_init_program() {
@@ -154,15 +148,14 @@ fn plain_rate_channel(ode: &OdeSpec, d: &crate::types::DoseEvent) -> bool {
 /// η-directions, so it has no `MAX_ODE_SENS_DIM` table to overflow and shares this gate
 /// instead of a copy of it.
 pub fn static_walk_subject_supported(model: &CompiledModel, subject: &Subject) -> bool {
-    // A compartment on/off row is a state event, which only the event-driven walk has (#2732).
-    // Time-varying covariates, a `TIME`-built-in parameter and per-occasion (IOV) parameter
-    // sets need per-event parameter snapshots, which the static walk holds constant. Steady
-    // state is the event-driven walk's (the dual SS equilibration).
-    !subject.has_periodic_ss_dose()
-        && !subject.has_cmt_toggles()
+    // The value path's own condition for one solve over all records: where it stops at every
+    // record instead (a reset, model time in the equations), one solve here is another number, by
+    // the solver's tolerance (5e-6), and a line search that compares the two cannot descend.
+    // Per-occasion (IOV) parameter sets need snapshots, which the static walk holds constant.
+    // Steady state is the event-driven walk's (the dual SS equilibration).
+    crate::pk::ode_single_pass(model, subject)
+        && !subject.has_periodic_ss_dose()
         && model.n_kappa == 0
-        && !subject.has_tv_covariates()
-        && !crate::parser::model_parser::compiled_model_uses_time_builtin(model)
         && plain_walk_subject_supported(model, subject)
 }
 
@@ -174,29 +167,8 @@ pub fn plain_walk_subject_supported(model: &CompiledModel, subject: &Subject) ->
     // covariate, so the static walk cannot serve it: decline here (it routes to the event-driven walk
     // via `event_walk_subject_supported`, or to FD if that also declines) (#486).
     //
-    // The model-time clause here stays **narrow** deliberately and does *not* mirror
-    // `event_walk_scope`'s wide one (widening looks obviously right and is wrong). The static
-    // superposition walk serves a `TAD`-reading RHS whenever every observation follows a dose:
-    // `integrate_g`'s anchor is a per-segment fold over unlagged `d.time`, the same quantity
-    // production folds. Widening turned the pre-#2093
-    // `ode_tad_rhs_without_lagtime_static_walk_stays_analytic` red (an analytic route lost to FD for
-    // nothing). That test asserted two booleans, pinning the *wiring*; it did not call
-    // `check_vs_production`, so it did not measure exactness on the static walk, and no committed test
-    // does (see `event_walk_scope` below).
-    //
-    // The pre-arrival window was the case that genuinely broke the static walk (no dose at or before
-    // the segment start left the fold at `-inf`, so the RHS saw `TAD = NaN`; since #2786 the walk
-    // takes production's first-arrival anchor there). That is a *subject*-level property, already
-    // closed upstream: `event_walk_subject_supported` admits every model-time model, so the dispatcher
-    // sends them to the event-driven walk and never consults this gate for them.
-    //
-    // Not every `ode_tvcov_supported` decline cause is independently declined by
-    // `ode_analytical_supported` (subject-level ones are not: the absent modeled-dose slot and
-    // `has_ss && reads_model_time`), but the conclusion holds through *this* function's later
-    // clauses, `has_periodic_ss_dose()` and `!all_doses_fixed()`. They sit BELOW the model-time clause,
-    // so the guarantee is positional: making any of them analytic on the static walk (live pressure:
-    // "#486: SS now composes") reopens the pre-arrival `NaN`; if you relax one, add the pre-arrival
-    // clause here. The padded 30 θ + 2 η fixture confirmed only the axis-cap cause.
+    // Model time in the equations is not asked here: [`static_walk_subject_supported`] has, by the
+    // value path's condition.
     if !ode_walk_model_scope(model) {
         return false;
     }
@@ -415,14 +387,6 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
     // and the same fixture is fully finite and FD-parity clean. Pinned before #2093 by the retired
     // `a_pre_arrival_observation_does_not_nan_the_analytic_sensitivities`.
     //
-    // Not a justification: `subject.has_resets()` is absent from the trigger list while present in the
-    // value path's condition. A reset + `TAD` subject on the static walk passed the (pre-#2093)
-    // `check_full_provider_vs_fd` harness, not because the static walk re-anchors `TAD` across a reset
-    // (**neither walk does**: both fold over dose times only, this file's `filter(|dt| dt <= t_start)`
-    // fold and `predictions.rs`'s `tad_anchor` over `d.time + lag`, neither consulting `reset_floor`)
-    // but because both ignore the reset, so a parity check between them cannot see it. Widening
-    // subsumes the reset case, but it was never the defect.
-    //
     // The cost is that a `TAD`-reading model with no other trigger moves from the static jet to the
     // event-driven one (the more general walk, already used by the value path). For a subject whose
     // observations all follow the first dose that is engine consistency, not a correctness fix (the
@@ -450,7 +414,8 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
     if !model_ok
         || !(subject.has_tv_covariates()
             || has_reset_snapshots
-            || subject.has_cmt_toggles()
+            // A reset as well as a compartment switch, as the value path has it.
+            || subject.has_state_events()
             || model.has_lagtime()
             || has_route_lag
             || has_ss
@@ -664,27 +629,9 @@ pub fn apply_output_transform<T: crate::sens::num::vm::VmNum>(model: &CompiledMo
     let deferred =
         matches!(model.scaling, ScalingSpec::ExpressionScale { .. } | ScalingSpec::PerCmt(_));
     if model.log_transform && !deferred {
-        ltbs_readout(p)
-    } else {
-        p
-    }
-}
-
-/// The LTBS log of a dual readout. The value goes through the shared generic transform —
-/// the same floor-then-log production runs on f64 (#451). The gradient keys on the strict
-/// `> LTBS_FLOOR` boundary, matching the analytical path (`provider.rs`) and
-/// `apply_log_transform`'s clamp semantics: at or below the floor the readout is clamped to
-/// a constant so its derivatives vanish, rather than `guard_floor` retaining the jet exactly
-/// at the floor (#460 review). Above the floor the dual `ln` carries the jet (and
-/// `ltbs_log_g` is then just `p.ln()`). A `NaN` stays `NaN`.
-pub fn ltbs_readout<T: crate::sens::num::PkNum>(p: T) -> T {
-    if p.br_is_nan() {
-        p
-    } else if p.br_cmp_c(crate::sens::num::BranchCmp::Gt, crate::pk::LTBS_FLOOR) {
         crate::pk::ltbs_log_g(p)
     } else {
-        // At or below the floor: `ln` of the floor itself (`guard_floor`).
-        T::from_f64(crate::pk::LTBS_FLOOR.ln())
+        p
     }
 }
 
@@ -726,6 +673,12 @@ fn resolve_obs_readout<T: crate::sens::num::vm::VmNum>(
     // linearise the same expression under stacked resets too.
     let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(subject.readout_time(j));
     let raw = match &ode.readout {
+        // As `read_observable`: no expression may read a state the solve did not reach.
+        OdeReadout::Single(_) | OdeReadout::PerCmt(_)
+            if st.first().is_some_and(|x| x.br_is_nan()) =>
+        {
+            st[0]
+        }
         OdeReadout::ObsCmt(idx) => st.get(*idx).copied().unwrap_or(T::from_f64(0.0)),
         OdeReadout::Single(_) => ode
             .readout_program
@@ -3182,9 +3135,13 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
     // own arrival), so the non-init walk is byte-identical. The first event's own segment
     // `[start, t_event]` then integrates with that event's end-of-interval params, matching the
     // convention every other segment uses.
-    if ode.init_fn.is_some() {
+    // A hazard accumulator accrues from that start and from nowhere else: earlier for a subject
+    // with event rows only (0, not its first event), and later than a `TENTRY` before the first
+    // record, which reads `H = 0` (#1223).
+    let hazard = !ode.chz_state_slots.is_empty();
+    if hazard || ode.init_fn.is_some() {
         let start = crate::ode::predictions::subject_integration_start(subject);
-        if start.is_finite() && tf(start).br_cmp(Lt, cur_t) {
+        if start.is_finite() && (hazard || tf(start).br_cmp(Lt, cur_t)) {
             cur_t = tf(start);
         }
     }
@@ -3553,6 +3510,17 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
         }
     };
 
+    // Gap clocks (#3507): each one's slot, its record times ascending, and how many of them lie
+    // at or before the current segment's start.
+    let mut gaps: Vec<(usize, Vec<f64>, usize)> = ode
+        .gap_clocks()
+        .iter()
+        .map(|g| {
+            let times = crate::ode::predictions::gap_clock_records(subject, g.cmt).collect();
+            (g.slot, times, 0)
+        })
+        .collect();
+
     for p in 0..tl.len() {
         let (t_event, kind, idx) = tl[p];
         // Segment `[cur_t, t_event]` uses the params evaluated at the RECORD that
@@ -3564,17 +3532,34 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             (None, K_RESET) => last_params,
             (None, _) => next_record_params[p].map(&params_at).unwrap_or(last_params),
         };
+        // The anchors are data, written over the program's `0` as `write_segment_clocks` does.
+        let clocked: Vec<T>;
+        let params: &[T] = if gaps.is_empty() {
+            params
+        } else {
+            let mut ps = params.to_vec();
+            for (slot, times, seen) in &mut gaps {
+                while times.get(*seen).is_some_and(|&t| tf(t).br_cmp(Le, cur_t)) {
+                    *seen += 1;
+                }
+                ps[*slot] = T::from_f64(
+                    seen.checked_sub(1)
+                        .map_or(0.0, |i| times[i] - subject.segment_time_offset(cur_t)),
+                );
+            }
+            clocked = ps;
+            &clocked
+        };
         if t_event.br_cmp(Gt, cur_t) {
             // The segment's `TAD` anchor over every steady-state dose, at the segment start: the
             // same per-dose rule the value walks fold (`dosing::tad_referent`, here over `T`).
-            // An `SS=1` dose's referent is the pulse of whichever cycle the start falls in --
-            // the previous cycle's before the lagged arrival, each later cycle's after it -- so
-            // it moves at every cycle start, which the arrival event alone does not carry. Only
+            // An `SS=1` dose's referent is the previous cycle's pulse before the lagged arrival,
+            // which the arrival event alone does not carry, and that arrival after it. Only
             // an RHS reading `TAD` consumes the anchor; other doses keep their arrival, taken at
             // the dose events.
             if ss_tad_doses {
                 // Only the restart period's doses, as `period_doses` gives the value walks:
-                // an earlier period's pulse train does not run on past a restart (#3612).
+                // an earlier period's dose does not carry past a restart (#3612).
                 let period = subject.period_bounds(cur_t);
                 for (k, d) in subject.doses.iter().enumerate() {
                     if !(d.ss && d.ii > 0.0 && Subject::in_period(period, d)) {
@@ -3635,7 +3620,15 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         );
                         let pulses = usize::from(own)
                             + ss_residual_pulses_spanning(k, d, cur_t, t_event, &gate);
-                        std::iter::repeat_n((d.cmt_idx(), inf_eff[k].0), pulses)
+                        // Past `PULSES_INDIVIDUAL` one entry carries the count, as in
+                        // `active_infusion_doses_g`: a modeled rate driven toward 0 overlaps
+                        // millions of pulses, and a recording holds every addition.
+                        let (cmt, rate) = (d.cmt_idx(), inf_eff[k].0);
+                        if pulses <= crate::ode::predictions::PULSES_INDIVIDUAL {
+                            std::iter::repeat_n((cmt, rate), pulses)
+                        } else {
+                            std::iter::repeat_n((cmt, rate * tf(pulses as f64)), 1)
+                        }
                     })
                     .collect()
             };

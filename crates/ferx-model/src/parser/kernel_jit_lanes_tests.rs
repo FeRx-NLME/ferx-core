@@ -135,8 +135,10 @@ fn every_op_chunk() -> ChunkProgram {
             (DirMask::eta(3), 3),
         ],
         n_in: 4,
+        n_vars: 4,
         compiled: Mutex::new(HashMap::new()),
         restricted: Mutex::new(HashMap::new()),
+        parts: OnceLock::new(),
     }
 }
 
@@ -259,15 +261,15 @@ fn a_recorded_stiff_step_body_loops_bit_for_bit() {
     use crate::ode::solver::OdeMethod;
     let layout = hess(3);
     let l = layout.lanes();
-    let mut covered = 0;
+    let (mut covered, mut hosted) = (0, 0);
     for (name, cp) in ode_bodies(3, 3, OdeMethod::Rodas5P) {
         let lits: Vec<f64> = (0..n_lits(&cp).max(1)).map(|i| 0.01 + 0.37 * i as f64).collect();
         let n_o = n_out(&cp);
-        if name.starts_with("Rodas5P") {
-            // The stiff step reaches the lowering's host-call, stopped-value and select arms (the
-            // factorization's pivoting), which the synthetic chunk does not.
-            let has = |p: &dyn Fn(&Flat) -> bool| cp.code.iter().any(p);
-            assert!(has(&|f| matches!(f, Flat::Host { .. })), "{name}: a host call");
+        let has = |p: &dyn Fn(&Flat) -> bool| cp.code.iter().any(p);
+        if has(&|f| matches!(f, Flat::Host { .. })) {
+            // The stiff step with the row swaps reaches the lowering's host-call, stopped-value
+            // and select arms (the factorization's pivoting), which the synthetic chunk does not.
+            hosted += 1;
             assert!(has(&|f| matches!(f, Flat::HostOut { .. })), "{name}: a host output");
             assert!(has(&|f| matches!(f, Flat::Select { .. })), "{name}: a select");
             assert!(
@@ -289,6 +291,7 @@ fn a_recorded_stiff_step_body_loops_bit_for_bit() {
         eprintln!("{name}: {} instructions, bit for bit", cp.code.len());
     }
     assert!(covered >= 3, "the rhs and both steps");
+    assert!(hosted >= 1, "a step with the row swaps");
 }
 
 /// The prototype's numbers (#3080): a 9-state Rodas5P step body over 11 η at the packed

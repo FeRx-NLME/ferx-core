@@ -8,6 +8,7 @@
 //! more robust than the asymptotic covariance matrix.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
 use crate::diagnostics::EngineError;
@@ -23,10 +24,10 @@ use crate::estimation::uncertainty_samples::{
     log_abs_jacobian_natural, logit_theta_coords, to_draw_scale, LogitThetaCoord,
 };
 use crate::types::*;
+use ferx_model::dist::{ChiSquared, Distribution, StandardNormal, WeightedIndex};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use rand_distr::{weighted::WeightedIndex, ChiSquared, Distribution, StandardNormal};
 
 pub(crate) use crate::estimation::sir_settings::percentile_ci;
 pub use crate::estimation::sir_settings::{SirDiagnostics, SirDrawOutcome, SirSettings};
@@ -523,13 +524,13 @@ fn describe_direction(eigenvectors: &DMatrix<f64>, col: usize, names: &[String])
 /// (`sir_df = normal`) the multivariate normal, whose t formulas are `∞ / ∞` (#1819).
 fn proposal_log_density(nu: f64, d: f64, log_det: f64, quad_form: f64) -> f64 {
     let (log_norm, log_kernel) = if nu.is_infinite() {
-        (-(d / 2.0) * (2.0 * std::f64::consts::PI).ln(), -0.5 * quad_form)
+        (-(d / 2.0) * (2.0 * std::f64::consts::PI).pln(), -0.5 * quad_form)
     } else {
         (
             lgamma((nu + d) / 2.0)
                 - lgamma(nu / 2.0)
-                - (d / 2.0) * (nu * std::f64::consts::PI).ln(),
-            -((nu + d) / 2.0) * (1.0 + quad_form / nu).ln(),
+                - (d / 2.0) * (nu * std::f64::consts::PI).pln(),
+            -((nu + d) / 2.0) * (1.0 + quad_form / nu).pln(),
         )
     };
     log_norm - 0.5 * log_det + log_kernel
@@ -733,11 +734,11 @@ pub(crate) fn condition_free_proposal(
         },
     )?;
     // `|Σ| = |C| · Π dᵢ²`.
-    let log_det_scale: f64 = scales.iter().flatten().map(|di| 2.0 * di.ln()).sum();
+    let log_det_scale: f64 = scales.iter().flatten().map(|di| 2.0 * di.pln()).sum();
 
     Ok(ConditionedProposal {
         chol,
-        log_det: lambdas.iter().map(|l| l.ln()).sum::<f64>() + log_det_scale,
+        log_det: lambdas.iter().map(|l| l.pln()).sum::<f64>() + log_det_scale,
         null_dirs,
         capped_dirs: capped.into_iter().map(|(_, d)| d).collect(),
     })
@@ -1269,7 +1270,7 @@ fn run_sir_in_box(
         )));
     }
 
-    let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max_log_w).exp()).collect();
+    let weights: Vec<f64> = log_weights.iter().map(|lw| (lw - max_log_w).pexp()).collect();
     let sum_w: f64 = weights.iter().sum();
     let normalized_weights: Vec<f64> = weights.iter().map(|w| w / sum_w).collect();
 
@@ -1322,36 +1323,8 @@ fn run_sir_in_box(
         (0..n_resamples).map(|_| weighted_dist.sample(&mut rng)).collect();
 
     // Step 4: Unpack resampled parameter vectors and compute CIs
-    let n_theta = params.theta.len();
-    let n_eta = params.omega.dim();
-    let n_sigma = params.sigma.values.len();
-    let n_kappa = params.omega_iov.as_ref().map_or(0, |m| m.dim());
-
-    let mut theta_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_theta];
-    let mut omega_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_eta];
-    let mut sigma_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_sigma];
-    let mut kappa_samples: Vec<Vec<f64>> = vec![Vec::with_capacity(n_resamples); n_kappa];
-
-    for &idx in &resampled_indices {
-        let p = unpack_params(&samples[idx], params);
-        for (j, &th) in p.theta.iter().enumerate() {
-            theta_samples[j].push(th);
-        }
-        for j in 0..n_eta {
-            omega_samples[j].push(p.omega.matrix[(j, j)]);
-        }
-        for (j, &s) in p.sigma.values.iter().enumerate() {
-            sigma_samples[j].push(s);
-        }
-        for (ks, v) in kappa_samples.iter_mut().zip(kappa_variances(&p)) {
-            ks.push(v);
-        }
-    }
-
-    let ci_theta: Vec<(f64, f64)> = theta_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_omega: Vec<(f64, f64)> = omega_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_sigma: Vec<(f64, f64)> = sigma_samples.iter().map(|s| percentile_ci(s)).collect();
-    let ci_kappa: Vec<(f64, f64)> = kappa_samples.iter().map(|s| percentile_ci(s)).collect();
+    let [ci_theta, ci_omega, ci_sigma, ci_kappa] =
+        intervals(resampled_indices.iter().map(|&idx| &samples[idx][..]), params);
 
     let diagnostics = options.sir_keep_diagnostics.then(|| SirDiagnostics {
         ofv_hat,
@@ -1384,6 +1357,41 @@ fn run_sir_in_box(
         settings,
         diagnostics,
     })
+}
+
+/// The 95% intervals of θ, Ω's diagonal, σ and the κ variances over packed `draws`
+/// ([`SirResult::ci_theta`]).
+pub(crate) fn intervals<'a>(
+    draws: impl Iterator<Item = &'a [f64]>, params: &ModelParameters,
+) -> [Vec<(f64, f64)>; 4] {
+    let n_theta = params.theta.len();
+    let n_eta = params.omega.dim();
+    let n_sigma = params.sigma.values.len();
+    let n_kappa = params.omega_iov.as_ref().map_or(0, |m| m.dim());
+
+    let mut theta_samples: Vec<Vec<f64>> = vec![Vec::new(); n_theta];
+    let mut omega_samples: Vec<Vec<f64>> = vec![Vec::new(); n_eta];
+    let mut sigma_samples: Vec<Vec<f64>> = vec![Vec::new(); n_sigma];
+    let mut kappa_samples: Vec<Vec<f64>> = vec![Vec::new(); n_kappa];
+
+    for x in draws {
+        let p = unpack_params(x, params);
+        for (j, &th) in p.theta.iter().enumerate() {
+            theta_samples[j].push(th);
+        }
+        for j in 0..n_eta {
+            omega_samples[j].push(p.omega.matrix[(j, j)]);
+        }
+        for (j, &s) in p.sigma.values.iter().enumerate() {
+            sigma_samples[j].push(s);
+        }
+        for (ks, v) in kappa_samples.iter_mut().zip(kappa_variances(&p)) {
+            ks.push(v);
+        }
+    }
+
+    [theta_samples, omega_samples, sigma_samples, kappa_samples]
+        .map(|samples| samples.iter().map(|s| percentile_ci(s)).collect())
 }
 
 /// One draw's terms of its importance weight, as the weight loop scored them
@@ -1633,7 +1641,7 @@ fn lgamma(x: f64) -> f64 {
         sum += c / (xm1 + (i + 1) as f64);
     }
     let t = xm1 + G + 0.5;
-    0.5 * (2.0 * std::f64::consts::PI).ln() + (xm1 + 0.5) * t.ln() - t + sum.ln()
+    0.5 * (2.0 * std::f64::consts::PI).pln() + (xm1 + 0.5) * t.pln() - t + sum.pln()
 }
 
 #[cfg(test)]
@@ -2549,6 +2557,17 @@ mod tests {
         let (lo, hi) = percentile_ci(&[5.0]);
         assert_eq!(lo, 5.0);
         assert_eq!(hi, 5.0);
+    }
+
+    /// Equal resamples (one draw carries all the weight) give an interval of that value. Blending
+    /// them rounds: the value below then read 1 ulp higher at the lower end than at the upper.
+    #[test]
+    fn test_percentile_ci_of_equal_values_is_that_value() {
+        for v in [0.380469654302278470, -0.1, 1.0 / 3.0, 1.158756975170603498] {
+            for n in [2, 10, 199] {
+                assert_eq!(percentile_ci(&vec![v; n]), (v, v), "{n} times {v}");
+            }
+        }
     }
 
     #[test]

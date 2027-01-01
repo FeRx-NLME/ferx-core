@@ -65,6 +65,40 @@ fn test_perturb_identity_packed_theta() {
     assert!(perturbed.theta[0] >= -5.0 && perturbed.theta[0] <= 5.0);
 }
 
+/// #3768: a `FIX` theta keeps its bits in every start, whichever way it packs and wherever
+/// it sits against its bounds, and the free thetas around it start where they do when
+/// nothing is fixed: the fixed theta's random number is drawn and not used.
+#[test]
+fn perturb_init_holds_fixed_thetas_and_moves_the_free_ones_as_before() {
+    // Log-packed: 0 free, 1 FIX, 4 FIX below its lower bound. Identity-packed: 2 FIX, 3 free.
+    let mut p = make_params(
+        vec![5.0, 0.9, -0.5, 0.25, 0.01],
+        vec![0.1, 0.02, -5.0, -5.0, 0.1],
+        vec![100.0, 20.0, 5.0, 5.0, 10.0],
+    );
+    let packs: Vec<bool> = p.theta_lower.iter().map(|&lo| theta_packs_log(lo)).collect();
+    assert_eq!(packs, [true, true, false, false, true], "premise: both packings are covered");
+    let all_free = p.clone();
+    // Start 1 as the code before #3768 drew it, so existing fits without `FIX` keep theirs.
+    assert_eq!(
+        perturb_init(&all_free, 1, 0.3, 42).theta,
+        [5.1430590763319355, 1.2547469052833737, -0.39975837412632914, 0.18809255243428114, 0.1]
+    );
+    p.theta_fixed = vec![false, true, true, false, true];
+    for k in 1..=10 {
+        let (held, free) = (perturb_init(&p, k, 0.3, 42), perturb_init(&all_free, k, 0.3, 42));
+        for i in 0..p.theta.len() {
+            assert_ne!(
+                free.theta[i].to_bits(),
+                p.theta[i].to_bits(),
+                "premise: start {k} moves {i}"
+            );
+            let want = if p.theta_fixed[i] { p.theta[i] } else { free.theta[i] };
+            assert_eq!(held.theta[i].to_bits(), want.to_bits(), "start {k}, theta {i}");
+        }
+    }
+}
+
 #[test]
 fn test_n_starts_option_parsed() {
     let mut opts = FitOptions::default();
@@ -120,6 +154,7 @@ fn per_start_options_reseed_the_samplers_the_chain_runs_and_share_the_is_seeds()
         imp_seed: Some(5),
         impmap_seed: None,
         global_search: true,
+        checkpoint: true,
         ..FitOptions::default()
     };
     for k in 1..6 {
@@ -134,6 +169,7 @@ fn per_start_options_reseed_the_samplers_the_chain_runs_and_share_the_is_seeds()
         assert_eq!(o.imp_seed, Some(5));
         assert_eq!(o.impmap_seed, None);
         assert!(!o.global_search);
+        assert!(!o.checkpoint);
     }
     let seeds: std::collections::HashSet<_> =
         (1..6).map(|k| per_start_options(&sampled, k).saem_seed).collect();

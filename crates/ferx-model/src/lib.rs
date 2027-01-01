@@ -23,6 +23,7 @@ pub mod columns {
 pub mod construct;
 pub mod covariate_stats;
 pub mod diagnostics;
+pub mod dist;
 pub mod dosing;
 pub mod edit;
 pub mod entry_refusals;
@@ -33,6 +34,7 @@ pub mod io;
 pub mod levels;
 #[cfg(feature = "markov")]
 pub mod markov;
+pub mod math;
 pub mod model_checks;
 pub mod nn;
 pub mod occasions;

@@ -78,47 +78,88 @@ fn focei() -> FitOptions {
     FitOptions { method: crate::types::EstimationMethod::FoceI, ..FitOptions::default() }
 }
 
-/// The method gate, both sides: `foce` and `focei` pass, `saem` (and a chain that
+fn foce() -> FitOptions {
+    FitOptions { method: crate::types::EstimationMethod::Foce, ..FitOptions::default() }
+}
+
+/// The method gate, both sides: `foce`, `focei` and `saem` pass, `imp` (and a chain that
 /// reaches it) is refused, naming the method and the supported set.
 #[test]
 fn scope_names_an_unsupported_method_and_the_supported_set() {
     let s = src("cs", "(0.3, -0.4, 0.95)", "", "");
-    for m in [crate::types::EstimationMethod::Foce, crate::types::EstimationMethod::FoceI] {
+    use crate::types::EstimationMethod::{Foce, FoceI, Imp, Saem};
+    for m in [Foce, FoceI, Saem] {
         let opts = FitOptions { method: m, ..FitOptions::default() };
         assert!(with_code(&scope_for(&s, &opts), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
     }
-    let saem = FitOptions { method: crate::types::EstimationMethod::Saem, ..FitOptions::default() };
-    let d = scope_for(&s, &saem);
+    let imp = FitOptions { method: Imp, ..FitOptions::default() };
+    let d = scope_for(&s, &imp);
     let msg = one(&d, "E_RESIDUAL_CORRELATION_SCOPE");
     assert!(
-        msg.contains("`correlation cs(RHO) by ARM` is not supported with method = saem."),
+        msg.contains("`correlation cs(RHO) by ARM` is not supported with method = imp."),
         "{msg}"
     );
-    assert!(
-        msg.contains("A residual correlation is fitted by method = foce and focei only."),
-        "{msg}"
-    );
+    assert!(msg.contains("fitted by method = focei, laplace, foce and saem only."), "{msg}");
     // The block_sigma refusal must not speak for a `correlation` line.
     assert!(d.iter().all(|x| !x.code.starts_with("E_BLOCK_SIGMA")), "{d:#?}");
-    // A chain that ends in a supported method but passes through saem is refused too.
-    let chain = FitOptions {
-        methods: vec![crate::types::EstimationMethod::Saem, crate::types::EstimationMethod::FoceI],
-        ..FitOptions::default()
-    };
-    assert!(one(&scope_for(&s, &chain), "E_RESIDUAL_CORRELATION_SCOPE").contains("saem"));
+    // A chain that ends in a supported method but passes through imp is refused too.
+    let chain = FitOptions { methods: vec![Imp, FoceI], ..FitOptions::default() };
+    assert!(one(&scope_for(&s, &chain), "E_RESIDUAL_CORRELATION_SCOPE").contains("imp"));
 }
 
-/// `n_agq > 1` turns FOCEI into adaptive quadrature, which is out of scope.
+/// SAEM's M-step score has `ρ`'s derivative: the dense data term's, against differences.
 #[test]
-fn scope_refuses_quadrature() {
+fn saem_mstep_score_moves_rho() {
+    use crate::estimation::fixed_eta_gradient::obs_nll_subject_grad;
+    let m = model("ar1", "(0.3, -0.4, 0.95)");
+    let mut s = population(&[&[(1.0, 1.0), (1.0, 2.0), (1.0, 4.0), (2.0, 6.0), (2.0, 8.0)]])
+        .subjects
+        .remove(0);
+    s.doses = vec![crate::types::DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)];
+    s.observations = vec![9.0, 7.5, 7.0, 4.5, 4.6];
+    s.obs_rgroup = vec![1, 1, 1, 2, 2];
+    let p = &m.default_params;
+    let (theta, sigma, eta) = (&p.theta, &p.sigma.values, [0.1]);
+    let (n_theta, n_sigma) = (theta.len(), sigma.len());
+    let mut scratch = crate::pk::EventPkParams::default();
+    let logs = vec![false; n_theta];
+    let (lower, upper) = (vec![-1e9; n_theta + n_sigma], vec![1e9; n_theta + n_sigma]);
+    let mut score = |theta: &[f64]| {
+        obs_nll_subject_grad(
+            &m,
+            &s,
+            theta,
+            sigma,
+            &eta,
+            &logs,
+            &lower,
+            &upper,
+            n_theta,
+            n_sigma,
+            &mut scratch,
+        )
+    };
+    let rho = m.residual_serial.as_ref().expect("a correlation line").rho_theta;
+    let (value, grad) = score(theta);
+    let h = 1e-6;
+    let at = |d: f64| {
+        let mut t = theta.clone();
+        t[rho] += d;
+        t
+    };
+    let fd = (score(&at(h)).0 - score(&at(-h)).0) / (2.0 * h);
+    assert!(value.is_finite() && fd.is_finite() && fd.abs() > 1e-3, "{value} {fd}");
+    assert!((grad[rho] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "{} vs {fd}", grad[rho]);
+}
+
+/// The quadrature and Laplace take the dense `R`.
+#[test]
+fn scope_accepts_quadrature() {
     let s = src("ar1", "(0.3, -0.4, 0.95)", "", "");
-    let agq = FitOptions { n_agq: 3, ..focei() };
-    let msg = one(&scope_for(&s, &agq), "E_RESIDUAL_CORRELATION_SCOPE").to_string();
-    assert!(
-        msg.contains("`correlation ar1(RHO) by ARM` is not supported with n_agq = 3."),
-        "{msg}"
-    );
-    assert!(with_code(&scope_for(&s, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    let laplace = FitOptions { method: crate::types::EstimationMethod::Laplace, ..focei() };
+    for o in [FitOptions { n_agq: 3, ..focei() }, laplace] {
+        assert!(with_code(&scope_for(&s, &o), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    }
 }
 
 /// κ is in scope since #1082 PR5: the IOV objective takes the dense `R`, so the scope
@@ -136,14 +177,14 @@ fn scope_accepts_kappa() {
     }
 }
 
-/// M3 censoring and an SDE model each get their own refusal.
+/// M3 censoring and an SDE model are refused under FOCE under method = foce only.
 #[test]
 fn scope_refuses_m3_and_sde() {
     let m3 = src("cs", "(0.3, -0.4, 0.95)", "", "  bloq_method = m3\n");
     let d = scope_for(&m3, &focei());
-    assert!(
-        one(&d, "E_RESIDUAL_CORRELATION_SCOPE").contains("is not supported with bloq_method = m3.")
-    );
+    assert!(with_code(&d, "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    assert!(one(&scope_for(&m3, &foce()), "E_RESIDUAL_CORRELATION_SCOPE")
+        .contains("is not supported with bloq_method = m3 under method = foce"));
     // `block_sigma` refuses M3 too (`E_BLOCK_SIGMA_M3_UNSUPPORTED`); that refusal is
     // about a different object and must not be reported for a `correlation` line.
     assert!(d.iter().all(|x| !x.code.starts_with("E_BLOCK_SIGMA")), "{d:#?}");
@@ -153,8 +194,9 @@ fn scope_refuses_m3_and_sde() {
             "[error_model]",
             "[odes]\n  d/dt(central) = -(CL / V) * central\n[diffusion]\n  central ~ 0.01\n[error_model]",
         );
-    assert!(one(&scope_for(&sde, &focei()), "E_RESIDUAL_CORRELATION_SCOPE")
-        .contains("is not supported with an SDE ([diffusion]) model."));
+    assert!(with_code(&scope_for(&sde, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    assert!(one(&scope_for(&sde, &foce()), "E_RESIDUAL_CORRELATION_SCOPE")
+        .contains("an SDE ([diffusion]) model under method = foce"));
 }
 
 // ── range ───────────────────────────────────────────────────────────────────
@@ -431,9 +473,9 @@ fn a_line_that_couples_nothing_is_reported() {
     assert!(with_code(&d, "W_RESIDUAL_CORRELATION_INERT").is_empty(), "{d:#?}");
 }
 
-/// FREM and a mixture each get their own refusal; the plain model gets neither.
+/// FREM and a mixture are refused under FOCE under method = foce only.
 #[test]
-fn scope_refuses_frem_and_mixture() {
+fn scope_refuses_frem_and_mixture_under_foce() {
     let base = src("cs", "(0.3, -0.4, 0.95)", "", "");
     assert!(with_code(&scope_for(&base, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
     let frem = src(
@@ -442,8 +484,9 @@ fn scope_refuses_frem_and_mixture() {
         "",
         "  frem_predictions = TVV/ETA_CL:100\n  frem_sigma = ADD_ERR\n",
     );
-    assert!(one(&scope_for(&frem, &focei()), "E_RESIDUAL_CORRELATION_SCOPE")
-        .contains("is not supported with FREM covariate pseudo-observations."));
+    assert!(with_code(&scope_for(&frem, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    assert!(one(&scope_for(&frem, &foce()), "E_RESIDUAL_CORRELATION_SCOPE")
+        .contains("is not supported with FREM covariate pseudo-observations under method = foce"));
     let mixture = base
         .replace(
             "  omega ETA_CL ~ 0.09\n",
@@ -453,11 +496,12 @@ fn scope_refuses_frem_and_mixture() {
             "[individual_parameters]",
             "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n  omega(2) ETA_CL ~ 0.4\n[individual_parameters]",
         );
-    assert!(one(&scope_for(&mixture, &focei()), "E_RESIDUAL_CORRELATION_SCOPE")
-        .contains("is not supported with a mixture model."));
+    assert!(with_code(&scope_for(&mixture, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    assert!(one(&scope_for(&mixture, &foce()), "E_RESIDUAL_CORRELATION_SCOPE")
+        .contains("is not supported with a mixture model under method = foce"));
 }
 
-/// A non-Gaussian endpoint (`[binary_model]` needs the `survival` feature, which the
+/// FOCE's refusal of a non-Gaussian endpoint (`[binary_model]` needs the `survival` feature, which the
 /// TTE/CTMM CI leg builds).
 #[cfg(feature = "survival")]
 #[test]
@@ -465,9 +509,9 @@ fn scope_refuses_a_non_gaussian_endpoint() {
     let base = src("cs", "(0.3, -0.4, 0.95)", "", "");
     let binary = base
         .replace("[fit_options]", "[binary_model]\n  cmt   = 3\n  logit = TVCL - 1\n[fit_options]");
-    assert!(one(&scope_for(&binary, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").contains(
-        "is not supported with a time-to-event, binary, categorical or Markov endpoint."
-    ));
+    assert!(with_code(&scope_for(&binary, &focei()), "E_RESIDUAL_CORRELATION_SCOPE").is_empty());
+    assert!(one(&scope_for(&binary, &foce()), "E_RESIDUAL_CORRELATION_SCOPE")
+        .contains("binary, categorical or Markov endpoint under method = foce"));
 }
 
 /// #1081 review r1 #3: ρ's range is checked at the parameter set the fit starts

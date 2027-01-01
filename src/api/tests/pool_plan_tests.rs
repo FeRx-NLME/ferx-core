@@ -16,17 +16,32 @@ use crate::api::fit;
 
 use super::*;
 
+/// A closed-form pass needs eight subjects per worker, an `[odes]` pass one (#3740): 50 ODE
+/// subjects on 8 workers used to be scored on one thread. A closed form that only integrates
+/// for some subjects (transit) keeps the limit of eight.
 #[test]
-fn cheap_subject_dispatch_requires_enough_rows_per_active_worker() {
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
-    pool.install(|| {
-        assert!(!parallelize_cheap_subject_pass(1));
-        assert!(!parallelize_cheap_subject_pass(31));
-        assert!(parallelize_cheap_subject_pass(32));
-    });
-
-    let serial = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    serial.install(|| assert!(!parallelize_cheap_subject_pass(20)));
+fn cheap_subject_dispatch_requires_enough_work_per_active_worker() {
+    let parse = crate::parser::model_parser::parse_model_string;
+    let closed = parse(include_str!("../../../examples/one_cpt_iv.ferx")).unwrap();
+    let ode = parse(include_str!("../../../examples/mm_iv.ferx")).unwrap();
+    let transit = parse(include_str!("../../../examples/one_cpt_transit.ferx")).unwrap();
+    assert!(!closed.is_ode_based() && ode.is_ode_based());
+    assert!(transit.honors_ode_solver_opts(), "the transit model has an ODE fallback");
+    let on = |workers: usize, model: &crate::types::CompiledModel, n: usize| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().unwrap();
+        pool.install(|| parallelize_cheap_subject_pass(model, n))
+    };
+    assert!(!on(4, &closed, 1));
+    for model in [&closed, &transit] {
+        assert!(!on(4, model, 31));
+        assert!(on(4, model, 32));
+    }
+    assert!(!on(4, &ode, 3));
+    assert!(on(4, &ode, 4));
+    assert!(on(8, &ode, 50));
+    for model in [&closed, &ode] {
+        assert!(!on(1, model, 1000), "one worker never fans out");
+    }
 }
 
 #[test]
@@ -358,6 +373,27 @@ fn a_pinned_plan_also_caps_a_multi_start_fit() {
     );
 }
 
+/// #3768, through `fit()`: every start holds a `FIX` theta at the model's value, so the
+/// result reports that value whichever start wins. Lives here for the fixture.
+#[test]
+fn a_multi_start_fit_reports_the_fixed_theta_of_the_model() {
+    let mut model = one_cpt_model();
+    model.default_params.theta_fixed[1] = true;
+    let init = &model.default_params;
+    let mut opts = short_fit_opts();
+    opts.n_starts = 4;
+
+    let result = fit(&model, &population(), init, &opts).expect("fit");
+    // Packing goes through a log: 2.2e-16 measured, so 1e-14 leaves a factor of 45.
+    let is_declared = |v: f64| (v / init.theta[1] - 1.0).abs() < 1e-14;
+    assert_eq!(result.theta_fixed, init.theta_fixed);
+    assert!(is_declared(result.theta[1]), "{:?} against {:?}", result.theta, init.theta);
+    assert_eq!(result.starts.len(), 4);
+    for s in &result.starts {
+        assert!(is_declared(s.theta[1]), "start {}: {:?}", s.start, s.theta);
+    }
+}
+
 /// The fit-level verdict that sits beside the #2867 summary when no start converged.
 fn lines_contain_not_converged(warnings: &[String]) -> bool {
     warnings.iter().any(|w| w.starts_with("No multi-start run converged (3 starts)"))
@@ -566,6 +602,37 @@ fn a_scoped_pool_installs_the_inner_settings_on_every_worker() {
     let seen = pool.install(|| jobs_read(current_inner_settings));
     let wrong = seen.iter().filter(|s| **s != lbfgs_warm()).count();
     assert_eq!(wrong, 0, "{wrong}/64 jobs read other inner settings");
+}
+
+/// A verification leg's pool lifts `gradient = fd` for the call and for the jobs it fans out,
+/// whether the options or the model asked for it, and for nothing else (#3721): not the caller
+/// afterwards, and not a call nested inside it.
+#[test]
+fn an_exact_gradient_pool_lifts_forced_fd_for_its_own_work_only() {
+    use crate::types::GradientMethod::{self, Fd};
+    let lifted = FitScope { fd_lifted: true, ..Default::default() };
+    assert!(!lifted.same_pool_key(&FitScope::default()), "never serves a fit that keeps fd");
+    let mut fd_model = crate::test_helpers::analytical_model(Fd);
+    for threads in [None, Some(3)] {
+        for model_flag in [true, false] {
+            fd_model.gradient_method = if model_flag { Fd } else { GradientMethod::Auto };
+            let model = &fd_model;
+            let options = FitOptions { threads, gradient_method: Fd, ..Default::default() };
+            let forced = || GradientMethod::forced_fd(model);
+            crate::pool::with_fit_scope(&options, || {
+                assert!(forced(), "the fit's own scope");
+                let exact = crate::pool::ExactGradientPool::lease(&options).expect("a pool");
+                let (here, jobs, nested) = exact.run(|| {
+                    let nested = crate::pool::with_fit_scope(&options, forced).expect("nested");
+                    (forced(), jobs_read(forced), nested)
+                });
+                assert!(!here && jobs.iter().all(|f| !f), "{threads:?} {model_flag}");
+                assert!(nested, "a nested call's own gradient = fd");
+                assert!(forced() && jobs_read(forced).iter().all(|f| *f), "after");
+            })
+            .expect("runs");
+        }
+    }
 }
 
 /// T3, both arms of `with_fit_scope`'s run-inline predicate in one test, and the ODE twin.

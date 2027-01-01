@@ -841,9 +841,9 @@ impl VariationalFamily for NoClosedFormKl {
 /// `kl_d_phi_matches_fd`.
 #[test]
 fn mc_kl_kernel_converges_to_the_closed_form() {
+    use ferx_model::dist::{Distribution, StandardNormal};
     use rand::rngs::StdRng;
     use rand::SeedableRng;
-    use rand_distr::{Distribution, StandardNormal};
 
     let (_, _, params) = fixture();
     let d = params.omega.dim();
@@ -2281,4 +2281,62 @@ fn the_iov_data_eta_gradient_is_exact_past_the_closed_forms() {
     }
     eprintln!("IOV exact data η-gradient vs the central quotient: worst {worst:.2e} of the row");
     assert!(worst < 1e-6, "{worst:.2e}");
+}
+
+/// A FREM covariate row of a model with occasion effects has the covariate's own variance in the
+/// η-gradient, as in the value: against the value's differences, for the row's η and the others.
+#[test]
+fn a_frem_row_beside_occasions_has_its_own_variance_in_the_eta_gradient() {
+    let model = crate::parser::model_parser::parse_model_string(
+        r"
+[parameters]
+  theta TVCL(3.0, 0.5, 30.0)
+  theta TVV(20.0, 2.0, 200.0)
+  theta TV_WT(70.0, 1.0, 200.0)
+  block_omega (ETA_CL, ETA_V, ETA_WT) = [0.09, 0.0, 0.05, 0.0, 0.0, 100.0]
+  kappa K_CL ~ 0.04
+  sigma PROP ~ 0.04
+  sigma COV ~ 0.01
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL + K_CL)
+  V  = TVV * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  DV ~ proportional(PROP)
+[fit_options]
+  frem_predictions = TV_WT/ETA_WT:100
+  frem_sigma = COV
+",
+    )
+    .expect("parses");
+    let s = Subject {
+        id: "1".into(),
+        doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
+        dose_occasions: vec![1],
+        obs_times: vec![0.0, 1.0, 8.0],
+        observations: vec![75.0, 4.1, 1.6],
+        obs_cmts: vec![1; 3],
+        occasions: vec![1; 3],
+        cens: vec![0; 3],
+        fremtype: vec![100, 0, 0],
+        ..Default::default()
+    };
+    let p = &model.default_params;
+    let z = [0.2, -0.1, 4.7, 0.1];
+    let (_, kappas) = split_stacked(&z, model.n_eta, model.n_kappa, 1);
+    let prior = stacked_prior(&p.omega, p.omega_iov.as_ref(), 1);
+    let mut pk = EventPkParams::default();
+    #[rustfmt::skip]
+    let (got, _) = eta_data_grad(
+        &model, &s, &p.theta, p, &prior, &p.sigma.values, &z, &kappas, 1, EtaGradMode::Auto,
+        &mut pk,
+    );
+    let fd = fd_eta_data_grad(&model, &s, &p.theta, &p.sigma.values, &z, &kappas, 1, &mut pk);
+    for (i, (g, f)) in got.iter().zip(&fd).enumerate() {
+        assert!((g - f).abs() < 1e-5 * (1.0 + f.abs()), "z {i}: {g}, differences {f}");
+    }
+    // The covariate's row pulls its η with 1/COV², not with the drug's proportional error.
+    let own = -(75.0 - 70.0 - 4.7) / p.sigma.values[1].powi(2);
+    assert!((got[2] - own).abs() < 1e-6 * own.abs(), "{} for {own}", got[2]);
 }

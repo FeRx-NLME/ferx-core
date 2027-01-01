@@ -28,8 +28,9 @@
 //! `q(q+1)/2` second-order lanes forward and back. `A` reads `Q` through `C` alone, so with
 //! `W = ∂A/∂C` (the matrix the kernel reverse returns, `-½H⁻¹` at one node, plus the grid's
 //! response under AGQ), `Σ_t ā_t·Q_j,t = Σ_r s_r·v_rᵀ Q_j v_r` for `W = Σ_r s_r v_r v_rᵀ`. That
-//! is the directional layout (`Layout::th`, η seeded along the `v_r`, chunks folded triangular,
-//! `kernel_jit::lower_spec`): `1 + 2q` lanes, whose reverse seeded `½ℓ_j′·s_r` gives the `∂Q/∂η`
+//! is the contracted layout (`Layout::th`, η seeded along the `√|s_r|·v_r`, chunks folded
+//! triangular, `kernel_jit::lower_spec`): `2 + q` lanes, the last half the paper's σ, one state's
+//! second derivatives summed with `W`; its reverse gives the `∂Q/∂η`
 //! contraction (the paper's ρ, van de Beek et al. 2026, Eq. 21, A8–A12). Steps:
 //!
 //! 1. first-order forward at `η̂` (the inner solve's own where the plan is chunks alone);
@@ -39,22 +40,24 @@
 //! 3. the kernel with `C` a leaf; its reverse gives `W` and every other adjoint of `A` (`f`,
 //!    `G`, θ). Under AGQ the grid depends on `C` only through the anchor factor `L`, so `W` is
 //!    complete once the node loop has seeded `L`'s adjoint back: steps 4-6 run after it;
-//! 4. `W = L·D·Lᵀ` ([`ldl`]); the directional forward along `L`'s columns gives
-//!    `κ_j = Σ_r d_r h_jr = ⟨W, Q_j⟩`;
+//! 4. `W = L·D·Lᵀ` ([`ldl`]); the contracted forward along `L`'s scaled columns ([`Dirs`]) gives
+//!    `κ_j = ⟨W, Q_j⟩`;
 //! 5. a small kernel of `B = Σ_j w_j·κ_j`, the data term's derivative along `κ` in the
 //!    predictions: its reverse gives the row weights `w_j = ∂l/∂f_j` (at `κ`) and how `A` moves
 //!    with them, i.e. with `f`, η and σ, through the `Q` term;
-//! 6. reverse 1 at the directional layout, seeded `(ā_f, L⁻¹ā_G, w_j·d_r)`.
+//! 6. reverse 1 at the contracted layout, seeded `(ā_f, ā_G in the directions' coordinates,
+//!    2w_j)`, the lane being half the sum.
 //!
 //! `∇²l` holds `Q` only as `Σ_j w_j·Q_j` whatever the rows are — a dense `R`, FREM rows, the RUV-IIV
 //! scale, an SDE filter's predictions and variances, η densities — so every subject with rows
 //! takes it. Written `½ℓ_j′` above for a row that stands alone, `w_j` in general.
 //!
 //! The full second-order layout evaluates the same contraction on the dense `Q` lanes: it is the
-//! test oracle (`ExactRoute::Layout2`), and serves where a directional kernel did not or `W` has
+//! test oracle (`ExactRoute::Layout2`), and serves where a contracted kernel did not or `W` has
 //! no `L·D·Lᵀ` (an indefinite one with a zero pivot).
 use super::objective_plan::{anchor_run, row_gradient_adjoints, AnchorAt, AnchorStore};
 use super::*;
+use crate::math::PortableMath;
 use crate::sens::num::vm::Layout;
 use crate::sens::num::{wsum3, PkNum};
 
@@ -92,7 +95,29 @@ pub(super) fn exact_hessian_by_reverse(
 ) -> Option<ExactRev> {
     let n = eta.len();
     let n_rows = p1.rows();
-    // Per component `o` and row `j`, `(d_oj, w_j)`.
+    let (seeds, own) = hessian_seeds(model, subject, ctx, so, pv, p1, eta)?;
+    let np = fwd.0.n_theta();
+    let Some(rev) = curvature_rows(&fwd.0, &fwd.2, n, |o, j| seeds[o * n_rows + j]) else {
+        not_served.set(true);
+        return None;
+    };
+    let u = DMatrix::from_fn(n, n, |o, k| rev.eta(o, k));
+    let c = DMatrix::from_fn(n, n, |o, k| {
+        u[(o, k)] - (0..n_rows).map(|j| seeds[o * n_rows + j].0 * p1.g(j, k)).sum::<f64>()
+    });
+    let sym = |m: DMatrix<f64>| (m.clone() + m.transpose()) * 0.5;
+    let theta = (0..n * np).map(|i| rev.theta(i / np, i % np)).collect();
+    Some(ExactRev { h: sym(own + u), c: sym(c), theta, np })
+}
+
+/// What the exact inner Hessian is of a subject's rows: per component `o` of `∇_η l` and row `j`,
+/// `(d_oj, w_j)`, the component's adjoint of the prediction and `∂l/∂f_j`, and `∇_η l`'s derivative
+/// in η itself, its predictions held: `H = own + Σ_j d_oj·G_jk + Σ_j w_j·Q_j`.
+pub(super) fn hessian_seeds(
+    model: &CompiledModel, subject: &Subject, ctx: &LikCtx, so: &StackedOmega, pv: &ParT<f64>,
+    p1: &PredLanes<&[f64]>, eta: &[f64],
+) -> Option<(Vec<(f64, f64)>, DMatrix<f64>)> {
+    let (n, n_rows) = (eta.len(), p1.rows());
     let mut seeds = vec![(0.0, 0.0); n * n_rows];
     // `∇_η l`'s derivative in η itself, its predictions held.
     let own = if crate::sens::focei_kernel::hessian_through_predictions(ctx) {
@@ -147,18 +172,7 @@ pub(super) fn exact_hessian_by_reverse(
         }
         DMatrix::from_fn(n, n, |o, k| er[k].adj(&adj[o]))
     };
-    let np = fwd.0.n_theta();
-    let Some(rev) = curvature_rows(&fwd.0, &fwd.2, n, |o, j| seeds[o * n_rows + j]) else {
-        not_served.set(true);
-        return None;
-    };
-    let u = DMatrix::from_fn(n, n, |o, k| rev.eta(o, k));
-    let c = DMatrix::from_fn(n, n, |o, k| {
-        u[(o, k)] - (0..n_rows).map(|j| seeds[o * n_rows + j].0 * p1.g(j, k)).sum::<f64>()
-    });
-    let sym = |m: DMatrix<f64>| (m.clone() + m.transpose()) * 0.5;
-    let theta = (0..n * np).map(|i| rev.theta(i / np, i % np)).collect();
-    Some(ExactRev { h: sym(own + u), c: sym(c), theta, np })
+    Some((seeds, own))
 }
 
 /// The symmetric `W` of a packed adjoint `adj` of a symmetric matrix's lower triangle, with
@@ -223,16 +237,26 @@ pub(super) fn ldl(w: &DMatrix<f64>) -> Option<(DMatrix<f64>, Vec<f64>)> {
     reproduced.then_some((l, d))
 }
 
-/// The directional layout's directions for `W` under the plan's order `rank` (η `k` on
-/// direction `rank[k]`, `kernel_jit::Plan::th_rank`): [`ldl`] of `W` with η permuted into that
-/// order, its columns `v` back in η's coordinates and their weights `d`
-/// (`W = Σ_r d_r·v_r·v_rᵀ`).
+/// The contracted layout's directions for `W` under the plan's order `rank` (η `k` on
+/// direction `rank[k]`, `kernel_jit::Plan::th_rank`): `W = Σ_p sign_p·V_p·V_pᵀ` over `parts`, a
+/// run of the layout each, `V`'s columns in η's coordinates. They are the columns of [`ldl`] of
+/// `W`, η permuted into that order, times `√|d_r|`, so no weight enters a kernel. A definite `W`
+/// is one part. Where a pivot is zero or has the other sign, the first part takes it at `1` or
+/// `|d_r|` (its directions span every η, which [`Dirs::coords`] needs) and a second one takes the
+/// excess off again.
 pub(super) struct Dirs {
-    pub v: DMatrix<f64>,
-    pub d: Vec<f64>,
+    pub parts: Vec<(DMatrix<f64>, f64)>,
+    scale: Vec<f64>,
     l: DMatrix<f64>,
     /// `order[i]` is the η ranked `i`.
     order: Vec<usize>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Test switch: the first part of every [`Dirs`] takes three times `W`, so a second takes two
+    /// off again, as for an indefinite `W`.
+    pub static SPLIT_W: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Dirs {
@@ -247,15 +271,31 @@ impl Dirs {
         }
         let wp = DMatrix::from_fn(n, n, |i, j| w[(order[i], order[j])]);
         let (l, d) = ldl(&wp)?;
-        let v = DMatrix::from_fn(n, n, |k, r| l[(rank[k] as usize, r)]);
-        Some(Dirs { v, d, l, order })
+        let sign = if d.iter().sum::<f64>() < 0.0 { -1.0 } else { 1.0 };
+        #[cfg_attr(not(any(test, feature = "test-support")), allow(unused_mut))]
+        let mut taken: Vec<f64> = d.iter().map(|x| if *x == 0.0 { 1.0 } else { x.abs() }).collect();
+        #[cfg(any(test, feature = "test-support"))]
+        if SPLIT_W.with(std::cell::Cell::get) {
+            taken.iter_mut().for_each(|t| *t *= 3.0);
+        }
+        let excess: Vec<f64> = taken.iter().zip(&d).map(|(t, x)| t - sign * x).collect();
+        let columns =
+            |w: &[f64]| DMatrix::from_fn(n, n, |k, r| l[(rank[k] as usize, r)] * w[r].sqrt());
+        let mut parts = vec![(columns(&taken), sign)];
+        if excess.iter().any(|&x| x > 0.0) {
+            parts.push((columns(&excess), -sign));
+        }
+        let scale = taken.iter().map(|t| t.sqrt()).collect();
+        Some(Dirs { parts, scale, l, order })
     }
 
-    /// `β` with `Σ_r β_r·v_r = a`: an adjoint `a` of `G` in the directions' coordinates
-    /// (`Σ_r β_r·v_rᵀG = aᵀG`).
+    /// `β` with `Σ_r β_r·v_r = a` over the first part's columns: an adjoint `a` of `G` in the
+    /// directions' coordinates (`Σ_r β_r·v_rᵀG = aᵀG`).
     pub(super) fn coords(&self, a: &[f64]) -> Vec<f64> {
         let ap: Vec<f64> = self.order.iter().map(|&k| a[k]).collect();
-        unit_lower_solve(&self.l, &ap)
+        let mut b = unit_lower_solve(&self.l, &ap);
+        b.iter_mut().zip(&self.scale).for_each(|(b, s)| *b /= s);
+        b
     }
 }
 
@@ -310,7 +350,7 @@ impl NodeSum {
     fn weight(&mut self, t: f64) -> f64 {
         if t > self.max {
             if self.s > 0.0 {
-                let r = (self.max - t).exp();
+                let r = (self.max - t).pexp();
                 self.s *= r;
                 for v in [&mut self.prefix, &mut self.lh, &mut self.er, &mut self.theta] {
                     v.iter_mut().for_each(|x| *x *= r);
@@ -318,7 +358,7 @@ impl NodeSum {
             }
             self.max = t;
         }
-        (t - self.max).exp()
+        (t - self.max).pexp()
     }
 }
 
@@ -358,7 +398,8 @@ pub(super) fn agq_planned(
     // An SDE subject's rows are its filter's (the kernel's rows `0..2n`, #1285): one plan
     // over θ then σ, at η̂ and at every node, in place of the predictions'.
     let sde = var_fwd.is_some();
-    let sigma = params.sigma.values.as_slice();
+    let filter = filter_sigma(&params.sigma.values, &params.residual_correlations);
+    let sigma: &[f64] = &filter;
     let n_rows = p1.rows();
     let n_th = theta.len();
     let n_cols = n_th + if sde { sigma.len() } else { 0 };
@@ -473,7 +514,7 @@ pub(super) fn agq_planned(
                 let half_logdet = c(0.5) * crate::sens::focei_kernel::chol_logdet(&lh);
                 let ng_q = ngr.as_ref().map_or(c(0.0), |n| n.q);
                 let a = if on_grid {
-                    c(0.5 * n as f64 * std::f64::consts::PI.ln()) + half_logdet
+                    c(0.5 * n as f64 * std::f64::consts::PI.pln()) + half_logdet
                 } else {
                     inner_l(ctx, &fr, &er, &pr, None)? + ng_q + half_logdet
                 };
@@ -703,7 +744,7 @@ pub(super) fn agq_planned(
             return None;
         }
         // `A = (part off the grid) − (M + ln S)`; its adjoints are `−Σ/S`.
-        objective = value0 - (sum.max + sum.s.ln());
+        objective = value0 - (sum.max + sum.s.pln());
         let neg = |v: &f64| -v / sum.s;
         for (t, d) in theta_nodes.iter_mut().zip(&sum.theta) {
             *t += neg(d);
@@ -711,9 +752,9 @@ pub(super) fn agq_planned(
         let all = |v: &[f64]| -> Vec<f64> { v.iter().map(neg).collect() };
         minus_nodes = Some((all(&sum.prefix), all(&sum.er), all(&sum.lh)));
         // Each node's weight, which `A`'s adjoint of its `q_j` is.
-        let lse = sum.max + sum.s.ln();
+        let lse = sum.max + sum.s.pln();
         for t in node_t.iter_mut().flatten() {
-            *t = (*t - lse).exp();
+            *t = (*t - lse).pexp();
         }
     }
     let node_w = node_t;
@@ -747,34 +788,38 @@ pub(super) fn agq_planned(
         }
     }
     // The contracted route's second-order step (module docs, steps 4-5): `W` from the adjoints of
-    // `C`, its `L·D·Lᵀ`, the directional forward's `κ`, and `B`'s adjoint folded into `A`'s.
+    // `C`, its `L·D·Lᵀ`, the contracted forward's `κ`, and `B`'s adjoint folded into `A`'s.
     let mut contract = || {
         let (plan, _, _) = mode_fwd.or(var_fwd)?;
         let adj: Vec<f64> = c_leaves.iter().map(|&l| l.adj(&base[0])).collect();
         let w = packed_adjoint_matrix(&adj, n);
         let dirs = Dirs::new(&w, plan.th_rank())?;
-        let layout = Layout { n: n as u16, m: n as u16, th: true, wide: false, tan: 0 };
+        let layout = Layout { n: n as u16, m: 1, th: true, wide: false, tan: 0 };
         let l = layout.lanes();
-        let mut u = kj_fwd::Buf::new(n * l);
-        for k in 0..n {
-            u[k * l] = eta[k];
-            for r in 0..n {
-                u[k * l + 1 + r] = dirs.v[(k, r)];
-            }
-        }
         let mut pp = kj_fwd::Buf::new(plan.n_theta() * l);
         // An SDE filter's plan runs over θ then σ.
         for (j, &t) in theta.iter().chain(if sde { sigma } else { &[] }).enumerate() {
             pp[j * l] = t;
         }
-        let (_, du, fwd) = serve_forward(plan, layout, &u, &pp, n_rows)?;
+        let mut kappa = vec![0.0; n_rows];
+        let mut runs = Vec::with_capacity(dirs.parts.len());
+        for (v, sign) in &dirs.parts {
+            let mut u = kj_fwd::Buf::new(n * l);
+            for k in 0..n {
+                u[k * l] = eta[k];
+                for r in 0..n {
+                    u[k * l + 1 + r] = v[(k, r)];
+                }
+            }
+            let (_, du, fwd) = serve_forward(plan, layout, &u, &pp, n_rows)?;
+            kappa.iter_mut().enumerate().for_each(|(j, x)| *x += 2.0 * sign * du[j * l + 1 + n]);
+            runs.push(fwd);
+        }
         // `B = Σ_j w_j·κ_j`, `w_j = ∂l/∂f_j`: the data term's derivative along `κ` in the
         // predictions, one dual pass whatever couples the rows. Its adjoint is the one place `w`
         // (so `f`, η and σ) meets `Q` once `C` is a leaf, and at `κ` it is `w` itself.
         let mut binp = kernel::Inputs { vals: inp.vals.clone() };
-        let kap: Vec<Leaf> = (0..n_rows)
-            .map(|j| binp.leaf((0..n).map(|r| dirs.d[r] * du[j * l + 1 + n + r]).sum()))
-            .collect();
+        let kap: Vec<Leaf> = kappa.iter().map(|&x| binp.leaf(x)).collect();
         let kernel_b = kernel::kernel_run(
             model,
             subject,
@@ -798,7 +843,7 @@ pub(super) fn agq_planned(
             *a += c;
         }
         let hw: Vec<f64> = kap.iter().map(|k| k.adj(&bb)).collect();
-        Some((layout, fwd, dirs, hw, plan))
+        Some((layout, runs, dirs, hw, plan))
     };
     let th = if contracted {
         let served = contract();
@@ -879,15 +924,15 @@ pub(super) fn agq_planned(
     let mut du_bar = vec![0.0; n_rows * lf];
     match &th {
         // `ā_f`, `ā_G` in the directions' coordinates (`L·β = ā_G`, so `Σ_r β_r·l_rᵀG = ā_Gᵀ·G`)
-        // and `w_j·d_r` on the curvature lanes.
+        // and `2w_j` on the contracted lane (a half sum).
         Some((_, _, dirs, hw, _)) => {
             for j in 0..n_rows {
                 du_bar[j * lf] = ba(0, fr[j]);
                 let a: Vec<f64> = g_bar[j * n..(j + 1) * n].to_vec();
                 for (r, b) in dirs.coords(&a).into_iter().enumerate() {
                     du_bar[j * lf + 1 + r] = b;
-                    du_bar[j * lf + 1 + n + r] = hw[j] * dirs.d[r];
                 }
+                du_bar[j * lf + 1 + n] = 2.0 * hw[j] * dirs.parts[0].1;
             }
         }
         None => seed_preds(&a_seed, &mut du_bar, lf),
@@ -926,11 +971,20 @@ pub(super) fn agq_planned(
     };
     let (ub, pb) = match (&combined, &th) {
         (Some((u, p)), _) => (u[..n * lf].to_vec(), p[..n_cols].to_vec()),
-        (None, Some((layout, fwd, _, _, plan))) => {
+        (None, Some((layout, runs, dirs, hw, plan))) => {
             let (mut u, mut p) = (vec![0.0; n * lf], vec![0.0; plan.n_theta() * lf]);
-            if !plan.reverse_from(fwd, *layout, 1, &mut u, &mut p, &du_bar) {
-                not_served.set(true);
-                return None;
+            for (i, fwd) in runs.iter().enumerate() {
+                if i > 0 {
+                    // The first part's run took every other seed.
+                    du_bar.fill(0.0);
+                    for j in 0..n_rows {
+                        du_bar[j * lf + 1 + n] = 2.0 * hw[j] * dirs.parts[i].1;
+                    }
+                }
+                if !plan.reverse_from(fwd, *layout, 1, &mut u, &mut p, &du_bar) {
+                    not_served.set(true);
+                    return None;
+                }
             }
             (u, (0..n_cols).map(|j| p[j * lf]).collect())
         }
@@ -1100,8 +1154,63 @@ pub(super) fn agq_planned(
 
 #[cfg(test)]
 mod ldl_tests {
-    use super::{ldl, unit_lower_solve};
+    use super::{ldl, unit_lower_solve, Dirs};
     use nalgebra::DMatrix;
+
+    /// `Σ_p sign_p·V_p·V_pᵀ` is `W` whatever its signs, in the plan's order, one part for a definite
+    /// one and two otherwise; `coords` are an adjoint's in the first part's columns, a zero pivot's
+    /// direction included.
+    ///
+    /// Mutations: the excess left out; a zero pivot taken at its own size (`β` divides by zero).
+    #[test]
+    fn the_parts_of_an_indefinite_w_add_up_to_it() {
+        let rank = [2u16, 0, 3, 1];
+        let diag = |d: [f64; 4]| {
+            let l = DMatrix::from_fn(4, 4, |i, j| match i.cmp(&j) {
+                std::cmp::Ordering::Less => 0.0,
+                std::cmp::Ordering::Equal => 1.0,
+                _ => ((2 * i + 5 * j) as f64).sin(),
+            });
+            let w = &l
+                * DMatrix::from_diagonal(&nalgebra::DVector::from_vec(d.to_vec()))
+                * l.transpose();
+            // In η's own order: η `k` is ranked `rank[k]`.
+            DMatrix::from_fn(4, 4, |a, b| w[(rank[a] as usize, rank[b] as usize)])
+        };
+        for (d, parts) in [
+            ([1.5, 0.2, 3.0, 0.7], 1),
+            ([-1.5, -0.2, -3.0, -0.7], 1),
+            ([1.5, -0.2, 3.0, 0.7], 2),
+            ([-1.5, 0.2, -3.0, 0.7], 2),
+        ] {
+            let w = diag(d);
+            let dirs = Dirs::new(&w, &rank).expect("factors");
+            assert_eq!(dirs.parts.len(), parts, "{d:?}");
+            let sum = dirs
+                .parts
+                .iter()
+                .fold(DMatrix::zeros(4, 4), |s, (v, sign)| s + v * v.transpose() * *sign);
+            let gap = (sum - &w).amax();
+            assert!(gap <= 1e-14 * w.amax() * 4.0, "{d:?}: {gap:e}");
+            let a = [0.3, -1.1, 0.4, 2.0];
+            let b = nalgebra::DVector::from_vec(dirs.coords(&a));
+            let back = &dirs.parts[0].0 * b;
+            for (x, y) in back.iter().zip(&a) {
+                assert!((x - y).abs() <= 1e-13, "{d:?}: {x} for {y}");
+            }
+        }
+        // A semidefinite one: a zero row and column.
+        let mut w = definite(4, -1.0);
+        w.row_mut(1).fill(0.0);
+        w.column_mut(1).fill(0.0);
+        let dirs = Dirs::new(&w, &[0, 1, 2, 3]).expect("factors");
+        let sum = dirs
+            .parts
+            .iter()
+            .fold(DMatrix::zeros(4, 4), |s, (v, sign)| s + v * v.transpose() * *sign);
+        assert!((sum - &w).amax() <= 1e-14 * w.amax() * 4.0);
+        assert!(dirs.coords(&[0.0, 1.0, 0.0, 0.0]).iter().all(|b| b.is_finite()));
+    }
 
     /// `A·Aᵀ` (positive definite) from a fixed non-symmetric `A`, scaled by `sign`.
     fn definite(n: usize, sign: f64) -> DMatrix<f64> {
@@ -1112,7 +1221,7 @@ mod ldl_tests {
     }
 
     /// `L·D·Lᵀ` reproduces a definite `W` of either sign to round-off, `L` is unit lower-triangular
-    /// (the directional layout's fold reads exactly that: `kernel_jit::lower_spec`), and
+    /// (the contracted layout's fold reads exactly that: `kernel_jit::lower_spec`), and
     /// `unit_lower_solve` inverts it. A semidefinite `W` (a zero row and column) keeps a zero
     /// weight on a one-hot direction; an indefinite one with a zero leading pivot declines.
     #[test]

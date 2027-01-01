@@ -769,7 +769,8 @@ fn an_anchor_two_groups_collide_with_joins_once() {
 
 /// An absorbed anchor whose eta a second parameter also reads keeps the data
 /// term — re-centring `ETA_V1` to hold `φ_V1` moves `KA` — and the note names
-/// it as the anchor it is, not as a covariate mu-reference.
+/// it as the anchor it is, not as a covariate mu-reference. The estimators hand no such pair over
+/// (`ETA_V1` is read beside `φ`): the group then keeps the data term for `TVV1` alone.
 #[test]
 fn an_absorbed_anchor_with_a_shared_eta_keeps_the_data_term() {
     let m = model(
@@ -795,13 +796,12 @@ fn an_absorbed_anchor_with_a_shared_eta_keeps_the_data_term() {
 ",
     );
     let pop = pop_with_wt_crcl(&wt_crcl_grid());
-    let (groups, notes) = resolve_covariate_mu_groups(
-        &m,
-        &pop,
-        &estimator_pairs(&m),
-        &[false; 3],
-        &diag_omega(&[0.15, 0.2]),
-    );
+    assert!(estimator_pairs(&m).is_empty(), "{:?}", estimator_pairs(&m));
+    let (alone, _) =
+        resolve_covariate_mu_groups(&m, &pop, &[], &[false; 3], &diag_omega(&[0.15, 0.2]));
+    assert_eq!((alone[0].eta_indices(), alone[0].needs_data_term), (vec![1], true));
+    let (groups, notes) =
+        resolve_covariate_mu_groups(&m, &pop, &[(0, 0)], &[false; 3], &diag_omega(&[0.15, 0.2]));
     assert_eq!(groups.len(), 1, "{notes:?}");
     assert_eq!(groups[0].eta_indices(), vec![1, 0]);
     assert!(groups[0].needs_data_term, "{notes:?}");
@@ -1619,4 +1619,141 @@ fn an_earlier_assignment_to_another_groups_name_keeps_the_data_term() {
     assert_eq!(groups[0].eta_indices(), vec![0]);
     assert!(groups[0].needs_data_term, "{notes:?}");
     assert!(!groups[1].needs_data_term, "{notes:?}");
+}
+
+/// A typical value that is a sum of θ and their logarithms, or the exponential of one, is read off
+/// each subject's row: the same mu as the expression's at any θ. Any other keeps the expression.
+#[test]
+fn a_design_gives_the_mu_of_the_expression() {
+    let of = |cl: &str| {
+        let text = format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 50.0)\n  theta TH_WT(0.75, -3.0, 3.0)\n  \
+             theta TH_X(0.2, -3.0, 3.0)\n  theta TVV(20.0, 1.0, 200.0)\n  omega ETA_CL ~ 0.09\n  \
+             omega ETA_V ~ 0.04\n  sigma PROP ~ 0.01\n[covariates]\n  WT continuous\n  \
+             SEX continuous\n[individual_parameters]\n{cl}\n  V = TVV * exp(ETA_V)\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+             DV ~ proportional(PROP)\n"
+        );
+        model(&text)
+    };
+    let subjects = (0..6)
+        .map(|i| Subject {
+            id: i.to_string(),
+            covariates: [("WT".into(), 48.0 + 9.0 * i as f64), ("SEX".into(), (i % 2) as f64)]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        })
+        .collect();
+    let population = Population {
+        subjects,
+        covariate_names: vec!["WT".into(), "SEX".into()],
+        dv_column: "DV".into(),
+        input_columns: vec![],
+        exclusions: None,
+        warnings: vec![],
+    };
+    let thetas = [[4.0, 0.75, 0.2, 20.0], [1.3, -0.4, 0.9, 7.0], [22.0, 1.9, -1.1, 90.0]];
+    for (cl, designed) in [
+        ("  CL = TVCL * (WT/70)^TH_WT * exp(ETA_CL)", true),
+        ("  CL = TVCL * (WT/70)^TH_WT * (1.4^TH_X)^SEX * exp(ETA_CL)", true),
+        ("  CL = TVCL * exp(TH_WT * (WT - 70) / 10 + TH_X * SEX) * exp(ETA_CL)", true),
+        ("  CL = TVCL / 2 * sqrt((WT/70)^TH_WT) / exp(TH_X) * exp(ETA_CL)", true),
+        ("  S = (WT/70)^TH_WT\n  CL = TVCL * S * exp(TH_X - S * 0) * exp(ETA_CL)", false),
+        ("  CL = (if (SEX == 1) TVCL * (WT/70)^TH_WT else TVCL * exp(TH_X)) * exp(ETA_CL)", true),
+        ("  CL = TVCL^2 / TVCL * (WT/70)^TH_WT * exp(ETA_CL)", true),
+        ("  CL = TVCL * exp(log(TH_X)) / TH_X * (WT/70)^TH_WT * exp(ETA_CL)", false),
+        ("  CL = (TVCL + TH_WT * WT / 70) * exp(ETA_CL)", false),
+        ("  CL = TVCL * (1 + TH_X * SEX) * exp(ETA_CL)", false),
+        ("  CL = TVCL * (WT/70)^(TH_WT * TH_X) * exp(ETA_CL)", false),
+        ("  CL = TVCL * (if (TH_X > 0.5) 2 else 1) * (WT/70)^TH_WT * exp(ETA_CL)", false),
+    ] {
+        let model = of(cl);
+        let omega = &model.default_params.omega.matrix;
+        let (groups, notes) =
+            resolve_covariate_mu_groups(&model, &population, &[], &[false; 4], omega);
+        assert_eq!(groups.len(), 1, "{cl}: {notes:?}");
+        let member = &groups[0].members[0];
+        assert_eq!(member.design.is_some(), designed, "{cl}");
+        for theta in &thetas {
+            for (s, got) in population.subjects.iter().zip(member.mus(theta, &population)) {
+                let want = member.mu(theta, s);
+                let same = (got - want).abs() < 1e-13 * (1.0 + want.abs());
+                assert!(same || got.is_nan() && want.is_nan(), "{cl}, {theta:?}: {got}, {want}");
+            }
+        }
+        // No logarithm of a negative scale: the expression says what that is.
+        let negative = [-4.0, 0.75, 0.2, 20.0];
+        let got = member.mus(&negative, &population);
+        assert!(got.iter().zip(&population.subjects).all(|(g, s)| {
+            let want = member.mu(&negative, s);
+            g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan()
+        }));
+    }
+}
+
+/// Where a condition reads a θ or η of the group, or a dose attribute does, the step moves the
+/// predictions: no solve made before it holds. The step itself does not look there. A covariate
+/// that picks a branch moves nothing.
+#[test]
+fn a_condition_or_a_dose_attribute_on_the_group_moves_the_predictions() {
+    let branch = |c: &str| format!("if ({c}) {{\n    S = 1.0\n  }} else {{\n    S = 2.0\n  }}");
+    for (extra, keeps) in [
+        (branch("WT > 70"), Some(true)),
+        (branch("TH_X > 0.02"), Some(false)),
+        (branch("ETA_CL > 0"), None),
+        ("S = 1.0\n  LAGTIME = 0.5 + TH_X".to_string(), Some(false)),
+    ] {
+        let m = model(&format!(
+            "[parameters]\n  theta TVCL(4.0, 0.1, 100.0)\n  theta TH_X(0.01, -1.0, 1.0)\n  \
+             omega ETA_CL ~ 0.15\n  sigma EPS ~ 0.04 FIX\n[individual_parameters]\n  \
+             CL = (TVCL + (CRCL - 90.0) * TH_X) * exp(ETA_CL)\n  {extra}\n  V = 40.0 * S\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  \
+             DV ~ proportional(EPS)\n"
+        ));
+        let pop = pop_with_wt_crcl(&wt_crcl_grid());
+        let (groups, notes) =
+            resolve_covariate_mu_groups(&m, &pop, &[], &[false; 2], &diag_omega(&[0.15]));
+        // A condition on the η reads it beside φ: no group.
+        assert_eq!(groups.len(), usize::from(keeps.is_some()), "{extra}: {notes:?}");
+        let got = groups.first().map(|g| (g.needs_data_term, g.keeps_predictions));
+        assert_eq!(got, keeps.map(|k| (false, k)), "{extra}: {notes:?}");
+    }
+}
+
+/// `model.mu_refs` is every anchoring line, a form; a closed-form step may only take the ones whose
+/// data read θ and η through `φ` (`closed_form_mu_ref`). A step that reads the list itself brings
+/// back a biased update, so the estimators may not.
+#[test]
+fn closed_form_steps_read_mu_refs_through_one_accessor() {
+    // (file, reads): the accessor, the mixture's parse-filtered list, and Bayes's row for a
+    // log η it has to move by Metropolis.
+    let allowed = [("saem.rs", 2), ("bayes_mu_design.rs", 1)];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/estimation");
+    let mut dirs = vec![dir];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("readable").flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).expect("readable");
+            let code = text.split("#[cfg(test)]\nmod ").next().unwrap_or(&text);
+            let reads = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .map(|l| l.matches(".mu_refs.").count())
+                .sum::<usize>();
+            let most = allowed.iter().find(|a| a.0 == name).map_or(0, |a| a.1);
+            assert!(reads <= most, "{name} reads `mu_refs` itself: use `closed_form_mu_ref`");
+        }
+    }
+    assert!(files > 20, "the walk found {files} files");
 }

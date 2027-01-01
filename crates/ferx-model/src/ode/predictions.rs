@@ -311,8 +311,9 @@ pub fn earliest_reset_at_break(reset_times: &[f64], t_start: f64, t_next: f64) -
 /// near-equal entries: after each accepted step it saves every entry within `1e-12`, each
 /// under its own time and with the same state.
 pub fn segment_saveat(times: &[f64], t_start: f64, t_end: f64) -> Vec<f64> {
-    let mut saveat: Vec<f64> =
-        times.iter().copied().filter(|&t| reads_in_segment(t, t_start, t_end)).collect();
+    // Sized once: every time, and the segment's end.
+    let mut saveat: Vec<f64> = Vec::with_capacity(times.len() + 1);
+    saveat.extend(times.iter().copied().filter(|&t| reads_in_segment(t, t_start, t_end)));
     if saveat.is_empty() || (saveat.last().unwrap() - t_end).abs() > 1e-12 {
         saveat.push(t_end);
     }
@@ -1636,8 +1637,9 @@ pub fn active_infusions(
     .collect()
 }
 
-/// Running pulses of one dose listed individually by [`active_infusion_doses`] and
-/// [`push_residual_windows`]; more are one entry carrying their count.
+/// Running pulses of one dose listed individually by [`active_infusion_doses`],
+/// [`push_residual_windows`] and the gradient's walk (`integrate_tvcov_g`); more are one entry
+/// carrying their count.
 pub const PULSES_INDIVIDUAL: usize = 16;
 
 /// [`active_infusions`] with each entry's dose index: `(k, compartment, rate, pulses)` — `pulses`
@@ -2294,9 +2296,10 @@ pub fn input_rate_undelivered<'p>(
 /// infusion ending at `0.1 + 0.7 = 0.7999999999999999` merges with an `SS=1` record at
 /// `0.8`). The walker still equilibrates the record's state there, and an exact
 /// comparison read the record as not reached for the whole segment — train off, earlier
-/// doses live (PR #1589 review finding 1: −51 % at t = 6). [`Self::at_segment`] and its
-/// indexed twin [`Self::at_segment_indexed`] are the only constructors, and both add the
-/// tolerance in one place (`with_cutoff`), so no caller can apply the gate without it.
+/// doses live (PR #1589 review finding 1: −51 % at t = 6). [`Self::at_segment`] adds the
+/// tolerance, so no caller of it can apply the gate without it. The closed-form event walk
+/// merges only equal times, and every `SS=1` record is one of its events, so no interval of it
+/// starts just below one: its constructor ([`Self::at_segment_indexed`]) is exact.
 ///
 /// It also carries the **EVID=3/4 reset** (#1587), keyed the same way: on the dose
 /// *record*, never its lagged arrival. NONMEM cancels a dose whose record precedes a reset
@@ -2321,15 +2324,17 @@ pub struct ResetGate<G = f64> {
 }
 
 impl ResetGate<f64> {
-    /// [`Self::at_segment`], with the `SS=1` cutoff found by binary search in `index`
-    /// (built from these `doses`) instead of a scan of every dose (#2754). The same
-    /// tolerance, the same cutoff, so the same gate. `f64` times only: a recording type's
-    /// segment time goes through [`Self::at_segment`]'s branch API.
+    /// [`Self::at_segment`] for the closed-form event walk, with the `SS=1` cutoff found by
+    /// binary search in `index` (built from these `doses`) instead of a scan of every dose
+    /// (#2754). `f64` times only: a recording type's segment time goes through
+    /// [`Self::at_segment`]'s branch API. No `EVENT_MATCH_TOL`: that walk merges only equal
+    /// times, and a recording of it guards no more than their order, so a reach past `t_seg`
+    /// would be a decision without a guard (#3764).
     #[inline]
     pub fn at_segment_indexed(
         index: &crate::dosing::DoseIndex, doses: &[DoseEvent], reset_floor: f64, t_seg: f64,
     ) -> Self {
-        Self::with_cutoff(reset_floor, t_seg, |reached| index.ss_cutoff(doses, reached))
+        Self { cutoff: index.ss_cutoff(doses, t_seg), reached: t_seg, reset_floor, t_seg }
     }
 }
 
@@ -2340,17 +2345,9 @@ impl<G: crate::sens::num::PkNum> ResetGate<G> {
     /// `reset_floor` it means no EVID=3/4 reset.
     #[inline]
     pub fn at_segment(doses: &[DoseEvent], reset_floor: G, t_seg: G) -> Self {
-        Self::with_cutoff(reset_floor, t_seg, |reached| {
-            crate::dosing::ss_reset_cutoff_g(doses, reached)
-        })
-    }
-
-    /// The one place the `EVENT_MATCH_TOL` reach is added: `cutoff` maps the reached time
-    /// to the `SS=1` record in force there.
-    #[inline]
-    fn with_cutoff(reset_floor: G, t_seg: G, cutoff: impl FnOnce(G) -> Option<usize>) -> Self {
         let reached = t_seg + G::from_f64(EVENT_MATCH_TOL);
-        Self { cutoff: cutoff(reached), reached, reset_floor, t_seg }
+        let cutoff = crate::dosing::ss_reset_cutoff_g(doses, reached);
+        Self { cutoff, reached, reset_floor, t_seg }
     }
 
     /// Whether dose `k` is live: not reset by a reached `SS=1` record, not recorded before the
@@ -3330,6 +3327,20 @@ pub struct PerCmtReadout {
 }
 
 impl OdeReadout {
+    /// Whether some observation reads the amount in state `k` (0-based) as it is; `uniform` is a
+    /// [`Self::Single`]'s own program. A readout without a program counts as reading it.
+    pub(crate) fn reads_state(
+        &self, uniform: Option<&crate::parser::model_parser::OdeOutputProgram>, k: usize,
+    ) -> bool {
+        match self {
+            OdeReadout::ObsCmt(i) => *i == k,
+            OdeReadout::Single(_) => uniform.is_none_or(|p| p.references_state(k)),
+            OdeReadout::PerCmt(m) => {
+                m.values().any(|r| r.program.as_ref().is_none_or(|p| p.references_state(k)))
+            }
+        }
+    }
+
     /// Evaluate the readout at one observation given the compartment `state` vector, the flat
     /// PK-parameter slice, θ/η, the covariate snapshot, the observation's 1-based CMT, and the
     /// observation `time`. Shared by the ODE predictor ([`read_observable`]) and the analytic Form C path
@@ -3355,7 +3366,7 @@ impl OdeReadout {
                 let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(time);
                 out_fn(state, pk_params_flat, theta, eta, covariates)
             }
-            OdeReadout::PerCmt(map) => match map.get(&obs_cmt) {
+            OdeReadout::PerCmt(map) => match crate::types::by_cmt(map, obs_cmt) {
                 Some(r) => {
                     let _time_guard = crate::parser::model_parser::ModelTimeGuard::enter(time);
                     (r.out_fn)(state, pk_params_flat, theta, eta, covariates)
@@ -3372,12 +3383,22 @@ impl OdeReadout {
 /// `OdeReadout::PerCmt` is in use; the simpler variants ignore it. `time` is the
 /// observation time a `TIME`-referencing Form C readout resolves against (#1028)
 /// — see `OdeReadout::eval`.
+///
+/// A state the solve did not reach is `NaN` in every component (`integrate_dense_g`), and so is
+/// its readout. The expression is not asked: its `log` and `sqrt` floor a `NaN` operand and its
+/// comparisons answer one way on it, so `log(central / V)` would read a failed solve as
+/// `log(1e-30)`, a finite prediction.
 #[inline]
 pub fn read_observable(
     ode: &OdeSpec, u: &[f64], pk_params_flat: &[f64], theta: &[f64], eta: &[f64],
     covariates: &HashMap<String, f64>, obs_cmt: usize, time: f64,
 ) -> f64 {
-    ode.readout.eval(u, pk_params_flat, theta, eta, covariates, obs_cmt, time)
+    match ode.readout {
+        OdeReadout::Single(_) | OdeReadout::PerCmt(_) if u.first().is_some_and(|x| x.is_nan()) => {
+            f64::NAN
+        }
+        _ => ode.readout.eval(u, pk_params_flat, theta, eta, covariates, obs_cmt, time),
+    }
 }
 
 /// Record `read_observable` into `predictions[obs_idx]` for every observation
@@ -3426,8 +3447,8 @@ pub fn clamp_negative_predictions(readout: &OdeReadout, predictions: &mut [f64])
 }
 
 /// TAD anchor for `ext_params[MAX_PK_PARAMS + 1]`: the latest referent any of the subject's doses
-/// has at `t_start`, per [`crate::dosing::tad_referent`] (where the SS pulse-train fold and the
-/// seeded pre-arrival window, #1126, are defined once for every engine).
+/// has at `t_start`, per [`crate::dosing::tad_referent`] (where the seeded pre-arrival window,
+/// #1126, is defined once for every engine).
 ///
 /// Before any dose has a referent (the window a lagged *non*-SS first dose opens) it falls back to
 /// the subject's **earliest lagged arrival**, as both production ODE predictors do (this is their
@@ -3470,14 +3491,13 @@ pub fn tad_anchor(subject: &Subject, dose_lagtimes: &[f64], t_start: f64) -> f64
 /// in [`active_infusions`] and `api::output_columns::tad_at_time`); an engine with no lagtime concept
 /// passes `&[]`.
 ///
-/// **The `ss` branch describes a periodic pulse train.** It folds the elapsed time into `[0, II)` as
-/// though virtual doses had arrived at `t_dose + k·II`, so a caller whose state was *not* built from
-/// such a train gets an anchor its dose history does not justify (measured on #1263: a 24.1% `ipred`
-/// divergence for one `SS=1` infusion whose end break lands past a virtual pulse, when the EKF
-/// applied the record as a single dose; since #1260 it expands the train, `ode::ekf::equilibrate_ss_ekf`).
-/// Since #1126 that covers the pre-arrival window of a *seeded* SS dose (state from
-/// `ss_state_at_phase`); a caller that does not perform that seed must not consume this anchor
-/// there, and one that does not equilibrate an `SS` dose at all must warn.
+/// The anchor moves only at a dose's arrival or a seeded SS dose's record, and every walk breaks its
+/// segments there, so reading it at the segment start gives the same `TAD` whatever the other sample
+/// times (#3786).
+///
+/// In the pre-arrival window of a *seeded* SS dose (#1126) that dose's referent is the previous
+/// cycle's pulse, which the state there was built from (`ss_state_at_phase`); a caller that does not perform that
+/// seed must not consume this anchor there.
 #[inline]
 pub fn tad_anchor_for(doses: &[DoseEvent], dose_lagtimes: &[f64], t_start: f64) -> f64 {
     // `.get(..).unwrap_or(0.0)`, not `dose_lagtimes[i]`: a short slice means "no lag on
@@ -3592,7 +3612,7 @@ pub fn rhs_ext_params_at(
 
 /// The times of `subject`'s records on `cmt`, where a gap clock restarts (#3507). None without
 /// `survival`, which is the only build whose parser makes a gap clock.
-fn gap_clock_records(subject: &Subject, cmt: usize) -> impl Iterator<Item = f64> + '_ {
+pub(crate) fn gap_clock_records(subject: &Subject, cmt: usize) -> impl Iterator<Item = f64> + '_ {
     #[cfg(feature = "survival")]
     let times = subject.obs_records.iter().filter_map(move |r| match r {
         crate::types::ObsRecord::Event { time, cmt: c, .. } if *c == cmt => Some(*time),
@@ -4344,7 +4364,7 @@ impl OdeSpec {
 
     /// Whether this system can be propagated exactly by the matrix exponential (#852): the
     /// `[odes]` program is structurally affine in the states and reads no model time, it has
-    /// no absorption forcing, and it is not an SDE. The conditions and their wording live in
+    /// no absorption forcing. The conditions and their wording live in
     /// [`linear_ineligibility`](Self::linear_ineligibility).
     ///
     /// The forcings (`first_order(...)`, `transit(...)`, `igd(...)`, `weibull(...)`,
@@ -4353,8 +4373,8 @@ impl OdeSpec {
     /// constant over a segment, so not `b`. Written as a depot state instead
     /// (`d/dt(depot) = -KA*depot`), first-order absorption is linear and qualifies.
     ///
-    /// The SDE exclusion is scope, not correctness: the EKF propagates a covariance alongside
-    /// the mean, and v1 of the exact path has no anchor for that pairing.
+    /// A `[diffusion]` model's filter moves its covariance exactly with the mean
+    /// (`ode::linear_pair`).
     ///
     /// A hand-built spec without an `rhs_program` is never eligible.
     pub(crate) fn linear_eligible(&self) -> bool {
@@ -4382,9 +4402,6 @@ impl OdeSpec {
                 "it uses an absorption input function (first_order, transit, igd, weibull or \
                  zero_order); write first-order absorption as a depot state instead",
             );
-        }
-        if !self.diffusion_var.is_empty() {
-            return Some("it is a stochastic ([diffusion]) model");
         }
         None
     }
@@ -4538,7 +4555,7 @@ pub fn integrate_segment(
         return Vec::new();
     }
 
-    // TAD anchor (last effective dose before this segment, SS-aware), the reset period's
+    // TAD anchor (last effective dose before this segment), the reset period's
     // `TIME` offset (#1978) and the restart period's `TAFD` anchor (#3612).
     write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
@@ -6862,9 +6879,11 @@ pub fn ode_predictions_adaptive_impl(
                         .collect();
                     return Err(AdaptiveDriverError::Runtime(format!(
                         "decision {decision_index} at t={t_start}: the ODE state is non-finite \
-                         ({}), so there is no value to decide on; an init() expression or the \
-                         [odes] right-hand side produced a non-finite value. Check them and the \
-                         parameter values.",
+                         ({}), so there is no value to decide on: an init() expression or the \
+                         [odes] right-hand side produced a non-finite value, or the solver \
+                         ran out of steps before this time. Check them and the parameter values. \
+                         For a solver out of steps, raise ode_max_steps or name a stiff \
+                         ode_method.",
                         names.join(", ")
                     )));
                 }
@@ -7749,8 +7768,9 @@ pub fn verify_adaptive_frozen_replay(
             return Err(format!(
                 "prediction {j} is NaN in both the reactive run and the frozen-schedule \
                  replay, so the replay cannot confirm it. A NaN prediction usually means an \
-                 ODE state became non-finite (the [odes] right-hand side diverged): check the \
-                 right-hand side and the parameter values"
+                 ODE state became non-finite (the [odes] right-hand side diverged) or that the \
+                 solver ran out of ode_max_steps: check the right-hand side, the parameter \
+                 values and the solver settings"
             ));
         }
         let diff = (got - want).abs();
@@ -9156,6 +9176,7 @@ pub fn ode_predictions_ekf_with_diffusion(
         subject,
         diffusion_var,
         |_, f| r_obs_fn(f),
+        None,
         |j| {
             let y = subject.observations.get(j).copied().filter(|y| y.is_finite());
             y.filter(|_| subject.cens.get(j).copied().unwrap_or(0) == 0)
@@ -9170,9 +9191,11 @@ pub fn ode_predictions_ekf_with_diffusion(
 /// `j` assimilates, `None` for a record the filter reads without conditioning on it.
 pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     ode: &OdeSpec, pk_params_flat: &[f64], subject: &Subject, diffusion_var: &[f64],
-    r_obs_fn: impl Fn(usize, f64) -> f64, y_of: impl Fn(usize) -> Option<f64>,
+    r_obs_fn: impl Fn(usize, f64) -> f64,
+    correlated: Option<crate::ode::ekf::ResidualCovariance<'_, f64>>,
+    y_of: impl Fn(usize) -> Option<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
-    use crate::ode::ekf::{solve_ekf_g, ProgramRhs};
+    use crate::ode::ekf::{solve_ekf_correlated_g, ProgramRhs};
 
     // Resolve modeled-RATE doses once (#324): `solve_ekf_g` reads `subject.doses` directly
     // and so needs concrete rate/duration.
@@ -9197,7 +9220,7 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
     let program =
         ode.rhs_program.as_ref().expect("an SDE model's `[odes]` block is compiled into a program");
 
-    let pts = solve_ekf_g::<f64, _>(
+    let pts = solve_ekf_correlated_g::<f64, _>(
         &ProgramRhs(program),
         ode.n_states,
         // EKF/SDE path requires a single observable compartment index for
@@ -9213,6 +9236,7 @@ pub(crate) fn ode_predictions_ekf_with_diffusion_rows(
         &subject.doses,
         &subject.obs_times,
         &r_of,
+        correlated,
         &|j, _| y_of(j),
         ode.effective_solver_opts(),
     );
@@ -9475,9 +9499,7 @@ pub fn ode_predictions_with_states(
         // returns an empty solution and the next segment starts from an undecayed state.
         let saveat = segment_saveat(&subject.obs_times, t_start, t_end);
 
-        // TAD anchor: last effective dose time before this segment, SS-aware.
-        // For SS doses, rem_euclid maps the elapsed time back into [0, II) so
-        // TAD stays within one dosing interval — matching ode_predictions.
+        // TAD anchor: last effective dose time before this segment, as `ode_predictions`.
         write_segment_clocks(ode, &mut ext_params, subject, &dose_lagtimes, t_start);
 
         active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);
@@ -10064,8 +10086,7 @@ pub fn apply_segment_boundary(
     let pk = disposition.at(t_end);
     let copy_n = pk.len().min(crate::types::MAX_PK_PARAMS);
     ext_params[..copy_n].copy_from_slice(&pk[..copy_n]);
-    // TAD anchor: SS-aware, matching ode_predictions (rem_euclid wraps the elapsed
-    // time back into [0, II)).
+    // TAD anchor: last effective dose time before this segment, as `ode_predictions`.
     write_segment_clocks(ode, ext_params, subject, dose_lagtimes, t_start);
 
     active_infusions.retain(|(_, _, e, _)| *e > t_start + 1e-12);

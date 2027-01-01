@@ -1,13 +1,17 @@
 pub mod agq;
+#[cfg(test)]
+mod jump_axes_tests;
 pub(crate) use ferx_model::estimation::gauss_hermite;
 // `pub(crate)` like `covariance`: every item is an internal detail of the covariance step, and
 // nothing outside the crate has a reason to name them. Keeping it out of the public API also
 // keeps its private intra-doc links from being rendered as broken by `cargo doc`.
 pub mod bayes;
 pub(crate) mod bayes_mu_design;
+pub(crate) mod clean_scan;
 pub(crate) mod cov_diagnostics;
 pub(crate) mod covariance;
 pub(crate) mod covariate_mu_ref;
+pub(crate) mod data_gradient;
 pub(crate) mod eta_density_mstep;
 pub(crate) mod fd_resolution;
 pub(crate) mod fit_inputs;
@@ -19,10 +23,12 @@ pub mod impmap;
 pub mod importance_sampling;
 pub(crate) mod inner_metric;
 pub mod inner_optimizer;
+pub(crate) mod mu_shift;
 pub(crate) use ferx_model::estimation::inner_settings;
 pub mod mixture;
 pub(crate) mod mstep_newton;
 pub(crate) mod nn_reg;
+pub(crate) mod normal_scores;
 pub(crate) use ferx_model::estimation::nn_theta_gradient;
 pub(crate) mod ode_tolerance_check;
 pub mod outer_optimizer;
@@ -46,10 +52,16 @@ pub(crate) mod profile;
 pub mod run_covariance;
 pub mod run_sir;
 pub mod saem;
+pub(crate) mod saem_balanced;
 pub mod saem_conddist;
+pub(crate) mod saem_hmc;
 pub(crate) mod saem_imh;
+pub(crate) mod saem_levels;
 pub(crate) mod saem_mixture;
+pub(crate) mod saem_newton;
 pub(crate) mod saem_objective;
+mod saem_score_step;
+pub(crate) mod saem_shift;
 pub(crate) use ferx_model::estimation::saem_settings;
 pub mod sens_outer_gradient {
     #[allow(unused_imports)]

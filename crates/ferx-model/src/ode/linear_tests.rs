@@ -368,6 +368,19 @@ fn dormancy_cases<T: PkNum>(u: &[T], p: &[T], _t: f64, du: &mut [T]) {
     du[5] = rate;
 }
 
+/// With every state dormant there is no system to exponentiate: the segment holds its entry
+/// state bit for bit.
+#[test]
+fn a_segment_of_dormant_states_holds_its_entry() {
+    let (u0, saveat) = ([3.0, 0.0], [0.5, 2.0]);
+    let still = |_: &[f64], _: &[f64], _: f64, du: &mut [f64]| du.fill(0.0);
+    let (hard, _) = linear_segment_g::<f64>(&still, &u0, (0.0, 2.0), &[], &saveat, &[]).unwrap();
+    assert_eq!(hard.len(), 2);
+    for p in &hard {
+        assert_eq!(p.u, u0, "t = {}", p.t);
+    }
+}
+
 #[test]
 fn a_dormant_state_is_left_out_and_every_live_one_kept() {
     use crate::ode::linear::DORMANT_STATES;
@@ -679,133 +692,6 @@ fn every_dual_overrides_jet_max_abs() {
     assert_eq!(through_trait(h), 6.0, "nested DualT: the base's jet of a tangent counts");
 }
 
-/// The pre-skip `matmul`: every product taken, structural zeros included.
-fn matmul_reference<T: PkNum>(x: &[T], y: &[T], n: usize) -> Vec<T> {
-    let mut out = vec![T::from_f64(0.0); n * n];
-    for i in 0..n {
-        for k in 0..n {
-            for j in 0..n {
-                out[i * n + j] = out[i * n + j] + x[i * n + k] * y[k * n + j];
-            }
-        }
-    }
-    out
-}
-
-/// Bits of every component, with `±0` identified (skipping a zero product may flip a zero's
-/// sign and nothing else).
-fn component_bits(v: &[crate::sens::dual2::Dual2<2>]) -> Vec<u64> {
-    let norm = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
-    v.iter()
-        .flat_map(|d| {
-            std::iter::once(norm(d.value))
-                .chain(d.grad.iter().chain(d.hess.iter().flatten()).map(|&g| norm(g)))
-        })
-        .collect()
-}
-
-/// A transit-like generator with structural zeros, a parameter-carrying chain, and one entry
-/// that is numerically zero but carries a derivative (`θ − θ₀` at `θ = θ₀`).
-fn sparse_generator() -> Vec<crate::sens::dual2::Dual2<2>> {
-    use crate::sens::dual2::Dual2;
-    let n = 4;
-    let z = Dual2::<2>::from_f64(0.0);
-    let mut a = vec![z; n * n];
-    for i in 0..n {
-        a[i * n + i] =
-            Dual2 { value: -0.7 - 0.1 * i as f64, grad: [-1.0, 0.0], ..Dual2::constant(0.0) };
-        if i + 1 < n {
-            a[(i + 1) * n + i] =
-                Dual2 { value: 0.7 + 0.1 * i as f64, grad: [1.0, 0.3], ..Dual2::constant(0.0) };
-        }
-    }
-    // Numerically zero, derivative live: must not be skipped.
-    a[3] = Dual2 { value: 0.0, grad: [0.0, 2.5], ..Dual2::constant(0.0) };
-    a
-}
-
-/// The structural-zero skip in `matmul` is exact — bit-identical to taking every product —
-/// while a zero that carries a derivative is still multiplied. Mutation: test the value
-/// alone (`val() == 0`) → the `a[3]` jet is dropped and the `Dual2` comparison fails.
-#[test]
-fn matmul_skips_structural_zeros_exactly_and_keeps_a_jet_carrying_zero() {
-    let n = 4;
-    let a = sparse_generator();
-    let a2 = matmul(&a, &a, n);
-    assert_eq!(component_bits(&a2), component_bits(&matmul_reference(&a, &a, n)));
-    // (A·A)[0][3] = a00·a03 + a03·a33, so ∂/∂p₁ = −0.7·2.5 + (−1.0)·2.5 = −4.25 exactly.
-    // Skipping the jet-carrying a03 as x (k = 3) leaves −1.75; the bitwise comparison
-    // above catches it too, this names the number.
-    assert_eq!(a2[3].grad[1], -4.25, "the jet-carrying zero was dropped");
-    let af: Vec<f64> = a.iter().map(|d| d.value).collect();
-    let got = matmul(&af, &af, n);
-    let want = matmul_reference(&af, &af, n);
-    assert!(got.iter().zip(&want).all(|(g, w)| g == w));
-}
-
-/// A zero whose only derivative is second-order — value 0, gradient 0, Hessian live — is not
-/// structural and is multiplied. Mutation: a predicate that reads value and gradient but not
-/// the Hessian payload → the product's Hessian component differs from the dense reference.
-#[test]
-fn matmul_keeps_a_zero_whose_only_derivative_is_its_hessian() {
-    use crate::sens::dual2::Dual2;
-    let n = 3;
-    let c = |v: f64| Dual2::<1>::from_f64(v);
-    let mut a = vec![c(0.0); n * n];
-    for i in 0..n {
-        a[i * n + i] = Dual2 {
-            value: -0.5 - 0.2 * i as f64,
-            grad: [1.0],
-            hess: [[0.3]],
-            ..Dual2::constant(0.0)
-        };
-    }
-    a[2] = Dual2 { value: 0.0, grad: [0.0], hess: [[1.5]], ..Dual2::constant(0.0) };
-    let got = matmul(&a, &a, n);
-    let want = matmul_reference(&a, &a, n);
-    let norm = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
-    for (g, w) in got.iter().zip(&want) {
-        assert_eq!(
-            (norm(g.value), norm(g.grad[0]), norm(g.hess[0][0])),
-            (norm(w.value), norm(w.grad[0]), norm(w.hess[0][0]))
-        );
-    }
-    // (A·A)[0][2] = a00·a02 + a02·a22: the Hessian-only zero carries h = 1.5 into it.
-    assert_ne!(got[2].hess[0][0], 0.0, "the Hessian-only zero was dropped");
-}
-
-/// Copilot's second dependency on the outer gradient's own type: a `Dual2` that is
-/// zero in value and η-gradient but carries a second-order η-payload (`h`). It is not
-/// constant, so it must be multiplied. Mutation: `Dual2::is_constant` checking `g` but not
-/// `h` → it is skipped and the product's `h` differs from the dense reference.
-#[test]
-fn matmul_keeps_an_outer_type_zero_whose_only_derivative_is_its_hessian() {
-    use crate::sens::dual2::Dual2;
-    let n = 3;
-    let c = Dual2::<1>::constant;
-    let mut a = vec![c(0.0); n * n];
-    for i in 0..n {
-        a[i * n + i] = Dual2 {
-            value: -0.4 - 0.3 * i as f64,
-            grad: [1.0],
-            hess: [[0.2]],
-            ..Dual2::constant(0.0)
-        };
-    }
-    a[2] = Dual2 { value: 0.0, grad: [0.0], hess: [[1.5]], ..Dual2::constant(0.0) };
-    assert!(!a[2].is_constant(), "premise: the payload makes it non-constant");
-    let got = matmul(&a, &a, n);
-    let want = matmul_reference(&a, &a, n);
-    let norm = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
-    for (g, w) in got.iter().zip(&want) {
-        assert_eq!(
-            (norm(g.value), norm(g.grad[0]), norm(g.hess[0][0])),
-            (norm(w.value), norm(w.grad[0]), norm(w.hess[0][0]))
-        );
-    }
-    assert_ne!(got[2].hess[0][0], 0.0, "the Hessian-only zero was dropped");
-}
-
 /// A structural zero is skipped in the per-step self-check only against a finite state.
 /// State 1 has no self-term (a structural-zero diagonal) and accumulates from a huge
 /// state 0 until it overflows: the dense check computes `0·inf = NaN`, fails, and the
@@ -827,522 +713,13 @@ fn a_segment_whose_state_overflows_declines() {
     );
 }
 
-/// `matmul` keeps dense semantics against a non-finite factor: a structural zero times an
-/// `inf` row is `NaN` in the dense product, so it is not skipped there. Mutation: drop the
-/// `row_finite` guard → the zero is skipped and the entry comes out finite.
-#[test]
-fn matmul_does_not_skip_a_zero_against_a_non_finite_row() {
-    let n = 2;
-    let x = [0.0, 1.0, 2.0, 3.0];
-    let y = [f64::INFINITY, 1.0, 1.0, 1.0];
-    let got = matmul(&x, &y, n);
-    let want = matmul_reference(&x, &y, n);
-    assert!(want[0].is_nan(), "premise: the dense product is NaN");
-    assert!(got[0].is_nan(), "the skip hid a NaN: {got:?}");
-}
-
-/// The kernel as it was before `Expm` (workspace + shared Padé steps), verbatim, so the
-/// rewrite is pinned bit for bit against it rather than to a tolerance.
-mod pre_expm {
-    #![allow(clippy::all)]
-    use super::super::{MAX_SQUARINGS, PADE13, SELF_CHECK_RTOL, THETA13};
-    use crate::sens::linsolve::{lu_factor_in_place_g, lu_solve_in_place_g};
-    use crate::sens::num::{NonRecRead, PkNum};
-
-    /// Row-major `n×n` product `x·y`.
-    ///
-    /// A factor that is a **structural** zero — value 0 and no derivative at all, no jet and no
-    /// tape node (`structural_zero`) — is skipped: its products add exactly 0 to every
-    /// component, so the result is bit-identical (up to the sign of a zero). A PK generator is
-    /// mostly such zeros (a transit chain is bidiagonal, its powers stay near-triangular), and in
-    /// a dual type every skipped product is a full jet multiply. A zero that is only *numerically*
-    /// zero — `θ − θ₀` at `θ = θ₀`, a taped or jet-carrying value — is not constant and is kept.
-    fn matmul_old<T: PkNum>(x: &[T], y: &[T], n: usize) -> Vec<T> {
-        use crate::sens::linsolve::{all_finite, structural_zero};
-        // A skipped `x[i][k]` multiplies row `k` of `y`, which must be finite for the skipped
-        // products to be exactly `±0` (`all_finite`).
-        let row_finite: Vec<bool> =
-            (0..n).map(|k| y[k * n..(k + 1) * n].iter().all(|&v| all_finite(v))).collect();
-        let mut out = vec![T::from_f64(0.0); n * n];
-        for i in 0..n {
-            for k in 0..n {
-                let xik = x[i * n + k];
-                if row_finite[k] && structural_zero(xik) {
-                    continue;
-                }
-                for j in 0..n {
-                    out[i * n + j] = out[i * n + j] + xik * y[k * n + j];
-                }
-            }
-        }
-        out
-    }
-
-    /// `Σ_k c_k·M_k`, each `M_k` an `n×n` row-major matrix, plus `c_I·I` when `c_i` is nonzero.
-    fn lincomb<T: PkNum>(terms: &[(f64, &[T])], c_i: f64, n: usize) -> Vec<T> {
-        let mut out = vec![T::from_f64(0.0); n * n];
-        for &(c, m) in terms {
-            let c = T::from_f64(c);
-            for (o, &v) in out.iter_mut().zip(m) {
-                *o = *o + c * v;
-            }
-        }
-        if c_i != 0.0 {
-            for i in 0..n {
-                out[i * n + i] = out[i * n + i] + T::from_f64(c_i);
-            }
-        }
-        out
-    }
-
-    /// Matrix exponential `exp(A)` of the row-major `n×n` matrix `a`, by scaling and squaring with
-    /// the degree-13 diagonal Padé approximant (Higham 2005).
-    ///
-    /// Returns `None` when the value part is non-finite, the norm needs more than
-    /// [`MAX_SQUARINGS`] halvings, or the Padé denominator `V − U` is singular (it is not, for any
-    /// finite input in range — the guard is for a diverged parameter set).
-    ///
-    /// The scaling exponent `s` is chosen from `‖A.val()‖₁`, so at `T = Dual2` the jets ride a
-    /// computation fixed by the value part and the result is the exact derivative of the
-    /// approximant the `f64` run returns. That approximant's Fréchet derivative is itself an
-    /// accurate approximation of `exp`'s (Al-Mohy & Higham 2009), which the FD parity tests pin.
-    pub(super) fn expm_old<T: PkNum>(a: &[T], n: usize) -> Option<Vec<T>> {
-        debug_assert_eq!(a.len(), n * n, "expm_old: matrix must be n×n row-major");
-        if n == 0 {
-            return Some(Vec::new());
-        }
-        if a.iter().any(|x| !x.plain().is_finite()) {
-            return None;
-        }
-        // ‖A‖₁ — max absolute column sum of the value part.
-        let norm1 = (0..n)
-            .map(|j| (0..n).map(|i| a[i * n + j].plain().abs()).sum::<f64>())
-            .fold(0.0_f64, f64::max);
-        let s = if norm1 > THETA13 {
-            let s = (norm1 / THETA13).log2().ceil();
-            if !(s <= MAX_SQUARINGS as f64) {
-                return None;
-            }
-            s as u32
-        } else {
-            0
-        };
-        let scale = T::from_f64(0.5_f64.powi(s as i32));
-        let a1: Vec<T> = a.iter().map(|&x| x * scale).collect();
-
-        let b = &PADE13;
-        let a2 = matmul_old(&a1, &a1, n);
-        let a4 = matmul_old(&a2, &a2, n);
-        let a6 = matmul_old(&a4, &a2, n);
-
-        // U = A·[A6·(b13·A6 + b11·A4 + b9·A2) + b7·A6 + b5·A4 + b3·A2 + b1·I]
-        let u_inner = lincomb(&[(b[13], &a6), (b[11], &a4), (b[9], &a2)], 0.0, n);
-        let u_inner = matmul_old(&a6, &u_inner, n);
-        let u_poly = lincomb(&[(1.0, &u_inner), (b[7], &a6), (b[5], &a4), (b[3], &a2)], b[1], n);
-        let u = matmul_old(&a1, &u_poly, n);
-        // V = A6·(b12·A6 + b10·A4 + b8·A2) + b6·A6 + b4·A4 + b2·A2 + b0·I
-        let v_inner = lincomb(&[(b[12], &a6), (b[10], &a4), (b[8], &a2)], 0.0, n);
-        let v_inner = matmul_old(&a6, &v_inner, n);
-        let v = lincomb(&[(1.0, &v_inner), (b[6], &a6), (b[4], &a4), (b[2], &a2)], b[0], n);
-
-        // Solve (V − U)·R = (V + U), one column at a time against one factorization.
-        let mut q: Vec<T> = v.iter().zip(&u).map(|(&vi, &ui)| vi - ui).collect();
-        let p: Vec<T> = v.iter().zip(&u).map(|(&vi, &ui)| vi + ui).collect();
-        let mut piv = vec![T::from_f64(0.0); n];
-        if !lu_factor_in_place_g(&mut q, &mut piv, n) {
-            return None;
-        }
-        let mut r = vec![T::from_f64(0.0); n * n];
-        let mut col = vec![T::from_f64(0.0); n];
-        for j in 0..n {
-            for i in 0..n {
-                col[i] = p[i * n + j];
-            }
-            lu_solve_in_place_g(&q, &piv, n, &mut col);
-            for i in 0..n {
-                r[i * n + j] = col[i];
-            }
-        }
-        for _ in 0..s {
-            r = matmul_old(&r, &r, n);
-        }
-        if r.iter().any(|x| !x.plain().is_finite() || !x.jets_finite()) {
-            return None;
-        }
-        Some(r)
-    }
-
-    pub(super) fn linear_segment_old<T: PkNum>(
-        rhs: &dyn Fn(&[T], &[T], T, &mut [T]), u0: &[T], t_span: (f64, f64), params: &[T],
-        saveat: &[f64], interp_at: &[f64],
-    ) -> Option<(Vec<crate::ode::solver::SolPointG<T>>, Vec<crate::ode::solver::SolPointG<T>>)>
-    {
-        let n = u0.len();
-        let (t0, t1) = t_span;
-        let h = t1 - t0;
-        if !(h > 0.0) || !h.is_finite() {
-            return None;
-        }
-        let zero = T::from_f64(0.0);
-        let t_mid = t0 + 0.5 * h;
-
-        // ── Extract A (row-major n×n) and b at the midpoint: b = f(0), column j = (f(s·e_j) − b)/s.
-        //
-        // The difference cancels b, so it carries rounding of order ε·|b_i| — in the value and,
-        // separately, in every derivative component — i.e. ε·|b_i|/(s·|A_ij|) relative to the
-        // entry. A unit probe loses every digit wherever the forcing dwarfs the coefficient: an
-        // infusion of 1e9 into k = 1e-3 reads A to ~1e-7, `du/dt = 1e20 − u` reads A = 0, and a
-        // forcing whose *sensitivity* is large (`C·p` with C = 1e20) zeroes ∂A/∂p while the value
-        // is fine. So the probe is set from the model's own magnitudes — the forcing, the entry
-        // state, and the derivative components of both — times 2^20, rounded up to a power of
-        // two so the multiply and divide are exact: `s·A_ij` then dominates `b_i` in every
-        // component wherever `|A_ij|` is not itself tiny, and `fl(s·A + b) − b` is `s·A·(1 + δ)`.
-        // Tying it to those magnitudes, rather than to one huge constant, keeps the RHS evaluated
-        // within 2^20 of values it already produces, so a benign intermediate cannot overflow.
-        // Whatever cancellation remains is not trusted: the self-check below compares the
-        // derivative components too, and a column read wrongly in any of them declines the
-        // segment rather than returning a wrong gradient.
-        let mut probe = vec![zero; n];
-        let mut b = vec![zero; n];
-        rhs(&probe, params, T::from_f64(t_mid), &mut b);
-        let magnitude =
-            b.iter().chain(u0).fold(1.0_f64, |m, x| m.max(x.plain().abs()).max(x.jet_max_abs()));
-        if !magnitude.is_finite() {
-            return None;
-        }
-        let scale = 2f64.powi(magnitude.log2().ceil() as i32 + 20);
-        if !scale.is_finite() {
-            return None;
-        }
-        let mut a = vec![zero; n * n];
-        let mut col = vec![zero; n];
-        let inv_scale = T::from_f64(1.0 / scale);
-        for j in 0..n {
-            probe[j] = T::from_f64(scale);
-            rhs(&probe, params, T::from_f64(t_mid), &mut col);
-            probe[j] = zero;
-            for i in 0..n {
-                a[i * n + j] = (col[i] - b[i]) * inv_scale;
-            }
-        }
-        if a.iter().chain(&b).any(|x| !x.plain().is_finite()) {
-            return None;
-        }
-
-        // `f(x, t) == A·x + b` to rounding — the affine claim at one state and time.
-        // In the value and in the derivative components alike: a column whose jets were lost to
-        // cancellation reproduces the RHS's value exactly and its gradient not at all.
-        let reproduces = |x: &[T], t: f64, direct: &mut [T]| -> bool {
-            rhs(x, params, T::from_f64(t), direct);
-            (0..n).all(|i| {
-                let mut assembled = b[i];
-                let mut scale = b[i].plain().abs();
-                let mut jet_scale = b[i].jet_max_abs();
-                for j in 0..n {
-                    let (aij, xj) = (a[i * n + j], x[j]);
-                    // A structural zero against a finite state adds exactly 0 to the sum and to
-                    // both scales (the same skip, and the same guard, as the propagation).
-                    if crate::sens::linsolve::structural_zero(aij)
-                        && crate::sens::linsolve::all_finite(xj)
-                    {
-                        continue;
-                    }
-                    assembled = assembled + aij * xj;
-                    scale += (aij.plain() * xj.plain()).abs();
-                    jet_scale += aij.jet_max_abs() * xj.plain().abs()
-                        + aij.plain().abs() * xj.jet_max_abs()
-                        + aij.jet_max_abs() * xj.jet_max_abs();
-                }
-                let diff = direct[i] - assembled;
-                direct[i].plain().is_finite()
-                    && diff.plain().abs() <= SELF_CHECK_RTOL * scale + 1e-300
-                    && diff.jet_max_abs() <= SELF_CHECK_RTOL * jet_scale + 1e-300
-            })
-        };
-
-        // ── Self-check at the entry state, a quarter and three quarters through the span: catches
-        // forcing that switches inside the span. Every propagated state is checked too, below.
-        let mut direct = vec![zero; n];
-        for t_check in [t0 + 0.25 * h, t0 + 0.75 * h] {
-            if !reproduces(u0, t_check, &mut direct) {
-                return None;
-            }
-        }
-
-        // ── Augmented generator M = [[A, b/c], [0, 0]], (n+1)×(n+1); the propagated forcing
-        // column is multiplied back by `c` below. Without `c` a forcing far above the rates sets
-        // ‖M‖, and with it the squaring count: `du/dt = 1e20 − u` over unit time needs ~64
-        // squarings and was declined. Scaling the column to the rates' magnitude leaves the
-        // squaring count to `A`, where it belongs; `c` is a plain constant, so the jets are exact.
-        let a_max = a.iter().fold(0.0_f64, |acc, x| acc.max(x.plain().abs()));
-        // Jets included: a forcing whose value is 0 but whose derivative is 1e292 leaves the
-        // generator's value at zero (no squarings) while the Padé numerator multiplies that jet by
-        // ~3e16 and overflows it.
-        let b_max = b.iter().fold(0.0_f64, |acc, x| acc.max(x.plain().abs()).max(x.jet_max_abs()));
-        let c = (b_max / a_max.max(1.0)).max(1.0);
-        let inv_c = T::from_f64(1.0 / c);
-        let m = n + 1;
-        let mut gen = vec![zero; m * m];
-        for i in 0..n {
-            for j in 0..n {
-                gen[i * m + j] = a[i * n + j];
-            }
-            gen[i * m + n] = b[i] * inv_c;
-        }
-        let c = T::from_f64(c);
-
-        // Every requested time, clamped into the span, visited once in ascending order.
-        let clamp = |t: f64| t.clamp(t0, t1);
-        let mut times: Vec<f64> = saveat.iter().chain(interp_at).map(|&t| clamp(t)).collect();
-        times.sort_by(|x, y| x.total_cmp(y));
-        times.dedup();
-
-        // Propagators keyed by the exact gap, so an evenly spaced grid pays one exponential.
-        let mut cache: Vec<(u64, Vec<T>)> = Vec::new();
-        let mut states: Vec<(f64, Vec<T>)> = Vec::with_capacity(times.len());
-        let mut x = u0.to_vec();
-        let mut t_prev = t0;
-        for &t in &times {
-            let dt = t - t_prev;
-            if dt > 0.0 {
-                let key = dt.to_bits();
-                let idx = match cache.iter().position(|(k, _)| *k == key) {
-                    Some(i) => i,
-                    None => {
-                        let scaled: Vec<T> = gen.iter().map(|&g| g * T::from_f64(dt)).collect();
-                        cache.push((key, expm_old(&scaled, m)?));
-                        cache.len() - 1
-                    }
-                };
-                let e = &cache[idx].1;
-                let mut next = vec![zero; n];
-                // `x` is finite here: `u0` passed the magnitude check, and every propagated state
-                // passed `reproduces`, which declines a non-finite one
-                // (`a_segment_whose_state_overflows_declines`). So a skipped term is exactly `±0`.
-                for i in 0..n {
-                    let mut acc = e[i * m + n] * c;
-                    for j in 0..n {
-                        if crate::sens::linsolve::structural_zero(e[i * m + j]) {
-                            continue;
-                        }
-                        acc = acc + e[i * m + j] * x[j];
-                    }
-                    next[i] = acc;
-                }
-                x = next;
-                t_prev = t;
-                // The affine claim along the trajectory, at the extraction time (an endpoint could
-                // read the next segment's forcing). The probes and `u0` alone leave a nonlinear
-                // RHS undetected whenever it agrees with its secant there — `du/dt = u²` from
-                // `u0 = 1` is reproduced exactly at both — but not at the states it then reaches.
-                if !reproduces(&x, t_mid, &mut direct) {
-                    return None;
-                }
-            }
-            states.push((t, x.clone()));
-        }
-
-        let lookup = |t: f64| -> Vec<T> {
-            let tc = clamp(t);
-            if tc <= t0 {
-                return u0.to_vec();
-            }
-            // `times` is sorted and contains `tc` exactly.
-            let i = states
-                .binary_search_by(|(s, _)| s.total_cmp(&tc))
-                .expect("every requested time was propagated");
-            states[i].1.clone()
-        };
-        let at = |ts: &[f64]| -> Vec<crate::ode::solver::SolPointG<T>> {
-            ts.iter().map(|&t| crate::ode::solver::SolPointG { t, u: lookup(t) }).collect()
-        };
-        Some((at(saveat), at(interp_at)))
-    }
-}
-
-/// A random generator: a PK-like sparse rate matrix with a forcing column, values and
-/// tangents spread over magnitudes and signs (zeros and `−0.0` included).
-fn random_rhs_matrix(seed: &mut u64, n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut next = || {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        (*seed >> 11) as f64 / (1u64 << 53) as f64
-    };
-    let mut a = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..n {
-            let r = next();
-            a[i * n + j] = if i == j {
-                -(0.05 + 3.0 * next())
-            } else if r < 0.5 {
-                0.0
-            } else {
-                0.02 + 2.0 * next()
-            };
-        }
-    }
-    let b: Vec<f64> = (0..n).map(|_| if next() < 0.5 { 0.0 } else { 10.0 * next() }).collect();
-    (a, b)
-}
-
-#[test]
-fn the_expm_workspace_is_the_pre_expm_kernel_bit_for_bit() {
-    let _pade = PadeOnly::new();
-    use crate::sens::dual2::Dual2;
-    // Gaps at powers of two of each other (shared Padé steps), others that are not, a gap
-    // repeated, and the tiny and long ends of a dosing timeline.
-    let gaps = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 0.25, 3.0, 1.0, 48.0, 1e-3];
-    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
-    let mut reused = 0;
-    for case in 0..60 {
-        let n = 1 + case % 5;
-        let (a, b) = random_rhs_matrix(&mut seed, n);
-        // A dual whose tangents scale the rates, and the forcing in the last tangent.
-        let lift = |x: f64, k: usize| Dual2::<2> {
-            grad: [x * 0.5 + if k % 3 == 0 { -0.0 } else { 0.0 }, k as f64],
-            ..Dual2::constant(x)
-        };
-        let ad: Vec<_> = a.iter().enumerate().map(|(k, &x)| lift(x, k)).collect();
-        let bd: Vec<_> = b.iter().enumerate().map(|(k, &x)| lift(x, k + 1)).collect();
-        // `expm` on its own, every gap through one workspace.
-        let mut e64 = Expm::<f64>::new(n);
-        let mut ed = Expm::<Dual2<2>>::new(n);
-        let mut seen: Vec<u64> = Vec::new();
-        for &h in &gaps {
-            let ah: Vec<f64> = a.iter().map(|&x| x * h).collect();
-            let adh: Vec<_> = ad.iter().map(|&x| x * Dual2::constant(h)).collect();
-            let want = pre_expm::expm_old(&ah, n)
-                .map(|r| r.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
-            let entries = e64.cache.len();
-            let got = e64
-                .exp(&ah)
-                .map(|slot| e64.get(slot).iter().map(|x| x.to_bits()).collect::<Vec<_>>());
-            assert_eq!(want, got, "case {case}, f64, h = {h}");
-            // A shared step: no new approximant for a gap that is not an exact repeat of an
-            // earlier one (a repeat hits on the same key trivially and proves nothing).
-            if e64.cache.len() == entries && !seen.contains(&h.to_bits()) {
-                reused += 1;
-            }
-            seen.push(h.to_bits());
-            let want = pre_expm::expm_old(&adh, n).map(|r| component_bits(&r));
-            let got = ed.exp(&adh).map(|slot| component_bits(ed.get(slot)));
-            assert_eq!(want, got, "case {case}, Dual2, h = {h}");
-        }
-        // The whole segment: an affine RHS `A·u + b` read back off the closure.
-        let rhs = |u: &[Dual2<2>], _p: &[Dual2<2>], _t: Dual2<2>, du: &mut [Dual2<2>]| {
-            for i in 0..n {
-                let mut acc = bd[i];
-                for j in 0..n {
-                    acc = acc + ad[i * n + j] * u[j];
-                }
-                du[i] = acc;
-            }
-        };
-        let u0: Vec<_> = (0..n).map(|i| lift(100.0 * (i == 0) as u8 as f64, i)).collect();
-        let saveat = [0.5, 1.0, 2.0, 4.0, 8.0, 12.0, 24.0, 36.0, 48.0];
-        let want = pre_expm::linear_segment_old(&rhs, &u0, (0.0, 48.0), &[], &saveat, &[3.0]);
-        let got = linear_segment_g(&rhs, &u0, (0.0, 48.0), &[], &saveat, &[3.0]);
-        let bits = |o: &Option<(
-            Vec<crate::ode::solver::SolPointG<Dual2<2>>>,
-            Vec<crate::ode::solver::SolPointG<Dual2<2>>>,
-        )>| {
-            o.as_ref().map(|(h, s)| {
-                h.iter().chain(s).map(|p| (p.t.to_bits(), component_bits(&p.u))).collect::<Vec<_>>()
-            })
-        };
-        assert_eq!(bits(&want), bits(&got), "case {case}: segment");
-        assert!(want.is_some(), "case {case}: the fixture must not decline");
-    }
-    // The fixture has to reach the shared-Padé arm, or this pins only the workspace.
-    // Measured 344 over the 60 cases (exact repeats not counted); a break in power-of-two
-    // sharing that keeps exact-key hits leaves none of them.
-    assert!(reused > 300, "only {reused} Padé steps were shared");
-}
-
-#[test]
-fn only_types_without_a_tape_are_pooled_and_shared() {
-    use crate::sens::dual2::Dual2;
-    use crate::sens::jet::DualT;
-    // The predicate is a trait item, so a type beyond any hand-kept list is covered.
-    assert!(pade_shared::<f64>());
-    assert!(pade_shared::<Dual2<3>>());
-    assert!(pade_shared::<Dual2<2>>());
-    assert!(pade_shared::<Dual2<20>>());
-    assert!(!pade_shared::<DualT<2, f64>>());
-}
-
-#[test]
-fn a_segment_reuses_the_threads_pade_work_bit_for_bit() {
-    let _pade = PadeOnly::new();
-    let pooled = pooled_pade_entries::<f64>;
-    let (a, b) = (-0.8, 2.0);
-    let rhs = |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| {
-        du[0] = a * u[0] + b;
-        du[1] = 0.3 * u[0] - 0.1 * u[1];
-    };
-    let run = || linear_segment_g(&rhs, &[1.0, 0.0], (0.0, 24.0), &[], &[1.0, 2.0, 4.0, 8.0], &[]);
-    let bits = |o: Option<(
-        Vec<crate::ode::solver::SolPointG<f64>>,
-        Vec<crate::ode::solver::SolPointG<f64>>,
-    )>| {
-        o.map(|(h, _)| h.iter().flat_map(|p| p.u.iter().map(|x| x.to_bits())).collect::<Vec<_>>())
-    };
-    let first = bits(run());
-    let entries = pooled();
-    assert!(entries > 0, "the first segment pooled nothing");
-    // The second segment finds every approximant it needs: nothing new is computed.
-    let second = bits(run());
-    assert_eq!(first, second);
-    assert_eq!(pooled(), entries);
-    assert!(first.is_some());
-}
-
-#[test]
-fn a_full_pool_entry_count_is_forgotten_at_the_next_segment() {
-    let _pade = PadeOnly::new();
-    // Fill the thread's workspace past the bound with segments of distinct generators
-    // (none large enough to scale, so each is its own approximant)...
-    let run = |k: usize| {
-        let a = -1e-3 * (k + 1) as f64;
-        let rhs = move |u: &[f64], _p: &[f64], _t: f64, du: &mut [f64]| {
-            du[0] = a * u[0] + 1.0;
-        };
-        linear_segment_g(&rhs, &[1.0], (0.0, 1.0), &[], &[1.0], &[]).expect("linear");
-    };
-    // One approximant each; the bound is checked at a segment's start, so `POOL_MAX_ENTRIES
-    // + 1` segments end one past it.
-    for k in 0..=POOL_MAX_ENTRIES {
-        run(k);
-    }
-    assert!(pooled_pade_entries::<f64>() > POOL_MAX_ENTRIES);
-    // ...and the next segment forgets them all before computing its own.
-    run(POOL_MAX_ENTRIES + 5);
-    assert!(pooled_pade_entries::<f64>() <= 2, "{} kept", pooled_pade_entries::<f64>());
-}
-
-/// Padé only, for the tests of its own machinery (the approximant pool, the workspace): with
-/// the spectral path on, their diagonalisable segments would never reach it.
-struct PadeOnly;
-impl PadeOnly {
-    pub fn new() -> Self {
-        SPECTRAL_OFF.with(|c| c.set(true));
-        PadeOnly
-    }
-}
-impl Drop for PadeOnly {
-    fn drop(&mut self) {
-        SPECTRAL_OFF.with(|c| c.set(false));
-    }
-}
-
-/// Run `f` with the spectral path on or off, returning its result and how many segments the
-/// spectral path served.
 /// The coupling graph of a constant matrix: every nonzero entry ([`spectral`]'s `present`).
 fn nonzero(a: &[f64]) -> u64 {
     a.iter().enumerate().fold(0, |m, (i, &x)| if x != 0.0 { m | (1 << i) } else { m })
 }
 
+/// Run `f` with the spectral path on or off, returning its result and how many segments the
+/// spectral path served.
 fn with_spectral<R>(on: bool, f: impl FnOnce() -> R) -> (R, usize) {
     SPECTRAL_OFF.with(|c| c.set(!on));
     SPECTRAL_HITS.with(|c| c.set(0));
@@ -1702,7 +1079,7 @@ fn exprel_k_is_exprel_derivs_order_for_order() {
             let g = exprel_derivs(z, orders)[0];
             assert_eq!(g.to_bits(), all[0].to_bits(), "z = {z}, orders {orders}");
             if z.abs() > 2.0 {
-                assert_eq!(g.to_bits(), (z.exp_m1() / z).to_bits(), "z = {z}");
+                assert_eq!(g.to_bits(), (z.pexp_m1() / z).to_bits(), "z = {z}");
             }
         }
     }
@@ -1783,4 +1160,50 @@ fn eigenvalues_2x2_solve_the_characteristic_polynomial() {
         assert!((l0 * l1 - det).abs() <= 1e-13 * det.abs().max(1e-300), "det {a} {d}");
     }
     assert!(super::eigenvalues_2x2(0.0, 1.0, -1.0, 0.0).is_none());
+}
+
+/// A segment's spectral form is kept for the next segment with the same matrix. Alternating
+/// two matrices, and two seedings of one matrix's values, on one thread gives each run what a
+/// thread that has analysed nothing else gives, bit for bit.
+#[test]
+fn a_kept_spectral_form_follows_its_matrix_and_jets() {
+    type D = Dual2<2>;
+    // (values, the parameter seeded in dimension 0 and in dimension 1)
+    let runs: [([f64; 5], [usize; 2]); 4] = [
+        ([1.4, 0.12, 0.35, 0.18, 5.0], [0, 2]),
+        ([1.4, 0.31, 0.35, 0.18, 5.0], [0, 2]),
+        ([1.4, 0.31, 0.35, 0.18, 5.0], [1, 3]),
+        ([1.4, 0.12, 0.35, 0.18, 5.0], [0, 2]),
+    ];
+    let solve = |(base, seeds): ([f64; 5], [usize; 2])| -> Vec<u64> {
+        let p: Vec<D> = (0..5)
+            .map(|i| match seeds.iter().position(|&s| s == i) {
+                Some(d) => D::var(base[i], d),
+                None => D::from_f64(base[i]),
+            })
+            .collect();
+        let u0 = [D::from_f64(100.0), D::from_f64(3.0), D::from_f64(1.0)];
+        let (got, hits) = with_spectral(true, || {
+            linear_segment_g(&two_cpt_depot, &u0, (0.0, 6.0), &p, &[1.0, 6.0], &[]).unwrap().0
+        });
+        assert_eq!(hits, 1, "the fixture must take the spectral path");
+        got.iter()
+            .flat_map(|s| s.u.iter())
+            .flat_map(|v| {
+                let mut bits = vec![v.value.to_bits()];
+                bits.extend(v.grad.iter().map(|g| g.to_bits()));
+                bits.extend(v.hess.iter().flatten().map(|h| h.to_bits()));
+                bits
+            })
+            .collect()
+    };
+    let fresh: Vec<Vec<u64>> =
+        runs.iter().map(|&r| std::thread::spawn(move || solve(r)).join().unwrap()).collect();
+    for w in fresh.windows(2) {
+        assert_ne!(w[0], w[1], "neighbouring runs must differ, or a stale form would pass");
+    }
+    for (k, &r) in runs.iter().enumerate() {
+        assert_eq!(solve(r), fresh[k], "run {k} after a different matrix");
+        assert_eq!(solve(r), fresh[k], "run {k} on its own kept form");
+    }
 }

@@ -4,21 +4,15 @@
 //! fit stopped at OFV 2686.67 with ρ(η_CL, η_V) = 0.999 and no warning, while a lower optimum
 //! sat at 2685.91. The fixture (`tests/fixtures/lower_optimum_probe/`) is a synthetic stand-in
 //! of the same shape: a two-compartment model with a block Ω on CL, V and V2, sparse data, and
-//! the same initial values. Its default fit converges next to a singular Ω on every platform
-//! measured, so the probe always runs; where it lands does not agree across platforms
-//! (release / `ci-test`, one thread):
+//! the same initial values. Its fit converges next to a singular Ω, so the probe always runs.
 //!
-//! | Platform | Reported OFV | Refit OFV | Note |
-//! |---|---|---|---|
-//! | macOS arm64 | 349.3871 | 346.2391 | `W_LOWER_OPTIMUM_FOUND` (3.15 lower) |
-//! | Linux arm64 (`tools/linux-test.sh`) | 349.3777 | 349.2962 | `W_LOWER_OPTIMUM_NOT_FOUND` |
+//! Since #3702 the default search reaches the lower optimum itself (346.2381), so the fits here
+//! use `inner_optimizer = lbfgs`. On macOS arm64 and Linux arm64 that fit reports 349.4422 and
+//! its refit 349.2486, a `W_LOWER_OPTIMUM_NOT_FOUND`.
 //!
-//! Since #3702 the default search reaches 346.2381 on Linux x86-64, so the fits here use
-//! `inner_optimizer = lbfgs`, which stops at 349.4418 (`W_LOWER_OPTIMUM_NOT_FOUND`).
-//!
-//! In 800 seeded synthetic draws scanned on both platforms, no dataset made the probe warn on both platforms by much
-//! more than its 0.5 threshold, so the test checks whichever outcome the platform gives on its
-//! own terms. Full fits to convergence, so it is Tier 3.
+//! In 800 seeded synthetic draws scanned on both platforms before #1688, no dataset made the
+//! probe warn on both by much more than its 0.5 threshold, so the test checks whichever outcome
+//! it gets on its own terms. Full fits to convergence, so it is Tier 3.
 
 use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::types::{
@@ -48,11 +42,11 @@ fn fit_fixture(start: Option<&dyn Fn(&ModelParameters) -> ModelParameters>) -> F
 }
 
 /// The fit through `fit()` runs the probe and says so. Whether the probe's refit lands lower
-/// depends on the platform (see the module doc), so the two outcomes are checked each on its
+/// turns on small changes (see the module doc), so the two outcomes are checked each on its
 /// own terms: a `W_LOWER_OPTIMUM_FOUND` must carry an estimate that a fresh fit started from
 /// it reproduces at least 0.5 below the reported OFV, and a `W_LOWER_OPTIMUM_NOT_FOUND` must
 /// leave the status alone. Deleting the probe's call in `fit()` leaves neither, which fails
-/// the first assertion on every platform.
+/// the first assertion.
 #[test]
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn a_fit_next_to_a_singular_omega_runs_the_probe() {

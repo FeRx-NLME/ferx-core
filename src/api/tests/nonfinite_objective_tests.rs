@@ -959,7 +959,8 @@ fn every_published_convergence_verdict_is_gated_on_its_objective() {
         ("src/estimation/profile.rs", (1, 1)),
         ("src/estimation/saem.rs", (1, 1)),
         ("src/estimation/trust_region.rs", (1, 1)),
-        ("src/estimation/vi/run.rs", (1, 1)),
+        // The `ofv` it publishes, and the bound it minimised where that is `NaN` by design.
+        ("src/estimation/vi/run.rs", (1, 2)),
         // Two synthetic evaluation-only `OuterResult`s (the AGQ readout and
         // standalone `imp_eval_only`) plus the one `FitResult` fit() publishes.
         ("src/api/fit.rs", (3, 3)),
@@ -2019,7 +2020,7 @@ fn term(name: &str, nll: f64) -> crate::api::postfit::ContributionTerm {
 /// |---|---|---|---|---|
 /// | `T` | `2e20` | none | TTE `1e20` | "no Gaussian observation, failed term: …" |
 /// | `U` | `NaN` | 4, finite | TTE `3.25` | "every IPRED and PRED finite, every separately scored term usable" |
-/// | `V` | `2e18` | 4, finite | the IOV + FREM refusal | "failed term: IOV + FREM refusal = 1e18" |
+/// | `V` | `2e18` | 4, finite | a failed scored term | "failed term: refused term = 1e18" |
 /// | `W` | `2e20` | 4, finite | TTE `NaN`, categorical `1e20` | "failed terms: …, …" |
 /// | `X` | `12.34` | 4, finite | TTE `1e20` | not named |
 ///
@@ -2051,7 +2052,7 @@ fn the_sentence_names_the_term_that_failed() {
         match ids[i] {
             "T" | "X" => vec![term("time-to-event on CMT 2", 1e20)],
             "U" => vec![term("time-to-event on CMT 2", 3.25)],
-            "V" => vec![term("IOV + FREM refusal", 1e18)],
+            "V" => vec![term("refused term", 1e18)],
             "W" => vec![term("time-to-event on CMT 2", f64::NAN), term("categorical", 1e20)],
             other => panic!("{other}"),
         }
@@ -2076,7 +2077,7 @@ fn the_sentence_names_the_term_that_failed() {
          1e20); U (contribution NaN, every observation's likelihood term usable on its own; \
          every IPRED and PRED finite, every separately scored term usable); V (contribution \
          2e18, every observation's likelihood term usable on its own; every IPRED and PRED \
-         finite, failed term: IOV + FREM refusal = 1e18); W (contribution 2e20, every \
+         finite, failed term: refused term = 1e18); W (contribution 2e20, every \
          observation's likelihood term usable on its own; every IPRED and PRED finite, failed \
          terms: \
          time-to-event on CMT 2 = NaN, categorical = 1e20)."
@@ -2095,7 +2096,7 @@ fn the_sentence_names_the_term_that_failed() {
         vec![
             &serde_json::json!([{"term": "time-to-event on CMT 2", "nll": 1e20}]),
             &serde_json::json!([]),
-            &serde_json::json!([{"term": "IOV + FREM refusal", "nll": 1e18}]),
+            &serde_json::json!([{"term": "refused term", "nll": 1e18}]),
             &serde_json::json!([
                 {"term": "time-to-event on CMT 2", "nll": "NaN"},
                 {"term": "categorical", "nll": 1e20}
@@ -2707,6 +2708,7 @@ fn each_branch_records_the_parts_of_its_own_contribution() {
     let serial = |rho: f64| ResidualCov {
         pairs: &[],
         serial: Some(SerialCov { kind: ResidualSerialKind::Cs, rho }),
+        frem: None,
     };
     let ebe = |subject: &Subject| {
         let opts = FitOptions { method: EstimationMethod::FoceI, ..Default::default() };
@@ -3084,8 +3086,7 @@ fn warning_at(ofv: f64, method: EstimationMethod) -> (String, crate::types::Warn
 
 /// **L1 — the label comes from the subjects when they are the objective (#2265).**
 /// The gate draws "at the divergence sentinel" against "too large to be a fit" on the
-/// total at `1e20`, which misreads an unclamped subject past `1e20` and the IOV + FREM
-/// refusal at `1e18`. `fit()` has the subjects, so it rereads the label from them.
+/// total at `1e20`, which misreads an unclamped subject past `1e20`. `fit()` has the subjects, so it rereads the label from them.
 ///
 /// The input space is the subjects' evidence (a contribution at a rail, a term at one,
 /// a non-finite contribution, or none of these) × whether the reread applies (the
@@ -3095,7 +3096,7 @@ fn warning_at(ofv: f64, method: EstimationMethod) -> (String, crate::types::Warn
 /// | row | total reads | subjects read | applies | label |
 /// |---|---|---|---|---|
 /// | unclamped `1.44e20` | sentinel | too large | yes | too large |
-/// | refusal `2e18` | too large | sentinel | yes | sentinel |
+/// | clamped `2e20` | sentinel | sentinel | yes | sentinel |
 /// | hazard term at `1e20` in `2.5e20` | sentinel | sentinel | yes | sentinel |
 /// | `NaN` contribution, objective `2e20` | sentinel | sentinel | yes | sentinel |
 /// | `1.44e20` under a `2e20` objective | sentinel | — | no: another point | sentinel |
@@ -3112,7 +3113,7 @@ fn warning_at(ofv: f64, method: EstimationMethod) -> (String, crate::types::Warn
 /// gap at the summation-rounding scale rereads, and one at 0.5% does not.
 ///
 /// Mutation (run):
-/// * drop the rail check on the contribution → the refusal row reads "too large";
+/// * drop the rail check on the contribution → the clamped row reads "too large";
 /// * drop the term check → the hazard row reads "too large";
 /// * drop the non-finite clause → the `NaN` contribution row reads "too large";
 /// * drop the agreement check → the "another point" and "0.5% out" rows read "too large";
@@ -3147,7 +3148,7 @@ fn the_label_is_read_from_the_subjects_when_they_are_the_objective() {
     );
     let rows: [Row<'_>; 10] = [
         ("unclamped", 1.44e20, 1.44e20 + 12.34, foce, &no_terms, large, "subjects"),
-        ("refusal", 2e18, 2e18 + 12.34, foce, &no_terms, sentinel, "subjects"),
+        ("clamped", 2e20, 2e20 + 12.34, foce, &no_terms, sentinel, "subjects"),
         ("hazard term", 2.5e20, 2.5e20 + 12.34, foce, &hazard, sentinel, "subjects"),
         ("NaN contribution", f64::NAN, 2e20 + 12.34, foce, &no_terms, sentinel, "subjects"),
         ("another point", 1.44e20, 2e20, foce, &no_terms, sentinel, "total"),

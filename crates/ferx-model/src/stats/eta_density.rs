@@ -45,6 +45,7 @@
 //! so a recording guards it, and every special function is a recorded primitive (`JetFn`,
 //! `gamma_pq`) or a `HostFn` root refined by Newton steps over `T`.
 
+use crate::math::PortableMath;
 use crate::sens::jet::DualT;
 use crate::sens::num::{BranchCmp as B, JetFn, PkNum};
 use nalgebra::{DMatrix, DVector};
@@ -164,8 +165,8 @@ impl DomainMap {
     pub(crate) fn apply(self, z: f64) -> f64 {
         match self {
             DomainMap::Identity => z,
-            DomainMap::Exp => z.exp(),
-            DomainMap::InvLogit => 1.0 / (1.0 + (-z).exp()),
+            DomainMap::Exp => z.pexp(),
+            DomainMap::InvLogit => 1.0 / (1.0 + (-z).pexp()),
         }
     }
 
@@ -173,8 +174,8 @@ impl DomainMap {
     pub(crate) fn invert(self, eta: f64) -> f64 {
         match self {
             DomainMap::Identity => eta,
-            DomainMap::Exp => eta.ln(),
-            DomainMap::InvLogit => (eta / (1.0 - eta)).ln(),
+            DomainMap::Exp => eta.pln(),
+            DomainMap::InvLogit => (eta / (1.0 - eta)).pln(),
         }
     }
 }
@@ -322,10 +323,34 @@ impl DensityKind {
     /// IMP, SAEM (under its own objectives), Bayes and VI (unless `vi_final_ofv =
     /// laplace`) score it exactly.
     pub(crate) fn has_kink_or_edge(self) -> bool {
+        self.has_edge() || matches!(self, DensityKind::Laplace | DensityKind::SymTriangular)
+    }
+
+    /// Whether its support ends where its density is still positive.
+    pub(crate) fn has_edge(self) -> bool {
+        use DensityKind::*;
+        matches!(self, Uniform | Arcsine | LogUniform | Pareto | GeneralizedPareto)
+    }
+
+    /// Whether its density on ℝ is even.
+    fn symmetric(self) -> bool {
         use DensityKind::*;
         matches!(
             self,
-            Laplace | SymTriangular | Uniform | Arcsine | LogUniform | Pareto | GeneralizedPareto
+            StudentT
+                | Logistic
+                | Laplace
+                | Cauchy
+                | PGeneralizedGaussian
+                | Arcsine
+                | Uniform
+                | Biweight
+                | Triweight
+                | Epanechnikov
+                | Cosine
+                | Semicircle
+                | SymTriangular
+                | Normal
         )
     }
 
@@ -359,7 +384,8 @@ impl DensityKind {
             shape("RHO", 0.0, -0.95, 0.95, (-1.0, 1.0), true),
         ];
         const PGG: &[ShapeSpec] = &[shape("P", 2.0, 0.5, 20.0, (0.0, INF), true)];
-        const GEV: &[ShapeSpec] = &[shape("XI", 0.1, -0.45, 0.45, (-INF, 0.5), true)];
+        // From ξ = −1 down the density is positive or infinite at its upper edge.
+        const GEV: &[ShapeSpec] = &[shape("XI", 0.1, -0.45, 0.45, (-1.0, 0.5), true)];
         const ERLANG: &[ShapeSpec] = &[shape("K", 2.0, 1.0, 50.0, (0.0, INF), true)];
         const NCCHISQ: &[ShapeSpec] = &[shape("K", 2.0, 0.1, 100.0, (0.0, INF), true)];
         const LOGUNIF: &[ShapeSpec] = &[
@@ -473,7 +499,10 @@ pub(crate) use kinds::implied_shape_root;
 use kinds::ln1p_g;
 
 #[path = "eta_density_kinds.rs"]
-mod kinds;
+pub(crate) mod kinds;
+
+#[path = "eta_density_quantile.rs"]
+pub(crate) mod quantile;
 
 /// `d` with its θ-valued truncation bounds at the values `theta_of(name)` gives (a fit's
 /// estimates, or the parameters a prediction runs at), so the effect it maps to is the
@@ -531,12 +560,12 @@ pub fn latent_of_effect(d: &crate::types::EtaDistribution, x: f64) -> f64 {
     let Some(kind) = DensityKind::from_name(&d.kind) else {
         return f64::NAN;
     };
-    let pos = |v: f64| if v > 0.0 { v.ln() } else { f64::NAN };
+    let pos = |v: f64| if v > 0.0 { v.pln() } else { f64::NAN };
     match d.truncation {
         Some((Some(lo), Some(hi))) => {
             let u = (x - lo) / (hi - lo);
             if u > 0.0 && u < 1.0 {
-                (u / (1.0 - u)).ln()
+                (u / (1.0 - u)).pln()
             } else {
                 f64::NAN
             }
@@ -546,7 +575,7 @@ pub fn latent_of_effect(d: &crate::types::EtaDistribution, x: f64) -> f64 {
         _ => match kind.map() {
             DomainMap::Identity => x,
             DomainMap::Exp => pos(x),
-            DomainMap::InvLogit if x > 0.0 && x < 1.0 => (x / (1.0 - x)).ln(),
+            DomainMap::InvLogit if x > 0.0 && x < 1.0 => (x / (1.0 - x)).pln(),
             DomainMap::InvLogit => f64::NAN,
         },
     }
@@ -567,9 +596,9 @@ pub fn effect_of_latent(d: &crate::types::EtaDistribution, z: f64) -> f64 {
         return f64::NAN;
     };
     match d.truncation {
-        Some((Some(lo), Some(hi))) => lo + (hi - lo) / (1.0 + (-z).exp()),
-        Some((Some(lo), None)) => lo + z.exp(),
-        Some((None, Some(hi))) => hi - z.exp(),
+        Some((Some(lo), Some(hi))) => lo + (hi - lo) / (1.0 + (-z).pexp()),
+        Some((Some(lo), None)) => lo + z.pexp(),
+        Some((None, Some(hi))) => hi - z.pexp(),
         _ => kind.map().apply(z),
     }
 }
@@ -712,8 +741,7 @@ pub(crate) fn effect_quantiles_at(
                 crate::parser::eta_shape::shape_f64(
                     kind,
                     crate::parser::eta_shape::ShapeOut::Value,
-                    omega.sqrt() * crate::stats::special::normal_inv_cdf(p),
-                    s,
+                    &[omega.sqrt() * crate::stats::special::normal_inv_cdf(p), s],
                 )
             })
             .collect();
@@ -724,8 +752,8 @@ pub(crate) fn effect_quantiles_at(
     let map = kind.map();
     let at = |z: f64| match map {
         DomainMap::Identity => z,
-        DomainMap::Exp => z.exp(),
-        DomainMap::InvLogit => 1.0 / (1.0 + (-z).exp()),
+        DomainMap::Exp => z.pexp(),
+        DomainMap::InvLogit => 1.0 / (1.0 + (-z).pexp()),
     };
     // The latent bracket: the whole of ℝ mapped onto (0, ∞) / (0, 1) at ±700; on ℝ a
     // scale-relative ±40·√ω, widened until it holds every target (a heavy tail).
@@ -834,7 +862,7 @@ fn group_correction_g<T: PkNum>(
     d: &EtaDensity, eta: &[T], oi: &impl Fn(usize, usize) -> T, theta: &impl Fn(usize) -> T,
 ) -> T {
     let c = |v: f64| T::from_f64(v);
-    let ln_2pi = c(std::f64::consts::TAU.ln());
+    let ln_2pi = c(std::f64::consts::TAU.pln());
     let mut q = c(0.0);
     for &a in &d.etas {
         for &b in &d.etas {
@@ -1462,7 +1490,7 @@ pub fn correction_jets(
 fn sample_truncated(
     d: &EtaDensity, t: Truncation, w: f64, shapes: &[f64], rng: &mut impl rand::Rng,
 ) -> f64 {
-    use rand_distr::{Distribution, Uniform};
+    use crate::dist::{Distribution, Uniform};
     let ks = &shapes[..d.kind.shapes().len()];
     let val = |b: Bound| match b {
         Bound::Open => None,
@@ -1495,10 +1523,10 @@ fn sample_truncated(
     match (lo, hi) {
         (Some(lo), Some(hi)) => {
             let p = ((x - lo) / (hi - lo)).clamp(1e-300, 1.0 - 1e-16);
-            (p / (1.0 - p)).ln()
+            (p / (1.0 - p)).pln()
         }
-        (Some(lo), None) => (x - lo).max(1e-300).ln(),
-        (None, Some(hi)) => (hi - x).max(1e-300).ln(),
+        (Some(lo), None) => (x - lo).max(1e-300).pln(),
+        (None, Some(hi)) => (hi - x).max(1e-300).pln(),
         (None, None) => x,
     }
 }
@@ -1506,10 +1534,14 @@ fn sample_truncated(
 /// `F⁻¹(u)` of a univariate kind at the random effect's scale, by bisection on its CDF in
 /// a bracket that widens until it holds `u`.
 fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
-    let cdf = |x: f64| kinds::eta_cdf::<f64>(kind, x, w, s).unwrap_or(f64::NAN);
+    // On `(0, ∞)` the search is on `ln x`: a lower-tail quantile of a wide gamma is far below
+    // any fixed bracket.
+    let log = kind.map() == DomainMap::Exp;
+    let at = |x: f64| if log { x.pexp() } else { x };
+    let cdf = |x: f64| kinds::eta_cdf::<f64>(kind, at(x), w, s).unwrap_or(f64::NAN);
     let (mut a, mut b) = match kind.map() {
         DomainMap::Identity => (-w.sqrt(), w.sqrt()),
-        DomainMap::Exp => (1e-12, 1.0),
+        DomainMap::Exp => (f64::MIN_POSITIVE.pln(), 0.0),
         DomainMap::InvLogit => (1e-15, 1.0 - 1e-15),
     };
     if kind.map() == DomainMap::Identity {
@@ -1517,7 +1549,11 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
             a -= 2.0 * (b - a);
         }
     }
-    if kind.map() != DomainMap::InvLogit {
+    if log {
+        while b < 700.0 && cdf(b) < u {
+            b += 10.0;
+        }
+    } else if kind.map() == DomainMap::Identity {
         while cdf(b) < u {
             b += 2.0 * (b - a);
         }
@@ -1530,15 +1566,15 @@ fn margin_quantile(kind: DensityKind, u: f64, w: f64, s: &[f64]) -> f64 {
             b = m;
         }
     }
-    0.5 * (a + b)
+    at(0.5 * (a + b))
 }
 
 /// Draw the BSV latents shared by simulation and the NPDE reference.
 pub fn draw_eta_latents(
     model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
-    factor: &DMatrix<f64>, normal: rand_distr::Normal<f64>, rng: &mut impl rand::Rng,
+    factor: &DMatrix<f64>, normal: crate::dist::StandardNormal, rng: &mut impl rand::Rng,
 ) -> Vec<f64> {
-    use rand_distr::Distribution;
+    use crate::dist::Distribution;
     let z = DVector::from_fn(model.n_eta, |_, _| normal.sample(rng));
     let mut eta: Vec<f64> = (factor * z).iter().copied().collect();
     redraw_latents(&model.eta_densities, &params.omega.matrix, &params.theta, &mut eta, rng);
@@ -1555,7 +1591,7 @@ pub fn redraw_latents(
     densities: &[EtaDensity], omega: &DMatrix<f64>, theta: &[f64], eta: &mut [f64],
     rng: &mut impl rand::Rng,
 ) {
-    use rand_distr::{ChiSquared, Distribution};
+    use crate::dist::{ChiSquared, Distribution};
     for d in densities {
         let a = d.etas[0];
         let shapes: Vec<f64> = d.shape_thetas.iter().map(|&k| theta[k]).collect();
@@ -1568,12 +1604,12 @@ pub fn redraw_latents(
         if d.kind == DensityKind::LogNormalMean && d.etas.len() > 1 {
             // MvLogNormal: ln η ~ N(−diag(S)/2, S), S = ln(1 + Ω): redraw from S's factor.
             let n = d.etas.len();
-            let sm = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])].ln_1p());
+            let sm = DMatrix::from_fn(n, n, |i, j| omega[(d.etas[i], d.etas[j])].pln_1p());
             let Some(l) = sm.clone().cholesky().map(|c| c.l()) else {
                 continue;
             };
             let zs = DVector::from_fn(n, |_, _| {
-                rand_distr::Distribution::sample(&rand_distr::StandardNormal, rng)
+                crate::dist::Distribution::sample(&crate::dist::StandardNormal, rng)
             });
             let x = l * zs;
             for i in 0..n {
@@ -1644,6 +1680,21 @@ pub fn redraw_latents(
 pub fn kink_kind(
     model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
 ) -> Option<(DensityKind, String)> {
+    kind_where(model, params, DensityKind::has_kink_or_edge)
+}
+
+/// The first kind of [`kink_kind`] whose support does not end where it is positive: a kink that
+/// stays in the objective on the normal score, where the curvature sits in it.
+pub fn inner_kink_kind(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+) -> Option<(DensityKind, String)> {
+    kind_where(model, params, |k| k.has_kink_or_edge() && !k.has_edge())
+}
+
+fn kind_where(
+    model: &crate::types::CompiledModel, params: &crate::types::ModelParameters,
+    kinked: impl Fn(DensityKind) -> bool,
+) -> Option<(DensityKind, String)> {
     let bsv = model.eta_densities.iter().map(|d| (d, &model.eta_names));
     let iov = model.kappa_densities.iter().map(|d| (d, &model.kappa_names));
     for (d, names) in bsv.chain(iov) {
@@ -1656,7 +1707,7 @@ pub fn kink_kind(
                     || (!params.theta_fixed.get(p).copied().unwrap_or(false)
                         && params.theta_lower.get(p).is_some_and(|&lo| lo < 2.0))
             };
-            if k.has_kink_or_edge() || pgg_can_be_singular {
+            if kinked(k) || pgg_can_be_singular {
                 return Some((k, names.get(e).cloned().unwrap_or_default()));
             }
             if d.kind == DensityKind::Copula {
@@ -1665,6 +1716,47 @@ pub fn kink_kind(
         }
     }
     None
+}
+
+/// The first kind whose support ends where its density is positive (`DensityKind::has_edge`), BSV
+/// and κ, copula margins included, with the name of the random effect that follows it.
+pub fn edge_kind(model: &crate::types::CompiledModel) -> Option<(DensityKind, String)> {
+    let bsv = model.eta_densities.iter().map(|d| (d, &model.eta_names));
+    let iov = model.kappa_densities.iter().map(|d| (d, &model.kappa_names));
+    bsv.chain(iov).find_map(|(d, names)| {
+        let kinds = if d.margins.is_empty() { vec![d.kind] } else { d.margins.clone() };
+        let i = kinds.iter().position(|k| k.has_edge())?;
+        Some((kinds[i], names[d.etas[i]].clone()))
+    })
+}
+
+/// Whether an ETA or κ follows a kind whose latent scale has an end. A truncation is drawn
+/// through its own bounded map, so it does not count.
+pub fn bounded_latent(model: &crate::types::CompiledModel) -> bool {
+    use DensityKind::*;
+    model.eta_densities.iter().chain(&model.kappa_densities).filter(|d| d.trunc.is_none()).any(
+        |d| {
+            let kinds: &[DensityKind] =
+                if d.margins.is_empty() { std::slice::from_ref(&d.kind) } else { &d.margins };
+            kinds.iter().any(|k| {
+                matches!(
+                    k,
+                    Uniform
+                        | Arcsine
+                        | Biweight
+                        | Triweight
+                        | Epanechnikov
+                        | Cosine
+                        | Semicircle
+                        | SymTriangular
+                        | LogUniform
+                        | Pareto
+                        | GeneralizedPareto
+                        | GeneralizedExtremeValue
+                )
+            })
+        },
+    )
 }
 
 /// Which summary of its individual parameter each typical-value θ is (#2669), from the
@@ -1760,11 +1852,35 @@ pub fn fit_refusal(
     }
     // A kink or an edge under a method whose reported objective reads the prior's curvature
     // at the EBE: the FOCE family, Laplace, VI's Laplace objective, and SAEM under
-    // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself.
+    // `saem_ofv = focei`. IMP, SAEM's other objectives and Bayes score the prior itself, and
+    // all but FOCE, GN and SAEM's random walk run on the twin in normal scores.
     use crate::types::EstimationMethod as M;
+    // VI's Gaussian guide draws outside a bounded support; it runs on the twin.
+    if options.method_chain().contains(&M::Vi)
+        && bounded_latent(model)
+        && !matches!(model.normal_scores, Some(Ok(_)))
+    {
+        return Some(
+            "`method = vi` reads a bounded `density` random effect as a function of a standard \
+             normal score, which this model does not admit. Fit it with `method = saem`"
+                .to_string(),
+        );
+    }
     if let Some((k, eta)) = kink_kind(model, params) {
+        let no_twin = match &model.normal_scores {
+            Some(Ok(_)) => None,
+            Some(Err(why)) => Some(why.clone()),
+            None => Some("its shape may leave the range the model file declares".to_string()),
+        };
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
+                M::FoceI | M::Laplace | M::Vi if no_twin.is_none() => return None,
+                M::Saem
+                    if no_twin.is_none()
+                        && options.saem_kernel == crate::types::SaemKernel::Hmc =>
+                {
+                    return None
+                }
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its
                 // Hessian only places the nodes); Laplace at one node is the curvature.
                 M::Laplace if options.agq_eval_only && options.n_agq > 1 => return None,
@@ -1785,10 +1901,21 @@ pub fn fit_refusal(
             return Some(format!(
                 "`{eta}` follows `density {}`, which has a kink or an edge where its density \
                  is positive, so {m} would read a prior curvature that does not exist there \
-                 and report an objective that may be wrong. Fit it with `method = imp` (its \
-                 OFV is then the importance-sampling −2 log L), `saem` (with `saem_ofv = saem`, \
-                 `imp` or `agq`) or `bayes`",
-                k.name()
+                 and report an objective that may be wrong. {}",
+                k.name(),
+                match no_twin {
+                    None =>
+                        "Fit it with `method = focei` or `laplace`, which read the effect as a \
+                             function of a standard normal score, or with `imp`, `saem` (with \
+                             `saem_ofv = saem`, `imp` or `agq`) or `bayes`"
+                            .to_string(),
+                    Some(why) => format!(
+                        "FOCEI and Laplace would read the effect as a function of a standard \
+                         normal score, which this model does not admit: {why}. Fit it with \
+                         `method = imp` (its OFV is then the importance-sampling −2 log L), \
+                         `saem` (with `saem_ofv = saem`, `imp` or `agq`) or `bayes`"
+                    ),
+                }
             ));
         }
     }

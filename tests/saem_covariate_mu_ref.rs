@@ -247,6 +247,9 @@ fn saem_recovers_the_allometric_exponent() {
 /// (ω²). Each bound keeps ≥ 4× headroom on that, and the TH_WT bound (0.01)
 /// also excludes the numerical channel's 0.040, so a fixture that silently
 /// fell back to it fails here as well as on the group-count assertion.
+///
+/// The median of 9 seeds since #3822: TVV has sd 0.055 over 200 seeds, so one seed in 20 misses
+/// its bound; the worst median of 9 consecutive ones is 0.068 off.
 #[test]
 #[cfg_attr(
     not(feature = "slow-tests"),
@@ -255,17 +258,23 @@ fn saem_recovers_the_allometric_exponent() {
 fn saem_recovers_the_allometric_exponent_through_an_if_else_local() {
     let (model, pop) = load("covmuref_power_ifelse_saem_fit.ferx", "covmuref_power.csv");
     assert_eq!(model.covariate_mu_refs.len(), 1, "{:?}", model.covariate_mu_refs);
-    let result = fit(&model, &pop, &model.default_params, &saem_opts()).expect("SAEM must run");
-    let th_wt = theta(&result, "TH_WT");
+    let results: Vec<FitResult> = SAEM_SEEDS
+        .map(|seed| {
+            let options = FitOptions { saem_seed: Some(seed), ..saem_opts() };
+            fit(&model, &pop, &model.default_params, &options).expect("SAEM must run")
+        })
+        .collect();
+    let omega = |eta: &str| median(results.iter().map(|r| omega(r, eta)).collect());
+    let th_wt = median_theta(&results, "TH_WT");
     assert_finite_close("TH_WT", th_wt, NM_POW_TH_WT, 0.01);
     assert!(
         (th_wt - BEFORE_TH_WT).abs() > 0.3,
         "TH_WT = {th_wt:.4} must be clear of the pre-#619 stall at {BEFORE_TH_WT}"
     );
-    assert_finite_close("TVCL", theta(&result, "TVCL"), NM_POW_TVCL, 0.05);
-    assert_finite_close("TVV", theta(&result, "TVV"), NM_POW_TVV, 0.1);
-    assert_finite_close("omega^2(ETA_CL)", omega(&result, "ETA_CL"), NM_POW_OMEGA_CL, 0.002);
-    assert_finite_close("omega^2(ETA_V)", omega(&result, "ETA_V"), NM_POW_OMEGA_V, 0.002);
+    assert_finite_close("TVCL", median_theta(&results, "TVCL"), NM_POW_TVCL, 0.05);
+    assert_finite_close("TVV", median_theta(&results, "TVV"), NM_POW_TVV, 0.1);
+    assert_finite_close("omega^2(ETA_CL)", omega("ETA_CL"), NM_POW_OMEGA_CL, 0.002);
+    assert_finite_close("omega^2(ETA_V)", omega("ETA_V"), NM_POW_OMEGA_V, 0.002);
 }
 
 /// Tier-3, #1415: the same allometric exponent with **no** mu-reference group —
@@ -871,7 +880,12 @@ const SAEM_SEEDS: std::ops::RangeInclusive<u64> = 1..=9;
 /// passed by luck of the draw. Over every 25-seed window of 1..=40 the median's worst error
 /// is `THETA_WT_V1` 0.0226 (bound 0.05) and typical V1 0.529 (bound 1.2), and it stays at
 /// least 0.167 / 1.93 clear of the pre-#1630 values (margins 0.15 / 1.5). 0.55 s a fit.
-const ANCHOR_B_SEEDS: std::ops::RangeInclusive<u64> = 1..=25;
+///
+/// 61 since the σ-only M-step runs Newton (#3822): over seeds 1..=200 the distribution is the same
+/// (median `THETA_WT_V1` 0.5922 before and after, mean paired difference 0.0006 with a 95 %
+/// interval of ±0.012), but 8 of its 176 windows of 25 miss the 0.05 bound, 1..=25 among them.
+/// Of 61 none does: worst 0.027 and 0.70.
+const ANCHOR_B_SEEDS: std::ops::RangeInclusive<u64> = 1..=61;
 
 fn median(mut v: Vec<f64>) -> f64 {
     assert!(v.iter().all(|x| x.is_finite()), "non-finite fit values {v:?}");

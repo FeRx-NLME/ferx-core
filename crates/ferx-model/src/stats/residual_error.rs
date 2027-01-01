@@ -1,6 +1,9 @@
 use crate::cold_sort::ColdSort;
+use crate::math::PortableMath;
 use crate::stats::likelihood::SUBJECT_SENTINEL_NLL;
-use crate::types::{ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult};
+use crate::types::{
+    by_cmt, ErrorModel, ErrorSpec, ResidualCorrelation, SigmaType, Subject, SubjectResult,
+};
 use nalgebra::DMatrix;
 
 /// The value a residual variance is replaced by when it cannot be scored
@@ -24,6 +27,38 @@ pub const MIN_VARIANCE: f64 = 1e-12;
 #[inline]
 pub fn variance_is_guarded(raw: f64) -> bool {
     !(raw >= f64::MIN_POSITIVE)
+}
+
+/// `Σ ε²/v + ln v` over Gaussian rows. The logarithms are one of a product, taken anew only where
+/// the next factor would leave the normal numbers.
+#[derive(Clone, Copy, Debug)]
+pub struct GaussianRows {
+    sum: f64,
+    product: f64,
+}
+
+impl Default for GaussianRows {
+    fn default() -> Self {
+        GaussianRows { sum: 0.0, product: 1.0 }
+    }
+}
+
+impl GaussianRows {
+    /// A row with residual `eps` and variance `v`.
+    #[inline]
+    pub fn add(&mut self, eps: f64, v: f64) {
+        self.sum += eps * eps / v;
+        let product = self.product * v;
+        if product.is_normal() && product > 0.0 {
+            self.product = product;
+        } else {
+            self.sum += self.product.pln() + v.pln();
+            self.product = 1.0;
+        }
+    }
+    pub fn total(self) -> f64 {
+        self.sum + self.product.pln()
+    }
 }
 
 /// `raw` when it can be scored, else [`MIN_VARIANCE`] ([`variance_is_guarded`]).
@@ -203,7 +238,7 @@ pub fn power_loading(f: f64, p: f64) -> (f64, f64, f64) {
         return (0.0, if p == 1.0 { 1.0 } else { 0.0 }, 0.0);
     }
     let s = if f < 0.0 { -1.0 } else { 1.0 };
-    let ap1 = a.powf(p - 1.0);
+    let ap1 = a.ppowf(p - 1.0);
     (s * ap1 * a, p * ap1, p * (p - 1.0) * s * ap1 / a)
 }
 
@@ -313,7 +348,7 @@ pub enum LoadingForm {
 /// The [`LoadingForm::InvExp`] coefficient `exp(−f)`.
 #[inline]
 fn inv_exp_loading(f: f64) -> f64 {
-    (-f).exp()
+    (-f).pexp()
 }
 
 impl LoadingForm {
@@ -406,7 +441,7 @@ impl ErrorSpec {
         let (model, slots) = match self {
             ErrorSpec::Single(em) => (em, [(n_sigma > 0).then_some(0), (n_sigma > 1).then_some(1)]),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         &ep.error_model,
                         [ep.sigma_idx.first().copied(), ep.sigma_idx.get(1).copied()],
@@ -695,6 +730,10 @@ impl ErrorSpec {
     }
 
     fn dvar_df_general(&self, cmt: usize, f: f64, sigma: &[f64]) -> f64 {
+        // One look-up of the endpoint, not one for each question below.
+        if let Some((em, own, n)) = self.endpoint(cmt, sigma) {
+            return ErrorSpec::Single(em).dvar_df_general(cmt, f, &own[..n]);
+        }
         // Guard-aware derivative: where `variance_at` replaces the raw variance by
         // the constant `MIN_VARIANCE` (`variance_is_guarded`: NaN, ≤ 0 or
         // subnormal — e.g. `f = 0` under proportional error) the variance is
@@ -750,7 +789,7 @@ impl ErrorSpec {
         let (em, prop_sigma) = match self {
             ErrorSpec::Single(em) => (*em, sigma.first().copied().unwrap_or(0.0)),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         ep.error_model,
                         ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
@@ -783,7 +822,7 @@ impl ErrorSpec {
         match self {
             ErrorSpec::Single(_) => Some(0),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                map.get(&cmt)?.sigma_idx.first().copied()
+                by_cmt(map, cmt)?.sigma_idx.first().copied()
             }
         }
     }
@@ -853,7 +892,7 @@ impl ErrorSpec {
         let (em, prop_sigma) = match self {
             ErrorSpec::Single(em) => (*em, sigma.first().copied().unwrap_or(0.0)),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => (
                         ep.error_model,
                         ep.sigma_idx.first().and_then(|&i| sigma.get(i)).copied().unwrap_or(0.0),
@@ -936,7 +975,7 @@ impl ErrorSpec {
         let stype = match self {
             ErrorSpec::Single(em) => em.sigma_types().get(k).copied(),
             ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
+                match by_cmt(map, cmt) {
                     Some(ep) => ep
                         .sigma_idx
                         .iter()
@@ -1057,24 +1096,92 @@ impl ErrorSpec {
     ) -> f64 {
         match self {
             ErrorSpec::Single(em) => score(*em, f_pred, sigma),
-            ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. } => {
-                match map.get(&cmt) {
-                    Some(ep) => {
-                        // Slice length is tied to the endpoint's error model
-                        // (1 for additive/proportional, 2 for combined); the max
-                        // is 2, so a stack buffer avoids a per-observation alloc.
-                        let n = ep.error_model.n_sigma();
-                        let mut buf = [0.0f64; 2];
-                        for (k, slot) in buf.iter_mut().take(n.min(2)).enumerate() {
-                            match ep.sigma_idx.get(k).and_then(|&i| sigma.get(i)) {
-                                Some(&v) => *slot = v,
-                                None => return f64::NAN, // malformed spec / sigma length
-                            }
-                        }
-                        score(ep.error_model, f_pred, &buf[..n.min(2)])
-                    }
-                    None => f64::NAN,
+            _ => match self.endpoint(cmt, sigma) {
+                Some((em, sg, n)) => score(em, f_pred, &sg[..n]),
+                None => f64::NAN,
+            },
+        }
+    }
+
+    /// [`RowVariance`] of the rows with key `cmt`; `None` for an error model whose loadings are not
+    /// affine in `f`, and where `Self::endpoint` has none.
+    fn row_variance(&self, cmt: usize, sigma: &[f64]) -> Option<RowVariance> {
+        let (em, sigma) = match self {
+            ErrorSpec::Single(em) => {
+                let mut own = [0.0; 2];
+                for (k, s) in own.iter_mut().take(em.n_sigma()).enumerate() {
+                    *s = *sigma.get(k)?;
                 }
+                (*em, own)
+            }
+            _ => self.endpoint(cmt, sigma).map(|(em, own, _)| (em, own))?,
+        };
+        (!matches!(em, ErrorModel::LogCombined)).then_some(RowVariance { em, sigma })
+    }
+
+    /// The endpoint registered for `cmt`: its error model and that model's own sigmas (one for
+    /// additive and proportional, two for combined; on the stack, as it is read per observation).
+    /// `None` for `Single`, an unregistered `cmt` and a malformed spec or sigma length.
+    fn endpoint(&self, cmt: usize, sigma: &[f64]) -> Option<(ErrorModel, [f64; 2], usize)> {
+        let (ErrorSpec::PerCmt(map) | ErrorSpec::Selected { endpoints: map, .. }) = self else {
+            return None;
+        };
+        let ep = by_cmt(map, cmt)?;
+        let n = ep.error_model.n_sigma().min(2);
+        let mut own = [0.0; 2];
+        for (k, slot) in own.iter_mut().take(n).enumerate() {
+            *slot = *sigma.get(*ep.sigma_idx.get(k)?)?;
+        }
+        Some((ep.error_model, own, n))
+    }
+}
+
+/// The residual variance of one endpoint's rows as a function of the prediction, its error model
+/// and sigmas looked up: [`residual_rd2`] without a magnitude, bit for bit.
+#[derive(Clone, Copy)]
+pub struct RowVariance {
+    em: ErrorModel,
+    sigma: [f64; 2],
+}
+
+impl RowVariance {
+    /// `R`, `∂R/∂f` and `∂²R/∂f²` at `f`.
+    #[inline(always)]
+    pub fn rd2(self, f: f64) -> (f64, f64, f64) {
+        let raw = residual_variance_raw(self.em, f, &self.sigma);
+        if variance_is_guarded(raw) {
+            return (guard_variance(raw), 0.0, 0.0);
+        }
+        let s = self.sigma[0];
+        match self.em {
+            ErrorModel::Additive => (raw, 0.0, 0.0),
+            _ => (raw, 2.0 * f * s * s, 2.0 * s * s),
+        }
+    }
+}
+
+/// The [`RowVariance`] of a subject's rows in turn: one look-up per run of rows with one endpoint.
+pub struct RowVariances<'a> {
+    /// `None`: the rows' variance is more than their endpoint's (a magnitude, correlations).
+    of: Option<(&'a ErrorSpec, &'a [f64])>,
+    last: Option<(usize, Option<RowVariance>)>,
+}
+
+impl<'a> RowVariances<'a> {
+    /// For rows whose variance their endpoint and `sigma` give, when `plain`.
+    pub fn new(spec: &'a ErrorSpec, sigma: &'a [f64], plain: bool) -> Self {
+        RowVariances { of: plain.then_some((spec, sigma)), last: None }
+    }
+    /// That of a row with endpoint key `key`; `None` where the general functions must answer.
+    #[inline]
+    pub fn at(&mut self, key: usize) -> Option<RowVariance> {
+        let (spec, sigma) = self.of?;
+        match self.last {
+            Some((k, r)) if k == key => r,
+            _ => {
+                let r = spec.row_variance(key, sigma);
+                self.last = Some((key, r));
+                r
             }
         }
     }
@@ -1163,7 +1270,7 @@ pub fn gaussian_obs_nll_scaled(
             }
         };
         let resid = y - f;
-        nll += 0.5 * (v.ln() + resid * resid / v);
+        nll += 0.5 * (v.pln() + resid * resid / v);
     }
     // #2440: with no prediction floor a non-finite prediction makes a NaN here, and
     // the `ruv_mult` θ gradient differences this against a finite base NLL — a NaN
@@ -1199,6 +1306,8 @@ pub struct ResidualCov<'a> {
     /// A `correlation <kind>(RHO) by COL` line resolved at the θ being scored
     /// (#1081). The blocks it couples are the subject's `obs_rgroup`.
     pub serial: Option<SerialCov>,
+    /// The model's FREM block, whose pseudo-observations `R` does not hold ([`Self::holds`]).
+    pub frem: Option<&'a crate::types::FremConfig>,
 }
 
 /// A `correlation` line's structure and its `ρ` at the θ being scored (#1081).
@@ -1209,10 +1318,15 @@ pub struct SerialCov {
 }
 
 impl<'a> ResidualCov<'a> {
+    /// Whether `R` holds observation `j`: every one but a FREM pseudo-observation.
+    pub fn holds(&self, subject: &Subject, j: usize) -> bool {
+        self.frem.and_then(|c| c.row(subject, j)).is_none()
+    }
+
     /// The structure carried by a bare `block_sigma` correlation list — the shape every
     /// `pub` builder taking `&[ResidualCorrelation]` describes.
     pub fn block_sigma(pairs: &'a [ResidualCorrelation]) -> Self {
-        Self { pairs, serial: None }
+        Self { pairs, serial: None, frem: None }
     }
 
     /// Can `R` hold an off-diagonal term? The one predicate for "take the dense-`R`
@@ -1594,6 +1708,32 @@ pub(crate) fn coupled_entries(
     Some(out)
 }
 
+/// The covariance of two rows' residuals under a `correlation` line, over a number type: what the
+/// filter of an SDE model conditions a later record's residual with. `loadings(j, f)` are row
+/// `j`'s σ loadings at the prediction `f`. `None` without a line or a subject's residual blocks.
+pub(crate) fn serial_covariance_g<'a, T: crate::sens::num::PkNum + 'a>(
+    model: &crate::types::CompiledModel, subject: &Subject, sigma: &'a [T], rho: T, scale: T,
+    loadings: impl Fn(usize, T) -> Vec<(usize, T)> + 'a,
+) -> Option<impl Fn(usize, T, usize, T) -> T + 'a> {
+    let n = subject.obs_times.len();
+    let pairs = serial_pairs_shape(
+        model.residual_serial.as_ref()?.kind,
+        &subject.obs_rgroup,
+        &subject.obs_times,
+        &subject.obs_raw_times,
+        n,
+    )?;
+    let shapes: std::collections::HashMap<(usize, usize), SerialShape> =
+        pairs.into_iter().map(|(j, k, shape)| ((j, k), shape)).collect();
+    Some(move |j: usize, fj: T, k: usize, fk: T| match shapes.get(&(j.min(k), j.max(k))) {
+        None => T::from_f64(0.0),
+        Some(shape) => {
+            let shared = same_slot_covariance(&loadings(j, fj), &loadings(k, fk), sigma);
+            shape.coefficient(rho) * shared * scale
+        }
+    })
+}
+
 /// Do observations `j` and `k` share at least one `block_sigma` cross
 /// correlation, judged purely from which sigma slots their loadings occupy?
 ///
@@ -1726,6 +1866,10 @@ pub fn residual_groups(model: &crate::types::CompiledModel, subject: &Subject) -
     let mut keys: Vec<Vec<u64>> = Vec::new();
     (0..subject.obs_times.len())
         .map(|j| {
+            // A FREM pseudo-observation is a covariate's value, with no residual of the model's.
+            if model.frem_config.as_ref().is_some_and(|c| c.row(subject, j).is_some()) {
+                return 0;
+            }
             let cov = subject.obs_cov(j);
             let key: Option<Vec<u64>> = match level {
                 Some((levels, l)) => crate::stats::nested_levels::label_path(levels, cov)
@@ -1830,7 +1974,7 @@ fn serial_pairs(
         let step: Vec<f64> = std::iter::once(1.0)
             .chain(rows.windows(2).map(|w| match serial.kind {
                 Cs | Ar1 => serial.rho,
-                Car1 => serial.rho.powf(time(w[1]) - time(w[0])),
+                Car1 => serial.rho.ppowf(time(w[1]) - time(w[0])),
             }))
             .collect();
         for (a, &j) in rows.iter().enumerate() {
@@ -1891,7 +2035,7 @@ impl SerialShape {
             SerialShape::Power(e) if e == 0.0 => (1.0, 0.0),
             SerialShape::Power(e) if rho == 0.0 => (0.0, if e == 1.0 { 1.0 } else { 0.0 }),
             SerialShape::Power(e) => {
-                let c = rho.powf(e);
+                let c = rho.ppowf(e);
                 (c, e * c / rho)
             }
         }
@@ -2180,6 +2324,11 @@ pub fn r_matrix_maybe_scaled(
     error_spec: &ErrorSpec, preds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, ruv_mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
+    if let Some(r) = on_pk_rows(preds, err_keys, subject, cov, ruv_mult, |f, k, s, m| {
+        r_matrix_maybe_scaled(error_spec, f, k, s, sigma_values, cov, m)
+    }) {
+        return r;
+    }
     match ruv_mult {
         Some(mult) => compute_r_matrix_with_correlations_scaled_cov(
             error_spec,
@@ -2207,6 +2356,38 @@ pub fn r_matrix_maybe_scaled(
             cov,
         ),
     }
+}
+
+/// `matrix` over the subject's rows without its FREM pseudo-observations, whose rows and columns
+/// are zero: the caller adds their own variance to the diagonal. `None` without any.
+fn on_pk_rows(
+    preds: &[f64], err_keys: &[usize], subject: &Subject, cov: ResidualCov<'_>,
+    mult: Option<&[Vec<f64>]>,
+    matrix: impl FnOnce(&[f64], &[usize], &Subject, Option<&[Vec<f64>]>) -> DMatrix<f64>,
+) -> Option<DMatrix<f64>> {
+    let n = preds.len();
+    if (0..n).all(|j| cov.holds(subject, j)) {
+        return None;
+    }
+    let rows: Vec<usize> = (0..n).filter(|&j| cov.holds(subject, j)).collect();
+    fn of<T: Clone>(rows: &[usize], v: &[T]) -> Vec<T> {
+        rows.iter().filter_map(|&j| v.get(j).cloned()).collect()
+    }
+    let own = Subject {
+        obs_times: of(&rows, &subject.obs_times),
+        obs_raw_times: of(&rows, &subject.obs_raw_times),
+        occasions: of(&rows, &subject.occasions),
+        obs_l2: of(&rows, &subject.obs_l2),
+        obs_rgroup: of(&rows, &subject.obs_rgroup),
+        ..Default::default()
+    };
+    let mult = mult.map(|m| of(&rows, m));
+    let small = matrix(&of(&rows, preds), &of(&rows, err_keys), &own, mult.as_deref());
+    let mut out = DMatrix::zeros(n, n);
+    for (a, &j) in rows.iter().enumerate() {
+        rows.iter().enumerate().for_each(|(b, &k)| out[(j, k)] = small[(a, b)]);
+    }
+    Some(out)
 }
 
 /// `∂R/∂f_m` matrices of the dense residual covariance built by
@@ -2284,10 +2465,15 @@ pub fn compute_dr_df_matrices_cov(
 /// `U`, the `∂R/∂f_m` family in one matrix: `∂R/∂f_m = e_m·u_mᵀ + u_m·e_mᵀ`, `u_m` its row `m`.
 /// `f_m` moves only row and column `m` of `R`, so `U_mj = ∂R_mj/∂f_m`, half of it at `j = m`.
 /// NaN when the residual blocks of a `correlation` line are missing.
-pub(crate) fn row_slopes_cov(
+pub fn row_slopes_cov(
     error_spec: &ErrorSpec, ipreds: &[f64], err_keys: &[usize], subject: &Subject,
     sigma_values: &[f64], cov: ResidualCov<'_>, mult: Option<&[Vec<f64>]>,
 ) -> DMatrix<f64> {
+    if let Some(u) = on_pk_rows(ipreds, err_keys, subject, cov, mult, |f, k, s, m| {
+        row_slopes_cov(error_spec, f, k, s, sigma_values, cov, m)
+    }) {
+        return u;
+    }
     let n = ipreds.len();
     let mut u = DMatrix::<f64>::zeros(n, n);
     let ok = visit_dr_df_cov(
@@ -3051,6 +3237,71 @@ pub mod tests {
     use crate::types::{EndpointError, GradientMethod};
     use approx::assert_relative_eq;
     use std::collections::HashMap;
+
+    /// A row's variance looked up once per endpoint is the general functions', bit for bit, on rows
+    /// that alternate between endpoints, at the floor, and left to them where it must be.
+    /// Mutation: the first row's endpoint kept for all.
+    #[test]
+    fn a_rows_variance_is_the_general_functions() {
+        let ep =
+            |error_model, idx: &[usize]| EndpointError { error_model, sigma_idx: idx.to_vec() };
+        let two = ErrorSpec::PerCmt(std::collections::HashMap::from([
+            (1, ep(ErrorModel::Combined, &[2, 0])),
+            (2, ep(ErrorModel::Proportional, &[1])),
+            (3, ep(ErrorModel::Additive, &[3])),
+            (4, ep(ErrorModel::LogCombined, &[1, 0])),
+        ]));
+        let sigma = [0.7, 0.13, 0.21, 1.9];
+        let single = [
+            ErrorModel::Additive,
+            ErrorModel::Proportional,
+            ErrorModel::Combined,
+            ErrorModel::LogCombined,
+        ]
+        .map(ErrorSpec::Single);
+        for spec in single.iter().chain([&two]) {
+            let mut rows = RowVariances::new(spec, &sigma, true);
+            for (i, f) in [3.7, 0.0, -2.5, 1e-9, 41.0, 1e6, 0.3, 2.0].into_iter().enumerate() {
+                for cmt in [1 + i % 4, 1 + i % 4, 1 + (i + 1) % 4, 9] {
+                    let Some(r) = rows.at(cmt) else {
+                        let left = matches!(spec, ErrorSpec::Single(ErrorModel::LogCombined))
+                            || matches!(spec, ErrorSpec::PerCmt(_)) && matches!(cmt, 4 | 9);
+                        assert!(left, "{spec:?} {cmt}");
+                        continue;
+                    };
+                    let (a, b) = (r.rd2(f), residual_rd2(spec, cmt, f, &sigma, None));
+                    let bits = |x: (f64, f64, f64)| [x.0, x.1, x.2].map(f64::to_bits);
+                    assert_eq!(bits(a), bits(b), "{spec:?} {cmt} {f}: {a:?} {b:?}");
+                }
+            }
+        }
+        assert!(RowVariances::new(&two, &sigma, false).at(1).is_none());
+    }
+
+    /// One logarithm for all rows is the sum of theirs, past the range of a product too, and a
+    /// variance no row can have shows as it did.
+    /// Mutation: the product dropped where it leaves the range.
+    #[test]
+    fn gaussian_rows_are_the_sum_of_their_terms() {
+        let sum = |rows: &[(f64, f64)]| {
+            let mut all = GaussianRows::default();
+            rows.iter().for_each(|&(e, v)| all.add(e, v));
+            (all.total(), rows.iter().map(|&(e, v)| e * e / v + v.ln()).sum::<f64>())
+        };
+        for (scale, n) in [(0.3, 1), (0.3, 40), (1e-9, 90), (1e12, 70), (1e-307, 5), (1e307, 5)] {
+            let rows: Vec<(f64, f64)> = (1..=n)
+                .map(|i| (f64::sqrt(scale) * (0.7 * i as f64).sin(), scale * i as f64 / n as f64))
+                .collect();
+            let (got, want) = sum(&rows);
+            assert!(
+                (got - want).abs() < 1e-14 * want.abs().max(n as f64),
+                "{scale}: {got}, {want}"
+            );
+        }
+        assert!(sum(&[(1.0, 0.5), (1.0, f64::NAN)]).0.is_nan());
+        assert!(sum(&[(1.0, 0.5), (1.0, -0.2)]).0.is_nan());
+        assert_eq!(sum(&[(1.0, 0.5), (1.0, f64::INFINITY)]).0, f64::INFINITY);
+    }
 
     /// `∂R/∂f_m` from `compute_dr_df_matrices` against a central difference (`h = 1e-4`) of
     /// `compute_r_matrix_with_correlations`, for every observation `m` and entry of `R`.
@@ -4807,8 +5058,8 @@ pub mod tests {
     /// The classic split would fail both by an order of magnitude.
     #[test]
     fn grouped_dw_is_calibrated_on_white_noise_at_the_naproxen_layout() {
+        use crate::dist::{Distribution, StandardNormal};
         use rand::SeedableRng;
-        use rand_distr::{Distribution, Normal};
         let mut lengths: Vec<usize> = Vec::new();
         for (len, count) in [(2usize, 8usize), (3, 12), (4, 10), (5, 6)] {
             lengths.extend(std::iter::repeat_n(len, count));
@@ -4841,7 +5092,7 @@ pub mod tests {
             .sum();
         assert_eq!(n_series, 36, "one series per arm");
         let mut rng = rand::rngs::SmallRng::seed_from_u64(2798);
-        let normal = Normal::new(0.0, 1.0).unwrap();
+        let normal = StandardNormal;
         let n_draws = 4000;
         let (mut sum, mut below, mut above) = (0.0, 0usize, 0usize);
         for _ in 0..n_draws {

@@ -53,8 +53,8 @@ row**. A dose row written before a co-timed `SS=1` row is wiped. A dose
 row written after it superposes on the steady state. NONMEM uses the
 same row order.
 
-Doses after the record are unaffected. A non-SS dose superposes on the
-steady state, and a later `SS=1` record resets the system again. So a
+Dose rows after the record are unaffected, with their `ADDL` doses. A
+non-SS dose superposes on the steady state, and a later `SS=1` record resets the system again. So a
 dataset that flags `SS=1` on every visit reads the steady state of the
 latest visit's regimen in each interval.
 
@@ -86,6 +86,8 @@ does:
 - a lagged infusion whose window opens after the record never starts;
 - an infusion or `zero_order(...)` row before a co-timed `SS=1` row never
   runs, and one after it does;
+- the `ADDL` doses still due from an earlier dose row are not given
+  ([#3762](https://github.com/FeRx-NLME/ferx-core/issues/3762));
 - the tail of an earlier `SS=1` infusion that was still running at its
   own record stops at a later `SS=1` record.
 
@@ -151,7 +153,7 @@ uses. `equilibrate_ss_state` (#914) therefore tries that first:
    alone, over one `II`) and `b` (disposition **plus** the cycle's own
    dose — an added bolus, or an active-infusion window followed by a quiet
    window). This is `crate::dosing::periodic_ss_fixed_point_g`, shared with
-   the analytical walk (#908) and the built-in-absorption branch (#835), and
+   the built-in-absorption branch (#835), and
    costs a handful of one-cycle integrations plus one `n×n` solve — no
    truncation, so a slow disposition is exact rather than tens of percent low.
 3. **Nonlinear fallback.** If the RHS is genuinely nonlinear the affine
@@ -237,7 +239,7 @@ already-committed NONMEM PRED-only anchor for SS + `ALAG1` — see
 [Estimated lagtime](lagtime.qmd) — plus the local FD-vs-production and
 Hessian-vs-FD-of-gradient test suite.
 
-### Analytical event-driven path: the exact linear fixed point
+### Analytical event-driven path: the exact steady state
 
 A subject with a time-varying covariate, an `EVID=3/4` reset, IOV, or a dose into a
 non-default compartment cannot be served by dose superposition, so it is routed to
@@ -245,24 +247,16 @@ the event-driven walk instead. That walk still faces an `SS=1` dose, but it does
 have the superposition path's closed form to hand — it carries a compartment state
 forward through events.
 
-It solves the steady state exactly all the same. One dosing cycle of a linear
-disposition is an affine map on the state vector,
+It solves the steady state exactly all the same. In its modes a linear disposition is a set of
+independent exponential decays, and the doses of an infinite past sum to a geometric series in
+each: a bolus into a mode with rate `λ` leaves
 
 ```
-u ↦ M·u + b
+a · exp(−λ·t) / (1 − exp(−λ·II))
 ```
 
-where `M` is the one-cycle propagator (the monodromy) and `b` the cycle's own dose
-response. The periodic steady state is its fixed point:
-
-```
-u_ss = (I − M)⁻¹·b
-```
-
-Both `M` (column by column, from the homogeneous response of each unit basis state)
-and `b` (the forced response from a zero state) come from one cycle of the *same*
-propagators the walk already uses, so no new closed form is introduced. The analytical
-models' disposition is always linear, so this always applies.
+at `t` after the newest dose; infusions and oral doses have the corresponding sums. The
+analytical models' disposition is always linear, so this always applies.
 
 The result agrees with the dose-superposition closed forms to f64 precision —
 `≤ 1e-12` relative on every supported model, bit-identical on several — rather than
@@ -283,10 +277,11 @@ have results from an earlier version involving `SS=1` on any of those paths, the
 worth regenerating.
 :::
 
-The pulse train survives here only for a **singular** `I − M` — a zero disposition
-rate constant, i.e. a compartment that never empties (`CL = 0`). No periodic steady
-state exists then, and the capped loop now raises a non-convergence warning rather
-than returning a silently truncated state.
+No pulse train is left on this path. Where the dose reaches a compartment that never empties (`CL = 0`,
+`KA = 0` for a dose into the depot, `Q = 0` for a dose into that peripheral compartment) no
+periodic steady state exists: the unbounded accumulation is left out, the dose itself counts
+once, and a warning says that the trough is unreliable. A peripheral compartment without
+exchange does not matter to a dose elsewhere: the steady state is the smaller model's.
 
 ### When does the ODE path still expand the pulse train?
 
@@ -397,8 +392,8 @@ An `[odes]` right-hand side may read the model-time builtins `TIME`/`T`, `TAFD` 
 steady-state run-in does not integrate on the subject's clock — it expands a periodic
 pulse train on a clock local to each cycle.
 
-`TAD` is the one of the three that has a periodic steady state at all: it is bounded
-inside one dosing interval, so an infinitely long dose train converges. ferx anchors it to
+`TAD` is the one of the three that has a periodic steady state at all: within the train it is
+bounded inside one dosing interval, so an infinitely long dose train converges. ferx anchors it to
 each run-in window's own pulse, so an `SS=1` dose on a `TAD`-reading RHS returns the
 periodic solution and agrees with the same model written as an explicit dose train.
 
@@ -424,14 +419,38 @@ every observation and a non-finite objective —
 including when the term's coefficient was **zero**, since `0.0 * NaN` is `NaN`, so merely
 mentioning `TAD` broke an otherwise ordinary steady-state model.
 
+### After the steady-state dose {#steady-state-tad-after-the-dose}
+
+An `SS=1` record gives its own dose and none after it. `TAD` therefore keeps counting from that
+dose until the data give the next one, past `II` too: with `II = 12`, a sample 30 h after a lone
+`SS=1` dose reads `TAD = 30`. The same regimen written out as ordinary doses gives the same
+predictions. If dosing goes on, say so in the data (`ADDL`, or further dose records), and `TAD`
+restarts at each of those doses. The sdtab `TAD` column, `[derived]` and `TAD` in
+`[error_model]` follow the same rule.
+
+Earlier versions restarted `TAD` at every multiple of `II` after the `SS=1` dose, also between
+later doses that were not on that grid. In `[odes]` that only took effect
+where a sample or another event fell, so a prediction could change with the other sample times
+([#3786](https://github.com/FeRx-NLME/ferx-core/issues/3786)).
+
+The model above, one `SS=1` record at `t = 480` and no later dose. NONMEM has no `TAD` in `$DES`,
+so its control streams write the time since the last dose by hand
+(`nonmem_anchor/ss_tad_past.ctl`, `train_tad_past.ctl`):
+
+| | t = 498 (`TAD` 18) | t = 510 (`TAD` 30) | worst relative error, 2 to 30 h |
+|---|---|---|---|
+| NONMEM `SS=1` | 3.1422831919 | 1.1195755820 | ferx 1.3e-8 |
+| NONMEM, 41 doses written out | 3.1422831873 | 1.1195755803 | ferx 1.2e-8 |
+| Closed form, outside both engines | 3.1422831546 | 1.1195755665 | ferx 8.6e-10 |
+
 ### Under a lagtime {#steady-state-tad-under-a-lagtime}
 
 A lagtime opens a window between the dose **record** and the lagged arrival,
 `[t_dose, t_dose + ALAG)`. Since ferx 0.3 the periodic state is loaded at the record and flows
 to the arrival, so the state in that window is the *previous* cycle's decaying tail — and `TAD`
 measures from that cycle's pulse, at `t_dose − max(II − ALAG, 0)`. It therefore runs
-`II − ALAG … II` across the window and resets to `0` when the dose lands, which is the same
-sawtooth an explicit dose train produces.
+`II − ALAG … II` across the window and resets to `0` when the dose lands, as it does in an
+explicit dose train.
 
 The same model with `ALAG1 = 3`, one `SS=1` record at `t = 480` (so the arrival is at 483) and
 samples at 481 / 482, both **inside** the window:

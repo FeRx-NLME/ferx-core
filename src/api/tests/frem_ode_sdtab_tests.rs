@@ -169,3 +169,113 @@ fn postfit_ipred_and_iwres_of_an_ode_frem_row() {
         }
     }
 }
+
+/// Under `log(DV)` the PK rows are logged and the covariate rows are not: their prediction
+/// is `θ + η` on the covariate's scale. With the row logged, `η_WT` follows it and the
+/// row's IPRED is `ln 70`, not 70.
+#[test]
+fn log_dv_leaves_frem_covariate_rows_on_their_own_scale() {
+    let src = r#"
+[parameters]
+  theta TVCL(5.0, 0.1, 50.0)
+  theta TVV(50.0, 1.0, 500.0)
+  theta TV_WT(70.0) FIX
+  omega ETA_V ~ 0.09
+  omega ETA_WT ~ 100.0
+  sigma S ~ 0.04
+  sigma EPSCOV ~ 0.0001 FIX
+[individual_parameters]
+  CL = TVCL
+  V  = TVV * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[error_model]
+  log(DV) ~ additive(S)
+[fit_options]
+  method = focei
+  maxiter = 0
+  covariance = false
+  frem_predictions = TV_WT/ETA_WT:100
+  frem_sigma = EPSCOV
+"#;
+    let parsed = crate::parser::model_parser::parse_full_model(src).expect("parse");
+    let mut s = subject(false);
+    s.observations = vec![70.0, 1.6, 1.2, 70.0, 0.3];
+    let population = Population {
+        subjects: vec![s],
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let init = &parsed.model.default_params;
+    let fitted = fit(&parsed.model, &population, init, &parsed.fit_options).expect("fit");
+    assert!(fitted.ofv.is_finite() && fitted.ofv.abs() < 1e3, "{}", fitted.ofv);
+    assert_eq!(fitted.subjects[0].ipred[0], fitted.subjects[0].ipred[3]);
+    assert!((fitted.subjects[0].ipred[0] - 70.0).abs() < 0.1);
+}
+
+/// Without covariance between the covariate and the PK effects, the OFV of a FREM +
+/// `log(DV)` fit is the PK part's plus the covariate rows' Gaussian closed form. The
+/// same data with a `FREMTYPE` the model does not name is refused.
+#[test]
+fn log_dv_frem_objective_is_the_pk_part_plus_the_covariate_closed_form() {
+    let model = |frem: bool| {
+        let (theta, omega, sigma, opts) = if frem {
+            (
+                "  theta TV_WT(70.0) FIX\n",
+                "  omega ETA_WT ~ 100.0\n",
+                "  sigma EPSCOV ~ 0.01 FIX\n",
+                "  frem_predictions = TV_WT/ETA_WT:100\n  frem_sigma = EPSCOV\n",
+            )
+        } else {
+            ("", "", "", "")
+        };
+        let src = format!(
+            "[parameters]\n  theta TVCL(5.0, 0.1, 50.0)\n  theta TVV(50.0, 1.0, 500.0)\n{theta}  \
+             omega ETA_V ~ 0.09\n{omega}  sigma S ~ 0.04\n{sigma}[individual_parameters]\n  \
+             CL = TVCL\n  V  = TVV * exp(ETA_V)\n[structural_model]\n  \
+             pk one_cpt_iv(cl=CL, v=V)\n[error_model]\n  log(DV) ~ additive(S)\n[fit_options]\n  \
+             method = focei\n  maxiter = 0\n  covariance = false\n{opts}"
+        );
+        crate::parser::model_parser::parse_full_model(&src).expect("parse")
+    };
+    let mut with_rows = subject(false);
+    with_rows.observations = vec![84.0, 1.6, 1.2, 84.0, 0.3];
+    let mut pk_only = with_rows.clone();
+    let keep: Vec<usize> = (0..FREMTYPE.len()).filter(|&j| FREMTYPE[j] == 0).collect();
+    pk_only.obs_times = keep.iter().map(|&j| OBS[j]).collect();
+    pk_only.observations = keep.iter().map(|&j| with_rows.observations[j]).collect();
+    pk_only.obs_cmts = vec![1; keep.len()];
+    pk_only.cens = vec![0; keep.len()];
+    pk_only.fremtype = Vec::new();
+    let population = |s: Subject| Population {
+        subjects: vec![s],
+        covariate_names: Vec::new(),
+        dv_column: "DV".to_string(),
+        input_columns: Vec::new(),
+        exclusions: None,
+        warnings: Vec::new(),
+    };
+    let ofv = |frem: bool, s: &Subject| {
+        let p = model(frem);
+        let pop = population(s.clone());
+        fit(&p.model, &pop, &p.model.default_params, &p.fit_options).map(|f| f.ofv)
+    };
+    let frem = model(true);
+    // Two equal rows: r'V⁻¹r = 2r²/(s² + 2ω), |V| = s²(s² + 2ω).
+    let s2 = frem.model.default_params.sigma.values[1].powi(2);
+    let n = FREMTYPE.len() - keep.len();
+    assert_eq!(n, 2);
+    let (r, v) = (84.0 - 70.0, s2 + 2.0 * 100.0);
+    let closed = 2.0 * r * r / v + f64::ln(s2) + f64::ln(v);
+    let got = ofv(true, &with_rows).expect("fit") - ofv(false, &pk_only).expect("fit");
+    eprintln!("closed form {closed} got {got}");
+    assert!((got - closed).abs() < 1e-6, "{got} vs {closed}");
+
+    let mut unnamed = with_rows.clone();
+    unnamed.fremtype[0] = 200;
+    let err = ofv(true, &unnamed).expect_err("an unnamed FREMTYPE is refused");
+    assert!(err.to_string().contains("`frem_predictions` does not"), "{err}");
+}

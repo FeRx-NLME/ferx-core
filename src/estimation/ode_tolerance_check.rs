@@ -137,9 +137,9 @@ pub(crate) fn tightened_override(
     })
 }
 
-/// Whether the trajectories a re-scored pass **kept** were integrated, not padded (#2994
+/// Whether the trajectories a re-scored pass **kept** were integrated to the end (#2994
 /// review r2): no segment left unfinished, no step force-accepted at `min_dt`, and no
-/// prediction walk abandoned before integrating. Each returns a finite trajectory (or a
+/// prediction walk abandoned before integrating. Each returns an inaccurate trajectory (or a
 /// sentinel-clamped objective) that never met the tolerance, so a small shift from it would
 /// read as a settled objective. A stiff-aborted or diverged segment is an unfinished one, so it
 /// is caught by that counter; an abandoned walk (an unorderable timeline, #1234) never starts
@@ -231,7 +231,7 @@ pub(crate) struct Unchecked {
     /// Every reason, for the warning.
     pub(crate) reason: String,
     /// The re-score at the fit's **own** tolerance did not integrate cleanly, so the published
-    /// OFV rests on freeze-padded or unfinished trajectories and the warning must not call it
+    /// OFV rests on inaccurate or unfinished trajectories and the warning must not call it
     /// unaffected (#3154). `false` for a failure on the tighter side, a scope that could not be
     /// built, or an EBE pass alone failing its guard: none of those says anything about the
     /// integrations behind the published objective.

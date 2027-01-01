@@ -44,7 +44,7 @@ use ferx_core::parser::model_parser::parse_full_model;
 use ferx_core::pk::compute_predictions_with_states;
 use ferx_core::sens::provider::{subject_eta_grad, ObsGrad};
 use ferx_core::types::Subject;
-use ferx_core::{predict, read_nonmem_csv, CompiledModel, Population};
+use ferx_core::{fit, predict, read_nonmem_csv, CompiledModel, Population};
 
 /// One absorption form: its model, whether it runs on the analytic engine, and the dose
 /// row's `CMT` / `RATE`.
@@ -404,4 +404,84 @@ fn a_dose_recorded_before_the_reset_is_deleted_on_every_absorption_form() {
             check(form, v);
         }
     }
+}
+
+/// A closed form with a random effect on `CL` alone, evaluated at its initial estimates, and its
+/// data: `(PRED, OFV)`.
+fn at_the_initials(tag: &str, pars: &str, ind: &str, pk: &str, rows: &str) -> (Vec<f64>, f64) {
+    let src = format!(
+        "[parameters]\n  theta TVCL(5.0, 0.1, 100.0)\n{pars}  omega ETA_CL ~ 0.04\n  \
+         sigma ADD ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n{ind}\
+         [structural_model]\n  pk {pk}\n[error_model]\n  DV ~ additive(ADD)\n\
+         [fit_options]\n  method = focei\n  maxiter = 0\n  covariance = false\n"
+    );
+    let parsed = parse_full_model(&src).expect("the model parses");
+    let path = std::env::temp_dir().join(format!("ferx_3760_{tag}_{}.csv", std::process::id()));
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,RATE,MDV,II,SS,ADDL\n{rows}");
+    std::fs::write(&path, csv).expect("written");
+    let pop = read_nonmem_csv(&path, None, None).expect("the data read");
+    let _ = std::fs::remove_file(&path);
+    let init = &parsed.model.default_params;
+    let ofv = fit(&parsed.model, &pop, init, &parsed.fit_options).expect("a fit").ofv;
+    (via_predict(&parsed.model, &pop), ofv)
+}
+
+/// #3760, on a fit: an infusion at the time of a bolus 48 h before an `EVID=4` bolus, with a lag
+/// on the depot that no dose goes into. It is over before the reset and no sample sees it, but it
+/// moved the objective from -150.583 to 5250.572, with `PRED` right.
+#[test]
+fn an_infusion_tied_with_a_bolus_before_the_reset_leaves_the_objective_alone() {
+    const DV: [[f64; 3]; 6] = [
+        [1.7700, 1.2270, 0.4618],
+        [1.8351, 1.4175, 0.7120],
+        [1.7907, 1.2854, 0.5310],
+        [1.8502, 1.4647, 0.7855],
+        [1.8004, 1.3134, 0.5664],
+        [1.8097, 1.3406, 0.6024],
+    ];
+    let run = |tag: &str, tied: bool| {
+        let mut rows = String::new();
+        for (id, [a, b, c]) in DV.iter().enumerate() {
+            let samples = |t: u32| {
+                format!(
+                    "{id},{},{a},0,.,2,0,0,0,0,0\n{id},{},{b},0,.,2,0,0,0,0,0\n\
+                     {id},{},{c},0,.,2,0,0,0,0,0\n",
+                    t + 1,
+                    t + 4,
+                    t + 12
+                )
+            };
+            rows += &format!("{id},0,.,1,100,2,0,1,0,0,0\n{}", samples(0));
+            rows += &format!("{id},24,.,1,100,2,0,1,0,0,0\n");
+            if tied {
+                rows += &format!("{id},24,.,1,100,2,10,1,0,0,0\n");
+            }
+            rows += &format!("{id},72,.,4,100,2,0,1,0,0,0\n{}", samples(72));
+        }
+        at_the_initials(
+            tag,
+            "  theta TVV(50.0, 1, 1000.0)\n  theta TVKA(1.0, 0.01, 20.0)\n  \
+             theta TVLAG(0.5, 0.01, 5.0)\n",
+            "  V = TVV\n  KA = TVKA\n  ALAG1 = TVLAG\n",
+            "one_cpt_oral(cl=CL, v=V, ka=KA)",
+            &rows,
+        )
+    };
+    let ((pred, ofv), (without, alone)) = (run("tied", true), run("alone", false));
+    close("PRED", &pred, &without, 1e-12);
+    assert!((alone - -150.583009).abs() < 1e-5, "without the infusion: {alone}");
+    assert!((ofv - alone).abs() < 1e-8, "with it {ofv}, without {alone}");
+}
+
+/// #3760, on a prediction: a steady state of overlapping infusions, whose own windows tie with
+/// the next dose, before an `EVID=4` bolus. `PRED` an hour after it was 3246692.
+#[test]
+fn a_steady_state_of_overlapping_infusions_ends_at_the_reset() {
+    let rows = "1,0,.,1,300,1,6.25,1,24,1,1\n1,168,.,4,100,1,0,1,0,0,0\n\
+                1,169,1.8,0,.,1,0,0,0,0,0\n1,172,1.33,0,.,1,0,0,0,0,0\n\
+                1,180,0.61,0,.,1,0,0,0,0,0\n1,192,0.18,0,.,1,0,0,0,0,0\n";
+    let (pred, ofv) = at_the_initials("ss", "", "  V = 50.0\n", "one_cpt_iv(cl=CL, v=V)", rows);
+    let want = [1.0, 4.0, 12.0, 24.0].map(|t: f64| 100.0 / 50.0 * (-5.0 / 50.0 * t).exp());
+    close("PRED", &pred, &want, 1e-12);
+    assert!((ofv - -16.759969).abs() < 1e-5, "{ofv}");
 }

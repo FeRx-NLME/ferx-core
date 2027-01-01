@@ -279,7 +279,7 @@ fn chain(
         methods: methods.clone(),
         agq_eval_only: methods.contains(&EstimationMethod::Laplace),
         outer_maxiter: 0,
-        vi_iters: 1,
+        vi_iters: 2,
         run_covariance_step: false,
         ode_reltol: tol,
         ode_abstol: tol,
@@ -321,6 +321,15 @@ fn an_agq_readout_is_checked_on_the_objective_it_publishes() {
 /// #2994 review r1: `[vi, laplace]` + `agq_eval_only` — the recommended way to finish a VI
 /// fit — publishes the readout's objective, so it is checked even though the last estimating
 /// stage (VI) is out of scope. It used to be skipped.
+///
+/// Two VI iterations, not one. After one, σ is 148 (from 0.04, its upper guard) and the individual
+/// objectives are so flat that the integration error at 1e-3 decides whether 1 or 2 of the 10 EBE
+/// searches end unconverged. Two are more than `max_unconverged_frac`, and then the check says it
+/// could not run (`W_ODE_OFV_SETTLEMENT_UNCHECKED`) where it otherwise finds a shift of +1.27.
+/// Which of the two followed the last bits: with exponentials that differ in 7 % of their last
+/// bits, 25 of 42 runs were unchecked. After two iterations σ is 57, and all 480 runs
+/// (three exponentials, starts moved by 1e-12 and by 5 %) warn, with a shift of +0.4415 from this
+/// start and at least +0.2077 from any of them, against the threshold of 0.1.
 #[test]
 fn a_vi_fit_finished_by_an_agq_readout_is_checked() {
     let prep = mm_iv();
@@ -400,7 +409,7 @@ fn an_unchecked_warning_over_an_unclean_objective_says_the_ofv_is_not_reliable()
     assert_eq!(crate::types::classify_warning(&bad).severity, WarningSeverity::Warning);
     // The unreliable wording prescribes no solver knob: the failure may be a diverged segment
     // or an abandoned timeline, which no ode_method or step budget repairs (#3154 review).
-    for knob in ["rodas5p", "ode_max_steps", "freeze-padded"] {
+    for knob in ["rodas5p", "ode_max_steps", "NaN"] {
         assert!(!bad.contains(knob), "{knob:?} in {bad}");
     }
 
@@ -465,13 +474,50 @@ fn an_unclean_tight_pass_names_the_counters_that_were_not_clean() {
     }
 }
 
+/// A linear `[odes]` model over a dose time that cannot be ordered: the check says that it could not
+/// run and names the timeline. Its objective comes from a compiled plan, which returns `NaN` without
+/// knowing why; the native walk then has to answer. Mutation: a non-finite plan value kept.
+#[test]
+fn an_unorderable_timeline_of_a_linear_model_is_named_by_the_check() {
+    let model = "[parameters]\n  theta TVCL(1.0, 0.1, 50.0)\n  theta TVV(10.0, 1.0, 500.0)\n  \
+        theta KFAST(1.0, 1e-6, 1e6)\n  omega ETA_CL ~ 0.04\n  sigma PROP ~ 0.04\n\
+        [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  KF = KFAST\n\
+        [structural_model]\n  ode(obs_cmt=central, states=[central, periph])\n[odes]\n  \
+        d/dt(central) = -(CL / V) * central - KF * central + KF * periph\n  \
+        d/dt(periph) = KF * central - KF * periph\n[error_model]\n  DV ~ proportional(PROP)\n";
+    let mut csv = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV\n");
+    for (id, dose, scale) in [(1, "Inf", 50.0), (2, "0", 60.0)] {
+        csv += &format!("{id},{dose},0,1,100,1,1\n");
+        for t in [0.5, 2.0, 8.0, 24.0] {
+            csv += &format!("{id},{t},{},0,0,1,0\n", scale / (1.0 + t));
+        }
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (m, d) = (dir.path().join("m.ferx"), dir.path().join("d.csv"));
+    std::fs::write(&m, model).expect("model");
+    std::fs::write(&d, csv).expect("data");
+    let opts = FitOptions {
+        method: EstimationMethod::FoceI,
+        outer_maxiter: 1,
+        run_covariance_step: false,
+        verbose: false,
+        ..Default::default()
+    };
+    let r = crate::fit_from_files(m.to_str().unwrap(), d.to_str(), None, Some(opts)).expect("fit");
+    let msg = r.warnings.iter().find(|w| w.starts_with("W_ODE_OFV_SETTLEMENT_UNCHECKED:"));
+    let msg = msg.unwrap_or_else(|| panic!("no unchecked warning in {:?}", r.warnings));
+    assert!(msg.contains("abandoned non-finite timeline"), "{msg}");
+}
+
 /// #2994 review r2, end to end on real solves: a tighter pass that clamps at `min_dt` returns
 /// a finite objective that never met its tolerance, so it is reported as unchecked rather than
 /// compared. `min_dt = 0.5` is where the fit's own tolerance (1e-6) integrates cleanly — the
 /// post-fit solver pass carries no `W_ODE_SOLVER_DIAGNOSTICS`, and the fit-side re-solve, EBE
 /// search included, is clean (the reason names the tighter side) — while 1e-7 force-accepts
-/// 144 steps there (measured: macOS arm64). At 1e-8 the fit-side re-solve clamps too (#2994
-/// review r7), which is why the fixture sits lower. The straddle is asserted, so the fixture
+/// 144 steps there (measured: macOS arm64). At 1e-9 the fit-side re-solve clamps 9,515 steps (Linux
+/// x86_64, #3735). Between them it is chance: with steps this long the objective is noise (579 at 1e-6,
+/// 2,535 at 3e-8, 9,621 at 1e-9), and the fit side clamped 17 steps at 3e-7, 312 at 3e-8, none at 1e-8
+/// or 5e-9 and 598 at 3e-9; 1e-8, used here before, had clamped. The straddle is asserted, so the fixture
 /// cannot quietly turn into one where the fit side is unclean.
 #[test]
 fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
@@ -496,9 +542,9 @@ fn a_tight_pass_that_clamped_is_reported_unchecked_not_compared() {
     assert!(msg.contains("The fit and its OFV are unaffected"), "{msg}");
     assert!(!msg.contains("not reliable"), "{msg}");
 
-    // The other side of the pair: at 1e-8 the fit-side re-solve clamps too, so the published
-    // objective rests on freeze-padded trajectories and must not be called unaffected (#3154).
-    let r = evaluate(&prep, 1e-8);
+    // The other side of the pair: at 1e-9 the fit-side re-solve clamps too, so the published
+    // objective rests on inaccurate trajectories and must not be called unaffected (#3154).
+    let r = evaluate(&prep, 1e-9);
     let msg = r
         .warnings
         .iter()

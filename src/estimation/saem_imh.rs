@@ -55,9 +55,10 @@
 //!    accepts 0 of 200 proposals. Hence the defensive mixture, and the fixed
 //!    inflation [`IMH_INFLATE`] on Γ.
 
+use ferx_model::dist::StandardNormal;
+use ferx_model::math::PortableMath;
 use nalgebra::DMatrix;
 use rand::{Rng, RngExt};
-use rand_distr::StandardNormal;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::estimation::inner_optimizer::analytic_eta_nll_gradient;
@@ -307,8 +308,8 @@ impl ImhProposal {
         if self.defensive <= 0.0 {
             return self.log_main(eta);
         }
-        let a = self.log_main(eta) + (1.0 - self.defensive).ln();
-        let b = self.log_prior(eta) + self.defensive.ln();
+        let a = self.log_main(eta) + (1.0 - self.defensive).pln();
+        let b = self.log_prior(eta) + self.defensive.pln();
         log_sum_exp2(a, b)
     }
 
@@ -371,15 +372,15 @@ fn log_sum_exp2(a: f64, b: f64) -> f64 {
         // either way there is no usable density here.
         return m;
     }
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    m + ((a - m).pexp() + (b - m).pexp()).pln()
 }
 
 /// `log` of the main component's normalising constant, minus the shared
 /// `−(p/2)·log(2π)`: `½·log|Σ⁻¹| = Σ log L_ii − (p/2)·log c`.
 fn log_norm_main_component(chol_l: &DMatrix<f64>, inflate: f64) -> f64 {
     let p = chol_l.nrows() as f64;
-    let half_log_det_prec: f64 = (0..chol_l.nrows()).map(|i| chol_l[(i, i)].ln()).sum();
-    half_log_det_prec - 0.5 * p * inflate.ln()
+    let half_log_det_prec: f64 = (0..chol_l.nrows()).map(|i| chol_l[(i, i)].pln()).sum();
+    half_log_det_prec - 0.5 * p * inflate.pln()
 }
 
 // ---------------------------------------------------------------------------
@@ -442,9 +443,15 @@ pub(crate) fn refresh_proposal(
     // the residual variance, so the curvature is the interaction form.
     let curvature_at = |eta: &[f64]| -> Option<DMatrix<f64>> {
         let t0 = std::time::Instant::now();
-        let sigma = model.is_sde().then_some(sigma_values);
-        let out =
-            eta_jacobian_and_preds(model, subject, theta, sigma, eta).and_then(|(h, f, p)| {
+        // SAEM holds `block_sigma`'s ρ at the declaration.
+        let sigma = model.is_sde().then(|| {
+            crate::sens::ode_provider::adjoint::filter_sigma(
+                sigma_values,
+                &model.residual_correlations,
+            )
+        });
+        let out = eta_jacobian_and_preds(model, subject, theta, sigma.as_deref(), eta).and_then(
+            |(h, f, p)| {
                 conditional_eta_precision(
                     model,
                     subject,
@@ -457,7 +464,8 @@ pub(crate) fn refresh_proposal(
                     sigma_values,
                     true,
                 )
-            });
+            },
+        );
         bump(&counters.map_jac_ns, t0.elapsed().as_nanos() as u64);
         bump(&counters.map_jac_evals, 1);
         out
@@ -471,8 +479,8 @@ pub(crate) fn refresh_proposal(
         g
     };
 
-    let Some((eta_hat, precision)) =
-        gn_map_refine(&gradient_at, &curvature_at, eta_warm, omega, max_steps.max(1))
+    let Some((eta_hat, precision, _)) =
+        gn_map_refine(&gradient_at, &curvature_at, eta_warm, &omega.inv, max_steps.max(1))
     else {
         counters.decline();
         return None;
@@ -564,7 +572,8 @@ pub(crate) fn eta_jacobian_and_preds(
         model, subject, None, theta, sigma, eta,
     )?;
     let (grads, var) = rows.split_at(rows.len().min(subject.observations.len()));
-    let n_eta = eta.len();
+    // Under nested levels the columns are the distinct effects, fewer than `eta` holds.
+    let n_eta = grads.first().map_or(eta.len(), |g| g.df_deta.len());
     let f: Vec<f64> = grads.iter().map(|o| o.f).collect();
     let p: Vec<f64> = var.iter().map(|o| o.f).collect();
     let h = DMatrix::from_row_iterator(
@@ -598,23 +607,26 @@ fn chol_solve(l: &DMatrix<f64>, g: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Gauss-Newton MAP refinement, returning `(η̂, H̃ at η̂)`.
+/// Gauss-Newton MAP refinement, returning `(η̂, H̃ at η̂, settled)`.
 ///
 /// Each step solves `H̃ δ = g` and moves to `η − δ`, trust-regioned at
 /// [`GN_STEP_MAHA_CAP`] in the `H̃` metric (`‖δ‖²_H̃ = gᵀδ`) and rejected
-/// outright if it would leave the prior ball ([`GN_RUNAWAY_MAHA_PER_ETA`]).
+/// outright if it would leave the prior ball ([`GN_RUNAWAY_MAHA_PER_ETA`]), `prior` its
+/// precision.
 ///
 /// Convergence ([`GN_CONVERGED_MAHA`]) and re-curvature ([`GN_RECURVE_MAHA`])
 /// are separate decisions: an earlier version used the re-curvature threshold as
 /// the convergence test too, which stopped the search after one short step and
 /// left it 7 prior SDs from the mode on the stress fixture. The curvature
-/// returned is always one built within `GN_RECURVE_MAHA` of the returned η̂.
-fn gn_map_refine(
+/// returned is always one built within `GN_RECURVE_MAHA` of the returned η̂. Last whether the
+/// search settled: its final step was shorter than that.
+pub(crate) fn gn_map_refine(
     gradient_at: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
-    curvature_at: &dyn Fn(&[f64]) -> Option<DMatrix<f64>>, eta_warm: &[f64], omega: &OmegaMatrix,
+    curvature_at: &dyn Fn(&[f64]) -> Option<DMatrix<f64>>, eta_warm: &[f64], prior: &DMatrix<f64>,
     steps: usize,
-) -> Option<(Vec<f64>, DMatrix<f64>)> {
+) -> Option<(Vec<f64>, DMatrix<f64>, bool)> {
     let n_eta = eta_warm.len();
+    let mut settled = false;
     let runaway = GN_RUNAWAY_MAHA_PER_ETA * n_eta as f64;
     let mut eta = eta_warm.to_vec();
     let mut precision = curvature_at(&eta)?;
@@ -633,12 +645,13 @@ fn gn_map_refine(
             break;
         }
         let len = len2.max(0.0).sqrt();
+        settled = len < GN_RECURVE_MAHA;
         if len < GN_CONVERGED_MAHA {
             break;
         }
         let scale = if len > GN_STEP_MAHA_CAP { GN_STEP_MAHA_CAP / len } else { 1.0 };
         let cand: Vec<f64> = (0..n_eta).map(|j| eta[j] - scale * delta[j]).collect();
-        if !cand.iter().all(|v| v.is_finite()) || quad_form(&omega.inv, &cand) > runaway {
+        if !cand.iter().all(|v| v.is_finite()) || quad_form(prior, &cand) > runaway {
             break;
         }
         eta = cand;
@@ -648,7 +661,7 @@ fn gn_map_refine(
             stale_by = 0.0;
         }
     }
-    Some((eta, precision))
+    Some((eta, precision, settled))
 }
 
 // ---------------------------------------------------------------------------
@@ -817,7 +830,7 @@ pub(crate) fn imh_steps(
         nll_ns += t0.elapsed().as_nanos() as u64;
         let log_q_prop = prop.log_q(&eta_prop);
         let log_alpha = (nll - nll_prop) + (log_q_cur - log_q_prop);
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_alpha.is_finite() && log_u < log_alpha {
             eta.copy_from_slice(&eta_prop);
             nll = nll_prop;

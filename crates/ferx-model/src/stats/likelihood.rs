@@ -1,5 +1,11 @@
+use crate::math::PortableMath;
 use crate::pk;
-use crate::stats::residual_error::{residual_rd, residual_rd2, ResidualCov};
+use crate::sens::focei_kernel::{
+    add_coupled_weights, conditional_f, data_l, GradParts, LikCtx, NonGauss, OmegaT, ParT,
+};
+use crate::stats::residual_error::{
+    residual_rd, residual_rd2, GaussianRows, ResidualCov, RowVariances,
+};
 use crate::stats::special::log_normal_cdf;
 use crate::types::*;
 use nalgebra::{DMatrix, DVector};
@@ -611,25 +617,13 @@ pub fn non_gaussian_terms(
 /// (non-finite NLL, non-PD `R`, diverged solve, unscorable term): large and finite so
 /// the optimizer is repelled, not aborted. Single home of the value (#2269): guards
 /// here and in survival / categorical / markov return it, and `gauss_newton`, `agq` and
-/// `W_NONFINITE_OBJECTIVE` compare against it. The IOV + FREM refusal deliberately
-/// uses [`IOV_FREM_REFUSAL_NLL`].
+/// `W_NONFINITE_OBJECTIVE` compare against it.
 pub const SUBJECT_SENTINEL_NLL: f64 = 1e20;
 
 /// Whether an NLL is real rather than NaN/∞ or on the [`SUBJECT_SENTINEL_NLL`] rail.
 /// `<` rather than `!=` so a sum holding a sentinel also reads unusable (#2269).
 pub fn is_usable_subject_nll(nll: f64) -> bool {
     nll.is_finite() && nll < SUBJECT_SENTINEL_NLL
-}
-
-/// What the IOV marginal returns for a subject with FREM covariate rows, which it
-/// refuses: the augmented `b̂` and block-diagonal `Σ_b` are not set up for FREM
-/// R-overrides. Named so `W_NONFINITE_OBJECTIVE` reports the refusal as such (#2267).
-pub const IOV_FREM_REFUSAL_NLL: f64 = 1e18;
-
-/// Whether the IOV marginal refuses `subject` (see [`IOV_FREM_REFUSAL_NLL`]). Only
-/// consulted for a subject scored with κ.
-pub fn iov_refuses_frem(model: &CompiledModel, subject: &Subject) -> bool {
-    model.frem_config.is_some() && subject.fremtype.iter().any(|&ft| ft > 0)
 }
 
 /// Hot-path variant taking a pre-built [`pk::event_driven::EventSchedule`] (built once
@@ -866,25 +860,67 @@ pub fn population_variance_preds_iov(
     ))
 }
 
+/// Whether a row has no residual variance because the prediction `f0` it is held at is missing.
+/// FOCE's `R⁰` reads `f(η = 0)` ([`population_variance_preds`] and its IOV twin), and that solve
+/// can stop early where the one at `η̂` finishes. The variance is then undefined, not invalid:
+/// `guard_variance` would score the row at `MIN_VARIANCE` and the EBE search would fit it
+/// exactly. The subject has no objective at this θ, as where its individual solve stops.
+///
+/// A row whose variance does not read the prediction (an additive endpoint beside a
+/// proportional one) is not missing, nor is a FREM covariate row or a row of a non-Gaussian
+/// endpoint, neither of which is scored with `R⁰`.
+pub fn variance_preds_missing(
+    model: &CompiledModel, subject: &Subject, f0: Option<&[f64]>,
+) -> bool {
+    let Some(f0) = f0.filter(|f0| f0.iter().any(|f| f.is_nan())) else {
+        return false;
+    };
+    let keys = model.error_spec.obs_keys(subject);
+    // Read for whether the variance is a number at all, which no σ changes.
+    let sigma = &model.default_params.sigma.values;
+    f0.iter().enumerate().any(|(j, &f)| {
+        #[cfg(feature = "survival")]
+        if subject.obs_cmts.get(j).is_some_and(|c| model.endpoints.contains_key(c)) {
+            return false;
+        }
+        f.is_nan()
+            && subject.fremtype.get(j).is_none_or(|&ft| ft == 0)
+            && (model.ruv_magnitude.as_ref().is_some_and(|m| m.key_reads_prediction(keys[j]))
+                || model.error_spec.variance_at_raw(keys[j], f, sigma).is_nan())
+    })
+}
+
+/// The objective of a subject [`variance_preds_missing`] holds for, recorded into `parts`.
+fn undefined_variance_nll(parts: &mut PartSink<'_>) -> f64 {
+    note(parts, "residual variance at the population prediction (η = 0)", f64::NAN);
+    SUBJECT_SENTINEL_NLL
+}
+
 /// Whether value-only predictions may come from the compiled plan
 /// ([`crate::sens::ode_provider::adjoint::plan_values`]): where the plan is bit-equal and
 /// cheaper ([`plan_value_bit_equal`]).
-pub fn plan_value_route(model: &CompiledModel) -> bool {
+pub fn plan_value_route(model: &CompiledModel, subject: &Subject) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if PLAN_VALUES_OFF.with(|c| c.get()) {
         return false;
     }
-    plan_value_bit_equal(model)
+    plan_value_bit_equal(model, subject)
 }
 
 /// The one predicate for "the plan's value is bit-equal to the native objective": a closed-form
 /// model (both sides pick the engine by [`crate::sens::provider::closed_form_walks`]), or an `[odes]` model on the exact linear path without lagtime (whose onset
-/// arithmetic is up to 5 ulp off the native walk's, measured). Shared by
+/// arithmetic is up to 5 ulp off the native walk's, measured). Not a closed-form subject whose
+/// plan carries a moving infusion end without a break
+/// ([`crate::sens::provider::closed_form_walks_ends`]; 2 ulp, measured). Shared by
 /// [`plan_value_route`] and `find_ebe_solve`'s memo and fused line search.
-pub fn plan_value_bit_equal(model: &CompiledModel) -> bool {
-    model.ode_spec.as_ref().is_none_or(|o| {
-        !model.has_lagtime() && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
-    })
+pub fn plan_value_bit_equal(model: &CompiledModel, subject: &Subject) -> bool {
+    match &model.ode_spec {
+        None => !crate::sens::provider::closed_form_walks_ends(model, subject),
+        Some(o) => {
+            !model.has_lagtime()
+                && o.effective_solver_opts().method == crate::ode::OdeMethod::Linear
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -895,14 +931,16 @@ thread_local! {
 }
 
 /// `preds` from the plan when [`plan_value_route`] admits the model and the plan serves the
-/// point; `false` when the native predictor must answer.
+/// point; `false` when the native predictor must answer: also where a prediction is not finite, since
+/// the native walk knows why (a dose time that cannot be ordered) and counts it for the fit's report.
 pub fn plan_value_preds(
     model: &CompiledModel, subject: &Subject,
     layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
     out: &mut Vec<f64>,
 ) -> bool {
-    plan_value_route(model)
+    plan_value_route(model, subject)
         && crate::sens::ode_provider::adjoint::plan_values(model, subject, layout, theta, eta, out)
+        && out.iter().all(|f| f.is_finite())
 }
 
 /// [`individual_nll_into_prepared_with_schedule`] with an optional frozen residual
@@ -996,9 +1034,10 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
     // (`ekf_rows`, #3126), at η even when this scoring freezes it.
     let ruv_scale = if frozen_var_preds.is_some() { 1.0 } else { model.residual_var_scale(eta) };
     let mut data_ll = 0.0;
+    let mut rows = GaussianRows::default();
     let has_censored_m3 = model.bloq_in_force().has_censored_row(&subject.cens);
-    let has_frem_rows = subject.fremtype.iter().any(|&ft| ft > 0);
-    if residual_cov.is_dense() && !has_censored_m3 && !has_frem_rows {
+    if residual_cov.is_dense() && !has_censored_m3 {
+        let p_obs = frem_beside_dense(model, subject, theta, eta, sigma_values, preds, p_obs);
         match dense_residual_data_term(
             model,
             subject,
@@ -1013,7 +1052,18 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
             Some(term) => data_ll += term,
             None => return SUBJECT_SENTINEL_NLL,
         }
+    } else if let Some(term) =
+        with_joint_rows(model, subject, theta, sigma_values, residual_cov, None, |ctx, p| {
+            data_l(ctx, &preds, eta, p, None)
+        })
+    {
+        match term {
+            Some(term) if term.is_finite() => data_ll += term,
+            _ => return SUBJECT_SENTINEL_NLL,
+        }
     } else {
+        let plain = ruv_mult.is_none() && residual_cov.pairs.is_empty();
+        let mut variances = RowVariances::new(&model.error_spec, sigma_values, plain);
         for (j, (&y, &f_pred)) in subject.observations.iter().zip(preds.iter()).enumerate() {
             // #905: never score a non-Gaussian-endpoint row as Gaussian. A no-op on the
             // endpoint-routed load; on a model-blind load these rows carry a NaN `f_pred` that
@@ -1034,7 +1084,7 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
                         let frem_sigma = sigma_values[fc.covariate_sigma_index];
                         let frem_v = (frem_sigma * frem_sigma).max(1e-12);
                         let resid = y - frem_pred;
-                        data_ll += resid * resid / frem_v + frem_v.ln();
+                        data_ll += resid * resid / frem_v + frem_v.pln();
                         continue;
                     }
                 }
@@ -1044,25 +1094,28 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
             // model's declaration: this row-wise branch serves a correlated model whenever
             // it has censored or FREM rows, and its ρ must be the one being estimated.
             // Identical to `residual_variance_at_scaled` when the two coincide.
-            let v_resid = row_residual_variance(
-                model,
-                err_keys[j],
-                f_var,
-                sigma_values,
-                residual_cov.pairs,
-                ruv_mult.and_then(|m| m.get(j)).map(Vec::as_slice),
-                ruv_scale,
-            );
+            let v_resid = match variances.at(err_keys[j]) {
+                Some(r) => r.rd2(f_var).0 * ruv_scale,
+                None => row_residual_variance(
+                    model,
+                    err_keys[j],
+                    f_var,
+                    sigma_values,
+                    residual_cov.pairs,
+                    ruv_mult.and_then(|m| m.get(j)).map(Vec::as_slice),
+                    ruv_scale,
+                ),
+            };
             let v = v_resid + p_obs.get(j).copied().unwrap_or(0.0);
             let cens = subject.cens.get(j).copied().unwrap_or(0);
             if model.bloq_in_force().is_censored_row(cens) {
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
-                let resid = y - f_pred;
-                data_ll += resid * resid / v + v.ln();
+                rows.add(y - f_pred, v);
             }
         }
     }
+    data_ll += rows.total();
 
     // Non-Gaussian data term: −log p for each TTE endpoint plus the discrete
     // (binary/categorical) endpoints, at the 2× OFV-scale (the whole objective is halved at
@@ -1087,6 +1140,109 @@ pub fn individual_nll_into_prepared_with_schedule_frozen(
     } else {
         SUBJECT_SENTINEL_NLL
     }
+}
+
+/// A subject's FREM pseudo-observations beside a residual covariance that couples rows, which
+/// holds none of them (`r_matrix_maybe_scaled` gives them zero rows): their predictions
+/// `θ_i + η_e` into `preds`, and `p_obs` with their own variance `EPSCOV²`.
+fn frem_beside_dense(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], sigma_values: &[f64],
+    preds: &mut [f64], mut p_obs: Vec<f64>,
+) -> Vec<f64> {
+    let config = model.frem_config.as_ref();
+    let Some(variances) = build_frem_r_override(config, &subject.fremtype, sigma_values) else {
+        return p_obs;
+    };
+    p_obs.resize(preds.len(), 0.0);
+    for (j, v) in variances.iter().enumerate() {
+        let at = config.and_then(|c| c.row(subject, j));
+        if let (Some(v), Some((t, e))) = (v, at) {
+            preds[j] = theta[t] + eta[e];
+            p_obs[j] = *v;
+        }
+    }
+    p_obs
+}
+
+/// Calls `score` with the generic kernel's view of a subject whose M3-censored rows are in a
+/// correlated residual covariance: the one definition of its terms is the kernel's
+/// ([`crate::sens::focei_kernel`]). `None` for any other subject.
+fn with_joint_rows<R>(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
+    residual_cov: ResidualCov<'_>, omega: Option<&DMatrix<f64>>,
+    score: impl FnOnce(&LikCtx<'_>, &ParT<f64>) -> R,
+) -> Option<R> {
+    if !residual_cov.is_dense() || !model.bloq_in_force().has_censored_row(&subject.cens) {
+        return None;
+    }
+    let mut params = model.default_params.clone();
+    params.theta = theta.to_vec();
+    params.sigma.values = sigma_values.to_vec();
+    params.residual_correlations = residual_cov.pairs.to_vec();
+    let rows = |l: &DMatrix<f64>| l.row_iter().map(|r| r.iter().copied().collect()).collect();
+    let omega = OmegaT::from_chol_cached(omega.map_or(vec![vec![1.0]], rows))?;
+    let p = ParT::of_with_omega(model, subject, &params, omega);
+    Some(score(&LikCtx::new(model, subject, &params), &p))
+}
+
+/// `∂/∂f` and `∂/∂η` (the residual scale's) of half the correlated rows' data term.
+pub fn joint_rows_weights(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
+    residual_cov: ResidualCov<'_>, f: &[f64], eta: &[f64],
+) -> Option<GradParts<f64>> {
+    with_joint_rows(model, subject, theta, sigma_values, residual_cov, None, |ctx, p| {
+        let mut parts = GradParts { s: vec![0.0; f.len()], q: vec![0.0; eta.len()] };
+        add_coupled_weights(ctx, f, eta, p, &mut parts)?;
+        Some(parts)
+    })?
+}
+
+/// The conditional objective of a subject whose residual covariance couples rows
+/// ([`foce_subject_nll_interaction_dense`]), its M3-censored rows by their joint probability, with
+/// the non-Gaussian term `events` in value and curvature.
+#[allow(clippy::too_many_arguments)]
+fn coupled_rows_nll(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
+    residual_cov: ResidualCov<'_>, omega: &OmegaMatrix, f: &[f64], b_hat: &DVector<f64>,
+    h: &DMatrix<f64>, p_obs: &[f64], ruv_mult: Option<&[Vec<f64>]>, interaction: bool,
+    density: Option<&crate::stats::eta_density::DensityAtMode>,
+    events: Option<(f64, DMatrix<f64>)>, mut parts: PartSink<'_>,
+) -> f64 {
+    let rows = |m: &DMatrix<f64>| -> Vec<Vec<f64>> {
+        m.row_iter().map(|r| r.iter().copied().collect()).collect()
+    };
+    let chol = Some(&omega.chol);
+    let joint =
+        with_joint_rows(model, subject, theta, sigma_values, residual_cov, chol, |ctx, p| {
+            let ng = events.as_ref().map(|(q, h)| NonGauss {
+                q: *q,
+                g: vec![0.0; b_hat.len()],
+                h: rows(h),
+            });
+            conditional_f(ctx, f, &rows(h), b_hat.as_slice(), p, ng.as_ref(), interaction)
+        });
+    if let Some(nll) = joint {
+        let nll = nll.filter(|v| v.is_finite()).unwrap_or(SUBJECT_SENTINEL_NLL);
+        note(&mut parts, "correlated residuals with censored rows", nll);
+        return nll;
+    }
+    foce_subject_nll_interaction_dense_split(
+        subject,
+        f,
+        b_hat,
+        h,
+        omega,
+        sigma_values,
+        &model.error_spec,
+        residual_cov,
+        p_obs,
+        ruv_mult,
+        model.residual_error_eta,
+        interaction,
+        density,
+        events,
+        parts,
+    )
 }
 
 /// Dense correlated-residual (block_sigma) Gaussian data term for one subject:
@@ -1258,7 +1414,7 @@ pub fn obs_nll_subject_from_preds_with_semantics(
                         let frem_sigma = sigma_values[fc.covariate_sigma_index];
                         let frem_v = (frem_sigma * frem_sigma).max(1e-12);
                         let resid = y - frem_pred;
-                        nll += 0.5 * (resid * resid / frem_v + frem_v.ln());
+                        nll += 0.5 * (resid * resid / frem_v + frem_v.pln());
                         continue;
                     }
                 }
@@ -1294,7 +1450,7 @@ pub fn obs_nll_subject_from_preds_with_semantics(
             if model.bloq_in_force().is_censored_row(cens) {
                 nll += -m3_logcdf(y, f, v.sqrt(), cens);
             } else {
-                nll += 0.5 * (v.ln() + (y - f).powi(2) / v);
+                nll += 0.5 * (v.pln() + (y - f).powi(2) / v);
             }
         }
     }
@@ -1395,13 +1551,7 @@ pub fn ekf_rows(
     // Single-pass EKF with a constant PK vector, so `TIME` resolves at t=0, as in the
     // single-pass ODE prediction path (#610). ODE-RHS `TIME` still uses the solver clock.
     let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
-    // An SDE model is always `ErrorSpec::Single` (Form C, needed for per-CMT errors, is
-    // rejected on SDE), so the observation key does not select an endpoint here; it is
-    // still read per row so the call is the scoring's own.
-    debug_assert!(
-        matches!(model.error_spec, ErrorSpec::Single(_)),
-        "EKF path reached with a non-Single error spec (per-CMT + SDE should be unreachable)"
-    );
+    // Each row's `R` takes its endpoint's error model (`CMT=n:` lines), by the key scoring uses.
     let ruv_scale = model.residual_var_scale(eta);
     let keys = model.error_spec.obs_keys(subject);
 
@@ -1409,6 +1559,26 @@ pub fn ekf_rows(
     // solve: its Kalman `R` reads the filter's own mean, so no second ODE pass is made for it.
     // Co-timed records share one update with the *first* record's `R` (`solve_ekf_g`,
     // #614/#1810); with a per-row `R` that choice is visible, and it is kept.
+    let mults = ruv_mult;
+    let correlated = model.residual_serial.as_ref().and_then(|s| {
+        crate::stats::residual_error::serial_covariance_g(
+            model,
+            subject,
+            sigma_values,
+            theta.get(s.rho_theta).copied().unwrap_or(f64::NAN),
+            ruv_scale,
+            |j, f| {
+                crate::sens::focei_kernel::serial_loadings(
+                    model,
+                    keys.get(j).copied().unwrap_or(0),
+                    sigma_values.len(),
+                    f,
+                    mults.and_then(|m| m.get(j)).map(Vec::as_slice),
+                )
+            },
+        )
+    });
+    let correlated = correlated.as_ref().map(|c| c as crate::ode::ekf::ResidualCovariance<'_, f64>);
     crate::ode::ode_predictions_ekf_with_diffusion_rows(
         ode,
         &pk.values,
@@ -1425,6 +1595,7 @@ pub fn ekf_rows(
                 ruv_scale,
             )
         },
+        correlated,
         |j| ekf_assimilated_value(model, subject, j),
     )
 }
@@ -1435,7 +1606,7 @@ pub fn ekf_rows(
 #[inline]
 pub fn ruv_scale_from(eta: &[f64], residual_error_eta: Option<usize>) -> f64 {
     match residual_error_eta {
-        Some(k) => eta.get(k).map(|&e| (2.0 * e).exp()).unwrap_or(1.0),
+        Some(k) => eta.get(k).map(|&e| (2.0 * e).pexp()).unwrap_or(1.0),
         None => 1.0,
     }
 }
@@ -1699,7 +1870,14 @@ pub fn foce_subject_nll_cov_split(
     let joint_share = try_joint_pktte_shared_solve(model, subject, theta, eta_hat.as_slice());
     let predict = || match held_preds {
         Some(p) => p.to_vec(),
-        None => model_predictions(model, subject, theta, eta_hat.as_slice()),
+        None => {
+            let (eta, mut planned) = (eta_hat.as_slice(), Vec::new());
+            if plan_value_preds(model, subject, None, theta, eta, &mut planned) {
+                planned
+            } else {
+                model_predictions(model, subject, theta, eta)
+            }
+        }
     };
     #[cfg(feature = "survival")]
     let ipreds = match &joint_share {
@@ -1735,12 +1913,30 @@ pub fn foce_subject_nll_cov_split(
     } else {
         (ipreds, Vec::new())
     };
+    let dense = residual_cov.is_dense() && !model.bloq_in_force().has_censored_row(&subject.cens);
+    let (mut ipreds, mut p_obs) = (ipreds, p_obs);
+    if dense {
+        let eta = eta_hat.as_slice();
+        p_obs = frem_beside_dense(model, subject, theta, eta, sigma_values, &mut ipreds, p_obs);
+    }
 
     // FREM R-diagonal override: for FREMTYPE > 0, use covariate sigma^2 instead
     // of the PK error model variance. Built once and passed through; None when
     // no FREM config is active.
     let frem_r_override =
         build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
+
+    // Without interaction every form below is evaluated at the mode of the search that holds
+    // the variance at `f(η = 0)` ([`population_variance_preds`]), the conditional ones beside an
+    // event or under a density too. Where that is missing there was no search and no mode.
+    let pop_preds = if interaction {
+        None
+    } else {
+        population_variance_preds(model, subject, theta, eta_hat.len())
+    };
+    if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+        return undefined_variance_nll(&mut parts);
+    }
 
     // TTE Laplace correction: add the TTE data term's η-Hessian (exact with a dual
     // program, else FD, #2437) to hrh so log|H̃| holds both curvatures. Pure-TTE subjects
@@ -1755,6 +1951,25 @@ pub fn foce_subject_nll_cov_split(
             joint_share.as_ref(),
             &mut parts,
         );
+        if residual_cov.is_dense() {
+            return coupled_rows_nll(
+                model,
+                subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                omega,
+                &ipreds,
+                eta_hat,
+                h_matrix,
+                &p_obs,
+                ruv_mult.as_deref(),
+                interaction,
+                density.as_ref(),
+                Some((tte_nll_at_mode, tte_h)),
+                parts,
+            );
+        }
         return foce_subject_nll_interaction_with_tte(
             subject,
             &ipreds,
@@ -1765,7 +1980,7 @@ pub fn foce_subject_nll_cov_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs,
-            None,
+            frem_r_override.as_deref(),
             tte_nll_at_mode,
             tte_h,
             // `interaction` alone selects FOCE/FOCEI; M3 no longer promotes (#367/#591). Known
@@ -1785,9 +2000,7 @@ pub fn foce_subject_nll_cov_split(
     // override use their covariate variance in the row-wise form.
     if density.is_some() && !interaction {
         let n = eta_hat.len();
-        let rowwise_rows = model.bloq_in_force().has_censored_row(&subject.cens)
-            || subject.fremtype.iter().any(|&ft| ft > 0);
-        if residual_cov.is_dense() && !rowwise_rows {
+        if dense {
             // A correlated residual: the dense conditional form, `½·B` left out.
             return foce_subject_nll_interaction_dense_split(
                 subject,
@@ -1803,6 +2016,7 @@ pub fn foce_subject_nll_cov_split(
                 model.residual_error_eta,
                 false,
                 density.as_ref(),
+                None,
                 parts,
             );
         }
@@ -1830,12 +2044,9 @@ pub fn foce_subject_nll_cov_split(
     // M3 no longer promotes to interaction: FOCE-M3 and FOCEI-M3 are different optima
     // (NONMEM `METHOD=1 LAPLACE` with/without INTER). Interaction routes on whether R
     // is diagonal: `block_sigma` uses `foce_subject_nll_interaction_dense` (#616);
-    // the diagonal accumulator would drop the off-diagonals. Censored or FREM rows are
-    // scored row-wise by both objectives, so `F − ½log|H̃|` stays the inner objective.
-    let rowwise = model.bloq_in_force().has_censored_row(&subject.cens)
-        || subject.fremtype.iter().any(|&ft| ft > 0);
+    // the diagonal accumulator would drop the off-diagonals.
     if interaction {
-        if !residual_cov.is_dense() || rowwise {
+        if !residual_cov.is_dense() {
             foce_subject_nll_interaction_split(
                 subject,
                 &ipreds,
@@ -1854,20 +2065,21 @@ pub fn foce_subject_nll_cov_split(
                 parts,
             )
         } else {
-            foce_subject_nll_interaction_dense_split(
+            coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                omega,
                 &ipreds,
                 eta_hat,
                 h_matrix,
-                omega,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 true,
                 density.as_ref(),
+                None,
                 parts,
             )
         }
@@ -1875,7 +2087,6 @@ pub fn foce_subject_nll_cov_split(
         // FOCE: R at the population prediction f(η=0) (NONMEM no-interaction), not the
         // linearized f0, which can extrapolate to ≤ 0 and collapse R. Skipped for additive
         // error, where both give the same R.
-        let pop_preds = population_variance_preds(model, subject, theta, eta_hat.len());
         foce_subject_nll_standard_split(
             subject,
             &ipreds,
@@ -2392,6 +2603,7 @@ pub fn foce_subject_nll_interaction_dense_cov(
         true,
         None, // no density: the wrapper's callers are Gaussian
         None,
+        None,
     )
 }
 
@@ -2415,6 +2627,8 @@ pub fn foce_subject_nll_interaction_dense_split(
     interaction: bool,
     // A density group's correction at η̂ (#1716): `c` into the prior, `½∇²c` into `H̃`.
     density: Option<&crate::stats::eta_density::DensityAtMode>,
+    // The non-Gaussian endpoints' NLL at η̂ (the caller has recorded it) and its η-Hessian.
+    events: Option<(f64, DMatrix<f64>)>,
     mut parts: PartSink<'_>,
 ) -> f64 {
     let prior_curv = crate::stats::eta_density::prior_curvature(&omega.inv, density);
@@ -2504,6 +2718,11 @@ pub fn foce_subject_nll_interaction_dense_split(
         }
         htilde[(e, e)] += own;
     }
+    let mut events_nll = 0.0;
+    if let Some((q, h)) = events {
+        htilde += h;
+        events_nll = 2.0 * q;
+    }
     let eta_prior = eta_hat.dot(&(&omega.inv * eta_hat)) + density.map_or(0.0, |d| d.c);
     note(&mut parts, "Gaussian residual term", 0.5 * data_ll);
     note(&mut parts, "random-effect prior", 0.5 * (eta_prior + omega.log_det));
@@ -2516,7 +2735,7 @@ pub fn foce_subject_nll_interaction_dense_split(
     };
     note(&mut parts, "curvature log-determinant", 0.5 * log_det_htilde);
 
-    0.5 * (data_ll + eta_prior + omega.log_det + log_det_htilde)
+    0.5 * (data_ll + events_nll + eta_prior + omega.log_det + log_det_htilde)
 }
 
 /// FOCEI NLL with the Gaussian interaction terms plus a TTE Laplace correction.
@@ -2669,17 +2888,14 @@ pub fn conditional_obs_neg2ll_terms(
         (Vec::new(), Vec::new())
     };
     let ipreds = if model.is_sde() { &ekf_ipreds[..] } else { ipreds };
-    // The joint TTE path scores its Gaussian rows with no FREM override and the
-    // legacy (uncorrelated) variance; mirror it so a joint subject's terms are its own.
+    // The joint TTE path scores its Gaussian rows with the legacy (uncorrelated) variance;
+    // mirror it so a joint subject's terms are its own.
     #[cfg(feature = "survival")]
     let joint_tte = !subject.obs_records.is_empty();
     #[cfg(not(feature = "survival"))]
     let joint_tte = false;
-    let frem_r_override = if joint_tte {
-        None
-    } else {
-        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values)
-    };
+    let frem_r_override =
+        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
     let correlations = (!joint_tte).then_some(residual_cov.pairs);
     let mut terms = vec![f64::NAN; n_obs];
     let _ = gaussian_foce_accum(
@@ -2789,7 +3005,7 @@ pub fn gaussian_foce_accum(
             }
         }
         let r = subject.observations[j] - f;
-        let term = r * r / v + v.ln();
+        let term = r * r / v + v.pln();
         if let Some(t) = row_terms.as_deref_mut() {
             t[j] = term;
         }
@@ -2900,7 +3116,7 @@ pub fn gaussian_foce_accum(
 ///
 /// Built from the same `gaussian_foce_accum` loop as the FOCEI objective, for the
 /// SAEM f-SAEM kernel (`estimation::saem_imh`, #1449). Scope: Gaussian rows with
-/// diagonal R (SDE `p_obs` added η-independently); FREM overrides, `block_sigma` and
+/// diagonal R (SDE `p_obs` added η-independently), a FREM row's its own; `block_sigma` and
 /// IIV-on-RUV are gated out by the caller. `None` on a non-finite/non-positive variance.
 #[allow(clippy::too_many_arguments)]
 pub fn conditional_eta_precision(
@@ -2910,6 +3126,7 @@ pub fn conditional_eta_precision(
 ) -> Option<DMatrix<f64>> {
     let n_eta = eta_hat.len();
     let ruv_mult = model.ruv_obs_mult(subject, theta);
+    let frem = build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
     let terms = gaussian_foce_accum(
         subject,
         ipreds,
@@ -2919,7 +3136,7 @@ pub fn conditional_eta_precision(
         model.bloq_in_force(),
         p_obs,
         n_eta,
-        None,
+        frem.as_deref(),
         model.residual_error_eta,
         ruv_scale_from(eta_hat, model.residual_error_eta),
         ruv_mult.as_deref(),
@@ -2964,7 +3181,7 @@ pub fn chol_log_det(l: &DMatrix<f64>) -> f64 {
     for i in 0..n {
         let lii = l[(i, i)];
         if lii > 0.0 {
-            ld += lii.ln();
+            ld += lii.pln();
         } else {
             return SUBJECT_SENTINEL_NLL;
         }
@@ -3291,8 +3508,8 @@ pub fn foce_subject_nll_iov_linearized(
 
 /// The parts of an IOV subject's [`foce_subject_nll_iov_linearized`] contribution, as
 /// [`foce_subject_contribution_parts`] records them without κ (#2267). `random-effect
-/// prior` is over the stacked `[η, κ]`; curvature and `R̃` carry κ columns. A FREM
-/// refusal has the one part `IOV + FREM refusal`.
+/// prior` is over the stacked `[η, κ]`; curvature and `R̃` carry κ columns. FREM rows
+/// without interaction have the one part `IOV + FREM without interaction`.
 pub fn foce_subject_iov_contribution_parts(
     model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64],
     residual_cov: crate::stats::residual_error::ResidualCov<'_>, interaction: bool,
@@ -3347,12 +3564,34 @@ pub fn foce_subject_nll_iov_linearized_split(
         (Vec::new(), Vec::new())
     };
     let ipreds = if model.is_sde() { &ekf_ipreds } else { ipreds };
-    // IOV + FREM is unsupported: the augmented b̂ vector and block-diagonal
-    // Σ_b are not set up for FREM R-overrides.  Return a sentinel NLL so the
-    // optimizer steers away from this region rather than silently ignoring FREM.
-    if iov_refuses_frem(model, subject) {
-        note(&mut parts, "IOV + FREM refusal", IOV_FREM_REFUSAL_NLL);
-        return IOV_FREM_REFUSAL_NLL;
+    let dense = residual_cov.is_dense() && !model.bloq_in_force().has_censored_row(&subject.cens);
+    let (mut own_ipreds, mut p_obs_iov) = (Vec::new(), p_obs_iov);
+    if dense {
+        own_ipreds.clone_from(ipreds);
+        let preds = &mut own_ipreds;
+        p_obs_iov =
+            frem_beside_dense(model, subject, theta, eta_hat, sigma_values, preds, p_obs_iov);
+    }
+    let ipreds = if dense { &own_ipreds } else { ipreds };
+    // FREM covariate rows: their own variance, `EPSCOV²`, over the stacked system. Their
+    // rows of `ipreds` and `h_full` are already `θ_i + η_e` and the unit `η_e` column.
+    // Without interaction they are not scored (`fit` refuses the stage,
+    // `E_IOV_FREM_METHOD`), so a direct caller is repelled like any unscorable subject.
+    let frem_r_override =
+        build_frem_r_override(model.frem_config.as_ref(), &subject.fremtype, sigma_values);
+    let has_frem_rows = model.frem_config.is_some() && subject.fremtype.iter().any(|&ft| ft > 0);
+    if has_frem_rows && !interaction {
+        note(&mut parts, "IOV + FREM without interaction", SUBJECT_SENTINEL_NLL);
+        return SUBJECT_SENTINEL_NLL;
+    }
+    // As in `foce_subject_nll_cov_split`: no mode without the prediction the search holds `R` at.
+    let pop_preds = if interaction {
+        None
+    } else {
+        population_variance_preds_iov(model, subject, theta, n_eta, n_iov, k_occ)
+    };
+    if variance_preds_missing(model, subject, pop_preds.as_deref()) {
+        return undefined_variance_nll(&mut parts);
     }
     // A density group's correction at b̂ (#1716). The stacked `Σ_b = Ω_BSV ⊕ Ω_IOV…` puts
     // the BSV block first, and a density reads BSV η only, so its inverse's BSV block is
@@ -3376,6 +3615,25 @@ pub fn foce_subject_nll_iov_linearized_split(
         let n_b = b_hat.len();
         let mut h = DMatrix::<f64>::zeros(n_b, n_b);
         h.view_mut((0, 0), (n_eta, n_eta)).copy_from(&hq);
+        if residual_cov.is_dense() {
+            return coupled_rows_nll(
+                model,
+                subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                sigma_b,
+                ipreds,
+                b_hat,
+                h_full,
+                &p_obs_iov,
+                ruv_mult.as_deref(),
+                interaction,
+                density.as_ref(),
+                Some((q, h)),
+                parts,
+            );
+        }
         return foce_subject_nll_interaction_with_tte(
             subject,
             ipreds,
@@ -3386,7 +3644,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
-            None,
+            frem_r_override.as_deref(),
             q,
             h,
             interaction,
@@ -3400,7 +3658,7 @@ pub fn foce_subject_nll_iov_linearized_split(
     // dispatcher (`foce_subject_nll_cov_split`).
     if density.is_some() && !interaction {
         let n_b = b_hat.len();
-        if residual_cov.is_dense() && !model.bloq_in_force().has_censored_row(&subject.cens) {
+        if dense {
             return foce_subject_nll_interaction_dense_split(
                 subject,
                 &ipreds,
@@ -3415,6 +3673,7 @@ pub fn foce_subject_nll_iov_linearized_split(
                 model.residual_error_eta,
                 false,
                 density.as_ref(),
+                None,
                 parts,
             );
         }
@@ -3428,7 +3687,7 @@ pub fn foce_subject_nll_iov_linearized_split(
             &model.error_spec,
             model.bloq_in_force(),
             &p_obs_iov,
-            None,
+            frem_r_override.as_deref(),
             0.0,
             DMatrix::zeros(n_b, n_b),
             false,
@@ -3442,10 +3701,8 @@ pub fn foce_subject_nll_iov_linearized_split(
     // `block_sigma` off-diagonal (#979), whose live ρ the caller passes in `residual_cov`.
     if interaction {
         // As `foce_subject_nll_cov`: dense `R` takes the dense interaction marginal over the
-        // stacked `[η, κ…]` system, except censored subjects, scored row-wise both here and
-        // in the IOV EBE search (`individual_nll_iov_frozen_in`).
-        let rowwise = model.bloq_in_force().has_censored_row(&subject.cens);
-        if !residual_cov.is_dense() || rowwise {
+        // stacked `[η, κ…]` system.
+        if !residual_cov.is_dense() {
             foce_subject_nll_interaction_split(
                 subject,
                 &ipreds,
@@ -3456,35 +3713,35 @@ pub fn foce_subject_nll_iov_linearized_split(
                 &model.error_spec,
                 model.bloq_in_force(),
                 &p_obs_iov,
-                None, // IOV + FREM unsupported (guarded above)
+                frem_r_override.as_deref(),
                 model.residual_error_eta,
                 ruv_mult.as_deref(),
-                &[],
+                residual_cov.pairs,
                 density.as_ref(),
                 parts,
             )
         } else {
-            foce_subject_nll_interaction_dense_split(
+            coupled_rows_nll(
+                model,
                 subject,
+                theta,
+                sigma_values,
+                residual_cov,
+                &sigma_b,
                 &ipreds,
                 &b_hat,
                 &h_full,
-                &sigma_b,
-                sigma_values,
-                &model.error_spec,
-                residual_cov,
                 &p_obs_iov,
                 ruv_mult.as_deref(),
-                model.residual_error_eta,
                 true,
                 density.as_ref(),
+                None,
                 parts,
             )
         }
     } else {
         // FOCE: R at f(η=0, κ=0), matching the non-IOV marginal so Ω_iov→0 reduces exactly.
         // Additive error keeps f0 (bit-identical). `kappas` has one vector per occasion.
-        let pop_preds = population_variance_preds_iov(model, subject, theta, n_eta, n_iov, k_occ);
         foce_subject_nll_standard_split(
             subject,
             &ipreds,
@@ -3803,7 +4060,8 @@ pub fn has_iov_group_record(subject: &Subject) -> bool {
 }
 
 /// Whether any scored observation can read each [`iov_occasion_groups`] entry's κ
-/// (#1911). A group owning an observation is informed. Otherwise, with
+/// (#1911). A group owning an observation is informed; a FREM covariate row (`fremtype > 0`)
+/// is not one, as no κ reaches its prediction. Otherwise, with
 /// `carries_state = false` (`$PRED`-style) it never is; else it is informed when some
 /// observation sits at or after its first record (a tie counts — conservative). A
 /// reset row counts only when `reset_reseeds` (its κ reaches predictions only through
@@ -3826,10 +4084,11 @@ pub fn iov_group_informed(
                 .zip(&subject.reset_occasions)
                 .filter(|_| reset_reseeds),
         );
+    let reads_kappa = |j: usize| subject.fremtype.get(j).is_none_or(|&ft| ft == 0);
     iov_occasion_groups(subject)
         .into_iter()
         .map(|(occ, obs_idx)| {
-            if !obs_idx.is_empty() {
+            if obs_idx.iter().any(|&j| reads_kappa(j)) {
                 return true;
             }
             if !carries_state {
@@ -3843,7 +4102,8 @@ pub fn iov_group_informed(
             };
             let first = times.fold(t0, f64::min);
             // A non-finite time: keep it, the historical behaviour.
-            !first.is_finite() || subject.obs_times.iter().any(|&t| t >= first)
+            !first.is_finite()
+                || subject.obs_times.iter().enumerate().any(|(j, &t)| t >= first && reads_kappa(j))
         })
         .collect()
 }
@@ -4158,13 +4418,14 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
         Vec::new()
     };
     let mut data_ll = 0.0;
+    let mut rows = GaussianRows::default();
     // A dense `R` (a `correlation … by` line, #1082 PR5, or a `block_sigma`
     // off-diagonal, #979) scores the whole subject with the non-IOV objective's data
     // term, on the same predicate: `R` at `f₀` for a FOCE EBE search
     // (`frozen_var_preds`), at the conditional predictions otherwise.
     let has_censored_m3 = model.bloq_in_force().has_censored_row(&subject.cens);
-    let has_frem_rows = subject.fremtype.iter().any(|&ft| ft > 0);
-    if residual_cov.is_dense() && !has_censored_m3 && !has_frem_rows {
+    if residual_cov.is_dense() && !has_censored_m3 {
+        let p_obs = frem_beside_dense(model, subject, theta, eta, sigma_values, &mut preds, p_obs);
         match dense_residual_data_term(
             model,
             subject,
@@ -4179,17 +4440,33 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
             Some(term) => data_ll += term,
             None => return SUBJECT_SENTINEL_NLL,
         }
+    } else if let Some(term) =
+        with_joint_rows(model, subject, theta, sigma_values, residual_cov, None, |ctx, p| {
+            data_l(ctx, &preds, eta, p, None)
+        })
+    {
+        match term {
+            Some(term) if term.is_finite() => data_ll += term,
+            _ => return SUBJECT_SENTINEL_NLL,
+        }
     } else {
+        let plain = ruv_mult.is_none() && !model.residual_is_dense();
+        let mut variances = RowVariances::new(&model.error_spec, sigma_values, plain);
         for (j, (&y, &f_pred)) in subject.observations.iter().zip(preds.iter()).enumerate() {
             let v = match frem_ov.as_ref().and_then(|o| o.get(j)).and_then(|x| *x) {
                 Some(vv) => vv,
                 None => {
-                    model.residual_variance_at_scaled(
-                        err_keys[j],
-                        frozen_var_preds.map_or(f_pred, |f0| f0[j]),
-                        sigma_values,
-                        ruv_mult.as_ref().map(|m| m[j].as_slice()),
-                    ) * ruv_scale
+                    let f = frozen_var_preds.map_or(f_pred, |f0| f0[j]);
+                    let v = match variances.at(err_keys[j]) {
+                        Some(r) => r.rd2(f).0,
+                        None => model.residual_variance_at_scaled(
+                            err_keys[j],
+                            f,
+                            sigma_values,
+                            ruv_mult.as_ref().map(|m| m[j].as_slice()),
+                        ),
+                    };
+                    v * ruv_scale
                 }
             };
             let v = v + p_obs.get(j).copied().unwrap_or(0.0);
@@ -4197,11 +4474,11 @@ pub fn individual_nll_iov_frozen_in<K: AsRef<[f64]>>(
             if model.bloq_in_force().is_censored_row(cens) {
                 data_ll += -2.0 * m3_logcdf(y, f_pred, v.sqrt(), cens);
             } else {
-                let resid = y - f_pred;
-                data_ll += resid * resid / v + v.ln();
+                rows.add(y - f_pred, v);
             }
         }
     }
+    data_ll += rows.total();
 
     // Non-Gaussian data term at 2× (the final 0.5 gives net 1.0×): TTE endpoints plus the
     // discrete (binary/categorical) term. Kappas are PK-only; the hazard param_fn uses BSV η,

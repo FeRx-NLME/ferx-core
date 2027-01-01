@@ -6734,7 +6734,8 @@ pub(crate) mod outer_fd_fallback {
         let held = &mode_true + DVector::from_element(mode_true.len(), 0.2);
         let log = OuterFdDeclineLog::new(1);
         log.record(0);
-        let (_, mode) = declined_salvage(false, 0, &x, p, model, s, &held, &bounds, &stage, &log);
+        let (_, mode) =
+            declined_salvage(false, 0, &x, p, model, s, &held, &bounds, &stage, &log, None);
         let mode = mode.expect("an exact salvage hands its mode back");
         assert_eq!(mode.len(), mode_true.len(), "eta and every occasion's kappa");
         let (mut to_true, mut to_held) = (0.0f64, 0.0f64);
@@ -6788,6 +6789,7 @@ pub(crate) mod outer_fd_fallback {
             &bounds,
             &opts,
             &log,
+            None,
         );
         assert_eq!((g, mode), (vec![0.0; x.len()], None));
         let w = outer_fd_fallback_warning(&pop, &log).expect("a zeroed decline warns");
@@ -6836,7 +6838,7 @@ pub(crate) mod outer_fd_fallback {
         let log = OuterFdDeclineLog::new(1);
         log.record(0);
         let (served, mode) =
-            declined_salvage(false, 0, &x, p, model, s, &stacked, &bounds, &stage, &log);
+            declined_salvage(false, 0, &x, p, model, s, &stacked, &bounds, &stage, &log, None);
         assert!(log.all_declines_exact(), "served exactly");
         // The joint mode the gradient was taken at flows back like a polished one: the full
         // stacked [η̂, κ̂] width, so `adopt_polished_modes` takes the κ̂ cells too.
@@ -6886,6 +6888,7 @@ pub(crate) mod outer_fd_fallback {
             &bounds,
             &opts,
             &log,
+            None,
         );
         assert!(mode.is_none(), "a reconverged salvage has no single mode");
         let oracle =
@@ -7024,6 +7027,7 @@ pub(crate) mod outer_fd_fallback {
                 &bounds,
                 &opts,
                 &OuterFdDeclineLog::new(1),
+                None,
             )
         };
         assert_eq!(salvage(&h_repelled).0, vec![0.0; x.len()]);
@@ -7621,6 +7625,34 @@ pub(crate) mod outer_fd_fallback {
         assert!(d.nonfinite.is_empty() && d.grad[0] > 1e200, "{:?} {:?}", d.nonfinite, d.grad);
     }
 
+    /// #3718: a coordinate with no usable probe is left at 0 and listed in `missing`. The four
+    /// coordinates are: both sides rejected; one side rejected, which takes the one-sided
+    /// difference and is not listed; both usable; and fixed, which is never probed. With the
+    /// centre rejected too, the one-sided coordinate has nothing to difference and is listed.
+    #[test]
+    fn the_gradient_helper_lists_a_coordinate_no_probe_could_form() {
+        let x = [0.0; 4];
+        let fixed = [false, false, false, true];
+        let bounds = PackedBounds { lower: vec![-10.0; 4], upper: vec![10.0; 4] };
+        let at = |v: &[f64], centre: f64| {
+            if v[0] != 0.0 || v[1] < 0.0 || v[3] != 0.0 {
+                1e20
+            } else if v.iter().all(|c| *c == 0.0) {
+                centre
+            } else {
+                1.0 + 2.0 * v[1] + 3.0 * v[2]
+            }
+        };
+        let floor = [1.0; 4];
+        let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, |v| at(v, 1.0), None);
+        assert_eq!(d.missing, vec![0]);
+        assert_eq!(d.grad[0], 0.0);
+        assert!((d.grad[1] - 2.0).abs() < 1e-8 && (d.grad[2] - 3.0).abs() < 1e-8, "{:?}", d.grad);
+        let d = central_diff_packed_gated(&x, &fixed, &floor, &bounds, |v| at(v, 1e20), None);
+        assert_eq!(d.missing, vec![0, 1]);
+        assert!((d.grad[2] - 3.0).abs() < 1e-8, "{:?}", d.grad);
+    }
+
     #[test]
     fn the_gradient_gate_leaves_floor_one_and_resolved_coordinates_alone() {
         use crate::estimation::parameterization::fd_step;
@@ -8210,8 +8242,12 @@ pub(crate) mod outer_fd_fallback {
         let blown = [best[0] + 2.0 * tau * 4.0, best[1] + 2.0 * tau * 6.0];
         let ofv_blown = best_ofv + 2.0 * tau * n_total as f64;
         let trial = |ofv: f64, contribs: &[f64], incumbent: bool| -> bool {
-            let t =
-                OuterTrial { ofv, contribs, incumbent: incumbent.then_some((best_ofv, &best[..])) };
+            let t = OuterTrial {
+                ofv,
+                contribs,
+                incumbent: incumbent.then_some((best_ofv, &best[..])),
+                rejected_step: None,
+            };
             skip_fd_salvage(&t, 0, n_obs[0], n_total)
         };
         assert!(trial(ofv_blown, &blown, true), "both gates over the line: fires");
@@ -8241,12 +8277,14 @@ pub(crate) mod outer_fd_fallback {
             ofv: ofv_blown,
             contribs: &[best[0] + tau + 1e-9, blown[1]],
             incumbent: Some((best_ofv, &best[..])),
+            rejected_step: None,
         };
         assert!(skip_fd_salvage(&t, 0, 0, n_total), "n_obs = 0: excess > τ fires");
         let t = OuterTrial {
             ofv: ofv_blown,
             contribs: &[best[0] + tau - 1e-9, blown[1]],
             incumbent: Some((best_ofv, &best[..])),
+            rejected_step: None,
         };
         assert!(!skip_fd_salvage(&t, 0, 0, n_total), "n_obs = 0: excess < τ does not");
 
@@ -8258,6 +8296,7 @@ pub(crate) mod outer_fd_fallback {
             ofv: ofv_blown,
             contribs: &blown,
             incumbent: Some((best_ofv, &best[..1])),
+            rejected_step: None,
         };
         assert!(!skip_fd_salvage(&t, 0, n_obs[0], n_total), "length mismatch: no");
     }
@@ -8386,7 +8425,12 @@ pub(crate) mod outer_fd_fallback {
         let (g_same, log_same) = assemble(
             &x_inc,
             at_inc,
-            OuterTrial { ofv: ofv_inc, contribs: &c_inc, incumbent: Some((ofv_inc, &c_inc)) },
+            OuterTrial {
+                ofv: ofv_inc,
+                contribs: &c_inc,
+                incumbent: Some((ofv_inc, &c_inc)),
+                rejected_step: None,
+            },
         );
         assert_eq!(bits(&g_plain), bits(&g_same), "an ordinary point is untouched");
         assert_eq!(log_plain.declined_indices(), vec![1]);
@@ -8395,8 +8439,12 @@ pub(crate) mod outer_fd_fallback {
         assert_eq!(log_same.skipped_salvages(), 0);
 
         // 2. Blown-up rejected point: the declining subject contributes nothing.
-        let blown =
-            OuterTrial { ofv: ofv_bad, contribs: &c_bad, incumbent: Some((ofv_inc, &c_inc)) };
+        let blown = OuterTrial {
+            ofv: ofv_bad,
+            contribs: &c_bad,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_unguarded, _) = assemble(&x_bad, at_bad, OuterTrial::unknown());
         let (g_guarded, log_guarded) = assemble(&x_bad, at_bad, blown);
         assert_eq!(log_guarded.declined_indices(), vec![1], "still a decline");
@@ -8448,8 +8496,12 @@ pub(crate) mod outer_fd_fallback {
 
         // 3. Population gate: the same blown-up subject at a point claimed better than
         //    the incumbent keeps the salvage.
-        let improving =
-            OuterTrial { ofv: ofv_inc - 1.0, contribs: &c_bad, incumbent: Some((ofv_inc, &c_inc)) };
+        let improving = OuterTrial {
+            ofv: ofv_inc - 1.0,
+            contribs: &c_bad,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_improving, log_improving) = assemble(&x_bad, at_bad, improving);
         assert_eq!(log_improving.skipped_salvages(), 0, "population gate holds");
         assert_eq!(bits(&g_improving), bits(&g_unguarded));
@@ -8458,8 +8510,12 @@ pub(crate) mod outer_fd_fallback {
         //    point keeps the salvage.
         let mut c_mild = c_bad.clone();
         c_mild[1] = c_inc[1] + 0.5 * tau * n_obs_1 as f64;
-        let mild =
-            OuterTrial { ofv: ofv_bad, contribs: &c_mild, incumbent: Some((ofv_inc, &c_inc)) };
+        let mild = OuterTrial {
+            ofv: ofv_bad,
+            contribs: &c_mild,
+            incumbent: Some((ofv_inc, &c_inc)),
+            rejected_step: None,
+        };
         let (g_mild, log_mild) = assemble(&x_bad, at_bad, mild);
         assert_eq!(log_mild.skipped_salvages(), 0, "subject gate holds");
         assert_eq!(bits(&g_mild), bits(&g_unguarded));
@@ -8567,6 +8623,182 @@ pub(crate) mod outer_fd_fallback {
         let r = st.reference(&[3.0]).expect("fresh");
         assert_eq!(r.0, 100.0, "the sentinel evaluation is not a gradient point");
         assert!(st.reference(&[2.0]).is_none(), "but it was an evaluation, so its xs is not fresh");
+    }
+
+    /// L-BFGS alone, and only after the start of a run. Mutations: the algorithm not asked; the
+    /// start not asked; `begin_run` left out.
+    #[test]
+    fn lbfgs_reads_no_gradient_at_a_step_without_an_objective() {
+        for (policy, applies) in [
+            (SalvageGuardPolicy::Off, true),
+            (SalvageGuardPolicy::LastGradientPointIfFresh, false),
+            (SalvageGuardPolicy::BestEvaluation, false),
+        ] {
+            let mut st = SalvageGuardState::new(policy);
+            assert!(!st.undefined_step(2e20), "the start");
+            st.observe(&[1.0], 100.0, vec![100.0], true, true);
+            assert!(st.undefined_step(2e20) == applies && !st.undefined_step(1e19), "{policy:?}");
+            st.begin_run();
+            assert!(!st.undefined_step(2e20), "the start of a leg");
+        }
+    }
+
+    /// A trial above the run's start is rejected by L-BFGS whatever its iterate, and only then is
+    /// the gradient's slope all that is read. The step is measured from the run's lowest point,
+    /// and a new run knows nothing of the last. Mutations: the lowest objective as the bound; the
+    /// start as the origin; `begin_run` left out; the algorithm not asked.
+    #[test]
+    fn lbfgs_rejects_a_trial_above_the_start_of_its_run() {
+        let mut st = SalvageGuardState::new(SalvageGuardPolicy::Off);
+        assert!(st.rejected_step(&[1.0, 1.0], 2e20).is_none(), "the start");
+        st.observe(&[1.0, 1.0], 100.0, vec![100.0], true, true);
+        st.observe(&[2.0, 1.0], 60.0, vec![60.0], true, true);
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 101.0), Some(vec![3.0, -1.0]));
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 99.0), None, "above the iterate only");
+        assert_eq!(st.rejected_step(&[5.0, 0.0], f64::NAN), None);
+        st.begin_run();
+        assert!(st.rejected_step(&[5.0, 0.0], 1e9).is_none());
+        st.observe(&[2.0, 1.0], 60.0, vec![60.0], true, false);
+        assert_eq!(st.rejected_step(&[5.0, 0.0], 99.0), Some(vec![3.0, -1.0]));
+        for policy in
+            [SalvageGuardPolicy::LastGradientPointIfFresh, SalvageGuardPolicy::BestEvaluation]
+        {
+            let mut st = SalvageGuardState::new(policy);
+            st.observe(&[1.0, 1.0], 100.0, vec![100.0], true, true);
+            assert_eq!(st.rejected_step(&[5.0, 0.0], 101.0), None, "{policy:?}");
+        }
+    }
+
+    /// [`slope_along`]: the slope of the whole gradient along the step for two evaluations, one
+    /// side where the other is missing, nothing where both are. Mutations: `/ dd` left out; a
+    /// failed side taken as a value; the step of the largest coordinate rather than the smallest.
+    #[test]
+    fn a_slope_along_the_step_is_the_gradients() {
+        let f = |x: &[f64]| x[0].powi(3) + 2.0 * x[0] * x[1] - (0.3 * x[2]).sin();
+        let (x, d) = ([1.2f64, -0.7, 30.0], [0.5f64, 0.0, -4.0]);
+        let grad = [3.0 * x[0] * x[0] + 2.0 * x[1], 2.0 * x[0], -0.3 * (0.3 * x[2]).cos()];
+        let dot = |a: &[f64]| a.iter().zip(&d).map(|(a, d)| a * d).sum::<f64>();
+        let wide = PackedBounds { lower: vec![-99.0; 3], upper: vec![99.0; 3] };
+        let floor = [1.0; 3];
+        let n = std::cell::Cell::new(0);
+        let counted = |v: &[f64]| {
+            n.set(n.get() + 1);
+            for k in 0..3 {
+                assert!((v[k] - x[k]).abs() <= 1.0001e-4 * (1.0 + x[k].abs()), "{v:?}");
+            }
+            f(v)
+        };
+        let g = slope_along(&x, &d, &floor, &wide, counted);
+        assert_eq!((n.get(), g[1]), (2, 0.0));
+        // Measured: 2.0e-7 two-sided, 1.4e-3 one-sided.
+        let gap = |g: &[f64]| (dot(g) / dot(&grad) - 1.0).abs();
+        assert!(gap(&g) < 2e-6, "{:e}", gap(&g));
+        for sign in [1.0, -1.0] {
+            let half = |v: &[f64]| if sign * (v[0] - x[0]) > 0.0 { 1e20 } else { f(v) };
+            let g = slope_along(&x, &d, &floor, &wide, half);
+            eprintln!("MEASURE one-sided {:e}", gap(&g));
+            assert!(gap(&g) < 1e-2, "{sign}: {:e}", gap(&g));
+        }
+        let tight = PackedBounds { lower: vec![-99.0; 3], upper: vec![x[0], 99.0, 99.0] };
+        let inside = |v: &[f64]| {
+            assert!(v[0] <= x[0]);
+            f(v)
+        };
+        assert!(gap(&slope_along(&x, &d, &floor, &tight, inside)) < 1e-2);
+        assert_eq!(slope_along(&x, &d, &floor, &wide, |_| f64::NAN), [0.0; 3]);
+        assert_eq!(slope_along(&x, &[0.0; 3], &floor, &wide, f), [0.0; 3]);
+    }
+
+    /// A subject declined at a trial that is rejected is re-solved twice, not `2·n_free` times,
+    /// for the slope its whole reconverged gradient has along the step. Mutation: the step not
+    /// passed on.
+    #[test]
+    fn a_declined_subject_at_a_rejected_trial_gives_the_slope() {
+        let (model, _, declining) = analytic_and_declining();
+        let params = &model.default_params;
+        let PackedStart { packed: x, bounds, .. } = pack_with_bounds(params);
+        let opts = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            ..FitOptions::default()
+        };
+        let eta = DVector::from_element(model.n_eta, 0.1);
+        let d: Vec<f64> = (0..x.len()).map(|k| 0.3 - 0.2 * k as f64).collect();
+        let run = |step: Option<&[f64]>| {
+            let log = OuterFdDeclineLog::new(1);
+            log.record(0);
+            crate::estimation::inner_optimizer::record_inner_solves(|| {
+                declined_salvage(
+                    true, 0, &x, params, &model, &declining, &eta, &bounds, &opts, &log, step,
+                )
+                .0
+            })
+            .0
+        };
+        let (whole, slope) = (run(None), run(Some(&d)));
+        let dot = |g: &[f64]| g.iter().zip(&d).map(|(g, d)| g * d).sum::<f64>();
+        let gap = (dot(&slope) / dot(&whole) - 1.0).abs();
+        eprintln!("MEASURE slope {} of {}, gap {gap:.2e}", dot(&slope), dot(&whole));
+        assert!(gap < 1e-4, "{gap:e}");
+        let along = slope[0] / d[0];
+        assert!(slope.iter().zip(&d).all(|(g, d)| (g - along * d).abs() <= 1e-12 * along.abs()));
+        assert_ne!(whole, slope);
+    }
+
+    /// The same under IOV, through the assembly: a population of one declined subject has its
+    /// slope for a gradient. Mutation: the step not passed on by the IOV assembly.
+    #[test]
+    fn a_declined_iov_subject_at_a_rejected_trial_gives_the_slope() {
+        let prep = crate::prepare_run("examples/warfarin_iov.ferx", Some("data/warfarin_iov.csv"))
+            .expect("prepare");
+        let (model, p) = (&prep.parsed.model, &prep.init_params);
+        // Its own subject: the seam is process-wide and goes by content.
+        let mut subject = prep.population.subjects[0].clone();
+        subject.doses[0].amt *= 1.01;
+        let pop = mk_pop(vec![subject]);
+        crate::parser::model_parser::rhs_regcode::kernel_jit::fail_plans_of(&pop.subjects[0]);
+        let PackedStart { packed: x, bounds, .. } = pack_with_bounds(p);
+        let stage = FitOptions {
+            method: EstimationMethod::FoceI,
+            interaction: true,
+            ..FitOptions::default()
+        };
+        let ebe = crate::estimation::inner_optimizer::find_ebe_for_stage(
+            model,
+            &pop.subjects[0],
+            &unpack_params(&x, p),
+            500,
+            1e-10,
+            None,
+            None,
+            0,
+            &stage,
+        );
+        let d: Vec<f64> = (0..x.len()).map(|k| 0.3 - 0.07 * k as f64).collect();
+        let run = |rejected_step: Option<&[f64]>| {
+            let trial = OuterTrial { rejected_step, ..OuterTrial::unknown() };
+            let log = OuterFdDeclineLog::new(1);
+            let g = population_gradient_sens_iov_mixed(
+                &x,
+                p,
+                model,
+                &pop,
+                std::slice::from_ref(&ebe.eta),
+                std::slice::from_ref(&ebe.kappas),
+                &bounds,
+                &stage,
+                trial,
+                &log,
+            );
+            g.iter().zip(&d).map(|(g, d)| g * d).sum::<f64>()
+        };
+        let before = SLOPE_SALVAGES.load(Ordering::Relaxed);
+        let whole = run(None);
+        let slope = run(Some(&d));
+        assert!(SLOPE_SALVAGES.load(Ordering::Relaxed) > before);
+        let gap = (slope / whole - 1.0).abs();
+        eprintln!("MEASURE iov slope {slope} of {whole}, gap {gap:.2e}");
+        assert!(gap < 1e-3, "{gap:e}");
     }
 
     /// `for_optimizer` maps each outer optimizer to the policy its acceptance test
@@ -9389,11 +9621,11 @@ fn predicted_remaining_gain_is_withheld_when_the_tight_integration_is_unfinished
     let p = &m.default_params;
     let ov = decrement_ode_override(&m, &opts).expect("integrated");
     assert_eq!(ov.max_steps, Some(100), "fixture's tight budget");
-    let (converged, unchecked, checked) = crate::pool::with_fit_scope_ode(&opts, ov, || {
+    let (unchecked, checked) = crate::pool::with_fit_scope_ode(&opts, ov, || {
         let pp = unpack_params(&x, p);
         let mu_k = compute_mu_k(&m, &pp.theta, opts.mu_referencing);
         let warm = joint_warm_starts(&ehs, &kappas);
-        let (e, _, stats, k) = run_inner_loop_warm_seeded(
+        let (e, _, _, k) = run_inner_loop_warm_seeded(
             &m,
             &pop,
             &pp,
@@ -9411,12 +9643,10 @@ fn predicted_remaining_gain_is_withheld_when_the_tight_integration_is_unfinished
             per_subject_outer_gradients_checked(&m, &pop, p, &x, &e, &k, &opts, strict, None)
                 .is_some()
         };
-        (stats.n_unconverged == 0 && stats.n_start_rejected == 0, gradients(false), gradients(true))
+        (gradients(false), gradients(true))
     })
     .expect("scope builds");
-    assert!(converged, "the truncation must not show up as an inner failure");
-    assert!(unchecked, "the truncated gradients must form, or the check is unobservable");
-    assert!(!checked, "an unfinished integration must not form gradients");
+    assert!(!unchecked && !checked, "an unfinished integration must not form gradients");
     assert_eq!(gain_with(&m, &pop, p, &x, &ehs, &kappas, &opts), None);
 
     let (m, x, ehs, kappas) = at("rk45");
@@ -10634,6 +10864,16 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
 /// start at −1242.676698 in 1933 evaluations, converged. The bound below sits under the worst
 /// of them and under −1185; −231.5 and the −1154.59 unconverged trap #2093 fixed both fail it.
 ///
+/// A gap survives from about one nearby start in four: over 120 starts (omega and sigma × 0.95
+/// to 1.05, macOS arm64) 28 ended with one before the portable math library (#1688) and 35 with
+/// it (exact test p = 0.38), and every one of the 240 fits ended below −1194. Which start has one
+/// is up to the last bits: of 40 starts moved by 1e-12 `main` reached a converged fit
+/// without a gap from 32 with `libm::exp` and from 33 with the exponential from a table, and with
+/// the closed forms as steps of their modes it was 48 and 50 of 60 (all 200 below −1209).
+/// So three fits without one are asked for, from at most ten starts around omega × 0.98 that
+/// differ by 1e-9: at a share of 0.8 fewer than three have a chance of 8e-5, at 0.1 one of 93 %.
+/// Every one of them must end below the bound.
+///
 /// The gap this test is about is the cold re-solve scoring worse than the optimizer's EBEs
 /// (#833), the trace a trapped basin leaves. On CI the final point also has one subject (7)
 /// whose EBE the Sobol screen moves to a lower individual objective (#2013's notice, filed
@@ -10649,26 +10889,50 @@ fn a_handful_of_switched_subjects_is_absorbed_into_the_running_leg() {
 #[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
 fn the_warfarin_dcm_fit_converges_with_no_start_dependence_left() {
     use crate::types::WarningCode;
-    let r = crate::fit_from_files(
-        "examples/warfarin_dcm.ferx",
-        Some("data/warfarin_dcm.csv"),
-        None,
-        None,
-    )
-    .expect("warfarin_dcm fits");
-    assert!(r.converged, "the fit must converge (OFV {})", r.ofv);
-    assert!(
-        r.ofv.is_finite() && r.ofv < -1190.0,
-        "OFV {} — measured −1219.092774 on Linux x86_64 (−231.5 was the bare head's \
-         basin, −1154.59 unconverged the #2093 failure)",
-        r.ofv
-    );
-    assert!(
-        !r.warnings_structured.iter().any(|w| w.category == WarningCode::EbeStartDependent
-            && !w.message.contains("Sobol screen (`inner_screen`)")),
-        "no start-dependence gap survives: {:?}",
-        r.warnings
-    );
+    let example = std::fs::read_to_string("examples/warfarin_dcm.ferx").expect("example");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("warfarin_dcm.ferx");
+    let (mut clean, mut seen) = (0, Vec::new());
+    for i in 0..10 {
+        let factor = 0.98 * (1.0 + 1e-9 * f64::from(i));
+        let src: String = example
+            .lines()
+            .map(|l| match l.trim_start().strip_prefix("omega ") {
+                Some(decl) => {
+                    let (name, value) = decl.split_once('~').expect("omega NAME ~ value");
+                    let value: f64 =
+                        value.split_whitespace().next().unwrap().parse().expect("value");
+                    format!("  omega {name}~ {}\n", factor * value)
+                }
+                None => format!("{l}\n"),
+            })
+            .collect();
+        std::fs::write(&path, src).expect("write model");
+        let r = crate::fit_from_files(
+            path.to_str().expect("utf-8 path"),
+            Some("data/warfarin_dcm.csv"),
+            None,
+            None,
+        )
+        .expect("warfarin_dcm fits");
+        assert!(
+            r.ofv.is_finite() && r.ofv < -1190.0,
+            "start {i}: OFV {} — measured −1219.092774 on Linux x86_64 (−231.5 was the bare \
+             head's basin, −1154.59 unconverged the #2093 failure)",
+            r.ofv
+        );
+        let gap = r.warnings_structured.iter().any(|w| {
+            w.category == WarningCode::EbeStartDependent
+                && !w.message.contains("Sobol screen (`inner_screen`)")
+        });
+        println!("start {i}: OFV {:.6}, converged {}, gap {gap}", r.ofv, r.converged);
+        seen.push((r.ofv, r.converged, gap));
+        clean += usize::from(r.converged && !gap);
+        if clean == 3 {
+            return;
+        }
+    }
+    panic!("three converged fits with no start-dependence gap: {seen:?} (OFV, converged, gap)");
 }
 
 /// The restart chain (#2093): a basin-shift restart repeats while each one is adopted and
@@ -14182,11 +14446,658 @@ fn unprofiled_stop_needs_verify_takes_every_stop_that_could_be_reported_converge
 #[test]
 fn unprofiled_verify_applies_to_foce_gradient_fits_only() {
     use nlopt::Algorithm as A;
-    assert!(unprofiled_verify_applies(A::Lbfgs, false));
-    assert!(unprofiled_verify_applies(A::Slsqp, false));
-    assert!(!unprofiled_verify_applies(A::Bobyqa, false));
-    assert!(!unprofiled_verify_applies(A::Mma, false));
-    assert!(!unprofiled_verify_applies(A::Lbfgs, true), "AGQ");
+    for fixed_ebe in [false, true] {
+        assert!(unprofiled_verify_applies(A::Lbfgs, false, fixed_ebe));
+        assert!(unprofiled_verify_applies(A::Slsqp, false, fixed_ebe));
+        assert!(!unprofiled_verify_applies(A::Bobyqa, false, fixed_ebe));
+        assert!(!unprofiled_verify_applies(A::Lbfgs, true, fixed_ebe), "AGQ");
+        assert!(!unprofiled_verify_applies(A::Mma, true, fixed_ebe), "AGQ");
+    }
+    // MMA's own stop stands on an exact gradient, and is verified on the biased one.
+    assert!(!unprofiled_verify_applies(A::Mma, false, false));
+    assert!(unprofiled_verify_applies(A::Mma, false, true));
+}
+
+/// A verification leg changes the gradient exactly where the fit's own is the fixed-EBE one,
+/// whatever interval the user set: to the exact one when only `gradient = fd` keeps the model
+/// from it (#3721), else to the reconverged one. The negatives keep the user's interval: an
+/// exact gradient, which an interval of 1 would replace by finite differences, and a model
+/// whose FD gradient already reconverges (IOV; a TTE endpoint, #1778).
+#[test]
+fn a_verification_leg_replaces_only_a_fixed_ebe_gradient() {
+    let read = |name: &str| {
+        std::fs::read_to_string(format!("examples/{name}.ferx")).expect("the example reads")
+    };
+    // (the leg's interval, whether it runs on the exact gradient's pool)
+    let interval = |src: &str, fd: bool, user: usize| {
+        let mut model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+        if fd {
+            model.gradient_method = crate::types::GradientMethod::Fd;
+        }
+        let options = FitOptions { reconverge_gradient_interval: user, ..FitOptions::default() };
+        let leg = VerifyLegSetup::new(&model, &options);
+        assert_eq!(leg.options.inner_tol, UNPROFILED_VERIFY_INNER_TOL);
+        (leg.options.reconverge_gradient_interval, leg.pool.is_some())
+    };
+    let closed_form = read("one_cpt_infusion");
+    let iov = read("warfarin_iov");
+    let sde = read("warfarin_sde");
+    for user in [0, 10] {
+        assert_eq!(interval(&closed_form, true, user), (0, true), "gradient = fd");
+        assert_eq!(interval(&closed_form, false, user), (user, false), "exact");
+        assert_eq!(interval(&sde, false, user), (user, false), "SDE");
+        assert_eq!(interval(&iov, true, user), (user, false), "IOV");
+        #[cfg(feature = "survival")]
+        assert_eq!(interval(&read("tte_exponential"), true, user), (user, false), "TTE");
+    }
+    // Neither of these holds the EBEs fixed, so MMA gets no leg on them: a user interval of 1
+    // reconverges every gradient already, and a mixture's finite differences re-solve every
+    // class's modes.
+    let serves = |src: &str, user: usize| {
+        let mut model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+        model.gradient_method = crate::types::GradientMethod::Fd;
+        let options = FitOptions { reconverge_gradient_interval: user, ..FitOptions::default() };
+        serves_fixed_ebe_gradient(&model, &options)
+    };
+    let mixture = std::fs::read_to_string("nonmem_anchor/mixture_laplace.ferx").expect("reads");
+    assert!(serves(&closed_form, 0) && serves(&closed_form, 10));
+    assert!(!serves(&closed_form, 1), "interval 1");
+    assert!(!serves(&mixture, 0), "mixture");
+}
+
+/// `gradient = fd` with an explicit gradient optimizer. The fixed-EBE gradient omits the EBE
+/// response, so L-BFGS, SLSQP and MMA stop tens of OFV units above the optimum of
+/// `one_cpt_infusion` (+38.9, +34.4 and +30.0 on macOS arm64 and on CI's Linux alike), and a
+/// leg on the same gradient stayed there (L-BFGS's gained 0.11) and called the stop converged.
+/// The leg's reconverged gradient carries each to the exact-gradient optimum. The covariance step is off, so no Newton
+/// decrement or eigenvalue can be what tells the two apart.
+///
+/// The stall is asserted above 5 OFV units (smallest measured 30.0) and the verified fit within
+/// 1e-3 of the optimum (largest measured 6.5e-10).
+///
+/// The controls: without the leg the same fit still stops high and reports converged, so the
+/// pair straddles the fix; and the exact-gradient fit stays converged at the optimum.
+#[test]
+fn a_fixed_ebe_gradient_stall_is_not_reported_converged() {
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let mut fit = |method, optimizer, leg: bool| {
+        model.gradient_method = method;
+        let opts = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            optimizer,
+            ..prep.parsed.fit_options.clone()
+        };
+        with_verify_leg(leg, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        })
+    };
+    use crate::types::GradientMethod::{Auto, Fd};
+    let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, true);
+    assert!(exact.converged && exact.ofv.is_finite(), "{:?}", exact.warnings);
+    for optimizer in [Optimizer::NloptLbfgs, Optimizer::Slsqp, Optimizer::Mma] {
+        let (stalled, _) = fit(Fd, optimizer, false);
+        let (verified, legs) = fit(Fd, optimizer, true);
+        eprintln!(
+            "{optimizer:?}: without the leg {:+.4} converged {}; with it {:+.3e} converged {}, \
+             leg gains {:?}",
+            stalled.ofv - exact.ofv,
+            stalled.converged,
+            verified.ofv - exact.ofv,
+            verified.converged,
+            legs.iter().map(|l| l.gain).collect::<Vec<_>>(),
+        );
+        assert!(
+            stalled.converged && stalled.ofv - exact.ofv > 5.0,
+            "{optimizer:?}: the fixture must still stall without the leg"
+        );
+        assert!(
+            verified.converged && (verified.ofv - exact.ofv).abs() < 1e-3,
+            "{optimizer:?}: ends {:+.4} from the optimum, converged {}: {:?}",
+            verified.ofv - exact.ofv,
+            verified.converged,
+            verified.warnings
+        );
+    }
+}
+
+/// MMA's legs run L-BFGS (#3718). `two_cpt_iv` under `gradient = fd` stops at its optimum, so
+/// the leg must leave it converged there. An MMA leg gained 5e-8 and then ran to `maxeval`,
+/// which reported this fit not converged after 107 s against 0.1 s without a leg.
+#[test]
+fn an_mma_leg_stops_at_the_optimum() {
+    let prep = crate::prepare_run("examples/two_cpt_iv.ferx", Some("data/two_cpt_iv.csv"))
+        .expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::Mma,
+        ..prep.parsed.fit_options.clone()
+    };
+    let fit = |leg| {
+        with_verify_leg(leg, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        })
+    };
+    let ((before, _), (after, legs)) = (fit(false), fit(true));
+    eprintln!("MEASURE two_cpt_iv mma: {} -> {}, {legs:?}", before.ofv, after.ofv);
+    assert!(before.converged, "fixture: MMA alone converges here");
+    assert!(!legs.is_empty(), "fixture: the stop is verified");
+    assert!(after.converged, "{:?}", after.warnings);
+    assert!((after.ofv - before.ofv).abs() < 1e-3, "{} vs {}", after.ofv, before.ofv);
+}
+
+/// A leg that could not form its gradient, or not evaluate the point it was to verify, does
+/// not verify a stop (#3718). Both Michaelis–Menten ODE models stall far above their optimum
+/// from these starts under `gradient = fd`: the inner solves, finite-differenced too, often
+/// miss the leg's tolerance, and the EBE guard then rejects the probes. Before, both were
+/// reported converged (macOS arm64): `mm_iv` 121 above; `mm_oral` 192 above, its last leg
+/// started on a rejected point and ended higher; and `mm_oral` 224 above, no probe usable, so
+/// its one leg saw a zero gradient and gained nothing.
+///
+/// Which way a fit goes from such a start turns on small changes, so the assertion is on the
+/// verdict: converged only at the optimum. That takes 14 s on macOS arm64 and 1029 s in the
+/// `Tests + coverage` job, so it runs nightly;
+/// [`a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr`] is the per-PR copy.
+#[test]
+#[cfg_attr(not(feature = "slow-tests"), ignore = "slow: opt in with --features slow-tests")]
+fn a_leg_that_cannot_judge_a_stop_does_not_verify_it() {
+    converges_only_at_the_optimum("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs, None);
+    converges_only_at_the_optimum("mm_oral", [0.75, 0.75, 1.4, 1.4], Optimizer::Slsqp, None);
+    converges_only_at_the_optimum("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp, None);
+}
+
+/// Per PR: the case whose leg starts on a rejected point, and the one whose gradient cannot be
+/// formed. The budget bounds the time on a platform that goes another way.
+#[test]
+fn a_leg_that_cannot_judge_a_stop_does_not_verify_it_per_pr() {
+    converges_only_at_the_optimum("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs, Some(20));
+    converges_only_at_the_optimum("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp, Some(20));
+}
+
+/// Fit `examples/{name}` under `gradient = fd` from its initial θ times `scale`: converged only
+/// within 0.01 of the exact gradient's optimum.
+///
+/// The leg takes the reconverged gradient, as on a model without an exact one: on the exact
+/// one these fits reach the optimum (`a_leg_on_the_exact_gradient_reaches_the_optimum`).
+fn converges_only_at_the_optimum(
+    name: &str, scale: [f64; 4], optimizer: Optimizer, fd_maxiter: Option<usize>,
+) {
+    use crate::types::GradientMethod::{Auto, Fd};
+    let prep =
+        crate::prepare_run(&format!("examples/{name}.ferx"), Some(&format!("data/{name}.csv")))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let mut init = prep.init_params.clone();
+    for (t, s) in init.theta.iter_mut().zip(scale) {
+        *t *= s;
+    }
+    let mut fit = |method, optimizer, maxiter| {
+        model.gradient_method = method;
+        let file = prep.parsed.fit_options.clone();
+        let opts = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            optimizer,
+            outer_maxiter: Option::unwrap_or(maxiter, file.outer_maxiter),
+            ..file
+        };
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(true));
+        let r =
+            with_verify_leg(true, || optimize_population(&model, &prep.population, &init, &opts));
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(false));
+        r
+    };
+    let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, None);
+    assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
+    let (fd, legs) = fit(Fd, optimizer, fd_maxiter);
+    let above = fd.ofv - exact.ofv;
+    eprintln!("MEASURE {name}: {above:+.4}, converged {}, {legs:?}", fd.converged);
+    assert!(above.is_finite());
+    // A capped fit can spend its budget before a leg.
+    assert!(fd_maxiter.is_some() || !legs.is_empty(), "{name}: fixture runs a leg");
+    assert!(!fd.converged || above < 1e-2, "{name}: converged {above:+.4} above the optimum");
+}
+
+/// Under `gradient = fd` the verification leg takes the exact gradient where the model has one
+/// (#3721), inner solves included. From these starts, 121 to 224 above the optimum on the
+/// reconverged gradient, every fit ends at it, converged, and every coordinate is formed.
+#[test]
+fn a_leg_on_the_exact_gradient_reaches_the_optimum() {
+    use crate::types::GradientMethod::{Auto, Fd};
+    for (name, scale, optimizer) in [
+        ("mm_iv", [1.3, 0.7, 1.2, 1.0], Optimizer::NloptLbfgs),
+        ("mm_oral", [0.75, 0.75, 1.4, 1.4], Optimizer::Slsqp),
+        ("mm_oral", [1.3, 0.7, 1.2, 0.8], Optimizer::Slsqp),
+    ] {
+        let prep =
+            crate::prepare_run(&format!("examples/{name}.ferx"), Some(&format!("data/{name}.csv")))
+                .expect("prepares");
+        let mut model = prep.parsed.model;
+        let mut init = prep.init_params.clone();
+        for (t, s) in init.theta.iter_mut().zip(scale) {
+            *t *= s;
+        }
+        let mut fit = |method, optimizer, leg| {
+            model.gradient_method = method;
+            let opts = FitOptions {
+                verbose: false,
+                run_covariance_step: false,
+                optimizer,
+                ..prep.parsed.fit_options.clone()
+            };
+            with_verify_leg(leg, || optimize_population(&model, &prep.population, &init, &opts))
+        };
+        let (exact, _) = fit(Auto, Optimizer::NloptLbfgs, true);
+        assert!(exact.converged && exact.ofv.is_finite(), "{name}: {:?}", exact.warnings);
+        let (stalled, _) = fit(Fd, optimizer, false);
+        let (fd, legs) = fit(Fd, optimizer, true);
+        eprintln!(
+            "MEASURE {name}: {:+.4} without the leg, {:+.3e} with it",
+            stalled.ofv - exact.ofv,
+            fd.ofv - exact.ofv
+        );
+        assert!(stalled.ofv - exact.ofv > 5.0, "{name}: the main search stays on fd");
+        assert!(legs.iter().all(|l| l.unformed == 0), "{name}: {legs:?}");
+        assert!(fd.converged, "{name}: {:?}", fd.warnings);
+        assert!((fd.ofv - exact.ofv).abs() < 1e-2, "{name}: {} vs {}", fd.ofv, exact.ofv);
+    }
+}
+
+/// The population gradient reports how many of its own coordinates no probe could form
+/// (#3718), and nothing of an earlier one's. With an unreachable inner tolerance, no iterations
+/// to spend and no unconverged subject allowed, the EBE guard rejects the probes that move the
+/// modes, so the reconverged gradient at interval 2's first evaluation misses coordinates: all
+/// but σ's. Its second evaluation takes the exact gradient, which misses none, and neither
+/// does the reconverged one at the ordinary inner settings.
+#[test]
+fn the_population_gradient_reports_its_own_unformed_coordinates() {
+    let log = OuterFdDeclineLog::new(1);
+    log.record_unformed(&GatedDiff { grad: vec![0.0; 4], nonfinite: vec![1], missing: vec![0, 3] });
+    assert_eq!(log.unformed.load(std::sync::atomic::Ordering::Relaxed), 3, "both kinds");
+
+    let prep = crate::prepare_run("examples/one_cpt_iv.ferx", Some("data/one_cpt_iv.csv"))
+        .expect("prepares");
+    let (model, pop, params) = (&prep.parsed.model, &prep.population, &prep.init_params);
+    let n = pop.subjects.len();
+    let crate::estimation::parameterization::PackedStart { packed: x, bounds, .. } =
+        crate::estimation::parameterization::pack_with_bounds(params);
+    let base = FitOptions { reconverge_gradient_interval: 2, ..prep.parsed.fit_options.clone() };
+    let (ehs, hms, _, kappas) = run_inner_loop_warm(
+        model,
+        pop,
+        params,
+        base.inner_maxiter,
+        base.inner_tol,
+        None,
+        None,
+        0,
+        0,
+    );
+    let starved = FitOptions {
+        inner_tol: 1e-300,
+        inner_maxiter: 0,
+        max_unconverged_frac: 0.0,
+        min_obs_for_convergence_check: 0,
+        ..base.clone()
+    };
+    let free = packed_fixed_mask(params).iter().filter(|f| !**f).count();
+    let declines = OuterFdDeclineLog::new(n);
+    let mut idx = 0;
+    let mut unformed = |opts: &FitOptions| {
+        let g = population_gradient(
+            &x,
+            n,
+            params,
+            model,
+            pop,
+            &ehs,
+            &hms,
+            &kappas,
+            &bounds,
+            opts,
+            &mut idx,
+            OuterTrial::unknown(),
+            &declines,
+        );
+        (g.iter().filter(|v| **v != 0.0).count(), declines.unformed.load(Ordering::Relaxed))
+    };
+    let (formed, missing) = unformed(&starved);
+    assert!(missing > 0 && formed + missing == free, "{formed} formed, {missing} not");
+    assert_eq!(unformed(&starved), (free, 0), "exact");
+    assert_eq!(unformed(&base), (free, 0), "reconverged, every probe scored");
+}
+
+/// The two vetoes on a leg that passed the settle test (#3718), scripted, each beside the same
+/// leg without its cause.
+#[test]
+fn a_settled_leg_with_no_gradient_or_no_start_is_not_verified() {
+    use nlopt::{FailState as F, SuccessState as S};
+    let fail: NloptReturn = Err((F::Failure, 0.0));
+    let leg = |ret, best: f64, first: Option<f64>, unformed| UnprofiledLeg {
+        ret,
+        gain: first.map_or(f64::NAN, |f| f - best),
+        best: Some(best),
+        first,
+        unformed,
+    };
+    let run = |legs: Vec<UnprofiledLeg>| {
+        let mut it = legs.into_iter();
+        let (_, end, verified, _) = unprofiled_verify_legs(
+            fail,
+            true,
+            |r| unprofiled_stop_needs_verify(r, false, true, true),
+            || 100,
+            |_| it.next(),
+        );
+        (end, verified)
+    };
+    assert_eq!(run(vec![leg(fail, 1.0, Some(1.0), 0)]), (PolishEnd::Settled, true));
+    assert_eq!(
+        run(vec![leg(fail, 1.0, Some(1.0), 3)]),
+        (PolishEnd::GradientUnformed { coordinates: 3 }, false)
+    );
+    // Only the last leg's gradient counts: a later leg formed its own.
+    let recovered = vec![leg(fail, 1.0, Some(9.0), 3), leg(fail, 1.0, Some(1.0), 0)];
+    assert_eq!(run(recovered), (PolishEnd::Settled, true));
+    // `mm_oral`'s measured legs: the second, off a rejected start, ended 1670 higher.
+    let first = || leg(fail, -261.095, Some(-256.998), 0);
+    assert_eq!(run(vec![first(), leg(fail, 1409.077, None, 0)]), (PolishEnd::StartRejected, false));
+    assert_eq!(
+        run(vec![first(), leg(fail, 1409.077, Some(1410.0), 0)]),
+        (PolishEnd::Settled, true)
+    );
+    // Every leg's start rejected, each ending lower: the cap, for the same reason.
+    let falling = (0..MAX_POLISH_LEGS).map(|k| leg(fail, -(k as f64), None, 0)).collect();
+    assert_eq!(run(falling), (PolishEnd::StartRejected, false));
+    // A leg the budget ended keeps its budget verdict.
+    let spent = leg(Ok((S::MaxEvalReached, 0.0)), 1.0, None, 3);
+    assert_eq!(run(vec![spent]), (PolishEnd::Settled, false));
+}
+
+/// Legs that never scored the stop, because the EBE guard rejected the first one's start, do
+/// not replace it by a worse point (#3722): the fit reports the stop, its gradient and its EBEs,
+/// as not converged. `mm_oral` with `gradient = fd`, `slsqp` and a budget of 20 went from
+/// −340.69 to 371.97 on macOS arm64 and improved on Linux (before #1688), so the loss is forced here
+/// (`UNPROFILED_VERIFY_LOSE_THE_STOP`).
+#[test]
+fn legs_that_never_scored_the_stop_do_not_replace_it_by_a_worse_point() {
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::NloptLbfgs,
+        ..prep.parsed.fit_options.clone()
+    };
+    let fit = |leg| {
+        with_verify_leg(leg, || {
+            optimize_population(&prep.parsed.model, &prep.population, &prep.init_params, &opts)
+        })
+    };
+    let (stop, _) = fit(false);
+    let lose = |rejected| {
+        HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
+        UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(Some(rejected)));
+        let r = fit(true);
+        UNPROFILED_VERIFY_LOSE_THE_STOP.with(|c| c.set(None));
+        r
+    };
+    // The same legs behind a first one that did score its start replace the stop.
+    let (replaced, legs) = lose(false);
+    assert!(legs[0].first.is_some() && replaced.ofv > stop.ofv + 0.1, "{}", replaced.ofv);
+    let (after, legs) = lose(true);
+    let held_at_restored = HELD_SOLVE_AT_RESTORED.with(|c| c.get());
+    assert_eq!(held_at_restored, Some(true), "the stop's own EBE state");
+    eprintln!("MEASURE lost stop: {} -> {}, {legs:?}", stop.ofv, after.ofv);
+    assert!(legs[0].first.is_none(), "fixture: its start was rejected");
+    let lowest = legs.iter().filter_map(|l| l.best).fold(f64::INFINITY, |a, b| {
+        assert!(b.is_finite());
+        a.min(b)
+    });
+    assert!(lowest > stop.ofv + 0.1, "fixture: the legs ended above the stop: {lowest}");
+    assert!(stop.converged && !after.converged);
+    assert_eq!(after.params.theta, stop.params.theta);
+    assert_eq!(after.ofv, stop.ofv);
+    assert_eq!(after.final_gradient, stop.final_gradient, "the stop's own gradient");
+    assert_eq!(after.eta_hats, stop.eta_hats, "the stop's own EBEs");
+    let warned = |w: &String| w.contains("stopped at a point that could not be verified");
+    assert!(after.warnings.iter().any(warned), "{:?}", after.warnings);
+
+    let lost = |end, scored, legs| legs_lost_the_stop(end, scored, -340.69, legs);
+    let (settled, rejected) = (PolishEnd::Settled, Some(PolishEnd::StartRejected));
+    let capped = PolishEnd::LegCapReached { last_gain: 1.0 };
+    assert_eq!(lost(settled, false, Some(371.97)), rejected);
+    assert_eq!(lost(capped, false, Some(371.97)), rejected);
+    // Its gradient is missing at the legs' end, not at the stop the fit reports.
+    let unformed = PolishEnd::GradientUnformed { coordinates: 7 };
+    assert_eq!(lost(unformed, false, Some(371.97)), rejected);
+    assert_eq!(lost(unformed, false, Some(-440.79)), None);
+    assert_eq!(lost(PolishEnd::BudgetSpent, false, Some(371.97)), Some(PolishEnd::BudgetSpent));
+    // Lower, or within the scoring's own spread; no leg; a leg that did score the stop.
+    assert_eq!(lost(settled, false, Some(-440.79)), None);
+    assert_eq!(lost(settled, false, Some(-340.65)), None);
+    assert_eq!(lost(settled, false, None), None);
+    assert_eq!(lost(settled, true, Some(371.97)), None);
+}
+
+/// The unformed-coordinate count is read at the leg's best point, also where that point was
+/// first scored without a gradient and scores a little higher with one, as under SLSQP. A
+/// gradient at another, higher point leaves it alone.
+#[test]
+fn a_leg_counts_unformed_coordinates_at_its_best_point() {
+    let mut best = BestPoint::new();
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.0, 2.0], 5.0), "the first point");
+    best.observe(1, &[1.0, 2.0], 5.0, 5.0);
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.5, 2.0], 4.9), "a lower one");
+    assert!(gradient_is_at_the_incumbent(best.get(), &[1.0, 2.0], 5.01), "the same one again");
+    assert!(!gradient_is_at_the_incumbent(best.get(), &[1.5, 2.0], 5.0), "another one");
+}
+
+/// The same through a fit with `slsqp`, whose line search scores the points it accepts without
+/// a gradient first: a leg's count comes from the last gradient at its best point. It came
+/// from an earlier one, so a leg could report 0 where seven coordinates had no gradient
+/// (`mm_oral`, `gradient = fd`).
+#[test]
+fn an_slsqp_leg_counts_unformed_coordinates_at_its_best_point() {
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = crate::types::GradientMethod::Fd;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::Slsqp,
+        ..prep.parsed.fit_options.clone()
+    };
+    LEG_COUNT_AT_BEST.with(|c| c.borrow_mut().clear());
+    LEG_GRADIENT_POINTS.with(|p| *p.borrow_mut() = Some(Vec::new()));
+    with_verify_leg(true, || {
+        optimize_population(&model, &prep.population, &prep.init_params, &opts)
+    });
+    LEG_GRADIENT_POINTS.with(|p| *p.borrow_mut() = None);
+    let counts = LEG_COUNT_AT_BEST.with(|c| c.take());
+    eprintln!("MEASURE slsqp counts: {counts:?}");
+    let at_best: Vec<_> = counts.iter().filter_map(|&(n, at)| Some((n, at?))).collect();
+    assert!(at_best.iter().any(|&(_, at)| at > 1), "fixture: a leg moved: {counts:?}");
+    assert!(at_best.iter().all(|&(n, at)| n == at), "{counts:?}");
+}
+
+/// A verification leg whose exact gradient is not finite takes the reconverged gradient, not
+/// the fixed-EBE one it verifies a stop of (#3718).
+#[test]
+fn a_leg_without_a_finite_exact_gradient_reconverges() {
+    use crate::types::GradientMethod::Fd;
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    model.gradient_method = Fd;
+    let (model, pop, init) = (&model, &prep.population, &prep.init_params);
+    let options = prep.parsed.fit_options.clone();
+    let x = pack_params(init);
+    let bounds = compute_bounds(init);
+    let mu_k = compute_mu_k(model, &init.theta, options.mu_referencing);
+    let solve = inner_solve_polled(model, pop, init, &mu_k, None, &options, None);
+    let gradient = |interval: usize| {
+        let o = FitOptions { reconverge_gradient_interval: interval, ..options.clone() };
+        let log = OuterFdDeclineLog::new(pop.subjects.len());
+        population_gradient(
+            &x,
+            pop.subjects.len(),
+            init,
+            model,
+            pop,
+            &solve.etas,
+            &solve.h_mats,
+            &solve.kappas,
+            &bounds,
+            &o,
+            &mut 0,
+            OuterTrial::unknown(),
+            &log,
+        )
+    };
+    let (fixed_ebe, reconverged) = (gradient(0), gradient(1));
+    let far = |a: &[f64], b: &[f64]| {
+        a.iter().zip(b).fold(0.0, |m: f64, (a, b)| {
+            assert!(a.is_finite() && b.is_finite());
+            m.max((a - b).abs())
+        })
+    };
+    assert!(far(&fixed_ebe, &reconverged) > 1.0, "fixture: the two gradients differ");
+    let pool = crate::pool::ExactGradientPool::lease(&options).expect("a pool");
+    let in_leg = pool.run(|| {
+        EXACT_GRADIENT_NOT_FINITE.with(|c| c.set(true));
+        let g = gradient(0);
+        EXACT_GRADIENT_NOT_FINITE.with(|c| c.set(false));
+        g
+    });
+    let gap = far(&in_leg, &reconverged);
+    eprintln!(
+        "MEASURE fallback: to reconverged {gap:.3e}, to fixed-EBE {:.3e}",
+        far(&in_leg, &fixed_ebe)
+    );
+    assert!(gap < 1e-2, "{gap}");
+}
+
+/// The fallback warning of a `gradient = fd` fit is about its re-run, and does not deny the
+/// reported method; any other fit's keeps its own sentence.
+#[test]
+fn a_restart_only_fallback_warning_says_so() {
+    let prep =
+        crate::prepare_run("examples/warfarin.ferx", Some("data/warfarin.csv")).expect("prepares");
+    let log = OuterFdDeclineLog::new(prep.population.subjects.len());
+    log.record(0);
+    let warn = |restart| {
+        outer_fd_fallback_warning_in(&prep.population, &log, restart).expect("a decline warns")
+    };
+    let (restart, fit) = (warn(true), warn(false));
+    assert!(restart.contains("during the re-run that verified the optimizer's stop"), "{restart}");
+    assert!(restart.contains("The search before it ran on finite differences"), "{restart}");
+    assert!(!restart.contains("model-level route"), "{restart}");
+    assert!(fit.contains("held during this fit") && fit.contains("model-level route"), "{fit}");
+    assert!(!fit.contains("re-run"), "{fit}");
+}
+
+/// A fit picks the re-run's wording under `gradient = fd` only.
+#[test]
+fn a_fd_fits_fallback_warning_is_about_its_restart() {
+    use crate::types::GradientMethod::{Auto, Fd};
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let (mut model, mut pop) = (prep.parsed.model, prep.population);
+    // A dose no other test has: the seam matches a subject by content, for the whole process.
+    pop.subjects[0].doses = vec![DoseEvent::new(0.0, 100.5, 1, 100.0, false, 0.0)];
+    pop.subjects[0].id = "DECLINES_IN_THE_RESTART".into();
+    crate::parser::model_parser::rhs_regcode::kernel_jit::fail_plans_of(&pop.subjects[0]);
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::NloptLbfgs,
+        ..prep.parsed.fit_options.clone()
+    };
+    let mut about_the_restart = |method| {
+        model.gradient_method = method;
+        let (r, legs) =
+            with_verify_leg(true, || optimize_population(&model, &pop, &prep.init_params, &opts));
+        assert!(!legs.is_empty(), "fixture: a leg ran");
+        let w = r.warnings.iter().find(|w| w.contains("exact analytic outer gradient at the EBE"));
+        w.expect("the declined subject is reported").contains("during the re-run")
+    };
+    assert!(about_the_restart(Fd));
+    assert!(!about_the_restart(Auto));
+}
+
+/// The slow re-run of a wide model's stop is announced once (#3721), above 64 free
+/// parameters, and only on the reconverged gradient.
+#[test]
+fn a_restart_says_what_it_cost_or_that_it_was_exact() {
+    assert_eq!(costly_restart_warning(64), None);
+    let w = costly_restart_warning(65).expect("above the limit");
+    assert!(w.contains("re-solves every subject's EBEs 130 times"), "{w}");
+    assert!(w.contains("twice for each of 65 free parameters"), "{w}");
+    assert!(w.contains("can take most of the fit's time"), "{w}");
+    assert!(w.contains("This model has no exact gradient"), "{w}");
+
+    let prep =
+        crate::prepare_run("examples/one_cpt_infusion.ferx", Some("data/one_cpt_infusion.csv"))
+            .expect("prepares");
+    let mut model = prep.parsed.model;
+    let opts = FitOptions {
+        verbose: false,
+        run_covariance_step: false,
+        optimizer: Optimizer::NloptLbfgs,
+        ..prep.parsed.fit_options.clone()
+    };
+    let mut announced = |method, limit, no_exact| {
+        model.gradient_method = method;
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(no_exact));
+        COSTLY_RESTART_ABOVE.with(|o| o.set(limit));
+        let (r, legs) = with_verify_leg(true, || {
+            optimize_population(&model, &prep.population, &prep.init_params, &opts)
+        });
+        COSTLY_RESTART_ABOVE.with(|o| o.set(None));
+        VERIFY_LEG_NO_EXACT_GRADIENT.with(|c| c.set(false));
+        assert!(!legs.is_empty(), "fixture: a leg ran");
+        let count = |text| r.warnings.iter().filter(|w| w.contains(text)).count();
+        (
+            count("which can take most of the fit's time"),
+            count("was verified by a re-run on the exact analytic gradient"),
+        )
+    };
+    use crate::types::GradientMethod::{Auto, Fd};
+    // (slow re-run, re-run on the exact gradient)
+    assert_eq!(announced(Fd, Some(0), true), (1, 0));
+    assert_eq!(announced(Fd, None, true), (0, 0), "a small model");
+    assert_eq!(announced(Fd, Some(0), false), (0, 1), "the leg takes the exact gradient");
+    assert_eq!(announced(Auto, Some(0), true), (0, 0), "the fit is on the exact gradient");
+}
+
+/// Each veto's warning names its own cause and not the other's, the verdict, and the way out.
+#[test]
+fn the_unverified_stop_warnings_name_their_cause() {
+    let gradient = gradient_unformed_warning(3);
+    let start = verify_start_rejected_warning();
+    assert!(gradient.contains("gradient could not be formed for 3 parameter(s)"), "{gradient}");
+    assert!(gradient.contains("could not be evaluated on either side"), "{gradient}");
+    assert!(gradient.contains("may be far from the optimum"), "{gradient}");
+    assert!(start.contains("could not be verified"), "{start}");
+    assert!(start.contains("too many subjects' EBEs did not converge"), "{start}");
+    assert!(!gradient.contains("EBEs") && !start.contains("could not be formed"));
+    for w in [gradient, start] {
+        assert!(w.contains("not reported as converged"), "{w}");
+        assert!(w.contains("Remove `gradient = fd` if it is set"), "{w}");
+        assert!(w.contains("or use `optimizer = bobyqa`"), "{w}");
+    }
 }
 
 /// Every exit of the #2462 loop, with the legs scripted.
@@ -14209,6 +15120,7 @@ fn unprofiled_verify_legs_settle_cap_and_budget() {
                     gain,
                     best,
                     first: best.map(|b: f64| b + gain),
+                    unformed: 0,
                 })
             },
         );
@@ -14335,6 +15247,8 @@ fn a_spent_verification_budget_is_not_sent_to_the_plateau_check() {
     // The latched, budget-spent stop: final under the leg, judged without it.
     assert!(!stop_needs_plateau_check_after_legs(true, P::BudgetSpent, false, true, true));
     assert!(stop_needs_plateau_check_after_legs(false, P::BudgetSpent, false, true, true));
+    // Nor does a stop no leg scored.
+    assert!(!stop_needs_plateau_check_after_legs(true, P::StartRejected, false, true, true));
     // Every other end leaves #1530's rule as it was.
     for end in [P::NotNeeded, P::Settled, P::Skipped, P::LegCapReached { last_gain: 1.0 }] {
         assert!(stop_needs_plateau_check_after_legs(true, end, false, true, true));
@@ -16336,8 +17250,9 @@ fn ground(legs: &[UnprofiledLeg]) -> bool {
 }
 
 /// The pair a #2645 slow test compares — the fit with the passes `off` and the fit with the
-/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) whose `off` fit
-/// does not grind and on which the test's `premise` (its straddle: the kind of leg it is about
+/// passes `on` — from the first of twelve fixed starts ([`cold_mode_fit`]) where neither fit
+/// grinds (a kept leg may, and is then rightly not verified: one of 24 starts of
+/// `newton_wins.csv`, while 10 of 24 ground in the `off` fit before #3735) and on which the test's `premise` (its straddle: the kind of leg it is about
 /// actually ran) holds; the claims are then asserted on that pair. These fixtures have subjects with second EBE modes, so which trajectory a
 /// start takes is chaotic: measured (#2706) over starts moved by a relative 1e-9, 3 of 10
 /// grind on `both_rounds.csv` and 31 of 50 on `cold_loses.csv` on unchanged code (22 of 50
@@ -16358,7 +17273,7 @@ fn cold_mode_pair(
         // The `on` fit's final restore is the one a test reads the probe of.
         HELD_SOLVE_AT_RESTORED.with(|c| c.set(None));
         let (on_fit, on_legs) = cold_mode_fit(csv, on, jitter);
-        if !premise(&off_legs, &on_legs) {
+        if ground(&on_legs) || !premise(&off_legs, &on_legs) {
             tried.push((on_fit.ofv, on_legs.len()));
             continue;
         }
@@ -16942,8 +17857,46 @@ fn a_quadrature_polish_that_cannot_take_its_predicted_gain_is_stalled() {
         assert_eq!(quadrature_polish_end(end, Some(38.3), &failure), end);
         assert_eq!(quadrature_polish_end(end, None, &failure), end);
     }
-    let w = polish_stalled_warning(38.3);
-    assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+}
+
+/// The stalled-polish warning asks for the tolerances to refit with where the fit integrates an ODE,
+/// 100 times below its own and not below the engine's floors, and blames a switching mode where
+/// nothing integrates or nothing is left to tighten. Mutations: the matrix exponential not asked;
+/// the floors dropped; the tolerances of the options in place of the model's.
+#[test]
+fn the_stalled_polish_warning_names_the_tolerances_of_a_model_that_integrates() {
+    let with = |structure: &str, options: &str| {
+        let model = crate::parser::model_parser::parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(5, 0.1, 50)\n  theta TVV(50, 5, 500)\n  omega ETA_CL ~ 0.09\n  \
+             sigma S ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n\
+             [structural_model]\n  {structure}\n[error_model]\n  DV ~ proportional(S)\n\
+             [fit_options]\n  method = laplace\n{options}"
+        ))
+        .expect("parses");
+        let w = polish_stalled_warning(38.3, &model);
+        assert!(w.contains("3.830e1") && w.contains("not reported as converged"), "{w}");
+        w
+    };
+    let ode = "ode(obs_cmt=central, states=[central])\n[odes]\n  \
+               d/dt(central) = -CL/V * central / (1 + 0.01 * central)";
+    let linear =
+        "ode(obs_cmt=central, states=[central])\n[odes]\n  d/dt(central) = -CL/V * central";
+    for (structure, options, named) in [
+        (ode, "  ode_reltol = 1e-4\n  ode_abstol = 1e-8\n", Some(("1e-6", "1e-10"))),
+        (ode, "  ode_reltol = 1e-11\n  ode_abstol = 1e-14\n", Some(("1e-12", "1e-14"))),
+        (ode, "  ode_reltol = 1e-12\n  ode_abstol = 1e-14\n", None),
+        (linear, "  ode_method = linear\n", None),
+        ("pk one_cpt_iv(cl=CL, v=V)", "", None),
+    ] {
+        let w = with(structure, options);
+        match named {
+            Some((r, a)) => {
+                let want = format!("`ode_reltol = {r}` and `ode_abstol = {a}`");
+                assert!(w.contains(&want), "{options}: {w}");
+            }
+            None => assert!(!w.contains("ode_") && w.contains("switch"), "{options}: {w}"),
+        }
+    }
 }
 
 /// #2675, #3176, #3386: `outer_cache_warm_starts` hands every model the joint `η̂ ++ κ̂`
@@ -18362,4 +19315,95 @@ fn line_search_returns_the_accepted_probes_solved_modes() {
             panic!("no probe at a non-descent direction")
         });
     assert_eq!((alpha, solved.is_none()), (0.0, true));
+}
+
+/// With several κ per occasion a segment has fewer inputs than its subject has random effects,
+/// and its steps run along the inputs' own directions (`ode_loop::Basis`): the FOCEI packed
+/// gradient of such a subject against the reconverged differences. A nonlinear elimination, a lag time and a switch time a κ moves, an infusion, a
+/// steady-state dose, and a dose into what the occasion before left. The stiff steppers' bodies
+/// are `a_segment_along_its_own_directions_is_the_one_along_the_etas`'s.
+///
+/// Measured worst `|a − fd| / (1 + |fd|)` at `ode_reltol = 1e-10`: 3.2e-6 (`rk45`), 3.7e-6
+/// (`rodas5p`, 100 s of differences, so not run here).
+///
+/// Mutations, each red here: `run_loop_rev` without `Jᵀȳ_η`, without `gather`, or without the
+/// curvature's `expand`; `run_loop` without `expand`.
+#[test]
+fn a_kappa_rich_ode_subjects_gradient_matches_the_reconverged_differences() {
+    use crate::estimation::parameterization::{pack_with_bounds, PackedStart};
+    const MODEL: &str = r#"
+[parameters]
+  theta TVVM(8.0, 0.1, 100.0)
+  theta TVKM(3.0, 0.1, 50.0)
+  theta TVV(20.0, 1.0, 200.0)
+  theta TVKA(1.1, 0.05, 10.0)
+  theta TVLAG(0.4, 0.01, 2.0)
+  theta TVSW(3.2, 0.5, 6.0)
+  omega ETA_VM ~ 0.09
+  omega ETA_V ~ 0.05
+  kappa K_VM ~ 0.04
+  kappa K_KM ~ 0.03
+  kappa K_V ~ 0.02
+  kappa K_KA ~ 0.05
+  kappa K_LAG ~ 0.02
+  kappa K_SW ~ 0.01
+  sigma PROP ~ 0.02
+[individual_parameters]
+  VM = TVVM * exp(ETA_VM + K_VM)
+  KM = TVKM * exp(K_KM)
+  V = TVV * exp(ETA_V + K_V)
+  KA = TVKA * exp(K_KA)
+  LAGTIME = TVLAG * exp(K_LAG)
+  SW = TVSW * exp(K_SW)
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central])
+[odes]
+  IND = if (TAD > SW) 1.4 else 1.0
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot - IND * VM * (central / V) / (KM + central / V)
+[scaling]
+  obs_scale = V
+[error_model]
+  DV ~ proportional(PROP)
+[fit_options]
+  method = focei
+  iov_column = OCC
+  ode_method = rk45
+  ode_reltol = 1e-10
+  ode_abstol = 1e-12
+"#;
+    // A steady-state oral dose; an infusion into the central state; an oral dose on top.
+    const DATA: &str = "\
+ID,TIME,DV,EVID,AMT,CMT,RATE,II,SS,OCC
+1,0,.,1,60,1,0,12,1,1
+1,1,3.1,0,.,2,.,.,.,1
+1,5,2.0,0,.,2,.,.,.,1
+1,12,.,1,50,2,25,.,.,2
+1,13.5,3.4,0,.,2,.,.,.,2
+1,18,1.2,0,.,2,.,.,.,2
+1,24,.,1,80,1,0,.,.,3
+1,26,3.3,0,.,2,.,.,.,3
+1,30,1.9,0,.,2,.,.,.,3
+";
+    let file = std::env::temp_dir().join(format!("ferx_kappa_rich_{}.csv", std::process::id()));
+    std::fs::write(&file, DATA).expect("writes");
+    let model = crate::parser::model_parser::parse_model_string(MODEL).expect("parses");
+    let pop = crate::read_nonmem_csv(&file, None, Some("OCC")).expect("reads");
+    let _ = std::fs::remove_file(&file);
+    assert!(crate::sens::provider::analytic_outer_gradient_available(&model));
+    let (p, s) = (&model.default_params, &pop.subjects[0]);
+    let PackedStart { packed: x, bounds, .. } = pack_with_bounds(p);
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::OWN_SEGMENTS;
+    OWN_SEGMENTS.with(|c| c.set(0));
+    let (g, stacked, stage) = nested_packed_gradient(&model, s, true, 1e-8);
+    assert!(OWN_SEGMENTS.with(std::cell::Cell::get) > 0, "no segment ran along its own inputs");
+    assert_eq!(stacked.len(), 2 + 3 * 6);
+    let warm = DVector::zeros(stacked.len());
+    let fd = subject_reconverged_fd_gradient(&x, p, &model, s, &warm, &bounds, &stage);
+    assert_eq!(g.len(), fd.len());
+    for (i, (a, f)) in g.iter().zip(&fd).enumerate() {
+        assert!(a.is_finite() && f.is_finite(), "x{i}: {a} vs {f}");
+        let e = (a - f).abs() / (1.0 + f.abs());
+        assert!(e < 2e-5, "x{i} ({}): {a} vs {f}, {e:.1e}", nested_packed_block(p, i));
+    }
 }

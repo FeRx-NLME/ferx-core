@@ -9,6 +9,7 @@ use super::*;
 use crate::cold_sort::ColdSort;
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 #[cfg(all(test, feature = "markov"))]
 pub(crate) use crate::model_checks::check_ctmm_time_dependent_pk;
@@ -1126,7 +1127,7 @@ fn residual_magnitude_at_class(
                 let time = subj.readout_time(j);
                 // `IPRED` is natural-scale, so under LTBS name `exp(f)`, the value the
                 // magnitude read (#3125 review 5).
-                let ipred = |f: f64| if model.log_transform { f.exp() } else { f };
+                let ipred = |f: f64| if model.log_transform { f.pexp() } else { f };
                 let at_pred = fmag
                     .map(|(f, _)| format!(", at the η = 0 prediction IPRED = {}", ipred(f)))
                     .unwrap_or_default();
@@ -1891,6 +1892,28 @@ pub fn check_model_data(model: &CompiledModel, population: &Population) -> Vec<D
     check_model_data_rule(model, population, &IovOccasionRule::Column)
 }
 
+/// A `FREMTYPE` that `frem_predictions` does not name would be scored as a PK
+/// observation.
+fn check_frem_types(model: &CompiledModel, population: &Population) -> Option<Diagnostic> {
+    let frem = model.frem_config.as_ref()?;
+    let unnamed: std::collections::BTreeSet<u16> = population
+        .subjects
+        .iter()
+        .flat_map(|s| s.fremtype.iter().copied())
+        .filter(|t| *t > 0 && !frem.fremtype_to_indices.contains_key(t))
+        .collect();
+    (!unnamed.is_empty()).then(|| {
+        Diagnostic::error(
+            "E_FREM_UNNAMED_FREMTYPE",
+            format!(
+                "the data has FREMTYPE value(s) {unnamed:?} that `frem_predictions` does not \
+                 name; add them there or remove the rows."
+            ),
+        )
+        .with_block("fit_options")
+    })
+}
+
 /// [`check_model_data`] variant aware of the model-side IOV occasion rule, so the
 /// `E_IOV_MISSING_OCC` check can be skipped when `iov_occasion` will derive the
 /// labels at fit time. Used by `fit()` and the `ferx check` path.
@@ -1939,7 +1962,9 @@ fn model_data_errors(
     diags.extend(check_per_cmt_scaling(model, population));
     diags.extend(check_per_cmt_error_model(model, population));
     diags.extend(check_residual_magnitude(model, population));
+    diags.extend(check_frem_types(model, population));
     diags.extend(check_residual_correlation(model, population, params));
+    diags.extend(check_censored_correlation(model, population, params));
     diags.extend(residual_correlation_confounded(model, population, iov_rule));
     // Errors only; the within-occasion-variation *warning* is a separate walk,
     // surfaced by `check_model_data_warnings` so `fit()` reports it too (this
@@ -1970,6 +1995,8 @@ fn model_data_errors(
     // or interval-censored, a binary state outside {0, 1}, CTMM states and times (#1788).
     #[cfg(feature = "survival")]
     diags.extend(check_rtte_records_diags(model, population));
+    #[cfg(feature = "survival")]
+    diags.extend(crate::model_checks::check_tte_records(model, population));
     #[cfg(feature = "survival")]
     diags.extend(check_binary_states(model, population));
     #[cfg(feature = "markov")]
@@ -3761,6 +3788,31 @@ pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> V
     diags
 }
 
+/// FREM covariate rows beside occasion effects (`kappa`) are scored under interaction only:
+/// `E_IOV_FREM_METHOD` (block `fit_options`) on a stage without interaction. `laplace` has its
+/// own quadrature objective and no interaction form to lose.
+pub(crate) fn check_iov_frem(model: &CompiledModel, options: &FitOptions) -> Vec<Diagnostic> {
+    if model.n_kappa == 0 || model.frem_config.is_none() {
+        return Vec::new();
+    }
+    // Not `non_interaction_stage`: under `interaction = false` the Monte-Carlo and VI stages
+    // score their final estimates with the refused marginal too.
+    let Some(m) = options.method_chain().into_iter().find(|&m| {
+        m != EstimationMethod::Laplace && !crate::types::interaction_for(m, options.interaction)
+    }) else {
+        return Vec::new();
+    };
+    vec![Diagnostic::error(
+        "E_IOV_FREM_METHOD",
+        format!(
+            "FREM with inter-occasion variability (kappa) needs interaction: use method = focei, \
+             laplace, saem or imp without interaction = false (got {m:?} with interaction = \
+             false)."
+        ),
+    )
+    .with_block("fit_options")]
+}
+
 /// The `[mixture]` (#977) refusals of a fit's options and starting parameters (#1788), in
 /// `fit()`'s order:
 ///
@@ -3768,8 +3820,7 @@ pub(crate) fn check_iiv_on_ruv(model: &CompiledModel, options: &FitOptions) -> V
 ///   prior `FitResult`; the objective would silently run single-population with `MIXNUM`
 ///   pinned to class 1;
 /// - `E_MIXTURE_METHOD` (block `fit_options`), per stage of the chain: an estimator other than
-///   FOCE / FOCEI / Laplace / SAEM / Bayes / IMP / IMPMAP; `agq_eval_only` (it would overwrite
-///   the mixture OFV with a one-class quadrature value); and Bayes with per-class `omega(k)` /
+///   FOCE / FOCEI / Laplace / SAEM / Bayes / IMP / IMPMAP; and Bayes with per-class `omega(k)` /
 ///   `sigma(k)` overrides (its single conjugate Ω draw is shared across classes). Refused before
 ///   any stage runs (`bayes.rs` re-checks defensively).
 ///
@@ -3817,20 +3868,6 @@ pub(crate) fn check_mixture_options(
                 m.label()
             ));
         }
-    }
-    // An `agq_eval_only` Laplace stage re-scores the OFV with the single-population
-    // quadrature marginal (`agq_marginal_at`), which has no class mixing: it would replace a
-    // mixture fit's published OFV with a one-class value. Refused, as before #3025, rather
-    // than silently publishing the wrong objective; an estimating Laplace stage scores the
-    // mixture (`mixture_ofv`) and stays accepted.
-    if options.agq_eval_only && chain.contains(&EstimationMethod::Laplace) {
-        refuse(
-            "`agq_eval_only = true` is not supported for mixture models: the evaluation-only \
-             quadrature stage scores a single population and would replace the mixture \
-             objective with a one-class value. Drop `agq_eval_only` (an estimating \
-             `method = laplace` stage already reports the mixture objective) (#3025)."
-                .to_string(),
-        );
     }
     if chain.contains(&EstimationMethod::Bayes) {
         if let Some(mp) = params.mixture.as_ref() {
@@ -4463,6 +4500,75 @@ pub(crate) fn check_profiled_levels(
     out
 }
 
+/// `W_LIKELIHOOD_NOT_SMOOTH`: a random effect moves a jump or a kink of the likelihood
+/// ([`CompiledModel::not_smooth`]) and the last stage that estimates assumes a smooth one. FOCE,
+/// FOCEI, Laplace at any `n_agq`, Gauss-Newton and VI do; after SAEM, IMP or IMPMAP only the
+/// standard errors do, and only a jump is reported there. Of a trailing `agq_eval_only` stage
+/// only its OFV is in doubt. One warning per fit.
+pub(crate) fn check_smooth_likelihood(
+    model: &CompiledModel, population: &Population, options: &FitOptions,
+) -> Option<Diagnostic> {
+    use EstimationMethod::{Foce, FoceGn, FoceGnHybrid, FoceI, Imp, Impmap, Laplace, Saem, Vi};
+    let found = model.not_smooth(&population.subjects)?;
+    use crate::types::DoseAttr;
+    let what = match &found.parameter {
+        Some((d, DoseAttr::Duration)) => {
+            format!("the duration {d} of an infusion or a zero-order input")
+        }
+        Some((r, DoseAttr::Rate)) => format!("the rate {r} of an infusion"),
+        Some((lag, _)) if found.jumps => format!("the lag time {lag} of a bolus dose"),
+        Some((lag, _)) => format!("the lag time {lag} of an absorbed or infused dose"),
+        None => "a condition or a rounding".to_string(),
+    };
+    let others = if found.others { ", among others" } else { "" };
+    let (does, off, advice) = if found.jumps {
+        ("jumps", "far off", "Use method = saem, and score with imp.")
+    } else {
+        ("has a kink", "off", "Compare with method = saem, scored with imp.")
+    };
+    // The stage whose estimates are reported, and what it says of them.
+    let last = options.method_chain().last().copied();
+    let estimates = options.covariance_stage().filter(|_| !options.evaluation_only_chain());
+    let mut rest = Vec::new();
+    if let Some(m) = estimates {
+        let method = m.label();
+        match m {
+            Foce | FoceI | FoceGn | FoceGnHybrid | Laplace | Vi => {
+                let ofv = if last == estimates && m != Vi { ", the OFV" } else { "" };
+                rest.push(format!(
+                    "{method} assumes a smooth likelihood: the estimates{ofv} and the standard \
+                     errors can be {off}. {advice}"
+                ));
+            }
+            Saem | Imp | Impmap if found.jumps && options.run_covariance_step => {
+                rest.push(format!(
+                    "The estimates of {method} allow for that, its standard errors do not: they \
+                     come from a FOCEI or Laplace objective, which assumes a smooth likelihood, \
+                     and can be far off."
+                ));
+            }
+            _ => {}
+        }
+    }
+    if last == Some(Laplace) && options.agq_eval_only {
+        rest.push(format!(
+            "The OFV is evaluated by {}, which assumes a smooth likelihood, and can be {off}: \
+             score with imp.",
+            Laplace.label()
+        ));
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let verb = if found.effects.len() == 1 { "moves" } else { "move" };
+    let message = format!(
+        "W_LIKELIHOOD_NOT_SMOOTH: {} {verb} {what}{others}, so the likelihood {does}. {}",
+        found.effects.join(", "),
+        rest.join(" ")
+    );
+    Some(Diagnostic::warning("W_LIKELIHOOD_NOT_SMOOTH", message).with_block("fit_options"))
+}
+
 /// `W_FOCEI_M3_PREDICTION_DEPENDENT_VARIANCE` (#2647): a fit under `bloq_method = m3` and a
 /// residual variance that depends on the prediction reports a number from the FOCEI `H̃`.
 /// `H̃` weights a censored row by its observed curvature, which turns negative once the
@@ -4540,6 +4646,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
     // its; listed here so `ferx check` reports what `fit()` refuses (#1788).
     diags.extend(check_ltbs_model(model));
     diags.extend(check_iiv_on_ruv(model, options));
+    diags.extend(check_iov_frem(model, options));
 
     // A fixed-effects-only model (`n_eta = 0`, #989 / #1007) has no latent variable, so every
     // estimator whose objective *is* an integral over η degenerates. SAEM's E-step is empty: it runs,
@@ -4919,28 +5026,33 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         );
     }
 
-    // Nested levels (#1082) are integrated by the FOCE / FOCEI marginal alone for now;
-    // every other estimator (and FOCEI's quadrature refinement) is enabled later, each
-    // with its own anchor. A residual `correlation` line is composed with them in a
-    // later step too.
+    // Nested levels (#1082) are integrated by the FOCE / FOCEI marginal, by Laplace and the
+    // quadrature, and by SAEM, which draws the random effects; every other estimator is enabled
+    // later, with its own anchor.
     if model.has_nested_levels() {
         let refused = chain
             .iter()
-            .find(|&&m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
+            .find(|&&m| {
+                use EstimationMethod::{Foce, FoceI, Laplace, Saem};
+                !matches!(m, Foce | FoceI | Laplace | Saem)
+            })
             .map(|m| format!("method = {}", m.label().to_lowercase()))
             .or_else(|| {
-                (options.n_agq > 1 && chain.contains(&EstimationMethod::FoceI))
-                    .then(|| format!("method = focei with n_agq = {}", options.n_agq))
-            })
-            .or_else(|| model.mixture.is_some().then(|| "a [mixture] block".to_string()))
-            .or_else(|| model.frem_config.is_some().then(|| "FREM".to_string()));
+                let other = beside_rows(&chain)?;
+                let what = match (&model.mixture, &model.frem_config) {
+                    (Some(_), _) => "a [mixture] block",
+                    (_, Some(_)) => "FREM",
+                    _ => return None,
+                };
+                Some(format!("{what} under method = {}", other.label().to_lowercase()))
+            });
         if let Some(what) = refused {
             diags.push(
                 Diagnostic::error(
                     "E_NESTED_LEVEL_METHOD_UNSUPPORTED",
                     format!(
                         "{what} is not yet supported on a model with nested levels (more than \
-                         one `level`). Fit it with method = focei (or foce) at n_agq = 1."
+                         one `level`). Fit it with method = focei, laplace, foce or saem."
                     ),
                 )
                 .with_block("fit_options"),
@@ -5220,7 +5332,7 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
         }
     }
 
-    diags.extend(residual_correlation_scope(model, options, &chain));
+    diags.extend(residual_correlation_scope(model, &chain));
 
     // A `correlation` line is dense too, but it has its own scope check above and
     // the parser refuses it next to `block_sigma`, so what is left is block_sigma.
@@ -5300,45 +5412,54 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 }
             }
         }
-        if matches!(model.bloq_in_force(), BloqMethod::M3) {
+        // FOCEI and Laplace score the rows `R` does not hold beside it; the other methods'
+        // data terms do not.
+        let beside_rows = beside_rows(&chain).is_none();
+        if matches!(model.bloq_in_force(), BloqMethod::M3) && !beside_rows {
             diags.push(
                 Diagnostic::error(
                     "E_BLOCK_SIGMA_M3_UNSUPPORTED",
-                    "block_sigma correlated residual errors are not yet supported with \
-                     M3 censored-observation likelihoods.",
+                    "block_sigma correlated residual errors with M3 censored-observation \
+                     likelihoods are fitted by method = focei and laplace only.",
                 )
                 .with_block("fit_options"),
             );
         }
-        if model.frem_config.is_some() {
+        if model.frem_config.is_some() && !beside_rows {
             diags.push(
                 Diagnostic::error(
                     "E_BLOCK_SIGMA_FREM_UNSUPPORTED",
-                    "block_sigma correlated residual errors are not yet supported with \
-                     FREM covariate pseudo-observations.",
+                    "block_sigma correlated residual errors with FREM covariate \
+                     pseudo-observations are fitted by method = focei and laplace only.",
                 )
                 .with_block("fit_options"),
             );
         }
-        // #979: FOCE/FOCEI score an IOV subject's dense `R` through the stacked `[η, κ]`
-        // marginal (`foce_subject_nll_iov_cov`) and its EBE search (`find_ebe_iov`), both
-        // at the live ρ. The other estimators' IOV data terms (SAEM's M-step and E-step,
-        // IMP's importance weights, VI's ELBO) and AGQ's IOV grid score `R` row-wise, so
-        // the combination stays refused there — the scope a `correlation` line has.
+        // #979: FOCE, FOCEI and Laplace score an IOV subject's dense `R` over the stacked
+        // `[η, κ]` at the live ρ. SAEM's E- and M-step score it at the declared ρ, as without
+        // occasions. The other estimators' IOV data terms (IMP's importance weights, VI's
+        // ELBO) score `R` row-wise, so the combination stays refused there.
         if model.n_kappa > 0 {
             let refused = chain
                 .iter()
-                .find(|m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
-                .map(|m| format!("method = {}", m.label().to_lowercase()))
-                .or_else(|| (options.n_agq > 1).then(|| format!("n_agq = {}", options.n_agq)));
+                .find(|m| {
+                    !matches!(
+                        m,
+                        EstimationMethod::Foce
+                            | EstimationMethod::FoceI
+                            | EstimationMethod::Laplace
+                            | EstimationMethod::Saem
+                    )
+                })
+                .map(|m| format!("method = {}", m.label().to_lowercase()));
             if let Some(what) = refused {
                 diags.push(
                     Diagnostic::error(
                         "E_BLOCK_SIGMA_IOV_UNSUPPORTED",
                         format!(
                             "block_sigma correlated residual errors with inter-occasion \
-                             variability (κ / [iov]) are fitted by method = foce and focei \
-                             only, and this fit uses {what}."
+                             variability (κ / [iov]) are fitted by method = foce, focei, \
+                             laplace and saem only, and this fit uses {what}."
                         ),
                     )
                     .with_block("fit_options"),
@@ -5362,16 +5483,12 @@ pub fn check_model_options(model: &CompiledModel, options: &FitOptions) -> Vec<D
                 .with_block("fit_options"),
             );
         }
-        // Every non-Gaussian endpoint is unsupported for every method: the Laplace path
-        // (foce_subject_nll_interaction_with_tte) accumulates R diagonally and cannot
-        // represent the cross-endpoint covariance, so it would silently drop the correlation
-        // for FOCE as well as SAEM — for TTE and the #760 binary/categorical endpoint alike.
-        if model.has_non_gaussian() {
+        if model.has_non_gaussian() && !beside_rows {
             diags.push(
                 Diagnostic::error(
                     "E_BLOCK_SIGMA_TTE_UNSUPPORTED",
-                    "block_sigma correlated residual errors are not yet supported with \
-                     time-to-event or binary/categorical endpoints.",
+                    "block_sigma correlated residual errors with time-to-event or \
+                     binary/categorical endpoints are fitted by method = focei and laplace only.",
                 )
                 .with_block("fit_options"),
             );
@@ -5507,12 +5624,20 @@ pub(crate) fn residual_correlation_line(model: &CompiledModel) -> Option<String>
     Some(format!("correlation {}({rho}) by {}", serial.kind.keyword(), serial.by.join(", ")))
 }
 
-/// Phase-1 scope of a `correlation` line (#1081): FOCE and FOCEI only, and none
-/// of the features whose objective does not take the dense `R` or whose analytic
-/// θ path has no `∂R/∂ρ`. One code, `E_RESIDUAL_CORRELATION_SCOPE`, naming the
-/// offending method or feature.
+/// The first stage of `chain` that does not score the rows a correlated `R` does not hold, or a
+/// `[mixture]` or FREM over nested levels: every method but FOCEI and Laplace.
+fn beside_rows(chain: &[EstimationMethod]) -> Option<EstimationMethod> {
+    let scores =
+        |m: &EstimationMethod| matches!(m, EstimationMethod::FoceI | EstimationMethod::Laplace);
+    chain.iter().copied().find(|m| !scores(m))
+}
+
+/// Scope of a `correlation` line (#1081): FOCE, FOCEI, Laplace and SAEM (whose M-step moves `ρ`
+/// as the θ it is, by the dense data term's exact score), and FOCEI and Laplace alone beside
+/// the rows `R` does not hold. One code, `E_RESIDUAL_CORRELATION_SCOPE`, naming the offending
+/// method or feature.
 fn residual_correlation_scope(
-    model: &CompiledModel, options: &FitOptions, chain: &[EstimationMethod],
+    model: &CompiledModel, chain: &[EstimationMethod],
 ) -> Vec<Diagnostic> {
     let Some(line) = residual_correlation_line(model) else {
         return Vec::new();
@@ -5522,33 +5647,34 @@ fn residual_correlation_scope(
             "E_RESIDUAL_CORRELATION_SCOPE",
             format!(
                 "`{line}` is not supported with {what}. A residual correlation is fitted by \
-                 method = foce and focei only."
+                 method = focei, laplace, foce and saem only."
             ),
         )
         .with_block("fit_options")
     };
     let mut diags = Vec::new();
-    if let Some(m) =
-        chain.iter().find(|m| !matches!(m, EstimationMethod::Foce | EstimationMethod::FoceI))
-    {
+    if let Some(m) = chain.iter().find(|m| {
+        !matches!(
+            m,
+            EstimationMethod::Foce
+                | EstimationMethod::FoceI
+                | EstimationMethod::Laplace
+                | EstimationMethod::Saem
+        )
+    }) {
         diags.push(scope(format!("method = {}", m.label().to_lowercase())));
-    } else if options.n_agq > 1 {
-        diags.push(scope(format!("n_agq = {}", options.n_agq)));
     }
-    if matches!(model.bloq_in_force(), BloqMethod::M3) {
-        diags.push(scope("bloq_method = m3".to_string()));
-    }
-    if model.frem_config.is_some() {
-        diags.push(scope("FREM covariate pseudo-observations".to_string()));
-    }
-    if model.has_non_gaussian() {
-        diags.push(scope("a time-to-event, binary, categorical or Markov endpoint".to_string()));
-    }
-    if model.mixture.is_some() {
-        diags.push(scope("a mixture model".to_string()));
-    }
-    if model.is_sde() {
-        diags.push(scope("an SDE ([diffusion]) model".to_string()));
+    let other = beside_rows(chain);
+    for (has, what) in [
+        (matches!(model.bloq_in_force(), BloqMethod::M3), "bloq_method = m3"),
+        (model.frem_config.is_some(), "FREM covariate pseudo-observations"),
+        (model.has_non_gaussian(), "a time-to-event, binary, categorical or Markov endpoint"),
+        (model.mixture.is_some(), "a mixture model"),
+        (model.is_sde(), "an SDE ([diffusion]) model"),
+    ] {
+        if let (true, Some(m)) = (has, other) {
+            diags.push(scope(format!("{what} under method = {}", m.label().to_lowercase())));
+        }
     }
     diags
 }
@@ -5628,6 +5754,38 @@ pub(crate) fn check_residual_correlation_value(
     residual_correlation_range(model, population, &line, RhoRange::Value(v), &|_| {
         format!("theta {rho} is {v}")
     })
+}
+
+/// `E_CENSORED_CORRELATION`: M3-censored rows of one subject whose correlated residuals have no
+/// joint probability ferx computes (`sens::focei_kernel::censored_runs`). Checked at the lowest
+/// correlation the fit can reach, since `cs` below 0 is served for up to three rows only.
+fn check_censored_correlation(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+) -> Vec<Diagnostic> {
+    use ferx_model::sens::focei_kernel::{censored_rows_served, LikCtx};
+    if !model.residual_is_dense() || !matches!(model.bloq_in_force(), BloqMethod::M3) {
+        return Vec::new();
+    }
+    let mut params = params.clone();
+    if let Some(s) = model.residual_serial.as_ref().filter(|s| !params.theta_fixed[s.rho_theta]) {
+        params.theta[s.rho_theta] = params.theta_lower[s.rho_theta];
+    }
+    let unserved = population.subjects.iter().find(|subject| {
+        let mut subject = (*subject).clone();
+        subject.obs_rgroup = crate::stats::residual_error::residual_groups(model, &subject);
+        !censored_rows_served(&LikCtx::new(model, &subject, &params))
+    });
+    let message = |id: &str| {
+        format!(
+            "subject {id} has more than three censored rows whose residuals are correlated \
+             (bloq_method = m3). ferx computes their joint probability for `correlation ar1`, \
+             `car1`, and `cs` with a correlation that cannot fall below 0, and with two sigmas \
+             for at most {} records of a block. Use one of those, or bloq_method = drop.",
+            ferx_model::sens::focei_kernel::MOST_TWO_SIGMA_ROWS
+        )
+    };
+    let diagnostic = |s: &Subject| Diagnostic::error("E_CENSORED_CORRELATION", message(&s.id));
+    unserved.map(diagnostic).into_iter().collect()
 }
 
 /// The rows of `population` that `ar1` / `car1` cannot place on one clock (#1081,
@@ -6944,7 +7102,7 @@ pub(crate) fn check_variance_init_rails(
         // message that contradicts itself — measured on
         // `block_omega (ETA_CL, ETA_V) = [0.09, 0.089997, 0.09]`, where it read
         // "initial variance 9e-2 … every variance ≤ 6.14e-6 lands there".
-        let rail_variance = (2.0 * p).exp();
+        let rail_variance = (2.0 * p).pexp();
 
         // Every message describes the coordinate the optimizer clamps, never a
         // declaration the check cannot see. Three shapes, in decreasing
@@ -6965,7 +7123,7 @@ pub(crate) fn check_variance_init_rails(
                      every declared variance is ordinary. Reduce the declared covariances \
                      involving {name} (or raise its variance) so the block is better \
                      conditioned, or `FIX` the block if it is meant to be degenerate.",
-                    l = p.exp(),
+                    l = p.pexp(),
                 ),
                 format!(
                     "the block is near-singular in {name}: lower the covariances involving it, \
@@ -7736,15 +7894,15 @@ pub(crate) fn check_packed_start_in_box(
                     .get(hit.index)
                     .and_then(Option::as_ref)
                     .and_then(VarianceDecl::block_keyword);
-                let l_squared = (2.0 * hit.packed).exp();
-                let rail = (2.0 * hit.bound).exp();
+                let l_squared = (2.0 * hit.packed).pexp();
+                let rail = (2.0 * hit.bound).pexp();
                 (
                     match block_kw {
                         Some(kw) => format!(
                             "a `{kw}` Cholesky diagonal of L = {:.3e} (L² = {l_squared:.3e}, \
                              which is what is left of {name}'s variance once the \
                              off-diagonals are accounted for, not the variance declared for it)",
-                            hit.packed.exp(),
+                            hit.packed.pexp(),
                         ),
                         None => format!("a variance of {l_squared:.3e}"),
                     },
@@ -7756,7 +7914,7 @@ pub(crate) fn check_packed_start_in_box(
                         Some(_) => format!(
                             "reduce {name}'s declared variance, or the covariances involving \
                              it, until its Cholesky diagonal is below {:.3e}",
-                            hit.bound.exp()
+                            hit.bound.pexp()
                         ),
                         None => format!(
                             "start {name} below {rail:.3e}, or `FIX` it if it is meant to be \
@@ -7780,18 +7938,18 @@ pub(crate) fn check_packed_start_in_box(
             // (#1309 review). Same defect the `block_omega` L-vs-L² arm above
             // fixes, on the one arm that had kept a scale-free noun.
             PackedCoordKind::Sigma => (
-                format!("an SD of {:.3e}", hit.packed.exp()),
+                format!("an SD of {:.3e}", hit.packed.pexp()),
                 format!(
                     "the optimizer's {bound_word} SD rail of {:.3e}",
-                    hit.bound.exp(),
+                    hit.bound.pexp(),
                     bound_word = hit.side.bound_name(),
                 ),
                 format!(
                     "start {name} at an SD inside ({:.3e}, {:.3e}) — a plain \
                      `sigma {name} ~ v` declares the **variance** `v`, whose square root is \
                      what is railed here",
-                    SIGMA_PACK_LOWER.exp(),
-                    SIGMA_PACK_UPPER.exp()
+                    SIGMA_PACK_LOWER.pexp(),
+                    SIGMA_PACK_UPPER.pexp()
                 ),
             ),
         };
@@ -7932,7 +8090,7 @@ pub(crate) fn check_model_data_warnings_rule(
     // The run-in that stands in for the infinite past does not integrate on the subject's
     // clock: it expands the periodic train on a clock local to each cycle, because that is
     // the only clock on which the one-cycle map is the same map every cycle. `TAD` survives
-    // that — it is bounded inside one interval, so the train has a limit and #1139 anchors it
+    // that — it restarts at every dose, so the train has a limit and #1139 anchors it
     // per window against NONMEM. `TAFD` and `T`/`TIME` do not, and they fail differently:
     // `T`/`TIME` come back finite, matching NONMEM's own steady-state routine (both engines
     // share the cycle-local convention) but sitting far from the model's own explicit dose
@@ -8035,7 +8193,7 @@ pub(crate) fn check_model_data_warnings_rule(
                          you write, since an absolute-clock train has no limit to converge \
                          to, and that dependence belongs to the model rather than to the \
                          solver. Or use `TAD` if a per-dose clock is what the model means — \
-                         it is bounded inside one dosing interval, so it does have a \
+                         it restarts at every dose of the train, so it does have a \
                          periodic steady state, and it is anchored against NONMEM. This is \
                          a property of the model and its SS=1 record rather than of the \
                          solver serving it: it does not go away by moving the model to \
@@ -8640,6 +8798,10 @@ mod residual_correlation_tests;
 #[cfg(test)]
 #[path = "tests/kappa_weight_tests.rs"]
 mod kappa_weight_tests;
+
+#[cfg(test)]
+#[path = "tests/smooth_likelihood_tests.rs"]
+mod smooth_likelihood_tests;
 
 #[cfg(test)]
 #[path = "tests/vi_option_tests.rs"]
@@ -9384,6 +9546,8 @@ pub fn validate_model_file_with(
                     // to arm: parsing stamped the file's `bloq_method` onto the model (#1824),
                     // so `bloq_in_force` already answers with it — an arm here was measured
                     // inert (deleting it left `zero_dv_check_report` green on both methods).
+                    let options = &parsed.fit_options;
+                    diags.extend(check_smooth_likelihood(&parsed.model, &population, options));
                     diags.extend(check_zero_dv_magnitude_only(
                         &parsed.model,
                         &population,

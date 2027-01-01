@@ -26,6 +26,7 @@ use ferx_model::internal::*;
 
 use crate::api::{cov_diagnostics, extract_standard_errors, resolve_covariance_status};
 use crate::estimation::covariance::{run_covariance_step_inner, CovStepOutcome};
+use crate::estimation::normal_scores;
 use crate::estimation::parameterization::{compute_mu_k, pack_params, unpack_params};
 use crate::estimation::uncertainty_samples::{
     fit_packed_estimate, fitted_params_from_result, PackedEstimate,
@@ -189,9 +190,10 @@ fn run_covariance_resolved(
     let model_ref = inputs.model();
     let pop_ref = inputs.population();
     // The plans' keys read these fingerprints; the plans leave with the call.
-    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register(
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register_held(
         model_ref,
         &pop_ref.subjects,
+        &fit.theta_fixed,
     );
 
     // This entry point re-runs the inner loop (EBEs → the prediction walk), so
@@ -228,6 +230,9 @@ fn run_covariance_resolved(
     crate::diagnostics::first_error(&crate::model_checks::check_survival_tv_covariates(
         model_ref, pop_ref,
     ))?;
+    // …and event records that count a hazard more than once (#3797).
+    #[cfg(feature = "survival")]
+    crate::diagnostics::first_error(&crate::model_checks::check_tte_records(model_ref, pop_ref))?;
 
     // --- The shape gate ----------------------------------------------------
     // Ω, σ and Ω_IOV against the model (#1833), before the EBE check below: a fit of a
@@ -281,8 +286,24 @@ fn run_covariance_resolved(
     // `h_matrices` is unused; the score cross-product (`covariance_method = s` /
     // `rsr`) reads all three. They must be the EBEs the inline step was handed, which
     // are the ones the fit reports — and those are not always a cold solve (#2026).
+    //
+    // A fit that ran on the twin in normal scores is differentiated there.
+    let scores = normal_scores::of_stage(model_ref, &params, options.method, options);
+    let mut own = options.clone();
+    let kink_note =
+        scores.and_then(|_| normal_scores::kink_covariance(model_ref, &params, &mut own));
+    let options = &own;
+    let twin = scores.map(|s| {
+        let at = s.lower(&params);
+        let modes = normal_scores::lower_modes(s, fit, &at);
+        (at, modes)
+    });
+    let (step_model, step_params, step_x, modes) = match (scores, &twin) {
+        (Some(s), Some((at, modes))) => (&s.model, at, pack_params(at), modes),
+        _ => (model_ref, &params, x_hat, fit),
+    };
     let (eta_hats, h_matrices, kappas) =
-        reported_ebe_inputs(fit, model_ref, pop_ref, &params, options);
+        reported_ebe_inputs(modes, step_model, pop_ref, step_params, options);
 
     // --- Run the covariance step (UNGATED: calling `run_covariance` IS the
     // request to run it, so it deliberately ignores `options.run_covariance_step`;
@@ -293,7 +314,7 @@ fn run_covariance_resolved(
     // unprofiled one over every level.
     let (
         CovStepOutcome {
-            matrix: covariance_matrix,
+            matrix: step_matrix,
             wall_time_secs: covariance_wall_time_secs,
             warnings: new_warnings,
             sir_fallback_proposal: _,
@@ -303,13 +324,19 @@ fn run_covariance_resolved(
         },
         resolved,
     ) = crate::estimation::profile::replay_covariance(
-        model_ref, pop_ref, &params, &x_hat, &eta_hats, &kappas, options,
+        step_model,
+        pop_ref,
+        step_params,
+        &step_x,
+        &eta_hats,
+        &kappas,
+        options,
     )
     .unwrap_or_else(|| {
         let out = run_covariance_step_inner(
-            &x_hat,
-            &params,
-            model_ref,
+            &step_x,
+            step_params,
+            step_model,
             pop_ref,
             &eta_hats,
             &h_matrices,
@@ -319,6 +346,13 @@ fn run_covariance_resolved(
         );
         (out, None)
     });
+    let covariance_matrix = match (scores, &twin) {
+        (Some(s), Some((at, _))) => {
+            let jac = s.packed_jacobian(at, &params);
+            step_matrix.map(|c| &jac * c * jac.transpose())
+        }
+        _ => step_matrix,
+    };
     // A profiled step ran at its re-solve's levels, which differ from the incoming ones when
     // those were not the fit's β̂ (#2419): report the estimates and SEs at that point.
     let resolved_warning = resolved.as_ref().and_then(|r| {
@@ -384,6 +418,7 @@ fn run_covariance_resolved(
             && !w.contains(crate::estimation::cov_diagnostics::NON_STATIONARY_OPTIMUM_TOKEN)
     });
     out.warnings.extend(new_warnings);
+    out.warnings.extend(kink_note.filter(|note| !fit.warnings.contains(note)));
     out.newton_decrement = newton_decrement;
     crate::estimation::covariance::demote_non_stationary_optimum(
         non_stationary_optimum,

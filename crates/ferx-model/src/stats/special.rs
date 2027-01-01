@@ -8,6 +8,7 @@
 //! ambiguity, so a generic `PkNum`/`Dual2` instantiation differentiates them
 //! cleanly. (`normal_inv_cdf` is `f64`-only and off the gradient path.)
 
+use crate::math::PortableMath;
 use crate::sens::num::BranchCmp;
 #[cfg(test)]
 use crate::sens::num::NonRecording;
@@ -52,7 +53,7 @@ pub fn erf(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let ax = if x < 0.0 { -x } else { x };
     let t = 1.0 / (1.0 + p * ax);
-    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-ax * ax).exp();
+    let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-ax * ax).pexp();
     sign * y
 }
 
@@ -63,25 +64,22 @@ pub fn erfc(x: f64) -> f64 {
     1.0 - erf(x)
 }
 
-/// Standard normal CDF `Φ(z)`, to `f64` accuracy: [`normal_cdf_g`] at `T = f64` (the
-/// incomplete-gamma form, cancellation-free in both tails).
+/// Standard normal CDF `Φ(z) = ½·erfc(−z/√2)`, to `f64` accuracy in both tails, by `libm`'s
+/// rational `erfc`. [`normal_cdf_g`] is the same function through the incomplete gamma, whose
+/// series and fraction take many times the work; it serves the types that carry derivatives.
 ///
-/// Not `½·(1 + erf(z/√2))` over the A&S [`erf`]: that is off by up to ~1.5e-7, and the M3
-/// likelihood takes `log Φ` from here while its exact derivatives use `φ/Φ`
-/// ([`inv_mills`]) — the derivative of the *true* `Φ`. Over the approximation the kernel's
-/// gradient was the exact derivative of a different function from the one it scored (2e-5
-/// relative on an NN weight of a censored DCM subject, #2482); over the accurate `Φ` the
-/// value and its `φ/Φ` agree to rounding.
+/// Not over the A&S [`erf`]: that is off by up to ~1.5e-7, and the M3 likelihood takes `log Φ`
+/// from here while its exact derivatives use `φ/Φ` ([`inv_mills`]), the derivative of the
+/// *true* `Φ` (#2482).
 pub fn normal_cdf(z: f64) -> f64 {
-    normal_cdf_g(z)
+    0.5 * libm::erfc(-z * INV_SQRT_2)
 }
 
 /// Numerically stable log Φ(z).
 ///
 /// While Φ is representable (z > −37, Φ ≈ 6e−300 there) this is `ln Φ(z)` over the
-/// accurate [`normal_cdf`], which evaluates the lower tail as `½·Q(½, z²/2)` without
-/// cancellation. Below, Φ would underflow, so the asymptotic expansion of the Mills ratio
-/// takes over:
+/// accurate [`normal_cdf`], which evaluates the lower tail without cancellation. Below, Φ
+/// would underflow, so the asymptotic expansion of the Mills ratio takes over:
 ///
 ///   log Φ(z) ≈ log φ(z) + log(−1/z) + log(1 − 1/z² + 3/z⁴ − 15/z⁶)
 ///
@@ -92,16 +90,16 @@ pub fn log_normal_cdf(z: f64) -> f64 {
     if z > -37.0 {
         let p = normal_cdf(z);
         if p < MIN_PROB {
-            MIN_PROB.ln()
+            MIN_PROB.pln()
         } else {
-            p.ln()
+            p.pln()
         }
     } else {
-        let log_phi = -0.5 * z * z - (1.0_f64 / INV_SQRT_2PI).ln();
+        let log_phi = -0.5 * z * z - (1.0_f64 / INV_SQRT_2PI).pln();
         let inv_z2 = 1.0 / (z * z);
         let series = 1.0 - inv_z2 + 3.0 * inv_z2 * inv_z2 - 15.0 * inv_z2 * inv_z2 * inv_z2;
         // z < 0, so -z > 0 and ln(-z) is well-defined; series > 0 for z < -37.
-        log_phi - (-z).ln() + series.ln()
+        log_phi - (-z).pln() + series.pln()
     }
 }
 
@@ -275,8 +273,7 @@ pub fn mills_excess<T: PkNum>(t: T) -> T {
 }
 
 /// `Φ(x)` accurate in both tails and defined at `±∞` (#2603): the `pnorm` expression function
-/// and the probit link's `P(Y = 1)`. [`normal_cdf`] (incomplete-gamma form, no cancellation in
-/// either tail) down to `x = −37`; below it, `φ(x)/(t + a)` with `t = −x` and `a` the Mills
+/// and the probit link's `P(Y = 1)`. [`normal_cdf`] (no cancellation in either tail) down to `x = −37`; below it, `φ(x)/(t + a)` with `t = −x` and `a` the Mills
 /// continued fraction ([`mills_excess`]), so the value keeps its digits into the subnormals and
 /// reaches `0` only when `Φ` itself is below them (`−∞` gives `0`). The upper side is
 /// [`normal_cdf`] all the way out: `Φ` rounds to `1` from about `8.3`, and `normal_cdf(+∞) = 1`
@@ -286,7 +283,7 @@ pub fn mills_excess<T: PkNum>(t: T) -> T {
 /// where `φ` is (past `|x| ≈ 38.6`, and at `±∞`), where the polynomial factors would make
 /// `0 · ∞ = NaN` once `x²` overflows.
 pub fn pnorm_jet(x: f64) -> [f64; 5] {
-    let d = (-0.5 * x * x).exp() * INV_SQRT_2PI;
+    let d = (-0.5 * x * x).pexp() * INV_SQRT_2PI;
     if d == 0.0 {
         return [pnorm(x), 0.0, 0.0, 0.0, 0.0];
     }
@@ -296,14 +293,14 @@ pub fn pnorm_jet(x: f64) -> [f64; 5] {
 /// `ln(1 + x)` and its first four derivatives (`u = 1/(1 + x)`: `u`, `−u²`, `2u³`, `−6u⁴`).
 pub(crate) fn ln1p_jet(x: f64) -> [f64; 5] {
     let u = 1.0 / (1.0 + x);
-    [x.ln_1p(), u, -u * u, 2.0 * u * u * u, -6.0 * u * u * u * u]
+    [x.pln_1p(), u, -u * u, 2.0 * u * u * u, -6.0 * u * u * u * u]
 }
 
 /// `atan x` and its first four derivatives (`s = 1/(1 + x²)`).
 pub(crate) fn atan_jet(x: f64) -> [f64; 5] {
     let s = 1.0 / (1.0 + x * x);
     let s2 = s * s;
-    [x.atan(), s, -2.0 * x * s2, (6.0 * x * x - 2.0) * s2 * s, 24.0 * x * (1.0 - x * x) * s2 * s2]
+    [x.patan(), s, -2.0 * x * s2, (6.0 * x * x - 2.0) * s2 * s, 24.0 * x * (1.0 - x * x) * s2 * s2]
 }
 
 /// `lnrel(x) = ln(1 + x)/x` (`1` at `x = 0`) and its first four derivatives. Below
@@ -329,7 +326,7 @@ pub(crate) fn lnrel_jet(x: f64) -> [f64; 5] {
     let u = 1.0 / (1.0 + x);
     let l = |k: usize| -> f64 {
         if k == 0 {
-            x.ln_1p()
+            x.pln_1p()
         } else {
             let fact: f64 = (1..k).map(|i| i as f64).product();
             let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
@@ -370,20 +367,20 @@ pub(crate) fn ln_bessel_k1_jet(x: f64) -> [f64; 5] {
     let (mut k0, mut k1) = (0.5, 0.5);
     for j in 1.. {
         let t = h * j as f64;
-        let e = x * (t.cosh() - 1.0);
+        let e = x * (t.pcosh() - 1.0);
         if e > 750.0 {
             break;
         }
-        let w = (-e).exp();
+        let w = (-e).pexp();
         k0 += w;
-        k1 += w * t.cosh();
+        k1 += w * t.pcosh();
     }
     let r = k0 / k1;
     let r1 = r * r + r / x - 1.0;
     let r2 = 2.0 * r * r1 + r1 / x - r / (x * x);
     let r3 = 2.0 * r1 * r1 + 2.0 * r * r2 + r2 / x - 2.0 * r1 / (x * x) + 2.0 * r / x.powi(3);
     [
-        (h * k1).ln() - x,
+        (h * k1).pln() - x,
         -r - 1.0 / x,
         -r1 + 1.0 / (x * x),
         -r2 - 2.0 / x.powi(3),
@@ -399,7 +396,7 @@ pub(crate) fn norm_inv_cdf_jet(p: f64) -> [f64; 5] {
     if !q.is_finite() {
         return [q, f64::NAN, f64::NAN, f64::NAN, f64::NAN];
     }
-    let phi = |q: f64| (-0.5 * q * q).exp() * INV_SQRT_2PI;
+    let phi = |q: f64| (-0.5 * q * q).pexp() * INV_SQRT_2PI;
     for _ in 0..2 {
         q -= (normal_cdf(q) - p) / phi(q);
     }
@@ -411,12 +408,12 @@ pub(crate) fn norm_inv_cdf_jet(p: f64) -> [f64; 5] {
 /// first four derivatives: the logistic `p` and its own first three.
 pub fn softplus_jet(x: f64) -> [f64; 5] {
     let [p, q, d2, d3, _] = logistic_jet(x);
-    [x.max(0.0) + (-x.abs()).exp().ln_1p(), p, q, d2, d3]
+    [x.max(0.0) + (-x.abs()).pexp().pln_1p(), p, q, d2, d3]
 }
 
 /// `tanh` and its first four derivatives.
 pub fn tanh_jet(x: f64) -> [f64; 5] {
-    let t = x.tanh();
+    let t = x.ptanh();
     let d1 = 1.0 - t * t;
     [t, d1, -2.0 * t * d1, -2.0 * d1 * (1.0 - 3.0 * t * t), 8.0 * t * d1 * (2.0 - 3.0 * t * t)]
 }
@@ -450,9 +447,9 @@ pub fn inv_mills_jet(x: f64) -> [f64; 5] {
 /// derivatives: `q = s(1 − s)`, `q(1 − 2s)`, `q(1 − 6s + 6s²)`, `q(1 − 2s)(1 − 12s + 12s²)`.
 pub fn logistic_jet(x: f64) -> [f64; 5] {
     let s = if x >= 0.0 {
-        1.0 / (1.0 + (-x).exp())
+        1.0 / (1.0 + (-x).pexp())
     } else {
-        let e = x.exp();
+        let e = x.pexp();
         e / (1.0 + e)
     };
     let q = s * (1.0 - s);
@@ -468,7 +465,7 @@ pub fn logistic_jet(x: f64) -> [f64; 5] {
 pub fn pnorm(x: f64) -> f64 {
     if x < -37.0 {
         let t = -x;
-        (-0.5 * t * t).exp() * INV_SQRT_2PI / (t + mills_excess(t))
+        (-0.5 * t * t).pexp() * INV_SQRT_2PI / (t + mills_excess(t))
     } else {
         normal_cdf(x)
     }
@@ -480,8 +477,8 @@ pub fn pnorm(x: f64) -> f64 {
 /// df-coefficients, the residual-η column, and the cross-curvature terms).
 #[inline]
 pub fn inv_mills(z: f64) -> f64 {
-    let ln_phi = -0.5 * z * z - 0.5 * std::f64::consts::TAU.ln();
-    (ln_phi - log_normal_cdf(z)).exp()
+    let ln_phi = -0.5 * z * z - 0.5 * std::f64::consts::TAU.pln();
+    (ln_phi - log_normal_cdf(z)).pexp()
 }
 
 /// Shared M3-censored kernel at a censored row with limit `y`, prediction `f`, residual
@@ -599,7 +596,7 @@ pub fn normal_inv_cdf(p: f64) -> f64 {
 
     if p < P_LOW {
         // Lower tail.
-        let q = (-2.0 * p.ln()).sqrt();
+        let q = (-2.0 * p.pln()).sqrt();
         (((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     } else if p <= P_HIGH {
@@ -610,7 +607,7 @@ pub fn normal_inv_cdf(p: f64) -> f64 {
             / (((((B[0] * r + B[1]) * r + B[2]) * r + B[3]) * r + B[4]) * r + 1.0)
     } else {
         // Upper tail.
-        let q = (-2.0 * (1.0 - p).ln()).sqrt();
+        let q = (-2.0 * (1.0 - p).pln()).sqrt();
         -(((((C[0] * q + C[1]) * q + C[2]) * q + C[3]) * q + C[4]) * q + C[5])
             / ((((D[0] * q + D[1]) * q + D[2]) * q + D[3]) * q + 1.0)
     }
@@ -633,7 +630,7 @@ pub fn ln_gamma(x: f64) -> f64 {
     // Reflection for x < 0.5: ln Γ(x) = ln(π / sin(πx)) − ln Γ(1 − x).
     if x < 0.5 {
         let pi = std::f64::consts::PI;
-        return (pi / (pi * x).sin()).ln() - ln_gamma(1.0 - x);
+        return (pi / (pi * x).psin()).pln() - ln_gamma(1.0 - x);
     }
 
     let y = x - 1.0;
@@ -642,7 +639,7 @@ pub fn ln_gamma(x: f64) -> f64 {
         a += c / (y + i as f64);
     }
     let t = y + LANCZOS_G + 0.5;
-    HALF_LN_2PI + (y + 0.5) * t.ln() - t + a.ln()
+    HALF_LN_2PI + (y + 0.5) * t.pln() - t + a.pln()
 }
 
 /// Largest count whose negative-binomial `ln Γ(r + k) − ln Γ(r)` is summed term by term
@@ -758,11 +755,11 @@ pub fn count_log_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
         };
     }
     match size {
-        None => k * lambda.ln() - lambda - ln_gamma(k + 1.0),
+        None => k * lambda.pln() - lambda - ln_gamma(k + 1.0),
         Some(r) if valid(r) => {
             // The `[count_model]` likelihood kernel's own implementation, so prediction and
             // fitting score a record identically.
-            negbin_log_pmf_g(lambda, lambda.ln(), r, k as u32)
+            negbin_log_pmf_g(lambda, lambda.pln(), r, k as u32)
         }
         Some(_) => f64::NAN,
     }
@@ -770,7 +767,7 @@ pub fn count_log_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
 
 /// `P(Y = k)` for a count endpoint: `exp` of [`count_log_pmf`].
 pub fn count_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
-    count_log_pmf(lambda, size, k).exp()
+    count_log_pmf(lambda, size, k).pexp()
 }
 
 /// Digamma ψ(x) = d/dx ln Γ(x) — the exact analytic derivative of [`ln_gamma`]'s
@@ -782,7 +779,7 @@ pub fn count_pmf(lambda: f64, size: Option<f64>, k: f64) -> f64 {
 pub fn digamma(x: f64) -> f64 {
     if x < 0.5 {
         let pi = std::f64::consts::PI;
-        return digamma(1.0 - x) - pi / (pi * x).tan();
+        return digamma(1.0 - x) - pi / (pi * x).ptan();
     }
 
     let y = x - 1.0;
@@ -794,7 +791,7 @@ pub fn digamma(x: f64) -> f64 {
         da -= c / (d * d);
     }
     let t = y + LANCZOS_G + 0.5;
-    t.ln() + (y + 0.5) / t - 1.0 + da / a
+    t.pln() + (y + 0.5) / t - 1.0 + da / a
 }
 
 /// Trigamma ψ′(x) = d²/dx² ln Γ(x) — the exact second derivative of [`ln_gamma`]'s
@@ -803,7 +800,7 @@ pub fn digamma(x: f64) -> f64 {
 pub fn trigamma(x: f64) -> f64 {
     if x < 0.5 {
         let pi = std::f64::consts::PI;
-        let s = (pi * x).sin();
+        let s = (pi * x).psin();
         return pi * pi / (s * s) - trigamma(1.0 - x);
     }
 
@@ -829,8 +826,8 @@ pub fn trigamma(x: f64) -> f64 {
 pub fn tetragamma(x: f64) -> f64 {
     if x < 0.5 {
         let pi = std::f64::consts::PI;
-        let s = (pi * x).sin();
-        return tetragamma(1.0 - x) - 2.0 * pi * pi * pi * (pi * x).cos() / (s * s * s);
+        let s = (pi * x).psin();
+        return tetragamma(1.0 - x) - 2.0 * pi * pi * pi * (pi * x).pcos() / (s * s * s);
     }
 
     let y = x - 1.0;
@@ -858,7 +855,7 @@ pub fn tetragamma(x: f64) -> f64 {
 pub fn pentagamma(x: f64) -> f64 {
     if x < 0.5 {
         let pi = std::f64::consts::PI;
-        let (s, c) = ((pi * x).sin(), (pi * x).cos());
+        let (s, c) = ((pi * x).psin(), (pi * x).pcos());
         return -pentagamma(1.0 - x) + 2.0 * pi.powi(4) * (1.0 + 2.0 * c * c) / s.powi(4);
     }
     let y = x - 1.0;
@@ -1050,7 +1047,7 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
     } else {
         let (la, lx, mut h, mut psi) = ANA.get();
         if la != ka || lx != kx {
-            h = (x.ln() * (a - 1.0) - x - ln_gamma(a)).exp();
+            h = (x.pln() * (a - 1.0) - x - ln_gamma(a)).pexp();
             psi = [f64::NAN; 3];
         }
         // `ψ⁽ᵏ⁾(a)`, computed once per point.
@@ -1072,24 +1069,24 @@ pub fn gamma_pq_partial(a: f64, x: f64, upper: bool, i: u8, j: u8) -> f64 {
             (0, 2) => h * gx,
             (0, 3) => h * (gx * gx + gxx),
             (0, 4) => h * (gx * gx * gx + 3.0 * gx * gxx + gxxx),
-            (1, 1) => h * (x.ln() - poly(0)),
-            (1, 2) => h * ((x.ln() - poly(0)) * gx + xi),
+            (1, 1) => h * (x.pln() - poly(0)),
+            (1, 2) => h * ((x.pln() - poly(0)) * gx + xi),
             (1, 3) => {
-                let ga = x.ln() - poly(0);
+                let ga = x.pln() - poly(0);
                 h * (ga * (gx * gx + gxx) + 2.0 * gx * xi - xi * xi)
             }
             (2, 1) => {
                 // `h (g_a² + g_aa)`, `g_aa = −ψ′(a)`.
-                let ga = x.ln() - poly(0);
+                let ga = x.pln() - poly(0);
                 h * (ga * ga - poly(1))
             }
             (2, 2) => {
-                let ga = x.ln() - poly(0);
+                let ga = x.pln() - poly(0);
                 h * (gx * (ga * ga - poly(1)) + 2.0 * ga * xi)
             }
             _ => {
                 // (3, 1): `h (g_a³ + 3 g_a g_aa + g_aaa)`, `g_aaa = −ψ″(a)`.
-                let ga = x.ln() - poly(0);
+                let ga = x.pln() - poly(0);
                 h * (ga * ga * ga - 3.0 * ga * poly(1) - poly(2))
             }
         };
@@ -1139,7 +1136,7 @@ fn p_series_a_partials(a: f64, x: f64) -> [f64; 4] {
     }
     let u = gamma_pref(a, x);
     let un =
-        log_derivative_polys(x.ln() - digamma(a), -trigamma(a), -tetragamma(a), -pentagamma(a))
+        log_derivative_polys(x.pln() - digamma(a), -trigamma(a), -tetragamma(a), -pentagamma(a))
             .map(|p| u * p);
     // Leibniz: `∂ᵏ(u·s) = Σ C(k, m) ∂ᵐu ∂^(k−m)s`.
     [
@@ -1384,8 +1381,8 @@ fn transit_series_poisson(a: f64, y: f64, ord: usize) -> [f64; 15] {
     TRANSIT_POISSON_SUMS.with(|c| c.set(c.get() + 1));
     let mut acc = [0.0; 15];
     let mode = y.floor();
-    let ln_w_mode = if mode == 0.0 { -y } else { -y + mode * y.ln() - ln_gamma(mode + 1.0) };
-    let w_mode = ln_w_mode.exp();
+    let ln_w_mode = if mode == 0.0 { -y } else { -y + mode * y.pln() - ln_gamma(mode + 1.0) };
+    let w_mode = ln_w_mode.pexp();
     // Adds term `j` with weight `w`; returns its largest size relative to its order's sum.
     let mut add = |j: f64, w: f64| -> f64 {
         let mut worst: f64 = 0.0;
@@ -1576,7 +1573,7 @@ pub fn chi_squared_inv_cdf(nu: f64, p: f64) -> f64 {
         }
     };
     let ln_gamma_a = ln_gamma(a);
-    let pdf = |y: f64| -> f64 { ((a - 1.0) * y.ln() - y - ln_gamma_a).exp() };
+    let pdf = |y: f64| -> f64 { ((a - 1.0) * y.pln() - y - ln_gamma_a).pexp() };
 
     // Wilson–Hilferty start (x = 2y), floored for the far lower tail.
     let z = normal_inv_cdf(p);
@@ -1868,6 +1865,30 @@ pub mod tests {
         // Φ(1.96) ≈ 0.975 (classic) — allow A&S 1.5e-7 error.
         assert!((normal_cdf(1.96) - 0.975).abs() < 1e-5);
         assert!((normal_cdf(-1.96) - 0.025).abs() < 1e-5);
+    }
+
+    /// `Φ` against 50-digit values (Laplace fraction below −2, power series above), by both
+    /// implementations. Worst realised on a grid of 920 points over [−37, 9]: 1.8e-13 relative,
+    /// at the far end, where `z²/2` carries its rounding into the exponential.
+    #[test]
+    fn normal_cdf_is_accurate_in_both_tails() {
+        for (z, want) in [
+            (-37.0, 5.7255712225245771e-300),
+            (-20.0, 2.7536241186062337e-89),
+            (-10.0, 7.6198530241605255e-24),
+            (-5.0, 2.8665157187919391e-07),
+            (-2.0, 2.2750131948179209e-02),
+            (-1.0, 1.5865525393145705e-01),
+            (-0.001, 4.9960105778608893e-01),
+            (0.5, 6.9146246127401312e-01),
+            (3.0, 9.9865010196836990e-01),
+        ] {
+            for (name, got) in [("erfc", normal_cdf(z)), ("gamma", normal_cdf_g::<f64>(z))] {
+                assert!((got / want - 1.0).abs() < 4e-13, "{name}: Φ({z}) = {got:e}, not {want:e}");
+            }
+        }
+        // The upper tail is the lower one's complement, not a rounded 1.
+        assert!((1.0 - normal_cdf(7.0)) > 0.0);
     }
 
     #[test]
@@ -2888,9 +2909,6 @@ pub mod tests {
         assert!(normal_cdf(f64::NAN).is_nan());
         assert!(log_normal_cdf(f64::NAN).is_nan());
         assert!(pnorm(f64::NAN).is_nan());
-        // The finite tails are untouched (every finite argument below the square's
-        // overflow takes the iteration): the two values here are the pre-#2762 ones.
-        assert_eq!(normal_cdf(-37.0), 5.725_571_222_524_531_3e-300);
         assert_eq!(normal_cdf(9.0), 1.0);
         assert!(normal_cdf(7.0) < 1.0);
         // `pnorm` dropped its `x > 38 ⇒ 1` arm for `normal_cdf`: across the whole span that

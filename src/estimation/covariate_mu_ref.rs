@@ -82,6 +82,7 @@
 //! and without a group.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::parser::model_parser::{eval_typical_value, CovariateSnapshot};
 use crate::types::{CompiledModel, CovariateMuRef, MuTransform, Population, Subject};
@@ -103,6 +104,53 @@ pub(crate) struct GroupMember<'m> {
     pub eta_idx: usize,
     pub transform: MuTransform,
     spec: &'m CovariateMuRef,
+    design: Option<Design>,
+}
+
+/// A member's mu over the population where it is `c_i + Σ_j x_ij f_j(θ)`, `f_j` a θ or its
+/// logarithm ([`TypicalProgram::log_linear`](crate::parser::model_parser::TypicalProgram)): the
+/// covariates fix the row of each subject for the whole fit, and a mu at any θ is a few products
+/// instead of powers and a logarithm.
+struct Design {
+    /// Each column's θ, and whether it is its logarithm.
+    columns: Vec<(usize, bool)>,
+    /// Per subject `c_i`, then its `x_i`.
+    rows: Vec<f64>,
+}
+
+impl Design {
+    fn of(spec: &CovariateMuRef, n_theta: usize, population: &Population) -> Option<Self> {
+        let log = spec.transform == MuTransform::Log;
+        let forms: Vec<_> = population
+            .subjects
+            .iter()
+            .map(|s| spec.typical().log_linear(n_theta, &s.covariates, log))
+            .collect::<Option<_>>()?;
+        let columns: Vec<(usize, bool)> = (0..n_theta)
+            .flat_map(|t| [(t, true), (t, false)])
+            .filter(|&(t, log)| forms.iter().any(|f| if log { &f.log } else { &f.lin }[t] != 0.0))
+            .collect();
+        let rows = forms.iter().flat_map(|f| {
+            let x = columns.iter().map(|&(t, log)| if log { f.log[t] } else { f.lin[t] });
+            std::iter::once(f.c).chain(x)
+        });
+        Some(Self { rows: rows.collect(), columns })
+    }
+
+    /// Every subject's mu; `None` where a θ has no logarithm (a product of two negative ones may
+    /// still have).
+    fn mus(&self, theta: &[f64]) -> Option<Vec<f64>> {
+        let f: Vec<f64> = self
+            .columns
+            .iter()
+            .map(|&(t, log)| match (log, theta[t]) {
+                (true, v) => (v > 0.0).then(|| v.pln()),
+                (false, v) => Some(v),
+            })
+            .collect::<Option<_>>()?;
+        let mu = |r: &[f64]| r[0] + r[1..].iter().zip(&f).map(|(x, f)| x * f).sum::<f64>();
+        Some(self.rows.chunks_exact(1 + f.len()).map(mu).collect())
+    }
 }
 
 impl GroupMember<'_> {
@@ -133,7 +181,7 @@ impl GroupMember<'_> {
         match self.transform {
             MuTransform::Log => {
                 if a.is_finite() && a > 0.0 {
-                    a.ln()
+                    a.pln()
                 } else {
                     f64::NAN
                 }
@@ -154,7 +202,18 @@ impl GroupMember<'_> {
 
     /// [`Self::mu`] over the population.
     pub fn mus(&self, theta: &[f64], population: &Population) -> Vec<f64> {
-        population.subjects.iter().map(|s| self.mu(theta, s)).collect()
+        self.design
+            .as_ref()
+            .and_then(|d| d.mus(theta))
+            .unwrap_or_else(|| population.subjects.iter().map(|s| self.mu(theta, s)).collect())
+    }
+
+    /// [`Self::mus`], over [`Self::snapshots`] where there is no design.
+    fn mus_at(&self, theta: &[f64], snapshots: &[CovariateSnapshot<'_>]) -> Vec<f64> {
+        self.design
+            .as_ref()
+            .and_then(|d| d.mus(theta))
+            .unwrap_or_else(|| snapshots.iter().map(|s| self.mu_snapshot(theta, s)).collect())
     }
 }
 
@@ -191,6 +250,10 @@ pub(crate) struct CovariateMuGroup<'m> {
     ///   (`CovariateMuRef::eta_shared`), so the per-subject re-centring that
     ///   holds this `φ_i` fixed moves that other parameter's prediction.
     pub needs_data_term: bool,
+    /// Whether the step leaves every prediction as it is, so that a solve made before it still
+    /// holds. Stricter than `!needs_data_term`: a condition on a θ or η of the group counts, and
+    /// so does a dose attribute that reads one.
+    pub keeps_predictions: bool,
 }
 
 /// What the estimator hands a group step: the current point, its bounds, the
@@ -219,6 +282,22 @@ struct Admitted<'m> {
     /// (#1630) — one of a member's [`CovariateMuRef::colliding_anchors`] — not
     /// a covariate mu-reference of its own.
     absorbed_anchor: bool,
+}
+
+/// θ read by a multi-θ typical value that this run takes into no group (retired at run time, or
+/// no groups at all): that line holds no `φ`, so no closed form may move them.
+pub(crate) fn thetas_beside_dropped_groups(
+    model: &CompiledModel, groups: &[CovariateMuGroup<'_>],
+) -> std::collections::HashSet<usize> {
+    let taken = group_etas(groups);
+    let eta = |name: &str| model.eta_names.iter().position(|n| n == name);
+    model
+        .covariate_mu_refs
+        .iter()
+        .filter(|spec| !eta(&spec.eta_name).is_some_and(|e| taken.contains(&e)))
+        .flat_map(|spec| &spec.theta_names)
+        .filter_map(|n| model.theta_names.iter().position(|t| t == n))
+        .collect()
 }
 
 /// Resolve `model.covariate_mu_refs` into the groups the M-step will run, and
@@ -590,6 +669,7 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
             ));
         }
         let eta_shared = members.iter().any(|m| m.spec.eta_shared());
+        let needs_data_term = time_varying || !outside.is_empty() || dropped_reader || eta_shared;
         groups.push(CovariateMuGroup {
             members: members
                 .iter()
@@ -597,10 +677,13 @@ pub(crate) fn resolve_covariate_mu_groups<'m>(
                     eta_idx: m.eta_idx,
                     transform: m.spec.transform,
                     spec: m.spec,
+                    design: Design::of(m.spec, model.theta_names.len(), population),
                 })
                 .collect(),
             theta_idx,
-            needs_data_term: time_varying || !outside.is_empty() || dropped_reader || eta_shared,
+            needs_data_term,
+            keeps_predictions: !needs_data_term
+                && !members.iter().any(|m| m.spec.moves_predictions()),
         });
     }
     (groups, notes)
@@ -850,6 +933,25 @@ impl CovariateMuGroup<'_> {
             .collect()
     }
 
+    /// Into `rest`, per member's η, its mean over the subjects at `theta_new`, `etas` being
+    /// those at `theta_old` and every `φ_i` held. A plain mu-referenced θ steps against this mean
+    /// ([`ShiftClass::mean`](super::mu_shift::ShiftClass::mean)): the group's own step is what
+    /// moves its η, so the mean before it is not what the plain θ will be beside. For a group
+    /// that skipped its step, `theta_new = theta_old`.
+    pub fn mean_left(
+        &self, theta_old: &[f64], theta_new: &[f64], population: &Population, etas: &[Vec<f64>],
+        rest: &mut [f64],
+    ) {
+        let deltas = self.recentre_deltas(theta_old, theta_new, population);
+        for (member, delta) in self.members.iter().zip(&deltas) {
+            let left = etas
+                .iter()
+                .zip(delta)
+                .map(|(eta, &d)| eta[member.eta_idx] - if d.is_finite() { d } else { 0.0 });
+            rest[member.eta_idx] = left.sum::<f64>() / etas.len() as f64;
+        }
+    }
+
     /// Apply [`Self::recentre_deltas`] to `eta`, one of subject `i`'s eta
     /// vectors (SAEM: the chain state and every extra draw; IMP: the proposal
     /// mean), and say whether any coordinate moved. The one place this
@@ -915,25 +1017,23 @@ impl CovariateMuGroup<'_> {
         let snaps: Vec<Vec<CovariateSnapshot<'_>>> =
             self.members.iter().zip(&names).map(|(m, n)| m.snapshots(n, population)).collect();
         let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
+            let mus: Vec<Vec<f64>> =
+                self.members.iter().zip(&snaps).map(|(m, s)| m.mus_at(theta, s)).collect();
+            if mus.iter().flatten().any(|m| !m.is_finite()) {
+                return None;
+            }
             let mut r = Vec::with_capacity(population.subjects.len() * q);
             let mut ss = 0.0;
-            for i in 0..population.subjects.len() {
-                let mut e = DVector::<f64>::zeros(q);
-                for (l, v) in input.etas[i].iter().take(q).enumerate() {
-                    e[l] = *v;
+            let mut e = vec![0.0; q];
+            for (i, eta) in input.etas.iter().enumerate() {
+                e.copy_from_slice(&eta[..q]);
+                for (m, member) in self.members.iter().enumerate().filter(|m| m.1.eta_idx < q) {
+                    e[member.eta_idx] += mu_old[m][i] - mus[m][i];
                 }
-                for (m, member) in self.members.iter().enumerate() {
-                    let mu = member.mu_snapshot(theta, &snaps[m][i]);
-                    if !mu.is_finite() {
-                        return None;
-                    }
-                    if member.eta_idx < q {
-                        e[member.eta_idx] += mu_old[m][i] - mu;
-                    }
-                }
-                for v in (&lt * e).iter() {
+                for row in 0..q {
+                    let v: f64 = (row..q).map(|c| lt[(row, c)] * e[c]).sum();
                     ss += v * v;
-                    r.push(*v);
+                    r.push(v);
                 }
             }
             Some((r, ss))
@@ -965,8 +1065,8 @@ impl CovariateMuGroup<'_> {
         }
         let w = prior_weight(input.omega);
         let packs = |t: usize| input.theta_packs_log.get(t).copied().unwrap_or(true);
-        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).ln() } else { v };
-        let unpack = |t: usize, v: f64| if packs(t) { v.exp() } else { v };
+        let pack = |t: usize, v: f64| if packs(t) { v.max(1e-10).pln() } else { v };
+        let unpack = |t: usize, v: f64| if packs(t) { v.pexp() } else { v };
         let d = free.len();
         let x0: Vec<f64> = free.iter().map(|&t| pack(t, input.theta[t])).collect();
         let lower: Vec<f64> = free
@@ -978,7 +1078,7 @@ impl CovariateMuGroup<'_> {
             .map(|&t| {
                 let hi = input.theta_upper.get(t).copied().unwrap_or(1e9);
                 if packs(t) {
-                    hi.min(1e9).ln()
+                    hi.min(1e9).pln()
                 } else {
                     hi
                 }
@@ -1094,16 +1194,14 @@ fn solve_exact_single(
     let names = member.spec.typical().covariate_names();
     let snaps = member.snapshots(&names, population);
     let residuals = |theta: &[f64]| -> Option<(Vec<f64>, f64)> {
-        let mut r = Vec::with_capacity(n);
+        let mut r = member.mus_at(theta, &snaps);
         let mut ss = 0.0;
-        for i in 0..n {
-            let m = member.mu_snapshot(theta, &snaps[i]);
+        for (m, t) in r.iter_mut().zip(&target) {
             if !m.is_finite() {
                 return None;
             }
-            let ri = target[i] - m;
-            ss += ri * ri;
-            r.push(ri);
+            *m = t - *m;
+            ss += *m * *m;
         }
         Some((r, ss))
     };

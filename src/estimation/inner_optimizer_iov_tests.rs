@@ -762,6 +762,7 @@ fn exact_cert<'a>(
         precond: None,
         stop_precond: None,
         stall_at: &never_stall,
+        may_kink: true,
         n,
         max_iter,
         tol,
@@ -5144,6 +5145,59 @@ fn only_exact_gradients_verify_an_ode_step() {
     );
 }
 
+/// A predicted start that is given up leaves nothing behind: the gradient taken there first is a
+/// difference (the kernel declines the point), and the search from the mode still lets its own,
+/// exact, gradients verify steps, as often as a search started at the mode does, to the same
+/// bits. Mutation: keep the count of that gradient -> no step is verified.
+#[test]
+fn a_start_given_up_does_not_make_the_search_a_differenced_one() {
+    let src = BLOCK_SIGMA_IOV
+        .replace("  kappa KAPPA_CL ~ 0.04\n", "")
+        .replace(" + KAPPA_CL", "")
+        .replace("  iov_column = OCC\n", "");
+    let mut m = crate::parser::model_parser::parse_model_string(&src).unwrap();
+    // The gradient comes first only where the search steps an explicit solver.
+    m.ode_spec.as_mut().unwrap().solver_opts.method = crate::ode::OdeMethod::Rk45;
+    let mut s = block_sigma_iov_subject(&m, true);
+    s.occasions.clear();
+    s.dose_occasions.clear();
+    let p = m.default_params.clone();
+    let policy = InnerSolvePolicy::default().with_prev_etas(PrevEtas::Solved);
+    let mode = find_ebe_cached(&m, &s, &p, 500, 1e-13, Some(&[0.0; 2]), None, 0, None, policy).eta;
+    let mut moved = p.clone();
+    moved.theta[0] *= 1.0 + 1e-4;
+    let solve = |start: &[f64]| {
+        ODE_GRADIENT_VERIFICATIONS.with(|c| c.set(0));
+        INNER_AGRAD_ROUTE.with(|c| c.set((0, 0, 0)));
+        let from = PredictedFrom { mode: mode.as_slice(), seed: None };
+        let r = find_ebe_cached_from(
+            &m,
+            &s,
+            &moved,
+            500,
+            1e-13,
+            Some(start),
+            None,
+            0,
+            None,
+            policy,
+            Some(from),
+        );
+        let bits: Vec<u64> = r.eta.iter().map(|x| x.to_bits()).collect();
+        (INNER_AGRAD_ROUTE.with(|c| c.get().2), ODE_GRADIENT_VERIFICATIONS.with(|c| c.get()), bits)
+    };
+    let (fd, verified, eta) = solve(mode.as_slice());
+    assert!(fd == 0 && verified > 0, "the premise: {fd} differences, {verified} verifications");
+    // `CL` overflows: no value and no plan there.
+    let got = solve(&[800.0, 0.0]);
+    let nan = solve(&[f64::NAN; 2]);
+    eprintln!("{verified} verified; {} and {} differences", got.0, nan.0);
+    assert!(got.0.max(nan.0) > 0, "the premise: a difference at the start given up");
+    for got in [got, nan] {
+        assert_eq!((got.1, &got.2), (verified, &eta));
+    }
+}
+
 /// #979: every subject of a `block_sigma` + IOV model searches its EBE on the kernel's
 /// exact gradient — paired rows (dense `R`) and a total-only twin (no coupled rows) alike,
 /// since the per-row IOV gradient reads the declared ρ — with no FD step, and the EBE is a
@@ -6491,7 +6545,10 @@ fn iov_fused_value_case(mf: &str) {
         for scale in [0.0, 0.3, -0.5] {
             let b: Vec<f64> =
                 (0..layout.n_stacked()).map(|c| scale * (1.0 + 0.1 * c as f64)).collect();
-            assert!(iov_eval_route(m, s, &p.theta, &b).1, "closed form: the value is native");
+            assert!(
+                iov_eval_route(m, s, &p.theta, &b).fused_native,
+                "closed form: the value is native"
+            );
             for frozen in [None, Some(f0.as_slice())] {
                 let mut v = PassExtras::default();
                 let g = analytic_eta_nll_value_gradient_iov_frozen(
@@ -6727,4 +6784,71 @@ fn iov_scan_that_moves_only_eta_is_not_a_kappa_move() {
         assert!((a[0] - b[0]).abs() < 0.05, "κ_CL barely moves: {a} -> {b}");
     }
     assert!(!on.iov_scan_moved, "an η-only move is not a κ move (#3386)");
+}
+
+/// SAEM's M-step data term of a `block_sigma` subject with occasions is the dense one, by hand
+/// over the total/unbound pairs, and its θ/σ score is that term's derivative.
+#[test]
+fn block_sigma_iov_mstep_scores_the_pairs() {
+    use crate::estimation::fixed_eta_gradient::{
+        obs_nll_subject_grad_iov, obs_nll_subject_into_iov,
+    };
+    let m = crate::parser::model_parser::parse_model_string(BLOCK_SIGMA_IOV).unwrap();
+    let s = block_sigma_iov_subject(&m, true);
+    let p = &m.default_params;
+    let (theta, sigma, rho) = (&p.theta, &p.sigma.values, p.residual_correlations[0].rho);
+    let (eta, kappas) = ([0.08, -0.03], vec![vec![0.06], vec![-0.07], vec![0.02]]);
+    let mut pk = crate::pk::EventPkParams::default();
+    let mut nll = |theta: &[f64], sigma: &[f64]| {
+        obs_nll_subject_into_iov(&m, &s, theta, sigma, &eta, &kappas, &mut pk)
+    };
+
+    let preds = crate::pk::predict_iov(&m, &s, theta, &eta, &kappas);
+    let by_hand: f64 = preds
+        .chunks(2)
+        .zip(s.observations.chunks(2))
+        .map(|(f, y)| {
+            let (a, b) = (f[0] * sigma[0], f[1] * sigma[1]);
+            let (u, v) = ((y[0] - f[0]) / a, (y[1] - f[1]) / b);
+            let det = 1.0 - rho * rho;
+            0.5 * ((a * a * b * b * det).ln() + (u * u - 2.0 * rho * u * v + v * v) / det)
+        })
+        .sum();
+    let value = nll(theta, sigma);
+    assert!((value - by_hand).abs() < 1e-9 * by_hand.abs(), "{value} vs {by_hand}");
+
+    let (n_theta, n_sigma) = (theta.len(), sigma.len());
+    let n = n_theta + n_sigma;
+    let logs = vec![false; n_theta];
+    let (lower, upper) = (vec![-1e9; n], vec![1e9; n]);
+    let mut scratch = crate::pk::EventPkParams::default();
+    let (_, grad) = obs_nll_subject_grad_iov(
+        &m,
+        &s,
+        theta,
+        sigma,
+        &eta,
+        &kappas,
+        &logs,
+        &lower,
+        &upper,
+        n_theta,
+        n_sigma,
+        &mut scratch,
+    );
+    for i in 0..n {
+        let h = 1e-6;
+        let at = |d: f64| {
+            let (mut t, mut sg) = (theta.clone(), sigma.clone());
+            // θ on its own scale, σ on the log scale, as the score has them.
+            match i.checked_sub(n_theta) {
+                None => t[i] += d,
+                Some(k) => sg[k] *= d.exp(),
+            }
+            (t, sg)
+        };
+        let ((tp, sp), (tm, sm)) = (at(h), at(-h));
+        let fd = (nll(&tp, &sp) - nll(&tm, &sm)) / (2.0 * h);
+        assert!(fd.is_finite() && (grad[i] - fd).abs() < 1e-5 * (1.0 + fd.abs()), "{i}: {fd}");
+    }
 }

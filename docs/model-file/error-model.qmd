@@ -341,8 +341,9 @@ A bare sigma name keeps the legacy behaviour exactly ($m_k \equiv 1$).
   [below](#magnitude-indiv-names)), and on the individual prediction `IPRED`
   ([below](#magnitude-ipred)). It may **not** depend on a random effect (η), on an
   η-dependent individual parameter, on `PRED` or on `DV`. `TAD` — the data-derived time
-  after dose, steady-state aware, no lag time (#1182) — is available beside
-  `TIME`; `TAFD` is not. `TAD` groups a dose and an observation at the same
+  after dose, no lag time (#1182) — is available beside
+  `TIME`; `TAFD` is not. After an `SS=1` dose it keeps counting past `II`.
+  `TAD` groups a dose and an observation at the same
   `TIME` by dose group, as [`ruvsearch`](../tools/ruvsearch.qmd) does: the
   observation belongs to the *previous* dose (`TAD = II`, not `0`), or to
   group `0` at the first dose. At an `SS` dose, record order decides: listed
@@ -828,7 +829,8 @@ the log scale.
 
 Under LTBS, **everything is reported on the log scale**, matching NONMEM:
 `IPRED`/`PRED`, `IWRES`/`CWRES`, and simulated `DV` are all on the log scale.
-Back-transform with `exp()` if you need natural-scale values.
+Back-transform with `exp()` if you need natural-scale values. The covariate rows of a
+FREM model (`FREMTYPE > 0`) are not transformed: they keep the covariate's own scale.
 
 The likelihood term is the additive form on the log scale:
 
@@ -1296,21 +1298,25 @@ assays receive the NONMEM-style covariance term
 
 Current scope: `block_sigma` is supported for the Gaussian `method = foce`,
 `method = focei`, `method = saem`, and `method = imp` fits. The Gauss-Newton
-optimizers (`gn` / `gn_hybrid`), M3 censored-observation likelihoods, FREM
-covariate pseudo-observations and TTE endpoints reject correlated residual
-sigma blocks until their residual-error derivative code is extended beyond
-diagonal RUV.
+optimizers (`gn` / `gn_hybrid`) reject correlated residual sigma blocks. M3
+censored rows are scored by `method = focei` and `laplace`, by their
+[joint probability](residual-correlation.qmd#scope) given the quantified rows. FREM covariate pseudo-observations and
+time-to-event, binary, categorical and Markov endpoints are fitted beside one by
+`method = focei` and `laplace`: they are independent of the residuals given the
+random effects, so their terms stand beside the correlated rows' one.
 
 **With `iiv_on_ruv`**, the random effect scales the subject's whole `R`, so the
 correlation is unchanged. See [IIV on residual error](#iiv-on-residual-error-iiv_on_ruv).
 
-**With IOV** (`kappa`), `block_sigma` is fitted by `method = foce` and
-`method = focei` (single node, `n_agq = 1`) only (#979). The IOV marginal
+**With IOV** (`kappa`), `block_sigma` is fitted by `method = foce`,
+`method = focei` and `method = laplace` at any `n_agq`, and `method = saem` (#979).
+SAEM holds the correlation at its declaration, as it does without occasions, and
+scores the same dense `R` in its E- and M-step. Under FOCE/FOCEI the IOV marginal
 linearizes over the stacked `[η, κ]` system, `R̃ = H Σ_b Hᵀ + R`, with `R` the
 dense residual covariance at the correlation the outer loop is proposing, and
 each subject's EBE search scores the same dense `R`. Both loops keep their exact
 analytic gradients. The other estimators' IOV objectives score each row on its
-own, so `saem`, `imp`, `laplace`, `vi` and `n_agq > 1` refuse the combination
+own, so `imp` and `vi` refuse the combination
 with `E_BLOCK_SIGMA_IOV_UNSUPPORTED`. A two-endpoint total/unbound model with a κ
 on CL matches NONMEM's FOCEI objective to 5e-8 and its η̂/κ̂ to 2e-7
 (`nonmem_anchor/block_sigma_iov.*`).
@@ -1400,7 +1406,7 @@ Validation: `examples/correlated_residual_combined.ferx` and
 `nonmem_anchor/correlated_residual_combined.ctl` run the same fixed-parameter
 one-compartment IV model with `$SIGMA BLOCK(2) FIX`. On
 `data/correlated_residual_combined.csv`, NONMEM 7.5.1 (`METHOD=1 MAXEVAL=0`)
-reports OFV 18.715849 and ferx FOCE reports OFV 18.727365 (difference 0.0115).
+reports OFV 18.715849, and ferx FOCE reports the same 18.715849.
 Adding `INTER` to that control file (`METHOD=1 INTER MAXEVAL=0`) reports OFV
 18.722087, and ferx `method = focei` reports OFV 18.722087 — agreement to
 better than 1e-5, since the FOCEI Laplace marginal evaluates `R` at the
@@ -1409,13 +1415,13 @@ linearization point to disagree on).
 
 The SAEM path reuses the same dense residual-covariance likelihood
 (`dense_residual_data_term`) for its E-step Metropolis acceptance and its
-theta/sigma M-step objective. Its reported OFV (the FOCE-approximation
-`2·pop_nll` used for AIC/BIC comparability) now follows the `interaction` flag
+theta/sigma M-step objective. With `saem_ofv = focei`, its reported OFV (the
+FOCE-approximation `2·pop_nll`) follows the `interaction` flag
 exactly like FOCE/FOCEI: with interaction on (the default) it reports the dense
 **interaction** marginal — ferx SAEM OFV 18.7221, matching ferx FOCEI and NONMEM
-`METHOD=1 INTER` — and with `interaction = false` it reports the non-interaction
-marginal (18.7274, matching ferx FOCE). Previously SAEM always fell back to the
-non-interaction marginal for correlated models regardless of the flag; the
+`METHOD=1 INTER` — and with `FitOptions::interaction = false` (API only) it reports
+the non-interaction marginal (18.7158, matching ferx FOCE). Previously SAEM
+always fell back to the non-interaction marginal for correlated models regardless of the flag; the
 correlation itself was, and is, carried in both cases. As a marginal-likelihood
 sanity check, NONMEM's importance-sampling −2LL at these reference parameters
 (`METHOD=IMP EONLY=1`, 30 000 samples) is 18.68; dropping the off-diagonal

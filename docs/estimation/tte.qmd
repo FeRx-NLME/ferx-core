@@ -21,8 +21,9 @@ error code shown.
 | Single event, drug-driven `hazard =` (joint PK-TTE) | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_tte()` runs; no test covers this hazard | yes |
 | Competing risks (several single-event causes, analytic families) | yes | yes | `vpc_cif()`; `vpc_tte()` with `cmt` set | refused (`E_NPDE_TTE_INPUT`) |
 | Repeated events (`type = rtte`), analytic family, either `clock` | yes | yes; a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets, several recurrent causes, and a recurrent cause with a single-event cause refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
-| Repeated events, drug-driven `hazard =` | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507) and the gradient is by finite differences; an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
+| Repeated events, drug-driven `hazard =` ([**experimental**](#rtte-drug-driven)) | either `clock`; under `clock = reset` the hazard reads the gap clock `TSLE` (#3507); an EVID=3/4 reset inside a risk window refused (`E_RTTE_RECORDS`) | either `clock` (#3224, #3507); a missing `horizon` is refused (`E_SIMULATE_HORIZON`); EVID=3/4 resets and left truncation refused (`E_TTE_NOT_SIMULATABLE`) | `vpc_rtte()` | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with left truncation (`TENTRY`) | yes | analytic families only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
+| Single event, several records of a subject on one `CMT` ([rules](#one-record)) | yes, when they do not overlap; overlapping records refused (`E_TTE_RECORDS`) | refused (`E_TTE_NOT_SIMULATABLE`) | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 | Any of the above with interval-censored records | single event: yes; repeated events: refused (`E_RTTE_RECORDS`) | draws exact or right-censored times only | refused (`E_VPC_TTE_INPUT`) | refused (`E_NPDE_TTE_INPUT`) |
 
 `[structural_model]`, `[error_model]` and `[individual_parameters]` are all optional for
@@ -178,6 +179,50 @@ ID,TIME,DV,EVID,CMT,TENTRY
 1,18.3, 1, 0, 2, 5.0   # subject entered at t=5, event at t=18.3
 2,30.0, 0, 0, 2, 5.0   # entered at t=5, censored at t=30
 ```
+
+`TENTRY` is on the same clock as the `TIME` of its row. When an EVID=3/4 row restarts `TIME`,
+`TENTRY` restarts with it. With a drug-driven `hazard =`, a reset between a record's `TENTRY` and
+its `TIME` is refused (`E_TTE_RECORDS`), because the reset zeroes the cumulative hazard. A
+`TENTRY` before the subject's first record has no hazard before it and is accepted. An
+interval-censored event whose interval contains a reset is refused for the same reason. A record
+without `TENTRY` that ends after a reset counts such a hazard from the latest reset only
+([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)).
+
+### One record per subject {#one-record}
+
+On a single-event endpoint, give each subject **one record** per `CMT`, at the event or the
+last follow-up time. A record is at risk from its `TENTRY` (0 when absent) to its `TIME`, and
+counts the hazard over that time. Two records of one subject that overlap would count the
+hazard in the overlap twice, so `fit()` and `ferx check` refuse them with
+`E_TTE_RECORDS` ([#3797](https://github.com/FeRx-NLME/ferx-core/issues/3797)). A data set with a
+`DV=0` row at every visit is the usual case:
+
+```
+ID,TIME,DV,EVID,CMT
+1, 7.0, 0, 0, 2   # refused: at risk (0, 7], which the next row covers again
+1,18.3, 1, 0, 2   # keep only this row
+```
+
+To keep several records, give each its own start. `fit()` then adds up the pieces, and the
+objective is that of the single record:
+
+```
+ID,TIME,DV,EVID,CMT,TENTRY
+1, 7.0, 0, 0, 2, 0.0
+1,18.3, 1, 0, 2, 7.0
+```
+
+`simulate()` draws one event time per record, so it refuses any second record of a subject on a
+`CMT`, overlapping or not, with `E_TTE_NOT_SIMULATABLE`. Give it one record per subject and `CMT`.
+
+`fit()` and `ferx check` also refuse a record after the subject's event, with `E_TTE_RECORDS`:
+nobody is at risk after the event of a single-event endpoint. If the event can repeat, declare
+`type = rtte`.
+
+These are not repeated records: one record per cause in a competing-risks model (each cause has
+its own `CMT`), a `DV=0`, `DV=2` interval-censored pair, and the records of a repeated-event
+endpoint (`type = rtte`). With a drug-driven `hazard =`, an EVID=3/4 reset restarts the
+cumulative hazard, so one record per period is accepted too.
 
 ## Hazard families
 
@@ -696,6 +741,24 @@ time) restarts the hazard clock at each event (`Σ_k log h(Δ_k) − Σ_k H(Δ_k
 inter-event gaps). For a time-homogeneous hazard the two coincide. See
 [Repeated events](../model-file/event-model.qmd#rtte) for the DSL details.
 
+::: {.callout-warning}
+## Prefer SAEM/IMP for RTTE
+
+A Laplace-based fit (`focei`/`foce`) can **underestimate the frailty ω²** for RTTE at
+low event rates (Karlsson et al. 2009: −91 % to −96 % below a 43 % event rate). ferx
+warns and recommends `method = saem` or `method = imp`. For an *event-rich* design
+FOCEI is unbiased and matches NONMEM and the exact MLE; SAEM's ω² there scatters by
+about ±0.04 across seeds, with a seed mean slightly below the MLE (see the anchor below).
+On such a design a single SAEM fit is the noisier choice.
+:::
+
+### Drug-driven hazard (joint PK-RTTE) {#rtte-drug-driven}
+
+> **Maturity: experimental** — repeated events with a drug-driven hazard (joint PK-RTTE, both
+> clocks) are new in 0.5.0. They are tested on a small number of examples, the syntax may
+> change, and results should be validated carefully. A single event with a drug-driven hazard
+> ([Joint PK-TTE](#joint-pk-tte)) keeps the page's **beta** label. See [Feature Maturity](../maturity.qmd).
+
 A drug-driven [ODE-accumulated hazard](#joint-pk-tte) (`hazard = H0 * exp(BETA * (central / V))`,
 joint PK-RTTE) fits under `clock = forward`: each gap scores `H(tₖ) − H(tₖ₋₁)` off the one
 integrated cumulative hazard ([#3152](https://github.com/FeRx-NLME/ferx-core/issues/3152)).
@@ -718,12 +781,14 @@ first sojourn runs on `TIME` from the origin, not from `TENTRY`, as for an analy
 `family` under `clock = reset`: entry conditions the first gap (`H(t₁) − H(TENTRY)`), it never
 restarts the clock (#740). A
 hazard that reads no `TSLE` scores what `clock = forward` scores, and `TSLE` in any other
-hazard or `[odes]` line is refused. Such a model takes finite-difference gradients (the
-exact-gradient walks do not carry the gap clock yet). `simulate()` draws its stream on the
+hazard or `[odes]` line is refused. The gradient is exact: the last record time is data, set
+per segment of the sensitivity walk. `simulate()` draws its stream on the
 threshold walk, restarting `TSLE` at each drawn event, so `vpc_rtte()` runs on it too. A Weibull hazard on `TSLE` matches the analytic
 `family = weibull, clock = reset` in the fit and, event for event, in `simulate()`
 (`tests/pkrtte_ode_smoke.rs`), and a drug-driven one
 matches a hand quadrature on multi-dose data.
+
+### Resets and left truncation {#rtte-resets-truncation}
 
 An EVID=3/4 reset inside a subject's risk window is refused under either clock
 (after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
@@ -747,17 +812,6 @@ entry and renews from 0 thereafter — so a simulated left-truncated stream refi
 convention it was drawn from. `TENTRY = 0` is byte-identical to the non-truncated draw. (The
 simulated event rows carry the drawn times; as with single-event TTE simulation, `TENTRY`
 itself is a property of the input design, not re-emitted onto the output rows.)
-
-::: {.callout-warning}
-## Prefer SAEM/IMP for RTTE
-
-A Laplace-based fit (`focei`/`foce`) can **underestimate the frailty ω²** for RTTE at
-low event rates (Karlsson et al. 2009: −91 % to −96 % below a 43 % event rate). ferx
-warns and recommends `method = saem` or `method = imp`. For an *event-rich* design
-FOCEI is unbiased and matches NONMEM and the exact MLE; SAEM's ω² there scatters by
-about ±0.04 across seeds, with a seed mean slightly below the MLE (see the anchor below).
-On such a design a single SAEM fit is the noisier choice.
-:::
 
 ### Validation — constant-hazard RTTE
 

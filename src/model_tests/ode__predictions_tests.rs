@@ -4794,9 +4794,8 @@ fn ode_predictions_event_driven_apply_per_compartment_bioavailability_and_lag() 
     assert!((c2[1] - 25.0).abs() < 1e-9, "cmt2 @t=10 (F2): {}", c2[1]);
 }
 
-/// Coverage: the steady-state branch of the event-driven TAD anchor in
-/// `ode_predictions_event_driven` (`last_dose_eff` reckons from the most
-/// recent SS cycle). Smoke-level — predictions must stay finite.
+/// Coverage: an `SS=1` dose observed past `II` in `ode_predictions_event_driven`.
+/// Smoke-level — predictions must stay finite.
 #[test]
 fn event_driven_ss_dose_predictions_finite() {
     let ode = one_cpt_ode_spec();
@@ -4824,7 +4823,7 @@ fn with_states_infusion_dose_runs() {
 
 /// Coverage: `ode_dense_solve_states` with a steady-state, *lagged* infusion —
 /// exercises the infusion break, the SS pre-seed at the dose record time, and
-/// the SS branch of the dense TAD anchor in a single pass.
+/// the seeded pre-arrival TAD anchor in a single pass.
 #[test]
 fn dense_solve_ss_lagged_infusion_runs() {
     let ode = one_cpt_ode_spec();
@@ -8207,46 +8206,38 @@ fn ode_with_states_applies_cmt_zero_to_the_default_compartment() {
     assert!(preds_one[0] > 0.0, "reference curve should be non-trivial");
 }
 
-/// Bug regression: TAD for SS doses must be computed with rem_euclid so it
-/// stays within [0, II).  Before the fix the raw elapsed time was used,
-/// injecting a growing TAD into the ODE RHS.  This test uses an ODE that
-/// writes TAD into its output so we can verify it.
+/// `TAD` after a lone `SS=1` dose, observed past `II`, on the three `f64` predictors: each
+/// matches the closed form `(trough + D)·Φ(t)`, `Φ(s) = exp(-k(s + c·s²/2))`, with and without a
+/// sample at a multiple of `II` (#3786).
+///
+/// Mutation: fold the elapsed time into `[0, II)` in `dosing::tad_referent_with` and the dense
+/// sample times fail on all three.
 #[test]
-fn ode_with_states_tad_stays_within_dosing_interval_for_ss() {
-    // ODE: dA/dt = -ke*A; but we read TAD = t - ext_params[TAD_SLOT] back
-    // as the compartment state for the diagnostic.  Use a second-state ODE:
-    //   dA/dt = -ke*A
-    //   dT/dt = 0  (T is just a placeholder; we seed it externally via the
-    //               TAD anchor update, which is non-state, so we use ipred)
-    // Actually simplest: verify ode_predictions and ode_predictions_with_states
-    // agree on ipred for an SS dose observed beyond one II, because the TAD
-    // error only shows up when TAD modulates the ODE.
-    //
-    // For a pure 1-cpt IV where the RHS does NOT use TAD, both paths must
-    // agree with the closed-form SS regardless of the TAD anchor.
-    let cl = 5.0_f64;
-    let v = 80.0_f64;
-    let ii = 24.0_f64;
-    let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, ii);
-    // Observations beyond one dosing interval.
-    let obs_times = vec![0.5, 6.0, 24.0, 30.0, 48.0, 53.0];
-    let subj = make_subject(vec![dose.clone()], obs_times.clone());
+fn tad_after_a_lone_ss_dose_is_the_time_since_it_on_every_predictor() {
+    let (cl, v, ii, amt) = (5.0_f64, 80.0_f64, 12.0_f64, 100.0_f64);
+    let ode = one_cpt_tad_ode_spec();
     let pk = pk_one(cl, v);
-    let ode = one_cpt_ode_spec();
-
-    let (preds_ws, states) = ode_predictions_with_states(&ode, &pk.values, &[], &[], &subj);
-    let preds_ref = ode_predictions(&ode, &pk.values, &[], &[], &subj);
-    for (j, &t) in obs_times.iter().enumerate() {
-        // ipred must agree with ode_predictions (which uses rem_euclid for TAD).
-        assert!(
-            approx::relative_eq!(preds_ws[j], preds_ref[j], max_relative = 1e-6),
-            "ipred diverges at t={t} — TAD anchor mismatch for SS dose"
-        );
-        // For ObsCmt(0) readout, ipred == u[0] == state[0], so they must agree.
-        assert!(
-            approx::relative_eq!(states[j][0], preds_ws[j], max_relative = 1e-9),
-            "state != ipred at t={t} — state not self-consistent with ipred"
-        );
+    let (k, c) = (cl / v, 0.3); // the coefficient `one_cpt_tad_ode_spec` hard-codes
+    let phi = |s: f64| (-k * (s + c * s * s / 2.0)).exp();
+    let peak = amt / (1.0 - phi(ii));
+    for times in [vec![0.5, 6.0, 20.0], vec![0.5, 6.0, 12.0, 15.0, 20.0]] {
+        let subj = make_subject(vec![DoseEvent::new(0.0, amt, 1, 0.0, true, ii)], times.clone());
+        let n = times.len();
+        let (with_states, states) = ode_predictions_with_states(&ode, &pk.values, &[], &[], &subj);
+        let walk =
+            ode_predictions_event_driven(&ode, &subj, &[], &[], &[pk], &vec![pk; n], &[], &[]);
+        for (j, &t) in times.iter().enumerate() {
+            let want = peak * phi(t);
+            for got in [
+                ode_predictions(&ode, &pk.values, &[], &[], &subj)[j],
+                with_states[j],
+                states[j][0],
+                walk[j],
+            ] {
+                assert!(got.is_finite());
+                assert_relative_eq!(got, want, max_relative = 1e-6);
+            }
+        }
     }
 }
 
@@ -13474,10 +13465,8 @@ fn unanchored_dose_clock_error_is_silent_when_the_derivative_does_not_depend_on_
 fn unanchored_dose_clock_error_is_silent_when_the_state_arrived_non_finite() {
     // #1534 review round 2, finding A (2), and #1570's review, row 2. A state that arrived with
     // a non-finite component was broken before this segment — by `init(...)`, a `NaN` bolus at
-    // the break, or an earlier segment's divergence, whose other components the solver then
-    // padded with their last values (#1539). Its finite components are that pad, not an
-    // integrated state, so it is not probed: no verdict rests on it, and none depends on what
-    // the pad holds.
+    // the break, or an earlier segment's divergence. It is not probed: no verdict rests
+    // on it, and none depends on what its finite components hold.
     //
     // Two components, because one would not do: here `central` is finite and reads `TAD` in a
     // comparison whose arms differ at 50, so probing this `u_start` WOULD find a dependence. The
@@ -14385,13 +14374,16 @@ fn an_ss_record_resets_the_absorption_forcing_in_both_walkers() {
 /// train (say `t > record` on its `j = 0` term, or a cutoff that cancelled the record itself)
 /// would move the trough while every tolerance-based SS test stayed green. The bits below
 /// were recorded on `a1084260`, before the argument existed, for both kernels at the model's
-/// default tolerances.
+/// default tolerances. They moved by 1 ulp (first-order) and 3 ulp (transit) with the
+/// exponential from a table (`ferx_model::math::exp`; `libm::exp` gives the old bits back). The
+/// first-order trough is 1.8e-12 of the closed form's away from it before and after, which is the
+/// integration's error.
 #[test]
 fn the_ss_equilibration_trough_is_bit_identical_under_the_reset_gate() {
     let dose = DoseEvent::new(0.0, 100.0, 1, 0.0, true, 12.0);
     let kernels: [(InputRateKind, &[usize], [f64; 2], [u64; 1]); 2] = [
         (InputRateKind::FirstOrder, &[ARG_1], [0.15, 0.0], [4634618751664397139]),
-        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333974]),
+        (InputRateKind::Transit, &[ARG_1, ARG_2], [3.0, 6.0], [4635133047215333975]),
     ];
     for (kind, slots, args, bits) in kernels {
         let mut ode = first_order_one_cpt_spec();
@@ -16882,4 +16874,91 @@ fn the_window_end_side_of_a_stage_is_a_guard_of_the_plan() {
     // Recorded there, the plan reads the tail side.
     let fresh = record(3.5);
     assert_relative_eq!(run(&fresh, 3.5).expect("serves"), tail, max_relative = 1e-12);
+}
+
+/// `predict()` of a parsed two-state model at one record, dosed by the CSV line `dose`
+/// (`ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II`).
+fn predict_two_states(
+    typical: &[(&str, f64)], odes: &str, y: &str, method: &str, dose: &str, at: f64,
+) -> f64 {
+    let thetas: String =
+        typical.iter().map(|(n, v)| format!("  theta TV{n}({v:e}, 0.0, 1e80)\n")).collect();
+    let params: String = typical.iter().map(|(n, _)| format!("  {n} = TV{n}\n")).collect();
+    let src = format!(
+        "[parameters]\n{thetas}  omega ETA_A ~ 0.09\n  sigma ADD ~ 0.04\n\
+         [individual_parameters]\n{params}  SHIFT = ETA_A\n\
+         [structural_model]\n  ode(states=[a, b])\n[odes]\n{odes}\n\
+         [scaling]\n  y = {y} + SHIFT\n[error_model]\n  DV ~ additive(ADD)\n\
+         [fit_options]\n  ode_method = {method}\n"
+    );
+    let model = crate::parser::model_parser::parse_model_string(&src).expect("the model parses");
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    let csv = format!("ID,TIME,DV,EVID,AMT,CMT,MDV,SS,II\n{dose}\n1,{at},1,0,0,1,0,0,0\n");
+    std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
+    let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, None).unwrap();
+    crate::predict(&model, &pop, &model.default_params).unwrap()[0].pred
+}
+
+/// Through a parsed model: a state growing as its square from 3.8 has no value at 5 h (it leaves
+/// every bound at 0.83 h; `auto` had answered `-0.76`), and an absorption at the rate 1e54 has the
+/// bolus's (the rate stands in the equation: a theta stops at 1e9). An output inside the transfer
+/// has the amount moved by then. The wrong answers are those of two solver rules that were tried
+/// and dropped; the guard and the pivot tolerance themselves are pinned, with their mutations, by
+/// `a_solution_that_leaves_every_bound_is_never_continued_past_it` and
+/// `a_transfer_too_fast_for_the_step_loses_nothing_unsaid` in `ode/stiffness_tests.rs`. Mutations
+/// here: no weighing; the floor left at `min_dt`; the fast frame of the driver taken while steps are
+/// shorter than that (the output inside the transfer).
+#[test]
+fn a_solve_that_cannot_be_trusted_gives_no_number() {
+    let dose = |amt: f64| format!("1,0,0,1,{amt},1,1,0,0");
+    let grow = |method| {
+        let odes = "  d/dt(a) = K * a * a\n  d/dt(b) = -b";
+        predict_two_states(&[("K", 0.316)], odes, "a", method, &dose(3.8), 5.0)
+    };
+    let (auto, explicit) = (grow("auto"), grow("rk45"));
+    assert!(!auto.is_finite() || auto.abs() > 1e6, "{auto}");
+    assert!(auto == explicit || (auto.is_nan() && explicit.is_nan()), "{auto} vs {explicit}");
+
+    // `b' = -KE b²` from 100 once the depot is empty (a linear system is not stepped).
+    let want = 100.0 / (1.0 + 100.0 * 0.01 * 2.0);
+    for ka in ["1e7", "1e13", "1e54", "1e80"] {
+        let odes = format!("  d/dt(a) = -K * {ka} * a\n  d/dt(b) = K * {ka} * a - KE * b * b");
+        let typical = [("K", 1.0), ("KE", 0.01)];
+        let got = predict_two_states(&typical, &odes, "b", "auto", &dose(100.0), 2.0);
+        assert!((got / want - 1.0).abs() < 1e-3, "{ka}: {got}");
+    }
+    let odes = "  d/dt(a) = -K * 1e13 * a\n  d/dt(b) = K * 1e13 * a - KE * b * b";
+    let typical = [("K", 1.0), ("KE", 0.01)];
+    let got = predict_two_states(&typical, odes, "b", "rodas4", &dose(100.0), 3e-13);
+    let want = 100.0 * (1.0 - (-3.0f64).exp());
+    eprintln!("inside the transfer: {got} for {want}");
+    assert!((got / want - 1.0).abs() < 1e-3, "inside the transfer: {got} for {want}");
+}
+
+/// Through a parsed model: a state that only accumulates has no steady state, whatever rounding
+/// is left on `1 − M_ii`. The exact solve had once taken 1e-16 there for a rate and predicted
+/// an exposure of 1e18. It declines, the dosing history is run as far as the cap (50 cycles),
+/// and the concentration beside it, which has a steady state, keeps it. Over 60 elimination
+/// rates, whose roundings differ. Mutation: a pivot tolerance that does not see the one.
+#[test]
+fn an_accumulating_state_has_no_steady_state() {
+    let (ii, kin) = (24.0, 0.01);
+    let mut worst = 0.0f64;
+    for i in 0..60 {
+        let k = 0.5 + 0.01 * i as f64;
+        let typical = [("K", k), ("KIN", kin)];
+        let odes = "  d/dt(a) = KIN - K * a\n  d/dt(b) = a";
+        let at = |y| predict_two_states(&typical, odes, y, "auto", "1,0,0,1,100,1,1,1,24", 1.0);
+        // The most 51 cycles can hold: all of every dose, and the input since the first.
+        let most = 51.0 * (100.0 + kin * ii) / k;
+        let b = at("b");
+        assert!(b > 0.0 && b < most, "k {k}: exposure {b:e}, at most {most}");
+        let e = (-k * ii).exp();
+        let want = kin / k + 100.0 / (1.0 - e) * (-k).exp();
+        let gap = (at("a") / want - 1.0).abs();
+        assert!(gap.is_finite());
+        worst = worst.max(gap);
+    }
+    eprintln!("the concentration at steady state: worst {worst:.1e}");
+    assert!(worst < 1e-3, "{worst:.1e}");
 }

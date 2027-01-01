@@ -660,6 +660,24 @@ fn test_iov_group_informed_reads_reset_rows() {
     assert_eq!(iov_group_informed(&subj, true, false), vec![true, true, false, false]);
 }
 
+/// #3829: an occasion holding FREM covariate rows only reads its κ nowhere (their
+/// prediction is θ + η), so it does not count in κ shrinkage.
+#[test]
+fn test_iov_group_informed_ignores_frem_covariate_rows() {
+    let mut subj = make_simple_subject();
+    let first = subj.occasions[0];
+    subj.occasions[0] = 7;
+    let at = |s: &Subject| {
+        let ids: Vec<u32> = iov_occasion_groups(s).iter().map(|g| g.0).collect();
+        iov_group_informed(s, true, false)[ids.iter().position(|&o| o == 7).unwrap()]
+    };
+    assert_ne!(first, 7);
+    assert!(at(&subj), "a concentration row informs its occasion");
+    subj.fremtype = vec![0; subj.observations.len()];
+    subj.fremtype[0] = 100;
+    assert!(!at(&subj), "a covariate row does not");
+}
+
 /// #1153 review r1 #1: `iov_group_informed_for` lets a reset inform its group only on an
 /// ODE model with an `init(...)`. A closed-form model's reset reads no κ (its
 /// `[initial_conditions]` re-seed is the BSV-only `t = 0` amount, #3140) and an
@@ -2038,8 +2056,8 @@ fn rtte_forward_ode_hazard_scores_the_same_on_every_arm() {
 
 /// #3507: a clock-reset RTTE endpoint on [`joint_pktte_ode_model`]'s drug-driven hazard, the
 /// hazard reading the gap clock `TSLE`. The parser gives CMT 2 one gap clock on a hidden
-/// synthetic parameter; the dual walks and the #570 share decline it (the same hazard on
-/// `TIME` takes both), so the dedicated solve scores it. Against a hand quadrature outside
+/// synthetic parameter; the #570 share declines it (the same hazard on `TIME` takes it), so the
+/// dedicated solve scores it. Against a hand quadrature outside
 /// both engines (1-cpt oral superposition, Simpson per gap split at the doses): an event an
 /// hour after the 12 h dose, one long after the 0 h dose, and a censor, so the gap clock and
 /// the exposure both move. A segment not broken at a record, an anchor not restarted at it,
@@ -2072,8 +2090,8 @@ fn rtte_gap_clock_ode_hazard_restarts_at_each_record() {
     let (theta, eta) = (gap.default_params.theta.clone(), [0.3]);
     let in_scope = crate::sens::ode_provider::adjoint::ode_hazard_walk_in_scope;
     let model_scope = crate::sens::ode_provider::ode_walk_model_scope;
-    assert!(!in_scope(&gap, &s) && in_scope(&on_time, &s), "the walk straddle");
-    assert!(!model_scope(&gap) && model_scope(&on_time), "the recorder straddle");
+    assert!(in_scope(&gap, &s) && in_scope(&on_time, &s), "the walk serves both");
+    assert!(model_scope(&gap) && model_scope(&on_time), "the recorder serves both");
     assert!(try_joint_pktte_shared_solve(&gap, &s, &theta, &eta).is_none(), "share declines");
     assert!(try_joint_pktte_shared_solve(&on_time, &s, &theta, &eta).is_some(), "share serves");
 

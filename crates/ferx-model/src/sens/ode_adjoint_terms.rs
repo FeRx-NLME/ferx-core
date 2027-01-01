@@ -83,12 +83,41 @@ fn jets2(n: usize, lanes: &[f64]) -> (f64, Vec<f64>, Vec<Vec<f64>>) {
 pub fn term_plans<S: crate::survival::SubjectTerm>(
     model: &CompiledModel, subject: &Subject, kind: TermKind, term: &S, theta: &[f64], eta: &[f64],
 ) -> Option<kj::Kernels> {
-    use std::sync::atomic::Ordering::Relaxed;
-    if subject.obs_records.is_empty() {
-        return None;
+    term_plans_at(term_key(model, subject, kind, theta, eta)?, term, theta, eta)
+}
+
+/// The forward of the term `key` names at `layout`, from the first cached plan that serves the
+/// point: one run, its guard read off the same forward. Where none does the plans are looked at,
+/// and one is recorded if need be, as [`term_plans`] does.
+#[cfg(feature = "survival")]
+fn term_forward<S: crate::survival::SubjectTerm>(
+    key: kj::SubjectKey, term: &S, layout: Layout, theta: &[f64], eta: &[f64],
+) -> Option<(Arc<kj::Plan>, Vec<f64>, kj::Fwd)> {
+    if let kj::Lookup::Found(ks) = kj::lookup(&key) {
+        if let Some(r) = forward(&ks, layout, theta, eta) {
+            return Some(r);
+        }
     }
+    let plans = term_plans_at(key, term, theta, eta)?;
+    forward(&plans, layout, theta, eta)
+}
+
+/// The key of a subject term's plans, `None` for a subject without such records.
+#[cfg(feature = "survival")]
+fn term_key(
+    model: &CompiledModel, subject: &Subject, kind: TermKind, theta: &[f64], eta: &[f64],
+) -> Option<kj::SubjectKey> {
+    (!subject.obs_records.is_empty())
+        .then(|| kj::SubjectKey::new(model, subject, eta.len(), theta.len()).with_kind(kind.key()))
+}
+
+/// [`term_plans`] under the caller's own `key`.
+#[cfg(feature = "survival")]
+fn term_plans_at<S: crate::survival::SubjectTerm>(
+    key: kj::SubjectKey, term: &S, theta: &[f64], eta: &[f64],
+) -> Option<kj::Kernels> {
+    use std::sync::atomic::Ordering::Relaxed;
     let n = eta.len();
-    let key = kj::SubjectKey::new(model, subject, n, theta.len()).with_kind(kind.key());
     match kj::lookup(&key) {
         kj::Lookup::Bad => return None,
         kj::Lookup::Found(ks) => {
@@ -101,6 +130,7 @@ pub fn term_plans<S: crate::survival::SubjectTerm>(
         kj::Lookup::Missing => {}
     }
     let _rec = kj::begin();
+    kj::hold(&key);
     let th: Vec<kj::Tr> = theta.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
     let et: Vec<kj::Tr> = eta.iter().enumerate().map(|(k, &v)| kj::Tr::eta(k, v)).collect();
     let y = term.eval(&th, &et);
@@ -125,6 +155,8 @@ pub fn term_plans<S: crate::survival::SubjectTerm>(
 pub enum TermKind {
     /// Every non-Gaussian endpoint summed (`NonGaussianTerm`).
     NonGaussian,
+    /// Their sum differentiated in some θ too (`OverTheta`).
+    OverTheta,
     Tte,
     /// Read only by the `markov` endpoints.
     #[cfg(feature = "markov")]
@@ -139,6 +171,7 @@ impl TermKind {
     fn key(self) -> u8 {
         match self {
             TermKind::NonGaussian => 1,
+            TermKind::OverTheta => 6,
             TermKind::Tte => 2,
             #[cfg(feature = "markov")]
             TermKind::Ctmm => 3,
@@ -185,12 +218,12 @@ pub fn term_gradient_planned<S>(
     model: &CompiledModel, subject: &Subject, kind: TermKind, term: &S, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)>
 where
-    S: TermEval,
+    S: crate::survival::SubjectTerm,
 {
-    let plans = term.plans(model, subject, kind, theta, eta)?;
     let n = eta.len();
     let layout = if n == 0 { Layout::F64 } else { layout1(n) };
-    let (_, lanes, _) = forward(&plans, layout, theta, eta)?;
+    let key = term_key(model, subject, kind, theta, eta)?;
+    let (_, lanes, _) = term_forward(key, term, layout, theta, eta)?;
     Some((lanes[0], (0..n).map(|k| lanes[1 + k]).collect()))
 }
 
@@ -222,16 +255,56 @@ pub fn non_gaussian_jets2_planned(
     Some(jets2(n, &lanes))
 }
 
+/// The subject's non-Gaussian term as a function of `z = [η, θ_cols]`: the recording's
+/// differentiated inputs are then the random effects and those θ alike.
+#[cfg(feature = "survival")]
+struct OverTheta<'a> {
+    term: crate::survival::NonGaussianTerm<'a>,
+    cols: &'a [usize],
+}
+
+#[cfg(feature = "survival")]
+impl crate::survival::SubjectTerm for OverTheta<'_> {
+    fn eval<T: crate::sens::num::vm::VmNum>(&self, theta: &[T], z: &[T]) -> Option<T> {
+        let (eta, moved) = z.split_at(z.len() - self.cols.len());
+        let mut theta = theta.to_vec();
+        for (&c, &v) in self.cols.iter().zip(moved) {
+            theta[c] = v;
+        }
+        self.term.eval(&theta, eta)
+    }
+}
+
+/// The exact Hessian of the subject's non-Gaussian term in `[η, θ_cols]` jointly.
+#[cfg(feature = "survival")]
+pub fn non_gaussian_joint_hessian(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &[usize],
+) -> Option<Vec<Vec<f64>>> {
+    let z: Vec<f64> = eta.iter().copied().chain(cols.iter().map(|&c| theta[c])).collect();
+    let n = z.len();
+    let key = kj::SubjectKey::new(model, subject, n, theta.len())
+        .with_kind(TermKind::OverTheta.key())
+        .with_variant(kj::Desc::of_value(&cols));
+    let term = OverTheta { term: crate::survival::NonGaussianTerm::new(model, subject), cols };
+    let (_, lanes, _) = term_forward(key, &term, layout2(n), theta, &z)?;
+    let (q, _, h) = jets2(n, &lanes);
+    (q.is_finite() && h.iter().flatten().all(|v| v.is_finite())).then_some(h)
+}
+
+#[cfg(not(feature = "survival"))]
+pub fn non_gaussian_joint_hessian(
+    _: &CompiledModel, _: &Subject, _: &[f64], _: &[f64], _: &[usize],
+) -> Option<Vec<Vec<f64>>> {
+    None
+}
+
 #[cfg(feature = "survival")]
 /// `(q, ∇q)` of the subject's non-Gaussian term from its plan's first-order forward.
 pub fn non_gaussian_gradient_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    let plans = non_gaussian_plans(model, subject, theta, eta)?;
-    let n = eta.len();
-    let layout = if n == 0 { Layout::F64 } else { layout1(n) };
-    let (_, lanes, _) = forward(&plans, layout, theta, eta)?;
-    Some((lanes[0], (0..n).map(|k| lanes[1 + k]).collect()))
+    let term = crate::survival::NonGaussianTerm::new(model, subject);
+    term_gradient_planned(model, subject, TermKind::NonGaussian, &term, theta, eta)
 }
 
 #[cfg(feature = "survival")]
@@ -343,17 +416,16 @@ pub(super) fn non_gaussian_theta_seeds_planned(
 #[cfg(feature = "survival")]
 /// The term's value and θ-gradient at fixed `eta`, from the plan: the value-layout forward and
 /// its reverse seeded on the value ([`non_gaussian_theta_score`]'s quantity).
-pub(super) fn non_gaussian_theta_score_planned(
+pub(super) fn non_gaussian_score_planned(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
-) -> Option<(f64, Vec<f64>)> {
-    let plans = non_gaussian_plans(model, subject, theta, eta)?;
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    let term = crate::survival::NonGaussianTerm::new(model, subject);
+    let key = term_key(model, subject, TermKind::NonGaussian, theta, eta)?;
     let layout = Layout::F64;
-    let (plan, lanes, fw) = forward(&plans, layout, theta, eta)?;
-    let (u, p) = inputs(layout, theta, eta);
-    let (mut u_bar, mut p_bar) = (vec![0.0; u.len()], vec![0.0; p.len()]);
+    let (plan, lanes, fw) = term_forward(key, &term, layout, theta, eta)?;
+    let (mut u_bar, mut p_bar) = (vec![0.0; eta.len()], vec![0.0; theta.len()]);
     if !plan.reverse_from(&fw, layout, 1, &mut u_bar, &mut p_bar, &[1.0]) {
         return None;
     }
-    let q = lanes[0];
-    (q.is_finite() && p_bar.iter().all(|v| v.is_finite())).then_some((q, p_bar))
+    Some((lanes[0], u_bar, p_bar))
 }

@@ -53,5 +53,8 @@ mimalloc = { version = "0.1", features = ["v2"] }
 # reload as themselves, not to within 1 ULP.
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"

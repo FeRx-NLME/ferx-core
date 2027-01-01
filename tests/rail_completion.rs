@@ -218,14 +218,14 @@ fn a_base_omega_stopped_short_of_the_guard_is_resumed_onto_it_and_held() {
     assert!(!w.contains("ETA_CL_MIX2"), "{w}");
 }
 
-// OFV bounds, from Linux aarch64 at this PR's head (tools/linux-test.sh, glibc 2.41):
+// OFV bounds, measured with the portable math library (#1688), one value on every platform:
 //
-//   T4 override  stop −37.238760 → resumed −37.396981632  (reference −37.397489713)
-//   T5 base ω    stop −37.346059 → resumed −37.396686098
+//   T4 override  stop −37.238760 → resumed −37.395386893  (reference −37.397489713)
+//   T5 base ω    stop −37.346059 → resumed −37.397432931
 //
-// Each bound sits 4.8e-4 / 4.9e-4 above its measured value (BOBYQA's own `xtol` slack
-// on the other coordinates is 5.1e-4 / 8.0e-4 of Newton decrement, so a platform moving
-// that slack fails first here, not silently), and 0.158 / 0.050 below the stop the defect
-// reports — so a fit that is not resumed cannot pass.
-const OFV_BOUND_OVERRIDE: f64 = -37.3965;
+// (The two stops are Linux aarch64 numbers from before that library.) The bounds sit 4.9e-4 and
+// 1.2e-3 above the measured values. A resumed run stops up to about 2e-3 above the reference
+// (see `completed_mixture`), and T4's first start that lands on the guard is such a run. They
+// stay 0.156 / 0.050 below the stop the defect reports, so a fit that is not resumed cannot pass.
+const OFV_BOUND_OVERRIDE: f64 = -37.3949;
 const OFV_BOUND_BASE: f64 = -37.3962;

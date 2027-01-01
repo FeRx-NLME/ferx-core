@@ -1297,39 +1297,11 @@ pub(crate) fn t_copula_log_density<T: PkNum>(u: &[T], nu: T, r_inv: &[Vec<T>], l
     joint - margins
 }
 
-/// The Student-t quantile `t_ν⁻¹(u)` over `T`: bisection in `f64` on the CDF, then
-/// Newton steps in `T`, which carry the exact `∂/∂u` and `∂/∂ν`.
+/// The Student-t quantile `t_ν⁻¹(u)` over `T`: the margin's quantile, whose root is a
+/// host function, so it records.
 pub(crate) fn student_t_quantile<T: PkNum>(u: T, nu: T) -> T {
-    use super::DensityKind;
     let one = k::<T>(1.0);
-    let cdf_f = |x: f64| {
-        super::kinds::eta_cdf::<f64>(DensityKind::StudentT, x, 1.0, &[nu.value_read_refused()])
-            .unwrap_or(f64::NAN)
-    };
-    let target = u.value_read_refused();
-    let (mut lo, mut hi) = (-1.0f64, 1.0f64);
-    while cdf_f(lo) > target && lo > -1e12 {
-        lo *= 2.0;
-    }
-    while cdf_f(hi) < target && hi < 1e12 {
-        hi *= 2.0;
-    }
-    for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        if cdf_f(mid) < target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut x = T::from_f64(0.5 * (lo + hi));
-    for _ in 0..3 {
-        let f =
-            super::kinds::eta_cdf(DensityKind::StudentT, x, one, &[nu]).unwrap_or(x * k(f64::NAN));
-        let lp = super::kinds::eta_log_pdf(DensityKind::StudentT, x, one, &[nu]);
-        x = x - (f - u) / lp.exp();
-    }
-    x
+    super::quantile::of_tails(super::DensityKind::StudentT, u, one - u, one, &[nu])
 }
 
 /// One draw `u ∈ (0, 1)^d` of the Student-t copula: `x = √(ν/W)·L z`, `W ~ χ²_ν`,
@@ -1337,7 +1309,7 @@ pub(crate) fn student_t_quantile<T: PkNum>(u: T, nu: T) -> T {
 pub(crate) fn sample_t_copula(
     nu: f64, r_chol: &nalgebra::DMatrix<f64>, rng: &mut impl rand::Rng,
 ) -> Vec<f64> {
-    use rand_distr::{ChiSquared, Distribution, StandardNormal};
+    use crate::dist::{ChiSquared, Distribution, StandardNormal};
     let d = r_chol.nrows();
     let z = nalgebra::DVector::from_fn(d, |_, _| StandardNormal.sample(rng));
     let w = ChiSquared::new(nu).map_or(f64::NAN, |c| c.sample(rng)).max(1e-300);

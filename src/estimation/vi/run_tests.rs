@@ -1593,3 +1593,29 @@ fn the_vi_density_mstep_writes_only_its_own_slots() {
     }
     assert!(owned.iter().any(|&i| x[i] != before[i]), "the M-step moved none of its slots");
 }
+
+/// The closed-form Ω is a second moment on the latent scale, which a density's ω is not: it must
+/// not be written there. For a beta effect it passes `μ(1 − μ)`, where the prior is zero, the
+/// density step cannot start from it, and the next objective is not finite.
+#[test]
+fn the_closed_form_omega_leaves_a_density_block() {
+    let (_, mut population, _) = fixture();
+    // Clearances far below `TVCL / 2`, so the latent effects are far from 0.
+    for (s, by) in population.subjects.iter_mut().zip([0.3, 1.0, 1.9]) {
+        s.observations
+            .iter_mut()
+            .zip([1.0, 4.0, 8.0])
+            .for_each(|(y, t)| *y *= f64::powf(by, t / 8.0));
+    }
+    let model = crate::parser::model_parser::parse_model_string(
+        "[parameters]\n  theta TVCL(20.0, 0.1, 100.0) FIX\n  theta MU(0.5, 0.01, 0.99) FIX\n  \
+         omega ETA_CL ~ 0.2 density beta(MU)\n  sigma PROP ~ 0.04\n\
+         [individual_parameters]\n  CL = TVCL * ETA_CL\n  V = 10.0\n\
+         [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\
+         [error_model]\n  DV ~ proportional(PROP)\n",
+    )
+    .expect("parses");
+    let out = run_vi(&model, &population, &model.default_params, &opts(400)).expect("VI runs");
+    let omega = out.params.omega.matrix[(0, 0)];
+    assert!(omega > 0.0 && omega < 0.25, "a beta variance: {omega}");
+}

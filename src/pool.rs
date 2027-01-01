@@ -155,6 +155,8 @@ pub(crate) struct FitScope {
     /// Beside `inner` rather than inside it: it gates the outer gradient, the `auto` optimizer
     /// pick and the covariance R-matrix scope too, not only the EBE solve.
     pub(crate) fd: bool,
+    /// Lifts `gradient = fd`, the model's own flag included ([`ExactGradientPool`]).
+    pub(crate) fd_lifted: bool,
     /// `FitOptions::bloq_method`: `None` scores each model under its own method.
     pub(crate) bloq: Option<crate::types::BloqMethod>,
 }
@@ -165,13 +167,18 @@ impl FitScope {
             ode: options.ode_solver_override(),
             inner: options.inner_settings(),
             fd: options.forces_fd(),
+            fd_lifted: false,
             bloq: options.bloq_method,
         }
     }
 
     /// True when a worker carrying this scope installs nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.ode.is_empty() && self.inner.is_default() && !self.fd && self.bloq.is_none()
+        self.ode.is_empty()
+            && self.inner.is_default()
+            && !self.fd
+            && !self.fd_lifted
+            && self.bloq.is_none()
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -185,6 +192,7 @@ impl FitScope {
         self.ode.same_pool_key(&other.ode)
             && self.inner == other.inner
             && self.fd == other.fd
+            && self.fd_lifted == other.fd_lifted
             && self.bloq == other.bloq
     }
 
@@ -246,6 +254,7 @@ impl FitScope {
             let _ode = crate::ode::solver::arm_ode_solver_override(self.ode);
             let _inner = crate::estimation::inner_optimizer::arm_inner_settings(self.inner);
             let _fd = crate::types::arm_forced_fd(self.fd);
+            let _lift = crate::types::arm_fd_lift(self.fd_lifted);
             let _bloq = crate::types::arm_bloq_override(self.bloq);
             crate::parser::model_parser::rhs_regcode::kernel_jit::in_fit(fit, f)
         }
@@ -261,6 +270,9 @@ impl FitScope {
         }
         if self.fd {
             crate::types::install_worker_forced_fd(true);
+        }
+        if self.fd_lifted {
+            crate::types::install_worker_fd_lift();
         }
         if self.bloq.is_some() {
             crate::types::install_worker_bloq_override(self.bloq);
@@ -379,6 +391,50 @@ pub(crate) fn with_fit_scope_ode<R: Send>(
 }
 
 pub(crate) use crate::parser::model_parser::rhs_regcode::kernel_jit::release_pool_thread_caches;
+
+/// A pool that runs one `gradient = fd` fit's work on the exact gradient, everything else in
+/// its scope kept (#3721). For the FOCE verification legs, which run inside the optimizer's
+/// objective: the fit's own pool carries `gradient = fd` on every worker.
+pub(crate) struct ExactGradientPool {
+    scope: FitScope,
+    pool: ExactPoolHandle,
+}
+
+enum ExactPoolHandle {
+    /// A pinned `threads` leases its own, as the fit does.
+    Leased(FitPoolLease<'static>),
+    Shared(std::sync::Arc<rayon::ThreadPool>),
+}
+
+impl ExactGradientPool {
+    /// `None` when no pool can be built.
+    pub(crate) fn lease(options: &FitOptions) -> Option<Self> {
+        let scope = FitScope { fd: false, fd_lifted: true, ..FitScope::of(options) };
+        let n = fit_thread_resolution(options.threads);
+        let pool = if n.source == ThreadSource::Pinned {
+            ExactPoolHandle::Leased(fit_scope_pool(scope, n.n).ok()?)
+        } else {
+            ExactPoolHandle::Shared(shared_fit_scope_pool(scope, n.n).ok()?)
+        };
+        Some(Self { scope, pool })
+    }
+
+    pub(crate) fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        let f = self.scope.armed(f);
+        match &self.pool {
+            ExactPoolHandle::Leased(p) => p.install(f),
+            ExactPoolHandle::Shared(p) => p.install(f),
+        }
+    }
+}
+
+impl Drop for ExactGradientPool {
+    /// The pool is cached and outlives the legs; its workers' buffers serve nothing else, as in
+    /// [`with_fit_scope_ode`].
+    fn drop(&mut self) {
+        self.run(release_pool_thread_caches);
+    }
+}
 
 fn with_scope<R: Send>(
     scope: FitScope, threads: Option<usize>, f: impl FnOnce() -> R + Send,
@@ -736,13 +792,17 @@ pub(crate) fn thread_warnings(
 /// those loops can contain enough work to benefit from every available worker only when the
 /// algorithm exposes finer-grained parallelism.
 ///
-/// Eight subjects per worker are required: below that granularity the fixed scheduling/join
-/// cost dominates the small closed-form fixtures used by interactive and test callers. The
-/// threshold scales with pool width and leaves expensive subject kernels free to use their
-/// existing parallel paths.
-pub(crate) fn parallelize_cheap_subject_pass(n_subjects: usize) -> bool {
+/// A closed-form model needs eight subjects per worker: below that granularity the fixed
+/// scheduling/join cost dominates the small fixtures used by interactive and test callers.
+/// An `[odes]` model needs one, because each subject integrates (#3740). Measured on 8 workers
+/// of an Apple M5 Pro, serial against parallel, with Michaelis-Menten ODE models: 8 subjects
+/// 100 against 29 us, 50 of them 607 against 121 us; closed form: 32 subjects 21 against 20 us,
+/// 64 of them 40 against 23 us. A small linear ODE subject costs about as much as a closed-form
+/// one (1 to 2 us); there the choice made no measurable difference to a whole fit.
+pub(crate) fn parallelize_cheap_subject_pass(model: &CompiledModel, n_subjects: usize) -> bool {
     let workers = rayon::current_num_threads();
-    workers > 1 && n_subjects >= workers.saturating_mul(8)
+    let per_worker = if model.is_ode_based() { 1 } else { 8 };
+    workers > 1 && n_subjects >= workers.saturating_mul(per_worker)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

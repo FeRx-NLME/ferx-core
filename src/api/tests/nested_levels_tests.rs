@@ -10,7 +10,7 @@ use ferx_model::internal::*;
 use crate::api::validation::{check_model_data, check_model_options, validate_model_file};
 use crate::parser::model_parser::{parse_full_model, parse_model_string};
 use crate::types::{
-    CompiledModel, EstimationMethod, FitOptions, IovOccasionRule, Population, Subject,
+    CompiledModel, EstimationMethod, FitOptions, IovOccasionRule, Population, SaemOfv, Subject,
 };
 use std::collections::HashMap;
 
@@ -411,9 +411,10 @@ fn options(method: EstimationMethod) -> FitOptions {
 }
 
 #[test]
-fn only_foce_and_focei_fit_a_nested_model() {
+fn only_foce_focei_laplace_and_saem_fit_a_nested_model() {
+    use EstimationMethod::{Foce, FoceI, Laplace, Saem};
     let m = model();
-    for ok in [EstimationMethod::Foce, EstimationMethod::FoceI] {
+    for ok in [Foce, FoceI, Laplace, Saem] {
         assert!(
             code_in(&check_model_options(&m, &options(ok)), "E_NESTED_LEVEL_METHOD_UNSUPPORTED")
                 .is_none(),
@@ -421,9 +422,7 @@ fn only_foce_and_focei_fit_a_nested_model() {
         );
     }
     for (bad, label) in [
-        (EstimationMethod::Saem, "method = saem"),
         (EstimationMethod::Imp, "method = imp"),
-        (EstimationMethod::Laplace, "method = laplace"),
         (EstimationMethod::FoceGn, "method = foce-gn"),
         (EstimationMethod::Vi, "method = vi"),
         (EstimationMethod::Bayes, "method = bayes"),
@@ -433,11 +432,16 @@ fn only_foce_and_focei_fit_a_nested_model() {
                 .unwrap_or_else(|| panic!("{bad:?} not refused"));
         assert!(msg.starts_with(&format!("{label} is not yet supported")), "{msg}");
         assert!(msg.contains("on a model with nested levels (more than one `level`)"), "{msg}");
-        assert!(msg.contains("Fit it with method = focei (or foce) at n_agq = 1."), "{msg}");
+        assert!(msg.contains("Fit it with method = focei, laplace, foce or saem."), "{msg}");
+    }
+    // SAEM's objectives integrate over the groups, so none is refused.
+    for ofv in [SaemOfv::Imp, SaemOfv::Agq] {
+        let o = FitOptions { saem_ofv: ofv, ..options(EstimationMethod::Saem) };
+        let got = check_model_options(&m, &o);
+        assert!(got.iter().all(|d| d.code != "E_NESTED_LEVEL_METHOD_UNSUPPORTED"), "{ofv:?}");
     }
     let agq = FitOptions { n_agq: 3, ..options(EstimationMethod::FoceI) };
-    let msg = code_in(&check_model_options(&m, &agq), "E_NESTED_LEVEL_METHOD_UNSUPPORTED").unwrap();
-    assert!(msg.starts_with("method = focei with n_agq = 3"), "{msg}");
+    assert!(code_in(&check_model_options(&m, &agq), "E_NESTED_LEVEL_METHOD_UNSUPPORTED").is_none());
     // The same method on a one-level model is not this refusal.
     let one = parse_model_string(&src().replace("  level ARM by ARM in STUDY\n", "").replace(
         "kappa K_ARM ~ 4.0 at ARM weight = NARM",
@@ -446,7 +450,7 @@ fn only_foce_and_focei_fit_a_nested_model() {
     .unwrap();
     assert!(!one.has_nested_levels());
     assert!(code_in(
-        &check_model_options(&one, &options(EstimationMethod::Saem)),
+        &check_model_options(&one, &options(EstimationMethod::Imp)),
         "E_NESTED_LEVEL_METHOD_UNSUPPORTED"
     )
     .is_none());
@@ -650,10 +654,10 @@ fn foreign_occasion_ids_on_a_nested_population_are_regrouped_not_borrowed() {
 }
 
 #[test]
-fn fit_refuses_a_nested_model_under_saem_with_its_code() {
+fn fit_refuses_a_nested_model_under_imp_with_its_code() {
     let m = model();
     let opts = FitOptions {
-        method: EstimationMethod::Saem,
+        method: EstimationMethod::Imp,
         iov_occasion: IovOccasionRule::Column,
         ..Default::default()
     };
@@ -662,7 +666,7 @@ fn fit_refuses_a_nested_model_under_saem_with_its_code() {
         .expect("refused")
         .to_string();
     assert!(
-        err.contains("method = saem is not yet supported on a model with nested levels"),
+        err.contains("method = imp is not yet supported on a model with nested levels"),
         "{err}"
     );
 }

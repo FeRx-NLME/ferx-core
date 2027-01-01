@@ -4,6 +4,7 @@
 //! `parser::kernel_jit::Tr`). The same source is monomorphised for each numeric type.
 
 use super::dual2::Dual2;
+use crate::math::PortableMath;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Size above which a dual's arithmetic is called out of line rather than inlined at every
@@ -51,12 +52,8 @@ pub enum HostFn {
     /// The spectral form of a linear ODE segment's generator
     /// (`ode::linear::spectral_analysis`).
     Spectral,
-    /// The scaling-and-squaring count of a matrix exponential (`ode::linear::pade_squarings`).
-    PadeSquarings,
     /// A partial-pivoted LU factorization of the values (`sens::linsolve::lu_factor_host`).
     LuFactor,
-    /// The forcing column's scale in an augmented generator (`ode::linear::forcing_scale`).
-    ForcingScale,
     /// `[a.rem_euclid(b), a.div_euclid(b)]` of the model language's `mod`: the value and the
     /// quotient its jet `a′ − q·b′` is built with.
     RemEuclid,
@@ -68,36 +65,48 @@ pub enum HostFn {
     /// The shape `m` of the scaled chi (Nakagami) with mean 1 and variance `ω` (#1716), as
     /// [`Self::WeibullShape`].
     NakagamiShape,
+    /// The quantile of a random-effect density (`eta_density::quantile`), refined as
+    /// [`Self::WeibullShape`].
+    DensityQuantile,
+    /// The derivatives of one order of a normal orthant probability's log (`stats::orthant`).
+    LnOrthant,
 }
 
 impl HostFn {
     /// Every analysis, by index (a native call passes the index).
     pub(crate) const ALL: [HostFn; 8] = [
         HostFn::Spectral,
-        HostFn::PadeSquarings,
         HostFn::LuFactor,
-        HostFn::ForcingScale,
         HostFn::RemEuclid,
         HostFn::WeibullShape,
         HostFn::FrechetShape,
         HostFn::NakagamiShape,
+        HostFn::DensityQuantile,
+        HostFn::LnOrthant,
     ];
     /// Exhaustive on purpose: a new analysis does not compile until it has an index (and
     /// [`Self::compute`] an arm), so it cannot be added half-wired.
     pub(crate) fn index(self) -> u16 {
         match self {
             HostFn::Spectral => 0,
-            HostFn::PadeSquarings => 1,
-            HostFn::LuFactor => 2,
-            HostFn::ForcingScale => 3,
-            HostFn::RemEuclid => 4,
-            HostFn::WeibullShape => 5,
-            HostFn::FrechetShape => 6,
-            HostFn::NakagamiShape => 7,
+            HostFn::LuFactor => 1,
+            HostFn::RemEuclid => 2,
+            HostFn::WeibullShape => 3,
+            HostFn::FrechetShape => 4,
+            HostFn::NakagamiShape => 5,
+            HostFn::DensityQuantile => 6,
+            HostFn::LnOrthant => 7,
         }
     }
     pub(crate) fn from_index(i: u16) -> HostFn {
         Self::ALL[i as usize]
+    }
+    /// Drop from a call what enters the value of nothing, which a recording need not run: the
+    /// derivatives of `stats::orthant`.
+    pub(crate) fn value_only(self, args: &mut [f64]) {
+        if self == HostFn::LnOrthant {
+            crate::stats::orthant::value_only(args);
+        }
     }
     /// Run the analysis on `args`' values into `out` — or reuse the result of the same
     /// analysis on the same bits: one point's generator is analysed by its `f64` prediction and
@@ -150,9 +159,7 @@ impl HostFn {
     fn compute(self, args: &[f64], out: &mut Vec<f64>) {
         match self {
             HostFn::Spectral => crate::ode::linear::spectral_analysis(args, out),
-            HostFn::PadeSquarings => crate::ode::linear::pade_squarings(args, out),
             HostFn::LuFactor => crate::sens::linsolve::lu_factor_host(args, out),
-            HostFn::ForcingScale => crate::ode::linear::forcing_scale(args, out),
             HostFn::RemEuclid => {
                 out.clear();
                 out.push(args[0].rem_euclid(args[1]));
@@ -162,8 +169,24 @@ impl HostFn {
                 out.clear();
                 out.push(crate::stats::eta_density::implied_shape_root(self, args[0]));
             }
+            HostFn::DensityQuantile => {
+                out.clear();
+                out.push(crate::stats::eta_density::quantile::quantile_root(args));
+            }
+            HostFn::LnOrthant => {
+                out.clear();
+                out.extend(crate::stats::orthant::ln_orthant_tensor(args));
+            }
         }
     }
+}
+
+/// A function of several numbers whose gradient has a closed formula ([`PkNum::by_gradient`]).
+pub trait ByGradient {
+    /// The function on plain numbers.
+    fn value(&self, x: &[f64]) -> f64;
+    /// Its gradient at `x`, where it has the value `value`.
+    fn gradient<T: PkNum>(&self, x: &[T], value: T) -> Vec<T>;
 }
 
 /// A scalar function given by its own jet: value and first four derivatives at a point
@@ -219,8 +242,8 @@ impl JetFn {
             JetFn::LogNormCdf => crate::stats::special::log_normal_cdf_jet(x),
             JetFn::InvMills => crate::stats::special::inv_mills_jet(x),
             JetFn::ExpM1 => {
-                let e = x.exp();
-                [x.exp_m1(), e, e, e, e]
+                let e = x.pexp();
+                [x.pexp_m1(), e, e, e, e]
             }
             JetFn::Exprel => std::array::from_fn(|m| crate::ode::linear::exprel_k(x, m)),
             JetFn::LnGamma => {
@@ -476,6 +499,26 @@ pub trait PkNum:
     /// derivative flows through them). A recording type (#2786) records a call that runs `f`
     /// again on every evaluation.
     fn host(f: HostFn, args: &[Self]) -> Vec<Self>;
+    /// `Dᵏ ln Pr(x)[along…]` of a normal orthant probability (`stats::orthant`), `k` the number
+    /// of directions.
+    fn ln_orthant(
+        structure: crate::stats::orthant::Structure, m: usize, x: &[Self], along: &[Vec<Self>],
+    ) -> Self {
+        crate::stats::orthant::taylor(structure, m, x, along)
+    }
+    /// `ln Φ(x)`, its derivative `h = φ/Φ` and `a = x + h`, which below zero is far smaller than
+    /// either. As `h′ = −h·a` and `a′ = 1 − h·a`, a dual number has all from its base's, with one
+    /// evaluation of `Φ` whatever the order.
+    fn ln_cdf(self) -> [Self; 3] {
+        let h = self.jet_k(JetFn::LogNormCdf, 1);
+        [self.jet_k(JetFn::LogNormCdf, 0), h, self + h]
+    }
+    /// `f(x)` of a function given by its value on plain numbers and the formula of its gradient
+    /// ([`ByGradient`]): a dual number takes the value and the gradient on its base, so the value
+    /// is computed once whatever the order. `NaN` on every other type.
+    fn by_gradient<F: ByGradient>(_f: &F, _x: &[Self]) -> Self {
+        Self::from_f64(f64::NAN)
+    }
     /// `f(self)` for a function given by its jet ([`JetFn`]): the jet lifted, on every type
     /// but a recording one (#2786), which records one primitive.
     fn jet_unary(self, f: JetFn) -> Self;
@@ -670,22 +713,37 @@ pub trait RecHooks: Sized {
     fn br_value(self) -> f64
     where
         Self: PkNum;
-    /// `body` applied `count` times to `x0`, `count` a whole number the recording reads at run
-    /// time (#2786, `kernel_jit::record_repeat`): `None` for every type that is not a recording
-    /// type (the caller loops), `Some(None)` when the recording cannot take the call.
-    fn repeat(
-        _x0: &[Self], _count: Self, _body: &dyn Fn(&[Self]) -> Vec<Self>,
-    ) -> Option<Option<Vec<Self>>> {
+    /// A number equal only for values that are one function of the inputs (for plain values, one
+    /// number); `None` where the type cannot tell.
+    fn ident(self) -> Option<u64> {
         None
     }
-    /// `x·y` of `n×n` row-major matrices as one call of a recording (#2980,
-    /// `kernel_jit::record_mat`): `None` for every type that is not a recording type (the caller
-    /// multiplies), `Some(None)` when the recording cannot take the call.
-    fn mat_mul(_x: &[Self], _y: &[Self], _n: usize) -> Option<Option<Vec<Self>>> {
-        None
+    /// The step matrices of a closed form's modes (`kernel_jit::modes`). A value and a recording
+    /// type run one kernel; every other one takes the textbook formulas.
+    fn step_matrices(
+        spec: crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeSpec,
+        inputs: &[Self],
+    ) -> Vec<Self>
+    where
+        Self: PkNum,
+    {
+        spec.reference(inputs)
     }
-    /// `q⁻¹·p` of `n×n` row-major matrices as one call of a recording (as [`Self::mat_mul`]).
-    fn mat_solve(_q: &[Self], _p: &[Self], _n: usize) -> Option<Option<Vec<Self>>> {
+    /// The states of `x' = A·x + b` after each gap `h[k] ≥ 0`, `n` per gap: from the start state
+    /// `x0[from[k]]` or, where that is `None`, from the state after the gap before. `a` is
+    /// `n×n` row-major, `x0` holds `n` per start. `None` where no exponential exists (a value
+    /// that is not finite). A value and a recording type run one kernel
+    /// (`kernel_jit::linear`); the dual types the tests compare it with take the textbook
+    /// formulas.
+    fn linear_flow(
+        _a: &[Self], _b: &[Self], _x0: &[Self], _from: &[Option<u16>], _h: &[Self],
+    ) -> Option<Vec<Self>>
+    where
+        Self: PkNum,
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        return crate::ode::linear_reference::flow(_a, _b, _x0, _from, _h);
+        #[cfg(not(any(test, feature = "test-support")))]
         None
     }
     /// A steady state recorded as one fixed-point call (#2786, `kernel_jit::record_fixed`):
@@ -880,7 +938,7 @@ macro_rules! plain_sin_exprel {
         #[inline]
         fn sin(self) -> Self {
             let v = $crate::sens::num::NonRecording::val(self);
-            let (s, c) = (v.sin(), v.cos());
+            let (s, c) = v.psin_cos();
             self.lift4(s, c, -s, -c, s)
         }
         #[inline]
@@ -959,6 +1017,21 @@ pub(crate) use plain_rechooks_methods;
 
 impl RecHooks for f64 {
     plain_rechooks_methods!();
+    fn ident(self) -> Option<u64> {
+        Some(self.to_bits())
+    }
+    fn step_matrices(
+        spec: crate::parser::model_parser::rhs_regcode::kernel_jit::modes::ModeSpec, inputs: &[f64],
+    ) -> Vec<f64> {
+        let mut out = vec![0.0; spec.n_out()];
+        spec.run_packed(vm::Layout::F64, inputs, false, &mut out);
+        out
+    }
+    fn linear_flow(
+        a: &[f64], b: &[f64], x0: &[f64], from: &[Option<u16>], h: &[f64],
+    ) -> Option<Vec<f64>> {
+        crate::parser::model_parser::rhs_regcode::kernel_jit::linear::flow_f64(a, b, x0, from, h)
+    }
 }
 impl NonRecording for f64 {
     #[inline]
@@ -969,6 +1042,13 @@ impl NonRecording for f64 {
 
 impl PkNum for f64 {
     const SECOND_ORDER: bool = false;
+    fn ln_cdf(self) -> [f64; 3] {
+        let [l, h, slope, ..] = JetFn::LogNormCdf.jet(self);
+        [l, h, if self < 0.0 { -slope / h } else { self + h }]
+    }
+    fn by_gradient<F: ByGradient>(f: &F, x: &[f64]) -> f64 {
+        f.value(x)
+    }
     /// Order 0 alone, one accumulator: the bits of `exprel_derivs`'s entry 0 whatever the
     /// orders asked (`exprel_k_is_exprel_derivs_order_for_order`), and a value has no jet.
     #[inline]
@@ -994,11 +1074,11 @@ impl PkNum for f64 {
     plain_pknum_methods!();
     #[inline]
     fn exp(self) -> Self {
-        f64::exp(self)
+        crate::math::exp(self)
     }
     #[inline]
     fn ln(self) -> Self {
-        f64::ln(self)
+        crate::math::ln(self)
     }
     #[inline]
     fn sqrt(self) -> Self {
@@ -1006,7 +1086,7 @@ impl PkNum for f64 {
     }
     #[inline]
     fn pow(self, e: Self) -> Self {
-        f64::powf(self, e)
+        crate::math::powf(self, e)
     }
     #[inline]
     fn abs(self) -> Self {
@@ -1014,23 +1094,23 @@ impl PkNum for f64 {
     }
     #[inline]
     fn inv_logit(self) -> Self {
-        1.0 / (1.0 + f64::exp(-self))
+        1.0 / (1.0 + crate::math::exp(-self))
     }
     #[inline]
     fn logit(self) -> Self {
-        f64::ln(self / (1.0 - self))
+        crate::math::ln(self / (1.0 - self))
     }
     #[inline]
     fn cos(self) -> Self {
-        f64::cos(self)
+        crate::math::cos(self)
     }
     #[inline]
     fn sin(self) -> Self {
-        f64::sin(self)
+        crate::math::sin(self)
     }
     #[inline]
     fn acos(self) -> Self {
-        f64::acos(self)
+        crate::math::acos(self)
     }
     #[inline]
     fn guard_floor(self, lo: f64) -> Self {
@@ -1176,7 +1256,9 @@ pub mod vm {
     /// (`n = m = 0`), or a dual of `n` tangents and an `m`-entry second-order payload,
     /// laid out `[value, g_0 … g_{n−1}, h_0 … h_{m−1}]`.
     ///
-    /// `th` is the directional mode (`m = n`, `h_k = ∂²/∂t_k²`); otherwise a
+    /// `th` is the contracted mode (`m = 1`, `h = ½·Σ_k ∂²/∂t_k²`: the second derivatives summed
+    /// with the weights `Σ_k t_k·t_kᵀ` the tangents' directions make, halved so that a product takes
+    /// each `a_k·b_k` once); otherwise a
     /// non-empty payload is the packed lower triangle (`m = n(n+1)/2`). `wide` is
     /// [`super::outlined`]: such a dual applies a constant operand of `×`/`÷` as a full
     /// product with the constant dual, a different operation order.
@@ -1187,7 +1269,7 @@ pub mod vm {
         pub th: bool,
         pub wide: bool,
         /// Forward-mode tangent directions (#2786): each slot holds the base layout's lanes,
-        /// then `tan` more blocks of them, block `j` the tangent along direction `j`
+        /// then per base lane its `tan` tangents, direction by direction
         /// (`rhs_ir::tangent_packed`). `0` for every number type.
         pub tan: u8,
     }

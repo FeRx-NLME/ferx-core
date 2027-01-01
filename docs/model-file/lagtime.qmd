@@ -73,6 +73,14 @@ window `[t_dose, t_dose+lagtime)` is seeded from the previous interval's steady-
 tail (see [Steady-state dosing](steady-state.qmd)), and the SS dose's own arrival gets
 the same event-time saltation as any other lagged dose.
 
+## A random effect on the lag time {#random-effect-on-lag}
+
+With a random effect on the lag time the likelihood jumps after a bolus and has a kink after an
+absorbed or infused dose. FOCE, FOCEI, Laplace, Gauss-Newton and VI assume a smooth one and can
+end far from the best fit; `W_LIKELIHOOD_NOT_SMOOTH` says so. Prefer `method = saem`, scored with
+`imp`: see [A likelihood that jumps](../estimation/foce.qmd#likelihood-not-smooth) for measured
+numbers. A lag time without a random effect does not raise the warning.
+
 ## NONMEM equivalence
 
 The bare `lagtime` is NONMEM's `ALAG1`: it delays doses into compartment 1

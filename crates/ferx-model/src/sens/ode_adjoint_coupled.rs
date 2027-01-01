@@ -24,6 +24,7 @@
 //! by entry. Everything is done per coupling block of `R`.
 use super::objective_plan::marginal_step;
 use super::*;
+use crate::math::PortableMath;
 use crate::sens::focei_kernel::LikCtx;
 use crate::stats::residual_error::{coupling_terms, Coupling, RBlocks};
 
@@ -59,8 +60,7 @@ pub(super) struct CoupledBar {
 }
 
 impl Coupled {
-    /// The coupling of the rows `keep` holds. None is a FREM row: a model with those is refused a
-    /// covariance that couples rows (`E_BLOCK_SIGMA_FREM_UNSUPPORTED`, `E_RESIDUAL_CORRELATION_SCOPE`).
+    /// The coupling of the rows `keep` holds.
     pub fn new(ctx: &LikCtx, pv: &ParT<f64>, keep: impl Fn(usize) -> bool) -> Option<Self> {
         let n = ctx.n();
         let slots: Vec<Vec<(usize, f64)>> = (0..n).map(|j| ctx.loading_slots(j)).collect();
@@ -130,7 +130,7 @@ impl Coupled {
                     }
                 }
                 let chol = r.cholesky()?;
-                half_log_det += (0..m).map(|i| chol.l_dirty()[(i, i)].ln()).sum::<f64>();
+                half_log_det += (0..m).map(|i| chol.l_dirty()[(i, i)].pln()).sum::<f64>();
                 let p = chol.inverse();
                 let w = if slopes { &u * &p } else { DMatrix::zeros(0, 0) };
                 Some(BlockAt { p, u, w, l: chol.unpack() })
@@ -308,7 +308,8 @@ impl<'a> CoupledAt<'a> {
                 s[j] += b.w[(i, i)] - self.z[j] * uz;
             }
         }
-        (s, if live { self.res.len() as f64 - self.quad() } else { 0.0 })
+        let held: usize = self.c.blocks.iter().map(|b| b.rows.len()).sum();
+        (s, if live { held as f64 - self.quad() } else { 0.0 })
     }
 
     /// The adjoints of `Σ_j g_j·∂l/∂f_j`, plus `scale` times [`Self::grad_l`]'s `n − rᵀz`.

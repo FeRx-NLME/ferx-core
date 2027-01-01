@@ -19,10 +19,11 @@
 //! then gives its rows' variances and loadings. A model without random effects has no matrix step
 //! and is recorded whole ([`objective`]).
 use super::*;
+use crate::math::PortableMath;
 use crate::parser::model_parser::rhs_regcode::kernel_jit::Tr;
 use crate::sens::focei_kernel::{
-    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, prior_parts, GradParts,
-    MarginalRows, NonGauss, RowParts,
+    exact_row_parts, foce_rows, focei_row_parts, frozen_grad_parts, GradParts, MarginalRows,
+    NonGauss, RowParts,
 };
 use coupled::{Coupled, CoupledBar};
 use kernel::Leaf;
@@ -150,7 +151,7 @@ impl<'a> Factored<'a> {
     }
 
     fn half_log_det(&self) -> f64 {
-        (0..self.n).map(|k| self.chol.l_dirty()[(k, k)].ln()).sum()
+        (0..self.n).map(|k| self.chol.l_dirty()[(k, k)].pln()).sum()
     }
 
     /// `∂(½·log|H|)/∂H`.
@@ -247,7 +248,7 @@ pub(super) fn marginal_step(x: &[f64], lg: &[f64], n: usize) -> Option<MatrixSte
         }
         quad += t * t;
     }
-    let log_det: f64 = (0..n).map(|k| 2.0 * r[k * n + k].ln()).sum();
+    let log_det: f64 = (0..n).map(|k| 2.0 * r[k * n + k].pln()).sum();
     let value = 0.5 * (quad + log_det);
     if !value.is_finite() {
         return None;
@@ -398,10 +399,13 @@ fn add_coupled(bar: &mut [f64], f: &[Leaf], pr: &ParT<Leaf>, c: &CoupledBar) {
 
 /// Runs the objective's plan at `at` and reverses it: `F` alone, and with `grad_l` every
 /// `(∇_η l)_o` too. `kind` keeps the callers' plans apart. `None` outside the objective's domain
-/// (a variance or `H̃` that is not positive definite).
+/// (a variance or `H̃` that is not positive definite, or a variance whose prediction is missing).
 pub(super) fn objective_run(
     kind: u8, model: &CompiledModel, subject: &Subject, at: &ObjectiveAt<'_>, grad_l: bool,
 ) -> Option<ObjectiveRun> {
+    if crate::stats::likelihood::variance_preds_missing(model, subject, at.fpop) {
+        return None;
+    }
     let (n, n_rows, n_obs) = (at.eta.len(), at.f.len(), subject.observations.len());
     let ctx = at.ctx;
     let grad_l = grad_l && n > 0;
@@ -433,13 +437,15 @@ pub(super) fn objective_run(
     // FOCE integrates η out of the linearised model; beside a non-Gaussian term or a density
     // production scores the conditional form under either interaction setting.
     let marginal = !at.interaction && at.ng.is_none() && ctx.densities.is_empty();
-    // Without random effects there is no matrix step to take out.
-    if whole || n == 0 {
-        return recorded_whole(kind, model, subject, at, grad_l, inp, run);
-    }
-    // A non-Gaussian subject's rows are scored one by one only.
-    if ctx.dense() && at.ng.is_some() {
+    // No fit integrates out censored rows of a correlated residual: FOCE refuses them.
+    if marginal && ctx.joint() {
         return None;
+    }
+    // Without random effects there is no matrix step to take out. `coupled`'s closed form has no
+    // row for an SDE's filter variance: such a coupled subject is recorded whole.
+    // The censored rows of a correlated residual are one term in all of them, recorded with it.
+    if whole || n == 0 || (ctx.sde && ctx.couples()) || ctx.joint() {
+        return recorded_whole(kind, model, subject, at, grad_l, inp, run);
     }
     let mut g = vec![0.0; n_rows * n];
     for (j, row) in g.chunks_exact_mut(n.max(1)).enumerate() {
@@ -465,14 +471,21 @@ pub(super) fn objective_run(
         (f0, var)
     });
     let entries = if marginal { Vec::new() } else { base_entries(ctx, at.so, n, at.ng) };
-    let quant: Vec<usize> = (0..n_obs).filter(|&j| !ctx.marginal_censored(j)).collect();
     let rr = model.residual_error_eta;
     // The marginal keeps a coupling covariance also beside censored rows; `∇_η l` does not.
     let couples = if marginal { ctx.couples() } else { ctx.dense() };
+    if marginal && couples && (0..n_obs).any(|j| ctx.frem_row(j).is_some()) {
+        return None;
+    }
     let coupled = match couples {
-        true => Some(Coupled::new(ctx, at.pv, |j| !ctx.marginal_censored(j))?),
+        true => Some(Coupled::new(ctx, at.pv, |j| {
+            !ctx.marginal_censored(j) && ctx.frem_row(j).is_none()
+        })?),
         false => None,
     };
+    let quant: Vec<usize> = (0..n_obs)
+        .filter(|&j| !ctx.marginal_censored(j) && !(couples && ctx.frem_row(j).is_some()))
+        .collect();
     let rows_f = CoupledRows { live: !marginal, slopes: at.interaction };
     let rows_l = CoupledRows { live: at.fpop.is_none(), slopes: at.fpop.is_none() };
     let n_ruv = if at.interaction && rr.is_some() { 2 * n_obs } else { 0 };
@@ -522,7 +535,8 @@ pub(super) fn objective_run(
                 None
             }
             None if couples => {
-                let RowParts { f0, base, grad, .. } = prior_parts(ctx, &e, &p);
+                let RowParts { f0, base, grad, .. } =
+                    focei_row_parts(ctx, &f, &e, &p, ng.as_ref(), rows_f.slopes)?;
                 out.push(f0);
                 out.extend(rows_f.record(ctx, &quant, &f, &e, &p));
                 out.extend(listed(&base, &entries)?);
@@ -542,7 +556,12 @@ pub(super) fn objective_run(
             if rows_l != rows_f {
                 out.extend(rows_l.record(ctx, &quant, p0.as_ref().unwrap_or(&f), &e, &p));
             }
-            out.extend(conditional.unwrap_or_else(|| prior_parts(ctx, &e, &p).grad).q);
+            let own = match (&p0, conditional) {
+                (Some(fz), _) => frozen_grad_parts(ctx, &f, &e, &p, fz)?,
+                (None, Some(grad)) => grad,
+                (None, None) => focei_row_parts(ctx, &f, &e, &p, None, true)?.grad,
+            };
+            out.extend(own.q);
         } else if grad_l {
             let GradParts { s, q } = match (&p0, conditional) {
                 // FOCE's EBE is the frozen-variance objective's stationary point (#1722).
@@ -812,7 +831,7 @@ pub(super) fn anchor_run<'a>(
         };
         // On a grid the nodes score `l`; the part off it is `A`'s constant and `½·log|H_a|`.
         let mut out = vec![if at.on_grid {
-            Tr::from_f64(0.5 * n as f64 * std::f64::consts::PI.ln())
+            Tr::from_f64(0.5 * n as f64 * std::f64::consts::PI.pln())
         } else {
             f0
         }];

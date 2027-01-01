@@ -1,7 +1,16 @@
-pub(crate) use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
+pub(crate) use crate::estimation::covariate_mu_ref::thetas_beside_dropped_groups;
+use crate::estimation::saem_score_step::ScoreStep;
+use crate::estimation::saem_settings::{sanitize_scale_deadband, SAEM_N_MH_STEPS_AUTO};
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
+use crate::estimation::covariate_mu_ref::GroupStepInput;
+use crate::estimation::eta_density_mstep::{fade, DensityMstep};
+use crate::estimation::fixed_eta_gradient::{
+    obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
+    obs_nll_subject_score_iov, sigma_nll, sigma_score_info, SigmaRows,
+};
 /// SAEM (Stochastic Approximation EM) for NLME population parameter estimation.
 ///
 /// Reference: Delyon, Lavielle, Moulines (1999) Annals of Statistics 94–128.
@@ -12,28 +21,34 @@ use ferx_model::internal::*;
 ///   Phase 2 (convergence, k > K1):  γₖ = (k−K1)^-α  — almost-sure convergence to MLE
 ///                                   (α = `saem_step_exponent`, default 0.6; α = 1
 ///                                   is the classical 1/(k−K1), #3433)
-use crate::estimation::covariate_mu_ref::GroupStepInput;
-use crate::estimation::fixed_eta_gradient::{
-    obs_nll_subject_into_iov, obs_nll_subject_into_iov_memo, obs_nll_subject_score,
-    obs_nll_subject_score_iov,
-};
+use crate::estimation::inner_optimizer::Solve;
 use crate::estimation::mstep_newton::{
-    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally,
+    finite_grad, finite_value, newton_solve, nlopt_value_and_grad, NewtonTally, ValueGradInfo,
 };
+use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
+use crate::estimation::saem_balanced::kept_value;
+use crate::estimation::saem_hmc::{
+    likeliest_class, possible, prior_precision, restart, transition, Chain, Chains, Posterior,
+    Renewal, Target,
+};
+use crate::estimation::saem_levels as levels;
+use crate::estimation::saem_newton::{sigma_curves, Newton};
+use crate::estimation::saem_shift::ShiftStep;
 use crate::pk::EventPkParams;
+use crate::stats::eta_density::EtaDensity;
 use crate::stats::likelihood::{
     individual_nll, individual_nll_iov, individual_nll_iov_with_scratch_and_schedule,
     individual_nll_prepared, is_usable_subject_nll, IndividualNllPrep, IndividualNllScratch,
 };
 use crate::types::*;
+use ferx_model::dist::StandardNormal;
 use nalgebra::{DMatrix, DVector};
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rand_distr::StandardNormal;
 use std::collections::VecDeque;
 
 /// NLopt algorithm used for the SAEM M-step (non-mu-ref thetas + sigma).
@@ -253,6 +268,14 @@ thread_local! {
     pub(crate) static LAST_IMH_SNAPSHOT:
         std::cell::Cell<Option<crate::estimation::saem_imh::ImhSnapshot>> =
         const { std::cell::Cell::new(None) };
+    /// The scales of the posteriors of `saem_kernel = hmc` without a mode at the end of the last
+    /// [`run_saem`] on this thread.
+    pub(crate) static LAST_WITHOUT_MODE: std::cell::RefCell<Vec<DMatrix<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Every scale of the random walk at the end of the last [`run_saem`] on this thread: per
+    /// subject the block scale, the occasion scale and each η's componentwise scale.
+    pub(crate) static LAST_WALK_SCALES: std::cell::RefCell<Vec<Vec<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The block random walk's per-subject step scales at the end of the last
     /// [`run_saem`] on this thread, so a test can see which iterations steered them.
     pub(crate) static LAST_BLOCK_STEP_SCALES: std::cell::RefCell<Vec<f64>> =
@@ -289,8 +312,8 @@ thread_local! {
 /// ≈2.1× up or ≈0.43× down however far off the chain is. A model needing a 10×
 /// smaller step never gets one (issue #1444).
 fn rm_scale_update(scale: f64, rate: f64, target: f64, k: usize, lo: f64, hi: f64) -> f64 {
-    let step = RM_SCALE_GAIN * (k as f64).powf(-RM_SCALE_EXPONENT) * (rate - target);
-    (scale.ln() + step).exp().clamp(lo, hi)
+    let step = RM_SCALE_GAIN * (k as f64).ppowf(-RM_SCALE_EXPONENT) * (rate - target);
+    (scale.pln() + step).pexp().clamp(lo, hi)
 }
 
 /// Whether `rate` sits inside the [`FitOptions::saem_scale_deadband`] band, in
@@ -588,6 +611,20 @@ fn unanchored_theta_warnings(with_eta: &[String], without_eta: &[String]) -> Vec
     out
 }
 
+/// The advisory for the θ that lost a closed form and take the score step (`saem_score_step`).
+fn score_stepped_theta_warning(names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "SAEM: estimated parameter(s) [{}] have no closed-form mu-reference because the data \
+             read them, or their ETA, beside the anchoring line. In the averaging phase they are \
+             stepped on the likelihood's score, which forgets a far start slowly where the data \
+             say little about them beyond the random effects. Compare seeds, or a longer \
+             `n_convergence`.",
+            names.join(", ")
+        )
+    })
+}
+
 /// Does this fit's numerical θ/σ M-step get the #1011 SA damping?
 ///
 /// Since #1415 the damping is opt-in (`mstep_damping` below 1.0; the default
@@ -865,6 +902,39 @@ fn damp_mstep(cur: &mut [f64], new: &[f64], gamma: f64) {
     }
 }
 
+/// Each subject's `(−log L, gradient)` of the data at its draw, in the packed `[θ | σ]`, with σ
+/// pinned and no gradient where `lower == upper`.
+fn data_scores(
+    model: &CompiledModel, population: &Population, (theta, sigma): (&[f64], &[f64]),
+    (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), classes: Option<&[usize]>, packs_log: &[bool],
+    (lower, upper): (&[f64], &[f64]),
+) -> Vec<(f64, Vec<f64>)> {
+    let (n_theta, n_sigma) = (theta.len(), sigma.len());
+    let pinned = |bound: &[f64]| [bound, &vec![0.0; n_sigma]].concat();
+    let (lower, upper) = (pinned(lower), pinned(upper));
+    // Collected in subject order, so a sum over it does not depend on the thread count.
+    crate::par::map_init(
+        population.subjects.len().min(etas.len()),
+        EventPkParams::default,
+        |scratch, i| {
+            let _class =
+                classes.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c[i] + 1));
+            let (subject, eta) = (&population.subjects[i], &etas[i]);
+            if model.n_kappa > 0 {
+                crate::estimation::fixed_eta_gradient::obs_nll_subject_grad_iov(
+                    model, subject, theta, sigma, eta, &kappas[i], packs_log, &lower, &upper,
+                    n_theta, n_sigma, scratch,
+                )
+            } else {
+                crate::estimation::fixed_eta_gradient::obs_nll_subject_grad(
+                    model, subject, theta, sigma, eta, packs_log, &lower, &upper, n_theta, n_sigma,
+                    scratch,
+                )
+            }
+        },
+    )
+}
+
 /// Robbins-Monro blend of the σ half of the numerical M-step result, taken on
 /// the **variance** scale: `σ² += γ·(σ_new² − σ²)`, written back as `log σ`
 /// (#1445).
@@ -900,9 +970,9 @@ fn damp_mstep_sigma_variance(cur: &mut [f64], new: &[f64], gamma: &[f64]) {
         if !n.is_finite() {
             continue;
         }
-        let blended = (1.0 - gamma) * (2.0 * *c).exp() + gamma * (2.0 * n).exp();
+        let blended = (1.0 - gamma) * (2.0 * *c).pexp() + gamma * (2.0 * n).pexp();
         if blended > 0.0 && blended.is_finite() {
-            *c = 0.5 * blended.ln();
+            *c = 0.5 * blended.pln();
         }
     }
 }
@@ -937,6 +1007,7 @@ fn damp_mstep_sigma_variance(cur: &mut [f64], new: &[f64], gamma: &[f64]) {
 fn sigma_log_se(
     model: &CompiledModel, population: &Population, theta: &[f64], sigma: &[f64], free: &[bool],
     etas: &[Vec<f64>], schedules: &[Option<crate::pk::event_driven::EventSchedule>],
+    kept: KeptPreds<'_>,
 ) -> Option<Vec<f64>> {
     let free_idx: Vec<usize> =
         (0..sigma.len()).filter(|&k| free.get(k).copied().unwrap_or(false)).collect();
@@ -944,48 +1015,10 @@ fn sigma_log_se(
     if m == 0 {
         return None;
     }
-    // Collected in subject order and folded serially, as everywhere else in
-    // this file: a parallel reduction would depend on the worker count (#703).
-    let per_subj: Vec<Vec<f64>> =
-        crate::par::map_init(population.subjects.len(), EventPkParams::default, |scratch, i| {
-            let subject = &population.subjects[i];
-            let preds = crate::pk::compute_predictions_with_tv_into_with_schedule(
-                model,
-                subject,
-                theta,
-                &etas[i],
-                scratch,
-                schedules.get(i).and_then(|s| s.as_ref()),
-            );
-            // An `iiv_on_ruv` scale `s` would multiply ∂V and V alike and
-            // cancel in ∂V·∂V/V², so the information is scale-free; that
-            // shape is out of scope anyway (`sigma_cap_release_scope_gap`).
-            let keys = model.error_spec.obs_keys(subject);
-            let mut info = vec![0.0f64; m * m];
-            let mut dv = vec![0.0f64; m];
-            for (j, &f) in preds.iter().enumerate().take(subject.observations.len()) {
-                let v = crate::stats::residual_error::guard_variance(
-                    model.residual_variance_at_scaled(keys[j], f, sigma, None),
-                );
-                for (a, &k) in free_idx.iter().enumerate() {
-                    dv[a] = model.error_spec.dvar_dlogsigma(keys[j], k, f, sigma);
-                }
-                for a in 0..m {
-                    for b in 0..m {
-                        info[a * m + b] += 0.5 * dv[a] * dv[b] / (v * v);
-                    }
-                }
-            }
-            info
-        });
-    let mut info = DMatrix::<f64>::zeros(m, m);
-    for s in &per_subj {
-        for a in 0..m {
-            for b in 0..m {
-                info[(a, b)] += s[a * m + b];
-            }
-        }
-    }
+    // An `iiv_on_ruv` scale would cancel; that shape is out of scope anyway
+    // (`sigma_cap_release_scope_gap`).
+    let rows = sigma_rows(model, population, theta, etas, None, &[], schedules, kept);
+    let info = DMatrix::from_row_slice(m, m, &rows.score(sigma, &free_idx, true).info);
     if info.iter().any(|v| !v.is_finite()) {
         return None;
     }
@@ -1056,7 +1089,7 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
         return Some("the model uses M3 censoring");
     }
     if model.residual_is_dense() {
-        return Some("the model has a correlated residual (`block_sigma`)");
+        return Some("the model has a correlated residual (`block_sigma` or `correlation`)");
     }
     #[cfg(feature = "survival")]
     if !model.endpoints.is_empty() {
@@ -1074,7 +1107,8 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
     None
 }
 
-/// One mu-referenced θ's closed-form SAEM shift: moves the packed θ by `γ·mean(η)` on its
+/// One mu-referenced θ's closed-form SAEM shift: moves the packed θ by `step` (`γ` times
+/// [`joint_mu_shift`](crate::estimation::mu_shift::joint_mu_shift)'s) on its
 /// mu scale, clamped to its packed `bounds`, then re-centres every η — the current draw and
 /// the extra draws — by the change it **realised**. Not by `γ·mean(η)`: when the clamp bites
 /// the realised change is smaller, and re-centring by the unclamped quantity would break
@@ -1083,27 +1117,33 @@ fn information_scope_gap(model: &CompiledModel) -> Option<&'static str> {
 /// and its packing is then not its mu scale (#2540); otherwise the packed value is the mu.
 #[allow(clippy::too_many_arguments)]
 fn closed_form_mu_shift(
-    packed: &mut f64, bounds: (f64, f64), packs_log: bool, additive: bool, gamma: f64,
+    packed: &mut f64, bounds: (f64, f64), packs_log: bool, additive: bool, step: f64,
     etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], eta_idx: usize,
 ) {
     let (lo, hi) = bounds;
-    let mean_eta: f64 = etas.iter().map(|e| e[eta_idx]).sum::<f64>() / etas.len() as f64;
     let before_packed = *packed;
     let delta = if additive {
-        let unpack = |v: f64| if packs_log { v.exp() } else { v };
-        let pack = |t: f64| if packs_log { t.max(1e-10).ln() } else { t };
+        let unpack = |v: f64| if packs_log { v.pexp() } else { v };
+        let pack = |t: f64| if packs_log { t.max(1e-10).pln() } else { t };
         let before = unpack(before_packed);
-        let after = (before + gamma * mean_eta).clamp(unpack(lo), unpack(hi));
+        let after = (before + step).clamp(unpack(lo), unpack(hi));
         *packed = pack(after).clamp(lo, hi);
         unpack(*packed) - before
     } else {
-        *packed = (before_packed + gamma * mean_eta).clamp(lo, hi);
+        *packed = (before_packed + step).clamp(lo, hi);
         *packed - before_packed
     };
     for e in etas.iter_mut() {
         e[eta_idx] -= delta;
     }
     recentre_eta_draws(extra_eta_draws, eta_idx, delta);
+}
+
+/// How far a mu-referenced θ may move either way within its packed `bounds`, on the scale
+/// [`closed_form_mu_shift`] steps on.
+fn mu_shift_room(packed: f64, (lo, hi): (f64, f64), packs_log: bool, additive: bool) -> (f64, f64) {
+    let mu = |v: f64| if additive && packs_log { v.pexp() } else { v };
+    (mu(lo) - mu(packed), mu(hi) - mu(packed))
 }
 
 /// Apply the same re-centring a closed-form mu-reference shift makes to
@@ -1496,11 +1536,11 @@ impl MstepScoreSa {
 
         let unpack = |packed: &[f64]| -> Vec<f64> {
             (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+                .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
                 .collect()
         };
         let theta_nat = unpack(log_theta);
-        let sigma_nat: Vec<f64> = log_sigma.iter().map(|&v| v.exp()).collect();
+        let sigma_nat: Vec<f64> = log_sigma.iter().map(|&v| v.pexp()).collect();
 
         // Per-subject score and information at the current point and draw.
         // Collected in subject order and folded serially: a parallel `reduce`
@@ -1589,7 +1629,7 @@ impl MstepScoreSa {
 
         let nll_at = |lt: &[f64], ls: &[f64]| -> f64 {
             let th = unpack(lt);
-            let sg: Vec<f64> = ls.iter().map(|&v| v.exp()).collect();
+            let sg: Vec<f64> = ls.iter().map(|&v| v.pexp()).collect();
             obs_nll_sum(model, population, &th, &sg, etas, schedules)
         };
         let mut scale = 1.0f64;
@@ -1757,7 +1797,7 @@ fn px_rescale_eta(
     etas: &mut [Vec<f64>], extra_eta_draws: &mut [Vec<Vec<f64>>], s2: &mut DMatrix<f64>,
     eta_idx: usize, log_a: f64,
 ) {
-    let a = log_a.exp();
+    let a = log_a.pexp();
     for e in etas.iter_mut() {
         e[eta_idx] *= a;
     }
@@ -1828,13 +1868,13 @@ struct SaemState {
 /// exploration iterations, then `(k − k1)^-α` (#3433). `α = 1` is spelled
 /// `1/(k − k1)` so `saem_step_exponent = 1` reproduces the pre-#3433 default
 /// schedule bit for bit.
-fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
+pub(crate) fn sa_step(k: usize, k1: usize, alpha: f64) -> f64 {
     if k <= k1 {
         1.0
     } else if alpha == 1.0 {
         1.0 / (k - k1) as f64
     } else {
-        ((k - k1) as f64).powf(-alpha)
+        ((k - k1) as f64).ppowf(-alpha)
     }
 }
 
@@ -1931,13 +1971,19 @@ fn scalar_residual_sse(
     model: &CompiledModel, population: &Population, theta: &[f64], etas: &[Vec<f64>],
     residual_model: ScalarResidualModel,
 ) -> Option<(f64, usize)> {
+    use crate::stats::likelihood::plan_value_preds;
     let per_subject: Vec<Option<(f64, usize)>> = crate::par::map_init(
         population.subjects.len().min(etas.len()),
         EventPkParams::default,
         |scratch, idx| {
             let (subject, eta) = (&population.subjects[idx], &etas[idx]);
-            let predictions =
-                crate::pk::compute_predictions_with_tv_into(model, subject, theta, eta, scratch);
+            // From the compiled plan where that serves.
+            let mut predictions = Vec::new();
+            if !plan_value_preds(model, subject, None, theta, eta, &mut predictions) {
+                predictions = crate::pk::compute_predictions_with_tv_into(
+                    model, subject, theta, eta, scratch,
+                );
+            }
             if predictions.len() != subject.observations.len() {
                 return None;
             }
@@ -2274,7 +2320,7 @@ pub(crate) fn mh_steps_with_proposal(
         // Symmetric proposal q(η_prop|η) = q(η|η_prop) cancels in the ratio,
         // so the prior+likelihood difference encoded in `individual_nll` is
         // the full acceptance criterion.
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_u < nll - nll_prop {
             eta.copy_from_slice(eta_prop);
             nll = nll_prop;
@@ -2371,7 +2417,7 @@ pub(crate) fn mh_steps_componentwise(
             };
 
             // Symmetric scalar proposal cancels, same as the block kernel.
-            let log_u: f64 = rng.random::<f64>().ln();
+            let log_u: f64 = rng.random::<f64>().pln();
             if log_u < nll - nll_prop {
                 nll = nll_prop;
                 per_eta_accepted[j] += 1;
@@ -2388,7 +2434,8 @@ pub(crate) fn mh_steps_componentwise(
 // Per-occasion kappa MH step for IOV models
 // ---------------------------------------------------------------------------
 
-/// Run one symmetric random-walk MH proposal for each occasion's kappa.
+/// Run one symmetric random-walk MH proposal for each occasion's kappa, under nested levels
+/// for each group of each level's.
 ///
 /// For each occasion k, proposes `κ_k_prop = κ_k + step_scale · L_iov · z` and
 /// accepts/rejects using the full IOV individual NLL (includes both the kappa
@@ -2418,23 +2465,48 @@ pub(crate) fn mh_kappa_steps(
     // one: this is a per-proposal allocation otherwise.
     pk_scratch: &mut EventPkParams,
 ) -> (usize, usize, f64) {
-    let n_kappa = omega_iov.matrix.nrows();
+    // What one proposal moves: the κs `ks` of the cells `cells`. An occasion, or under
+    // nested levels a group of a level, shared by its cells.
+    let blocks: Vec<(Vec<usize>, Vec<usize>)> =
+        match crate::stats::nested_levels::NestedLayout::of(model, subject) {
+            Some(n) => (0..model.nested_levels().map_or(0, |l| l.levels.len()))
+                .flat_map(|level| {
+                    let n = &n;
+                    // A level may carry no κ: nothing to propose there.
+                    let ks = n.kappas_at(level);
+                    let groups = if ks.is_empty() { 0 } else { n.level_count(level) };
+                    (0..groups).map(move |g| {
+                        let cells = (0..n.n_cells()).filter(|&c| n.cell_group(c, level) == g);
+                        (n.kappas_at(level), cells.collect())
+                    })
+                })
+                .collect(),
+            None => (0..kappas.len())
+                .map(|k| ((0..omega_iov.matrix.nrows()).collect(), vec![k]))
+                .collect(),
+        };
     let l = &omega_iov.chol;
     let mut nll = nll_current;
     let mut n_accepted = 0;
-    let n_occ = kappas.len();
+    let n_blocks = blocks.len();
 
-    for k in 0..n_occ {
-        let z: Vec<f64> = (0..n_kappa).map(|_| rng.sample(StandardNormal)).collect();
+    for (ks, cells) in blocks {
+        let z: Vec<f64> = (0..ks.len()).map(|_| rng.sample(StandardNormal)).collect();
         let z_vec = DVector::from_column_slice(&z);
-        let perturbation = l * z_vec;
+        // No `block_kappa` spans two levels, so this is the factor of the level's Ω.
+        let perturbation = if ks.len() == l.nrows() {
+            l * z_vec
+        } else {
+            l.select_rows(&ks).select_columns(&ks) * z_vec
+        };
 
-        let kap_prop: Vec<f64> =
-            (0..n_kappa).map(|j| kappas[k][j] + step_scale * perturbation[j]).collect();
-
-        // Temporarily substitute kappa_k with the proposal.
-        let old_kap = kappas[k].clone();
-        kappas[k] = kap_prop;
+        // Temporarily substitute the proposal.
+        let old: Vec<Vec<f64>> = cells.iter().map(|&c| kappas[c].clone()).collect();
+        for &c in &cells {
+            for (j, &k) in ks.iter().enumerate() {
+                kappas[c][k] += step_scale * perturbation[j];
+            }
+        }
 
         let nll_prop = individual_nll_iov_with_scratch_and_schedule(
             model,
@@ -2449,18 +2521,20 @@ pub(crate) fn mh_kappa_steps(
             schedule,
         );
 
-        let log_u: f64 = rng.random::<f64>().ln();
+        let log_u: f64 = rng.random::<f64>().pln();
         if log_u < nll - nll_prop {
             // Accept
             nll = nll_prop;
             n_accepted += 1;
         } else {
             // Reject — restore old kappa
-            kappas[k] = old_kap;
+            for (c, old) in cells.into_iter().zip(old) {
+                kappas[c] = old;
+            }
         }
     }
 
-    (n_accepted, n_occ, nll)
+    (n_accepted, n_blocks, nll)
 }
 
 // ---------------------------------------------------------------------------
@@ -2557,17 +2631,9 @@ pub(crate) fn newton_scope_gap(model: &CompiledModel, is_mixture: bool) -> Optio
 /// That warning is for a solve with a θ to score: `theta_free` is whether the numerical
 /// M-steps have any θ the closed-form steps do not own (a σ-only solve's score is the exact σ
 /// score whatever the adjoint's scope).
-///
-/// `sigma_only_bobyqa` is where `auto` keeps `bobyqa` for a solve with no free θ: SAEM's, whose
-/// σ-only BOBYQA evaluations are *all* served by the prediction memo (one prediction pass per
-/// M-step, then residual arithmetic), so Newton's fused pass — a recording and its sweep — is
-/// extra work for no fewer evaluations (0–5% more instructions measured on the σ-only SAEM
-/// set). IMP/IMPMAP pass `false`: there BOBYQA keeps no memo (it is `subjects × K × n_obs`
-/// numbers at `imp_samples` per subject) and recomputes every σ-only evaluation, so Newton's
-/// memo is the gain (σ-only Newton is 0.39–0.54× BOBYQA's instructions).
 pub(crate) fn resolve_mstep_optimizer(
     model: &CompiledModel, requested: MstepOptimizer, score_sa_active: bool, is_mixture: bool,
-    theta_free: bool, sigma_only_bobyqa: bool, label: &str,
+    theta_free: bool, label: &str,
 ) -> (MstepOptimizer, Option<String>) {
     resolve_mstep_optimizer_for(
         requested,
@@ -2575,7 +2641,6 @@ pub(crate) fn resolve_mstep_optimizer(
         crate::sens::ode_provider::adjoint::recorder_in_scope(model),
         newton_scope_gap(model, is_mixture),
         theta_free,
-        sigma_only_bobyqa,
         label,
     )
 }
@@ -2591,17 +2656,16 @@ pub(crate) fn mstep_has_free_theta(n_theta: usize, theta_fixed: &[bool], owned: 
 /// whether any θ is left to the numerical solve.
 fn resolve_mstep_optimizer_for(
     optimizer: MstepOptimizer, score_sa_active: bool, exact_theta_score: bool,
-    newton_gap: Option<&str>, theta_free: bool, sigma_only_bobyqa: bool, label: &str,
+    newton_gap: Option<&str>, theta_free: bool, label: &str,
 ) -> (MstepOptimizer, Option<String>) {
     if optimizer == MstepOptimizer::Bobyqa {
         return (optimizer, None);
     }
     if optimizer == MstepOptimizer::Auto {
         // The documented rule, applied silently: Newton wherever its scope holds. Under
-        // `score_sa` there is no numerical solve to choose for, and where BOBYQA's σ-only
-        // evaluations are memo-served (`sigma_only_bobyqa`) a solve with no θ has none to gain.
+        // `score_sa` there is no numerical solve to choose for.
         return (
-            if score_sa_active || newton_gap.is_some() || (sigma_only_bobyqa && !theta_free) {
+            if score_sa_active || newton_gap.is_some() {
                 MstepOptimizer::Bobyqa
             } else {
                 MstepOptimizer::Newton
@@ -2676,6 +2740,99 @@ pub(crate) fn note_mstep_route(optimizer: usize) {
     });
 }
 
+/// New predictions at a draw.
+pub(super) fn draw_predictions(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+    kappas: Option<&[Vec<f64>]>, schedule: Option<&crate::pk::event_driven::EventSchedule>,
+) -> Vec<f64> {
+    let mut pk = EventPkParams::default();
+    #[rustfmt::skip]
+    let preds = match kappas {
+        Some(k) => crate::pk::predict_iov_with_scratch_and_schedule(
+            model, subject, theta, eta, k, &mut pk, schedule,
+        ),
+        None => crate::pk::compute_predictions_with_tv_into_with_schedule(
+            model, subject, theta, eta, &mut pk, schedule,
+        ),
+    };
+    preds
+}
+
+/// The rows a σ-only step scores, at `etas` and the `extra` draws: the predictions the E-step
+/// `kept` at `etas`, or new ones.
+#[allow(clippy::too_many_arguments)]
+fn sigma_rows<'a>(
+    model: &'a CompiledModel, population: &'a Population, theta: &[f64], etas: &[Vec<f64>],
+    kappas: Option<&[Vec<Vec<f64>>]>, extra: &[Vec<Vec<f64>>],
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], kept: KeptPreds<'_>,
+) -> SigmaRows<'a> {
+    let n = etas.len();
+    SigmaRows::new(model, theta, n * (1 + extra.len()), |r| {
+        let (i, subject) = (r % n, &population.subjects[r % n]);
+        let eta = if r < n { &etas[i] } else { &extra[r / n - 1][i] };
+        let kept = (r < n).then(|| kept(i)).flatten();
+        let preds = kept.unwrap_or_else(|| {
+            let schedule = schedules.get(i).and_then(|s| s.as_ref());
+            draw_predictions(model, subject, theta, eta, kappas.map(|k| k[i].as_slice()), schedule)
+        });
+        (subject, eta.as_slice(), preds)
+    })
+}
+
+/// The step of σ in the averaging phase, for every residual error: scoring in the variances with
+/// the share `gamma`, from the sum over the subjects of the corrected scores and the information in
+/// `ln σ` of the `free` ones, within the bounds. It is linear in the score, so over the iterations
+/// the draws average; a maximizer per iteration is not, and its mean is off. For one σ of an
+/// additive or a proportional error it is the average of the mean squared residuals. It is halved
+/// until `value`, what the score is the slope of, does not rise: whatever is wrong with the
+/// information, no step makes the draws' own objective worse.
+pub(super) fn sigma_scoring_step(
+    log_sigma: &mut [f64], (lower, upper): (&[f64], &[f64]), free: &[usize], sum: &ValueGradInfo,
+    gamma: f64, value: &dyn Fn(&[f64]) -> f64,
+) {
+    let m = free.len();
+    // In `x = (σ² − σ²_now)·√I`, `I` the information on `σ²` alone, so that no σ near its floor
+    // has a scale of its own.
+    let now: Vec<f64> = free.iter().map(|&k| (2.0 * log_sigma[k]).pexp()).collect();
+    let root = |a: usize| (sum.info[a * m + a].sqrt() / (2.0 * now[a])).max(f64::MIN_POSITIVE);
+    let bound = |b: &[f64]| -> Vec<f64> {
+        (0..m).map(|a| ((2.0 * b[free[a]]).pexp() - now[a]) * root(a)).collect()
+    };
+    let (low, high) = (bound(lower), bound(upper));
+    // A σ that no row has keeps its value.
+    let scale = |a: usize| match sum.info[a * m + a] > 0.0 {
+        true => 1.0 / (2.0 * now[a] * root(a)),
+        false => 0.0,
+    };
+    let info: Vec<f64> = (0..m * m).map(|i| sum.info[i] * scale(i / m) * scale(i % m)).collect();
+    let linear: Vec<f64> = (0..m).map(|a| gamma * sum.grad[a] * scale(a)).collect();
+    let at = |x: &[f64]| {
+        let bent: Vec<f64> = (0..m).map(|a| (0..m).map(|b| info[a * m + b] * x[b]).sum()).collect();
+        let val = (0..m).map(|a| x[a] * (linear[a] + 0.5 * bent[a])).sum();
+        let grad = (0..m).map(|a| linear[a] + bent[a]).collect();
+        ValueGradInfo { val, grad, info: info.clone() }
+    };
+    let mut x = vec![0.0; m];
+    newton_solve(&mut x, &low, &high, 50, f64::EPSILON, |x| at(x).val, |x| Some(at(x)), None);
+    let to = |share: f64| {
+        let mut to = log_sigma.to_vec();
+        for (a, &k) in free.iter().enumerate().filter(|(a, _)| x[*a] != 0.0) {
+            let next = now[a] + share * x[a] / root(a);
+            to[k] = (0.5 * next.max(f64::MIN_POSITIVE).pln()).clamp(lower[k], upper[k]);
+        }
+        to
+    };
+    let before = value(log_sigma);
+    let shares = (0..30).map(|k| 0.5f64.powi(k));
+    let found = shares.map(to).find(|to| value(to) <= before);
+    if let Some(found) = found {
+        log_sigma.copy_from_slice(&found);
+    }
+}
+
+/// A subject's predictions at its current draw, where the E-step kept them.
+type KeptPreds<'k> = &'k (dyn Fn(usize) -> Option<Vec<f64>> + Sync);
+
 #[allow(clippy::too_many_arguments)]
 fn theta_sigma_mstep_light(
     model: &CompiledModel,
@@ -2716,6 +2873,8 @@ fn theta_sigma_mstep_light(
     mstep_optimizer: MstepOptimizer,
     // What a fit's Newton solves did, for its warning (`None`: not kept).
     tally: Option<&NewtonTally>,
+    // A subject's predictions at `etas`, where the E-step kept them.
+    kept: KeptPreds<'_>,
 ) -> (Vec<f64>, Vec<f64>) {
     let n = n_theta + n_sigma;
 
@@ -2738,16 +2897,72 @@ fn theta_sigma_mstep_light(
     // Closure (not local fn) so it captures `theta_packs_log_mask`.
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
+
+    if (0..n).all(|i| lower[i] >= upper[i]) {
+        return (x[..n_theta].to_vec(), x[n_theta..].to_vec());
+    }
+    let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
+    let free: Vec<usize> =
+        (0..n_sigma).filter(|&k| lower[n_theta + k] < upper[n_theta + k]).collect();
+    // The evaluations of a Newton solve on σ alone that ended without an answer: the general one
+    // below would repeat it, the objective being the same.
+    let mut spent = None;
+    if mstep_optimizer == MstepOptimizer::Newton && !theta_free && !free.is_empty() {
+        let theta = unpack_thetas(&x[..n_theta]);
+        let rows = sigma_rows(
+            model,
+            population,
+            &theta,
+            etas,
+            kappas_opt,
+            extra_eta_draws,
+            schedules,
+            kept,
+        );
+        let of = |s: &[f64]| {
+            let mut sigma: Vec<f64> = x[n_theta..].iter().map(|v| v.pexp()).collect();
+            for (&k, s) in free.iter().zip(s) {
+                sigma[k] = s.pexp();
+            }
+            sigma
+        };
+        let at = |v: &[f64]| free.iter().map(|&k| v[n_theta + k]).collect::<Vec<f64>>();
+        let (mut s, low, high) = (at(&x), at(&lower), at(&upper));
+        let budget = mstep_budget(maxiter, n, free.len(), mstep_optimizer, false);
+        let solve = newton_solve(
+            &mut s,
+            &low,
+            &high,
+            budget,
+            MSTEP_FTOL_REL,
+            |s| finite_value(rows.score(&of(s), &free, false).val),
+            |s| {
+                let mut r = rows.score(&of(s), &free, true);
+                finite_grad(&mut r.grad);
+                r.val = finite_value(r.val);
+                Some(r)
+            },
+            tally,
+        );
+        for (&k, s) in free.iter().zip(&s) {
+            x[n_theta + k] = *s;
+        }
+        spent = Some(solve.evals);
+        if solve.converged {
+            #[cfg(test)]
+            note_mstep_route(2);
+            return (x[..n_theta].to_vec(), x[n_theta..].to_vec());
+        }
+    }
 
     // Predictions never depend on σ and every η/κ of this solve is fixed, so evaluations at one
     // θ share one prediction pass per `(subject, draw)` (`PredMemo`): every evaluation of a
     // σ-only solve, and a Newton solve's value pass and the fused pass at the same point. A
     // solve that never sees a θ twice keeps no predictions, and a mixture, which scores under a
     // per-class guard, keeps its own path.
-    let theta_free = (0..n_theta).any(|i| lower[i] < upper[i]);
     let pred_memo = if mix_mstep.is_none() {
         PredMemo::for_solve(
             std::iter::repeat_n(1 + extra_eta_draws.len(), population.subjects.len()),
@@ -2889,7 +3104,7 @@ fn theta_sigma_mstep_light(
         #[cfg(test)]
         MSTEP_EVALS.with(|c| c.set(c.get() + 1));
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         // The mean over this iteration's draw and the stored previous ones. The
         // maximiser of an average, rather than the average of maximisers the
         // caller's Robbins-Monro blend would form (#1458).
@@ -2983,7 +3198,7 @@ fn theta_sigma_mstep_light(
         #[cfg(test)]
         MSTEP_EVALS.with(|c| c.set(c.get() + 1));
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let ev = begin(&th);
         let mut acc = one_draw_fused(&th, &sg, etas, 0, ev)?;
         let k_draws = 1 + extra_eta_draws.len();
@@ -3017,22 +3232,29 @@ fn theta_sigma_mstep_light(
             mix_mstep.is_none(),
             "a mixture is outside `newton_scope_gap`: the fit resolves it to bobyqa"
         );
-        let mut xn = x.clone();
-        let solve = newton_solve(
-            &mut xn,
-            &lower,
-            &upper,
-            budget,
-            MSTEP_FTOL_REL,
-            |xv| obj(xv, None, &mut ()),
-            fused_mean,
-            tally,
-        );
-        if solve.converged {
-            #[cfg(test)]
-            note_mstep_route(2);
-            return (xn[..n_theta].to_vec(), xn[n_theta..].to_vec());
-        }
+        let spent = match spent {
+            Some(evals) => evals,
+            None => {
+                let mut xn = x.clone();
+                let solve = newton_solve(
+                    &mut xn,
+                    &lower,
+                    &upper,
+                    budget,
+                    MSTEP_FTOL_REL,
+                    |xv| obj(xv, None, &mut ()),
+                    fused_mean,
+                    tally,
+                );
+                if solve.converged {
+                    #[cfg(test)]
+                    note_mstep_route(2);
+                    return (xn[..n_theta].to_vec(), xn[n_theta..].to_vec());
+                }
+                x.copy_from_slice(&xn);
+                solve.evals
+            }
+        };
         // BOBYQA continues from where Newton stopped (its start when it took no step), with
         // what is left of the M-step's budget. It evaluates every point once, so a memo
         // that follows θ is retired, and one that holds a pinned θ is re-keyed on the
@@ -3040,8 +3262,7 @@ fn theta_sigma_mstep_light(
         if let Some(m) = pred_memo.as_ref() {
             m.continue_with_bobyqa();
         }
-        x.copy_from_slice(&xn);
-        remaining = budget.saturating_sub(solve.evals);
+        remaining = budget.saturating_sub(spent);
         if remaining == 0 {
             #[cfg(test)]
             note_mstep_route(0);
@@ -3390,21 +3611,19 @@ fn ruv_recenter_allowed(
 /// shift; when none absorb (every RUV σ FIXed) this is a no-op and the mean is
 /// left in η_RUV, since a FIXed σ already pins the mean (no degeneracy).
 fn recenter_ruv_eta(
-    etas: &mut [Vec<f64>], kr: usize, log_sigma: &mut [f64], sigma_vals: &mut [f64],
+    etas: &mut [Vec<f64>], (kr, mean): (usize, f64), log_sigma: &mut [f64], sigma_vals: &mut [f64],
     absorb_sigma: &[bool],
 ) -> f64 {
-    let n = etas.len();
-    if n == 0 || !absorb_sigma.iter().any(|&a| a) {
+    if etas.is_empty() || !absorb_sigma.iter().any(|&a| a) {
         return 0.0;
     }
-    let mean = etas.iter().map(|e| e[kr]).sum::<f64>() / n as f64;
     for e in etas.iter_mut() {
         e[kr] -= mean;
     }
     for k_s in 0..log_sigma.len() {
         if absorb_sigma.get(k_s).copied().unwrap_or(false) {
             log_sigma[k_s] += mean;
-            sigma_vals[k_s] = log_sigma[k_s].exp();
+            sigma_vals[k_s] = log_sigma[k_s].pexp();
         }
     }
     mean
@@ -3429,7 +3648,7 @@ fn compute_ruv_omega_cap(
     if !(v0 > 0.0) {
         return None;
     }
-    Some(v0.ln() + SAEM_RUV_OMEGA_LN_GROWTH)
+    Some(v0.pln() + SAEM_RUV_OMEGA_LN_GROWTH)
 }
 
 /// Cap the `iiv_on_ruv` Ω diagonal at `exp(log_cap)` in place, rescaling the RUV
@@ -3446,7 +3665,7 @@ fn apply_ruv_omega_cap(
     omega_mat: &mut DMatrix<f64>, k: usize, log_cap: f64, omega_fixed: &[bool],
 ) -> bool {
     let v_old = omega_mat[(k, k)];
-    let v_cap = log_cap.exp();
+    let v_cap = log_cap.pexp();
     if !(v_old > v_cap) {
         return false;
     }
@@ -3483,7 +3702,7 @@ fn reanchor_ruv_sigma_caps(caps: &mut [Option<f64>], log_sigma: &[f64], log_sigm
 fn reanchor_ruv_omega_cap(cap: Option<f64>, omega_ruv_var: f64) -> Option<f64> {
     cap.map(|c| {
         if omega_ruv_var > 0.0 {
-            c.max(omega_ruv_var.ln() + SAEM_RUV_OMEGA_LN_GROWTH)
+            c.max(omega_ruv_var.pln() + SAEM_RUV_OMEGA_LN_GROWTH)
         } else {
             c
         }
@@ -3771,6 +3990,16 @@ pub(crate) fn packed_scale_is_mu(transform: MuTransform, packs_log: bool) -> boo
     matches!((transform, packs_log), (MuTransform::Log, true) | (MuTransform::Logit, false))
 }
 
+/// The mu-reference of an η, if a closed-form step may use it: the step holds `φ`, so the data
+/// must read θ and η through it alone. The only reader of `mu_refs` in the estimators
+/// (`closed_form_steps_read_mu_refs_through_one_accessor`).
+pub(crate) fn closed_form_mu_ref<'a>(
+    model: &'a CompiledModel, eta_name: &str,
+) -> Option<&'a crate::types::MuRef> {
+    let beside = model.indiv_param_partials.beside_phi();
+    model.mu_refs.get(eta_name).filter(|_| !beside.contains(eta_name))
+}
+
 /// Split the model's mu-ref anchors into the closed-form-eligible pairs and the
 /// ones that have to fall back to the numerical M-step.
 ///
@@ -3811,7 +4040,7 @@ pub(crate) fn classify_mu_ref_pairs(model: &CompiledModel, theta_lower: &[f64]) 
     // (#918 review).
     let mut declared: Vec<(usize, usize, bool, MuTransform)> = Vec::new();
     for (eta_idx, eta_name) in model.eta_names.iter().enumerate() {
-        let Some(mu_ref) = model.mu_refs.get(eta_name) else {
+        let Some(mu_ref) = closed_form_mu_ref(model, eta_name) else {
             continue;
         };
         let Some(theta_idx) = model.theta_names.iter().position(|n| n == &mu_ref.theta_name) else {
@@ -3946,7 +4175,7 @@ pub(crate) fn get_mixture_mu_ref_pairs(model: &CompiledModel) -> Vec<MixtureMuRe
                 &mut out,
                 MixtureMuRefPair { eta_idx, theta_idx, transform: MuTransform::Log },
             );
-        } else if let Some(mu_ref) = model.mu_refs.get(eta_name) {
+        } else if let Some(mu_ref) = closed_form_mu_ref(model, eta_name) {
             if !matches!(mu_ref.transform, MuTransform::Log | MuTransform::Logit) {
                 continue;
             }
@@ -4150,6 +4379,48 @@ pub(crate) fn mixture_mu_ref_means(
     (0..n_theta).map(|t| (denom[t] > 0.0).then(|| numer[t] / denom[t])).collect()
 }
 
+/// Every class-aware mu-referenced θ's step ([`joint_mu_shift`]) from subject `i`'s η (or its
+/// posterior mean) under class `c`, `eta_at(i, c)`, with class `c`'s weight `resp[i][c]` and Ω
+/// `omegas[c]`. `None` for a θ that is FIX, no pair's, or serves no class of any weight.
+pub(crate) fn mixture_mu_shifts<'a>(
+    pairs: &[MixtureMuRefPair], theta_fixed: &[bool], resp: &[Vec<f64>],
+    eta_at: impl Fn(usize, usize) -> &'a [f64], omegas: &[&DMatrix<f64>], room: &[(f64, f64)],
+) -> Vec<Option<f64>> {
+    let mut means = vec![None; room.len()];
+    for pair in pairs {
+        let own = mixture_mu_ref_means(room.len(), &pair.theta_idx, resp, |i, c| {
+            eta_at(i, c)[pair.eta_idx]
+        });
+        for (t, m) in own.into_iter().enumerate() {
+            if m.is_some() && !theta_fixed.get(t).copied().unwrap_or(false) {
+                means[t] = m;
+            }
+        }
+    }
+    let classes: Vec<ShiftClass> = (omegas.iter().enumerate())
+        .map(|(c, omega)| {
+            let r = |i: usize| resp[i].get(c).copied().unwrap_or(0.0);
+            let weight: f64 = (0..resp.len()).map(r).sum();
+            let mut mean = vec![0.0; omega.nrows()];
+            let mut theta = vec![None; omega.nrows()];
+            for i in (0..resp.len()).filter(|&i| r(i) > 0.0) {
+                for (m, e) in mean.iter_mut().zip(eta_at(i, c)) {
+                    *m += r(i) * e / weight;
+                }
+            }
+            for pair in pairs {
+                theta[pair.eta_idx] = pair
+                    .theta_idx
+                    .get(c)
+                    .copied()
+                    .filter(|&t| means.get(t).is_some_and(|m| m.is_some()));
+            }
+            ShiftClass { weight, mean, omega, theta }
+        })
+        .collect();
+    joint_mu_shift(&classes, means, room)
+}
+
 /// Whether the f-SAEM independent-MH kernel ([`crate::estimation::saem_imh`])
 /// can be used for this model.
 ///
@@ -4344,6 +4615,7 @@ pub(crate) fn imh_noeta_theta_warning(
 /// thread-local set in the E-step closure.
 pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool {
     options.saem_n_leapfrog > 0
+        && options.saem_kernel != crate::types::SaemKernel::Hmc
         && model.ode_spec.is_none()
         && model.tv_fn.is_some()
         && model.n_kappa == 0
@@ -4359,7 +4631,14 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 /// that condition so the banner reflects what will actually run.
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
-    if saem_uses_hmc(model, options) {
+    if let Some((kind, eta)) = hmc_edge(model, options) {
+        format!(
+            "Metropolis-Hastings random walk (saem_kernel = hmc: {eta} has density {})",
+            kind.name()
+        )
+    } else if options.saem_kernel == crate::types::SaemKernel::Hmc {
+        "Hamiltonian Monte Carlo at each subject's posterior scale".to_string()
+    } else if saem_uses_hmc(model, options) {
         format!("HMC ({n_leapfrog} leapfrog steps, Dual2 analytic gradients)")
     } else if n_leapfrog > 0 {
         "Metropolis-Hastings random walk \
@@ -4393,6 +4672,277 @@ pub(crate) fn saem_sampler_summary_for(
             "{base} (saem_kernel = imh declined: {ratio:.2} obs/subject/eta < {:.2})",
             imh_knobs(options).0.min_obs_per_eta
         ),
+    }
+}
+
+/// The random effect that keeps `saem_kernel = hmc` from a model, with its density: one that ends
+/// where it is positive. The curvature that scales a trajectory says nothing of an edge, so a chain
+/// pressed against one hardly moves, and the step that moves θ with every η leaves the edge out.
+fn hmc_edge(
+    model: &CompiledModel, options: &FitOptions,
+) -> Option<(crate::stats::eta_density::DensityKind, String)> {
+    (options.saem_kernel == crate::types::SaemKernel::Hmc)
+        .then(|| crate::stats::eta_density::edge_kind(model))?
+}
+
+/// Sets the random numbers of the moves within an orbit apart from the kernel's.
+const ORBIT_STREAM: u64 = 0x0b17;
+
+/// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
+/// the engine has none, and what the next transitions and M-steps start from.
+#[derive(Default)]
+struct Hmc {
+    on: bool,
+    at: Vec<Option<Posterior>>,
+    /// The gradient at each chain's state with the solve it comes from.
+    kept: Vec<std::sync::Mutex<Option<(Vec<f64>, Solve)>>>,
+    /// The packed θ and the η the kept solves hold at. A step that moves θ or η and leaves the
+    /// predictions as they are says so ([`Self::unchanged`]); after any other move the solves are
+    /// not used.
+    holds: (Vec<f64>, Vec<Vec<f64>>),
+    /// The kinds of step that said so and those checked since ([`Self::audit`]), a bit each, and
+    /// whether one was wrong: then no solve is used after an M-step.
+    signed: u8,
+    audited: u8,
+    distrust: bool,
+    renewal: Renewal,
+    /// The mode-response step's damping, and whether the step ever moved a θ.
+    damping: f64,
+    joint: bool,
+    /// The M-steps in which that step was not taken because a chain had no score in θ.
+    unscored: usize,
+    /// Each chain's moves in the averaging phase, by this kernel or the random walk.
+    moves: Vec<usize>,
+    /// How often in that phase a chain was put back at its mode from outside its support.
+    restarts: usize,
+}
+
+/// What says that it left the predictions as they are.
+#[derive(Clone, Copy)]
+enum Signer {
+    ResidualEta = 1,
+    Density = 2,
+    Shift = 4,
+    Group = 8,
+    /// The joint step, which returns the solves of the point it ends at.
+    Joint = 16,
+}
+
+impl Hmc {
+    /// Whether chain `i`'s kept solve holds at this θ and its η here.
+    fn here(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> bool {
+        self.holds.0 == log_theta && self.holds.1.get(i) == Some(&etas[i])
+    }
+
+    /// Chain `i`'s gradient and solve, where they are still its state's.
+    fn take(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> Option<(Vec<f64>, Solve)> {
+        let mut kept = self.kept.get(i)?.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.take().filter(|_| self.here(i, log_theta, etas))
+    }
+
+    /// Every posterior's mode, for [`Self::put_modes`]; `n` zeros for a subject without one.
+    fn take_modes(&mut self, n: usize) -> Vec<Vec<f64>> {
+        let mode = |p: &mut Option<Posterior>| p.as_mut().map(|p| std::mem::take(&mut p.mode));
+        self.at.iter_mut().map(|p| mode(p).unwrap_or_else(|| vec![0.0; n])).collect()
+    }
+
+    fn put_modes(&mut self, modes: Option<Vec<Vec<f64>>>) {
+        for (p, mode) in self.at.iter_mut().zip(modes.into_iter().flatten()) {
+            if let Some(p) = p {
+                p.mode = mode;
+            }
+        }
+    }
+
+    /// The predictions at chain `i`'s state, where its solve is kept.
+    fn preds(&self, i: usize, log_theta: &[f64], etas: &[Vec<f64>]) -> Option<Vec<f64>> {
+        let kept = self.kept.get(i).filter(|_| self.here(i, log_theta, etas))?;
+        let kept = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.as_ref().map(|k| k.1.preds())
+    }
+
+    fn forget(&mut self) {
+        self.kept.iter_mut().for_each(|k| *k = Default::default());
+    }
+
+    /// The kept solves were made at this θ and these η.
+    fn solved(&mut self, log_theta: &[f64], etas: &[Vec<f64>]) {
+        if self.on {
+            self.holds = (log_theta.to_vec(), etas.to_vec());
+        }
+    }
+
+    /// Moving the θ `t` and the η `e` to where they are now left every prediction as it was.
+    fn unchanged(
+        &mut self, by: Signer, t: &[usize], e: &[usize], log_theta: &[f64], etas: &[Vec<f64>],
+    ) {
+        if self.on && !self.distrust {
+            if !(t.is_empty() && e.is_empty()) {
+                self.signed |= by as u8;
+            }
+            t.iter().for_each(|&t| self.holds.0[t] = log_theta[t]);
+            for (held, eta) in self.holds.1.iter_mut().zip(etas) {
+                e.iter().for_each(|&e| held[e] = eta[e]);
+            }
+        }
+    }
+
+    /// Whether a kind of step has signed that was not checked yet.
+    fn unchecked(&self) -> bool {
+        self.signed & !self.audited != 0 && !self.distrust
+    }
+
+    /// The first time each kind of step has signed, the solves it signed for are compared with
+    /// new ones: about five per chain and fit at most. What the model's text does not show, a
+    /// reader nobody thought of, shows here.
+    fn audit(
+        &mut self, log_theta: &[f64], etas: &[Vec<f64>],
+        same: impl Fn(usize, &Solve) -> bool + Sync,
+    ) {
+        let holds: Vec<Option<bool>> = crate::par::map(self.kept.len(), |i| {
+            let kept = self.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.as_ref().filter(|_| self.here(i, log_theta, etas)).map(|k| same(i, &k.1))
+        });
+        if holds.iter().any(Option::is_some) {
+            self.audited |= self.signed;
+        }
+        if holds.contains(&Some(false)) {
+            self.distrust = true;
+            self.forget();
+        }
+    }
+
+    /// Drop the solves unless they hold here: before steps that say what they leave unchanged.
+    fn check(&mut self, log_theta: &[f64], etas: &[Vec<f64>]) {
+        if self.on && (self.holds.0 != log_theta || self.holds.1 != etas) {
+            self.forget();
+            self.solved(log_theta, etas);
+        }
+    }
+}
+
+/// `f` on every κ block of the current draws: its κs (model order) and their values, one block
+/// per occasion, or under nested levels per group of each level.
+fn for_kappa_groups(
+    model: &CompiledModel, population: &Population, etas: &[Vec<f64>], kappas: &[Vec<Vec<f64>>],
+    mut f: impl FnMut(&[usize], &[f64]),
+) {
+    for (subject, (eta, cells)) in population.subjects.iter().zip(etas.iter().zip(kappas)) {
+        let z = levels::chain_z(model, subject, eta, cells);
+        for (ks, at) in levels::kappa_blocks(model, subject, z.len()) {
+            f(&ks, &z[at..at + ks.len()]);
+        }
+    }
+}
+
+/// `E[κκᵀ]` over the blocks of [`for_kappa_groups`], each entry over the blocks that hold it.
+/// An entry across two levels is in none, and stays zero.
+pub(crate) fn kappa_second_moment(
+    model: &CompiledModel, population: &Population, etas: &[Vec<f64>], kappas: &[Vec<Vec<f64>>],
+) -> DMatrix<f64> {
+    let n = model.n_kappa;
+    let (mut sum, mut count) = (DMatrix::zeros(n, n), DMatrix::<f64>::zeros(n, n));
+    for_kappa_groups(model, population, etas, kappas, |ks, v| {
+        for (a, &i) in ks.iter().enumerate() {
+            for (b, &j) in ks.iter().enumerate() {
+                sum[(i, j)] += v[a] * v[b];
+                count[(i, j)] += 1.0;
+            }
+        }
+    });
+    sum.zip_apply(&count, |s, c| *s /= c.max(1.0));
+    sum
+}
+
+/// The M-step of the θ that no random effect carries, every draw's η moved along its mode response
+/// (`saem_shift`), before the numerical solve, which it then leaves σ and what it could not move:
+/// what it moved is pinned in `pins`. A subject without a posterior keeps its η.
+#[allow(clippy::too_many_arguments)]
+fn mode_response_mstep(
+    model: &CompiledModel, population: &Population,
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], init_params: &ModelParameters,
+    state: &mut SaemState, mix: Option<&crate::estimation::saem_mixture::SaemMixture>,
+    extra: &mut [Vec<Vec<f64>>], hmc: &mut Hmc, (log_theta, log_sigma): (&mut [f64], &[f64]),
+    (lower, upper): (&[f64], &[f64]), pins: (&mut [f64], &mut [f64]), packs_log: &[bool],
+    gamma: f64,
+) {
+    // A residual correlation is read by no prediction: the step has nothing to move it with.
+    let rho = model.residual_serial.as_ref().map(|s| s.rho_theta);
+    let cols: Vec<usize> = (0..log_theta.len())
+        .filter(|&t| !init_params.theta_fixed[t] && pins.0[t] < pins.1[t] && Some(t) != rho)
+        .collect();
+    if cols.is_empty() {
+        return;
+    }
+    let (n_kappa, n) = (model.n_kappa, state.etas.len());
+    let mut params = saem_state_to_params(state, init_params, n_kappa);
+    for (t, (v, &x)) in params.theta.iter_mut().zip(log_theta.iter()).enumerate() {
+        *v = if packs_log[t] { x.pexp() } else { x };
+    }
+    params.sigma.values = log_sigma.iter().map(|v| v.pexp()).collect();
+    let by_class: Vec<ModelParameters> = mix.map_or_else(Vec::new, |m| {
+        (0..m.n_classes)
+            .map(|c| {
+                let mut p = params.clone();
+                p.omega = m.class_omega(c).clone();
+                p.sigma.values = m.class_sigma(c).to_vec();
+                p
+            })
+            .collect()
+    });
+    let step = ShiftStep {
+        model,
+        population,
+        schedules,
+        params: &params,
+        classes: mix.map(|m| (m.classes.as_slice(), by_class.as_slice())),
+        cols: &cols,
+        packs_log,
+        lower,
+        upper,
+        gamma,
+    };
+    // Every draw, the occasion effects stacked under its η.
+    let states = population.subjects.iter().zip(state.etas.iter().zip(&state.kappas));
+    let mut z: Vec<Vec<f64>> =
+        states.map(|(s, (e, ks))| levels::chain_z(model, s, e, ks)).collect();
+    if n_kappa == 0 {
+        z.extend(extra.iter().flatten().cloned());
+    }
+    let mut solves: Vec<Option<Solve>> =
+        (0..n).map(|i| Some(hmc.take(i, log_theta, &state.etas)?.1)).collect();
+    let class = |i: usize| mix.map_or(0, |m| m.classes[i]);
+    let mut slots: Vec<Option<&mut Posterior>> = hmc.at.iter_mut().map(Option::as_mut).collect();
+    let mut at: Vec<Option<&mut Posterior>> =
+        (0..n).map(|i| slots[class(i) * n + i].take()).collect();
+    let moved = match step.run(log_theta, &mut z, &mut at, &mut solves, &mut hmc.damping) {
+        Ok(moved) => moved,
+        Err(why) => {
+            hmc.unscored += usize::from(why == crate::estimation::saem_shift::NoStep::NoScore);
+            return;
+        }
+    };
+    for (k, solve) in hmc.kept.iter_mut().zip(solves) {
+        // The gradient at the new state is the rescoring's.
+        *k = solve.map(|s| (Vec::new(), s)).into();
+    }
+    let mut z = z.into_iter();
+    for (s, (e, ks)) in population.subjects.iter().zip(state.etas.iter_mut().zip(&mut state.kappas))
+    {
+        let v = z.next().expect("one per chain");
+        levels::set_state(model, s, &v, e, ks);
+    }
+    for (e, v) in extra.iter_mut().flatten().zip(z) {
+        *e = v;
+    }
+    hmc.solved(log_theta, &state.etas);
+    hmc.signed |= Signer::Joint as u8;
+    if hmc.distrust {
+        hmc.forget();
+    }
+    hmc.joint |= !moved.is_empty();
+    for t in moved {
+        (pins.0[t], pins.1[t]) = (log_theta[t], log_theta[t]);
     }
 }
 
@@ -4696,7 +5246,17 @@ pub fn run_saem(
         }
     };
 
-    if n_leapfrog > 0 && !using_hmc {
+    let edge = hmc_edge(model, options);
+    if let Some((kind, eta)) = &edge {
+        warnings.push(format!(
+            "SAEM: {eta} has density {}, which ends where it is positive. saem_kernel = hmc hardly \
+             moves at such an edge; the random walk sampled all effects instead",
+            kind.name()
+        ));
+    }
+    let asked = options.saem_kernel == crate::types::SaemKernel::Hmc;
+    let mut hmc = Hmc { on: asked && edge.is_none(), ..Default::default() };
+    if n_leapfrog > 0 && !using_hmc && !hmc.on {
         // Keep the substring "HMC is unavailable" in both arms — `classify_warning`
         // keys on it to tag this as an Info/gradient_fallback warning.
         let reason = if n_kappa > 0 {
@@ -4906,14 +5466,14 @@ pub fn run_saem(
     } = crate::estimation::parameterization::EmPacking::new(&init_params, &theta_cur, &sigma_cur);
     let unpack_theta = |i: usize, packed: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            packed.exp()
+            packed.pexp()
         } else {
             packed
         }
     };
     let pack_theta = |i: usize, t: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            t.max(1e-10).ln()
+            t.max(1e-10).pln()
         } else {
             t
         }
@@ -4952,6 +5512,9 @@ pub fn run_saem(
                 && Some(i) != frem_cov_sigma_idx
         })
         .collect();
+
+    // The η whose shift keeps every prediction.
+    let exclusive_etas = model.indiv_param_partials.exclusive_etas();
 
     // Re-centering scales η_RUV by −mean, which multiplies the *whole* residual
     // variance R = Σ σ_c² (all components, e.g. additive + proportional) by
@@ -5138,15 +5701,35 @@ pub fn run_saem(
         crate::estimation::covariate_mu_ref::group_etas(&cov_mu_groups);
     let cov_group_thetas: Vec<usize> =
         cov_mu_groups.iter().flat_map(|g| g.theta_idx.iter().copied()).collect();
-    let mu_ref_pairs: Vec<(usize, usize)> =
-        mu_ref_pairs.into_iter().filter(|(_t, e)| !cov_group_etas.contains(e)).collect();
+    // A θ that a group this run does not take reads has no closed form either.
+    let beside_groups = thetas_beside_dropped_groups(model, &cov_mu_groups);
+    // The θ that lost a closed form: see `saem_score_step`. A θ that moves a jump keeps the
+    // numerical M-step, since the score at a draw misses what crosses it.
+    let withheld: Vec<usize> = (0..n_theta)
+        .filter(|&t| {
+            let parts = &model.indiv_param_partials;
+            let name = &model.theta_names[t];
+            let parsed = parts.withheld_thetas().contains(name);
+            let by_group = beside_groups.contains(&t) && mu_ref_pairs.iter().any(|p| p.0 == t);
+            options.mu_referencing
+                && !init_params.theta_fixed[t]
+                && (parsed || by_group)
+                && !parts.stepped_thetas().contains(name)
+        })
+        .collect();
+    let mu_ref_pairs: Vec<(usize, usize)> = mu_ref_pairs
+        .into_iter()
+        .filter(|(t, e)| !cov_group_etas.contains(e) && !beside_groups.contains(t))
+        .collect();
     let dropped_identity: Vec<usize> =
         dropped_identity.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
     let dropped_log_packed_logit: Vec<usize> =
         dropped_log_packed_logit.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
 
     let mix_split = if saem_mix.is_some() && options.mu_referencing {
-        classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask)
+        let mut split = classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask);
+        split.eligible.retain(|p| p.theta_idx.iter().all(|t| !beside_groups.contains(t)));
+        split
     } else {
         MixtureMuRefPairs {
             eligible: Vec::new(),
@@ -5376,7 +5959,7 @@ pub fn run_saem(
             .chain(logit_messaged.iter())
             .filter_map(|&t| model.theta_names.get(t).map(String::as_str)),
     );
-    let (thetas_with_eta, thetas_without_eta) = crate::estimation::impmap::partition_by_eta(
+    let (mut thetas_with_eta, mut thetas_without_eta) = crate::estimation::impmap::partition_by_eta(
         model,
         crate::estimation::impmap::non_fixed_unanchored_thetas(
             model,
@@ -5389,7 +5972,16 @@ pub fn run_saem(
         .filter(|n| !already_explained.contains(n.as_str()))
         .collect(),
     );
-    warnings.extend(unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta));
+    // The θ that lost a closed form are stepped on their score, which the two messages below
+    // would deny.
+    let on_score: Vec<String> = withheld.iter().map(|&t| model.theta_names[t].clone()).collect();
+    thetas_with_eta.retain(|n| !on_score.contains(n));
+    thetas_without_eta.retain(|n| !on_score.contains(n));
+    let mut unanchored = unanchored_theta_warnings(&thetas_with_eta, &thetas_without_eta);
+    unanchored.extend(score_stepped_theta_warning(&on_score));
+    if !hmc.on {
+        warnings.extend(unanchored.iter().cloned());
+    }
 
     // #1011: is the numerical M-step left estimating a fixed-effect-only θ this
     // fit? A θ that is FIXed, or pinned out by the closed-form mu-ref shift, is
@@ -5506,7 +6098,6 @@ pub fn run_saem(
         use_score_sa,
         saem_mix.is_some(),
         mstep_has_free_theta(n_theta, &init_params.theta_fixed, &closed_form_owned),
-        true,
         "SAEM",
     );
     warnings.extend(mstep_optimizer_warning);
@@ -5517,6 +6108,9 @@ pub fn run_saem(
     }
     let mut score_sa: Option<MstepScoreSa> =
         if use_score_sa { Some(MstepScoreSa::new(n_theta, n_sigma)) } else { None };
+    // `score_sa` already steps every θ on its score.
+    let mut score_step =
+        (!withheld.is_empty() && !use_score_sa).then(|| ScoreStep::new(withheld, step_exponent));
     // Previous iterations' η draws, most recent first, at most
     // `mstep_draws - 1` of them. Held here rather than in `SaemState` because
     // nothing outside the M-step reads them — but every closed-form
@@ -5534,6 +6128,9 @@ pub fn run_saem(
     // Per-subject flag: did this subject successfully use HMC at least once?
     // Only meaningful when `using_hmc = true`; stays all-false otherwise.
     let mut hmc_subjects = vec![false; n_subjects];
+    // Whether `saem_kernel = hmc` made this iteration's transition of the subject, occasion
+    // effects and all; where it did not, the random walk did.
+    let mut served = vec![false; n_subjects];
 
     // Run-cumulative combined (block + componentwise) MH accept / proposal counts
     // over the post-burn-in iterations, for the end-of-run "sampler not mixing"
@@ -5556,6 +6153,17 @@ pub fn run_saem(
     // reporting, because the estimate then did not come from the group the
     // user configured (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
+    // The averaged statistics, corrected.
+    // Per coordinate of a chain whose random effects have edges: its draws' number, mean and sum of
+    // squared deviations.
+    let edged = crate::stats::eta_density::edge_kind(model).is_some();
+    let of = |s: &Subject| vec![(0.0, 0.0, 0.0); if edged { levels::width(model, s) } else { 0 }];
+    let mut spread: Vec<Vec<(f64, f64, f64)>> = population.subjects.iter().map(of).collect();
+    let mut newton = Newton::new(model, if hmc.on { &population.subjects } else { &[] });
+    let sigma_steps: Vec<usize> = (0..n_sigma).filter(|&s| sigma_free[s]).collect();
 
     // Per-subject `EventSchedule` cache, built once for the whole fit.
     //
@@ -5597,6 +6205,8 @@ pub fn run_saem(
         // tallies — the honest E-step mixing rate reported to the trace (#895).
         let mut iter_acc: usize = 0;
         let mut iter_prop: usize = 0;
+        // The hmc transitions of this iteration that moved, and their number.
+        let mut iter_hmc = (0_usize, 0_usize);
         // `Σ_k n_proposals_k · target_k` over the kernels that ran this
         // iteration, so the diagnostic can quote a proposal-weighted target
         // instead of the primary kernel's alone (#1451 review).
@@ -5682,6 +6292,99 @@ pub fn run_saem(
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        // ---- `saem_kernel = hmc`: the posteriors its transitions are scaled by ----
+        let due = hmc.on.then(|| hmc.renewal.due(k, gamma.min(SIGMA_SA_MAX_STEP), omega_burnin));
+        let by_class = |base: &ModelParameters| -> Vec<ModelParameters> {
+            let of = |(omega, sigma): (&OmegaMatrix, &Vec<f64>)| {
+                let mut p = ModelParameters { omega: omega.clone(), ..base.clone() };
+                p.sigma.values.clone_from(sigma);
+                p
+            };
+            class_omegas.iter().zip(&class_sigmas).map(of).collect()
+        };
+        if let Some(chains) = due.flatten() {
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let by_class = by_class(&base);
+            let n_classes = by_class.len().max(1);
+            let at = crate::par::map(n_classes * n_subjects, |c| {
+                let (class, i) = (c / n_subjects, c % n_subjects);
+                let _class = (!by_class.is_empty())
+                    .then(|| crate::parser::model_parser::MixtureClassGuard::enter(class + 1));
+                let params = by_class.get(class).unwrap_or(&base);
+                // A mode is followed from one that was found, and looked for again at every
+                // renewal where none was. Until then the curvature at the chain's state stands
+                // in: a scale that depends on the state, so the averaging phase keeps the one
+                // it starts with. The random walk serves where there is none either.
+                let kept = hmc.at.get(c).and_then(Option::as_ref);
+                let old = kept.filter(|p| p.laplace);
+                let subject = &population.subjects[i];
+                let schedule = schedules[i].as_ref();
+                let warm = old.map(|p| p.mode.as_slice());
+                let new = Posterior::at(model, subject, params, warm, schedule, options)
+                    .or_else(|| old.or(kept.filter(|_| k > k1)).cloned())
+                    .or_else(|| {
+                        let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                        (k <= k1).then(|| Posterior::around(model, subject, params, z))?
+                    })?;
+                if chains == Chains::Stay {
+                    return Some((new, 0.0));
+                }
+                let target = Target::at(model, subject, params, schedule, hmc.joint);
+                let nll = target.nll_gradient(&new.mode, None).map(|at| at.nll);
+                let nll = nll.unwrap_or_else(|| target.nll(&new.mode));
+                Some((new, nll))
+            });
+            if chains == Chains::Start {
+                // At the mode, a mixture's chain in its likeliest class.
+                for i in 0..n_subjects {
+                    let log_p = model.mixture.as_ref().map(|spec| {
+                        crate::parser::model_parser::eval_mixing_log_probs(
+                            spec,
+                            &state.theta,
+                            &population.subjects[i].covariates,
+                        )
+                    });
+                    let own: Vec<_> =
+                        (0..n_classes).map(|c| at[c * n_subjects + i].clone()).collect();
+                    let log_p = log_p.unwrap_or_else(|| vec![0.0]);
+                    let Some(class) = likeliest_class(&log_p, &own) else { continue };
+                    let Some((p, nll)) = &own[class] else { continue };
+                    let subject = &population.subjects[i];
+                    let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+                    levels::set_state(model, subject, &p.mode, eta, kappas);
+                    state.nll_cache[i] = *nll;
+                    if let Some(mix) = saem_mix.as_mut() {
+                        mix.classes[i] = class;
+                    }
+                }
+                hmc.kept = (0..n_subjects).map(|_| Default::default()).collect();
+                hmc.moves = vec![0; n_subjects];
+            }
+            hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+            newton.renew(if k > k1 { k - k1 } else { k });
+        }
+
+        // No transition starts where the density is zero.
+        for i in 0..n_subjects {
+            if !hmc.on || possible(state.nll_cache[i]) {
+                continue;
+            }
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let class = saem_mix.as_ref().map(|m| m.classes[i]);
+            let _class =
+                class.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
+            let params = class.map_or_else(|| base.clone(), |c| by_class(&base)[c].clone());
+            let at = &mut hmc.at[class.unwrap_or(0) * n_subjects + i];
+            let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+            let Some((z, nll)) = restart(model, subject, &params, at, schedule, options) else {
+                continue;
+            };
+            levels::set_state(model, subject, &z, &mut state.etas[i], &mut state.kappas[i]);
+            state.nll_cache[i] = nll;
+            hmc.kept[i] = Default::default();
+            hmc.restarts += usize::from(k > k1);
+        }
+
         // ---- Step 1: MH simulation (parallelized) ----
         // Symmetric random-walk MH in eta_true space, identical schedule
         // throughout exploration and convergence — the only thing that
@@ -5697,6 +6400,7 @@ pub fn run_saem(
             use crate::parser::model_parser::MixtureClassGuard;
             use rayon::prelude::*;
             let theta_ref = &state.theta;
+            let log_theta_ref = log_theta.as_slice();
             let sigma_ref = &state.sigma_vals;
             let omega_ref = &omega_k;
             // Immutable view of the mixture state for the per-subject class draw
@@ -5751,6 +6455,7 @@ pub fn run_saem(
                 ))
             };
             let imh_counters_ref = &imh_counters;
+            let hmc_ref = &hmc;
             let e_step_fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
             #[cfg(test)]
             let rw_block_calls_ref = &rw_block_calls;
@@ -5769,6 +6474,7 @@ pub fn run_saem(
                 bool,
                 usize,
                 crate::estimation::saem_imh::ImhSlot,
+                Option<(Vec<Vec<f64>>, Option<(Vec<f64>, Solve)>, bool)>,
             )> = state
                 .etas
                 .par_iter()
@@ -5867,6 +6573,38 @@ pub fn run_saem(
                             } else {
                                 (omega_ref, sigma_ref.as_slice(), cw_sd_ref.as_slice())
                             };
+
+                        // ---- `saem_kernel = hmc`: one transition, and no other kernel ----
+                        let slot = hmc_ref.at.get(mix_class * n_subjects + i);
+                        if let Some(p) = slot.and_then(Option::as_ref) {
+                            let target = Target {
+                                model,
+                                subject,
+                                theta: theta_ref,
+                                omega: omega_ref,
+                                omega_iov: omega_iov_for_eta_mh,
+                                sigma: sigma_ref,
+                                schedule: schedules[i].as_ref(),
+                                theta_score: hmc_ref.joint,
+                            };
+                            let mut chain = Chain {
+                                z: levels::chain_z(model, subject, &eta_work, kappas_i),
+                                nll,
+                                at: hmc_ref.take(i, log_theta_ref, &state.etas),
+                            };
+                            // Where it has no gradient the random walk below serves the
+                            // subject in this iteration, from the same state.
+                            if let Some(moved) = transition(&mut chain, &p.l, &target, &mut rng) {
+                                let mut eta = vec![0.0; n_eta];
+                                let mut kappas = kappas_i.clone();
+                                levels::set_state(model, subject, &chain.z, &mut eta, &mut kappas);
+                                #[rustfmt::skip]
+                                return (
+                                    eta, chain.nll, 0, 0, vec![0; n_eta], 0, true,
+                                    mix_class, imh_slot, Some((kappas, chain.at, moved)),
+                                );
+                            }
+                        }
 
                         // ---- Kernel 1: primary block move ----
                         // Baseline for the first MH acceptance ratio is the cached
@@ -6010,6 +6748,7 @@ pub fn run_saem(
                             did_hmc,
                             mix_class,
                             imh_slot,
+                            None,
                         )
                     },
                 )
@@ -6033,9 +6772,24 @@ pub fn run_saem(
                     used_hmc,
                     mix_class,
                     imh_slot,
+                    by_hmc,
                 ),
             ) in results.into_iter().enumerate()
             {
+                // What `saem_kernel = hmc` did for this subject in this iteration. The random
+                // walk's counters, scales and diagnostics below see only what the walk did: a
+                // subject hmc served comes back with no proposal of the walk's and takes no
+                // componentwise sweep nor occasion step.
+                served[i] = by_hmc.is_some();
+                let mut moved = n_acc + per_eta_acc_cw.iter().sum::<usize>();
+                if let Some((kappas, at, hmc_moved)) = by_hmc {
+                    hmc.kept[i] = at.into();
+                    state.kappas[i] = kappas;
+                    moved += usize::from(hmc_moved);
+                    iter_hmc.0 += usize::from(hmc_moved);
+                    iter_hmc.1 += 1;
+                }
+                let n_cw_sweeps = if served[i] { 0 } else { n_cw_sweeps };
                 // A proposal came back <=> the IMH kernel served this subject's
                 // primary move this iteration.
                 let used_imh = imh_slot.prop.is_some();
@@ -6066,6 +6820,9 @@ pub fn run_saem(
                     state.cw_proposal_counts[i][j] += n_cw_sweeps;
                 }
                 hmc_subjects[i] |= used_hmc;
+                if hmc.on && k > k1 {
+                    hmc.moves[i] += moved;
+                }
                 // ---- Robbins-Monro step-scale adaptation (#1444, opt-in) ----
                 // Stepped every iteration from *this* iteration's own rate, so
                 // the correction is proportional to the discrepancy rather than
@@ -6153,7 +6910,7 @@ pub fn run_saem(
         }
 
         // Fold this iteration's combined tallies into the post-burn-in totals
-        // that back the end-of-run mixing warning (#895).
+        // that back the end-of-run mixing warning (#895), which is about the random walk's scale.
         if k > omega_burnin {
             cum_mh_acc += iter_acc as u64;
             cum_mh_prop += iter_prop as u64;
@@ -6200,6 +6957,10 @@ pub fn run_saem(
                 let updates: Vec<(Vec<Vec<f64>>, f64, usize, usize)> =
                     crate::par::map(n_subjects, |i| {
                         let mut kappas_i = st.kappas[i].clone();
+                        if served[i] {
+                            // Its transition moved κ with η.
+                            return (kappas_i, st.nll_cache[i], 0, 0);
+                        }
                         let subject = &population.subjects[i];
                         // Mixture (#985): κ must be sampled inside the subject's drawn
                         // class — under that class's `MIXNUM` branch and its Ω/σ.
@@ -6268,6 +7029,76 @@ pub fn run_saem(
             }
         }
         state.steps_since_adapt += 1;
+        hmc.solved(&log_theta, &state.etas);
+        if hmc.on && k > omega_burnin {
+            let base = saem_state_to_params(&state, init_params, n_kappa);
+            let class = |i: usize| saem_mix.as_ref().map(|m| m.classes[i]);
+            let slot = |i: usize| class(i).unwrap_or(0) * n_subjects + i;
+            // A subject's parameters, under its class of a mixture.
+            let with_class = |i: usize| {
+                let guard =
+                    class(i).map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
+                let mut p = base.clone();
+                if let Some(c) = class(i) {
+                    p.omega.clone_from(&class_omegas[c]);
+                    p.sigma.values.clone_from(&class_sigmas[c]);
+                }
+                (guard, p)
+            };
+            let curves = |i: usize, at: &Posterior| {
+                let (_class, p) = with_class(i);
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                sigma_curves(model, subject, &p, at, &sigma_steps, schedule)
+            };
+            let follow = model.eta_densities.is_empty() && model.kappa_densities.is_empty();
+            let of_class: Vec<ModelParameters> = match (follow, class_omegas.as_slice()) {
+                (false, _) => Vec::new(),
+                (true, []) => vec![base.clone()],
+                (true, omegas) => {
+                    let of = |omega: &OmegaMatrix| {
+                        let mut p = base.clone();
+                        p.omega.clone_from(omega);
+                        p
+                    };
+                    omegas.iter().map(of).collect()
+                }
+            };
+            let precision = |c: usize, i: usize, n: usize| {
+                prior_precision(model, &of_class[c], &population.subjects[i], n)
+            };
+            // Without occasions every subject has the same.
+            let shared: Vec<DMatrix<f64>> = match n_kappa {
+                0 => (0..of_class.len()).map(|c| precision(c, 0, n_eta)).collect(),
+                _ => Vec::new(),
+            };
+            let prior = |i: usize, n: usize| {
+                let c = class(i).unwrap_or(0);
+                follow.then(|| shared.get(c).cloned().unwrap_or_else(|| precision(c, i, n)))
+            };
+            let draw = |i: usize| {
+                let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
+                Some((z, kept.as_ref()?.0.clone()))
+            };
+            let target = |i: usize, f: &mut dyn FnMut(&Target)| {
+                let (_class, p) = with_class(i);
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                f(&Target::at(model, subject, &p, schedule, false));
+            };
+            let uniform = |i: usize| {
+                let stream = [k as u64, i as u64, ORBIT_STREAM];
+                StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream)).random::<f64>()
+            };
+            let at = (&target as _, &sigma_steps[..]);
+            // The transition's own value and solve at the draw.
+            let own = |i: usize, target: &Target, z: &[f64], free: &[usize]| {
+                let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let solve = kept.as_ref().map(|k| &k.1);
+                kept_value(target, z, free, (state.nll_cache[i], solve))
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, at, own, uniform);
+        }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
         // #904: re-center the iiv_on_ruv η to zero mean, absorbing the shift into
@@ -6285,14 +7116,37 @@ pub fn run_saem(
         // leave R only partially rescaled and break the exact-invariance guarantee
         // (it also already partially pins the mean — no full degeneracy).
         if let (true, Some(kr)) = (ruv_recenter_ok, model.residual_error_eta) {
+            let drawn = newton.means(&state.etas);
+            let by = drawn.iter().map(|e| e[kr]).sum::<f64>() / n_subjects as f64;
+            newton.recentred(kr, by);
             recenter_ruv_eta(
                 &mut state.etas,
-                kr,
+                (kr, by),
                 &mut log_sigma,
                 &mut state.sigma_vals,
                 &ruv_sigma_absorb,
             );
+            // (Validation refuses this η in a parameter.)
+            hmc.unchanged(Signer::ResidualEta, &[], &[kr], &log_theta, &state.etas);
         }
+
+        // The gain of each entry of the second moments: in the exploration larger where the
+        // corrections take off noise, and the averaging goes on from there.
+        let mut gains = [n_eta, n_kappa].map(|n| DMatrix::from_element(n, n, gamma_omega));
+        if hmc.on && k > omega_burnin {
+            let free = [Some(&init_params.omega), init_params.omega_iov.as_ref()];
+            let of =
+                newton.gains_before(free.map(|o| Some(&o?.free_mask)), gamma_omega, k > k1, |i| {
+                    let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                    levels::chain_z(model, &population.subjects[i], eta, kappas)
+                });
+            for (gain, of) in gains.iter_mut().zip(of) {
+                *gain = of.unwrap_or_else(|| gain.clone());
+            }
+        }
+        let average = |mean: &mut DMatrix<f64>, new: &DMatrix<f64>, gain: &DMatrix<f64>| {
+            mean.zip_zip_apply(new, gain, |s, new, g| *s = (1.0 - g) * *s + g * new);
+        };
 
         // Mixture with `omega(k)` overrides (#987 review): the base Ω statistic
         // must be built from the subjects that actually *share* the base entry —
@@ -6304,12 +7158,24 @@ pub fn run_saem(
             .filter(|m| !m.mp.omega_override_addr.is_empty())
             .map(|m| m.base_eta_outer(&state.etas, n_eta));
 
+        if hmc.on && k > omega_burnin {
+            let counts = match &base_partitioned {
+                Some((_, counts)) => counts.clone(),
+                None => DMatrix::from_element(n_eta, n_eta, n_subjects),
+            };
+            let kept = |i: usize, a: usize, b: usize| {
+                saem_mix
+                    .as_ref()
+                    .is_none_or(|m| ![a, b].iter().any(|&j| m.overrides_eta(m.classes[i], j)))
+            };
+            newton.average(&gains, kept, &counts);
+        }
         if let Some((mean, counts)) = base_partitioned {
             for j in 0..n_eta {
                 for l in 0..n_eta {
                     if counts[(j, l)] > 0 {
-                        state.s2[(j, l)] =
-                            (1.0 - gamma_omega) * state.s2[(j, l)] + gamma_omega * mean[(j, l)];
+                        let g = gains[0][(j, l)];
+                        state.s2[(j, l)] = (1.0 - g) * state.s2[(j, l)] + g * mean[(j, l)];
                     }
                 }
             }
@@ -6321,7 +7187,7 @@ pub fn run_saem(
             }
             eta_outer /= n_subjects as f64;
 
-            state.s2 = (1.0 - gamma_omega) * &state.s2 + gamma_omega * &eta_outer;
+            average(&mut state.s2, &eta_outer, &gains[0]);
         }
 
         // Per-class Ω-override statistic: SA-updated on the *same* schedule as
@@ -6330,26 +7196,16 @@ pub fn run_saem(
         // single-iteration class mean. `omega_stat_active` is what gates whether
         // `sync_base` *applies* it, mirroring the base Ω's burn-in gate below.
         if let Some(mix) = saem_mix.as_mut() {
-            mix.mstep_omega_overrides(&state.etas, gamma_omega);
+            mix.mstep_omega_overrides(&state.etas, |i, j| newton.square(i, j), gamma_omega);
             mix.omega_stat_active = k > omega_burnin;
         }
 
         // ---- Step 2b: SA update for Omega_iov (IOV only) ----
         // s2_iov = (1 - γ) s2_iov + γ · (1/N_occ) Σᵢ Σₖ κᵢₖ κᵢₖᵀ
+        // Under nested levels each Ω_L averages over the groups of its level, not the cells.
         if n_kappa > 0 {
-            let mut kappa_outer = DMatrix::zeros(n_kappa, n_kappa);
-            let mut n_total_occ = 0_usize;
-            for kappas_i in &state.kappas {
-                for kap in kappas_i {
-                    let kv = DVector::from_column_slice(kap);
-                    kappa_outer += &kv * kv.transpose();
-                    n_total_occ += 1;
-                }
-            }
-            if n_total_occ > 0 {
-                kappa_outer /= n_total_occ as f64;
-            }
-            state.s2_iov = (1.0 - gamma_omega) * &state.s2_iov + gamma_omega * &kappa_outer;
+            let kappa_outer = kappa_second_moment(model, population, &state.etas, &state.kappas);
+            average(&mut state.s2_iov, &kappa_outer, &gains[1]);
         }
 
         // ---- Step 3: M-step Omega (BSV + IOV) ----
@@ -6369,7 +7225,7 @@ pub fn run_saem(
             // population data passes per expanded η per iteration.
             for (n, &j) in px_etas.iter().enumerate() {
                 let data_nll = |log_a: f64| -> f64 {
-                    let a = log_a.exp();
+                    let a = log_a.pexp();
                     let scaled: Vec<Vec<f64>> = state
                         .etas
                         .iter()
@@ -6390,9 +7246,14 @@ pub fn run_saem(
                 };
                 let h = PX_LOG_SCALE_H;
                 let (f_minus, f0, f_plus) = (data_nll(-h), data_nll(0.0), data_nll(h));
+                // The slope is `(f₊ − f₋)/2h`.
+                let added = h * newton.scale_slope(j, omega_k.matrix[(j, j)]);
+                let curvature = &mut px_curvature[n];
+                let (f_minus, f_plus) = (f_minus - added, f_plus + added);
                 if let Some(log_a) =
-                    px_log_scale_step(f_minus, f0, f_plus, h, &mut px_curvature[n], gamma_omega)
+                    px_log_scale_step(f_minus, f0, f_plus, h, curvature, gamma_omega)
                 {
+                    newton.rescaled(j, (gamma_omega * log_a).pexp());
                     px_rescale_eta(
                         &mut state.etas,
                         &mut extra_eta_draws,
@@ -6410,7 +7271,8 @@ pub fn run_saem(
             // breaks positive-definiteness once the free-block diagonals shrink
             // during the exploration phase.
             let previous_omega = density_mstep.as_ref().map(|_| state.omega_mat.clone());
-            state.omega_mat.copy_from(&state.s2);
+            let free = &init_params.omega.free_mask;
+            state.omega_mat.copy_from(&newton.second_moment(0, &state.s2, free));
             // Zero structurally-absent off-diagonals. `s2 = (1/N) Σ ηη^T` always
             // produces a dense matrix; entries that aren't free parameters
             // (standalone etas, or etas from different `block_omega` declarations)
@@ -6465,7 +7327,8 @@ pub fn run_saem(
                 if let Some(omega_iov_ref) = init_params.omega_iov.as_ref() {
                     let previous_omega =
                         kappa_density_mstep.as_ref().map(|_| state.omega_iov_mat.clone());
-                    state.omega_iov_mat.copy_from(&state.s2_iov);
+                    let free = &omega_iov_ref.free_mask;
+                    state.omega_iov_mat.copy_from(&newton.second_moment(1, &state.s2_iov, free));
                     // Zero structurally-absent off-diagonals.
                     for i in 0..n_kappa {
                         for j in 0..n_kappa {
@@ -6506,6 +7369,34 @@ pub fn run_saem(
         if k > omega_burnin {
             let mut theta_nat: Vec<f64> =
                 (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+            let classes = saem_mix.as_ref().map(|m| m.classes.clone()).unwrap_or_default();
+            // Per κ block of all subjects (`for_kappa_groups`), whose it is, its κ and its start.
+            let of = |i: usize| {
+                let subject = &population.subjects[i];
+                let blocks = levels::kappa_blocks(model, subject, levels::width(model, subject));
+                blocks.into_iter().map(move |(ks, from)| (i, ks, from))
+            };
+            let kappa_of: Vec<(usize, Vec<usize>, usize)> = match &kappa_density_mstep {
+                Some(_) => (0..n_subjects).flat_map(of).collect(),
+                None => Vec::new(),
+            };
+            let params = saem_state_to_params(&state, init_params, n_kappa);
+            let pull = |i: usize, at: usize, edge: (f64, f64)| {
+                let subject = &population.subjects[i];
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                // `h` falls over an SD of the subject's earlier draws.
+                let (n, _, squares) = spread[i][at];
+                let var =
+                    if squares > 0.0 { squares / (n - 1.0) } else { (edge.1 - edge.0).min(1.0) };
+                let (h, dh) = fade(&z[at..=at], &DMatrix::from_element(1, 1, var), &[edge]);
+                if h == 1.0 {
+                    return Some((h, 0.0));
+                }
+                let class = classes.get(i).map(|c| c + 1);
+                let _class = class.map(crate::parser::model_parser::MixtureClassGuard::enter);
+                let target = Target::at(model, subject, &params, schedules[i].as_ref(), false);
+                Some((h, (1.0 - h) * target.nll_gradient(&z, None)?.solve.d_z[at] + dh[0]))
+            };
             if let Some(dm) = density_mstep.as_mut() {
                 // A `[mixture]` class override on a density ETA: the base step draws only on
                 // subjects whose class keeps the base Ω, and each override class steps its
@@ -6524,6 +7415,8 @@ pub fn run_saem(
                     dm.sa_step(
                         model,
                         &state.etas,
+                        &|_, _| true,
+                        &pull,
                         &mut state.omega_mat,
                         &mut theta_nat,
                         gamma_omega,
@@ -6532,13 +7425,14 @@ pub fn run_saem(
                     // A group's base step leaves out only the classes that override one of
                     // its own ETAs (#2669 review, finding 9).
                     let classes = &mix.classes;
-                    let keep = |d: &crate::stats::eta_density::EtaDensity, i: usize| {
+                    let keep = |d: &EtaDensity, i: usize| {
                         !over.iter().any(|&(oc, j)| oc == classes[i] && d.etas().contains(&j))
                     };
-                    dm.sa_step_where(
+                    dm.sa_step(
                         model,
                         &state.etas,
                         &keep,
+                        &pull,
                         &mut state.omega_mat,
                         &mut theta_nat,
                         gamma_omega,
@@ -6558,32 +7452,83 @@ pub fn run_saem(
                                 )
                             });
                             let Some(st) = st.as_mut() else { continue };
-                            let members: Vec<Vec<f64>> = state
-                                .etas
-                                .iter()
-                                .zip(&mix.classes)
-                                .filter(|(_, cl)| **cl == c)
-                                .map(|(e, _)| e.clone())
-                                .collect();
+                            let of: Vec<usize> =
+                                (0..n_subjects).filter(|&i| mix.classes[i] == c).collect();
+                            let members: Vec<_> =
+                                of.iter().map(|&i| state.etas[i].clone()).collect();
                             if members.is_empty() {
                                 continue;
                             }
                             let mut tmp = state.omega_mat.clone();
                             tmp[(j, j)] = mix.s2_diag[c][j];
                             let mut th = theta_nat.clone();
-                            st.sa_step(model, &members, &mut tmp, &mut th, gamma_omega);
+                            #[rustfmt::skip]
+                            st.sa_step(
+                                model, &members, &|_, _| true,
+                                &|r, a, e| pull(of[r], a, e), &mut tmp, &mut th, gamma_omega,
+                            );
                             mix.s2_diag[c][j] = tmp[(j, j)];
                         }
                     }
                 }
             }
             if let Some(dm) = kappa_density_mstep.as_mut() {
-                let kdraws: Vec<Vec<f64>> = state.kappas.iter().flatten().cloned().collect();
-                dm.sa_step(model, &kdraws, &mut state.omega_iov_mat, &mut theta_nat, gamma_omega);
+                // One draw per block, read by the densities of its κ alone.
+                let (mut draws, mut own) = (Vec::new(), Vec::new());
+                for_kappa_groups(model, population, &state.etas, &state.kappas, |ks, v| {
+                    let mut draw = vec![0.0; n_kappa];
+                    ks.iter().zip(v).for_each(|(&k, &v)| draw[k] = v);
+                    draws.push(draw);
+                    own.push(ks.to_vec());
+                });
+                let keep = |d: &EtaDensity, r: usize| own[r].contains(&d.etas()[0]);
+                #[rustfmt::skip]
+                dm.sa_step(
+                    model, &draws, &keep,
+                    &|r, a, e| {
+                        let (i, ks, from) = &kappa_of[r];
+                        pull(*i, from + ks.iter().position(|&k| k == a)?, e)
+                    },
+                    &mut state.omega_iov_mat, &mut theta_nat, gamma_omega,
+                );
+            }
+            for i in (0..n_subjects).filter(|_| edged) {
+                let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+                // Seen by the next step only (Welford).
+                let z = levels::chain_z(model, &population.subjects[i], eta, kappas);
+                for ((n, mean, squares), z) in spread[i].iter_mut().zip(z) {
+                    let d = z - *mean;
+                    *n += 1.0;
+                    *mean += d / *n;
+                    *squares += d * (z - *mean);
+                }
+                let class = classes.get(i).copied().unwrap_or(0);
+                let base =
+                    |d: &EtaDensity| !class_density_msteps.contains_key(&(class, d.etas()[0]));
+                let steps = class_density_msteps.iter().filter(|(k, _)| k.0 == class);
+                steps.filter_map(|s| s.1.as_ref()).for_each(|s| s.carry(eta, &|_| true));
+                density_mstep.iter().for_each(|s| s.carry(eta, &base));
+                for kappa in kappas.iter_mut() {
+                    kappa_density_mstep.iter().for_each(|s| s.carry(kappa, &|_| true));
+                }
+                // In a test build every fit checks that no draw is left outside.
+                #[cfg(test)]
+                if classes.is_empty() {
+                    let mut params = saem_state_to_params(&state, init_params, n_kappa);
+                    params.theta.clone_from(&theta_nat);
+                    let subject = &population.subjects[i];
+                    let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                    let value = Target::at(model, subject, &params, None, false).prior(&z).0;
+                    assert!(value.is_finite(), "iteration {k}: subject {i} is outside, at {z:?}");
+                }
             }
             for &t in &density_owned_thetas {
                 log_theta[t] = pack_theta(t, theta_nat[t]);
+                // The next draws are of the density as it is now: a θ M-step may be iterations away.
+                state.theta[t] = unpack_theta(t, log_theta[t]);
             }
+            // No prediction reads them.
+            hmc.unchanged(Signer::Density, &density_owned_thetas, &[], &log_theta, &state.etas);
         }
 
         // ---- Step 4: M-step theta, sigma (lightweight NLopt, warm-started) ----
@@ -6595,8 +7540,47 @@ pub fn run_saem(
         // the number of Robbins-Monro terms in its averages (#1458; E9 measured
         // +1450 IS −2 log L for a Newton M-step taken every third iteration).
         let run_mstep = score_sa.is_some() || k <= 5 || k % 3 == 0 || k > k1;
-        let kappas_for_mstep = if n_kappa > 0 { Some(state.kappas.as_slice()) } else { None };
+        let joint_move = |state: &mut SaemState,
+                          mix: Option<&crate::estimation::saem_mixture::SaemMixture>,
+                          extra: &mut [Vec<Vec<f64>>],
+                          hmc: &mut Hmc,
+                          logs: (&mut [f64], &[f64]),
+                          pins: (&mut [f64], &mut [f64])| {
+            let bounds = (log_theta_lower.as_slice(), log_theta_upper.as_slice());
+            // `mstep_damping`, the numerical M-step's factor (1 while it is off).
+            let gamma = gamma.min(gamma_mstep);
+            #[rustfmt::skip]
+            mode_response_mstep(
+                model, population, &schedules, init_params, state, mix, extra, hmc, logs,
+                bounds, pins, &theta_packs_log_mask, gamma,
+            );
+        };
+        let audit = |state: &SaemState,
+                     mix: Option<&crate::estimation::saem_mixture::SaemMixture>,
+                     hmc: &mut Hmc,
+                     log_theta: &[f64]| {
+            if !hmc.unchecked() {
+                return;
+            }
+            let mut params = saem_state_to_params(state, init_params, n_kappa);
+            params.theta = (0..n_theta).map(|t| unpack_theta(t, log_theta[t])).collect();
+            hmc.audit(log_theta, &state.etas, |i, kept| {
+                let _class = mix.map(|m| {
+                    crate::parser::model_parser::MixtureClassGuard::enter(m.classes[i] + 1)
+                });
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                Target::at(model, subject, &params, schedule, false).holds(&z, kept)
+            });
+            if verbose && hmc.distrust {
+                eprintln!(
+                    "SAEM: iteration {k}: a closed-form step moved predictions; no solve is kept"
+                );
+            }
+        };
         if run_mstep {
+            hmc.check(&log_theta, &state.etas);
+            audit(&state, saem_mix.as_ref(), &mut hmc, &log_theta);
             // #1445 / #1464: the σ half of the joint θ/σ maximiser takes its
             // own Robbins-Monro step, per component. The exploration cap stays
             // on a component the frozen-η objective identifies only weakly, and
@@ -6610,7 +7594,7 @@ pub fn run_saem(
             {
                 let theta_now: Vec<f64> =
                     (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-                let sigma_now: Vec<f64> = log_sigma.iter().map(|v| v.exp()).collect();
+                let sigma_now: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
                 sigma_log_se(
                     model,
                     population,
@@ -6619,15 +7603,54 @@ pub fn run_saem(
                     &sigma_free,
                     &state.etas,
                     &schedules,
+                    &|i| hmc.preds(i, &log_theta, &state.etas),
                 )
             } else {
                 None
             };
             let gamma_sigma =
                 sigma_mstep_sa_steps(gamma, gamma_mstep, k <= k1, sigma_se.as_deref(), n_sigma);
+            // Under `hmc` σ has a step of its own in the averaging phase, at the end.
+            let own_sigma_step = hmc.on && k > k1 && !sigma_steps.is_empty();
+            let sigma_bounds = (log_sigma_lower.as_slice(), log_sigma_upper.as_slice());
+            let held = log_sigma.clone();
+            let (log_sigma_lower, log_sigma_upper) =
+                if own_sigma_step { (held.as_slice(), held.as_slice()) } else { sigma_bounds };
             // Use a few more iterations after exploration, when the M-step is
             // expected to settle rather than find its basin.
             let mstep_maxiter = if k <= k1 { 3 } else { 5 };
+            // In the averaging phase the withheld θ take their score step first and are pinned for
+            // every arm below; in the exploration the arms move them and the step only collects.
+            let (log_theta_lower, log_theta_upper) = {
+                let (mut lo, mut hi) = (log_theta_lower.clone(), log_theta_upper.clone());
+                if let Some(step) = score_step.as_mut() {
+                    let sigma: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
+                    let classes = saem_mix.as_ref().map(|m| m.classes.as_slice());
+                    let draws = (&state.etas[..], &state.kappas[..]);
+                    step.step(
+                        &mut log_theta,
+                        (&log_theta_lower, &log_theta_upper),
+                        (k > k1).then_some(gamma),
+                        |at, lower, upper| {
+                            let theta: Vec<f64> =
+                                (0..n_theta).map(|t| unpack_theta(t, at[t])).collect();
+                            data_scores(
+                                model,
+                                population,
+                                (&theta, &sigma),
+                                draws,
+                                classes,
+                                &theta_packs_log_mask,
+                                (lower, upper),
+                            )
+                        },
+                    );
+                    for &t in step.thetas.iter().filter(|_| k > k1) {
+                        (lo[t], hi[t]) = (log_theta[t], log_theta[t]);
+                    }
+                }
+                (lo, hi)
+            };
             if use_closed_form_mstep && saem_mix.is_none() {
                 // Closed-form EM M-step for mu-referenced thetas.
                 //
@@ -6658,20 +7681,53 @@ pub fn run_saem(
                     temp_theta_upper[t] = log_theta[t];
                 }
                 let mut n_pinned: u64 = 0;
-                for &(theta_idx, eta_idx) in &mu_ref_pairs {
-                    if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
-                        continue;
+                let moving = |t: usize| !init_params.theta_fixed.get(t).copied().unwrap_or(false);
+                let steps = {
+                    let n = state.etas.len() as f64;
+                    let etas = newton.means(&state.etas);
+                    let mut mean: Vec<f64> =
+                        (0..n_eta).map(|j| etas.iter().map(|e| e[j]).sum::<f64>() / n).collect();
+                    for &e in &cov_group_etas {
+                        mean[e] = group_eta_rest[e];
                     }
+                    let mut means = vec![None; n_theta];
+                    let mut theta = vec![None; n_eta];
+                    for &(t, e) in mu_ref_pairs.iter().filter(|p| moving(p.0)) {
+                        (means[t], theta[e]) = (Some(mean[e]), Some(t));
+                    }
+                    let room: Vec<(f64, f64)> = (0..n_theta)
+                        .map(|t| {
+                            let bounds = (log_theta_lower[t], log_theta_upper[t]);
+                            let additive = additive_shift[t];
+                            mu_shift_room(log_theta[t], bounds, theta_packs_log_mask[t], additive)
+                        })
+                        .collect();
+                    let class = ShiftClass { weight: 1.0, mean, omega: &state.omega_mat, theta };
+                    joint_mu_shift(&[class], means, &room)
+                };
+                // The modes move with the draws: at the same φ the data term is where it was.
+                extra_eta_draws.push(hmc.take_modes(n_eta));
+                for &(theta_idx, eta_idx) in &mu_ref_pairs {
+                    let Some(step) = steps[theta_idx] else { continue };
                     closed_form_mu_shift(
                         &mut log_theta[theta_idx],
                         (log_theta_lower[theta_idx], log_theta_upper[theta_idx]),
                         theta_packs_log_mask[theta_idx],
                         additive_shift[theta_idx],
-                        gamma,
+                        gamma * step,
                         &mut state.etas,
                         &mut extra_eta_draws,
                         eta_idx,
                     );
+                    if exclusive_etas.contains(&eta_idx) {
+                        hmc.unchanged(
+                            Signer::Shift,
+                            &[theta_idx],
+                            &[eta_idx],
+                            &log_theta,
+                            &state.etas,
+                        );
+                    }
                     // Pin so NLopt leaves the closed-form value unchanged.
                     temp_theta_lower[theta_idx] = log_theta[theta_idx];
                     temp_theta_upper[theta_idx] = log_theta[theta_idx];
@@ -6688,19 +7744,24 @@ pub fn run_saem(
                 if !cov_mu_groups.is_empty() {
                     let unpack_all = |lt: &[f64]| -> Vec<f64> {
                         (0..n_theta)
-                            .map(|i| if theta_packs_log_mask[i] { lt[i].exp() } else { lt[i] })
+                            .map(|i| if theta_packs_log_mask[i] { lt[i].pexp() } else { lt[i] })
                             .collect()
                     };
                     let pack_one = |i: usize, v: f64| -> f64 {
                         if theta_packs_log_mask[i] {
-                            v.max(1e-10).ln()
+                            v.max(1e-10).pln()
                         } else {
                             v
                         }
                     };
-                    let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.exp()).collect();
+                    let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.pexp()).collect();
                     for (gi, group) in cov_mu_groups.iter().enumerate() {
                         let theta_now = unpack_all(&log_theta);
+                        // The exact step is quadratic in η: it needs each draw's mean alone.
+                        let etas = match group.needs_data_term {
+                            true => state.etas.clone(),
+                            false => newton.means(&state.etas),
+                        };
                         let solved = {
                             let input = GroupStepInput {
                                 theta: &theta_now,
@@ -6709,7 +7770,7 @@ pub fn run_saem(
                                 theta_fixed: &init_params.theta_fixed,
                                 theta_packs_log: &theta_packs_log_mask,
                                 omega: &state.omega_mat,
-                                etas: &state.etas,
+                                etas: &etas,
                             };
                             if group.needs_data_term {
                                 let etas_now = &state.etas;
@@ -6723,7 +7784,7 @@ pub fn run_saem(
                                             e2
                                         })
                                         .collect();
-                                    match kappas_for_mstep {
+                                    match (n_kappa > 0).then_some(state.kappas.as_slice()) {
                                         Some(kaps) => obs_nll_sum_iov(
                                             model, population, th, &sigma_now, &shifted, kaps,
                                             &schedules,
@@ -6738,6 +7799,13 @@ pub fn run_saem(
                                 group.solve_exact(population, &input)
                             }
                         };
+                        group.mean_left(
+                            &theta_now,
+                            solved.as_ref().unwrap_or(&theta_now),
+                            population,
+                            &etas,
+                            &mut group_eta_rest,
+                        );
                         // Pinning happens below, inside this `Some` arm, so a
                         // skipped group leaves its thetas free for
                         // `theta_sigma_mstep_light` — no freeze, but the run is
@@ -6769,8 +7837,22 @@ pub fn run_saem(
                                 group.recentre_eta(e, &deltas, i);
                             }
                         }
+                        // (A subject whose mu is not finite kept its η.)
+                        let all = deltas.iter().flatten().all(|d| d.is_finite());
+                        if all && group.keeps_predictions {
+                            let e: Vec<usize> = group.members.iter().map(|m| m.eta_idx).collect();
+                            hmc.unchanged(
+                                Signer::Group,
+                                &group.theta_idx,
+                                &e,
+                                &log_theta,
+                                &state.etas,
+                            );
+                        }
                     }
                 }
+                hmc.put_modes(extra_eta_draws.pop());
+                audit(&state, None, &mut hmc, &log_theta);
                 // Each pinned mu-ref dim avoids 2 obs_nll_sum calls per NLopt
                 // gradient request, capped at `mstep_maxiter` requests. FIXed
                 // thetas are not pinned by the closed form (NLopt sees them as
@@ -6783,6 +7865,19 @@ pub fn run_saem(
                 // channel. The scalar statistic gate has no free numerical θ
                 // or σ dimension left for this solve.
                 if scalar_residual_model.is_none() {
+                    // The θ the joint step has a gain for are its own; it pins them for the
+                    // solver of the rest.
+                    if hmc.on {
+                        joint_move(
+                            &mut state,
+                            saem_mix.as_ref(),
+                            &mut extra_eta_draws,
+                            &mut hmc,
+                            (&mut log_theta, &log_sigma),
+                            (&mut temp_theta_lower, &mut temp_theta_upper),
+                        );
+                        audit(&state, None, &mut hmc, &log_theta);
+                    }
                     if let Some(sa) = score_sa.as_mut() {
                         // #1458: one Newton step on the Robbins-Monro averaged
                         // score and information, in place of blending in the
@@ -6813,7 +7908,7 @@ pub fn run_saem(
                             model,
                             population,
                             &state.etas,
-                            kappas_for_mstep,
+                            (n_kappa > 0).then_some(state.kappas.as_slice()),
                             &log_theta,
                             &log_sigma,
                             &temp_theta_lower,
@@ -6832,6 +7927,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
+                            &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -6870,24 +7966,35 @@ pub fn run_saem(
                     temp_theta_upper[t] = log_theta[t];
                 }
                 let mut n_pinned: u64 = 0;
+                let room: Vec<(f64, f64)> = (0..n_theta)
+                    .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+                    .collect();
+                let omegas: Vec<&DMatrix<f64>> =
+                    (0..mix.n_classes).map(|c| &mix.class_omega(c).matrix).collect();
+                let drawn = newton.means(&state.etas);
+                let steps = mixture_mu_shifts(
+                    &mix_mu_ref_pairs,
+                    &init_params.theta_fixed,
+                    &resp,
+                    |i, _c| drawn[i].as_slice(),
+                    &omegas,
+                    &room,
+                );
                 for pair in &mix_mu_ref_pairs {
                     let eta_idx = pair.eta_idx;
-                    let means = mixture_mu_ref_means(n_theta, &pair.theta_idx, &resp, |i, _c| {
-                        state.etas[i][eta_idx]
-                    });
                     // Realised per-theta shift, so the eta re-centering below uses
                     // the *clamped* delta (see the single-population branch).
                     let mut delta = vec![0.0f64; n_theta];
-                    for (theta_idx, mean_eta) in means.iter().enumerate() {
-                        // `None` means no subject was drawn into any class this
+                    for (theta_idx, step) in steps.iter().enumerate() {
+                        // `None`: FIX, or no subject was drawn into any class this
                         // theta serves (label switching, or a class that won nobody
                         // this iteration): hold theta_k, let the next E-step move it.
-                        let Some(mean_eta) = mean_eta else { continue };
-                        if init_params.theta_fixed.get(theta_idx).copied().unwrap_or(false) {
+                        let Some(step) = step.filter(|_| pair.theta_idx.contains(&theta_idx))
+                        else {
                             continue;
-                        }
+                        };
                         let before = log_theta[theta_idx];
-                        log_theta[theta_idx] = (before + gamma * mean_eta)
+                        log_theta[theta_idx] = (before + gamma * step)
                             .clamp(log_theta_lower[theta_idx], log_theta_upper[theta_idx]);
                         delta[theta_idx] = log_theta[theta_idx] - before;
                         // Pin so NLopt leaves the closed-form value unchanged.
@@ -6910,11 +8017,21 @@ pub fn run_saem(
                 // NLopt for the remaining (non-mu-ref) thetas and sigma, still
                 // class-guarded so any class-switched theta outside the mu-ref set
                 // is estimated from its own members (#985).
+                if hmc.on {
+                    joint_move(
+                        &mut state,
+                        saem_mix.as_ref(),
+                        &mut extra_eta_draws,
+                        &mut hmc,
+                        (&mut log_theta, &log_sigma),
+                        (&mut temp_theta_lower, &mut temp_theta_upper),
+                    );
+                }
                 let (theta_new, sigma_new) = theta_sigma_mstep_light(
                     model,
                     population,
                     &state.etas,
-                    kappas_for_mstep,
+                    (n_kappa > 0).then_some(state.kappas.as_slice()),
                     &log_theta,
                     &log_sigma,
                     &temp_theta_lower,
@@ -6936,6 +8053,7 @@ pub fn run_saem(
                     &[],
                     mstep_optimizer,
                     Some(&newton_tally),
+                    &|_| None,
                 );
                 damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                 damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -6945,6 +8063,19 @@ pub fn run_saem(
                 // + sigma. For a mixture, `mstep_classes` guards each subject so
                 // class-switched thetas are estimated per class (#985).
                 if scalar_residual_model.is_none() {
+                    let (mut temp_theta_lower, mut temp_theta_upper) =
+                        (log_theta_lower.clone(), log_theta_upper.clone());
+                    if hmc.on {
+                        joint_move(
+                            &mut state,
+                            saem_mix.as_ref(),
+                            &mut extra_eta_draws,
+                            &mut hmc,
+                            (&mut log_theta, &log_sigma),
+                            (&mut temp_theta_lower, &mut temp_theta_upper),
+                        );
+                        audit(&state, None, &mut hmc, &log_theta);
+                    }
                     if let Some(sa) = score_sa.as_mut() {
                         // #1458, as in the closed-form branch above: the SA
                         // average over score and information replaces the blend
@@ -6957,8 +8088,8 @@ pub fn run_saem(
                             &state.etas,
                             &mut log_theta,
                             &mut log_sigma,
-                            &log_theta_lower,
-                            &log_theta_upper,
+                            &temp_theta_lower,
+                            &temp_theta_upper,
                             &log_sigma_lower,
                             &log_sigma_upper,
                             &theta_packs_log_mask,
@@ -6971,11 +8102,11 @@ pub fn run_saem(
                             model,
                             population,
                             &state.etas,
-                            kappas_for_mstep,
+                            (n_kappa > 0).then_some(state.kappas.as_slice()),
                             &log_theta,
                             &log_sigma,
-                            &log_theta_lower,
-                            &log_theta_upper,
+                            &temp_theta_lower,
+                            &temp_theta_upper,
                             &log_sigma_lower,
                             &log_sigma_upper,
                             n_theta,
@@ -6991,6 +8122,7 @@ pub fn run_saem(
                             &extra_eta_draws,
                             mstep_optimizer,
                             Some(&newton_tally),
+                            &|i| hmc.preds(i, &log_theta, &state.etas),
                         );
                         damp_mstep(&mut log_theta, &theta_new, gamma_mstep);
                         damp_mstep_sigma_variance(&mut log_sigma, &sigma_new, &gamma_sigma);
@@ -6998,7 +8130,67 @@ pub fn run_saem(
                 }
             }
 
-            if let Some(residual_model) = scalar_residual_model {
+            if own_sigma_step {
+                let theta: Vec<f64> = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
+                let sigma: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
+                let m = sigma_steps.len();
+                let class = |i: usize| saem_mix.as_ref().map(|m| m.classes[i]);
+                let enter = |i: usize| {
+                    let enter = crate::parser::model_parser::MixtureClassGuard::enter;
+                    class(i).map(|c| enter(c + 1))
+                };
+                let over = |i: usize| class(i).map_or(&[][..], |c| &mix_sigma_over[c]);
+                let own = |i: usize, sigma: &[f64]| {
+                    class_sigma_subst(sigma, over(i)).unwrap_or_else(|| sigma.to_vec())
+                };
+                let per = crate::par::map(n_subjects, |i| {
+                    let (_class, sigma) = (enter(i), own(i, &sigma));
+                    let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                    let (eta, kappas) = (&state.etas[i], &state.kappas[i]);
+                    let preds = hmc.preds(i, &log_theta, &state.etas).unwrap_or_else(|| {
+                        let kappas = (n_kappa > 0).then_some(kappas.as_slice());
+                        draw_predictions(model, subject, &theta, eta, kappas, schedule)
+                    });
+                    // The predictions' own: κ per occasion, or per cell of nested levels.
+                    let z: Vec<f64> = eta.iter().chain(kappas.iter().flatten()).copied().collect();
+                    #[rustfmt::skip]
+                    let mut s =
+                        sigma_score_info(model, subject, &theta, &z, &preds, &sigma, &sigma_steps);
+                    for ((s, c), &k) in s.grad.iter_mut().zip(newton.sigma(i)).zip(&sigma_steps) {
+                        *s += c * 2.0 * sigma[k] * sigma[k];
+                    }
+                    // A class's own σ is held.
+                    for a in (0..m).filter(|&a| over(i).iter().any(|o| o.0 == sigma_steps[a])) {
+                        s.grad[a] = 0.0;
+                        (0..m).for_each(|b| (s.info[a * m + b], s.info[b * m + a]) = (0.0, 0.0));
+                    }
+                    s.grad.iter().chain(&s.info).all(|v| v.is_finite()).then_some((s, preds))
+                });
+                let mut sum =
+                    ValueGradInfo { val: 0.0, grad: vec![0.0; m], info: vec![0.0; m * m] };
+                for (s, _) in per.iter().flatten() {
+                    sum.grad.iter_mut().zip(&s.grad).for_each(|(a, b)| *a += b);
+                    sum.info.iter_mut().zip(&s.info).for_each(|(a, b)| *a += b);
+                }
+                // The draws' objective, and the corrections, which are linear in the variances.
+                let value = |log_sigma: &[f64]| -> f64 {
+                    let to: Vec<f64> = log_sigma.iter().map(|v| v.pexp()).collect();
+                    let of = crate::par::map(n_subjects, |i| {
+                        let Some((_, preds)) = &per[i] else { return 0.0 };
+                        let (_class, now, to) = (enter(i), own(i, &sigma), own(i, &to));
+                        let (subject, eta) = (&population.subjects[i], &state.etas[i]);
+                        let by = |k: usize| to[k] * to[k] - now[k] * now[k];
+                        let added = newton.sigma(i).iter().zip(&sigma_steps);
+                        added.map(|(c, &k)| c * by(k)).sum::<f64>()
+                            + sigma_nll(model, subject, &theta, eta, preds, &to)
+                    });
+                    of.iter().sum()
+                };
+                #[rustfmt::skip]
+                sigma_scoring_step(
+                    &mut log_sigma, sigma_bounds, &sigma_steps, &sum, gamma, &value,
+                );
+            } else if let Some(residual_model) = scalar_residual_model {
                 // The only θ updates this gate permits are FIXed or
                 // log-mu-referenced shifts paired with eta re-centering, so the
                 // current latent individual predictions remain the complete-data
@@ -7019,7 +8211,7 @@ pub fn run_saem(
                             let sigma = (sse / n_obs as f64).sqrt();
                             if sigma.is_finite() {
                                 log_sigma[0] =
-                                    sigma.ln().clamp(log_sigma_lower[0], log_sigma_upper[0]);
+                                    sigma.pln().clamp(log_sigma_lower[0], log_sigma_upper[0]);
                             }
                         }
                     }
@@ -7039,7 +8231,7 @@ pub fn run_saem(
             }
 
             state.theta = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-            state.sigma_vals = log_sigma.iter().map(|&v| v.exp()).collect();
+            state.sigma_vals = log_sigma.iter().map(|&v| v.pexp()).collect();
 
             // ---- Step 4b: M-step for the mixing coefficients (#985) ----
             // The mixing thetas do not enter the residual/η likelihood, so the
@@ -7058,7 +8250,7 @@ pub fn run_saem(
                 );
                 for &j in &mix.mixing_theta_idx {
                     log_theta[j] = if theta_packs_log_mask[j] {
-                        state.theta[j].max(1e-12).ln()
+                        state.theta[j].max(1e-12).pln()
                     } else {
                         state.theta[j]
                     };
@@ -7075,6 +8267,17 @@ pub fn run_saem(
         if mstep_draws > 1 {
             extra_eta_draws.insert(0, state.etas.clone());
             extra_eta_draws.truncate(mstep_draws - 1);
+        }
+
+        // Each chain's move within its orbit, now that the draw it leaves has been used.
+        for (i, subject) in population.subjects.iter().enumerate().filter(|_| hmc.on) {
+            let Some((j, by)) = newton.take_move(i) else { continue };
+            let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+            let mut z = levels::chain_z(model, subject, eta, kappas);
+            z[j] += by;
+            levels::set_state(model, subject, &z, eta, kappas);
+            // Whether it holds is read from θ and η, which a move of κ leaves as they are.
+            hmc.kept[i] = Default::default();
         }
 
         // ---- Update NLL cache (parallelized, needed for MH acceptance ratios) ----
@@ -7097,7 +8300,27 @@ pub fn run_saem(
             } else {
                 (Vec::new(), Vec::new())
             };
-        if n_kappa > 0 {
+        if saem_mix.is_some() {
+            // Its chains change class: each transition starts from a new solve.
+            hmc.forget();
+        }
+        if hmc.on && saem_mix.is_none() {
+            // The value and the gradient the next transition starts from: the kept solve weighed
+            // with the new Ω and σ.
+            let params = saem_state_to_params(&state, init_params, n_kappa);
+            let rescored = crate::par::map(n_subjects, |i| {
+                let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                let target = Target::at(model, subject, &params, schedule, hmc.joint);
+                let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                let solve = hmc.take(i, &log_theta, &state.etas).map(|k| k.1);
+                match hmc.at[i].as_ref().and_then(|_| target.nll_gradient(&z, solve)) {
+                    Some(at) => (at.nll, Some((at.gradient, at.solve)).into()),
+                    None => (target.nll(&z), Default::default()),
+                }
+            });
+            (state.nll_cache, hmc.kept) = rescored.into_iter().unzip();
+            hmc.solved(&log_theta, &state.etas);
+        } else if n_kappa > 0 {
             // IOV NLL cache refresh — sequential rather than rayon-parallel.
             // individual_nll_iov is cheap (analytical PK, few occasions) and
             // the sequential loop avoids a second rayon scatter/gather.
@@ -7211,8 +8434,11 @@ pub fn run_saem(
                 // to the random walk the moment a refresh declines. So adapt only
                 // on evidence there; `imh_mode` is false by default, which keeps
                 // the default path's arithmetic untouched.
-                let rw_evidence = !imh_mode || state.proposal_counts[i] > 0;
-                if !rm_scale_adaptation && rw_evidence {
+                //
+                // The same holds for every scale of the walk under `saem_kernel = hmc`:
+                // an interval in which hmc served the subject says nothing about it.
+                let walked = |proposals: usize| !(imh_mode || hmc.on) || proposals > 0;
+                if !rm_scale_adaptation && walked(state.proposal_counts[i]) {
                     first_scale_adapt.get_or_insert(k);
                     state.step_scales[i] = interval_scale_update(
                         state.step_scales[i],
@@ -7237,7 +8463,7 @@ pub fn run_saem(
                         let cw_total = state.cw_proposal_counts[i][j].max(1);
                         let cw_rate = state.cw_accept_counts[i][j] as f64 / cw_total as f64;
                         // Same split as the block scale above.
-                        if !rm_scale_adaptation {
+                        if !rm_scale_adaptation && walked(state.cw_proposal_counts[i][j]) {
                             state.cw_step_scales[i][j] = interval_scale_update(
                                 state.cw_step_scales[i][j],
                                 cw_rate,
@@ -7251,7 +8477,7 @@ pub fn run_saem(
                     }
                 }
                 // Adapt kappa step sizes (target 40% for MH on kappas).
-                if n_kappa > 0 {
+                if n_kappa > 0 && walked(state.kappa_proposal_counts[i]) {
                     let kappa_total = state.kappa_proposal_counts[i].max(1);
                     let kappa_rate = state.kappa_accept_counts[i] as f64 / kappa_total as f64;
                     if kappa_rate > 0.40 {
@@ -7275,7 +8501,9 @@ pub fn run_saem(
             // Ω — the near-deterministic covariate ETAs reject every joint move —
             // even though the componentwise sweep is mixing the chain fine. The
             // combined rate is the honest E-step mixing diagnostic.
-            let mh_accept_rate: f64 = iter_acc as f64 / iter_prop.max(1) as f64;
+            // An hmc transition is one proposal here, as it is nowhere in the walk's own tallies.
+            let mh_accept_rate: f64 =
+                (iter_acc + iter_hmc.0) as f64 / (iter_prop + iter_hmc.1).max(1) as f64;
 
             if verbose && (k == 1 || k % 50 == 0 || k == n_iter) {
                 eprintln!(
@@ -7413,6 +8641,19 @@ pub fn run_saem(
     #[cfg(test)]
     LAST_BLOCK_STEP_SCALES.with(|c| c.replace(state.step_scales.clone()));
     #[cfg(test)]
+    LAST_WITHOUT_MODE.with(|c| {
+        let without = hmc.at.iter().flatten().filter(|p| !p.laplace);
+        c.replace(without.map(|p| p.l.clone()).collect())
+    });
+    #[cfg(test)]
+    LAST_WALK_SCALES.with(|c| {
+        let of = |i: usize| {
+            let own = [state.step_scales[i], state.kappa_step_scales[i]];
+            own.into_iter().chain(state.cw_step_scales[i].iter().copied()).collect()
+        };
+        c.replace((0..n_subjects).map(of).collect())
+    });
+    #[cfg(test)]
     LAST_RW_BLOCK_CALLS.with(|c| c.set(rw_block_calls.into_inner()));
     #[cfg(test)]
     LAST_MH_TALLY.with(|c| c.set(mh_tally));
@@ -7457,7 +8698,7 @@ pub fn run_saem(
     // known value) or drop the IIV on the residual error.
     for (i, cap) in ruv_sigma_caps.iter().enumerate() {
         if let Some(cap) = cap {
-            if final_params.sigma.values[i].max(1e-300).ln() >= cap - 1e-6 {
+            if final_params.sigma.values[i].max(1e-300).pln() >= cap - 1e-6 {
                 warnings.push(format!(
                     "SAEM residual sigma '{}' hit its iiv_on_ruv growth cap (≈{:.4}); the \
                      sigma × omega_RUV ridge is weakly identified and the estimates are not \
@@ -7470,7 +8711,7 @@ pub fn run_saem(
                         .get(i)
                         .cloned()
                         .unwrap_or_else(|| format!("sigma[{i}]")),
-                    cap.exp()
+                    cap.pexp()
                 ));
             }
         }
@@ -7480,13 +8721,13 @@ pub fn run_saem(
     // cap — the ω_RUV half of the same ridge instability. Same guidance: fix σ (or
     // the RUV Ω) and re-fit.
     if let (Some(k), Some(log_cap)) = (model.residual_error_eta, ruv_omega_cap) {
-        if final_params.omega.matrix[(k, k)].max(1e-300).ln() >= log_cap - 1e-6 {
+        if final_params.omega.matrix[(k, k)].max(1e-300).pln() >= log_cap - 1e-6 {
             warnings.push(format!(
                 "SAEM iiv_on_ruv omega '{}' hit its growth cap (≈{:.4}); the sigma × omega_RUV \
                  ridge is weakly identified and the estimates are not trustworthy. FIX sigma at \
                  a known value (e.g. from an IMP/IMPMAP run) and re-fit — omega_RUV then recovers.",
                 final_params.omega.eta_names.get(k).cloned().unwrap_or_else(|| format!("eta[{k}]")),
-                log_cap.exp()
+                log_cap.pexp()
             ));
         }
     }
@@ -7579,6 +8820,7 @@ pub fn run_saem(
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
     let out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
@@ -7604,40 +8846,91 @@ pub fn run_saem(
     let saem_mu_ref_m_step_evals_saved =
         if use_closed_form_mstep { Some(mstep_grad_step_evals_saved) } else { None };
 
+    if hmc.on {
+        // The mode-response step moves them with every η; it says so where it could not.
+        if hmc.unscored > 0 {
+            warnings.push(format!(
+                "SAEM: in {} of {n_iter} iterations a subject had no score in theta at its draw, \
+                 so the theta without a random effect did not move together with every eta there \
+                 and were left to the plain M-step",
+                hmc.unscored
+            ));
+        }
+        if !hmc.joint || hmc.unscored > 0 {
+            warnings.extend(unanchored);
+        }
+        let count = |f: &dyn Fn(usize) -> bool| (0..n_subjects).filter(|&i| f(i)).count();
+        let without = count(&|i| !hmc_subjects[i]);
+        if without > 0 {
+            warnings.push(format!(
+                "SAEM: {without} of {n_subjects} subjects have no gradient or curvature from the \
+                 AD engine and were sampled by the random walk instead of saem_kernel = hmc"
+            ));
+        }
+        if hmc.restarts > 0 {
+            warnings.push(format!(
+                "SAEM: {} times in the averaging phase a chain was outside the support of its \
+                 random effects after a step of the parameters and was put back at its mode",
+                hmc.restarts
+            ));
+        }
+        let still = count(&|i| k2 > 0 && hmc_subjects[i] && hmc.moves.get(i) == Some(&0));
+        if still > 0 {
+            warnings.push(format!(
+                "SAEM: the chains of {still} of {n_subjects} subjects did not move in the averaging \
+                 phase. Their posterior is far narrower than its curvature at the mode says; \
+                 compare with saem_kernel = rw"
+            ));
+        }
+    }
+    let of_eta: Vec<_> =
+        density_mstep.iter().chain(class_density_msteps.values().flatten()).collect();
+    let named = |of: &dyn Fn(&DensityMstep) -> Vec<usize>| {
+        let etas = of_eta.iter().flat_map(|s| of(s)).map(|e| model.eta_names[e].as_str());
+        let kappas = kappa_density_mstep.iter().flat_map(of).map(|e| model.kappa_names[e].as_str());
+        let names: std::collections::BTreeSet<_> = etas.chain(kappas).collect();
+        (!names.is_empty()).then(|| Vec::from_iter(names).join(", "))
+    };
+    if let Some(names) = named(&|s| s.unreliable().collect()) {
+        warnings.push(format!(
+            "SAEM: the estimated width of {names} is unreliable, too narrow as a rule. The support of \
+             its density ends where that width puts the edge, and SAEM can follow an edge only for \
+             an effect of its own density in a model with gradients. Compare with another method"
+        ));
+    }
+    if let Some(names) = named(&|s| s.moving().collect()) {
+        warnings.push(format!(
+            "SAEM: the width of {names} was still moving when the run ended. Run longer (n_exploration, \
+             n_convergence) or start closer to the estimate"
+        ));
+    }
+
     let saem_n_subjects_hmc =
-        if using_hmc { Some(hmc_subjects.iter().filter(|&&b| b).count()) } else { None };
+        if using_hmc || hmc.on { Some(hmc_subjects.iter().filter(|&&b| b).count()) } else { None };
 
     // ---- Post-fit conditional-distribution pass (opt-in, #257) ----
     // Characterise each subject's p(η_i | y_i; θ̂) by MCMC at the fixed
     // population parameters, warm-started from the EBE mode (`eta_hats`).
-    // The conditional-distribution pass samples p(η_i | y_i) at fixed θ̂ with a
-    // single-population target; it is not class-aware, so skip it for a mixture
-    // (#985) rather than characterise the posterior under the wrong class.
-    if options.saem_conddist && final_params.mixture.is_some() {
-        warnings.push(
-            "SAEM conditional-distribution pass (conddist) is not yet mixture-aware; skipping \
-             it for this mixture fit (#985)."
-                .to_string(),
-        );
-    }
-    let cond_dist = if options.saem_conddist && final_params.mixture.is_none() {
+    // A mixture's subject is sampled in its MIXEST class, the class of its reported mode.
+    let cond_dist = options.saem_conddist.then(|| {
         if verbose {
             eprintln!(
                 "Running SAEM conditional-distribution pass ({} samples/subject, {} burn-in)...",
                 options.saem_conddist_nsamp, options.saem_conddist_burnin
             );
         }
-        Some(crate::estimation::saem_conddist::run_conditional_distribution(
+        let (cond_dist, pass_warnings) = crate::estimation::saem_conddist::conditional_distribution(
             model,
             population,
             &final_params,
+            mixture_posteriors.as_ref().map(|m| m.mixest.as_slice()),
             &eta_hats,
             &final_kappas,
             options,
-        ))
-    } else {
-        None
-    };
+        );
+        warnings.extend(pass_warnings);
+        cond_dist
+    });
 
     // A finite-but-enormous OFV is the bounded blowup of a runaway, not a
     // converged fit — guard against it the same way IMP/IMPMAP does, since
@@ -8020,7 +9313,7 @@ mod tests {
         }
         for m in 1..=300usize {
             assert_eq!(sa_step(k1 + m, k1, 1.0).to_bits(), (1.0 / m as f64).to_bits());
-            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).powf(-0.6));
+            assert_eq!(sa_step(k1 + m, k1, 0.6), (m as f64).ppowf(-0.6));
         }
         assert_eq!(sa_step(k1 + 1, k1, 0.6), 1.0);
         // 100^-0.6 ≈ 0.063 against 1/100.
@@ -9656,6 +10949,7 @@ DV ~ proportional(EPS)
                 &[],
                 crate::types::MstepOptimizer::Bobyqa,
                 None,
+                &|_| None,
             )
         };
         let objective = |lt: &[f64], ls: &[f64]| {
@@ -9739,6 +11033,7 @@ DV ~ proportional(EPS)
             &[],
             crate::types::MstepOptimizer::Bobyqa,
             None,
+            &|_| None,
         );
         assert!(
             (theta_mix[0] - theta_ref[0]).abs() > 0.03,
@@ -9826,6 +11121,7 @@ DV ~ proportional(EPS)
             &[],
             crate::types::MstepOptimizer::Bobyqa,
             None,
+            &|_| None,
         );
         let f_b = objective(&theta_b, &sigma_b);
         assert!(f_b.is_finite() && f_start.is_finite());
@@ -11545,7 +12841,8 @@ DV ~ additive(EPS)
 
         let mut log_sigma = vec![sd0.ln()];
         let mut sigma_vals = vec![sd0];
-        let removed = recenter_ruv_eta(&mut etas, kr, &mut log_sigma, &mut sigma_vals, &[true]);
+        let removed =
+            recenter_ruv_eta(&mut etas, (kr, mean_in), &mut log_sigma, &mut sigma_vals, &[true]);
 
         // Removed exactly the mean; η_RUV now zero-mean.
         assert!((removed - mean_in).abs() < 1e-12);
@@ -11586,7 +12883,8 @@ DV ~ additive(EPS)
         let mut etas = vec![vec![0.5], vec![-0.1]];
         let mut log_sigma = vec![0.2_f64.ln()];
         let mut sigma_vals = vec![0.2];
-        let removed = recenter_ruv_eta(&mut etas, 0, &mut log_sigma, &mut sigma_vals, &[false]);
+        let removed =
+            recenter_ruv_eta(&mut etas, (0, 0.2), &mut log_sigma, &mut sigma_vals, &[false]);
         assert_eq!(removed, 0.0);
         assert_eq!(etas, vec![vec![0.5], vec![-0.1]]);
         assert_eq!(sigma_vals, vec![0.2]);

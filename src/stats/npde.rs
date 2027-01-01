@@ -73,9 +73,9 @@ use ferx_model::internal::*;
 use crate::propensity_match::MatchMethod;
 use crate::stats::special::normal_inv_cdf;
 use crate::types::{BloqMethod, CompiledModel, IovOccasionRule, ModelParameters, Population};
+use ferx_model::dist::{Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::SeedableRng;
-use rand_distr::{Distribution, Normal};
 
 #[cfg(feature = "survival")]
 pub use super::npde_tte::{compute_tte_npde, compute_tte_npde_for_fit, TteNpde};
@@ -269,7 +269,7 @@ pub fn compute_npde_npd_diag(
     let with_blocks = crate::stats::residual_error::with_residual_blocks(model, population);
     let population: &Population = &with_blocks;
     let base_seed = effective_seed(seed);
-    let normal = Normal::new(0.0, 1.0).unwrap();
+    let normal = StandardNormal;
     let n_eta = model.n_eta;
 
     // A standalone caller (R, a script) is not on a Rayon worker, so this would run on
@@ -313,9 +313,7 @@ pub fn compute_npde_npd_diag(
             let mut ruv_mult_by_class: Vec<Option<Option<Vec<Vec<f64>>>>> =
                 vec![None; classes.n_classes()];
             let draw_correlations = crate::api::draw_correlations(model, params);
-            let correlated_draw = draw_correlations.is_dense()
-                && n_obs > 0
-                && !subject.fremtype.iter().any(|&ft| ft > 0);
+            let correlated_draw = draw_correlations.is_dense() && n_obs > 0;
             // IOV (#734): the per-occasion κ draw needs the subject's occasion
             // groups in the exact order `predict_iov` indexes its `kappas`
             // argument by. A function of the subject alone, so this side builds
@@ -417,8 +415,6 @@ pub fn compute_npde_npd_diag(
                 // (cross-endpoint `L2` / same time) need the dense `R`; a
                 // per-row draw would score them as independent, and reading
                 // the model's ρ would score a fitted model at its declaration.
-                // Same gate as `simulate()`: FREM covariate rows sit outside
-                // `R`, so such a subject keeps the per-row draw.
                 if correlated_draw {
                     let eps = crate::api::correlated_residual_draw(
                         model,
@@ -581,6 +577,10 @@ fn matched_etas(
     model: &CompiledModel, population: &Population, params: &ModelParameters, nsim: usize,
     base_seed: u64, method: MatchMethod,
 ) -> Result<Vec<Vec<DVector<f64>>>, crate::diagnostics::EngineError> {
+    // The MAP pass scores the event records too, so records that count a hazard more than once
+    // would move the matched η (#3797).
+    #[cfg(feature = "survival")]
+    crate::diagnostics::first_error(&crate::model_checks::check_tte_records(model, population))?;
     let fitted = crate::api::propensity_fitted_etas(model, population, params, "Score the NPDE")?;
     let crate::api::SimClasses::Single { eta_factor, .. } =
         crate::api::SimClasses::new(model, params, base_seed)?

@@ -1,0 +1,21 @@
+$PROBLEM issue 3786: one SS=1 record, then samples past II; the cycle clock before the record, time after dose from it
+$INPUT ID TIME DV EVID AMT CMT MDV II SS
+$DATA ss_tad_past.csv IGNORE=@
+$SUBROUTINES ADVAN13 TOL=9
+$MODEL COMP=(CENTRAL,DEFDOSE,DEFOBS)
+$PK
+  CL = THETA(1)
+  V  = THETA(2)
+  S1 = V
+$DES
+  TADX = MOD(T + 120.0, 12.0)
+  IF (T.GE.480.0) TADX = T - 480.0
+  DADT(1) = -(CL/V)*A(1)*(1.0 + 0.03*TADX)
+$ERROR
+  IPRED = F
+  Y = IPRED*(1 + EPS(1))
+$THETA 1.0 FIX 20.0 FIX
+$OMEGA 0 FIX
+$SIGMA 0.01 FIX
+$ESTIMATION MAXEVAL=0 METHOD=0 POSTHOC NOABORT
+$TABLE ID TIME EVID PRED IPRED NOPRINT ONEHEADER FORMAT=,1PE20.13 FILE=ss_tad_past.tab

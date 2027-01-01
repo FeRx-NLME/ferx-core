@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 pub(crate) use crate::ode::predictions::trapezoid;
 
-/// Time after the most recent **absorbed** dose at time `t` (SS-aware), shifting
+/// Time after the most recent **absorbed** dose at time `t`, shifting
 /// each dose by its own lag from `dose_lagtimes`. Missing entries — a slice
 /// shorter than `subject.doses`, or `&[]` — default to zero lag. Returns NaN when
 /// no dose has a referent at `t`. Shared by the per-observation TAD column and
@@ -47,7 +47,7 @@ fn tad_at_time(subject: &Subject, t: f64, dose_lagtimes: &[f64]) -> f64 {
     crate::dosing::tad_at(&doses, &lags, t)
 }
 
-/// Compute TAFD (time after first dose) and TAD (time after last dose, SS-aware)
+/// Compute TAFD (time after first dose) and TAD (time after last dose)
 /// for observation index `obs_idx` of `subject`.
 ///
 /// `dose_lagtimes[d]` is the absorption lag for dose `d`, evaluated with that

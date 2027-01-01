@@ -281,7 +281,7 @@ how this compares to NONMEM's `S1`/`S2` and nlmixr2's `cmt(central); f = ...`.
 
 Use the log-transform-both-sides (LTBS) error model. There are two forms depending on the scale of the `DV` column:
 
-**`DV` is on the natural (concentration) scale** — use `log(DV) ~ additive(SIGMA)`. ferx log-transforms the `DV` column at load time and compares it to `log(prediction)`:
+**`DV` is on the natural (concentration) scale** — use `log(DV) ~ additive(SIGMA)`. ferx log-transforms the `DV` column at load time (not the covariate rows of a FREM model) and compares it to `log(prediction)`:
 
 ```
 [parameters]

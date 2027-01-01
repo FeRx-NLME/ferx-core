@@ -590,7 +590,8 @@ It is not purely internal; it shows up in several user-visible places.
   coordinates, which is why dividing by $|\log V|$ is a poor idea — see
   [Fit Options](../model-file/fit-options.qmd).
 - **Multi-start.** `start_sigma` perturbs log-packed thetas multiplicatively
-  (`× exp(N(0, start_sigma))`) and identity-packed thetas additively.
+  (`× exp(N(0, start_sigma))`) and identity-packed thetas additively. `FIX`
+  thetas are not perturbed.
 - **Gradients.** The analytic outer gradient is assembled directly in packed
   coordinates (including the $\times L_{ii}$ chain factor on the log-Cholesky
   diagonal), which is what analytic-vs-finite-difference parity tests compare.

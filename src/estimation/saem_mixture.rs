@@ -31,6 +31,7 @@
 //! estimated.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::estimation::mixture::combine_subject;
 use crate::estimation::saem::MixtureMuRefPair;
@@ -67,6 +68,8 @@ pub(crate) struct SaemMixture {
     /// Per-class per-eta SA sufficient statistic for the Ω-override diagonals,
     /// `s2_diag[class][eta]`.
     pub s2_diag: Vec<Vec<f64>>,
+    /// The averages `s2_diag` is the sum of: the draws' squares and their corrections.
+    pub s2_parts: Vec<Vec<(f64, f64)>>,
     /// The ETAs a density group covers (#1716), whose class overrides take the density
     /// M-step instead of the Gaussian statistic.
     pub density_etas: Vec<usize>,
@@ -150,13 +153,14 @@ impl SaemMixture {
 
         // r̄ initialised per subject from that subject's initial mixing probs.
         let rbar: Vec<Vec<f64>> =
-            base_lp.iter().map(|blp| blp.iter().map(|l| l.exp()).collect()).collect();
+            base_lp.iter().map(|blp| blp.iter().map(|l| l.pexp()).collect()).collect();
 
         SaemMixture {
             n_classes,
             mp,
             classes: vec![0usize; n_subjects],
             rbar,
+            s2_parts: s2_diag.iter().map(|c| c.iter().map(|&v| (v, 0.0)).collect()).collect(),
             s2_diag,
             density_etas: model
                 .eta_densities
@@ -229,7 +233,9 @@ impl SaemMixture {
 
     /// M-step for the Ω-override diagonals: SA-update each override entry from
     /// the class-`c` subjects' `mean η_j²`. `gamma` is the SA step size.
-    pub(crate) fn mstep_omega_overrides(&mut self, etas: &[Vec<f64>], gamma: f64) {
+    pub(crate) fn mstep_omega_overrides(
+        &mut self, etas: &[Vec<f64>], added: impl Fn(usize, usize) -> f64, gamma: f64,
+    ) {
         let addrs = self.mp.omega_override_addr.clone();
         let fixed = self.mp.omega_override_fixed.clone();
         for (idx, &(c, j)) in addrs.iter().enumerate() {
@@ -238,23 +244,27 @@ impl SaemMixture {
             if fixed[idx] || self.density_etas.contains(&j) {
                 continue;
             }
-            let mut sum = 0.0;
+            let (mut sum, mut more) = (0.0, 0.0);
             let mut n = 0usize;
             for (i, cls) in self.classes.iter().enumerate() {
                 if *cls == c {
                     sum += etas[i][j] * etas[i][j];
+                    more += added(i, j);
                     n += 1;
                 }
             }
             if n > 0 {
-                let m = sum / n as f64;
-                self.s2_diag[c][j] = (1.0 - gamma) * self.s2_diag[c][j] + gamma * m;
+                let (plain, corr) = self.s2_parts[c][j];
+                let mean = |old: f64, sum: f64| (1.0 - gamma) * old + gamma * (sum / n as f64);
+                let (plain, corr) = (mean(plain, sum), mean(corr, more));
+                self.s2_parts[c][j] = (plain, corr);
+                self.s2_diag[c][j] = if plain + corr > 0.0 { plain + corr } else { plain };
             }
         }
     }
 
     /// True when class `c` carries an Ω override on eta coordinate `j`.
-    fn overrides_eta(&self, c: usize, j: usize) -> bool {
+    pub(crate) fn overrides_eta(&self, c: usize, j: usize) -> bool {
         self.mp.omega_override_addr.contains(&(c, j))
     }
 
@@ -420,7 +430,7 @@ pub(crate) fn orbit_eta(
 ) -> Vec<f64> {
     let mut out = eta.to_vec();
     for p in pairs {
-        out[p.eta_idx] += theta[p.theta_idx[prev]].ln() - theta[p.theta_idx[k]].ln();
+        out[p.eta_idx] += theta[p.theta_idx[prev]].pln() - theta[p.theta_idx[k]].pln();
     }
     out
 }
@@ -888,8 +898,26 @@ mod tests {
         let before = mix.s2_diag.clone();
         // No omega(k) overrides declared ⇒ the SA update touches nothing.
         mix.classes = vec![0, 1];
-        mix.mstep_omega_overrides(&[vec![0.5], vec![-0.5]], 1.0);
+        mix.mstep_omega_overrides(&[vec![0.5], vec![-0.5]], |_, _| 0.0, 1.0);
         assert_eq!(mix.s2_diag, before);
+    }
+
+    /// A class's own ω² is the average of its draws' squares and of their corrections, and of the
+    /// squares alone while the sum is not positive.
+    #[test]
+    fn a_class_omega_is_corrected_while_it_stays_positive() {
+        let model = parse_model_string(OVERRIDE_MODEL).unwrap();
+        let pop = read_pop(&iv_csv(2));
+        let mut mix = SaemMixture::build(&model, &model.default_params, &pop);
+        mix.classes = vec![1, 0, 1, 0];
+        let etas = vec![vec![2.0, 0.0]; 4];
+        let added = |by: f64| move |i: usize, _: usize| if i % 2 == 0 { by } else { 99.0 };
+        mix.mstep_omega_overrides(&etas, added(-1.0), 1.0);
+        assert!((mix.s2_diag[1][0] - 3.0).abs() < 1e-12);
+        mix.mstep_omega_overrides(&etas, added(-9.0), 1.0);
+        assert!((mix.s2_diag[1][0] - 4.0).abs() < 1e-12);
+        mix.mstep_omega_overrides(&etas, added(1.0), 0.75);
+        assert!((mix.s2_diag[1][0] - (4.0 - 9.0 / 4.0 + 0.75)).abs() < 1e-12);
     }
 
     #[test]
@@ -1066,6 +1094,7 @@ mod tests {
         mix.classes = vec![1, 1, 1, 1];
         mix.mstep_omega_overrides(
             &[vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0]],
+            |_, _| 0.0,
             1.0,
         );
         assert!((mix.s2_diag[1][0] - 4.0).abs() < 1e-12);
@@ -1100,6 +1129,7 @@ mod tests {
         mix.classes = vec![1, 1, 1, 1];
         mix.mstep_omega_overrides(
             &[vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0], vec![2.0, 0.0]],
+            |_, _| 0.0,
             1.0,
         );
         let theta = model.default_params.theta.clone();
@@ -1218,28 +1248,31 @@ mod tests {
         std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
         let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, Some("OCC")).unwrap();
 
-        let opts = crate::types::FitOptions {
-            method: crate::types::EstimationMethod::Saem,
-            saem_n_exploration: 20,
-            saem_n_convergence: 20,
-            saem_omega_burnin: 2,
-            saem_seed: Some(7),
-            run_covariance_step: false,
-            verbose: false,
-            iov_column: Some("OCC".to_string()),
-            ..Default::default()
-        };
+        for saem_kernel in [crate::types::SaemKernel::RandomWalk, crate::types::SaemKernel::Hmc] {
+            let opts = crate::types::FitOptions {
+                saem_kernel,
+                method: crate::types::EstimationMethod::Saem,
+                saem_n_exploration: 20,
+                saem_n_convergence: 20,
+                saem_omega_burnin: 2,
+                saem_seed: Some(7),
+                run_covariance_step: false,
+                verbose: false,
+                iov_column: Some("OCC".to_string()),
+                ..Default::default()
+            };
 
-        let res = crate::api::fit(&model, &pop, &model.default_params, &opts)
-            .expect("mixture + IOV SAEM fit");
-        let omega_iov = res.omega_iov.as_ref().expect("IOV model must report Omega_IOV");
-        let w = omega_iov[(0, 0)];
-        // Measured: 0.0065 with the class-aware sweep, 0.165 without it.
-        assert!(
-            w < 0.05,
-            "omega_IOV must not absorb the between-class CL ratio (got {w}); \
+            let res = crate::api::fit(&model, &pop, &model.default_params, &opts)
+                .expect("mixture + IOV SAEM fit");
+            let omega_iov = res.omega_iov.as_ref().expect("IOV model must report Omega_IOV");
+            let w = omega_iov[(0, 0)];
+            // Measured: 0.0065 with the class-aware sweep, 0.165 without it.
+            assert!(
+                w < 0.05,
+                "{saem_kernel:?}: omega_IOV must not absorb the between-class CL ratio (got {w}); \
              the kappa MH sweep is sampling outside the drawn class"
-        );
+            );
+        }
     }
 
     #[test]

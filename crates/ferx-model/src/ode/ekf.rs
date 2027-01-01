@@ -1,13 +1,13 @@
 //! Extended Kalman Filter for SDE-based ODE models.
 //!
 //! Given an Itô SDE  dX = f(X,t,θ) dt + diag(√σ²_w) dW  the EKF propagates
-//! both the mean state (via the shared RK45 solver) and the state covariance
+//! both the mean state and the state covariance
 //! matrix P between events, then applies a scalar Kalman update at each
 //! observation time.
 //!
 //! Covariance prediction (continuous-discrete EKF):
-//!   P̃ = F·P·Fᵀ + Q·Δt
-//! where F = ∂f/∂X is the **exact** state Jacobian (the right-hand side's forward tangent,
+//!   dP/dt = F·P + P·Fᵀ + Q
+//! together with the mean, in closed form where f is linear (`ode::linear_pair`), where F = ∂f/∂X is the **exact** state Jacobian (the right-hand side's forward tangent,
 //! one `DualT<1, T>` pass per state) and Q = diag(σ²_w).
 //!
 //! Measurement update at obs j (scalar observation y_j of state obs_cmt, #1285):
@@ -29,29 +29,29 @@
 use crate::dosing::{
     is_real_infusion, note_ss_nonconvergence_if_capped, SsStopTracker, SS_EQUILIBRATION_CYCLES,
 };
+use crate::ode::linear_pair::{at, LinearPair};
 use crate::ode::predictions::active_infusion_doses_g;
-use crate::ode::solver::{solve_ode_g_with_auto_state, OdeAutoSwitchState, OdeSolverOptions};
+use crate::ode::solver::{
+    solve_ode_g_with_auto_state, OdeAutoSwitchState, OdeMethod, OdeSolverOptions,
+};
 use crate::sens::jet::DualT;
+use crate::sens::linsolve::structural_zero;
 use crate::sens::num::vm::VmNum;
 use crate::sens::num::BranchCmp;
 use crate::sens::num::NonRecRead;
 use crate::types::DoseEvent;
+use std::cell::RefCell;
 
 /// A right-hand side `du = f(u, p, t)` the filter can evaluate over any number type, so the
 /// same code gives the mean (`T = f64` or the recording type) and, over `DualT<1, T>`, the
-/// exact Jacobian. `anchors` are the clocks the `[odes]` block reads besides `t`: the first
+/// exact Jacobian. `scratch` is kept between the calls of one solve. `anchors` are the clocks the `[odes]` block reads besides `t`: the first
 /// dose time (`TAFD`) and the last effective dose time (`TAD`), `NaN` where absent. The `TAD`
 /// anchor is a number of the filter's type: a steady-state quiet window's is the (possibly
 /// modeled) infusion window's negative.
 pub trait EkfRhs {
-    fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]);
-
-    /// The compiled `[odes]` program this right-hand side evaluates, when it is one: what the
-    /// mean integration's Rosenbrock step differentiates for its exact Jacobian
-    /// (`integrate_mean`). `None` for a host closure, which the step differences.
-    fn program(&self) -> Option<&crate::parser::model_parser::OdeRhsProgram> {
-        None
-    }
+    fn eval<U: VmNum>(
+        &self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U], scratch: &mut [Vec<U>; 2],
+    );
 }
 
 /// The `(TAFD, TAD)` clock anchors of [`EkfRhs::eval`].
@@ -61,12 +61,10 @@ pub type Anchors<T> = (f64, T);
 pub struct ProgramRhs<'a>(pub &'a crate::parser::model_parser::OdeRhsProgram);
 
 impl EkfRhs for ProgramRhs<'_> {
-    fn program(&self) -> Option<&crate::parser::model_parser::OdeRhsProgram> {
-        Some(self.0)
-    }
-
-    fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]) {
-        let (mut vars, mut stack) = (Vec::new(), Vec::new());
+    fn eval<U: VmNum>(
+        &self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U],
+        [vars, stack]: &mut [Vec<U>; 2],
+    ) {
         crate::sens::ode_provider::eval_rhs_at_offset(
             self.0,
             u,
@@ -80,21 +78,127 @@ impl EkfRhs for ProgramRhs<'_> {
             0.0,
             anchors.1,
             du,
-            &mut vars,
-            &mut stack,
+            vars,
+            stack,
         );
     }
 }
 
-/// `f` over `rhs` with the infusion rates `active` added, as an integrator's right-hand side.
-fn forced_eval<T: VmNum, R: EkfRhs>(
-    rhs: &R, active: &[(usize, T)], u: &[T], p: &[T], t: T, anchors: Anchors<T>, du: &mut [T],
-) {
-    rhs.eval::<T>(u, p, t, anchors, du);
-    for &(cmt, rate) in active {
-        if cmt < du.len() {
-            du[cmt] = du[cmt] + rate;
+/// What a subject's filter moves by, the same in every interval.
+struct System<'a, T: VmNum, R> {
+    rhs: &'a R,
+    params: &'a [T],
+    /// The parameters as the tangents of a [`Drift`] read them.
+    lifted: Vec<DualT<1, T>>,
+    q_diag: &'a [T],
+    opts: &'a OdeSolverOptions,
+    linear: Option<LinearPair<T>>,
+}
+
+impl<'a, T: VmNum, R: EkfRhs> System<'a, T, R> {
+    fn new(rhs: &'a R, params: &'a [T], q_diag: &'a [T], opts: &'a OdeSolverOptions) -> Self {
+        let lifted: Vec<_> = params.iter().map(|&x| lift(x)).collect();
+        // The method says that the right-hand side is affine in the states and reads no clock.
+        let linear = (opts.method == OdeMethod::Linear).then(|| {
+            let zero = T::from_f64(0.0);
+            let drift = Drift::new(rhs, &[], (f64::NAN, zero), &lifted);
+            let origin = vec![zero; q_diag.len()];
+            let mut b = origin.clone();
+            let a = drift.linearised(&origin, zero, &mut b);
+            LinearPair::new(&a, b, q_diag)
+        });
+        System { rhs, params, lifted, q_diag, opts, linear }
+    }
+}
+
+/// The right-hand side over one stretch of time, with its infusion rates and its clocks.
+struct Drift<'a, T: VmNum, R> {
+    rhs: &'a R,
+    active: &'a [(usize, T)],
+    anchors: Anchors<T>,
+    params: &'a [DualT<1, T>],
+    buffers: RefCell<Buffers<T>>,
+}
+
+/// What [`Drift::linearised`] fills at every stage; `jac` is its `F`.
+struct Buffers<T: VmNum> {
+    u: Vec<DualT<1, T>>,
+    du: Vec<DualT<1, T>>,
+    jac: Mat<T>,
+    scratch: [Vec<DualT<1, T>>; 2],
+}
+
+fn lift<T: VmNum>(x: T) -> DualT<1, T> {
+    DualT { v: x, g: [T::from_f64(0.0)] }
+}
+
+impl<'a, T: VmNum, R: EkfRhs> Drift<'a, T, R> {
+    fn new(
+        rhs: &'a R, active: &'a [(usize, T)], anchors: Anchors<T>, params: &'a [DualT<1, T>],
+    ) -> Self {
+        let buffers =
+            Buffers { u: vec![], du: vec![], jac: vec![], scratch: [Vec::new(), Vec::new()] };
+        Drift { rhs, active, anchors, params, buffers: RefCell::new(buffers) }
+    }
+
+    /// Writes `f` at `u` and returns `F = ∂f/∂X`: column `j` is the forward tangent in direction
+    /// `e_j`. A recording type records the tangent as expressions, so the covariance's derivatives
+    /// with respect to θ and η flow through `F` exactly.
+    fn linearised(&self, u: &[T], t: T, f: &mut [T]) -> std::cell::Ref<'_, [T]> {
+        let n = u.len();
+        {
+            let Buffers { u: ud, du, jac, scratch } = &mut *self.buffers.borrow_mut();
+            ud.clear();
+            ud.extend(u.iter().map(|&x| lift(x)));
+            du.resize(n, lift(u[0]));
+            jac.resize(n * n, u[0]);
+            let anchors = (self.anchors.0, lift(self.anchors.1));
+            for j in 0..n {
+                ud[j].g = [T::from_f64(1.0)];
+                self.rhs.eval(ud, self.params, lift(t), anchors, du, scratch);
+                for i in 0..n {
+                    jac[i * n + j] = du[i].g[0];
+                }
+                ud[j].g = [T::from_f64(0.0)];
+            }
+            f.iter_mut().zip(du).for_each(|(f, d)| *f = d.v);
         }
+        for &(cmt, rate) in self.active.iter().filter(|a| a.0 < n) {
+            f[cmt] = f[cmt] + rate;
+        }
+        std::cell::Ref::map(self.buffers.borrow(), |b| &b.jac[..])
+    }
+
+    /// The right-hand side of the pair: `du = f(u)` and `dP = F·P + P·Fᵀ + Q` with `F = ∂f/∂u` at
+    /// the mean (Tornøe et al. 2005, *Pharm. Res.* 22:1247). Returns `F`.
+    fn pair(&self, z: &[T], t: T, q_diag: &[T], dz: &mut [T]) -> std::cell::Ref<'_, [T]> {
+        let n = q_diag.len();
+        let jac = self.linearised(&z[..n], t, &mut dz[..n]);
+        spread(&jac, z, dz, n);
+        for (i, &q) in q_diag.iter().enumerate() {
+            dz[at(n, i, i)] = dz[at(n, i, i)] + q;
+        }
+        jac
+    }
+}
+
+/// `F·P + P·Fᵀ` of the pair `z`, into the variance of `dz`, and `F·c` of each column `c` it holds
+/// beyond the pair.
+fn spread<T: VmNum>(jac: &[T], z: &[T], dz: &mut [T], n: usize) {
+    let fp = |i: usize, j: usize| {
+        let row = (0..n).filter(|k| !structural_zero(jac[i * n + k]));
+        row.fold(T::from_f64(0.0), |s, k| s + jac[i * n + k] * z[at(n, k, j)])
+    };
+    for i in 0..n {
+        for j in 0..i {
+            dz[at(n, i, j)] = fp(i, j) + fp(j, i);
+        }
+        dz[at(n, i, i)] = T::from_f64(2.0) * fp(i, i);
+    }
+    let pair = at(n, n, 0);
+    for k in pair..z.len() {
+        let (i, column) = ((k - pair) % n, k - (k - pair) % n);
+        dz[k] = (0..n).fold(T::from_f64(0.0), |s, l| s + jac[i * n + l] * z[column + l]);
     }
 }
 
@@ -104,152 +208,42 @@ fn zeros<T: VmNum>(n: usize) -> Mat<T> {
     vec![T::from_f64(0.0); n * n]
 }
 
-/// The Jacobian `F = ∂f/∂X` of the (forced) right-hand side at `u`: column `j` is the forward
-/// tangent in direction `e_j`. A recording type records the tangent as expressions, so the
-/// covariance's derivatives with respect to θ and η flow through `F` exactly.
-#[allow(clippy::too_many_arguments)]
-fn jacobian<T: VmNum, R: EkfRhs>(
-    rhs: &R, active: &[(usize, T)], u: &[T], p: &[T], t: T, anchors: Anchors<T>, n: usize,
-) -> Mat<T> {
-    type D<T> = DualT<1, T>;
-    let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
-    let lift = |x: T| D::<T> { v: x, g: [zero] };
-    let pd: Vec<D<T>> = p.iter().map(|&x| lift(x)).collect();
-    let act: Vec<(usize, D<T>)> = active.iter().map(|&(c, r)| (c, lift(r))).collect();
-    let mut jac = zeros::<T>(n);
-    let mut ud: Vec<D<T>> = u.iter().map(|&x| lift(x)).collect();
-    let mut du = vec![lift(zero); n];
-    let anchors = (anchors.0, lift(anchors.1));
-    for j in 0..n {
-        ud[j].g = [one];
-        forced_eval::<D<T>, R>(rhs, &act, &ud, &pd, lift(t), anchors, &mut du);
-        for i in 0..n {
-            jac[i * n + j] = du[i].g[0];
-        }
-        ud[j].g = [zero];
-    }
-    jac
+fn pair_of<T: VmNum>(u: &[T], p_mat: &[T]) -> Vec<T> {
+    let n = u.len();
+    let lower = (0..n).flat_map(|i| (0..=i).map(move |j| p_mat[i * n + j]));
+    u.iter().copied().chain(lower).collect()
 }
 
-/// One Crank–Nicolson (Cayley) step of the Riccati equation `dP/dt = F·P + P·Fᵀ + Q` with
-/// `F` evaluated at the midpoint state: `P⁺ = M⁻¹·(A·P·Aᵀ + Q·Δt)·M⁻ᵀ`, `A = I + F·Δt/2`,
-/// `M = I − F·Δt/2`, symmetrised, the diagonal clamped to `≥ 0`.
-///
-/// Second order, and A-stable: a decaying mode contracts at every step length. The explicit
-/// Euler step it replaces multiplied a state's variance by `1 − 2k·Δt` per step, which grows
-/// for a rate `k > 1/Δt` (an absorption `KA > 2 h⁻¹` at [`RICCATI_DT_MAX`]): the variance of a
-/// noisy fast compartment diverged, and a noiseless one's sensitivity did, overflowing the
-/// adjoint through a long steady-state train. The caller sub-steps at [`RICCATI_DT_MAX`].
-#[allow(clippy::too_many_arguments)]
-fn propagate_covariance<T: VmNum, R: EkfRhs>(
-    rhs: &R, active: &[(usize, T)], p_mat: &[T], u_mid: &[T], params: &[T], t_mid: T,
-    anchors: Anchors<T>, dt: T, q_diag: &[T], n: usize,
-) -> Mat<T> {
-    let f = jacobian(rhs, active, u_mid, params, t_mid, anchors, n);
-    let zero = T::from_f64(0.0);
-    // `I ± F·Δt/2`, row-major.
-    let id_pm = |s: f64| -> Mat<T> {
-        (0..n * n)
-            .map(|k| {
-                let id = if k / n == k % n { 1.0 } else { 0.0 };
-                T::from_f64(id) + T::from_f64(s * 0.5) * dt * f[k]
-            })
-            .collect()
-    };
-    let (mut m, a) = (id_pm(-1.0), id_pm(1.0));
-    let mul = |x: &[T], y: &[T], yt: bool| -> Mat<T> {
-        let mut z = zeros::<T>(n);
-        for i in 0..n {
-            for j in 0..n {
-                for k in 0..n {
-                    let yv = if yt { y[j * n + k] } else { y[k * n + j] };
-                    z[i * n + j] = z[i * n + j] + x[i * n + k] * yv;
-                }
-            }
-        }
-        z
-    };
-    let mut r = mul(&mul(&a, p_mat, false), &a, true);
-    for i in 0..n {
-        r[i * n + i] = r[i * n + i] + q_diag[i] * dt;
-    }
-    let mut piv = vec![zero; crate::sens::linsolve::lu_piv_len::<T>(n)];
-    if !crate::sens::linsolve::lu_factor_in_place_g(&mut m, &mut piv, n) {
-        return vec![T::from_f64(f64::NAN); n * n];
-    }
-    // `M⁻¹·X·M⁻ᵀ` as two column solves: `Y = M⁻¹X`, then `M⁻¹Yᵀ` (its transpose, and `X` is
-    // symmetric).
-    let solve_t = |x: &[T]| -> Mat<T> {
-        let mut out = zeros::<T>(n);
-        for c in 0..n {
-            let mut col: Vec<T> = (0..n).map(|i| x[i * n + c]).collect();
-            crate::sens::linsolve::lu_solve_in_place_g(&m, &piv, n, &mut col);
-            for (i, v) in col.into_iter().enumerate() {
-                out[c * n + i] = v;
-            }
-        }
-        out
-    };
-    let p_new = solve_t(&solve_t(&r));
-    let half = T::from_f64(0.5);
-    let mut out = zeros::<T>(n);
-    for i in 0..n {
-        for j in 0..n {
-            out[i * n + j] = (p_new[i * n + j] + p_new[j * n + i]) * half;
-        }
-        if out[i * n + i].br_cmp_c(BranchCmp::Lt, 0.0) {
-            out[i * n + i] = zero;
-        }
-    }
-    out
+/// An assimilated record as the filter needs it for a later one whose residual is correlated with
+/// its own: with `v` its innovation of variance `s`, independent of every earlier one.
+struct Innovation<T> {
+    /// The record and the state it read.
+    j: usize,
+    x: T,
+    v: T,
+    s: T,
+    /// `Cov(X, v)`, which the drift moves on as it moves the state.
+    state: Vec<T>,
+    /// `Cov(y, v_k)` of this record with each earlier innovation.
+    earlier: Vec<T>,
 }
 
-/// Longest sub-step of the Riccati propagation. The Crank–Nicolson step
-/// ([`propagate_covariance`]) is second order and A-stable, so this bounds the quadrature error
-/// of the midpoint-linearised `F`, not stability (the "~3%" once quoted here was the retired
-/// explicit Euler step's figure, never measured for this one); the walk and the steady-state
-/// run-in both sub-step at this, so a steady state expanded into explicit records and one seeded from an `SS=1`
-/// record propagate `P` through the same quadrature (#1260).
-const RICCATI_DT_MAX: f64 = 0.5;
+/// The covariance of the residuals of records `i` and `j` at their predictions.
+pub type ResidualCovariance<'a, T> = &'a dyn Fn(usize, T, usize, T) -> T;
 
-/// Advance `p_mat` from `(t_prev, u_prev)` to `(t, u)` along a mean trajectory the solver
-/// has already produced, sub-stepping the Riccati step at [`RICCATI_DT_MAX`] with the
-/// state linearly interpolated across each sub-step midpoint.
-///
-/// The times are numbers of the filter's type: an end that moves with the parameters (a
-/// modeled or `F`-reshaped infusion window's end) carries its derivatives into every
-/// sub-step's length and midpoint, so the quadrature is differentiated as it is computed. The
-/// sub-step count is read on the value, the comparisons that fix it guarded.
-#[allow(clippy::too_many_arguments)]
-fn propagate_covariance_between<T: VmNum, R: EkfRhs>(
-    rhs: &R, active: &[(usize, T)], mut p_mat: Mat<T>, t_prev: T, u_prev: &[T], t: T, u: &[T],
-    params: &[T], anchors: Anchors<T>, q_diag: &[T], n: usize,
-) -> Mat<T> {
-    let dt = t - t_prev;
-    if dt.br_cmp_c(BranchCmp::Le, 1e-15) {
-        return p_mat;
-    }
-    // value-read-ok: an estimate; the two verdicts recorded below pin `n_steps`
-    let n_steps = ((dt.probe_value() / RICCATI_DT_MAX).ceil() as usize).max(1);
-    if !dt.is_constant() {
-        // The verdicts that give `n_steps`: `(n − 1)·Δ < dt ≤ n·Δ` (`dt / Δ` is exact, Δ a
-        // power of two).
-        let _ = dt.br_cmp_c(BranchCmp::Le, n_steps as f64 * RICCATI_DT_MAX);
-        if n_steps > 1 {
-            let _ = dt.br_cmp_c(BranchCmp::Gt, (n_steps - 1) as f64 * RICCATI_DT_MAX);
+/// `P` of a solved pair, whole: a variance the solver leaves below zero, within its tolerance, is
+/// zero.
+fn variance_of<T: VmNum>(z: &[T], n: usize) -> Mat<T> {
+    let entry = |k: usize| {
+        let v = z[at(n, k / n, k % n)];
+        let below = k % (n + 1) == 0 && v.br_cmp_c(BranchCmp::Lt, 0.0);
+        if below {
+            T::from_f64(0.0)
+        } else {
+            v
         }
-    }
-    let dt_sub = dt / T::from_f64(n_steps as f64);
-    for s in 0..n_steps {
-        let alpha = (s as f64 + 0.5) / n_steps as f64;
-        let alpha_mid = T::from_f64(alpha);
-        let u_mid: Vec<T> = u_prev.iter().zip(u).map(|(&a, &b)| a + alpha_mid * (b - a)).collect();
-        let t_mid = t_prev + alpha_mid * dt;
-        p_mat = propagate_covariance(
-            rhs, active, &p_mat, &u_mid, params, t_mid, anchors, dt_sub, q_diag, n,
-        );
-    }
-    p_mat
+    };
+    (0..n * n).map(entry).collect()
 }
 
 /// Kalman update for a scalar observation of compartment `obs_cmt` with innovation `innov`
@@ -265,15 +259,24 @@ fn kalman_update<T: VmNum>(
     if s.br_cmp_c(BranchCmp::Le, 0.0) {
         return (p_mat.to_vec(), p_cc);
     }
-    // Gain K = P[:,obs_cmt] / S; update P⁺ = (I - K·eₒᵀ)·P, symmetrised.
-    let k: Vec<T> = (0..n).map(|i| p_mat[i * n + obs_cmt] / s).collect();
+    let col = (0..n).map(|i| p_mat[i * n + obs_cmt]);
+    (condition(p_mat, u, col, |j| p_mat[obs_cmt * n + j], s, innov, n), p_cc)
+}
+
+/// The mean `u` and covariance `P` given an innovation `innov` of variance `s` whose covariance
+/// with the state is `col` (and `row`): `K = col / s`, `P⁺ = P − K·row`, symmetrised.
+fn condition<T: VmNum>(
+    p_mat: &[T], u: &mut [T], col: impl Iterator<Item = T>, row: impl Fn(usize) -> T, s: T,
+    innov: T, n: usize,
+) -> Mat<T> {
+    let k: Vec<T> = col.map(|c| c / s).collect();
     for (ui, &ki) in u.iter_mut().zip(&k) {
         *ui = *ui + ki * innov;
     }
     let mut p_new = p_mat.to_vec();
     for i in 0..n {
         for j in 0..n {
-            p_new[i * n + j] = p_new[i * n + j] - k[i] * p_mat[obs_cmt * n + j];
+            p_new[i * n + j] = p_new[i * n + j] - k[i] * row(j);
         }
     }
     let half = T::from_f64(0.5);
@@ -283,46 +286,131 @@ fn kalman_update<T: VmNum>(
             out[i * n + j] = (p_new[i * n + j] + p_new[j * n + i]) * half;
         }
     }
-    (out, p_cc)
+    out
 }
 
-/// The mean state over `span` saved at `saveat`, under the forced right-hand side. The span's
+/// [`assimilate`] for a residual correlated with those of the records before it (Bryson and
+/// Johansen 1965, who carry the coloured noise as a state; here through the innovations, so that
+/// it holds for any residual covariance). The residual `ε` of record `j` given the past has the
+/// mean `Σ g_k·v_k/s_k` and the variance `R_jj − Σ g_k²/s_k`, `g_k = Cov(ε, v_k)`, and the
+/// covariance `−Σ Cov(X, v_k)·g_k/s_k` with the state.
+///
+/// `ipred` is the record's mean given the past, the residual's own included, and `p_obs` what the
+/// record's variance given the past exceeds the residual variance at `ipred` by: scored as
+/// independent rows, the pairs give the records' joint likelihood.
+#[allow(clippy::too_many_arguments)]
+fn assimilate_correlated<T: VmNum>(
+    u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T, y: T,
+    covariance: ResidualCovariance<'_, T>, past: &mut Vec<Innovation<T>>, n: usize,
+) -> EkfObsPoint<T> {
+    let zero = T::from_f64(0.0);
+    // Where the clamp of `h(x) = max(x_c, 0)` holds, the record reads no state.
+    let read = !u[obs_cmt].br_cmp_c(BranchCmp::Lt, 0.0);
+    let x = if read { u[obs_cmt] } else { zero };
+    let mut g: Vec<T> = Vec::with_capacity(past.len());
+    for w in past.iter() {
+        let direct = covariance(w.j, w.x, j, x);
+        g.push(
+            g.iter().zip(&w.earlier).zip(&*past).fold(direct, |a, ((&g, &l), k)| a - g * l / k.s),
+        );
+    }
+    let (mut mean, mut own, mut cross) = (x, r_of(j, x), vec![zero; n]);
+    for (w, &g) in past.iter().zip(&g) {
+        let k = g / w.s;
+        mean = mean + k * w.v;
+        own = own - k * g;
+        cross.iter_mut().zip(&w.state).for_each(|(c, &s)| *c = *c - k * s);
+    }
+    let mut s = own;
+    let mut earlier = g;
+    if read {
+        s = s + p_mat[obs_cmt * n + obs_cmt] + T::from_f64(2.0) * cross[obs_cmt];
+        cross.iter_mut().enumerate().for_each(|(i, c)| *c = *c + p_mat[i * n + obs_cmt]);
+        earlier.iter_mut().zip(&*past).for_each(|(e, w)| *e = *e + w.state[obs_cmt]);
+    }
+    let v = y - mean;
+    *p_mat = condition(p_mat, u, cross.iter().copied(), |j| cross[j], s, v, n);
+    past.push(Innovation { j, x, v, s, state: cross, earlier });
+    EkfObsPoint { ipred: mean, p_obs: s - r_of(j, mean) }
+}
+
+/// The pair `[u; P]` over `span` saved at `saveat`, in closed form where the system
+/// is linear, else under [`Drift::pair`]. The span's
 /// ends are numbers of the filter's type. A recording type records the segment over their
 /// values (`PkNum::span_hint`), so an end that moves with the parameters moves the solve at run
 /// time; their derivatives are the flow over their jets (`rk4_dual`, exact to every order the
 /// recordings carry): the solve starts from the state flowed back by a moving start's jet, and
 /// its point at a moving end is flowed on by the end's. On `f64` both are no-ops.
-#[allow(clippy::too_many_arguments)]
-fn integrate_mean<T: VmNum, R: EkfRhs>(
-    rhs: &R, active: &[(usize, T)], u: &[T], span: (T, T), params: &[T], anchors: Anchors<T>,
-    saveat: &[f64], opts: &OdeSolverOptions,
+///
+/// Each solve has a stiffness detector of its own ([`OdeAutoSwitchState::of_one_solve`]). With
+/// `ends_early`, `saveat` stops short of the span's end and so does the solve: its steps are those
+/// of the full solve up to the last `saveat` time.
+fn integrate_pair<T: VmNum, R: EkfRhs>(
+    system: &System<'_, T, R>, active: &[(usize, T)], z: &[T], span: (T, T), anchors: Anchors<T>,
+    saveat: &[f64], ends_early: bool,
 ) -> Vec<crate::ode::solver::SolPointG<T>> {
-    let f = |u: &[T], p: &[T], t: T, du: &mut [T]| forced_eval(rhs, active, u, p, t, anchors, du);
-    // The step's `J` and `f_t` are the program's exact tangents at `T = f64`, as on the
-    // prediction paths, not differences of `f` — the filter's covariance differentiates the
-    // same `F` (`jacobian`), so mean and covariance see one Jacobian. The infusion rates added
-    // by `forced_eval` are constants of the segment and move neither.
-    let pj = rhs
-        .program()
-        .map(|prog| crate::sens::ode_provider::ProgJac::new(prog, anchors.0, anchors.1, &[]));
-    let jf = |u: &[T], p: &[T], t: T, j: &mut [T], ft: &mut [T]| {
-        pj.as_ref().is_some_and(|pj| pj.eval(u, p, t, j, ft))
+    if let Some(linear) = &system.linear {
+        let (mut from, mut u) = (span.0, z.to_vec());
+        let point = |&t: &f64| {
+            let to = point_time(t, span.1);
+            u = linear.over(to - from, active).of(&u);
+            from = to;
+            crate::ode::solver::SolPointG { t, u: u.clone() }
+        };
+        return saveat.iter().map(point).collect();
+    }
+    let &System { rhs, params, q_diag, opts, .. } = system;
+    let drift = Drift::new(rhs, active, anchors, &system.lifted);
+    let f = |z: &[T], _: &[T], t: T, dz: &mut [T]| {
+        drift.pair(z, t, q_diag, dz);
+    };
+    // An implicit step's `J` and `f_t` are exact tangents of the pair's right-hand side.
+    let lifted_active: Vec<_> = active.iter().map(|&(c, r)| (c, lift(r))).collect();
+    let lifted_q: Vec<_> = q_diag.iter().map(|&q| lift(q)).collect();
+    let twice = std::cell::OnceCell::new();
+    let jf = |z: &[T], _: &[T], t: T, j: &mut [T], ft: &mut [T]| {
+        let params =
+            twice.get_or_init(|| system.lifted.iter().map(|&x| lift(x)).collect::<Vec<_>>());
+        let anchors = (anchors.0, lift(anchors.1));
+        let tangent = Drift::new(rhs, &lifted_active, anchors, params);
+        let (n, dim) = (q_diag.len(), z.len());
+        let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
+        let mut zd: Vec<_> = z.iter().map(|&x| lift(x)).collect();
+        let mut out = zd.clone();
+        for k in 0..n {
+            zd[k].g = [one];
+            tangent.pair(&zd, lift(t), &lifted_q, &mut out);
+            (0..dim).for_each(|i| j[i * dim + k] = out[i].g[0]);
+            zd[k].g = [zero];
+        }
+        let jac = tangent.pair(&zd, DualT { v: t, g: [one] }, &lifted_q, &mut out);
+        ft.iter_mut().zip(&out).for_each(|(f, o)| *f = o.g[0]);
+        // `dP` is linear in `P`: its columns are `F`'s alone.
+        let jac: Vec<T> = jac.iter().map(|f| f.v).collect();
+        let (mut unit, mut column) = (vec![zero; dim], vec![zero; dim]);
+        for k in n..dim {
+            unit[k] = one;
+            spread(&jac, &unit, &mut column, n);
+            (0..dim).for_each(|i| j[i * dim + k] = column[i]);
+            unit[k] = zero;
+        }
+        true
     };
     let jr: &crate::ode::rosenbrock::JacFnG<'_, T> = &jf;
-    let _guard =
-        pj.is_some().then(|| crate::ode::rosenbrock::RhsGuard::register_jac_g::<T>(&f, &jr));
+    let _guard = crate::ode::rosenbrock::RhsGuard::register_jac_g::<T>(&f, &jr);
     T::span_hint(span.0, span.1);
     let (t0, t1) = (span.0.span_value(), span.1.span_value());
     // `x` flowed over the value-zero `h` from offset `s0` past `t_v`.
     let flow = |x: &[T], t_v: f64, s0: T, h: T| -> Vec<T> {
         crate::sens::ode_provider::rk4_dual(x, s0, h, &mut |y: &[T], s: T, out: &mut [T]| {
-            forced_eval(rhs, active, y, params, T::from_f64(t_v) + s, anchors, out)
+            drift.pair(y, T::from_f64(t_v) + s, q_diag, out);
         })
     };
     let u0 = match jet_part(span.0) {
-        Some(d) => flow(u, t0, d, -d),
-        None => u.to_vec(),
+        Some(d) => flow(z, t0, d, -d),
+        None => z.to_vec(),
     };
+    let mut auto = OdeAutoSwitchState::of_one_solve(ends_early);
     // Uncertified closure: never the exact path (see `solve_ode`).
     let mut sol = solve_ode_g_with_auto_state(
         &f,
@@ -331,7 +419,7 @@ fn integrate_mean<T: VmNum, R: EkfRhs>(
         params,
         saveat,
         &opts.for_integration(),
-        &mut OdeAutoSwitchState::default(),
+        &mut auto,
     );
     // Taken by the segment that recorded it; nothing else may.
     let _ = T::take_span();
@@ -365,27 +453,17 @@ fn point_time<T: VmNum>(t: f64, end: T) -> T {
 /// state the filter would hold at the record had the dose been given every `II` since forever, with
 /// no observation in between.
 ///
-/// The pulse train is expanded as the ODE path's nonlinear fallback does it
-/// (`equilibrate_ss_pk_state`): from `u = 0, P = 0`, cycles of *(apply dose; integrate `II`)* on that
-/// fallback's cycle-local clock (bolus, or an `F`-reshaped active window then a quiet one) until the
-/// concatenated `(u, P)` stops moving by [`SsStopTracker`]'s criterion (read on the values, as the
-/// dual walks do) or [`SS_EQUILIBRATION_CYCLES`] is spent, with the #867 non-convergence warning on
-/// a spent cap. No exact linear fixed point: a bolus leaves `P` untouched, so `P`'s cycle map is the
-/// continuous Riccati flow over `II`, and the same quadrature the walk uses makes an explicit train
-/// and this run-in agree to the stop tolerance. `P` is carried alongside `u` because on a nonlinear
-/// RHS the Jacobian along the cycle depends on the mean's own phase. A recording type records the
-/// cycle map once and the train as a run-time search on the values ([`ss_train`]), differentiating
-/// the converged pair implicitly.
+/// A cycle is *(apply the dose; integrate `II`)* on the ODE path's cycle-local clock (bolus, or an
+/// `F`-reshaped active window then a quiet one, `equilibrate_ss_pk_state`), and the steady pair its
+/// fixed point ([`ss_pair`]). A recording type records the cycle map once and the search on the
+/// values, differentiating the pair implicitly.
 ///
-/// Cost on the #1260 fixture (one objective evaluation, debug build): the run-in early-stops after
-/// 16-21 cycles; 569 ms with the `SS=1` record against 996 ms with the 41 explicit records it stands
-/// for. Returns the zero pair for the shapes the ODE run-in also declines: `II ≤ 0` or a compartment
+/// Returns the zero pair for the shapes the ODE run-in also declines: `II ≤ 0` or a compartment
 /// outside the state vector.
-#[allow(clippy::too_many_arguments)]
 fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
-    rhs: &R, n: usize, dose: &DoseEvent, f_bio: T, (inf_rate, t_inf): (T, T), params: &[T],
-    q_diag: &[T], opts: &OdeSolverOptions,
+    system: &System<'_, T, R>, dose: &DoseEvent, f_bio: T, (inf_rate, t_inf): (T, T),
 ) -> (Vec<T>, Mat<T>) {
+    let n = system.q_diag.len();
     let zero = T::from_f64(0.0);
     let cmt_idx = dose.cmt_idx();
     if dose.ii <= 0.0 || cmt_idx >= n {
@@ -404,71 +482,124 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
     // both engines. `TAD` is anchored per window — `0` for a window opening at the pulse,
     // `−T_inf` for the quiet window that re-opens its clock after the active one — and `TAFD`
     // is left `NaN` (#1139).
-    let advance = |active: &[(usize, T)],
-                   u: &mut Vec<T>,
-                   p_mat: Mat<T>,
-                   t1: T,
-                   anchors: Anchors<T>|
-     -> Mat<T> {
-        let sol = integrate_mean(
-            rhs,
-            active,
-            u,
-            (zero, t1),
-            params,
-            anchors,
-            // value-read-ok: the span's own end as the solve's last save point (`end_save`)
-            &[t1.probe_value()],
-            opts,
-        );
-        let mut p_out = p_mat;
-        let mut t_prev = zero;
-        let mut u_prev = u.clone();
-        for pt in &sol {
-            let t = point_time(pt.t, t1);
-            p_out = propagate_covariance_between(
-                rhs, active, p_out, t_prev, &u_prev, t, &pt.u, params, anchors, q_diag, n,
-            );
-            t_prev = t;
-            u_prev.clone_from(&pt.u);
-        }
-        if let Some(last) = sol.last() {
-            u.copy_from_slice(&last.u);
-        }
-        p_out
-    };
     let inf_active: Vec<(usize, T)> =
         std::iter::once((cmt_idx, inf_rate)).chain(held.iter().copied()).collect();
-    // One cycle of the train on the flat pair `[u; P]`: the dose, then its interval.
-    let cycle = |z: &[T]| -> Option<Vec<T>> {
-        let mut u = z[..n].to_vec();
-        let mut p_mat = z[n..].to_vec();
-        if is_inf {
-            p_mat = advance(&inf_active, &mut u, p_mat, t_inf, (f64::NAN, zero));
-            let quiet = T::from_f64(dose.ii) - t_inf;
-            if quiet.br_cmp_c(BranchCmp::Gt, 0.0) {
-                p_mat = advance(held, &mut u, p_mat, quiet, (f64::NAN, -t_inf));
-            }
-        } else {
-            u[cmt_idx] = u[cmt_idx] + f_bio * T::from_f64(dose.amt);
-            p_mat = advance(&[], &mut u, p_mat, T::from_f64(dose.ii), (f64::NAN, zero));
-        }
-        u.extend(p_mat);
-        Some(u)
+    let ii = T::from_f64(dose.ii);
+    let windows: Vec<(&[(usize, T)], T, T)> = if !is_inf {
+        vec![(&[], ii, zero)]
+    } else if (ii - t_inf).br_cmp_c(BranchCmp::Gt, 0.0) {
+        vec![(&inf_active, t_inf, zero), (held, ii - t_inf, -t_inf)]
+    } else {
+        vec![(&inf_active, t_inf, zero)]
     };
+    // Every cycle runs the same windows, so a linear system's moves over them are read once.
+    let flows = system
+        .linear
+        .as_ref()
+        .map(|l| windows.iter().map(|w| l.over(w.1, w.0)).collect::<Vec<_>>());
+    // One cycle of the train on the pair: the dose, then its interval.
+    let cycle = |z: &[T]| -> Option<Vec<T>> {
+        let mut z = z.to_vec();
+        if !is_inf {
+            z[cmt_idx] = z[cmt_idx] + f_bio * T::from_f64(dose.amt);
+        }
+        for (k, &(active, t1, tad)) in windows.iter().enumerate() {
+            z = match &flows {
+                Some(flows) => flows[k].of(&z),
+                None => {
+                    let (span, anchors) = ((zero, t1), (f64::NAN, tad));
+                    // value-read-ok: the span's own end as the solve's last save point (`end_save`)
+                    let at = [t1.probe_value()];
+                    let sol = integrate_pair(system, active, &z, span, anchors, &at, false);
+                    sol.into_iter().last()?.u
+                }
+            };
+        }
+        Some(z)
+    };
+    let (dim, reltol) = (at(n, n, 0), system.opts.reltol);
     // A recording type (#2786) records the steady state as one call: the cycle map once, the
-    // train on the values at run time (the very loop below), the derivatives implicit.
+    // search on the values at run time, the derivatives implicit.
     let z = if T::RECORDS_BRANCHES {
         let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
-            Box::new(move |maps| ss_train::<f64>(n, maps[0]));
-        match T::ss_fixed_point(n + n * n, &[], &vec![0.0; n + n * n], &[&cycle], solve) {
-            Some(r) => r.unwrap_or_else(|| vec![zero; n + n * n]),
+            Box::new(move |maps| ss_pair::<f64>(n, reltol, maps[0]));
+        match T::ss_fixed_point(dim, &[], &vec![0.0; dim], &[&cycle], solve) {
+            Some(r) => r,
             None => unreachable!("a recording type records a fixed-point call"),
         }
     } else {
-        ss_train::<T>(n, &cycle).map_or_else(|| vec![zero; n + n * n], |(z, _)| z)
+        ss_pair::<T>(n, reltol, &cycle).map(|(z, _)| z)
     };
-    (z[..n].to_vec(), z[n..].to_vec())
+    let z = z.unwrap_or_else(|| vec![zero; dim]);
+    (z[..n].to_vec(), variance_of(&z, n))
+}
+
+/// The steady pair of [`equilibrate_ss_ekf`]: the mean's fixed point first, in which the variance
+/// has no part, then from there the pair's, whose variance has an affine cycle ([`settle`]).
+/// [`ss_train`] where one of them is not found.
+fn ss_pair<T: VmNum>(
+    n: usize, reltol: f64, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
+) -> Option<(Vec<T>, crate::parser::model_parser::rhs_regcode::kernel_jit::Found)> {
+    use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
+    let dim = at(n, n, 0);
+    let mut z = vec![T::from_f64(0.0); dim];
+    let found = [n, dim].iter().try_for_each(|&free| settle(&mut z, free, reltol, cycle));
+    match found {
+        Some(()) => Some((z, Found::Fixed(0))),
+        None => ss_train(dim, cycle),
+    }
+}
+
+/// Moves the first `free` entries of `z` to where `cycle` keeps them, by Newton's method. Its matrix is
+/// measured by increments of `√reltol`, which balance the curvature with the solver's error, and
+/// measured again when a step leaves more than half of the gap (own choice); the matrix only steers
+/// the search. Under a saturable elimination the gap is convex and falls with the amount, so the
+/// steps from zero rise to the fixed point and never pass it. A step that widens the gap gives way
+/// to the cycle's own. `None` after [`SS_EQUILIBRATION_CYCLES`] steps.
+fn settle<T: VmNum>(
+    z: &mut [T], free: usize, reltol: f64, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
+) -> Option<()> {
+    let size = |x: &[T]| x.iter().fold(0.0f64, |a, x| a.max(x.plain().abs()));
+    let gap_of = |z: &[T], image: &[T]| -> Vec<T> {
+        image[..free].iter().zip(z).map(|(&to, &from)| to - from).collect()
+    };
+    let mut image = cycle(z)?;
+    let mut matrix: Vec<T> = Vec::new();
+    let mut tracker = SsStopTracker::default();
+    let mut before = f64::INFINITY;
+    for step in 0..SS_EQUILIBRATION_CYCLES {
+        let gap = gap_of(z, &image);
+        let left = size(&gap);
+        if left > 0.5 * before || matrix.is_empty() {
+            matrix.resize(free * free, T::from_f64(0.0));
+            for k in 0..free {
+                let scale = [&[z[k], image[k]], &*z, &image[..]].map(size);
+                let by = scale.into_iter().find(|&s| s > 0.0).map_or(1.0, |s| s * reltol.sqrt());
+                let from = z[k];
+                z[k] = from + T::from_f64(by);
+                let moved = gap_of(z, &cycle(z)?);
+                z[k] = from;
+                for (r, (&to, &at)) in moved.iter().zip(&gap).enumerate() {
+                    matrix[r * free + k] = (at - to) * T::from_f64(1.0 / by);
+                }
+            }
+        }
+        before = left;
+        let moves = crate::sens::linsolve::solve_linear_system_g(&matrix, &gap, free)?;
+        let train = image;
+        z.iter_mut().zip(moves).for_each(|(z, by)| *z = *z + by);
+        image = cycle(z)?;
+        let widened = !(size(&gap_of(z, &image)) <= left);
+        if widened {
+            z[..free].copy_from_slice(&train[..free]);
+            image = cycle(z)?;
+        }
+        let values: Vec<f64> = z[..free].iter().map(|z| z.plain()).collect();
+        if tracker.should_stop(step, &values) {
+            return Some(());
+        }
+    }
+    None
 }
 
 /// The pulse train of [`equilibrate_ss_ekf`]: `cycle` applied from the zero pair until the
@@ -480,14 +611,14 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
 /// Non-recording: run at `f64` by a recording's run-time search (`T::ss_fixed_point`'s
 /// `solve`), and at `T` only in `equilibrate_ss_ekf`'s `!T::RECORDS_BRANCHES` arm.
 fn ss_train<T: VmNum>(
-    n: usize, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
+    dim: usize, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
 ) -> Option<(Vec<T>, crate::parser::model_parser::rhs_regcode::kernel_jit::Found)> {
     use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
-    let mut z = vec![T::from_f64(0.0); n + n * n];
+    let mut z = vec![T::from_f64(0.0); dim];
     let mut tracker = SsStopTracker::default();
     let mut converged = false;
     let mut cycles_run = 0;
-    let mut pair = vec![0.0f64; n + n * n];
+    let mut pair = vec![0.0f64; dim];
     for m in 0..SS_EQUILIBRATION_CYCLES {
         z = cycle(&z)?;
         cycles_run = m + 1;
@@ -561,9 +692,13 @@ impl<T: VmNum> EkfObsPoint<T> {
 /// integrated.
 fn assimilate<T: VmNum>(
     u: &mut [T], p_mat: &mut Mat<T>, obs_cmt: usize, j: usize, r_of: &dyn Fn(usize, T) -> T,
-    y_of: &dyn Fn(usize, T) -> Option<T>, n: usize,
+    y_of: &dyn Fn(usize, T) -> Option<T>, correlated: Option<ResidualCovariance<'_, T>>,
+    past: &mut Vec<Innovation<T>>, n: usize,
 ) -> EkfObsPoint<T> {
     let x = u[obs_cmt];
+    if let (Some(c), Some(y)) = (correlated, y_of(j, x)) {
+        return assimilate_correlated(u, p_mat, obs_cmt, j, r_of, y, c, past, n);
+    }
     if x.br_cmp_c(BranchCmp::Lt, 0.0) {
         return EkfObsPoint { ipred: T::from_f64(0.0), p_obs: T::from_f64(0.0) };
     }
@@ -594,9 +729,8 @@ fn assimilate<T: VmNum>(
 /// dose `k`'s modeled `D`/`R` as such a number (`infusion_of`), empty for a caller on `f64`.
 ///
 /// An infusion's window end moves with `F` (rate-defined) or its modeled `D`/`R`: it is a break time
-/// of the filter's type, so the mean solve's span, the covariance quadrature's sub-steps and their
-/// midpoints all carry its derivatives (the discrete filter is differentiated as computed, with the
-/// timeline's order guarded).
+/// of the filter's type, so the intervals' lengths carry its derivatives (the discrete filter is
+/// differentiated as computed, with the timeline's order guarded).
 ///
 /// Dose events are handled as in `ode_predictions`: boluses add to state; infusions inject a rate
 /// term into the wrapped RHS. Covariance is reset to zero at the initial time and propagated forward;
@@ -609,11 +743,38 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
     obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, y_of: &dyn Fn(usize, T) -> Option<T>,
     opts: OdeSolverOptions,
 ) -> Vec<EkfObsPoint<T>> {
+    solve_ekf_correlated_g(
+        rhs,
+        n_states,
+        obs_cmt_idx,
+        diffusion_var,
+        params,
+        dose_f_bio,
+        modeled,
+        initial_state,
+        doses,
+        obs_times,
+        r_of,
+        None,
+        y_of,
+        opts,
+    )
+}
+
+/// [`solve_ekf_g`] where `correlated` gives the covariance of two records' residuals.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_ekf_correlated_g<T: VmNum, R: EkfRhs>(
+    rhs: &R, n_states: usize, obs_cmt_idx: usize, diffusion_var: &[T], params: &[T],
+    dose_f_bio: &[T], modeled: &[Option<T>], initial_state: &[T], doses: &[DoseEvent],
+    obs_times: &[f64], r_of: &dyn Fn(usize, T) -> T, correlated: Option<ResidualCovariance<'_, T>>,
+    y_of: &dyn Fn(usize, T) -> Option<T>, opts: OdeSolverOptions,
+) -> Vec<EkfObsPoint<T>> {
     use std::collections::HashMap;
     let tf = T::from_f64;
 
     let n = n_states;
     let n_obs = obs_times.len();
+    let system = System::new(rhs, params, diffusion_var, &opts);
 
     // Seed the EKF mean from the model's initial compartment amounts
     // (`init(state) = expr`); zeros for models without an init block. The
@@ -622,6 +783,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
         if initial_state.len() == n { initial_state.to_vec() } else { vec![T::from_f64(0.0); n] };
     let mut p_mat = zeros::<T>(n);
     let mut results = vec![EkfObsPoint::<T>::of(0.0); n_obs];
+    let mut past: Vec<Innovation<T>> = Vec::new();
 
     // The `[odes]` RHS reads TAFD and TAD from two clocks the walk anchors: the first dose
     // time for the whole subject, and the last effective dose time re-anchored per segment
@@ -645,7 +807,7 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
     //
     // The first break is the subject's own integration start, **not** a literal `0.0`:
     // for a subject whose records begin at `t > 0` a leading `[0, t_first]` segment is
-    // pure fiction, and it is not free — `propagate_covariance` runs it, so `p_mat`
+    // pure fiction, and it is not free — the filter runs it, so `p_mat`
     // reaches the first observation carrying `q · t_first` of process noise the ODE path
     // never accumulates (measured 13× on #1263), and an `init(state)` mean decays across
     // it before the twin has started. `doses`/`obs_times` are what this engine is given,
@@ -809,18 +971,14 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                         // record's own dose then lands on it below (bolus) or through
                         // `active_infusions` (infusion), exactly as on the ODE path.
                         if dose.ss && dose.ii > 0.0 {
-                            let (u_ss, p_ss) = equilibrate_ss_ekf(
-                                rhs,
-                                n,
-                                dose,
-                                dose_f_bio[di],
-                                inf[di],
-                                params,
-                                diffusion_var,
-                                &opts,
-                            );
+                            let (u_ss, p_ss) =
+                                equilibrate_ss_ekf(&system, dose, dose_f_bio[di], inf[di]);
                             u.copy_from_slice(&u_ss);
                             p_mat = p_ss;
+                            // A state replaced by its steady state knows no earlier record.
+                            for w in &mut past {
+                                w.state.fill(tf(0.0));
+                            }
                         }
                         if !is_real_infusion(dose) {
                             let cmt_idx = dose.cmt_idx();
@@ -840,8 +998,17 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                     continue;
                 }
                 assimilated[obs_idx] = true;
-                results[obs_idx] =
-                    assimilate(&mut u, &mut p_mat, obs_cmt_idx, obs_idx, r_of, y_of, n);
+                results[obs_idx] = assimilate(
+                    &mut u,
+                    &mut p_mat,
+                    obs_cmt_idx,
+                    obs_idx,
+                    r_of,
+                    y_of,
+                    correlated,
+                    &mut past,
+                    n,
+                );
             }
         }
 
@@ -907,56 +1074,73 @@ pub fn solve_ekf_g<T: VmNum, R: EkfRhs>(
                 }
         };
 
-        // Integrate the mean, propagate the covariance along it and assimilate the records it
-        // reaches. An assimilation moves the mean, so the solve restarts from the corrected
-        // state at that record for the rest of the segment (#1285).
+        // Move mean and covariance together and assimilate the records they reach. An assimilation
+        // moves the mean, so the solve restarts from the corrected state at that record for the rest of the segment (#1285).
         let mut seg_start = t_start_g;
         let mut seg_u = u.clone();
         let mut seg_saveat: &[f64] = &saveat;
-        let mut t_prev = t_start_g;
-        let mut u_prev = u.clone();
+        // Whether record `j` is still to be assimilated here.
+        let due = |j: usize, assimilated: &[bool]| !assimilated[j] && !deferred(obs_times[j]);
         loop {
-            let sol = integrate_mean(
-                rhs,
+            // Nothing past the first point with a record to assimilate is read: the solve
+            // restarts there. So it ends there, short of the segment's end.
+            let reach = seg_saveat
+                .iter()
+                .position(|t| {
+                    let at = obs_map.get(&t.to_bits()).into_iter().flatten();
+                    at.into_iter().any(|&j| due(j, &assimilated))
+                })
+                .map_or(seg_saveat.len(), |i| i + 1);
+            // Beside the pair the transition matrix, by columns, while there are earlier
+            // innovations whose covariance with the state it moves.
+            let mut z = pair_of(&seg_u, &p_mat);
+            if !past.is_empty() {
+                z.extend((0..n * n).map(|k| tf(f64::from(k % (n + 1) == 0))));
+            }
+            let from: Vec<Vec<T>> = past.iter().map(|w| w.state.clone()).collect();
+            let sol = integrate_pair(
+                &system,
                 &active,
-                &seg_u,
+                &z,
                 (seg_start, t_end_g),
-                params,
                 anchors,
-                seg_saveat,
-                &opts,
+                &seg_saveat[..reach],
+                reach < seg_saveat.len(),
             );
             let mut restart = None;
             for (i, pt) in sol.iter().enumerate() {
                 let t_pt = point_time(pt.t, t_end_g);
-                p_mat = propagate_covariance_between(
-                    rhs,
-                    &active,
-                    p_mat,
-                    t_prev,
-                    &u_prev,
-                    t_pt,
-                    &pt.u,
-                    params,
-                    anchors,
-                    diffusion_var,
-                    n,
-                );
-                let mut u_pt = pt.u.clone();
+                let mut u_pt = pt.u[..n].to_vec();
+                p_mat = variance_of(&pt.u, n);
+                let moved = pt.u[at(n, n, 0)..].chunks_exact(n);
+                for (w, from) in past.iter_mut().zip(&from) {
+                    w.state = vec![tf(0.0); n];
+                    for (column, &x) in moved.clone().zip(from) {
+                        w.state.iter_mut().zip(column).for_each(|(s, &c)| *s = *s + c * x);
+                    }
+                }
                 // Every record at this point, in record order. Two co-timed records the reader
                 // split by one ULP (#614, #1810) are two points of `saveat`, assimilated in turn.
                 let mut moved = false;
                 for &j in obs_map.get(&pt.t.to_bits()).into_iter().flatten() {
-                    if assimilated[j] || deferred(obs_times[j]) {
+                    if !due(j, &assimilated) {
                         continue;
                     }
                     assimilated[j] = true;
-                    results[j] = assimilate(&mut u_pt, &mut p_mat, obs_cmt_idx, j, r_of, y_of, n);
+                    results[j] = assimilate(
+                        &mut u_pt,
+                        &mut p_mat,
+                        obs_cmt_idx,
+                        j,
+                        r_of,
+                        y_of,
+                        correlated,
+                        &mut past,
+                        n,
+                    );
                     moved = true;
                 }
-                t_prev = t_pt;
-                u_prev.clone_from(&u_pt);
-                if i + 1 == sol.len() {
+                if i + 1 == seg_saveat.len() {
                     u.copy_from_slice(&u_pt);
                 } else if moved {
                     restart = Some((t_pt, u_pt, i + 1));
@@ -991,7 +1175,9 @@ pub mod tests {
     struct FdRhs<'a>(&'a (dyn Fn(&[f64], &[f64], f64, &mut [f64]) + Send + Sync));
 
     impl EkfRhs for FdRhs<'_> {
-        fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]) {
+        fn eval<U: VmNum>(
+            &self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U], _: &mut [Vec<U>; 2],
+        ) {
             let mut ext = vec![f64::NAN; crate::types::EXT_PARAMS_LEN];
             for (e, x) in ext.iter_mut().zip(p).take(crate::types::MAX_PK_PARAMS) {
                 *e = x.plain();
@@ -1105,7 +1291,7 @@ pub mod tests {
     /// **The mean update against the scalar filter, exactly (#1285).**
     ///
     /// A zero-drift state (`d/dt(x) = 0`, `init(x) = 5`, diffusion `q`) observed with constant
-    /// `R`: the Jacobian is zero, so the Crank–Nicolson Riccati step is exact (`P ← P + q·Δ`) and
+    /// `R`: the Jacobian is zero, so `P ← P + q·Δ` and
     /// the mean is constant between records — every quantity of the filter is a hand recursion,
     /// computed here outside the engine: `ŷ = x`, `S = P + R`, `x ← x + P/S·(y − x)`,
     /// `P ← P·R/S`. This is the localisation form of Chen, Bauer & Li (2026): a parameter
@@ -1708,9 +1894,7 @@ pub mod tests {
 
         for (i, &t) in obs_times.iter().enumerate() {
             let p_analytic = (sigma2_w / (2.0 * ke)) * (1.0 - (-2.0 * ke * t).exp());
-            // Measured (Crank-Nicolson Riccati step, Linux): realised error 4.95e-5 / 4.24e-5 /
-            // 3.40e-5 / 2.69e-5 at t = 1/4/8/12 (the old forward-Euler step sat at 2.46% ..
-            // 1.32%, a discretisation floor). Bounded at 1e-3, 20x headroom.
+            // At the solver's default tolerance.
             assert_relative_eq!(ekf_pts[i].p_obs, p_analytic, max_relative = 1e-3);
         }
     }
@@ -1954,9 +2138,10 @@ pub mod tests {
     /// exemption from `near_start` reddens the last-segment cells only.
     #[test]
     fn ekf_dose_with_its_own_break_in_a_record_band_fires_at_its_own_break() {
-        // Measured worst EKF-vs-dense relative gap 3.1e-14 (macOS), against 0.39–1.0 for each
-        // defect below: ~30× headroom.
-        const EKF_VS_DENSE: f64 = 1e-12;
+        // The covariance takes part in the filter's step control, so its steps are not the dense
+        // walk's and the two agree to the solver's tolerance (1e-10): 1.8e-12 to 3.2e-12 measured,
+        // against 0.39–1.0 for each defect below.
+        const EKF_VS_DENSE: f64 = 1e-10;
         use crate::ode::predictions::{ode_predictions, OdeSpec};
         use crate::types::Subject;
 
@@ -2299,7 +2484,7 @@ pub mod tests {
     ///
     /// `break_times` was seeded with a literal `0.0` where the ODE path uses
     /// `subject_integration_start`. For a first event at `t = 24` that left a `[0, 24]`
-    /// segment which `propagate_covariance` actually integrated, so `p_mat` arrived at the
+    /// segment which the filter actually integrated, so `p_mat` arrived at the
     /// first observation carrying `q · 24` of process noise the ODE twin never accumulates
     /// — measured `p_obs = 6.5` against a true `0.5`, i.e. **13×** (#1263 review).
     ///
@@ -2350,11 +2535,8 @@ pub mod tests {
             (q * 26.0 - q * 2.0).abs() > 1.0,
             "the shifted and unshifted expectations must differ for this to be a test"
         );
-        assert_eq!(
-            seen[0].to_bits(),
-            seen[1].to_bits(),
-            "the same subject shifted in time must give bit-identical covariance"
-        );
+        // The solver adds its steps to another start, so the two agree to rounding.
+        assert_relative_eq!(seen[0], seen[1], max_relative = 1e-13);
     }
 
     /// Michaelis–Menten elimination, the nonlinear right-hand side #1260 was measured on:
@@ -2434,6 +2616,27 @@ pub mod tests {
             "SS=1 record vs the 41-dose train: worst relative error ipred {e_mean:.3e}, \
              p_obs {e_cov:.3e}"
         );
+        // The settled train, mean and variance together, by classical Runge-Kutta outside ferx.
+        let (want_mean, want_var) = (80.473_638_738, 17.620_121_022);
+        let tight = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..Default::default() };
+        for (opts, tol) in [(OdeSolverOptions::default(), 1e-3), (tight, 1e-8)] {
+            let r = &solve_ekf(
+                &mm_rhs,
+                1,
+                0,
+                &[5.0],
+                &pk,
+                &Default::default(),
+                &[],
+                &ss,
+                &obs_times,
+                &vec![0.01; obs_times.len()],
+                opts,
+            )[0];
+            let (m, v) = (r.ipred / want_mean - 1.0, r.p_obs / want_var - 1.0);
+            println!("against the outside reference: mean {m:.1e}, variance {v:.1e}");
+            assert!(m.abs() < tol && v.abs() < tol, "mean {m:e}, variance {v:e}");
+        }
         let (d_mean, d_cov) = worst_rel(&was, &want);
         assert!(
             d_mean > 5e-2 && d_cov > 1e-2,
@@ -2442,13 +2645,49 @@ pub mod tests {
         );
     }
 
+    /// Near saturation, where a cycle hardly contracts and the train of 50 pulses ends far short:
+    /// the trough `u` and its variance in closed form. With `f(u) = V·u/(K + u)`, one interval gives
+    /// `K·ln(1 + D/u) + D = V·II`, and the variance `f(u)²·(q·∫ᵤᵘ⁺ᴰ f⁻³ + P·f(u + D)⁻²)`.
+    #[test]
+    fn ekf_ss_near_saturation_is_the_closed_form() {
+        let (dose, k, q, ii) = (100.0, 50.0, 5.0, 12.0);
+        let opts = OdeSolverOptions { abstol: 1e-11, reltol: 1e-10, ..Default::default() };
+        for v in [9.0, 10.0, 20.0, 40.0] {
+            let rhs = move |y: &[f64], _: &[f64], _: f64, dy: &mut [f64]| {
+                dy[0] = -v * y[0] / (k + y[0]);
+            };
+            let u = dose / f64::exp_m1((v * ii - dose) / k);
+            let f = |u: f64| v * u / (k + u);
+            let area = |u: f64| {
+                (u + 3.0 * k * u.ln() - 3.0 * k * k / u - k.powi(3) / (2.0 * u * u)) / v.powi(3)
+            };
+            let kept = (f(u) / f(u + dose)).powi(2);
+            let p = q * f(u).powi(2) * (area(u + dose) - area(u)) / (1.0 - kept);
+            let record = [DoseEvent::new(0.0, dose, 1, 0.0, true, ii)];
+            let r = solve_ekf(
+                &rhs,
+                1,
+                0,
+                &[q],
+                &make_pk(1.0, 1.0),
+                &Default::default(),
+                &[],
+                &record,
+                &[ii],
+                &[0.01],
+                opts,
+            )[0];
+            let (mean, variance) = (r.ipred / u - 1.0, r.p_obs / p - 1.0);
+            println!("V {v}: mean {mean:.1e}, variance {variance:.1e}");
+            assert!(mean.abs() < 1e-6 && variance.abs() < 1e-6, "V {v}: {mean:e}, {variance:e}");
+        }
+    }
+
     /// **The seeded covariance is the stationary Riccati value, in closed form.**
     ///
     /// For `dA/dt = −k·A` the Riccati equation is scalar, `dP/dt = −2k·P + q`, whose
-    /// stationary value `q / 2k` is also the exact fixed point of the Crank–Nicolson map the
-    /// walk uses (`P ← P + (−2k·P⁺/₂ + q)·Δt`, `P⁺/₂` the average of `P` and the new `P`), for
-    /// every `Δt`. A bolus leaves `P` untouched, so
-    /// the periodic trough of `P` *is* `q / 2k` with no quadrature error — and once seeded
+    /// stationary value is `q / 2k`. A bolus leaves `P` untouched, so
+    /// the periodic trough of `P` *is* `q / 2k` — and once seeded
     /// there it stays there until the first Kalman update, so `p_obs` at the **first**
     /// observation after the record reads `q / 2k` to the run-in's stop tolerance. (Later
     /// observations read the regrowth after the update at `R = 0.01` collapses `P`, and are
@@ -2503,11 +2742,49 @@ pub mod tests {
         }
     }
 
+    /// A steady state that 50 cycles of the pulse train do not reach: `k = 0.002 /h` keeps 97.6 %
+    /// of the mean and 95 % of `P` over a cycle. Two compartments, so that `P` has a
+    /// covariance: the noise enters the first, which feeds the second.
+    #[test]
+    fn ekf_ss_is_reached_however_slow_the_elimination() {
+        let k = 0.002;
+        fn chain(y: &[f64], p: &[f64], _t: f64, dy: &mut [f64]) {
+            let k = p[0] / p[1];
+            dy[0] = -k * y[0];
+            dy[1] = k * y[0] - 3.0 * k * y[1];
+        }
+        let opts = OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..Default::default() };
+        let q = 0.25;
+        let r = &solve_ekf(
+            &chain,
+            2,
+            1,
+            &[q, 0.0],
+            &make_pk(k * 50.0, 50.0),
+            &Default::default(),
+            &[],
+            &[DoseEvent::new(480.0, 100.0, 1, 0.0, true, 12.0)],
+            &[482.0],
+            &[0.01],
+            opts,
+        )[0];
+        // `u₁` is the periodic `A e^{−kt}`, `u₂ = A/2 e^{−kt} − B e^{−3kt}` with no jump at the
+        // dose; `P₁₁ = q/2k`, `4k P₁₂ = k P₁₁`, `6k P₂₂ = 2k P₁₂`.
+        let left = |r: f64| (-r * k * 12.0).exp();
+        let a = 100.0 / (1.0 - left(1.0));
+        let b = 0.5 * a * (1.0 - left(1.0)) / (1.0 - left(3.0));
+        let mean = 0.5 * a * (-k * 2.0).exp() - b * (-3.0 * k * 2.0).exp();
+        let var = q / (2.0 * k) / 12.0;
+        println!("mean {:.1e}, variance {:.1e}", r.ipred / mean - 1.0, r.p_obs / var - 1.0);
+        assert_relative_eq!(r.ipred, mean, max_relative = 1e-7);
+        assert_relative_eq!(r.p_obs, var, max_relative = 1e-7);
+    }
+
     /// **An `SS=1` infusion record is the explicit infusion train**, on a right-hand side
     /// that reads `TAD` — the shape TeunP measured at 24.1 % on #1263 (`45.60` vs `36.74`),
-    /// where the walk's `TAD` anchor folded into `[0, II)` as though a pulse train existed
-    /// that this engine had never built. Now it builds one: the run-in's active and quiet
-    /// windows carry the cycle's own pulse as their `TAD` anchor, and the record's residual
+    /// where the walk's `TAD` anchor was folded into `[0, II)` as though a pulse train existed
+    /// that this engine had never built. Now it builds one before the record: the run-in's active
+    /// and quiet windows carry the cycle's own pulse as their `TAD` anchor, and the record's residual
     /// infusion is admitted by `active_infusions` as on the ODE path. `F = 0.5` on top, so
     /// the `F`-reshaped window (`bioavailable_infusion`) is exercised on both arms.
     #[test]
@@ -2636,39 +2913,48 @@ pub mod tests {
     /// The run-in used to return a zero pair for it (the single-dose answer, as the ODE run-in
     /// did); it now replays the always-running earlier pulse as a held rate, and the walk
     /// carries it past the record (`dosing::ss_residual_infusions_g`).
+    ///
+    /// Also on a right-hand side that reads `TAD`, observed past `II`: the record's own infusion
+    /// ends 20 h after it, so a segment starts there, where an anchor folded into `[0, II)` (#3786)
+    /// would put `TAD` at 8.
     #[test]
     fn ekf_overlapping_ss_infusion_is_the_explicit_train() {
         let pk = make_pk(1.0, 20.0);
         // AMT 100 at RATE 5: a 20 h window across II = 12.
-        let (ss, train, single, obs_times) = ss_fixture(100.0, 5.0);
-        let run = |doses: &[DoseEvent]| {
-            solve_ekf(
-                &one_cpt_rhs,
-                1,
-                0,
-                &[1.0],
-                &pk,
-                &Default::default(),
-                &[],
-                doses,
-                &obs_times,
-                &vec![0.01; obs_times.len()],
-                OdeSolverOptions::default(),
-            )
-        };
-        let (got, want, was) = (run(&ss), run(&train), run(&single));
-        let (e_mean, e_cov) = worst_rel(&got, &want);
-        assert!(
-            e_mean < 1e-9 && e_cov < 1e-9,
-            "overlapping SS=1 infusion vs the explicit train: worst relative error ipred \
-             {e_mean:.3e}, p_obs {e_cov:.3e}"
-        );
-        let (d_mean, d_cov) = worst_rel(&was, &want);
-        assert!(
-            d_mean > 1e-1 && d_cov > 1e-1,
-            "the single-infusion arm must be far from the train: ipred {d_mean:.3e}, \
-             p_obs {d_cov:.3e}"
-        );
+        let (ss, train, single, mut obs_times) = ss_fixture(100.0, 5.0);
+        obs_times.extend([492.0, 498.0, 510.0]);
+        for coef in [0.0, 0.05] {
+            let rhs = time_reading_rhs(crate::types::MAX_PK_PARAMS + 1, coef);
+            let run = |doses: &[DoseEvent]| {
+                solve_ekf(
+                    &rhs,
+                    1,
+                    0,
+                    &[1.0],
+                    &pk,
+                    &Default::default(),
+                    &[],
+                    doses,
+                    &obs_times,
+                    &vec![0.01; obs_times.len()],
+                    OdeSolverOptions::default(),
+                )
+            };
+            let (got, want, was) = (run(&ss), run(&train), run(&single));
+            let (e_mean, e_cov) = worst_rel(&got, &want);
+            // Measured on macOS arm64: 4.2e-11 / 3.0e-12, and 1.1e-12 / 3.4e-12 with `TAD`.
+            assert!(
+                e_mean < 1e-9 && e_cov < 1e-9,
+                "overlapping SS=1 infusion vs the explicit train, TAD coefficient {coef}: worst \
+                 relative error ipred {e_mean:.3e}, p_obs {e_cov:.3e}"
+            );
+            let (d_mean, d_cov) = worst_rel(&was, &want);
+            assert!(
+                d_mean > 1e-1 && d_cov > 1e-1,
+                "the single-infusion arm must be far from the train: ipred {d_mean:.3e}, \
+                 p_obs {d_cov:.3e}"
+            );
+        }
     }
 
     /// **A run-in that spends its cycle budget without converging warns** through the same
@@ -2832,7 +3118,8 @@ pub mod tests {
             );
             assert!(s.ipred.is_finite() && u.ipred.is_finite() && u.p_obs.is_finite());
             assert_relative_eq!(s.ipred, u.ipred, max_relative = 1e-12);
-            assert_relative_eq!(s.p_obs, u.p_obs, max_relative = 1e-12);
+            // To the solver's tolerance: the split pair adds a solve over one ULP. Measured 1e-11.
+            assert_relative_eq!(s.p_obs, u.p_obs, max_relative = 1e-10);
             worst = worst // nan-ok: both runs' rows asserted finite above
                 .max((s.ipred - u.ipred).abs() / u.ipred)
                 .max((s.p_obs - u.p_obs).abs() / u.p_obs);
@@ -3164,15 +3451,12 @@ pub mod tests {
                 assert!(got.is_finite(), "c={c}: non-finite p_obs at t={t}: {got}");
                 let rel = ((got - want) / want).abs();
                 worst = worst.max(rel);
-                // Measured realised errors (Crank-Nicolson Riccati step, Linux), all eight points:
-                //   c=0.00  4.953e-5 / 4.236e-5 / 3.400e-5 / 2.694e-5  at t = 1/4/8/12
-                //   c=0.05  1.561e-4 / 1.540e-4 / 1.468e-4 / 1.349e-4
-                // Worst 1.56e-4 (the forward-Euler step this replaced sat at 2.5e-2, its own
-                // discretisation floor). Bounded at 1e-3 - 6.4x headroom - and the defect this
-                // fixture exists to catch (an engine that ignores the model-time term, so
-                // `c=0.05` returns the `c=0` curve) is 23% wrong at t=12, 230x the bound.
+                println!("c={c} t={t}: {rel:.1e}");
+                // Measured at most 9e-7. The defect this fixture exists to catch (an engine that
+                // ignores the model-time term, so `c=0.05` returns the `c=0` curve) is 23% wrong
+                // at t=12.
                 assert!(
-                    rel < 1e-3,
+                    rel < 1e-5,
                     "c={c} t={t}: EKF p_obs {got:.10e} vs quadrature {want:.10e} \
                      (rel {rel:.3e})"
                 );
@@ -3323,12 +3607,22 @@ pub mod tests {
         let n = 2;
         let mut worst: f64 = 0.0;
         for u in [[3.0, 1.5], [0.2, 4.0], [10.0, 0.05]] {
-            let exact = jacobian::<f64, _>(&rhs, &[], &u, &fx.pk, 1.0, (f64::NAN, f64::NAN), n);
+            let params: Vec<_> = fx.pk.iter().map(|&x| lift(x)).collect();
+            let anchors = (f64::NAN, f64::NAN);
+            let drift = Drift::new(&rhs, &[], anchors, &params);
+            let exact = drift.linearised(&u, 1.0, &mut [0.0; 2]);
             for j in 0..n {
                 let h = 1e-5 * (1.0 + u[j].abs());
                 let eval = |x: &[f64; 2]| {
                     let mut du = [0.0; 2];
-                    rhs.eval::<f64>(x, &fx.pk, 1.0, (f64::NAN, f64::NAN), &mut du);
+                    rhs.eval::<f64>(
+                        x,
+                        &fx.pk,
+                        1.0,
+                        (f64::NAN, f64::NAN),
+                        &mut du,
+                        &mut Default::default(),
+                    );
                     du
                 };
                 let (mut up, mut um) = (u, u);
@@ -3393,105 +3687,53 @@ pub mod tests {
         let mut worst: f64 = 0.0;
         for (a, b) in exact.iter().zip(&fd) {
             assert!(a.p_obs.is_finite() && b.p_obs.is_finite() && a.p_obs > 0.0);
-            assert_eq!(a.ipred, b.ipred, "the mean does not read the Jacobian");
+            // The Jacobian reaches the mean through the step control alone.
+            assert_relative_eq!(a.ipred, b.ipred, max_relative = 1e-9);
             worst = worst.max((a.p_obs - b.p_obs).abs() / b.p_obs); // nan-ok: finite asserted above
         }
         eprintln!("exact-vs-FD-Jacobian p_obs worst relative difference: {worst:e}");
         assert!(worst < 1e-9, "worst {worst:e}");
     }
 
-    /// [`ProgramRhs`] with its program hidden: the same values, so the mean integration's
-    /// Rosenbrock step has nothing to take an exact Jacobian from and differences it.
-    struct HiddenProgram<'a>(ProgramRhs<'a>);
-
-    impl EkfRhs for HiddenProgram<'_> {
-        fn eval<U: VmNum>(&self, u: &[U], p: &[U], t: U, anchors: Anchors<U>, du: &mut [U]) {
-            self.0.eval(u, p, t, anchors, du);
-        }
-    }
-
-    /// The EKF's `f64` mean integration takes the program's exact Jacobian on a Rosenbrock
-    /// method, not a difference of its closure (`integrate_mean`).
-    ///
-    /// Three runs of one filter on `rodas4`: the program's exact `J` (production), the same
-    /// right-hand side with its program hidden (so differenced), and the exact run with the
-    /// registration switched off (`EXACT_JAC_OFF`, which must reproduce the differenced run bit
-    /// for bit). The exact and differenced means must differ (the registration is read) and
-    /// agree to the difference's truncation. Measured: the two means differ by 3.6e-9
-    /// relative (printed); bound `(1e-13, 1e-5)`. Kills `program()` returning `None` (exact ==
-    /// differenced), a registration keyed to the wrong address (same), and a jet that reads
-    /// the wrong anchors or state (the means then differ by far more than 1e-5).
+    /// An implicit method takes the pair's exact Jacobian, not a difference of its right-hand
+    /// side: the run with the registration switched off (`EXACT_JAC_OFF`) differs from it, by no
+    /// more than the difference's truncation. Kills an unregistered Jacobian (no difference) and
+    /// a wrong one (a larger).
     #[test]
-    fn mean_integration_takes_the_exact_jacobian_on_a_rosenbrock_method() {
+    fn an_implicit_method_takes_the_pairs_exact_jacobian() {
         let fx = fixture();
         let ode = fx.model.ode_spec.as_ref().unwrap();
-        let prog = ode.rhs_program.as_ref().unwrap();
-        let q = [0.0, 0.05];
-        let dose_f = vec![1.0; fx.doses.len()];
-        let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
         let mut opts = ode.effective_solver_opts();
         opts.method = crate::ode::solver::OdeMethod::Rodas4;
-        let exact = {
+        let run = || {
             solve_ekf_g::<f64, _>(
-                &ProgramRhs(prog),
+                &ProgramRhs(ode.rhs_program.as_ref().unwrap()),
                 2,
                 1,
-                &q,
+                &[0.0, 0.05],
                 &fx.pk,
-                &dose_f,
+                &vec![1.0; fx.doses.len()],
                 &[],
                 &[],
                 &fx.doses,
                 &fx.obs,
-                &r,
+                &|_, f| 0.01 * f * f + 1e-3,
                 &|_, f| Some(f),
                 opts.clone(),
             )
         };
-        let hidden = || {
-            solve_ekf_g::<f64, _>(
-                &HiddenProgram(ProgramRhs(prog)),
-                2,
-                1,
-                &q,
-                &fx.pk,
-                &dose_f,
-                &[],
-                &[],
-                &fx.doses,
-                &fx.obs,
-                &r,
-                &|_, f| Some(f),
-                opts.clone(),
-            )
-        };
-        let differenced = hidden();
+        let exact = run();
         crate::ode::rosenbrock::EXACT_JAC_OFF.with(|c| c.set(true));
-        let off = {
-            solve_ekf_g::<f64, _>(
-                &ProgramRhs(prog),
-                2,
-                1,
-                &q,
-                &fx.pk,
-                &dose_f,
-                &[],
-                &[],
-                &fx.doses,
-                &fx.obs,
-                &r,
-                &|_, f| Some(f),
-                opts.clone(),
-            )
-        };
+        let off = run();
         crate::ode::rosenbrock::EXACT_JAC_OFF.with(|c| c.set(false));
         let mut worst: f64 = 0.0;
-        for ((e, d), o) in exact.iter().zip(&differenced).zip(&off) {
-            assert!(e.ipred.is_finite() && d.ipred.is_finite());
-            assert_eq!(d.ipred.to_bits(), o.ipred.to_bits(), "switch-off == differenced");
-            worst = worst.max((e.ipred - d.ipred).abs() / d.ipred.abs()); // nan-ok: finite asserted above
+        for (e, o) in exact.iter().zip(&off) {
+            for (e, o) in [(e.ipred, o.ipred), (e.p_obs, o.p_obs)] {
+                assert!(e.is_finite() && o.is_finite());
+                worst = worst.max((e - o).abs() / o.abs()); // nan-ok: finite asserted above
+            }
         }
-        eprintln!("exact-vs-differenced Jacobian, mean relative difference: {worst:e}");
+        eprintln!("exact-vs-differenced Jacobian, relative difference: {worst:e}");
         assert!(worst > 1e-13, "the exact Jacobian was not read: {worst:e}");
         assert!(worst < 1e-5, "worst {worst:e}");
     }
@@ -3624,11 +3866,9 @@ pub mod tests {
     /// 6 (the second on residual drug, records both sides of each window end) and for an `SS=1`
     /// record (`II = 6`, the window the steady-state cycle's active/quiet split) under a
     /// `TAD`-reading right-hand side, whose quiet window's anchor is the window's negative.
-    /// Each record's window-adjacent Riccati sub-interval stays below `RICCATI_DT_MAX`, so the
-    /// `f64` filter has no sub-step-count jump inside the difference.
     ///
-    /// Kills the window's derivative dropped from the mean solve's span, from the Riccati
-    /// sub-steps' lengths and midpoints, or from the steady-state cycle's split and `TAD` anchor.
+    /// Kills the window's derivative dropped from a solve's span or from the steady-state cycle's
+    /// split and `TAD` anchor.
     #[test]
     fn recorded_filter_follows_a_moving_infusion_window() {
         use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
@@ -3753,5 +3993,230 @@ pub mod tests {
         eprintln!("recorded EKF moving window vs central FD, worst scaled error: {worst:e}");
         // Measured: 7.5e-8 (two doses, SS), 6.0e-7 (SS + TAD) — the difference's own error.
         assert!(worst < 1e-5, "worst {worst:e}");
+    }
+
+    /// A solve told to end at its last `saveat` time ([`integrate_pair`] with `ends_early`)
+    /// returns the full solve's points bit for bit, takes fewer steps and is not counted as
+    /// unfinished. A stiff attempt under `auto` runs to the end all the same, because the
+    /// escalation guard judges the whole of it.
+    ///
+    /// Mutations: ending a stiff `auto` attempt early fails the step-count equality of the
+    /// stiff arm; counting an early end as unfinished fails `unfinished_segments == 0`.
+    #[test]
+    fn a_solve_ending_at_its_last_save_is_the_prefix_of_the_full_solve() {
+        use crate::ode::solver::{with_solver_stats, OdeMethod};
+        let slow = |u: &[f64], _: &[f64], t: f64, du: &mut [f64]| du[0] = -0.3 * u[0] + t.sin();
+        let stiff =
+            |u: &[f64], _: &[f64], t: f64, du: &mut [f64]| du[0] = -2000.0 * (u[0] - t.sin());
+        let saveat = [0.5, 1.3];
+        let span = (0.0, 24.0);
+        let solve = |rhs: &crate::ode::solver::RhsG<'_, f64>, method, early: bool| {
+            let opts = OdeSolverOptions { method, ..OdeSolverOptions::default() };
+            let mut auto = OdeAutoSwitchState::of_one_solve(early);
+            with_solver_stats(|| {
+                solve_ode_g_with_auto_state(rhs, &[1.0], span, &[], &saveat, &opts, &mut auto)
+            })
+        };
+        for (label, rhs, method, ends) in [
+            ("auto", &slow as &crate::ode::solver::RhsG<'_, f64>, OdeMethod::Auto, true),
+            ("rk45", &slow, OdeMethod::Rk45, true),
+            ("rodas5p", &stiff, OdeMethod::Rodas5P, true),
+            ("stiff auto", &stiff, OdeMethod::Auto, false),
+        ] {
+            let (full, full_stats) = solve(rhs, method, false);
+            let (early, early_stats) = solve(rhs, method, true);
+            assert_eq!(early.len(), saveat.len(), "{label}");
+            for (a, b) in full.iter().zip(&early) {
+                assert_eq!(a.t.to_bits(), b.t.to_bits(), "{label}");
+                assert_eq!(a.u[0].to_bits(), b.u[0].to_bits(), "{label}");
+            }
+            assert_eq!(early_stats.unfinished_segments, 0, "{label}");
+            if ends {
+                assert!(
+                    early_stats.attempted_steps < full_stats.attempted_steps,
+                    "{label}: {} of {} steps",
+                    early_stats.attempted_steps,
+                    full_stats.attempted_steps
+                );
+            } else {
+                assert!(full_stats.auto_stiff_segments > 0, "{label}: the arm is stiff");
+                assert_eq!(early_stats.attempted_steps, full_stats.attempted_steps, "{label}");
+            }
+        }
+    }
+
+    /// The mean is integrated once over each leg between records, not from every record to the
+    /// end of the dose segment: on the `f64` filter and on a recorded plan's replay, the steps
+    /// taken stay within a few per record of one solve over the whole span. Two doses, so that
+    /// a segment starts on records already assimilated; every third record has no observation.
+    ///
+    /// Measured: 62 steps with 60 records against 1014 when each leg runs to the segment's
+    /// end. Mutations: not asking [`integrate_pair`] to end early fails the `f64` count; a loop
+    /// call that does not keep the request (`LoopSpec::own_auto`) fails the replay's.
+    #[test]
+    fn the_filter_integrates_each_leg_once() {
+        use crate::ode::solver::with_solver_stats;
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        use crate::sens::num::vm::Layout;
+        let fx = fixture();
+        let ode = fx.model.ode_spec.as_ref().unwrap();
+        let rhs = ProgramRhs(ode.rhs_program.as_ref().unwrap());
+        let n = 60;
+        let obs: Vec<f64> = (1..=n).map(|i| 0.2 * i as f64).collect();
+        let opts = OdeSolverOptions::default();
+        let f = vec![1.0; fx.doses.len()];
+        let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
+        let y = |j: usize, f: f64| (j % 3 != 0).then_some(1.1 * f);
+        let (pts, stats) = with_solver_stats(|| {
+            solve_ekf_g::<f64, _>(
+                &rhs,
+                2,
+                1,
+                &[0.0, 0.05],
+                &fx.pk,
+                &f,
+                &[],
+                &[],
+                &fx.doses,
+                &obs,
+                &r,
+                &y,
+                opts,
+            )
+        });
+        assert!(pts.iter().all(|p| p.ipred.is_finite() && p.p_obs.is_finite()));
+        let bound = 3 * n;
+        assert!(stats.attempted_steps <= bound, "{} steps", stats.attempted_steps);
+
+        let _rec = kj::begin();
+        let leaf = kj::Tr::theta(0, fx.pk[fx.slots[2]]);
+        let mut params: Vec<kj::Tr> = fx.pk.iter().map(|&v| kj::Tr::from_f64(v)).collect();
+        params[fx.slots[2]] = leaf;
+        let rt = |_: usize, f: kj::Tr| kj::Tr::from_f64(0.01) * f * f + kj::Tr::from_f64(1e-3);
+        let yt = |j: usize, f: kj::Tr| (j % 3 != 0).then(|| kj::Tr::from_f64(1.1) * f);
+        let traced = solve_ekf_g::<kj::Tr, _>(
+            &rhs,
+            2,
+            1,
+            &[kj::Tr::from_f64(0.0), kj::Tr::from_f64(0.05)],
+            &params,
+            &vec![kj::Tr::from_f64(1.0); fx.doses.len()],
+            &[],
+            &[],
+            &fx.doses,
+            &obs,
+            &rt,
+            &yt,
+            opts,
+        );
+        let regs: Vec<u32> = traced.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
+        let rec = kj::end(Some(regs)).expect("the filter records");
+        let plan = rec.plan(Layout::F64, 0, 1).expect("plans");
+        let mut out = vec![0.0; 2 * obs.len() + 1];
+        let (fwd, replay) = with_solver_stats(|| {
+            plan.forward_layout(Layout::F64, &[], &[fx.pk[fx.slots[2]]], &mut out)
+        });
+        assert!(fwd.is_some(), "forward");
+        for (got, p) in out.chunks_exact(2).zip(&pts) {
+            assert_relative_eq!(got[0], p.ipred, max_relative = 1e-10);
+            assert_relative_eq!(got[1], p.p_obs, max_relative = 1e-10);
+        }
+        assert!(replay.attempted_steps > 0, "the replay's steps are counted");
+        assert!(replay.attempted_steps <= bound, "replay: {} steps", replay.attempted_steps);
+    }
+
+    /// Under `auto` each mean solve has a stiffness detector of its own, on the recorded plan's
+    /// replay as on the `f64` filter, so the plan's values are the filter's bit for bit. The
+    /// case sits where that decides the stepper: an absorption rate of 25 /h, below the entry
+    /// probe's threshold of 30, on which rk45 runs at its stability limit for a few steps of
+    /// every leg. No leg alone ratifies a stiff verdict; a detector carried from leg to leg
+    /// does, and switches the replay to a stiff stepper that the value path never takes (the
+    /// fit's gradient and its objective then follow different trajectories). Two layouts: four
+    /// dose segments of hourly records, where the legs end at a record; and a dose every three
+    /// hours with one record between, where half the legs run to the segment's end.
+    ///
+    /// Measured: the replay equals the filter (difference 0). Mutations: the plan's calls
+    /// sharing one detector differs by up to 2.9e-9 (relative) on the first layout; only the
+    /// calls that end early having their own differs by 4.5e-12 on the second.
+    #[test]
+    fn a_replayed_filter_does_not_carry_the_stiffness_detector_between_legs() {
+        use crate::parser::model_parser::rhs_regcode::kernel_jit as kj;
+        use crate::sens::num::vm::Layout;
+        let model = crate::parser::model_parser::parse_model_string(
+            &MM_SDE
+                .replace("theta TVKA(1.0, 0.1, 10.0)", "theta TVKA(25.0, 0.1, 100.0)")
+                .replace("VMAX * central / (KM + central)", "0.017 * central"),
+        )
+        .expect("parses");
+        let ode = model.ode_spec.as_ref().unwrap();
+        let rhs = ProgramRhs(ode.rhs_program.as_ref().unwrap());
+        let p = &model.default_params;
+        let pk = (model.pk_param_fn)(&p.theta, &[0.0], &Default::default(), 0.0).values.to_vec();
+        let v = model.pk_indices[model.indiv_param_names.iter().position(|n| n == "V").unwrap()];
+        let opts = OdeSolverOptions::default();
+        for (label, n_doses, ii, n_obs, at) in
+            [("legs to a record", 4, 12.0, 48, 0.5), ("legs to the segment end", 24, 3.0, 24, 0.25)]
+        {
+            let doses: Vec<DoseEvent> = (0..n_doses)
+                .map(|i| DoseEvent::new(f64::from(i) * ii, 100.0, 1, 0.0, false, 0.0))
+                .collect();
+            let gap = f64::from(n_doses) * ii / f64::from(n_obs);
+            let obs: Vec<f64> = (0..n_obs).map(|i| (f64::from(i) + at) * gap).collect();
+            let r = |_: usize, f: f64| 0.01 * f * f + 1e-3;
+            let want = solve_ekf_g::<f64, _>(
+                &rhs,
+                2,
+                1,
+                &[0.0, 0.05],
+                &pk,
+                &vec![1.0; doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &r,
+                &|_, f| Some(1.1 * f),
+                opts,
+            );
+
+            let _rec = kj::begin();
+            let leaf = kj::Tr::theta(0, pk[v]);
+            let mut params: Vec<kj::Tr> = pk.iter().map(|&x| kj::Tr::from_f64(x)).collect();
+            params[v] = leaf;
+            let rt = |_: usize, f: kj::Tr| kj::Tr::from_f64(0.01) * f * f + kj::Tr::from_f64(1e-3);
+            let traced = solve_ekf_g::<kj::Tr, _>(
+                &rhs,
+                2,
+                1,
+                &[kj::Tr::from_f64(0.0), kj::Tr::from_f64(0.05)],
+                &params,
+                &vec![kj::Tr::from_f64(1.0); doses.len()],
+                &[],
+                &[],
+                &doses,
+                &obs,
+                &rt,
+                &|_, f| Some(kj::Tr::from_f64(1.1) * f),
+                opts,
+            );
+            let regs: Vec<u32> =
+                traced.iter().flat_map(|p| [p.ipred.reg(), p.p_obs.reg()]).collect();
+            let rec = kj::end(Some(regs)).expect("the filter records");
+            let plan = rec.plan(Layout::F64, 0, 1).expect("plans");
+            let mut out = vec![0.0; 2 * obs.len() + 1];
+            let fwd = plan.forward_layout(Layout::F64, &[], &[pk[v]], &mut out);
+            assert!(fwd.is_some(), "{label}: forward");
+            assert_eq!(out[2 * obs.len()], 1.0, "{label}: guards hold at the recording point");
+            let mut worst: f64 = 0.0;
+            for (got, p) in out.chunks_exact(2).zip(&want) {
+                for (g, w) in [(got[0], p.ipred), (got[1], p.p_obs)] {
+                    assert!(g.is_finite() && w.is_finite(), "{label}");
+                    let d = (g - w).abs() / w.abs().max(1e-3);
+                    worst = worst.max(d); // nan-ok: operands asserted finite
+                }
+            }
+            eprintln!("{label}: replay against the f64 filter, worst relative {worst:e}");
+            assert!(worst == 0.0, "{label}: worst {worst:e}");
+        }
     }
 }

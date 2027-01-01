@@ -21,7 +21,7 @@ fn each_transform_matches_an_external_reference() {
         (JohnDraper, 0.4, -1.0, 0.2857142857142857),
     ];
     for (k, eta, s, want) in cases {
-        let got = shape_g(k, eta, s);
+        let got = shape_g(k, &[eta, s]);
         assert!(
             (got - want).abs() <= 4.0 * f64::EPSILON * want.abs(),
             "{}({eta}, {s}) = {got}, want {want}",
@@ -39,7 +39,7 @@ fn every_transform_is_zero_at_zero() {
             if k == ShapeKind::TDist && s == 0.0 {
                 continue; // ν = 0 is outside the domain
             }
-            assert_eq!(shape_g(k, 0.0, s), 0.0, "{}(0, {s})", k.name());
+            assert_eq!(shape_g(k, &[0.0, s]), 0.0, "{}(0, {s})", k.name());
         }
     }
 }
@@ -51,15 +51,15 @@ fn every_transform_is_zero_at_zero() {
 /// Dies under: the closed form `expm1(λη)/λ` (λ = 0 → NaN).
 #[test]
 fn box_cox_is_exact_through_lambda_zero() {
-    assert_eq!(shape_g(ShapeKind::BoxCox, 0.3, 0.0), 0.3);
-    assert_eq!(shape_g(ShapeKind::BoxCox, -1.7, 0.0), -1.7);
+    assert_eq!(shape_g(ShapeKind::BoxCox, &[0.3, 0.0]), 0.3);
+    assert_eq!(shape_g(ShapeKind::BoxCox, &[-1.7, 0.0]), -1.7);
     let mut worst = 0.0f64;
     for eta in [-2.0, -0.3, 0.05, 0.4, 1.5] {
         for x in [1e-9, 1e-6, 1e-3, 0.05, 0.2, 1.0, 1.999, 2.001, 3.0] {
             for sign in [-1.0, 1.0] {
                 let lambda: f64 = sign * x / eta;
                 let want = (lambda * eta).exp_m1() / lambda;
-                let got = shape_g(ShapeKind::BoxCox, eta, lambda);
+                let got = shape_g(ShapeKind::BoxCox, &[eta, lambda]);
                 assert!(
                     got.is_finite() && want.is_finite(),
                     "boxcox({eta}, {lambda}) = {got} vs {want}"
@@ -78,12 +78,12 @@ fn box_cox_is_exact_through_lambda_zero() {
 #[test]
 fn each_transform_reduces_to_its_identity() {
     for eta in [-1.4, -0.2, 0.0, 0.3, 2.1] {
-        assert_eq!(shape_g(ShapeKind::BoxCox, eta, 0.0), eta);
-        let jd1 = shape_g(ShapeKind::JohnDraper, eta, 1.0);
+        assert_eq!(shape_g(ShapeKind::BoxCox, &[eta, 0.0]), eta);
+        let jd1 = shape_g(ShapeKind::JohnDraper, &[eta, 1.0]);
         assert!((jd1 - eta).abs() < 1e-15, "johndraper({eta}, 1) = {jd1}");
-        let td = shape_g(ShapeKind::TDist, eta, 1e12);
+        let td = shape_g(ShapeKind::TDist, &[eta, 1e12]);
         assert!((td - eta).abs() < 1e-11, "tdist({eta}, 1e12) = {td}");
-        let jd0 = shape_g(ShapeKind::JohnDraper, eta, 0.0);
+        let jd0 = shape_g(ShapeKind::JohnDraper, &[eta, 0.0]);
         let want = eta.signum() * eta.abs().ln_1p();
         assert!((jd0 - want).abs() < 1e-15, "johndraper({eta}, 0) = {jd0}");
     }
@@ -111,8 +111,8 @@ fn shape_g_dual_matches_fd() {
         (JohnDraper, 0.3, 0.0),
     ];
     for (k, eta, s) in points {
-        let d = shape_g(k, Dual2::<2>::var(eta, 0), Dual2::<2>::var(s, 1));
-        let v = |a: f64, b: f64| shape_g(k, a, b);
+        let d = shape_g(k, &[Dual2::<2>::var(eta, 0), Dual2::<2>::var(s, 1)]);
+        let v = |a: f64, b: f64| shape_g(k, &[a, b]);
         assert_eq!(d.value, v(eta, s), "{} value", k.name());
         let h = 1e-6;
         let g = [
@@ -148,7 +148,7 @@ fn shape_g_dual_matches_fd() {
 #[test]
 fn john_draper_slope_at_zero_is_one() {
     for s in [0.0, 0.5, 1.0, 2.5] {
-        let d = shape_g(ShapeKind::JohnDraper, Dual2::<2>::var(0.0, 0), Dual2::<2>::var(s, 1));
+        let d = shape_g(ShapeKind::JohnDraper, &[Dual2::<2>::var(0.0, 0), Dual2::<2>::var(s, 1)]);
         assert!((d.grad[0] - 1.0).abs() < 1e-15, "λ = {s}: ∂h/∂η = {}", d.grad[0]);
     }
 }
@@ -163,11 +163,11 @@ fn shape_partials_match_fd() {
         (ShapeKind::JohnDraper, 1.2, 0.3),
     ] {
         let h = 1e-6;
-        let fe = (shape_g(k, eta + h, s) - shape_g(k, eta - h, s)) / (2.0 * h);
-        let fs = (shape_g(k, eta, s + h) - shape_g(k, eta, s - h)) / (2.0 * h);
-        assert!((shape_f64(k, ShapeOut::DEta, eta, s) - fe).abs() < 1e-8, "{} ∂η", k.name());
-        assert!((shape_f64(k, ShapeOut::DShape, eta, s) - fs).abs() < 1e-8, "{} ∂s", k.name());
-        assert_eq!(shape_f64(k, ShapeOut::Value, eta, s), shape_g(k, eta, s));
+        let fe = (shape_g(k, &[eta + h, s]) - shape_g(k, &[eta - h, s])) / (2.0 * h);
+        let fs = (shape_g(k, &[eta, s + h]) - shape_g(k, &[eta, s - h])) / (2.0 * h);
+        assert!((shape_f64(k, ShapeOut::DEta, &[eta, s]) - fe).abs() < 1e-8, "{} ∂η", k.name());
+        assert!((shape_f64(k, ShapeOut::DShape, &[eta, s]) - fs).abs() < 1e-8, "{} ∂s", k.name());
+        assert_eq!(shape_f64(k, ShapeOut::Value, &[eta, s]), shape_g(k, &[eta, s]));
     }
 }
 
@@ -646,13 +646,13 @@ fn eta_shape_composes_with_the_covariate_model() {
 /// Dies under: Box-Cox as `expm1(x)` with its value and jets split (`inf − inf`).
 #[test]
 fn box_cox_overflows_to_infinity_not_nan() {
-    let v = shape_g(ShapeKind::BoxCox, 800.0, 1.0);
+    let v = shape_g(ShapeKind::BoxCox, &[800.0, 1.0]);
     assert!(v.is_infinite() && v > 0.0, "boxcox(800, 1) = {v}");
-    let d = shape_g(ShapeKind::BoxCox, Dual2::<2>::var(800.0, 0), Dual2::<2>::var(1.0, 1));
+    let d = shape_g(ShapeKind::BoxCox, &[Dual2::<2>::var(800.0, 0), Dual2::<2>::var(1.0, 1)]);
     assert!(d.value.is_infinite() && d.value > 0.0, "dual value {}", d.value);
     // Just below the overflow it is still finite and exact.
     let x: f64 = 700.0;
-    assert_eq!(shape_g(ShapeKind::BoxCox, x, 1.0), x.exp_m1());
+    assert_eq!(shape_g(ShapeKind::BoxCox, &[x, 1.0]), x.exp_m1());
 }
 
 // ── #1716: `density` / `transform` on the omega line ────────────────────────
@@ -789,7 +789,7 @@ fn omega_line_distribution_refusals() {
     // reaches the refusal under test.
     let indiv = "  CL = TVCL * ETA_CL\n  V = TVV * exp(ETA_V)";
     let err = |omegas: &str, extra: &str| densed(omegas, indiv, extra).unwrap_err();
-    let cases: [(&str, &str, &str); 10] = [
+    let cases: [(&str, &str, &str); 11] = [
         (
             "  omega ETA_CL ~ 0.1\n  omega ETA_V ~ 0.1\n  kappa K ~ 0.04 transform boxcox(L)",
             "",
@@ -805,6 +805,11 @@ fn omega_line_distribution_refusals() {
         ("  omega ETA_CL ~ 0.1 density gamma(L)\n  omega ETA_V ~ 0.1", "", "no shape θ"),
         ("  omega ETA_CL ~ 0.1 density t(L)\n  omega ETA_V ~ 0.1", "", "bounded inside (0, inf)"),
         ("  omega ETA_CL ~ 0.1 density beta(NU)\n  omega ETA_V ~ 0.1", "", "inside [0, 1]"),
+        (
+            "  theta XI(-0.5, -1, 0.4)\n  omega ETA_CL ~ 0.1 density gev(XI)\n  omega ETA_V ~ 0.1",
+            "",
+            "bounded inside (-1, 0.5)",
+        ),
         ("  omega ETA_CL ~ 0.1 density t(NU) banana\n  omega ETA_V ~ 0.1", "", "must end"),
         (
             "  omega ETA_CL ~ 0.1 density gamma\n  omega ETA_V ~ 0.1",
@@ -1311,6 +1316,33 @@ fn a_shaped_eta_beside_a_kappa_is_no_kappa_mu_reference() {
     }
     for cl in ["TVCL * exp(ETA_CL + KAPPA_CL)", "TVCL * exp(ETA_CL + 0.5 * KAPPA_CL)"] {
         let m = model(cl, "");
+        assert!(m.mu_refs.contains_key("ETA_CL"), "{cl}: {:?}", m.mu_refs);
+        assert!(m.kappa_mu_refs.is_empty(), "{cl}: {:?}", m.kappa_mu_refs);
+    }
+}
+
+/// One κ per level of a nested model (#3784): `exp(ETA_CL + K_PER + K_OCC)` keeps the BSV
+/// mu-reference, so SAEM's closed-form step moves TVCL. A shaped η in the same sum is still
+/// no reference. Dies under: only a two-term sum read.
+#[test]
+fn a_bsv_eta_followed_by_several_kappas_stays_the_reference() {
+    let model = |cl: &str| {
+        parse_model_string(&format!(
+            "[parameters]\n  theta TVCL(1.0, 0.001, 100.0)\n  theta TVV(10.0, 0.1, 1000.0)\n  \
+             omega ETA_CL ~ 0.09\n  level PER by PER in ID\n  level OCC by OCC in PER\n  \
+             kappa K_PER ~ 0.01 at PER\n  kappa K_OCC ~ 0.01 at OCC\n  sigma EPS ~ 0.01\n\n\
+             [individual_parameters]\n  CL = {cl}\n  V = TVV\n\n\
+             [structural_model]\n  pk one_cpt_iv(cl=CL, v=V)\n\n\
+             [error_model]\n  DV ~ proportional(EPS)\n"
+        ))
+        .unwrap()
+    };
+    for cl in [
+        "TVCL * exp(ETA_CL + K_PER + K_OCC)",
+        "TVCL * exp(K_PER + ETA_CL + K_OCC)",
+        "TVCL * exp(ETA_CL + K_PER + 0.5 * K_OCC)",
+    ] {
+        let m = model(cl);
         assert!(m.mu_refs.contains_key("ETA_CL"), "{cl}: {:?}", m.mu_refs);
         assert!(m.kappa_mu_refs.is_empty(), "{cl}: {:?}", m.kappa_mu_refs);
     }

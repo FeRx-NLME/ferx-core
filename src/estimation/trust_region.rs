@@ -1087,6 +1087,7 @@ pub(crate) fn optimize_trust_region_seeded(
     }
 
     let out = crate::estimation::covariance::run_covariance_step(
+        final_ofv,
         &best_x,
         init_params,
         model,

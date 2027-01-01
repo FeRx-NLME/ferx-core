@@ -26,8 +26,10 @@ where `dW` is a vector of independent Wiener increments.  The diagonal entries
 **diffusion variances** declared in `[diffusion]`.
 
 ferx-core estimates the diffusion variances with a continuous-discrete Extended Kalman
-Filter (EKF). Between records the state mean follows the ODE and its covariance `P` the
-Riccati equation; at each observation the filter predicts it, scores the innovation, and
+Filter (EKF). Between records the state mean and its covariance `P` (the Riccati equation)
+move together ([Tornøe et al., 2005](https://doi.org/10.1007/s11095-005-5269-5)): in closed form
+where the `[odes]` are [linear](ode-models.qmd#linear-exact), otherwise
+integrated as one system under the ODE solver's tolerances. At each observation the filter predicts it, scores the innovation, and
 conditions on it:
 
 ```
@@ -218,7 +220,7 @@ the ODE alone explains the data; a large value suggests model misspecification.
 | `[scaling]` or a log-transform-both-sides error model with `[diffusion]` | Parse-time error |
 | Analytic gradients with `[diffusion]` | Exact on every route: FOCE/FOCEI, AGQ/Laplace, the covariance step, fixed-EBE scores (GN, trust region), SAEM's IMH proposal, steady state, a modeled `RATE`/`D`, a custom magnitude, `weight =`, `power(...)` and `iiv_on_ruv` |
 | Inter-occasion `kappa` terms, `bloq_method = m3`, or a FREM covariate model with `[diffusion]` | Hard error before the fit (`E_SDE_INCOMPATIBLE`): the filter reads one parameter set per subject and conditions on Gaussian records only |
-| `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation. The gradient, inner gradient and covariance step use **finite differences** for this combination, so `optimizer = auto` resolves as it does without an exact gradient — BOBYQA, unless the model has more than 64 free parameters ([#3127](https://github.com/FeRx-NLME/ferx-core/issues/3127)) |
+| `block_sigma` with `[diffusion]` (FOCE/FOCEI, AGQ/Laplace) | Supported; the Kalman `R` carries the correlation, and the gradient in it is exact |
 | State name not in `states = [...]` | Parse-time error |
 | Negative initial value | Parse-time error |
 | Negative lower bound, `lower >= upper`, or initial value outside `(lower, upper)` | Parse-time error |
@@ -276,10 +278,11 @@ sentinel. A right-hand side reading neither builtin was never affected.
 
 ### Steady-state records are equilibrated {#sde-steady-state}
 
-An `SS=1` record is equilibrated on the EKF path the way the ODE path's nonlinear run-in
-does it: from an empty state, cycles of *(dose; integrate `II`)* are expanded until the
-filter's **mean and covariance** both stop moving, or the cycle cap is spent — in which
-case the same non-convergence warning the ODE run-in raises is attached to the fit. Both
+An `SS=1` record starts the filter at the periodic steady state of its **mean and
+covariance** under cycles of *(dose; integrate `II`)*. The state is solved for, not
+approached dose by dose, so it is reached however slow the elimination; where that solve
+does not converge the pulse train is expanded until it stops moving or the cycle cap is
+spent, with the same non-convergence warning the ODE run-in raises. Both
 halves matter. The covariance at the record is the stationary Riccati value rather than
 zero (on `dA/dt = −k·A` that is `q / 2k` exactly), and on a nonlinear right-hand side the
 Riccati Jacobian is linearised along the *steady-state* mean, whose phase a one-dose mean
@@ -301,10 +304,11 @@ quantity that grows without bound. A right-hand side reading `TAFD`, `T` or `TIM
 `SS=1` record is named by `W_STEADY_STATE_ABSOLUTE_TIME` at check time, with or without a
 `[diffusion]` block.
 
-The run-in is the cost of the train the record abbreviates, paid on every objective
-evaluation: on the fixture above one evaluation takes 569 ms with the `SS=1` record against
-996 ms with the 41 explicit records and 58 ms with the record read as a single dose (debug
-build; the run-in stops after 16–21 cycles).
+Near saturation a steady state takes far more doses to reach than any train of pulses
+expands. With `VMAX = 9` and `KM = 50` at 100 mg every 12 h the trough is 576 mg, and the
+filter starts from it. The ordinary ODE path, which `predict()` and
+`simulate()` run, still stops after 50 doses there, and its warning says so. With a `VMAX` of 8.33 or less the dose exceeds what is eliminated in `II`, no steady
+state exists, and the non-convergence warning appears.
 
 ## ferx-r usage note
 

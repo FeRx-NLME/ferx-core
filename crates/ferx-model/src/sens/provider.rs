@@ -130,6 +130,7 @@ impl PkClassFlags {
 }
 
 use super::dose_history::{Disposition, DoseHistory, DoseInput};
+use super::propagate::PkDual;
 
 /// The 14 PK-parameter duals a dose superposition reads, seeded once from `seed_dim`
 /// (which slot maps to which compact dual axis; `None` = constant). Generic over the
@@ -396,8 +397,9 @@ pub(crate) fn static_concentrations(
     pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &[DoseEvent],
     pk: &crate::types::PkParams, times: &[f64], floor: impl Fn(f64) -> f64, out: &mut Vec<f64>,
 ) -> Option<()> {
-    let (mut h, _) = value_history(pk_model, map, doses, pk)?;
-    out.extend(times.iter().map(|&t| floored(h.concentration(t, floor(t)))));
+    let (h, _) = value_history(pk_model, map, doses, pk)?;
+    let at = times.iter().map(|&t| (t, floor(t)));
+    out.extend(h.concentrations(at).into_iter().map(floored));
     Some(())
 }
 
@@ -408,7 +410,7 @@ pub(crate) fn static_states(
     pk_model: PkModel, map: &crate::types::DoseAttrMap, doses: &[DoseEvent],
     pk: &crate::types::PkParams, times: &[f64],
 ) -> Option<Vec<Vec<f64>>> {
-    let (mut h, d) = value_history(pk_model, map, doses, pk)?;
+    let (h, d) = value_history(pk_model, map, doses, pk)?;
     let flags = PkClassFlags::of(pk_model);
     let n_states = pk_model.topology().n_states;
     // Per peripheral, its weight on each of the disposition's modes; zero at a repeated root.
@@ -427,27 +429,22 @@ pub(crate) fn static_states(
         let served = served(d2.q, d2.v2) && d2.modes().is_some();
         peripherals.push(if served { [-w, w, 0.0] } else { [0.0; 3] });
     }
-    Some(
-        times
-            .iter()
-            .map(|&t| {
-                let r = h.seek(t, f64::NEG_INFINITY);
-                if let Some(c) = h.fixed(&r) {
-                    return vec![floored(c); n_states];
-                }
-                let amounts = h.amounts(&r);
-                let mut state = Vec::with_capacity(n_states);
-                if flags.oral {
-                    state.push(floored(h.depot(&r)));
-                }
-                state.push(floored(h.central(&amounts)));
-                state.extend(peripherals.iter().map(|w| {
-                    floored(amounts.iter().zip(w).map(|(y, w)| w * y.unwrap_or(0.0)).sum())
-                }));
-                state
-            })
-            .collect(),
-    )
+    // A clearance or central volume with no answer leaves no disposition, yet every compartment is
+    // read: at 0, as the central one is.
+    peripherals.resize(n_states - usize::from(flags.oral) - 1, [0.0; 3]);
+    // The compartments' readings, in the layout's order.
+    let mut weights = Vec::with_capacity(n_states);
+    if flags.oral {
+        weights.push((Vec::new(), true));
+    }
+    let modes = d.disposition(flags).modes;
+    let (central, v) = (weights.len(), d.v1_d);
+    weights.push((modes.iter().map(|m| m.0).collect(), false));
+    weights.extend(peripherals.iter().map(|w| (w[..modes.len()].to_vec(), false)));
+    let at = times.iter().map(|&t| (t, f64::NEG_INFINITY));
+    let all = h.read(at, &weights, &|k, sum| if k == central { sum / v } else { sum });
+    let all: Vec<f64> = all.into_iter().map(floored).collect();
+    Some(all.chunks(n_states).map(<[f64]>::to_vec).collect())
 }
 
 /// The model-level closed-form scope check behind `tvcov_analytical_supported` (and,
@@ -614,7 +611,7 @@ pub fn closed_form_depot_amounts_g<T: PkNum>(
     let d = SeededPkDuals::<T>::seed_with(pk, dual_of);
     let depot =
         Disposition { v: d.v1_d, ka: Some(d.ka_d), modes: Vec::new(), settles: true, fixed: None };
-    let mut history = d.history(&subject.doses, depot);
+    let history = d.history(&subject.doses, depot);
     let floored = |a: T| {
         if a.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
             T::from_f64(0.0)
@@ -622,14 +619,8 @@ pub fn closed_form_depot_amounts_g<T: PkNum>(
             a
         }
     };
-    subject
-        .obs_times
-        .iter()
-        .map(|&t| {
-            let r = history.seek(t, f64::NEG_INFINITY);
-            floored(history.depot(&r))
-        })
-        .collect()
+    let at = subject.obs_times.iter().map(|&t| (t, f64::NEG_INFINITY));
+    history.read(at, &[(Vec::new(), true)], &|_, a| a).into_iter().map(floored).collect()
 }
 
 /// Whether the model's `[initial_conditions]` baseline (#521) is one the closed-form
@@ -761,13 +752,6 @@ fn iov_analytical_supported_core(model: &CompiledModel, require_theta_axis: bool
     // carries the same `exp(2·η_ruv)` scale over the stacked `[η_bsv, κ]` layout.
     // Mirrors the non-IOV `iiv_on_ruv` path (#474). (Before #2093 ODE IOV +
     // `iiv_on_ruv` stayed FD via the since-retired `ode_iov_supported`.)
-    // FREM + IOV: the analytic IOV inner gradient uses the ordinary residual variance for
-    // every observation row, never the FREM covariate pseudo-obs variance the objective
-    // (`individual_nll_iov`) uses for those rows; and the IOV objective returns a `1e18`
-    // sentinel for FREM+IOV anyway. Route to FD. (#466 review round 2.)
-    if model.frem_config.is_some() {
-        return false;
-    }
     // The four closed-form absorption models ride the same stacked-κ walk through
     // `absorption_walk::closed_form_sens_walk_g` (#1560) — but only with an ODE twin, which
     // is what serves an IG subject whose (interval, open dose) pairs leave the tilting domain
@@ -1407,48 +1391,49 @@ pub fn add_closed_form_init_g<T: crate::sens::num::vm::VmNum>(
         ),
         None => None,
     };
-    for init in &model.analytical_init {
-        let prog = init.amount_deriv.as_ref()?;
-        // Each origin's `A₀`, at its own snapshot.
-        let a0_at: Vec<Option<T>> = snaps
-            .iter()
-            .enumerate()
-            .map(|(k, p)| {
-                let p = p.as_ref()?;
-                let (cov, _) = init_origin_inputs(subject, t_first, k.checked_sub(1));
+    // Per origin its amounts at its own snapshot, one per init. A zero one still carries
+    // `∂A₀/∂(θ, η)`, which reaches `∂C` as `kernel · ∂A₀` (#527).
+    let progs: Vec<_> =
+        model.analytical_init.iter().map(|x| x.amount_deriv.as_ref()).collect::<Option<_>>()?;
+    let laid: Vec<Vec<T>> = snaps
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let Some(p) = p else { return Vec::new() };
+            let (cov, _) = init_origin_inputs(subject, t_first, k.checked_sub(1));
+            let amount = |prog: &&_| {
+                let prog: &crate::parser::model_parser::ScaleDerivProgram = prog;
                 let vars: Vec<T> = prog.var_to_pk_slot().iter().map(|&s| slot(p, s)).collect();
-                Some(prog.eval_scale_g(theta, eta, cov, &vars))
-            })
-            .collect();
-        for (j, (&t, &(origin, row))) in subject.obs_times.iter().zip(&origins).enumerate() {
-            if t < origin {
-                continue;
-            }
-            let k = row.map_or(0, |r| r + 1);
-            let (Some(a0), Some(amount)) = (a0_at[k], snaps[k].as_deref()) else {
-                continue;
+                prog.eval_scale_g(theta, eta, cov, &vars)
             };
-            // Only a non-finite amount is skipped. A zero one still carries `∂A₀/∂(θ, η)`,
-            // which reaches `∂C` as `kernel · ∂A₀` (#527): skipping it zeroes that gradient.
-            if !a0.br_abs_lt(f64::INFINITY) {
-                continue;
-            }
-            let p: &[T] = decays.as_ref().map_or(amount, |d| d[j].as_slice());
-            let c = crate::pk::analytical_init_concentration_g(
-                model.pk_model,
-                init.cmt,
-                a0,
-                T::from_f64(t - origin),
-                slot(p, PK_IDX_CL),
-                slot(p, PK_IDX_V),
-                slot(p, PK_IDX_Q),
-                slot(p, PK_IDX_V2),
-                slot(p, PK_IDX_KA),
-                slot(p, PK_IDX_Q3),
-                slot(p, PK_IDX_V3),
-            );
-            preds[j] = preds[j] + c;
-        }
+            progs.iter().map(amount).collect()
+        })
+        .collect();
+    let (mut at, mut reads) = (Vec::new(), Vec::new());
+    for (j, (&t, &(origin, row))) in subject.obs_times.iter().zip(&origins).enumerate() {
+        let k = row.map_or(0, |r| r + 1);
+        let Some(amount) = snaps[k].as_deref().filter(|_| t >= origin) else { continue };
+        let p: &[T] = decays.as_ref().map_or(amount, |d| d[j].as_slice());
+        at.push(j);
+        reads.push((
+            k,
+            t - origin,
+            PkDual {
+                cl: slot(p, PK_IDX_CL),
+                v: slot(p, PK_IDX_V),
+                q: slot(p, PK_IDX_Q),
+                v2: slot(p, PK_IDX_V2),
+                ka: slot(p, PK_IDX_KA),
+                q3: slot(p, PK_IDX_Q3),
+                v3: slot(p, PK_IDX_V3),
+                f: T::from_f64(1.0),
+            },
+        ));
+    }
+    let cmts: Vec<usize> = model.analytical_init.iter().map(|x| x.cmt).collect();
+    let c = crate::pk::init_concentrations_g(model.pk_model, &cmts, &laid, &reads);
+    for (j, c) in at.into_iter().zip(c) {
+        preds[j] = preds[j] + c;
     }
     Some(())
 }
@@ -1513,22 +1498,22 @@ pub fn analytic_static_predictions<T: crate::sens::num::vm::VmNum>(
     // The clamped concentrations, then the analytic `init(...)` impulses on top, then the readout
     // (production's order).
     let mut conc: Vec<T> = crate::scratch::take_for(subject.obs_times.len());
-    let mut history =
-        (!flags.superposes()).then(|| seeded.history(&subject.doses, seeded.disposition(flags)));
-    conc.extend(subject.obs_times.iter().map(|&t_obs| {
-        T::chunk_mark();
-        let floor = reset_floor_at(subject, t_obs);
-        let fd = match &mut history {
-            Some(h) => h.concentration(t_obs, floor),
-            None => superpose_doses(&seeded, flags, subject, t_obs, floor),
-        };
-        // Mirror production's `conc.max(0.0)`.
-        if fd.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
-            T::from_f64(0.0)
-        } else {
-            fd
-        }
-    }));
+    let floor = |t: f64| reset_floor_at(subject, t);
+    if flags.superposes() {
+        conc.extend(subject.obs_times.iter().map(|&t_obs| {
+            T::chunk_mark();
+            let fd = superpose_doses(&seeded, flags, subject, t_obs, floor(t_obs));
+            // Mirror production's `conc.max(0.0)`.
+            if fd.br_cmp_c(crate::sens::num::BranchCmp::Lt, 0.0) {
+                T::from_f64(0.0)
+            } else {
+                fd
+            }
+        }));
+    } else {
+        let h = seeded.history(&subject.doses, seeded.disposition(flags));
+        conc.extend(h.concentrations(subject.obs_times.iter().map(|&t| (t, floor(t)))));
+    }
     if !model.analytical_init.is_empty() {
         // One snapshot for every origin: a subject whose reset rows carry their own
         // covariates or whose model reads `TIME` takes the event walk instead (the
@@ -1588,6 +1573,17 @@ pub fn closed_form_walks(model: &CompiledModel, subject: &Subject) -> bool {
         || crate::pk::event_driven::supports_event_driven(model.pk_model)
             && (super::ode_provider::adjoint::closed_form_reshapes_f_window(model, subject)
                 || super::ode_provider::adjoint::closed_form_init_reseeds_per_row(model, subject))
+}
+
+/// Whether a recording of this closed-form subject carries a moving infusion end without a break
+/// (`propagate::walked_ends`), so that its plan outlives the end's moves. The native walk breaks
+/// there: the two add the same flows over other intervals, a few ulp apart.
+pub fn closed_form_walks_ends(model: &CompiledModel, subject: &Subject) -> bool {
+    !model.has_lagtime()
+        && (!subject.all_doses_fixed() || f_shapes_infusions(model, subject))
+        && super::propagate::may_walk_ends(subject)
+        && (closed_form_walks(model, subject)
+            || crate::pk::absorption_walk::walk_eligible(model, subject))
 }
 
 /// True when a subject must be served by the event-driven per-event walk rather than

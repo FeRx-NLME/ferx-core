@@ -262,4 +262,6 @@ Install the NLopt C library for your platform (see [Dependencies](#dependencies)
 ### Choosing a gradient method
 Use `gradient = auto` for the default analytic `Dual2` route where it is in
 scope, with finite differences elsewhere. Use `gradient = fd` to force finite
-differences.
+differences; in a FOCE / FOCEI fit, the re-run that verifies a gradient optimizer's stop
+can still use the exact gradient (see the
+[`gradient` option](model-file/fit-options.qmd)).

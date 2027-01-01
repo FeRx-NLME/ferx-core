@@ -313,6 +313,33 @@ fn retain_by<T>(v: &mut Vec<T>, keep: &[bool]) {
     v.retain(|_| *k.next().expect("`keep` is parallel to `v`"));
 }
 
+/// Which doses an `SS=1` record cancels here (#3762): the `ADDL` doses due after it,
+/// of every dose row before it, both in `(TIME, file order)`. As in NONMEM, the record
+/// decides, never a lagged arrival, and the compartment does not matter
+/// (`nonmem_anchor/addl_ss1`). An explicit dose, or an implied one due earlier or at that
+/// `TIME`, is kept: the engines cancel it at the record (`dosing::ss_reset_live`), and a
+/// record listed before a co-timed `SS=1` row still sees it. One due at that `TIME` whose row
+/// comes later in the file (a file not sorted by time) sorts behind the `SS=1` dose, where
+/// the engines would keep it, so it goes here too. An `SS=1` row without an `II`
+/// is an ordinary dose there, so it cancels nothing here. The three slices are parallel, in
+/// file order, each train behind its own row.
+fn cancelled_by_steady_state(doses: &[DoseEvent], rec: &[usize], implied: &[bool]) -> Vec<bool> {
+    let ss: Vec<usize> = (0..doses.len()).filter(|&s| doses[s].ss && doses[s].ii > 0.0).collect();
+    let mut head = 0;
+    (0..doses.len())
+        .map(|i| {
+            if !implied[i] {
+                head = i;
+                return false;
+            }
+            ss.iter().any(|&s| {
+                (doses[head].time, rec[head]) < (doses[s].time, rec[s])
+                    && (doses[s].time, rec[s]) < (doses[i].time, rec[i])
+            })
+        })
+        .collect()
+}
+
 /// True when a CSV cell represents a missing value (blank / `.` / `NA` / `NaN`).
 /// NONMEM convention uses `.` for missing.
 fn is_missing_cell(s: &str) -> bool {
@@ -2108,10 +2135,9 @@ impl CmtDefaults {
         self.examples.push(text.to_string());
     }
 
-    /// One dose row that produced `n_events` dose events (`1 + ADDL`).
-    fn record_dose(&mut self, cause: &CmtDefaultCause, n_events: usize) {
+    /// One dose row. Its dose events are counted once the cancelled ones are dropped.
+    fn record_dose(&mut self, cause: &CmtDefaultCause) {
         self.n_dose += 1;
-        self.n_dose_events += n_events;
         self.note_cause(cause);
     }
 
@@ -2617,6 +2643,7 @@ fn parse_subject(
     // Dose / observation rows this subject contributed whose compartment the
     // reader chose (#1009).
     let mut cmt_defaults = CmtDefaults::default();
+    let mut defaulted_dose_rows: Vec<usize> = Vec::new();
     let mut excl_n_obs: usize = 0;
     let mut excl_obs_cmts: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut excl_n_dose: usize = 0;
@@ -3144,10 +3171,6 @@ fn parse_subject(
             }
             let amt = row_amt;
             let (cmt, cmt_default_cause) = resolve_row_cmt(row, cmt_col);
-            // How many doses this row ends up producing is only known after ADDL
-            // expansion below, so remember where this row's doses start and record
-            // the finding once the row is fully expanded.
-            let doses_before_this_row = doses.len();
             let rate = rate_col.and_then(|c| row.get(c)).map(|s| parse_f64(s)).unwrap_or(0.0);
             // Classify RATE (#324); `raw_time` names the value the user wrote.
             let rate_mode = validate_dose_rate(rate, id, raw_time)?;
@@ -3239,10 +3262,10 @@ fn parse_subject(
                 }
             }
 
-            // Record the defaulted CMT now that the dose train exists (#1009):
-            // `1 + ADDL` doses for this row.
+            // The row's doses are counted after the cancelled ones are dropped (#1009).
             if let Some(cause) = &cmt_default_cause {
-                cmt_defaults.record_dose(cause, doses.len() - doses_before_this_row);
+                cmt_defaults.record_dose(cause);
+                defaulted_dose_rows.push(row_seq);
             }
         } else if evid == 0 && mdv == 0 {
             // Observation record
@@ -3298,11 +3321,14 @@ fn parse_subject(
                         .map(|s| parse_f64(s))
                         .unwrap_or(0.0)
                         .max(0.0);
-                    if raw_entry > time + 1e-12 {
-                        tentry_after_event.push((raw_entry, time, cmt));
+                    // Both as written: `TENTRY` is on the clock of its row's `TIME`.
+                    if raw_entry > raw_time + 1e-12 {
+                        tentry_after_event.push((raw_entry, raw_time, cmt));
                         continue;
                     }
-                    let entry_time = raw_entry;
+                    // A reset that restarts `TIME` moves the rows after it, and so their
+                    // `TENTRY` (#3797). 0 stays 0: it is "no delayed entry", not a time.
+                    let entry_time = if raw_entry > 0.0 { raw_entry + time_offset } else { 0.0 };
                     if any_tv {
                         endpoint_covariates.push(locf_state.clone());
                     }
@@ -3555,9 +3581,11 @@ fn parse_subject(
     );
 
     // Sort doses by time, keeping dose_occasions and dose_covariates in sync.
-    let n_doses = doses.len();
-    let mut perm: Vec<usize> = (0..n_doses).collect();
+    let cancelled = cancelled_by_steady_state(&doses, &dose_rec, &dose_implied);
+    let mut perm: Vec<usize> = (0..doses.len()).filter(|&i| !cancelled[i]).collect();
     perm.cold_sort_by(&|&a, &b| doses[a].time.partial_cmp(&doses[b].time).unwrap());
+    cmt_defaults.n_dose_events +=
+        perm.iter().filter(|&&i| defaulted_dose_rows.binary_search(&dose_rec[i]).is_ok()).count();
     let mut sorted_doses: Vec<DoseEvent> = perm.iter().map(|&i| doses[i].clone()).collect();
     let sorted_dose_rec: Vec<usize> = perm.iter().map(|&i| dose_rec[i]).collect();
     let mut sorted_dose_occ: Vec<u32> = if occ_col.is_some() {

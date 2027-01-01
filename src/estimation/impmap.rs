@@ -37,9 +37,12 @@
 //! them. Use FOCE / FOCEI for those.
 #[allow(unused_imports)]
 use ferx_model::internal::*;
+use ferx_model::math::PortableMath;
 
 use crate::cold_sort::ColdSort;
-use crate::estimation::covariate_mu_ref::{resolve_covariate_mu_groups, GroupStepInput};
+use crate::estimation::covariate_mu_ref::{
+    resolve_covariate_mu_groups, thetas_beside_dropped_groups, GroupStepInput,
+};
 use crate::estimation::fixed_eta_gradient::{
     obs_nll_subject_into_iov_memo, obs_nll_subject_into_iov_with_schedule, obs_nll_subject_score,
     obs_nll_subject_score_iov,
@@ -57,12 +60,13 @@ use crate::estimation::mstep_newton::{
     finite_value, fold_value_grad_info, newton_solve, nlopt_value_and_grad, NewtonTally,
     ValueGradInfo,
 };
+use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, pack_params, EmPacking};
 use crate::estimation::pred_memo::{memoized, EvalMemo, MemoSlot, PredMemo};
 use crate::estimation::saem::{
-    classify_mixture_mu_ref_pairs, classify_mu_ref_pairs, floor_omega_diagonal, fold_nll_grad,
-    get_mixture_mu_ref_pairs, mixture_mu_ref_means, mstep_budget, mstep_initial_step,
+    classify_mixture_mu_ref_pairs, classify_mu_ref_pairs, closed_form_mu_ref, floor_omega_diagonal,
+    fold_nll_grad, get_mixture_mu_ref_pairs, mixture_mu_shifts, mstep_budget, mstep_initial_step,
     mu_ref_pairs_for_cov_groups, MixtureMuRefPairs, MuRefPairs, MSTEP_FTOL_ABS, MSTEP_FTOL_REL,
 };
 use crate::pk::event_driven::EventSchedule;
@@ -70,10 +74,10 @@ use crate::pk::EventPkParams;
 use crate::stats::likelihood::obs_nll_subject_into_with_schedule;
 use crate::stats::stacked_layout::{kappa_range, stacked_width};
 use crate::types::*;
+use ferx_model::dist::{Distribution, StandardNormal};
 use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::SeedableRng;
-use rand_distr::{Distribution, StandardNormal};
 
 /// Positive-definite floor for free Ω diagonals (matches the SAEM constant).
 const OMEGA_DIAG_FLOOR: f64 = 1e-6;
@@ -708,12 +712,12 @@ impl McemObjectiveTrail {
         let floor = objective_floor(objectives);
         let material = |se: f64| MCEM_SETTLE_MIN_GAP.max(MCEM_SETTLE_NOISE_RATIO * se);
         let fall = previous_floor - floor - sampling_bias_excess(previous_mc_se, mc_se);
-        if fall > material(mc_se.hypot(previous_mc_se)) {
+        if fall > material(mc_se.phypot(previous_mc_se)) {
             return McemSettling::Falling { window, previous_floor, floor, previous_mc_se, mc_se };
         }
         // Filtered first: `f64::max` would discard a `NaN` SE and leave the bare minimum.
         match marginal.filter(|m| m.value.is_finite() && m.mc_se.is_finite()) {
-            Some(marginal) if floor - marginal.value > material(mc_se.hypot(marginal.mc_se)) => {
+            Some(marginal) if floor - marginal.value > material(mc_se.phypot(marginal.mc_se)) => {
                 McemSettling::AboveMarginal { window, floor, marginal, mc_se }
             }
             _ => McemSettling::Settled,
@@ -926,8 +930,22 @@ pub(crate) fn theta_is_mu_ref_anchor_mask(
     model: &CompiledModel, cov_group_thetas: &[usize], class_mu_ref_thetas: &[usize],
 ) -> Vec<bool> {
     use std::collections::HashSet;
-    let mut with_eta: HashSet<&str> =
-        model.mu_refs.values().map(|m| m.theta_name.as_str()).collect();
+    // A multi-θ typical value whose group the run did not resolve reads its θ beside any other.
+    let resolved =
+        |n: &String| cov_group_thetas.iter().any(|&t| model.theta_names.get(t) == Some(n));
+    let beside: HashSet<&str> = model
+        .covariate_mu_refs
+        .iter()
+        .filter(|s| !s.theta_names.iter().all(resolved))
+        .flat_map(|s| s.theta_names.iter().map(String::as_str))
+        .collect();
+    let mut with_eta: HashSet<&str> = model
+        .eta_names
+        .iter()
+        .filter_map(|e| closed_form_mu_ref(model, e))
+        .map(|m| m.theta_name.as_str())
+        .filter(|t| !beside.contains(t))
+        .collect();
     // Every theta of a covariate mu-reference group (#619) is an anchor: the
     // group step moves it through its eta's population of individual values.
     // Like `class_mu_ref_thetas`, these are the thetas of the groups the run
@@ -1029,7 +1047,8 @@ pub(crate) fn imp_unanchored_theta_warnings(
              an ETA, but not as a mu-referenced typical value. The closed-form mu-reference \
              shift needs `log P = log TVP + ETA_P`, linear in the ETA; a transformed ETA \
              (Box-Cox, power), a parameter inside that transform, one scaling the ETA, or a \
-             covariate coefficient leaves no closed-form shift. They are therefore estimated \
+             covariate coefficient, or data that read the parameter or its ETA beside that line leaves \
+             no closed-form shift. They are therefore estimated \
              solely through the importance-weighted M-step, which is biased for \
              weakly-identified parameters and may converge to the wrong value. This is \
              expected for such a model and no reason to remove the transform: cross-check the \
@@ -1337,8 +1356,11 @@ pub fn run_imp(
     model: &CompiledModel, population: &Population, init_params: &ModelParameters,
     warm_etas: Option<&[DVector<f64>]>, options: &FitOptions,
 ) -> Result<OuterResult, String> {
-    let _prints =
-        crate::parser::model_parser::rhs_regcode::kernel_jit::register(model, &population.subjects);
+    let _prints = crate::parser::model_parser::rhs_regcode::kernel_jit::register_held(
+        model,
+        &population.subjects,
+        &init_params.theta_fixed,
+    );
     let result = run_imp_stage(model, population, init_params, warm_etas, options)?;
     Ok(apply_settling_verdict(result, model, population, options, EstimationMethod::Imp))
 }
@@ -1613,8 +1635,12 @@ fn run_mcem(
     );
     warnings.extend(imp_unanchored_theta_warnings(label, &thetas_with_eta, &thetas_without_eta));
 
-    let mu_ref_pairs: Vec<(usize, usize)> =
-        mu_ref_pairs.into_iter().filter(|(_t, e)| !cov_group_etas.contains(e)).collect();
+    // A θ that a group this run does not take reads has no closed form either.
+    let beside_groups = thetas_beside_dropped_groups(model, &cov_mu_groups);
+    let mu_ref_pairs: Vec<(usize, usize)> = mu_ref_pairs
+        .into_iter()
+        .filter(|(t, e)| !cov_group_etas.contains(e) && !beside_groups.contains(t))
+        .collect();
     let identity_packed_log: Vec<usize> =
         identity_packed_log.into_iter().filter(|t| !cov_group_thetas.contains(t)).collect();
     let log_packed_logit: Vec<usize> =
@@ -1715,9 +1741,6 @@ fn run_mcem(
                 &init_params.theta_fixed,
                 &closed_form_owned,
             ),
-            // `auto` keeps Newton for a σ-only solve here: BOBYQA has no memo at `imp_samples`
-            // per subject, Newton's is the gain (`resolve_mstep_optimizer`).
-            false,
             label,
         );
     warnings.extend(mstep_optimizer_warning);
@@ -1757,7 +1780,19 @@ fn run_mcem(
     let mut acc_omega_iov = DMatrix::<f64>::zeros(n_kappa, n_kappa);
     let mut n_acc = 0usize;
 
-    let mut last_eta_hats: Vec<DVector<f64>> = Vec::new();
+    // Per subject the draw that lay above its mode, a start for the next search: the search missed
+    // a higher mode, as where the likelihood jumps in a lag time.
+    let mut higher_draws: Vec<Option<DVector<f64>>> = vec![None; population.subjects.len()];
+    let higher_at =
+        |params: &ModelParameters, modes: &[DVector<f64>], draws: &[Option<DVector<f64>>]| {
+            draws_above_modes(model, population, params, &schedules, &n_occ_of, modes, draws)
+        };
+    // The M-step has moved the parameters since: the higher of mode and draw at the new ones.
+    let starts_at =
+        |params: &ModelParameters, modes: &[DVector<f64>], draws: &[Option<DVector<f64>>]| {
+            let above = higher_at(params, modes, draws);
+            above.into_iter().zip(modes).map(|(d, m)| d.unwrap_or_else(|| m.clone())).collect()
+        };
 
     // ---- FREM Rao-Blackwellisation (issue #406) ----
     // For FREM models, integrate the covariate etas analytically and importance
@@ -1801,6 +1836,9 @@ fn run_mcem(
     // loop — silence here reads as a converged estimate of a theta that never
     // left its initial value (#918 review).
     let mut cov_group_skipped = vec![0usize; cov_mu_groups.len()];
+    // Per η of a group, the mean its last solve left (`ShiftClass::mean`): zero under a group
+    // with a free intercept.
+    let mut group_eta_rest = vec![0.0f64; n_eta];
 
     // The lowest −2 log L any iteration reached, for `fit()`'s rise check (#2652).
     let mut lowest_iteration_objective: Option<f64> = None;
@@ -1862,13 +1900,15 @@ fn run_mcem(
         let run_inner = recenter == ProposalRecenter::Map || prev_draws.is_none();
         let (eta_hats, h_matrices, kappa_hats) = if run_inner {
             let mu_k = compute_mu_k(model, &params_k.theta, options.mu_referencing);
+            let starts: Option<Vec<_>> =
+                prev_etas.as_deref().map(|modes| starts_at(&params_k, modes, &higher_draws));
             let (e, h, kap, _stats) = run_map_multistart(
                 model,
                 population,
                 &params_k,
                 options.inner_maxiter,
                 options.inner_tol,
-                prev_etas.as_deref(),
+                starts.as_deref(),
                 &mu_k,
                 mceta,
                 seed,
@@ -2145,6 +2185,18 @@ fn run_mcem(
             break;
         }
 
+        // Warm-start the next search, or the final EBE pass, from these modes; before the M-step
+        // shifts the draws with θ. IMP searches in its first iteration only.
+        if run_inner {
+            let modes: Vec<_> =
+                eta_hats.iter().zip(&kappa_hats).map(|(e, kap)| stack_eta_kappa(e, kap)).collect();
+            let highest: Vec<_> = (draws.iter())
+                .map(|d| d.highest.map(|at| DVector::from_column_slice(&d.etas[at])))
+                .collect();
+            higher_draws = higher_at(&params_k, &modes, &highest);
+            prev_etas = Some(modes);
+        }
+
         // ESS diagnostics + marginal log-likelihood for the trace.
         let mut ll = 0.0f64;
         let mut n_low_ess = 0usize;
@@ -2286,12 +2338,12 @@ fn run_mcem(
                 })
                 .collect();
             let mut theta_nat: Vec<f64> = (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
                 .collect();
             dm.maximise(model, &weighted, &mut omega_mat, &mut theta_nat);
             for &t in &density_owned {
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -2320,12 +2372,12 @@ fn run_mcem(
             let weighted: Vec<(&[f64], f64)> =
                 segs.iter().map(|(e, w)| (e.as_slice(), w / n_occ_total as f64)).collect();
             let mut theta_nat: Vec<f64> = (0..n_theta)
-                .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+                .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
                 .collect();
             dm.maximise(model, &weighted, cur, &mut theta_nat);
             for t in dm.owned_thetas() {
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -2357,7 +2409,7 @@ fn run_mcem(
         // M-step, so pinning it anyway freezes those thetas for the whole
         // iteration with nothing left to move them (#918 review).
         let theta_now_premstep: Vec<f64> = (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+            .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
             .collect();
         let group_can_step: Vec<bool> = cov_mu_groups
             .iter()
@@ -2417,15 +2469,26 @@ fn run_mcem(
             // The shift actually applied per η (after the bound clamp), for the
             // IMP proposal recentre below.
             let mut applied = vec![0.0f64; n_eta];
-            for &(t, e) in &mu_ref_pairs {
-                // Weak-IIV mu-ref θ were already updated by the weighted M-step;
-                // their η-mean shift is ≈ 0 and uninformative — skip it.
-                if weak_mu_ref.contains(&t) {
-                    continue;
+            // Weak-IIV mu-ref θ were already updated by the weighted M-step;
+            // their η-mean shift is ≈ 0 and uninformative — they hold.
+            let (mut means, mut theta) = (vec![None; n_theta], vec![None; n_eta]);
+            for &(t, e) in mu_ref_pairs.iter().filter(|p| !weak_mu_ref.contains(&p.0)) {
+                (means[t], theta[e]) = (Some(eta_bar[e]), Some(t));
+            }
+            let room: Vec<(f64, f64)> = (0..n_theta)
+                .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+                .collect();
+            for (group, _) in cov_mu_groups.iter().zip(&group_can_step).filter(|(_, &can)| can) {
+                for m in &group.members {
+                    eta_bar[m.eta_idx] = group_eta_rest[m.eta_idx];
                 }
+            }
+            let class = ShiftClass { weight: 1.0, mean: eta_bar, omega: &omega_mat, theta };
+            let steps = joint_mu_shift(&[class], means, &room);
+            for &(t, e) in &mu_ref_pairs {
+                let Some(step) = steps[t] else { continue };
                 let before = log_theta[t];
-                log_theta[t] =
-                    (log_theta[t] + eta_bar[e]).clamp(log_theta_lower[t], log_theta_upper[t]);
+                log_theta[t] = (log_theta[t] + step).clamp(log_theta_lower[t], log_theta_upper[t]);
                 applied[e] = log_theta[t] - before;
             }
             // Keep φ fixed across the shift (#1365); see `shift_draws`. The
@@ -2450,17 +2513,17 @@ fn run_mcem(
         if !cov_mu_groups.is_empty() {
             let unpack_all = |lt: &[f64]| -> Vec<f64> {
                 (0..n_theta)
-                    .map(|i| if theta_packs_log_mask[i] { lt[i].exp() } else { lt[i] })
+                    .map(|i| if theta_packs_log_mask[i] { lt[i].pexp() } else { lt[i] })
                     .collect()
             };
             let pack_one = |i: usize, v: f64| -> f64 {
                 if theta_packs_log_mask[i] {
-                    v.max(1e-10).ln()
+                    v.max(1e-10).pln()
                 } else {
                     v
                 }
             };
-            let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.exp()).collect();
+            let sigma_now: Vec<f64> = log_sigma.iter().map(|s| s.pexp()).collect();
             for (gi, group) in cov_mu_groups.iter().enumerate() {
                 // Not pinned above, so the weighted M-step already owned these
                 // thetas this iteration; running the group step on top would be
@@ -2518,6 +2581,13 @@ fn run_mcem(
                 } else {
                     group.solve_exact(population, &input)
                 };
+                group.mean_left(
+                    &theta_now,
+                    solved.as_ref().unwrap_or(&theta_now),
+                    population,
+                    &eta_means,
+                    &mut group_eta_rest,
+                );
                 // `can_step` cleared this group before the pin, so a `None`
                 // here means the solve became inadmissible partway — the
                 // thetas are pinned and nothing else will move them this
@@ -2570,24 +2640,9 @@ fn run_mcem(
         }
 
         theta_cur = (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { log_theta[i].exp() } else { log_theta[i] })
+            .map(|i| if theta_packs_log_mask[i] { log_theta[i].pexp() } else { log_theta[i] })
             .collect();
-        sigma_cur = log_sigma.iter().map(|&s| s.exp()).collect();
-
-        // Warm-start next iteration's inner loop from this iteration's modes —
-        // only when we actually ran the inner loop this iteration (IMP skips it
-        // on iterations 2+, leaving the iter-1 modes in place for the final EBE
-        // pass).
-        if run_inner {
-            // Stacked `[η̂, κ̂]` for an IOV subject, so κ is warm-started too.
-            let warm: Vec<DVector<f64>> = eta_hats
-                .iter()
-                .zip(kappa_hats.iter())
-                .map(|(e, kap)| stack_eta_kappa(e, kap))
-                .collect();
-            prev_etas = Some(warm.clone());
-            last_eta_hats = warm;
-        }
+        sigma_cur = log_sigma.iter().map(|&s| s.pexp()).collect();
 
         // IMP recenters the next iteration's proposal from these draws; IMPMAP
         // never reads them, so retain only for `SampleMoments` to avoid holding
@@ -2777,7 +2832,8 @@ fn run_mcem(
     };
 
     // ---- Final EBEs (warm-started) + FOCE Laplace OFV for comparability ----
-    let warm = if last_eta_hats.is_empty() { None } else { Some(last_eta_hats.as_slice()) };
+    let warm: Option<Vec<_>> =
+        prev_etas.as_deref().map(|modes| starts_at(&final_params, modes, &higher_draws));
     let final_mu_k = compute_mu_k(model, &final_params.theta, options.mu_referencing);
     let (eta_hats, h_matrices, final_kappas, _stats) = run_map_multistart(
         model,
@@ -2785,7 +2841,7 @@ fn run_mcem(
         &final_params,
         options.inner_maxiter,
         options.inner_tol,
-        warm,
+        warm.as_deref(),
         &final_mu_k,
         mceta,
         seed,
@@ -2807,6 +2863,7 @@ fn run_mcem(
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
     let out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
@@ -3033,7 +3090,7 @@ fn run_mcem_mixture(
         density_mstep.as_ref().map(|d| d.owned_thetas()).unwrap_or_default();
     let unpack_theta = |i: usize, v: f64| -> f64 {
         if theta_packs_log_mask[i] {
-            v.exp()
+            v.pexp()
         } else {
             v
         }
@@ -3088,7 +3145,6 @@ fn run_mcem_mixture(
             true,
             // Every class θ is the weighted M-step's here, but the mixing ones.
             true,
-            false,
             label,
         );
     warnings.extend(mstep_optimizer_warning);
@@ -3136,7 +3192,11 @@ fn run_mcem_mixture(
         identity_packed_log: identity_packed,
         log_packed_logit: log_packed_logit_mix,
     } = if options.mu_referencing {
-        classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask)
+        let mut split = classify_mixture_mu_ref_pairs(model, &theta_packs_log_mask);
+        // No groups under a mixture: a multi-θ typical value holds no φ there.
+        let beside = thetas_beside_dropped_groups(model, &[]);
+        split.eligible.retain(|p| p.theta_idx.iter().all(|t| !beside.contains(t)));
+        split
     } else {
         MixtureMuRefPairs {
             eligible: Vec::new(),
@@ -3537,22 +3597,17 @@ fn run_mcem_mixture(
         //
         // Both inputs (`pmix`, `draws_by_class`) come from the E-step above, so
         // these are the same means the shift used when it ran after the M-step.
-        let mut mu_ref_shift: Vec<Option<f64>> = vec![None; n_theta];
-        for pair in &mix_mu_ref_pairs {
-            let eta_idx = pair.eta_idx;
-            let means = mixture_mu_ref_means(n_theta, &pair.theta_idx, &pmix, |i, c| {
-                draws_by_class[c][i].mean[eta_idx]
-            });
-            for (t, mean_eta) in means.iter().enumerate() {
-                let Some(mean_eta) = mean_eta else { continue };
-                if init_params.theta_fixed.get(t).copied().unwrap_or(false) {
-                    continue;
-                }
-                // `get_mixture_mu_ref_pairs` guarantees each θ is claimed by at
-                // most one pair, so this never overwrites another η's shift.
-                mu_ref_shift[t] = Some(*mean_eta);
-            }
-        }
+        let room: Vec<(f64, f64)> = (0..n_theta)
+            .map(|t| (log_theta_lower[t] - log_theta[t], log_theta_upper[t] - log_theta[t]))
+            .collect();
+        let mu_ref_shift = mixture_mu_shifts(
+            &mix_mu_ref_pairs,
+            &init_params.theta_fixed,
+            &pmix,
+            |i, c| draws_by_class[c][i].mean.as_slice(),
+            &vec![&omega_mat; draws_by_class.len()],
+            &room,
+        );
         // Pin the class-aware mu-ref θ the shift can move: it is their sole owner,
         // so NLopt optimizes only σ and the remaining θ (#996).
         let (pin_now, unpinned) = split_mu_ref_pins(&mu_ref_pinned, &mu_ref_shift);
@@ -3604,7 +3659,7 @@ fn run_mcem_mixture(
         }
 
         theta_cur = (0..n_theta).map(|i| unpack_theta(i, log_theta[i])).collect();
-        sigma_cur = log_sigma.iter().map(|&v| v.exp()).collect();
+        sigma_cur = log_sigma.iter().map(|&v| v.pexp()).collect();
 
         // (b) mixing coefficients from the class responsibilities.
         mix.rbar = pmix.clone();
@@ -3619,7 +3674,7 @@ fn run_mcem_mixture(
         );
         for &j in &mix.mixing_theta_idx {
             log_theta[j] =
-                if theta_packs_log_mask[j] { theta_cur[j].max(1e-12).ln() } else { theta_cur[j] };
+                if theta_packs_log_mask[j] { theta_cur[j].max(1e-12).pln() } else { theta_cur[j] };
         }
 
         // (c) Ω (class-shared): responsibility-weighted second moment, masked/floored.
@@ -3662,7 +3717,7 @@ fn run_mcem_mixture(
             for &t in &density_owned {
                 theta_cur[t] = theta_nat[t];
                 log_theta[t] =
-                    if theta_packs_log_mask[t] { theta_nat[t].ln() } else { theta_nat[t] };
+                    if theta_packs_log_mask[t] { theta_nat[t].pln() } else { theta_nat[t] };
             }
         }
 
@@ -3813,6 +3868,7 @@ fn run_mcem_mixture(
     // ---- Covariance step (mixture-aware) ----
     let packed = pack_params(&final_params);
     let cov_out = crate::estimation::covariance::run_covariance_step(
+        ofv,
         &packed,
         &final_params,
         model,
@@ -3940,6 +3996,40 @@ fn stack_eta_kappa(eta: &DVector<f64>, kappas: &[DVector<f64>]) -> DVector<f64> 
     DVector::from_vec(v)
 }
 
+/// Per subject its draw where, at `params`, the posterior density there is above the mode's; both
+/// stacked `[η, κ₁..κ_K]` for an IOV subject. Two likelihood values per subject with a draw.
+fn draws_above_modes(
+    model: &CompiledModel, population: &Population, params: &ModelParameters,
+    schedules: &[Option<EventSchedule>], n_occ_of: &[usize], modes: &[DVector<f64>],
+    draws: &[Option<DVector<f64>>],
+) -> Vec<Option<DVector<f64>>> {
+    let joint =
+        params.omega_iov.as_ref().map(|iov| JointPriors::build(&params.omega, iov, n_occ_of, 0.0));
+    crate::par::map_init(modes.len(), EventPkParams::default, |scratch, i| {
+        let draw = draws[i].as_ref()?;
+        let inv = match &joint {
+            Some(p) if n_occ_of[i] > 0 => &p.get(n_occ_of[i]).inv,
+            _ => &params.omega.inv,
+        };
+        let theta = &params.theta;
+        let mut nlp = |b: &DVector<f64>| {
+            let (subject, sigma) = (&population.subjects[i], &params.sigma.values);
+            let schedule = schedules[i].as_ref();
+            draw_obs_nll(model, subject, theta, sigma, b.as_slice(), schedule, scratch)
+                + crate::stats::eta_density::half_correction_stacked(
+                    model,
+                    b.as_slice(),
+                    inv,
+                    theta,
+                )
+                + 0.5 * b.dot(&(inv * b))
+        };
+        let at = nlp(draw);
+        // A mode without a finite density is below any draw with one.
+        (at.is_finite() && !(nlp(&modes[i]) <= at)).then(|| draw.clone())
+    })
+}
+
 /// The joint prior `Ω ⊕ I_K ⊗ Ω_iov` of an IOV subject with `K` occasions, the
 /// pieces of it the E-step reads, and its defensive component (#2301).
 pub(crate) struct JointPrior {
@@ -4022,6 +4112,8 @@ pub(crate) fn draw_obs_nll(
 ) -> f64 {
     let n_eta = model.n_eta;
     if b.len() > n_eta {
+        // Under nested levels a sample holds one block per group; the predictions read cells.
+        let b = &*crate::estimation::saem_levels::stacked(model, subject, b);
         // Split κ into a per-thread buffer rather than `n_occ` fresh `Vec`s per
         // sample: this runs K times per subject per iteration.
         KAPPA_SPLIT.with(|buf| {
@@ -4732,7 +4824,7 @@ fn theta_sigma_weighted_mstep(
 
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
 
@@ -4761,7 +4853,7 @@ fn theta_sigma_weighted_mstep(
     // Σₖ w̃ₖ · obs_nll(yᵢ | ηᵢₖ, θ, σ).
     let obj = |xv: &[f64], grad: Option<&mut [f64]>, _: &mut ()| -> f64 {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let ev = begin(&th);
         match grad {
             Some(g) => {
@@ -4791,7 +4883,7 @@ fn theta_sigma_weighted_mstep(
 
     let fused = |xv: &[f64]| -> Option<ValueGradInfo> {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         let mut out = weighted_mstep_score(
             model,
             population,
@@ -4871,13 +4963,13 @@ fn theta_sigma_weighted_mstep_mixture(
 
     let unpack_thetas = |packed: &[f64]| -> Vec<f64> {
         (0..n_theta)
-            .map(|i| if theta_packs_log_mask[i] { packed[i].exp() } else { packed[i] })
+            .map(|i| if theta_packs_log_mask[i] { packed[i].pexp() } else { packed[i] })
             .collect()
     };
 
     let obj = |xv: &[f64], grad: Option<&mut [f64]>, _: &mut ()| -> f64 {
         let th: Vec<f64> = unpack_thetas(&xv[..n_theta]);
-        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.exp()).collect();
+        let sg: Vec<f64> = xv[n_theta..].iter().map(|&v| v.pexp()).collect();
         if let Some(g) = grad {
             let per_subj: Vec<(f64, Vec<f64>)> = crate::par::map_init(
                 population.subjects.len(),
@@ -7212,6 +7304,74 @@ mod tests {
     fn iov_pop() -> Population {
         crate::read_nonmem_csv(std::path::Path::new("data/warfarin_iov.csv"), None, Some("OCC"))
             .expect("warfarin_iov.csv reads")
+    }
+
+    /// With every parameter fixed the iterations' own objectives are the marginal, 361.80 by two
+    /// quadratures outside ferx. The EBE search leaves three of the six subjects with a lag on
+    /// the wrong side of a record, and iterations that returned to its mode stayed between 401
+    /// and 499 over 12 iterations. The trail is read, not the final marginal: that one has
+    /// pilots of its own. Realised error of the eighth iteration −0.70 (seeds 1 to 3: −0.12,
+    /// 1.93, 0.64: the iterations sample around the mode without pilots); the bound is 2.
+    #[test]
+    fn impmap_leaves_a_mode_that_its_draws_beat() {
+        let text: String = include_str!("../../tests/data/bolus_kappa_lag.ferx")
+            .lines()
+            .map(|l| {
+                let kind = ["theta", "omega", "kappa", "sigma"];
+                let fix = kind.iter().any(|k| l.trim_start().starts_with(k));
+                format!("{l}{}\n", if fix { " FIX" } else { "" })
+            })
+            .collect();
+        let model = crate::parser::model_parser::parse_full_model(&text).expect("parses").model;
+        let path = std::path::Path::new("tests/data/bolus_kappa_lag.csv");
+        let pop = crate::read_nonmem_csv(path, None, Some("OCC")).expect("loads");
+        let options = FitOptions {
+            verbose: false,
+            run_covariance_step: false,
+            iov_column: Some("OCC".into()),
+            impmap_iterations: 8,
+            impmap_averaging: 1,
+            impmap_samples: 3000,
+            impmap_auto: false,
+            impmap_seed: Some(12345),
+            ..FitOptions::default()
+        };
+        let run = run_impmap_stage(&model, &pop, &model.default_params, None, &options);
+        let trail = run.expect("runs").mcem_objective_trail.expect("a trail").objectives;
+        println!("{trail:?}");
+        let last = trail.last().expect("iterations") - 361.80;
+        assert!(last.is_finite() && last.abs() < 2.0, "off by {last}: {trail:?}");
+    }
+
+    /// Judged at the parameters it is given: a draw that beats the mode at the old ones loses to it
+    /// once θ has moved to where the mode's individual clearance is the right one.
+    #[test]
+    fn a_draw_is_compared_with_the_mode_at_the_given_parameters() {
+        let (model, pop) = (iov_model(), iov_pop());
+        let n_occ_of = kappa_blocks_per_subject(&model, &pop);
+        let schedules = mcem_schedule_cache(&model, &pop, &n_occ_of);
+        let at = |cl: f64, n_occ: usize| {
+            let mut b = DVector::zeros(stacked_width(model.n_eta, model.n_kappa, n_occ));
+            b[0] = cl;
+            b
+        };
+        let modes: Vec<_> = n_occ_of.iter().map(|&k| at(1.5, k)).collect();
+        let mut draws: Vec<_> = n_occ_of.iter().map(|&k| Some(at(0.0, k))).collect();
+        draws[0] = None;
+        let above = |params: &ModelParameters| -> Vec<bool> {
+            draws_above_modes(&model, &pop, params, &schedules, &n_occ_of, &modes, &draws)
+                .iter()
+                .map(Option::is_some)
+                .collect()
+        };
+        let old = model.default_params.clone();
+        let mut new = old.clone();
+        new.theta[0] *= (-1.5f64).exp();
+        assert!(!above(&old)[0] && above(&old)[1..].iter().all(|a| *a), "{:?}", above(&old));
+        // Subjects 2 and 9 clear about half the typical 0.2, between mode and draw at the new θ,
+        // and the prior decides for the draw.
+        let lost = above(&new).iter().enumerate().all(|(i, a)| !a || [1, 8].contains(&i));
+        assert!(lost, "{:?}", above(&new));
     }
 
     /// A draw set carrying only the given stacked second moment (the Ω_iov

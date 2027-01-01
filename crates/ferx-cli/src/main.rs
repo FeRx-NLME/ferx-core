@@ -319,7 +319,17 @@ fn edit_distance(a: &str, b: &str) -> usize {
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// No transparent huge pages, 2 MB each for a thread that touches a few KB.
+fn no_huge_pages() {
+    // SAFETY: a flag of this process, taking no pointers; where it is refused nothing changes.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0)
+    };
+}
+
 fn main() {
+    no_huge_pages();
     let raw_args: Vec<String> = env::args().collect();
     let args = normalize_args(&raw_args);
 
@@ -930,6 +940,15 @@ mod tests {
 
     fn args(extra: &[&str]) -> Vec<String> {
         std::iter::once("ferx").chain(extra.iter().copied()).map(String::from).collect()
+    }
+
+    /// Mutation: the call dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn huge_pages_are_off() {
+        super::no_huge_pages();
+        // SAFETY: reads a flag of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
     }
 
     #[test]

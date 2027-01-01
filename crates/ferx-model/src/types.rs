@@ -1,3 +1,4 @@
+use crate::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
 use std::collections::HashMap;
 
@@ -972,34 +973,26 @@ impl DoseAttr {
     /// ODE-only) and on the compartment existing. `alag` and `lagtime` both map
     /// to [`DoseAttr::Lag`], matching the existing bare `alag`/`lagtime` aliases.
     pub fn from_indexed_name(name: &str) -> Option<(DoseAttr, usize)> {
-        // The prefixes are mutually exclusive — no name starts with two of them,
-        // and none is a prefix of another (`lagtime`/`alag`/`f`/`d`/`r` all differ
-        // in their first byte except the two lag aliases, which are disjoint) — so
-        // the iteration order does not affect the result.
-        for (prefix, attr) in [
-            ("lagtime", DoseAttr::Lag),
-            ("alag", DoseAttr::Lag),
-            ("f", DoseAttr::F),
-            ("d", DoseAttr::Duration),
-            ("r", DoseAttr::Rate),
-        ] {
-            let Some(head) = name.get(..prefix.len()) else {
-                continue;
-            };
-            if head.eq_ignore_ascii_case(prefix) {
-                let suffix = &name[prefix.len()..];
-                // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
-                // (non-numeric or empty suffixes) are not attributes.
-                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(cmt) = suffix.parse::<usize>() {
-                        if cmt >= 1 {
-                            return Some((attr, cmt));
-                        }
-                    }
-                }
-            }
+        // The prefixes differ in their first byte, so it picks the one to test (this runs over
+        // every parameter name at every prediction, through `has_lagtime`).
+        let (prefix, attr) = match name.as_bytes().first()?.to_ascii_lowercase() {
+            b'l' => ("lagtime", DoseAttr::Lag),
+            b'a' => ("alag", DoseAttr::Lag),
+            b'f' => ("f", DoseAttr::F),
+            b'd' => ("d", DoseAttr::Duration),
+            b'r' => ("r", DoseAttr::Rate),
+            _ => return None,
+        };
+        let suffix = name
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| &name[prefix.len()..])?;
+        // The suffix must be a pure positive integer; `f_bio`, `cl`, etc.
+        // (non-numeric or empty suffixes) are not attributes.
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
-        None
+        suffix.parse().ok().filter(|&cmt| cmt >= 1).map(|cmt| (attr, cmt))
     }
 }
 
@@ -2090,9 +2083,9 @@ impl Subject {
         same_instant(&self.obs_times, j, k)
     }
 
-    /// Time after dose at observation `j`, from the data alone — no lag time,
-    /// steady-state aware (a `SS` dose with an interval contributes the most
-    /// recent implied dose time) — with the **dose-group convention for a dose
+    /// Time after dose at observation `j`, from the data alone — no lag time, and an
+    /// `SS=1` dose counts at its own record only, with no later implied doses
+    /// (#3786) — with the **dose-group convention for a dose
     /// and an observation at the same time**: an observation at exactly the time of
     /// a non-`SS` dose belongs to the *previous* dose, whichever side of the
     /// dose record it sits on, so a trough drawn at the dosing time reads
@@ -2166,7 +2159,7 @@ impl Subject {
     /// observation `j`, NONMEM's record-order convention (a dose record ahead
     /// of an observation at the same `TIME` is the most recent dose, `TAD =
     /// 0`) and the same tie rule as the lag-aware `tad_at_time` in
-    /// `api/output_columns.rs`. Steady-state aware, no lag time, `NaN` before
+    /// `api/output_columns.rs`. No lag time, `NaN` before
     /// the first dose. See [`Self::time_after_dose`] for why the `TAD`
     /// built-in reads the same-time trough differently.
     ///
@@ -2218,14 +2211,7 @@ impl Subject {
                 DataTadTie::DoseGroup if d.ss => d.time <= obs_t,
                 DataTadTie::DoseGroup => d.time < obs_t - 1e-12,
             })
-            .map(|d| {
-                if d.ss && d.ii > 0.0 {
-                    let elapsed = obs_t - d.time;
-                    obs_t - elapsed.rem_euclid(d.ii)
-                } else {
-                    d.time
-                }
-            })
+            .map(|d| d.time)
             .fold(f64::NEG_INFINITY, f64::max);
         if last_eff.is_finite() {
             obs_t - last_eff
@@ -3038,7 +3024,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = chol[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -3122,7 +3108,7 @@ impl OmegaMatrix {
         for i in 0..n {
             let lii = l[(i, i)];
             if lii > 0.0 {
-                log_det += lii.ln();
+                log_det += lii.pln();
             } else {
                 log_det = f64::INFINITY;
                 break;
@@ -4261,10 +4247,15 @@ impl RuvMagnitude {
         self.per_endpoint.get(&spec.obs_key(subject, j))
     }
 
+    /// [`Self::reads_prediction`] for the rows of endpoint `key` alone.
+    pub(crate) fn key_reads_prediction(&self, key: usize) -> bool {
+        self.fns_for_key(key).1.iter().any(|p| p.is_some())
+    }
+
     /// The per-sigma programs endpoint `key` reads: its own when the block has an
     /// entry for it, else the single-endpoint tables.
     fn fns_for_key(&self, key: usize) -> (&[Option<RuvMagFn>], &[Option<PredMagnitude>]) {
-        match self.per_endpoint.get(&key) {
+        match by_cmt(&self.per_endpoint, key) {
             Some(ep) => (&ep.per_sigma, &ep.per_sigma_pred),
             None => (&self.per_sigma, &self.per_sigma_pred),
         }
@@ -4647,6 +4638,12 @@ impl AnalyticReadout {
     }
 }
 
+/// The entry of `cmt` in a map keyed by compartment or endpoint. A model has a handful, read for
+/// every observation of every evaluation: passing over them costs less than hashing the key.
+pub(crate) fn by_cmt<V>(map: &HashMap<usize, V>, cmt: usize) -> Option<&V> {
+    map.iter().find(|&(&k, _)| k == cmt).map(|(_, v)| v)
+}
+
 /// How the structural model's raw output is mapped to the observed `DV`.
 ///
 /// Set by the `[scaling]` block in `.ferx` model files. The convention is
@@ -4725,7 +4722,7 @@ impl ScalingSpec {
             Self::None => return 1.0,
             Self::ScalarScale(k) => *k,
             Self::ExpressionScale { scale_fn, .. } => scale_fn(theta, eta, covariates, pk),
-            Self::PerCmt(map) => match map.get(&cmt) {
+            Self::PerCmt(map) => match by_cmt(map, cmt) {
                 // Nested PerCmt is rejected at parse time; a hand-constructed CompiledModel
                 // that bypasses validation lands here and gets NaN (loud failure → NaN OFV)
                 // rather than 1.0, which would silently mis-scale a release-build fit (PR #85).
@@ -4931,6 +4928,10 @@ pub struct CovariateMuRef {
     /// the group — it forces the prior-plus-data engine, which evaluates the
     /// observation term with the shift applied.
     pub(crate) eta_shared: bool,
+    /// Whether a θ of this typical value or its η reaches the predictions by a route that a step
+    /// holding the `φ_i` of the groups and single anchors does not hold, conditions and dose
+    /// attributes counted.
+    pub(crate) moves_predictions: bool,
     /// [`Self::read_outside_groups`] with the taint also stopped at every
     /// recorded **single-anchor** statement (`V2 = TVV2 * exp(ETA_V2)`, see
     /// [`Self::colliding_anchors`]).
@@ -5601,6 +5602,9 @@ pub struct CompiledModel {
     /// `density` (κ positions `0..n_kappa`); every occasion's κ follows it. Empty for
     /// Gaussian IOV.
     pub kappa_densities: Vec<crate::stats::eta_density::EtaDensity>,
+    /// The model with its random effects in normal scores, where a density has an edge or a kink
+    /// (`stats::normal_scores`), or why it has none; `None` where nothing asks for one.
+    pub normal_scores: Option<Result<Box<crate::stats::normal_scores::NormalScores>, String>>,
     pub pk_param_fn: PkParamFn,
     pub n_theta: usize,
     /// Number of between-subject variability (BSV) ETAs.
@@ -5883,6 +5887,8 @@ pub struct CompiledModel {
     /// closed-form model has no stall stop; [`FitOptions::inner_kick`] turns it on everywhere). `[odes]` switches and η-moved event
     /// times are kinks it does not detect.
     pub prediction_has_kink: bool,
+    /// What [`Self::jump_axes`] reads; `None` says that every random effect may move a jump.
+    pub jump_sources: Option<crate::parser::jump_sources::JumpSources>,
     /// The individual parameters ([`Self::indiv_param_names`]) that read a random effect.
     pub eta_params: Vec<usize>,
     /// Per-ETA transformation metadata derived from the `[individual_parameters]`
@@ -6054,8 +6060,10 @@ impl AbsorptionOdeEquivalent {
     /// as a parse warning rather than failing the primary parse (#1008). The source contains
     /// no `pk one_cpt_transit`/…/`pk two_cpt_ig` line, so this parse cannot recurse into the
     /// desugar that produced it.
-    pub(crate) fn build(source: &str) -> Result<Self, String> {
-        let built = crate::parser::model_parser::parse_model_string(source)?;
+    pub(crate) fn build(source: &str, normal_scores: bool) -> Result<Self, String> {
+        use crate::parser::model_parser::{parse_full_model_with, ParseBindings};
+        let bindings = ParseBindings { normal_scores, ..ParseBindings::default() };
+        let built = parse_full_model_with(source, &bindings)?.model;
         Ok(Self { built: Box::new(built) })
     }
 
@@ -6151,6 +6159,15 @@ pub struct FremConfig {
     pub covariate_sigma_index: usize,
 }
 
+impl FremConfig {
+    /// The `(θ, η)` of observation `j`'s prediction where it is a covariate's
+    /// pseudo-observation: the one test for a row the residual covariance does not hold.
+    pub(crate) fn row(&self, subject: &Subject, j: usize) -> Option<(usize, usize)> {
+        let kind = subject.fremtype.get(j).filter(|&&t| t > 0)?;
+        self.fremtype_to_indices.get(kind).copied()
+    }
+}
+
 /// Inner-loop (per-subject EBE) gradient method.
 ///
 /// The inner optimizer is BFGS; what differs across variants is how the
@@ -6197,6 +6214,37 @@ thread_local! {
     /// `None` outside any fit-scoped call (and on every worker of the shared pool), which
     /// reads as "not forced".
     static LOCAL_FORCED_FD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Whether this thread's scope lifts `gradient = fd`, the model's flag included (#3721): a
+    /// FOCE verification leg takes the exact gradient wherever the model has one.
+    static LOCAL_FD_LIFTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install the lift of `gradient = fd` for a pool worker's whole lifetime.
+pub fn install_worker_fd_lift() {
+    LOCAL_FD_LIFTED.set(true);
+}
+
+/// Restores the lift that was in force before [`arm_fd_lift`].
+#[must_use = "the lift ends as soon as this guard drops"]
+pub struct FdLiftGuard {
+    prev: bool,
+}
+
+/// Lifts `gradient = fd` on this thread (`false`: does not) until the guard drops. A nested
+/// call arms its own value, so it never reads the enclosing call's.
+pub fn arm_fd_lift(lifted: bool) -> FdLiftGuard {
+    FdLiftGuard { prev: LOCAL_FD_LIFTED.replace(lifted) }
+}
+
+/// Whether this thread's scope lifts `gradient = fd`.
+pub fn fd_is_lifted() -> bool {
+    LOCAL_FD_LIFTED.get()
+}
+
+impl Drop for FdLiftGuard {
+    fn drop(&mut self) {
+        LOCAL_FD_LIFTED.set(self.prev);
+    }
 }
 
 /// Install `fd` for a pool worker's whole lifetime (its `start_handler`).
@@ -6232,9 +6280,11 @@ impl GradientMethod {
     /// **The one predicate** every consumer of the flag reads — the outer gradient and the
     /// `auto` optimizer pick, the inner η-gradient route, the covariance R-matrix scope and
     /// the IOV FD reason. A union, like [`GradientMethod::effective`]: `Fd` from either side
-    /// wins and `Auto` is neutral.
+    /// wins and `Auto` is neutral. Except in a scope that lifts it ([`arm_fd_lift`]).
     pub(crate) fn forced_fd(model: &CompiledModel) -> bool {
-        model.gradient_method == GradientMethod::Fd || LOCAL_FORCED_FD.get().unwrap_or(false)
+        !LOCAL_FD_LIFTED.get()
+            && (model.gradient_method == GradientMethod::Fd
+                || LOCAL_FORCED_FD.get().unwrap_or(false))
     }
 
     /// The gradient method the outer loop will actually use for this
@@ -6511,6 +6561,9 @@ impl CompiledModel {
         // Runs whether or not the primary carries an `ode_spec`.
         if let Some(eq) = self.absorption_ode_equivalent.as_mut() {
             eq.sync_solver_opts(opts);
+        }
+        if let Some(Ok(scores)) = self.normal_scores.as_mut() {
+            scores.model.sync_ode_solver_opts(opts);
         }
     }
 
@@ -7137,6 +7190,22 @@ impl CompiledModel {
     pub(crate) fn residual_cov_with<'a>(
         &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
     ) -> crate::stats::residual_error::ResidualCov<'a> {
+        // An SDE model's filter conditions each row on those before it, its `correlation` line
+        // included (`ekf_rows`): the rows it leaves to score are independent.
+        match self.is_sde() {
+            true => crate::stats::residual_error::ResidualCov {
+                pairs,
+                serial: None,
+                frem: self.frem_config.as_ref(),
+            },
+            false => self.residual_draw_cov(pairs, theta),
+        }
+    }
+
+    /// The covariance of the residual errors themselves, which a simulation draws.
+    pub fn residual_draw_cov<'a>(
+        &'a self, pairs: &'a [ResidualCorrelation], theta: &[f64],
+    ) -> crate::stats::residual_error::ResidualCov<'a> {
         let serial = self.residual_serial.as_ref().map(|s| {
             crate::stats::residual_error::SerialCov {
                 kind: s.kind,
@@ -7146,7 +7215,8 @@ impl CompiledModel {
                 rho: theta.get(s.rho_theta).copied().unwrap_or(f64::NAN),
             }
         });
-        crate::stats::residual_error::ResidualCov { pairs, serial }
+        let frem = self.frem_config.as_ref();
+        crate::stats::residual_error::ResidualCov { pairs, serial, frem }
     }
 
     /// Can this model's residual covariance `R` couple two observation rows? The
@@ -7389,7 +7459,7 @@ impl CompiledModel {
     pub fn residual_var_scale(&self, eta: &[f64]) -> f64 {
         match self.residual_error_eta {
             Some(k) => match eta.get(k) {
-                Some(&e) => (2.0 * e).exp(),
+                Some(&e) => (2.0 * e).pexp(),
                 None => 1.0,
             },
             None => 1.0,
@@ -8471,7 +8541,7 @@ pub enum WarningCode {
     /// eval-1 optimizer `Failure` (#826).
     FlatParameter,
     /// An ODE-solver diagnostic from the post-fit pass (#1080 Part B): steps clamped at the
-    /// minimum step size (a stability-limited, freeze-padded segment), a stiff escalation the
+    /// minimum step size (a stability-limited segment), a segment that stopped short, a stiff escalation the
     /// `auto` guard discarded, or a segment cut short by `ode_stiff_abort_after`. Distinct
     /// from the optimizer codes — it says the *integration* under the final estimates was not
     /// clean, whatever the optimizer made of it.
@@ -8664,6 +8734,8 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // A token arm ahead of the prose ones, whose "covariance step" arms read failure.
         (WarningSeverity::Warning, WarningCode::CovarianceStep)
     } else if lower.starts_with("w_density_foce_conditional")
+        // The same kind of finding: what the stage's objective is worth on this model.
+        || lower.starts_with("w_likelihood_not_smooth")
         || lower.starts_with("w_density_no_objective")
     {
         // #2669: what a density fit's objective is. Token arm ahead of the prose ones, whose
@@ -8862,6 +8934,10 @@ pub fn classify_warning(raw: &str) -> WarningEntry {
         // placed with the other token arm, ahead of the prose ones — the message names
         // methods and quotes counters, and "did not converge" style prose could plausibly be
         // added to it later without anyone remembering this chain exists.
+        (WarningSeverity::Warning, WarningCode::OdeSolver)
+    } else if lower.contains("w_ode_solve_unfinished") {
+        // Solves that stopped short, during the fit and at its estimates. Its own token, ahead
+        // of the prose arms: the message says "objective" and "final estimates".
         (WarningSeverity::Warning, WarningCode::OdeSolver)
     } else if lower.contains("w_fd_jacobian_not_tightened") {
         // #2701: a finite-difference `H` at the final estimates ran at the fit's tolerance
@@ -10655,8 +10731,10 @@ pub struct FitOptions {
     /// opinion" and yields to a model file that pinned one (#1212).
     pub ode_reltol: f64,
     /// RK45 ODE solver absolute tolerance (`[fit_options] ode_abstol`).
-    /// Default `1e-6`, which `fit()` scales down when the observations or doses are smaller
-    /// than 1 and the user did not set the key (#2960). See [`FitOptions::ode_reltol`].
+    /// Default `1e-6`. Where the user did not set the key, `fit()` starts from `1e-8` with
+    /// `laplace` in the method chain (#3757), and scales either down when the observations or
+    /// doses are smaller than 1 (#2960). A caller who assigns exactly `1e-6` has set it only if
+    /// `user_set_keys` names it. See [`FitOptions::ode_reltol`].
     pub ode_abstol: f64,
     /// RK45 ODE solver maximum step count per integration segment
     /// (`[fit_options] ode_max_steps`). Default `10000`. Raise if a tight
@@ -10680,9 +10758,9 @@ pub struct FitOptions {
     ///
     /// A clamp means the step failed its error test and was accepted anyway because `dt`
     /// could not shrink further, i.e. the segment is stability-limited rather than
-    /// accuracy-limited. Setting a budget bounds what such a segment costs; the tail it
-    /// did not integrate is freeze-padded with the last state, so this is a
-    /// cost/accuracy trade, not a free win — the fit's ODE-solver warning reports how
+    /// accuracy-limited. Setting a budget bounds what such a segment costs; the output
+    /// times it did not reach are `NaN`, so the parameter point is rejected: a trade, not a
+    /// free win — the fit's ODE-solver warning reports how
     /// many segments were cut short. Prefer `ode_method = auto` (the default) or a named
     /// stiff method first; reach for this when a fit is grinding and you want it to say
     /// so quickly. Copied onto `OdeSpec::solver_opts` via
@@ -11433,7 +11511,7 @@ pub struct FitOptions {
     /// initials; starts 1..n are perturbed by `start_sigma`.
     pub n_starts: usize,
     /// Perturbation size for starts 1..n: log-packed θ × `exp(N(0, start_sigma))`,
-    /// identity-packed θ + `start_sigma * N(0,1)`. Default `0.3`.
+    /// identity-packed θ + `start_sigma * N(0,1)`; a `FIX` θ keeps its value. Default `0.3`.
     pub start_sigma: f64,
     /// RNG seed for the multi-start perturbations (independent of `saem_seed`); `None` → 42.
     pub multi_start_seed: Option<u64>,
@@ -11880,6 +11958,12 @@ pub enum SaemKernel {
     /// with a warning. A subject without a curvature uses the random walk until its next
     /// refresh. Neither gate reads a clock, so seeded fits are reproducible.
     Imh,
+    /// One Hamiltonian Monte Carlo transition per subject and iteration, jointly over η and the
+    /// occasion effects, scaled by the curvature at the subject's conditional mode, where the
+    /// chains start. Nothing is tuned. A θ without a random effect moves together with every η
+    /// in the M-step. A subject the AD engine has no gradient or curvature for keeps the random
+    /// walk.
+    Hmc,
 }
 
 /// Which solver moves the SAEM numerical θ/σ M-step (`[fit_options] mstep_solver`,

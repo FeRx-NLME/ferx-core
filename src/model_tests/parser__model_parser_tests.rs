@@ -2771,7 +2771,7 @@ fn analytical_lag_mapping_read_in_scaling_is_rejected() {
 #[test]
 fn analytical_dose_attr_read_in_initial_conditions_is_accepted() {
     // Scope floor, and the one surface the #1004 rule must NOT claim. An analytical
-    // init amount is not a dose: `pk::analytical_init_concentration_g` propagates it
+    // init amount is not a dose: `pk::init_concentrations_g` propagates it
     // with `F = 1` and no lag ("an initial condition is not an absorbed dose, so
     // bioavailability does not apply"), so `init(depot) = F * 500` — the
     // bioavailable residue of a pre-study 500 mg dose — applies `F` exactly once,
@@ -3948,8 +3948,12 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     assert_eq!(opts.saem_kernel, SaemKernel::Imh);
     assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
     assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk);
-    let err = apply_fit_option(&mut opts, "saem_kernel", "hmc").expect_err("unknown kernel");
-    assert!(err.contains("rw/imh") && err.contains("hmc"), "got: {err}");
+    let err = apply_fit_option(&mut opts, "saem_kernel", "gibbs").expect_err("unknown kernel");
+    assert!(err.contains("rw/imh/hmc") && err.contains("gibbs"), "got: {err}");
+    assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk, "a refused value changed the kernel");
+    assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "HMC"), Ok(true));
+    assert_eq!(opts.saem_kernel, SaemKernel::Hmc);
+    assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
 
     // Each message is asserted whole: every clause is something the user reads
     // (what the key is, the bound, the value they wrote), so deleting any of them
@@ -15870,6 +15874,44 @@ fn parse_indexed_expr(src: &str) -> Expression {
     expr
 }
 
+/// A sign takes the whole power after it, as in NM-TRAN and R. Expected values are by hand, at
+/// `X = 3`, `Y = 2`. Mutations: `parse_mul_div` calling `parse_power`; the tokenizer folding the
+/// sign into a literal base. What must not move is here too: a base in parentheses, a sign in the
+/// exponent, and a sign in front of a product or `mod`.
+#[test]
+fn a_leading_minus_applies_to_the_whole_power() {
+    let rows = [
+        ("-X^2", -9.0),
+        ("2 * -X^2", -18.0),
+        ("18 / -X^2", -2.0),
+        ("--X^2", 9.0),
+        ("-(X - 1)^2", -4.0),
+        ("-X^0.5", -3f64.powf(0.5)),
+        ("-exp(0)^2", -1.0),
+        ("1 - X^2", -8.0),
+        ("(-X)^2", 9.0),
+        ("Y^-1", 0.5),
+        ("-Y^-1", -0.5),
+        ("-X * Y", -6.0),
+        ("-X mod Y", 1.0),
+        // A number as the base, whose sign the tokenizer could keep for itself.
+        ("-2^2", -4.0),
+        ("- 2 ^ 2", -4.0),
+        ("--2^2", 4.0),
+        ("10 - -2^2", 14.0),
+        ("3 * -.5^Y", -0.75),
+        ("-2e0^X", -8.0),
+        ("(-2)^2", 4.0),
+        ("X^-2", 1.0 / 9.0),
+        ("-2 * Y^2", -8.0),
+    ];
+    for (src, want) in rows {
+        let expr = parse_indexed_expr(src);
+        let got = eval_expression_indexed(&expr, &[], &[], &[], &[3.0, 2.0], &[]);
+        assert!((got - want).abs() < 1e-12, "{src}: {got}, not {want}");
+    }
+}
+
 /// `clamp(x, lo, hi)` is defined as the nested form it replaces, so on every
 /// finite `x` the two must agree — including *on* both bounds, where the branch
 /// taken decides which of two equal values is returned. (`NaN` is the one input
@@ -17405,7 +17447,9 @@ fn dm_reference(e: &Expression, vars: &[Dm], covs: &[f64], time: f64) -> Dm {
                 BinOp::Mul => a * b,
                 BinOp::Div if b.value.abs() < 1e-30 => Dm::constant(0.0),
                 BinOp::Div => a / b,
-                BinOp::Mod | BinOp::Shape(..) => unreachable!("not used by these fixtures"),
+                BinOp::Mod | BinOp::Shape(..) | BinOp::Args => {
+                    unreachable!("not used by these fixtures")
+                }
             }
         }
         Expression::UnaryFn(name, arg) if name == "exp" => {
@@ -25257,7 +25301,7 @@ fn magnitude_expression_reads_tad() {
 /// `Subject::time_after_dose` is the data TAD with the dose-group convention:
 /// an observation at exactly a non-SS dose's time belongs to the previous dose
 /// (`dose@0, dose@24, obs@24` → `24`, not `0`; at the first dose, group `0`),
-/// steady-state aware, and a pre-dose observation is dose group `0` — its
+/// past `II` after an `SS=1` dose too, and a pre-dose observation is dose group `0` — its
 /// offset from the subject's first pre-dose record, `0` for a lone baseline
 /// sample. The sdtab fallback `time_after_dose_at_or_before` keeps NONMEM's
 /// record-order `0` on the same-time row and `NaN` before the first dose.
@@ -25330,7 +25374,7 @@ fn subject_time_after_dose_is_the_data_tad() {
         0.0,
         "an observation at an SS dose's time stays with that dose (no swap)"
     );
-    assert_eq!(ss.time_after_dose(1), 2.0, "SS with II=12: last implied dose at 24");
+    assert_eq!(ss.time_after_dose(1), 26.0, "past II: SS=1 gives no later dose (#3786)");
     // An SS dose at the observation's time counts under the dose-group rule
     // even when a non-SS dose precedes it.
     let ss_later = Subject {
@@ -35969,7 +36013,7 @@ fn slot_resolved_ctmm_generator_is_the_map_walk() {
     cov.insert("EFF".into(), 123.0);
     let at = |state: &[f64]| tree.generator(&[0.3, -1.2], &[0.0], &cov, state);
     assert_ne!(at(&[0.0, 0.0]), at(&[3.25, 0.125]));
-    assert_eq!(at(&[0.0, 0.0])[(1, 0)], (-1.2f64).exp());
+    assert_eq!(at(&[0.0, 0.0])[(1, 0)], ferx_model::math::exp(-1.2));
 }
 
 // ── #2544: a one-line additive typical value is a mu-reference ───────────────
@@ -36117,20 +36161,15 @@ fn a_later_one_line_additive_mu_ref_clears_the_class_aware_entry() {
         "via a local"
     );
     assert_eq!(class_anchors(&via_local, "ETA_CL"), None, "via a local");
-    // (ii) The later line's θ also reaches the model through `V`, which the structural
-    // model reads: `mu_refs` drops it, so the class-aware entry must stay. Dies under:
-    // the mixture scan's `outside_idents` emptied.
+    // (ii) The later line replaces the first, so the data read neither class θ through it even
+    // where that line is no mu-reference.
     let shared = mixture_model_with_indiv(
         2,
         "  CL = if (MIXNUM == 1) TVCL1 * exp(ETA_CL) else TVCL2 * exp(ETA_CL)\n  \
          CL = TVCL3 + 0.1 * WT + ETA_CL\n  V = TVV + 0 * TVCL3",
     );
     assert!(!shared.mu_refs.contains_key("ETA_CL"), "θ read elsewhere");
-    assert_eq!(
-        class_anchors(&shared, "ETA_CL"),
-        Some(vec!["TVCL1".to_string(), "TVCL2".to_string()]),
-        "θ read elsewhere"
-    );
+    assert_eq!(class_anchors(&shared, "ETA_CL"), None, "the line is dead");
 }
 
 /// T2 control (#2544): the exclusivity gate is for the BSV M-step and leaves
@@ -36191,7 +36230,7 @@ fn the_not_mu_referenced_advice_over_the_additive_input_space() {
             "two-term, theta read elsewhere",
             "  E0 = TVE0 + ETA_E0\n  BASE = E0 + PLACEBO\n  ETAX_USE = ETA_X",
             " + 0 * TVE0",
-            "That THETA and that ETA must reach the model only through that line",
+            "In every form the THETA and the ETA must reach the model only through that line",
         ),
     ];
     for (label, indiv, extra, says) in rows {

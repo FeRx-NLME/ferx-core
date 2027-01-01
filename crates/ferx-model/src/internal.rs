@@ -930,6 +930,7 @@ impl sealed::Sealed for ErrorSpec {}
 pub trait OdeSolverStatsInternal: sealed::Sealed + Sized {
     fn kept_clamped_steps(&self) -> usize;
     fn kept_unfinished_segments(&self) -> usize;
+    fn stopped_short_segments(&self) -> usize;
     fn merge(&mut self, other: &OdeSolverStats);
 }
 impl OdeSolverStatsInternal for OdeSolverStats {
@@ -938,6 +939,9 @@ impl OdeSolverStatsInternal for OdeSolverStats {
     }
     fn kept_unfinished_segments(&self) -> usize {
         OdeSolverStats::kept_unfinished_segments(self)
+    }
+    fn stopped_short_segments(&self) -> usize {
+        OdeSolverStats::stopped_short_segments(self)
     }
     fn merge(&mut self, other: &OdeSolverStats) {
         OdeSolverStats::merge(self, other)
@@ -1083,6 +1087,8 @@ pub trait CovariateMuRefFields: sealed::Sealed + Sized {
     fn colliding_anchors(&self) -> &Vec<CovariateMuRef>;
     fn colliding_anchors_mut(&mut self) -> &mut Vec<CovariateMuRef>;
     fn eta_shared(&self) -> bool;
+    fn moves_predictions(&self) -> bool;
+    fn moves_predictions_mut(&mut self) -> &mut bool;
     fn eta_shared_mut(&mut self) -> &mut bool;
     fn read_outside_groups(&self) -> &Vec<String>;
     fn read_outside_groups_mut(&mut self) -> &mut Vec<String>;
@@ -1100,6 +1106,12 @@ impl CovariateMuRefFields for CovariateMuRef {
     }
     fn eta_shared(&self) -> bool {
         self.eta_shared
+    }
+    fn moves_predictions(&self) -> bool {
+        self.moves_predictions
+    }
+    fn moves_predictions_mut(&mut self) -> &mut bool {
+        &mut self.moves_predictions
     }
     fn eta_shared_mut(&mut self) -> &mut bool {
         &mut self.eta_shared
@@ -1176,6 +1188,12 @@ pub trait IndivParamPartialsFields: sealed::Sealed + Sized {
     fn lognormal_eta_chain(&self) -> Option<bool>;
     fn lognormal_eta_chain_mut(&mut self) -> &mut Option<bool>;
     fn mu_fold(&self) -> &MuFoldSpec;
+    fn beside_phi(&self) -> &std::collections::HashSet<String>;
+    fn beside_phi_mut(&mut self) -> &mut std::collections::HashSet<String>;
+    fn withheld_thetas(&self) -> &std::collections::HashSet<String>;
+    fn stepped_thetas(&self) -> &std::collections::HashSet<String>;
+    fn exclusive_etas(&self) -> &[usize];
+    fn exclusive_etas_mut(&mut self) -> &mut Vec<usize>;
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec;
     fn mu_ref_owners(&self) -> &std::collections::BTreeMap<String, String>;
     fn mu_ref_owners_mut(&mut self) -> &mut std::collections::BTreeMap<String, String>;
@@ -1231,6 +1249,24 @@ impl IndivParamPartialsFields for IndivParamPartials {
     }
     fn mu_fold(&self) -> &MuFoldSpec {
         &self.mu_fold
+    }
+    fn beside_phi(&self) -> &std::collections::HashSet<String> {
+        &self.beside_phi
+    }
+    fn beside_phi_mut(&mut self) -> &mut std::collections::HashSet<String> {
+        &mut self.beside_phi
+    }
+    fn withheld_thetas(&self) -> &std::collections::HashSet<String> {
+        &self.withheld_thetas
+    }
+    fn stepped_thetas(&self) -> &std::collections::HashSet<String> {
+        &self.stepped_thetas
+    }
+    fn exclusive_etas(&self) -> &[usize] {
+        &self.exclusive_etas
+    }
+    fn exclusive_etas_mut(&mut self) -> &mut Vec<usize> {
+        &mut self.exclusive_etas
     }
     fn mu_fold_mut(&mut self) -> &mut MuFoldSpec {
         &mut self.mu_fold
@@ -1495,7 +1531,12 @@ pub trait EtaDensityInternal: sealed::Sealed + Sized {
     fn kind(&self) -> DensityKind;
     fn is_truncated(&self) -> bool;
     fn has_margins(&self) -> bool;
+    /// Whether its kind, or one of its margins, ends where it is positive.
+    fn has_edge(&self) -> bool;
     fn diagonal_omega(&self) -> bool;
+    /// `F(z)` of the group's one effect at its latent `z`, variance `w` and `shapes`; not of a
+    /// truncated kind.
+    fn latent_cdf<T: crate::sens::num::PkNum>(&self, z: f64, w: T, shapes: &[T]) -> Option<T>;
     fn local_mstep_group(&self) -> Self;
     fn normal_copula_group(etas: Vec<usize>) -> Self;
     #[cfg(any(test, feature = "test-support"))]
@@ -1517,6 +1558,13 @@ impl EtaDensityInternal for EtaDensity {
     }
     fn is_truncated(&self) -> bool {
         self.trunc.is_some()
+    }
+    fn latent_cdf<T: crate::sens::num::PkNum>(&self, z: f64, w: T, shapes: &[T]) -> Option<T> {
+        let x = T::from_f64(self.kind.map().apply(z));
+        crate::stats::eta_density::kinds::eta_cdf(self.kind, x, w, shapes)
+    }
+    fn has_edge(&self) -> bool {
+        self.margins.iter().chain([&self.kind]).any(|k| k.has_edge())
     }
     fn has_margins(&self) -> bool {
         !self.margins.is_empty()

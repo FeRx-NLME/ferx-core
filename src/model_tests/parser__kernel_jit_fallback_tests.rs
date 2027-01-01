@@ -11,11 +11,8 @@ use ferx_model::parser::model_parser::rhs_regcode::ir::Func;
 use ferx_model::parser::model_parser::rhs_regcode::ir::Inst;
 use ferx_model::parser::model_parser::rhs_regcode::ir::Layout;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::record_fixed;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::record_repeat;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::Found;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::fixed::SolveFn;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::matrix::record_mat;
-use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::matrix::MatOp;
 use ferx_model::parser::model_parser::rhs_regcode::kernel_jit::ode_loop::LoopSpec;
 use ferx_model::parser::model_parser::rhs_regcode::Flat;
 use ferx_model::parser::model_parser::rhs_regcode::Unary;
@@ -767,9 +764,11 @@ const ONE_CPT_SS_INFUSION: &str = r#"[data]
   covariance = false
 "#;
 
-/// An overlapping steady-state infusion (`dur = AMT/RATE = 10 > II = 6`) sums its still-running
+/// An overlapping steady-state infusion (`dur = AMT/RATE = 10 > II = 6`) counts its still-running
 /// pulses by the phase's value; a recording guards that count instead of reading the value
-/// (`mode_infusion_ss`). Control: the non-overlapping twin (`II = 12`).
+/// (`mode_infusion_ss`). Control: the non-overlapping twin (`II = 12`). With an estimated
+/// duration (`D1`, about 20 h) the plan also carries the derivatives by it, into the central
+/// compartment and through a depot (#3761).
 #[test]
 fn an_overlapping_steady_state_infusion_plans_without_fallback() {
     let data = "ID,TIME,EVID,MDV,DV,AMT,RATE,CMT,II,SS
@@ -780,9 +779,23 @@ fn an_overlapping_steady_state_infusion_plans_without_fallback() {
 ";
     let plain = data.replace("100,1,6,1", "100,1,12,1");
     assert_ne!(plain, data);
+    let modeled = data.replace("1000,100,1,6,1", "1000,-2,1,6,1");
+    assert_ne!(modeled, data);
+    let timed = ONE_CPT_SS_INFUSION
+        .replace(
+            "  omega ETA_CL",
+            "  theta TVD(20.0, 1.0, 200.0)\n  omega ETA_D ~ 0.1\n  omega ETA_CL",
+        )
+        .replace("[structural_model]", "  D1 = TVD * exp(ETA_D)\n[structural_model]");
+    let depot = timed
+        .replace("[structural_model]", "  KA = 0.7\n[structural_model]")
+        .replace("one_cpt_iv(cl=CL, v=V)", "one_cpt_oral(cl=CL, v=V, ka=KA)");
+    assert!(timed.contains("D1 =") && depot.contains("one_cpt_oral"));
     let gaps = [
         exact_and_matches_fd("ss overlap", ONE_CPT_SS_INFUSION, data),
         exact_and_matches_fd("ss no overlap", ONE_CPT_SS_INFUSION, &plain),
+        exact_and_matches_fd("ss overlap, estimated D1", &timed, &modeled),
+        exact_and_matches_fd("ss overlap, estimated D1, depot", &depot, &modeled),
     ];
     for g in gaps {
         assert!(g.is_finite() && g < GAP_TOL, "{g:e}");
@@ -1291,7 +1304,7 @@ fn ss_bolus_data(ii: f64) -> String {
 /// The audit's O2 (`fail_here` Point failures in `record_fixed` / the ODE segment's record-time
 /// run) named a short `II` against a slow elimination and a step-limited stiff ODE as the shapes
 /// that might reach them. Measured: neither does. A cycle count past `SS_EQUILIBRATION_CYCLES`
-/// serves as `Found::Iterated`, and a step-limited segment's freeze-padded tail is served through
+/// serves as `Found::Iterated`, and a step-limited segment's `NaN` tail is served through
 /// `LaneHook::tail`, so both fits report no `W_PLAN_FD_FALLBACK`. Pins that route: a regression
 /// that makes either decline at its record-time run puts the token back. (No mutation check
 /// was run: both cases are measured green on the unmodified tree, the sites are not reached.)

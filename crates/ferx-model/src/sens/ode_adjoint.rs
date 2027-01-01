@@ -51,8 +51,9 @@ use super::*;
 use crate::estimation::parameterization::{lower_tri_entries, unpack_params};
 use crate::sens::focei_kernel::{data_l, foce_f, focei_f_grad, inner_grad, inner_l, LikCtx, ParT};
 use crate::sens::num::vm::VmNum;
-use crate::types::ModelParameters;
+use crate::types::{ModelParameters, ResidualCorrelation};
 use nalgebra::{DMatrix, DVector};
+use std::borrow::Cow;
 
 /// The likelihood-side scope: a Gaussian diagonal-residual FOCEI subject whose `Ψ` is
 /// the plain form below. Engine-side scope is decided by each engine.
@@ -101,15 +102,7 @@ pub fn endpoint_only(model: &CompiledModel) -> bool {
 /// the public struct literal lacks them. Its `rhs` / `pk_param_fn` are opaque Rust closures
 /// that no recording can differentiate, so it is declined here and takes finite differences
 /// (#3004: the one scope gap that is not a parser model).
-///
-/// An SDE model with `block_sigma` correlations is declined too (#3126): its EKF variance rows
-/// carry ρ through the Kalman `R`, but that recording's leaves are θ‖σ only
-/// ([`ThetaLeaves`]), so the dual would silently differentiate a ρ-free `R` (FOCEI parity
-/// 3.755e-4 measured before this decline). Serving it on the dual is #3127.
 pub fn recorder_in_scope(model: &CompiledModel) -> bool {
-    if model.is_sde() && !model.residual_correlations.is_empty() {
-        return false;
-    }
     match model.ode_spec.as_ref() {
         _ if model.is_algebraic() => model
             .indiv_param_partials
@@ -123,17 +116,6 @@ pub fn recorder_in_scope(model: &CompiledModel) -> bool {
                     .is_some_and(|p| p.n_eta_axis() == model.n_eta + model.n_kappa)
         }
     }
-}
-
-/// A subject the IOV FOCE/FOCEI marginal refuses (FREM covariate rows under κ,
-/// `stats::likelihood::iov_refuses_frem`): its objective is the constant
-/// `IOV_FREM_REFUSAL_NLL`, whose derivatives of every order in every packed coordinate are
-/// exactly zero. The quadrature objectives score such a subject through their own
-/// integrand, so they are not refused here.
-pub fn marginal_refused(model: &CompiledModel, subject: &Subject, objective: Objective) -> bool {
-    model.n_kappa > 0
-        && !matches!(objective, Objective::Agq { .. })
-        && crate::stats::likelihood::iov_refuses_frem(model, subject)
 }
 
 /// The subject objective whose gradient is wanted.
@@ -271,14 +253,6 @@ pub(super) fn scope<'m>(
     }
     let seg = crate::estimation::parameterization::packed_segments(template);
     let n_iov_packed = if model.n_kappa > 0 {
-        // IOV + FREM is scored by a sentinel, not the kernel's objective (the FOCE/FOCEI
-        // callers answer it with the sentinel's exact zero derivatives before here,
-        // `marginal_refused`; what reaches this is a quadrature objective). A dense residual
-        // (a `correlation … by` line, #1082 PR5) is: the IOV marginal is the non-IOV dense
-        // one over the stacked `[η, κ]` system, on the same row-wise predicate.
-        if subject.fremtype.iter().any(|&ft| ft > 0) {
-            return None;
-        }
         lower_tri_entries(model.n_kappa, params.omega_iov.as_ref()?.diagonal).len()
     } else {
         0
@@ -393,10 +367,6 @@ pub fn subject_fixed_ebe_score_at(
     h: &DMatrix<f64>, interaction: bool,
 ) -> Option<(f64, Vec<f64>)> {
     if model.n_kappa > 0 {
-        let objective = if interaction { Objective::Focei } else { Objective::Foce };
-        if marginal_refused(model, subject, objective) {
-            return Some((crate::stats::likelihood::IOV_FREM_REFUSAL_NLL, vec![0.0; pt.x.len()]));
-        }
         // `eta_hat` is the stacked `[η̂, κ̂]`; `h` holds the BSV columns only.
         let sc = scope(model, subject, pt, eta_hat)?;
         if h.nrows() != subject.observations.len() || h.ncols() != model.n_eta {
@@ -498,7 +468,7 @@ pub fn fixed_ebe_score(
             model,
             subject,
             theta,
-            &params.sigma.values,
+            &filter_sigma(&params.sigma.values, &params.residual_correlations),
             eta_hat,
             score,
         )?
@@ -537,9 +507,32 @@ pub fn add_theta_sigma_adjoint(
     for (m, &a) in theta_adj.iter().take(theta.len()).enumerate() {
         grad[m] += a * crate::estimation::sens_outer_gradient::theta_dx_chain(template, theta, m);
     }
-    let sigma_start = crate::estimation::parameterization::packed_segments(template).sigma_start();
-    for (k, &a) in theta_adj.iter().skip(theta.len()).enumerate() {
-        grad[sigma_start + k] += a * params.sigma.values[k];
+    add_sigma_rho_adjoint(template, params, &theta_adj[theta.len().min(theta_adj.len())..], grad);
+}
+
+/// An SDE subject's adjoints of the [`filter_sigma`] slots added onto a packed gradient
+/// through σ's `exp` and ρ's `tanh`.
+fn add_sigma_rho_adjoint(
+    template: &ModelParameters, params: &ModelParameters, adj: &[f64], grad: &mut [f64],
+) {
+    for (k, &a) in adj.iter().enumerate() {
+        let (x, d1, _) = filter_sigma_chain(template, params, k);
+        grad[x] += a * d1;
+    }
+}
+
+/// Slot `k` of [`filter_sigma`]: its packed coordinate, `dv/dx` and `d²v/dx²`.
+fn filter_sigma_chain(
+    template: &ModelParameters, params: &ModelParameters, k: usize,
+) -> (usize, f64, f64) {
+    use crate::estimation::parameterization::{packed_segments, rho_chain, rho_packed_start};
+    match params.sigma.values.get(k) {
+        Some(&s) => (packed_segments(template).sigma_start() + k, s, s),
+        None => {
+            let r = k - params.sigma.values.len();
+            let rho = params.residual_correlations[r].rho;
+            (rho_packed_start(template) + r, rho_chain(rho), -2.0 * rho * rho_chain(rho))
+        }
     }
 }
 
@@ -678,9 +671,6 @@ pub fn adjoint_gradient(
         o.polishing = false;
         o.eta_polished = None;
         o.objective = None;
-    }
-    if marginal_refused(model, subject, objective) {
-        return Some(vec![0.0; pt.x.len()]);
     }
     let sc = scope(model, subject, pt, eta_hat)?;
     let objective = match objective {
@@ -1158,7 +1148,8 @@ pub fn inner_search_gradient(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
     ctx: &LikCtx, pv: &ParT<f64>, frozen: Option<&[f64]>,
 ) -> Option<Vec<f64>> {
-    let p = canonical_jets1(model, subject, lay, theta, Some(&ctx.params.sigma.values), eta)?;
+    let sigma = filter_sigma(&ctx.params.sigma.values, &ctx.params.residual_correlations);
+    let p = canonical_jets1(model, subject, lay, theta, Some(&sigma), eta)?;
     let (f, g) = p.f_g();
     inner_grad(ctx, &f, &g, eta, pv, frozen)
 }
@@ -1328,7 +1319,7 @@ pub fn apply_expression_scale<T: VmNum>(
         for y in preds.iter_mut() {
             // Production's order: the scale, then the LTBS log (`apply_output_transform`
             // left it for here).
-            *y = crate::sens::ode_provider::ltbs_readout(*y);
+            *y = crate::pk::ltbs_log_g(*y);
         }
     }
     Some(preds)
@@ -1414,10 +1405,24 @@ pub fn record_ode<T: VmNum>(
     let mr_off = MR_PLAN_OFF.with(|c| c.get());
     #[cfg(not(any(test, feature = "test-support")))]
     let mr_off = false;
-    if let Some(s) =
-        crate::pk::modified_release::mr_scope(model, subject, theta, eta).filter(|_| !mr_off)
+    if let Some(s) = crate::pk::modified_release::mr_scope_any_domain(model, subject, theta, eta)
+        .filter(|_| !mr_off)
     {
-        return record_modified_release(model, subject, &s, th, et, prog);
+        // [`mr_scope`](crate::pk::modified_release::mr_scope)'s test of the point, made on the
+        // recording's values: whichever engine records below, the plan's guard holds only
+        // where a recording would pick the same one (#3745).
+        let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
+        let params: Vec<T> =
+            by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
+        let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
+            s.spec,
+            &s.disp,
+            &params,
+            &subject.covariates,
+        )?;
+        if !crate::pk::modified_release::routes_flip(s.spec, &dp, &params) {
+            return record_modified_release(model, subject, &s, th, et, &by_slot, &params, &dp);
+        }
     }
     if static_walk_subject_supported(model, subject) {
         let pk = (model.pk_param_fn)(theta, eta, &subject.covariates, 0.0);
@@ -1487,31 +1492,24 @@ thread_local! {
 /// Admission (`mr_scope`) is the value path's own gate, so value and plan serve one set of
 /// subjects; a point where a recorded branch (a flip-flop domain, a non-positive slope) flips
 /// fails the plan's guard and is re-recorded, where the gate declines to the ODE walk.
+#[allow(clippy::too_many_arguments)]
 pub fn record_modified_release<T: VmNum>(
     model: &CompiledModel, subject: &Subject, s: &crate::pk::modified_release::MrScope<'_>,
-    th: &ThetaLeaves<'_, T>, et: &[T], prog: &crate::parser::model_parser::IndivParamProgram,
+    th: &ThetaLeaves<'_, T>, et: &[T], by_slot: &[Option<T>], params: &[T],
+    dp: &crate::pk::modified_release::DispParams<T>,
 ) -> Option<Vec<T>> {
     use crate::types::{PK_IDX_F, PK_IDX_LAGTIME};
-    let by_slot = taped_params(model, prog, s.pk.values.len(), th, et, &subject.covariates);
-    let params: Vec<T> =
-        by_slot.iter().zip(&s.pk.values).map(|(d, &v)| d.unwrap_or(T::from_f64(v))).collect();
-    let dp = crate::pk::modified_release::recover_disp_params_g::<T>(
-        s.spec,
-        &s.disp,
-        &params,
-        &subject.covariates,
-    )?;
     let (lag_cmt, f_bio) = (params[PK_IDX_LAGTIME], params[PK_IDX_F]);
     let preds: Vec<T> = subject
         .obs_times
         .iter()
         .map(|&t| {
             let y = crate::pk::modified_release::mr_observable_g(
-                &dp,
+                dp,
                 &s.spec.input_rate,
                 &subject.doses,
                 T::from_f64(t),
-                &params,
+                params,
                 lag_cmt,
                 f_bio,
             );
@@ -1527,7 +1525,7 @@ pub fn record_modified_release<T: VmNum>(
 /// `P[obs, obs]`, from the one filter
 /// ([`crate::ode::ekf::solve_ekf_g`]) over the recording type, its individual parameters the
 /// parameter program on the η and θ leaves, its Kalman `R` the residual variance at the
-/// filter's own mean (production's: one solve) with σ as the leaves after θ, and its diffusion variances the θ leaves from
+/// filter's own mean (production's: one solve) with σ (then the `block_sigma` ρ) as the leaves after θ, and its diffusion variances the θ leaves from
 /// `diffusion_theta_start`, floored at zero. A modeled `RATE=-1/-2` dose is resolved on the
 /// values, as production resolves it, and its `R`/`D` handed to the filter as the parameter it
 /// is, so the moving window end carries its derivatives. The records it conditions on, and
@@ -1569,12 +1567,7 @@ pub fn record_sde_rows<T: VmNum>(
     // The Kalman `R` of record `j` is that row's scored variance (#3126), production's
     // `row_residual_variance`: the magnitude row (`weight =`, a `power` exponent) over the θ
     // leaves, and `exp(2η_r)` on the η leaves. The row is θ/covariate/TIME-only, so it is
-    // evaluated once here. `block_sigma`'s ρ is not a leaf of this recording, so that
-    // combination declines (`recorder_in_scope` at the model level, and here for the per-row
-    // callers that record without asking it) and takes finite differences (#3127).
-    if !model.residual_correlations.is_empty() {
-        return None;
-    }
+    // evaluated once here.
     let rows: Option<Vec<Vec<T>>> = match model.ruv_magnitude.as_ref().filter(|rm| rm.is_active()) {
         Some(rm) => Some(
             (0..subject.observations.len())
@@ -1588,6 +1581,8 @@ pub fn record_sde_rows<T: VmNum>(
         None => T::from_f64(1.0),
     };
     let keys = model.error_spec.obs_keys(subject);
+    // The σ leaves are followed by the `block_sigma` ρ's ([`filter_sigma`]).
+    let (sigma, rho) = sigma.split_at(model.default_params.sigma.values.len());
     let n_shape = sigma.len();
     let r_of = |j: usize, f: T| -> T {
         let (loads, n) = crate::sens::focei_kernel::row_loadings_g(
@@ -1598,9 +1593,10 @@ pub fn record_sde_rows<T: VmNum>(
             f,
             rows.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
         );
-        let v =
-            crate::stats::residual_error::loadings_variance_g(&loads[..n], sigma, &[], |_| zero)
-                * ruv;
+        let pairs = &model.residual_correlations;
+        let v = crate::stats::residual_error::loadings_variance_g(&loads[..n], sigma, pairs, |k| {
+            rho[k]
+        }) * ruv;
         // `ode_predictions_ekf_with_diffusion`'s guard: an unusable variance reads as 1.
         if v.br_cmp_c(BranchCmp::Gt, 0.0) && v.br_cmp_c(BranchCmp::Lt, f64::INFINITY) {
             v
@@ -1608,7 +1604,26 @@ pub fn record_sde_rows<T: VmNum>(
             T::from_f64(1.0)
         }
     };
-    let pts = crate::ode::ekf::solve_ekf_g::<T, _>(
+    let correlated = match &model.residual_serial {
+        Some(s) => Some(crate::stats::residual_error::serial_covariance_g(
+            model,
+            subject,
+            sigma,
+            *th.get(s.rho_theta)?,
+            ruv,
+            |j, f| {
+                crate::sens::focei_kernel::serial_loadings(
+                    model,
+                    keys.get(j).copied().unwrap_or(0),
+                    sigma.len(),
+                    f,
+                    rows.as_ref().and_then(|m| m.get(j)).map(Vec::as_slice),
+                )
+            },
+        )?),
+        None => None,
+    };
+    let pts = crate::ode::ekf::solve_ekf_correlated_g::<T, _>(
         &crate::ode::ekf::ProgramRhs(ode.rhs_program.as_ref()?),
         ode.n_states,
         ode.obs_cmt_idx()?,
@@ -1620,6 +1635,7 @@ pub fn record_sde_rows<T: VmNum>(
         &resolved.doses,
         &resolved.obs_times,
         &r_of,
+        correlated.as_ref().map(|c| c as crate::ode::ekf::ResidualCovariance<'_, T>),
         &|j, _| crate::stats::likelihood::ekf_assimilated_value(model, subject, j).map(T::from_f64),
         ode.effective_solver_opts(),
     );
@@ -2267,12 +2283,27 @@ pub fn canonical_jets1(
     })
 }
 
+/// The σ an SDE subject's filter rows are recorded over: σ, then each `block_sigma` ρ in the
+/// order of the model's correlations, at the values of `pairs` (live under FOCE, #847).
+pub fn filter_sigma<'a>(sigma: &'a [f64], pairs: &[ResidualCorrelation]) -> Cow<'a, [f64]> {
+    if pairs.is_empty() {
+        sigma.into()
+    } else {
+        sigma.iter().copied().chain(pairs.iter().map(|c| c.rho)).collect::<Vec<_>>().into()
+    }
+}
+
 /// The σ an SDE subject's plan reads (its rows are the filter's, `record_sde_rows`), `None`
 /// for any other model; `None` outright (no plan) for an SDE subject recorded without the
 /// model's σ, whose predictions are not the ODE's (#1285).
 fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Option<&'a [f64]>> {
     match (model.is_sde(), sigma) {
-        (true, Some(s)) if s.len() == model.default_params.sigma.values.len() => Some(Some(s)),
+        (true, Some(s))
+            if s.len()
+                == model.default_params.sigma.values.len() + model.residual_correlations.len() =>
+        {
+            Some(Some(s))
+        }
         (true, _) => None,
         (false, _) => Some(None),
     }
@@ -2281,12 +2312,12 @@ fn sde_sigma<'a>(model: &CompiledModel, sigma: Option<&'a [f64]>) -> Option<Opti
 /// The subject's predictions at `eta` (the stacked `[η, κ]` under IOV) into `out`, from the
 /// compiled plan's value-only forward ([`kj_fwd::Plan::run_values`]) instead of the native
 /// predictor; `false` leaves the native predictor to answer. Served only where the plan is
-/// straight-line code (`chunks_only`): a closed form, or an `[odes]` model on the exact linear
+/// exact (`is_exact`): a closed form, or an `[odes]` model on the exact linear
 /// path. Both are one implementation with the native walk (the same generic kernels over `f64`
 /// and over the recording type, host analyses shared), so the values are bit-equal to it (pinned
 /// by `plan_values_are_bit_equal_to_the_native_predictor` and
 /// `linear_ode_plan_values_are_bit_equal_to_the_native_predictor`). A nonlinear ODE drives a
-/// solver loop, so its plan is not `chunks_only` and declines; so do a closed form rerouted to
+/// solver loop, so its plan is not exact and declines; so do a closed form rerouted to
 /// its ODE twin, an SDE and a FREM model, and a recording that is open.
 pub fn plan_values(
     model: &CompiledModel, subject: &Subject,
@@ -2319,7 +2350,7 @@ pub fn plan_values(
                 return None;
             }
             // Declined, not unserved: the plan is fine for the gradient, and must not be marked bad.
-            if !plan.chunks_only() {
+            if !plan.is_exact() {
                 return Some(false);
             }
             plan.run_values(theta, &eta_p, out).then_some(true)
@@ -2549,6 +2580,7 @@ pub fn kjit_record(
     let sane = std::cell::Cell::new(true);
     let rec = kj::recorded(&key.family(), || {
         let mut slot = theta.len();
+        kj::hold(key);
         let th: Vec<kj::Tr> = theta.iter().enumerate().map(|(j, &v)| kj::Tr::theta(j, v)).collect();
         let et: Vec<kj::Tr> = eta.iter().enumerate().map(|(k, &v)| kj::Tr::eta(k, v)).collect();
         // The reduced basis's network outputs, parameter slots after θ: the networks stand aside.
@@ -2635,6 +2667,17 @@ pub fn plan_forward_in(
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
     sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    plan_forward_as(model, subject, lay, theta, sigma, eta, layout, false)
+}
+
+/// [`plan_forward_in`]; `pairs`: at the first-order layout, kept for the predictions' curvature
+/// ([`kj_fwd::Plan::curvature_of`]).
+#[allow(clippy::too_many_arguments)]
+fn plan_forward_as(
+    model: &CompiledModel, subject: &Subject,
+    lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64],
+    sigma: Option<&[f64]>, eta: &[f64], layout: crate::sens::num::vm::Layout, pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let (n, n_obs) = (eta.len(), subject.observations.len());
     let n_out = if sigma.is_some() { 2 * n_obs } else { n_obs };
     let l = layout.lanes();
@@ -2665,7 +2708,7 @@ pub fn plan_forward_in(
                 return Some((plan.clone(), du, fwd));
             }
         }
-        serve_forward(plan, layout, &u, &p, n_out)
+        serve_forward_as(plan, layout, &u, &p, n_out, pairs)
     })
 }
 
@@ -2674,9 +2717,19 @@ pub fn plan_forward_in(
 pub fn serve_forward(
     plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
 ) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
+    serve_forward_as(plan, layout, u, p, n_obs, false)
+}
+
+fn serve_forward_as(
+    plan: &PlanArc, layout: crate::sens::num::vm::Layout, u: &[f64], p: &[f64], n_obs: usize,
+    pairs: bool,
+) -> Option<(PlanArc, Vec<f64>, kj_fwd::Fwd)> {
     let l = layout.lanes();
     let mut du = vec![0.0; (n_obs + 1) * l];
-    let fwd = plan.forward_layout(layout, u, p, &mut du)?;
+    let fwd = match pairs {
+        true => plan.forward_pairs(u, p, &mut du)?,
+        false => plan.forward_layout(layout, u, p, &mut du)?,
+    };
     if du[n_obs * l] != 1.0 {
         return None;
     }
@@ -2774,6 +2827,8 @@ use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_tr;
 
 #[path = "ode_adjoint_agq.rs"]
 mod agq;
+#[cfg(any(test, feature = "test-support"))]
+pub use agq::SPLIT_W;
 
 use crate::parser::model_parser::rhs_regcode::kernel_jit as kj_fwd;
 
@@ -2788,7 +2843,11 @@ pub fn kjit_run(
     if plan.n_out() != n_obs {
         return None;
     }
-    let mut out = PredLanes::new(vec![0.0; n_obs * (1 + eta.len())], eta.len(), false);
+    // From this thread's pool: the consumers hand `du` back (`scratch::give`), so a steady
+    // state allocates nothing per gradient (#2986).
+    let mut du: Vec<f64> = crate::scratch::take();
+    du.resize(n_obs * (1 + eta.len()), 0.0);
+    let mut out = PredLanes::new(du, eta.len(), false);
     if !plan.run(theta, eta, &mut out.du) {
         return None;
     }
@@ -2930,6 +2989,14 @@ pub fn exact_kappa_jacobian(
         return None;
     }
     jac.columns_mut(0, n_bsv).fill(0.0);
+    // A FREM covariate row predicts `θ_i + η_e`: no κ reaches it.
+    if model.frem_config.is_some() {
+        for (mut row, &ft) in jac.row_iter_mut().zip(&subject.fremtype) {
+            if ft > 0 {
+                row.fill(0.0);
+            }
+        }
+    }
     Some(jac)
 }
 
@@ -3058,17 +3125,17 @@ pub fn tangent_jac_wins(d: usize, n_obs: usize) -> bool {
 }
 
 /// The predictions and `∂f_j/∂θ_{cols[c]}` (row-major `n_obs × cols.len()`) from one forward
-/// of the subject's plan with a tangent per column, θ's unit tangents seeded in `params` and
-/// η's zero. `None` where the plan cannot run that layout — it still serves the F64 forward,
+/// of the subject's plan with a tangent per column, θ's unit tangents seeded in `params`; the
+/// first `over_eta` columns are `∂f_j/∂η` instead, seeded in η. `None` where the plan cannot run that layout — it still serves the F64 forward,
 /// so the caller's reverse path runs — or where the guard fails at this point.
 pub fn tangent_forward(
     model: &CompiledModel, subject: &Subject,
     lay: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], axes: &[f64],
-    cols: &[usize],
+    over_eta: usize, cols: &[usize],
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     use crate::sens::num::vm::Layout;
     let n_obs = subject.observations.len();
-    let d = cols.len();
+    let d = over_eta + cols.len();
     let layout = Layout { tan: u8::try_from(d).ok()?, ..Layout::F64 };
     let l = layout.lanes();
     // `Some(None)`: the plan serves, but not at this layout — it must stay in the cache
@@ -3078,13 +3145,16 @@ pub fn tangent_forward(
         let mut u = vec![0.0; pn * l];
         for (k, &a) in axes.iter().enumerate() {
             u[k * l] = a;
+            if k < over_eta {
+                u[k * l + 1 + k] = 1.0;
+            }
         }
         let mut p = vec![0.0; theta.len() * l];
         for (i, &t) in theta.iter().enumerate() {
             p[i * l] = t;
         }
         for (c, &m) in cols.iter().enumerate() {
-            p[m * l + 1 + c] = 1.0;
+            p[m * l + 1 + over_eta + c] = 1.0;
         }
         let mut du = vec![0.0; (n_obs + 1) * l];
         match plan.forward_unkept(layout, &u, &p, &mut du) {
@@ -3099,6 +3169,26 @@ pub fn tangent_forward(
         jac[j * d..(j + 1) * d].copy_from_slice(&du[j * l + 1..j * l + 1 + d]);
     }
     Some((vals, jac))
+}
+
+/// The predictions and their derivatives in every effect and in θ `cols` (row-major
+/// `n_obs × (n_eta + cols.len())`, under nested levels `n_axes + cols.len()`), from one forward.
+/// `None` outside the recorders' scope, for an SDE model, or beyond the widest kernel. A FREM
+/// covariate row holds the PK prediction's values, for the caller to replace.
+pub fn joint_jacobian(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64], cols: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    if model.is_sde() || !recorder_in_scope(model) || eta.len() + cols.len() > 48 {
+        return None;
+    }
+    let (rec, _, axes, lay) = resolve(model, subject, theta, eta, None)?;
+    let shared = model.has_nested_levels();
+    if (axes.len() != eta.len() && !shared) || !(std::ptr::eq(rec, model) || recorder_in_scope(rec))
+    {
+        return None;
+    }
+    tangent_forward(rec, subject, lay.as_deref(), theta, &axes, axes.len(), cols)
+        .filter(|(f, j)| f.iter().chain(j).all(|v| v.is_finite()))
 }
 
 /// The plan reverses behind [`fixed_eta_theta_contractions`] and [`fixed_eta_theta_adjoint_cols`]:
@@ -3159,7 +3249,7 @@ pub fn fixed_eta_theta_sweeps(
     // weights' contraction of its rows, and no reverse sweep is made at all.
     let tangents = match jac_cols {
         Some(cols) if sigma.is_none() && tangent_jac_wins(cols.len(), n_obs) => {
-            tangent_forward(rec_model, subject, lay.as_deref(), theta, &axes, cols)
+            tangent_forward(rec_model, subject, lay.as_deref(), theta, &axes, 0, cols)
         }
         _ => None,
     };
@@ -3298,17 +3388,27 @@ pub fn ode_hazard_walk_in_scope(model: &CompiledModel, subject: &Subject) -> boo
     // gate here could never change the answer).
     ode.indiv_param_program.is_some()
         && ode.input_rate.iter().all(|f| f.kind.supported_over_dual())
-        && (static_hazard_walk(model, subject) || event_walk_subject_supported(model, subject))
+        && (static_hazard_walk(model, subject)
+            || event_walk_subject_supported(model, subject)
+            // A gap clock needs the walk's segments whatever the subject's records are.
+            || (model.n_kappa == 0
+                && !ode.gap_clocks().is_empty()
+                && crate::sens::ode_provider::ode_walk_model_scope(model)))
 }
 
 /// Whether the hazard solve takes the static walk: no steady state, one `$PK` snapshot for
 /// every record (the static walk has no per-record disposition, #1920) and the static walk's
-/// scope. Anything else takes the event-driven walk.
+/// scope. Anything else takes the event-driven walk. Not the predictions' condition
+/// (`static_walk_subject_supported`): the hazard's own value solve goes on through a reset.
 #[cfg(feature = "survival")]
 pub fn static_hazard_walk(model: &CompiledModel, subject: &Subject) -> bool {
     !subject.has_ss_doses()
+        && !subject.has_cmt_toggles()
+        && model.n_kappa == 0
+        && !subject.has_tv_covariates()
         && !crate::pk::subject_needs_per_event_pk(model, subject)
-        && static_walk_subject_supported(model, subject)
+        && model.ode_spec.as_ref().is_none_or(|ode| ode.gap_clocks().is_empty())
+        && crate::sens::ode_provider::plain_walk_subject_supported(model, subject)
 }
 
 /// `H(t) = u[chz_state]` and `h(t) = u̇[chz_state]` at `times` from a solve saved there
@@ -3329,12 +3429,20 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
     let (mut vars, mut stack) = (Vec::new(), Vec::new());
     let mut cum = Vec::with_capacity(times.len());
     let mut haz = Vec::with_capacity(times.len());
+    let mut ps = Vec::new();
     for (st, &t) in solved.states.iter().zip(times) {
         cum.push(st[chz_state]);
+        ps.clear();
+        ps.extend_from_slice(solved.params_at(t));
+        // A point read is on the clock of the gap ending at `t`, as `rhs_ext_params_at`.
+        for gc in ode.gap_clocks() {
+            ps[gc.slot] =
+                T::from_f64(crate::ode::predictions::gap_clock_anchor(subject, gc.cmt, t, false));
+        }
         super::eval_rhs_anchored::<T>(
             program,
             st,
-            solved.params_at(t),
+            &ps,
             T::from_f64(t),
             subject.segment_tafd_anchor(t),
             subject.segment_time_offset(t),
@@ -3353,33 +3461,18 @@ pub fn cumhaz_hazard_from_states<T: VmNum>(
 }
 
 /// [`crate::ode::predictions::tad_anchor_for`] with each dose's lag a number of type `T`:
-/// the referent [`crate::dosing::tad_referent`] picks — an arrival, a steady state's last
-/// cycle start before `t`, or a seeded steady state's pre-record pulse — as an expression in
+/// the referent [`crate::dosing::tad_referent`] picks — an arrival, or a seeded steady state's
+/// pre-record pulse — as an expression in
 /// its dose's lag, and every choice between doses through the branch API, so a recording
 /// follows the lags. `lags` may be shorter than `doses` (a missing entry is no lag).
 #[cfg(feature = "survival")]
 pub fn tad_anchor_g<T: VmNum>(doses: &[crate::types::DoseEvent], lags: &[T], t: f64) -> T {
-    use crate::sens::num::BranchCmp::{Gt, Le, Lt};
+    use crate::sens::num::BranchCmp::{Gt, Lt};
     let tf = T::from_f64;
     let lag = |i: usize| lags.get(i).copied().unwrap_or(tf(0.0));
-    let eps = 1e-12; // `dosing::TAD_EPS`
-    let referent = |i: usize, d: &crate::types::DoseEvent| -> Option<T> {
-        let arrival = tf(d.time) + lag(i);
-        if arrival.br_cmp_c(Le, t + eps) {
-            if d.ss && d.ii > 0.0 {
-                // `t − (t − arrival).rem_euclid(II)`: the arrival plus its whole cycles by `t`.
-                let elapsed = tf(t) - arrival;
-                let m = elapsed.br_floor_div(d.ii);
-                return Some(arrival + tf(m * d.ii));
-            }
-            return Some(arrival);
-        }
-        (crate::dosing::ss_seeded_at_record_g(d, lag(i)) && d.time <= t + eps)
-            .then(|| tf(d.time) - crate::dosing::ss_seed_phase_g(d, lag(i)))
-    };
     let mut best: Option<T> = None;
     for (i, d) in doses.iter().enumerate() {
-        if let Some(r) = referent(i, d) {
+        if let Some(r) = crate::dosing::tad_referent_g(d, lag(i), tf(t)) {
             best = Some(match best {
                 Some(b) if !r.br_cmp(Gt, b) => b,
                 _ => r,
@@ -3459,7 +3552,9 @@ pub fn ode_states_at_g<T: VmNum>(
     };
     let init =
         super::init_seed::<T>(ode, &params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
-    let per_record = crate::pk::subject_needs_per_event_pk(model, subject);
+    // A subject without a dose or concentration record has no snapshot but the `TIME = 0` one.
+    let per_record = crate::pk::subject_needs_per_event_pk(model, subject)
+        && crate::dosing::first_record(subject, subject.doses.len()).is_some();
     let mut records = None;
     let (states, dose_lags) = if static_hazard_walk(model, subject) {
         if params[crate::types::PK_IDX_LAGTIME]
@@ -3630,7 +3725,8 @@ pub fn gaussian_fixed_eta_data_score(
     // variances): one recording gives the value and the θ-derivatives, σ's through the
     // variance rows' plan after θ's.
     let scored: std::cell::RefCell<Option<(f64, Vec<f64>, Vec<f64>)>> = Default::default();
-    let d_theta_f = fixed_eta_theta_sigma_contractions(model, subject, theta, sigma, eta, |f| {
+    let filter = filter_sigma(sigma, &params.residual_correlations);
+    let d_theta_f = fixed_eta_theta_sigma_contractions(model, subject, theta, &filter, eta, |f| {
         let mut inp = kernel::Inputs::default();
         let (pr, _) = param_leaves(&pv, &StackedOmega::empty(), &mut inp);
         let fr: Vec<kernel::Leaf> = f.iter().map(|&v| inp.leaf(v)).collect();
@@ -3701,7 +3797,8 @@ pub fn fixed_theta_data_eta_grad(
     // its EKF variance rows' (the kernel's rows `n..2n`).
     let (f, jac) = if model.is_sde() {
         let (rec, w, eta_p, lay) = resolve(model, subject, theta, eta, None)?;
-        let p = canonical_jets1(rec, subject, lay.as_deref(), theta, Some(sigma), &eta_p)?;
+        let filter = filter_sigma(sigma, &params.residual_correlations);
+        let p = canonical_jets1(rec, subject, lay.as_deref(), theta, Some(&filter), &eta_p)?;
         (
             (0..p.rows()).map(|j| p.v(j)).collect::<Vec<f64>>(),
             DMatrix::from_fn(p.rows(), w, |j, k| p.g(j, k)),
@@ -3794,19 +3891,82 @@ pub fn exact_obs_grads_into(
     true
 }
 
-/// The IOV FOCE-family marginal scores FREM rows by a sentinel, not the kernel's `l`, so the
-/// kernel's `H̃` and inner gradient are not that subject's (`exact_htilde` and
-/// `exact_inner_gradient_in` decline). The conditional objective the quadrature integrates
-/// scores them as the kernel does, so [`exact_inner_hessian`] serves them.
-pub fn iov_frem_mismatch(model: &CompiledModel, subject: &Subject) -> bool {
-    model.n_kappa > 0 && subject.fremtype.iter().any(|&ft| ft > 0)
+/// A subject's predictions with the forward that made them, whose reverse takes weights on them
+/// back to the effects and to θ at once: the gradient of a function of the predictions at the
+/// cost of one reverse, whatever the number of either ([`exact_obs_values_kept`]).
+pub struct ObsPull {
+    plan: PlanArc,
+    fwd: kj_fwd::Fwd,
+    /// Per row the `(θ, effect)` whose sum a FREM covariate pseudo-observation predicts.
+    frem: Vec<Option<(usize, usize)>>,
+}
+
+impl ObsPull {
+    /// Add `Σ_j w_j ∂f_j/∂η` to `g` and give `Σ_j w_j ∂f_j/∂θ`; `None` on a non-finite adjoint.
+    /// `w` has one weight per row [`exact_obs_values_kept`] filled.
+    pub fn pull(&self, w: &[f64], g: &mut [f64]) -> Option<Vec<f64>> {
+        let mut du_bar = w.to_vec();
+        for (d, _) in du_bar.iter_mut().zip(&self.frem).filter(|(_, e)| e.is_some()) {
+            *d = 0.0;
+        }
+        let (mut u, mut p) = (vec![0.0; self.plan.n_eta()], vec![0.0; self.plan.n_theta()]);
+        let l = crate::sens::num::vm::Layout::F64;
+        if u.len() != g.len()
+            || !self.plan.reverse_from(&self.fwd, l, 1, &mut u, &mut p, &du_bar)
+            || !u.iter().chain(&p).all(|v| v.is_finite())
+        {
+            return None;
+        }
+        for (g, u) in g.iter_mut().zip(&u) {
+            *g += u;
+        }
+        for (at, w) in self.frem.iter().zip(w) {
+            let Some((t, e)) = *at else { continue };
+            *g.get_mut(e)? += w;
+            *p.get_mut(t)? += w;
+        }
+        Some(p)
+    }
+}
+
+/// [`exact_obs_grads_into`]'s values alone (`df_deta` left empty) and what pulls weights on
+/// them back ([`ObsPull`]). `None` where that has no gradient.
+pub fn exact_obs_values_kept(
+    model: &CompiledModel, subject: &Subject,
+    layout: Option<&crate::stats::stacked_layout::StackedLayout>, theta: &[f64], eta: &[f64],
+    rows: &mut Vec<crate::sens::provider::ObsGrad>,
+) -> Option<ObsPull> {
+    let (eff, _, eta_p, lay) = resolve(model, subject, theta, eta, layout)?;
+    let l = crate::sens::num::vm::Layout::F64;
+    let (plan, vals, fwd) = plan_forward_in(eff, subject, lay.as_deref(), theta, None, &eta_p, l)?;
+    crate::scratch::give(eta_p);
+    rows.resize_with(vals.len(), || crate::sens::provider::ObsGrad { f: 0.0, df_deta: Vec::new() });
+    let fc = eff.frem_config.as_ref();
+    let mut frem = Vec::new();
+    for (j, (row, &f)) in rows.iter_mut().zip(&vals).enumerate() {
+        row.df_deta.clear();
+        row.f = f;
+        if let Some(fc) = fc {
+            let at = subject.fremtype.get(j).filter(|&&ft| ft != 0);
+            let at = at.and_then(|ft| fc.fremtype_to_indices.get(ft)).copied();
+            if let Some((t, e)) = at {
+                row.f = theta.get(t).copied().unwrap_or(0.0) + eta.get(e).copied().unwrap_or(0.0);
+            }
+            frem.push(at);
+        }
+        if !row.f.is_finite() {
+            return None;
+        }
+    }
+    Some(ObsPull { plan, fwd, frem })
 }
 
 /// Why [`exact_inner_hessian_or_decline`] has no Hessian at a point. Each is a *value*
 /// condition at that `(θ, η)` or a shape the caller never builds, none a scope exclusion of a
 /// parsed model: the objective the Hessian belongs to is itself repelled (or never asked) there,
-/// so a consumer repels too. A decline at a point the objective *does* score is a plan defect,
-/// and only that takes the consumers' finite-difference safety net (`agq::anchor_hessian`,
+/// so a consumer repels too. Where a parameter is itself infinite (`exp(800)`) the objective may
+/// still score, at predictions of 0, while the Hessian's reverse has `0·∞`: that point, and a plan
+/// defect, take the consumers' finite-difference safety net (`agq::anchor_hessian`,
 /// `stats::likelihood`'s non-Gaussian curvature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HessianDecline {
@@ -3854,31 +4014,38 @@ pub fn exact_inner_hessian_or_decline(
         )
     };
     // An endpoint-only subject has no Gaussian rows to record.
-    let p = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
-        PredLanes::new(Vec::new(), w, true)
+    let fwd = if subject.observations.is_empty() && !subject.obs_records.is_empty() {
+        None
     } else {
-        canonical_jets(
-            model,
-            subject,
-            lay.as_deref(),
-            &params.theta,
-            Some(&params.sigma.values),
-            &eta,
+        let filter = filter_sigma(&params.sigma.values, &params.residual_correlations);
+        let sigma = sde_sigma(model, Some(&filter)).ok_or(D::Predictions)?;
+        let lay = lay.as_deref();
+        let at = terms::layout1(w);
+        Some(
+            plan_forward_as(model, subject, lay, &params.theta, sigma, &eta, at, w > 0)
+                .ok_or(D::Predictions)?,
         )
-        .ok_or(D::Predictions)?
     };
+    let p = PredLanes::new(fwd.as_ref().map_or(&[][..], |f| f.1.as_slice()), w, false);
     let ctx = LikCtx::new(model, subject, params);
-    let omega = crate::sens::focei_kernel::OmegaT::from_chol_cached(stacked_chol(
-        model, subject, params, w,
-    ))
-    .ok_or(D::Omega)?;
+    let so = StackedOmega::by_entry(stacked_chol(model, subject, params, w));
+    let omega =
+        crate::sens::focei_kernel::OmegaT::from_chol_cached(so.chol.clone()).ok_or(D::Omega)?;
     let pv = ParT::of_with_omega(model, subject, params, omega);
-    let f: Vec<f64> = (0..p.rows()).map(|j| p.v(j)).collect();
-    let g: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_g(j).to_vec()).collect();
-    let q: Vec<Vec<f64>> = (0..p.rows()).map(|j| p.row_q(j).to_vec()).collect();
-    let h = crate::sens::focei_kernel::exact_inner_hessian_kernel(&ctx, &f, &g, &q, &eta, &pv)
-        .ok_or(D::Kernel)?;
-    let mut h = DMatrix::from_fn(w, w, |a, b| h[a][b]);
+    let (seeds, mut h) =
+        agq::hessian_seeds(model, subject, &ctx, &so, &pv, &p, &eta).ok_or(D::Kernel)?;
+    let rows = p.rows();
+    for a in 0..w {
+        for b in 0..w {
+            h[(a, b)] += (0..rows).map(|j| seeds[a * rows + j].0 * p.g(j, b)).sum::<f64>();
+        }
+    }
+    let mut h = (&h + h.transpose()) * 0.5;
+    if let Some((plan, _, fwd)) = fwd.as_ref().filter(|_| w > 0) {
+        let weights: Vec<f64> = seeds[..rows].iter().map(|s| s.1).collect();
+        let c = plan.curvature_of(fwd, &weights).ok_or(D::Predictions)?;
+        h.iter_mut().zip(&c).for_each(|(h, c)| *h += c);
+    }
     if !h.iter().all(|v| v.is_finite()) {
         return Err(D::Kernel);
     }
@@ -3925,10 +4092,6 @@ pub fn exact_htilde(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, eta: &[f64],
 ) -> Option<DMatrix<f64>> {
     let (model, w, eta, lay) = resolve(model, subject, &params.theta, eta, None)?;
-    // IOV scores FREM rows by a sentinel, not the kernel's `l`.
-    if iov_frem_mismatch(model, subject) {
-        return None;
-    }
     // A subject's non-Gaussian records add their term's exact η-Hessian, as FOCEI's own
     // objective adds it to `H̃` (`foce_subject_nll_cov_split`).
     let ng = if subject.obs_records.is_empty() {
@@ -3951,7 +4114,7 @@ pub fn exact_htilde(
             subject,
             lay.as_deref(),
             &params.theta,
-            Some(&params.sigma.values),
+            Some(&filter_sigma(&params.sigma.values, &params.residual_correlations)),
             &eta,
         )?
     };
@@ -3997,8 +4160,7 @@ pub fn exact_inner_gradient_in(
     eta: &[f64], frozen: Option<&[f64]>,
 ) -> Option<Vec<f64>> {
     let (model, w, eta, lay) = resolve(model, subject, &params.theta, eta, layout)?;
-    // IOV scores FREM rows by a sentinel, not the kernel's `l`.
-    if iov_frem_mismatch(model, subject) || !likelihood_supported(model, subject, params) {
+    if !likelihood_supported(model, subject, params) {
         return None;
     }
     let p = canonical_jets1(
@@ -4006,7 +4168,7 @@ pub fn exact_inner_gradient_in(
         subject,
         lay.as_deref(),
         &params.theta,
-        Some(&params.sigma.values),
+        Some(&filter_sigma(&params.sigma.values, &params.residual_correlations)),
         &eta,
     )?;
     let ctx = LikCtx::new(model, subject, params);
@@ -4035,6 +4197,14 @@ impl StackedOmega {
     /// No prior: for a kernel that scores the data term alone.
     fn empty() -> Self {
         StackedOmega { chol: Vec::new(), placed: Vec::new() }
+    }
+    /// The factor `chol` alone, each entry a number of its own: a kernel, which is kept while Ω
+    /// moves, reads it. (An entry that is not placed is a constant of the kernel.)
+    fn by_entry(chol: Vec<Vec<f64>>) -> Self {
+        let entries = (0..chol.len()).flat_map(|r| (0..=r).map(move |c| (r, c)));
+        let placed = entries.filter(|&(r, c)| chol[r][c] != 0.0);
+        let placed = placed.map(|at| (usize::MAX, vec![at], 1.0)).collect();
+        StackedOmega { chol, placed }
     }
 }
 
@@ -4219,9 +4389,12 @@ pub fn packed_gradient(
     for (m, &a) in theta_adj.iter().take(theta.len()).enumerate() {
         out[m] += a * chain(m);
     }
-    for (k, &a) in theta_adj.iter().skip(theta.len()).enumerate() {
-        out[seg.sigma_start() + k] += a * params.sigma.values[k];
-    }
+    add_sigma_rho_adjoint(
+        template,
+        params,
+        &theta_adj[theta.len().min(theta_adj.len())..],
+        &mut out,
+    );
     for (m, &leaf) in pr.theta.iter().enumerate() {
         if leaf.i.is_some() {
             out[m] += psi_of(leaf) * chain(m);
@@ -4240,7 +4413,7 @@ pub fn packed_gradient(
     }
     let rho_start = crate::estimation::parameterization::rho_packed_start(template);
     for (k, &leaf) in pr.rho.iter().enumerate() {
-        out[rho_start + k] =
+        out[rho_start + k] +=
             psi_of(leaf) * crate::estimation::parameterization::rho_chain(pv.rho[k]);
     }
     out
@@ -4400,29 +4573,34 @@ pub fn ng_theta_adjoint(
     None
 }
 
-/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its
-/// exact θ-gradient at fixed `eta` (the BSV η): one scalar-tape recording with θ as inputs and
-/// one reverse sweep. `(0, 0)` for a subject with no non-Gaussian records; `None` when a record
-/// has no exact channel or on a non-finite result. Overwrites the scalar tape.
-#[cfg(feature = "survival")]
+/// A subject's non-Gaussian data term `q(θ, η)` (TTE, binary and CTMM summed, 1×) and its exact
+/// gradients in the BSV η and in θ: one forward of the term's plan and one reverse. Zeros for a
+/// subject with no non-Gaussian records; `None` when a record has no exact channel or on a
+/// non-finite result.
+#[cfg_attr(not(feature = "survival"), allow(unused_variables))]
+pub fn non_gaussian_score(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
+) -> Option<(f64, Vec<f64>, Vec<f64>)> {
+    if subject.obs_records.is_empty() {
+        return Some((0.0, vec![0.0; eta.len()], vec![0.0; theta.len()]));
+    }
+    #[cfg(feature = "survival")]
+    {
+        terms::non_gaussian_score_planned(model, subject, theta, eta).filter(|(q, u, p)| {
+            q.is_finite()
+                && *q < crate::survival::REPEL_SENTINEL_FLOOR
+                && u.iter().chain(p).all(|v| v.is_finite())
+        })
+    }
+    #[cfg(not(feature = "survival"))]
+    None
+}
+
+/// [`non_gaussian_score`]'s value and θ-gradient.
 pub fn non_gaussian_theta_score(
     model: &CompiledModel, subject: &Subject, theta: &[f64], eta: &[f64],
 ) -> Option<(f64, Vec<f64>)> {
-    if subject.obs_records.is_empty() {
-        return Some((0.0, vec![0.0; theta.len()]));
-    }
-    let (q, out) = terms::non_gaussian_theta_score_planned(model, subject, theta, eta)?;
-    (q.is_finite()
-        && q < crate::survival::REPEL_SENTINEL_FLOOR
-        && out.iter().all(|v| v.is_finite()))
-    .then_some((q, out))
-}
-
-#[cfg(not(feature = "survival"))]
-pub fn non_gaussian_theta_score(
-    _: &CompiledModel, subject: &Subject, theta: &[f64], _: &[f64],
-) -> Option<(f64, Vec<f64>)> {
-    subject.obs_records.is_empty().then(|| (0.0, vec![0.0; theta.len()]))
+    non_gaussian_score(model, subject, theta, eta).map(|(q, _, p)| (q, p))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4450,7 +4628,15 @@ pub fn run(
     // then the variances (the kernel's rows `0..2·n_obs`, #1285), whose adjoints step 4
     // reverses to θ and σ.
     let planned_p = if n_obs > 0 && model.is_sde() {
-        Some(plan_forward_in(model, subject, lay, theta, Some(&params.sigma.values), eta, fl)?)
+        Some(plan_forward_in(
+            model,
+            subject,
+            lay,
+            theta,
+            Some(&filter_sigma(&params.sigma.values, &params.residual_correlations)),
+            eta,
+            fl,
+        )?)
     } else {
         None
     };
@@ -4516,7 +4702,10 @@ pub fn run(
     // Every lane's adjoints of the predictions through their plans
     // (`gradient_and_curvature_rows`): per lane its η-derivative (value lanes of η's slots) and its θ
     // (then an SDE's σ) derivative, which step 4 combines per output.
-    let n_sigma = if planned_p.is_some() { params.sigma.values.len() } else { 0 };
+    let n_sigma = match planned_p {
+        Some(_) => params.sigma.values.len() + params.residual_correlations.len(),
+        None => 0,
+    };
     let n_lanes = 1 + n;
     let mut pred_eta = vec![vec![0.0; n]; n_lanes];
     let mut pred_theta = vec![vec![0.0; theta.len() + n_sigma]; n_lanes];
@@ -4855,7 +5044,7 @@ pub fn run_agq(
         contracted_route(),
         &not_served,
     );
-    // A contracted kernel (the Hessian's reverse, the row weights, the directional forward or
+    // A contracted kernel (the Hessian's reverse, the row weights, the contracted forward or
     // reverse) did not serve, where the full second-order layout may: take it once, rather than
     // lose the exact gradient. Not a cost gate: the contracted route is the route.
     #[cfg(any(test, feature = "test-support"))]
@@ -4912,7 +5101,7 @@ fn run_agq_via(
     // The exact anchor differentiates through `H`, whose second-order content `Σⱼ ½ℓⱼ′·Qⱼ`
     // the contracted route never forms as `Q` (design: `ode_adjoint_agq.rs`): it runs first
     // order, takes `H` from one curvature sweep and contracts `Q` with `W` in one
-    // directional forward. The full second-order layout, which forms `Q`, is the test oracle
+    // contracted forward. The full second-order layout, which forms `Q`, is the test oracle
     // (`ExactRoute::Layout2`) and the fallback of a kernel that did not serve; a subject with no
     // prediction rows has no `Q`. The Gauss-Newton anchor never reads
     // `Q`: it runs first order and `agq_planned` contracts the exact inner Hessian by reverse.
@@ -4936,7 +5125,7 @@ fn run_agq_via(
             subject,
             lay,
             theta,
-            Some(&params.sigma.values),
+            Some(&filter_sigma(&params.sigma.values, &params.residual_correlations)),
             eta,
             lay_mode,
         )?)
@@ -5065,8 +5254,8 @@ pub fn set_exact_route(r: ExactRoute) {
 /// `Q`, is the test oracle `ExactRoute::Layout2`). It always does: `Σ_ab W_ab Q_ab` along the
 /// columns of `W = L·D·Lᵀ` (`agq::ldl`) costs no more than on the dense `Q` lanes at any `q`, so there is no lane
 /// threshold. Dense runs a second-order forward and reverse over `1 + q + q(q+1)/2` lanes and a
-/// first-order reverse 2; directional ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
-/// lanes stand in for reverse 2), the directional forward and reverse over `1 + 2q` lanes, and
+/// first-order reverse 2; contracted ran the Hessian's `q`-seed first-order reverse, now one curvature sweep (whose θ
+/// lanes stand in for reverse 2), the contracted forward and reverse (over `1 + 2q` lanes then, `2 + q` now), and
 /// the row-weight kernel, adopting the inner solve's first-order forward. Measured
 /// (`bench_contracted_routes`: interleaved, min of 600, Laplace, `ci-fast`, the fixture
 /// registered and the inner solve's forward kept as in a fit; µs dense → directional, two runs):

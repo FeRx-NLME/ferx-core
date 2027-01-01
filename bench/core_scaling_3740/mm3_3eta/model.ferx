@@ -1,0 +1,44 @@
+[parameters]
+  theta TVVMAX(0.45, 0.003, 30)
+  theta TVKM(2.1, 0.03, 300)
+  theta TVV(16.5, 0.11, 1100)
+  theta TVKA(0.91, 0.013, 130)
+  theta TVQ(2.25, 0.015, 150)
+  theta TVV2(10.5, 0.15, 1500)
+  theta TVQ3(0.75, 0.005, 50)
+  theta TVV3(21, 0.3, 3000)
+  omega ETA_VMAX ~ 0.18
+  omega ETA_V ~ 0.12
+  omega ETA_KA ~ 0.32
+  sigma PROP_ERR ~ 0.15 (sd)
+
+[individual_parameters]
+  VMAX = TVVMAX * exp(ETA_VMAX)
+  KM = TVKM
+  V = TVV * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+  Q = TVQ
+  V2 = TVV2
+  Q3 = TVQ3
+  V3 = TVV3
+
+[structural_model]
+  ode(obs_cmt=central, states=[depot, central, p1, p2])
+
+[odes]
+  d/dt(depot) = -KA * depot
+  d/dt(central) = KA * depot / V - VMAX * central / (KM + central) - (Q / V) * (central - p1) - (Q3 / V) * (central - p2)
+  d/dt(p1) = (Q / V2) * (central - p1)
+  d/dt(p2) = (Q3 / V3) * (central - p2)
+
+[error_model]
+  DV ~ proportional(PROP_ERR)
+
+[fit_options]
+  ode_reltol = 1e-6
+  ode_abstol = 1e-12
+  method = focei
+  maxiter = 2000
+  covariance = true
+  gradient = auto
+  checkpoint = false
