@@ -29,6 +29,7 @@ use crate::estimation::mu_shift::{joint_mu_shift, ShiftClass};
 use crate::estimation::outer_optimizer::{pop_nll, OuterResult};
 use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
+use crate::estimation::saem_balanced::kept_value;
 use crate::estimation::saem_hmc::{
     likeliest_class, possible, prior_precision, restart, transition, Chain, Chains, Posterior,
     Renewal, Target,
@@ -4684,6 +4685,9 @@ fn hmc_edge(
         .then(|| crate::stats::eta_density::edge_kind(model))?
 }
 
+/// Sets the random numbers of the moves within an orbit apart from the kernel's.
+const ORBIT_STREAM: u64 = 0x0b17;
+
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
 #[derive(Default)]
@@ -6357,7 +6361,7 @@ pub fn run_saem(
                 hmc.moves = vec![0; n_subjects];
             }
             hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
-            newton.renew();
+            newton.renew(if k > k1 { k - k1 } else { k });
         }
 
         // No transition starts where the density is zero.
@@ -7082,7 +7086,18 @@ pub fn run_saem(
                 let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
                 f(&Target::at(model, subject, &p, schedule, false));
             };
-            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, (&target, &sigma_steps));
+            let uniform = |i: usize| {
+                let stream = [k as u64, i as u64, ORBIT_STREAM];
+                StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream)).random::<f64>()
+            };
+            let at = (&target as _, &sigma_steps[..]);
+            // The transition's own value and solve at the draw.
+            let own = |i: usize, target: &Target, z: &[f64], free: &[usize]| {
+                let kept = hmc.kept[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let solve = kept.as_ref().map(|k| &k.1);
+                kept_value(target, z, free, (state.nll_cache[i], solve))
+            };
+            newton.draw(&hmc.at, k > k1, slot, curves, prior, draw, at, own, uniform);
         }
 
         // ---- Step 2: SA update of sufficient statistic for Omega ----
@@ -8252,6 +8267,17 @@ pub fn run_saem(
         if mstep_draws > 1 {
             extra_eta_draws.insert(0, state.etas.clone());
             extra_eta_draws.truncate(mstep_draws - 1);
+        }
+
+        // Each chain's move within its orbit, now that the draw it leaves has been used.
+        for (i, subject) in population.subjects.iter().enumerate().filter(|_| hmc.on) {
+            let Some((j, by)) = newton.take_move(i) else { continue };
+            let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+            let mut z = levels::chain_z(model, subject, eta, kappas);
+            z[j] += by;
+            levels::set_state(model, subject, &z, eta, kappas);
+            // Whether it holds is read from θ and η, which a move of κ leaves as they are.
+            hmc.kept[i] = Default::default();
         }
 
         // ---- Update NLL cache (parallelized, needed for MH acceptance ratios) ----
