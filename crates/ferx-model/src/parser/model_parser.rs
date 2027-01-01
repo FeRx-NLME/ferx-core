@@ -7689,6 +7689,7 @@ fn parse_model_or_twin(
         .filter(|(eta, _)| model.indiv_param_partials.beside_phi.contains(*eta))
         .map(|(_, m)| m.theta_name.clone())
         .collect();
+    let mut withheld_mixture_refs = Vec::new();
     let mixture_mu_refs = mixture_spec.as_ref().map(|spec| {
         let mut refs = detect_mixture_mu_refs(&indiv_stmts, &mixture_scan, spec.n_classes);
         let (kept_names, anchors): (Vec<String>, Vec<Anchor>) = refs
@@ -7720,12 +7721,14 @@ fn parse_model_or_twin(
                 kept_names.iter().zip(&reach.kept).any(|(n, k)| *n == m.eta_name && k.is_some());
             if !kept {
                 withheld_thetas.extend(m.theta_names.iter().cloned());
+                withheld_mixture_refs.push(m.clone());
             }
             kept
         });
         refs
     });
     model.indiv_param_partials.withheld_thetas = withheld_thetas;
+    model.indiv_param_partials.withheld_mixture_refs = withheld_mixture_refs;
     model.mixture = mixture_spec.map(|mut spec| {
         spec.mu_refs = mixture_mu_refs.unwrap_or_default();
         spec
@@ -37705,6 +37708,9 @@ pub struct IndivParamPartials {
     /// The θ of those references, class θ included: a closed form would have averaged them over
     /// the run, so SAEM gives their numerical maximiser the same gain.
     pub(crate) withheld_thetas: HashSet<String>,
+    /// The class-switched mu-references dropped because the data read θ or η beside them: no
+    /// closed-form step may use one, and SAEM's score step reads its classes from it.
+    pub(crate) withheld_mixture_refs: Vec<crate::types::MixtureMuRef>,
     /// The θ that move a jump of the likelihood ([`mu_reach`]): a score at a draw misses it.
     pub(crate) stepped_thetas: HashSet<String>,
     /// The η SAEM can shift with their θ and change no prediction ([`mu_reach`]). Empty for
@@ -37773,6 +37779,7 @@ impl IndivParamPartials {
             mu_fold: MuFoldSpec::default(),
             beside_phi: HashSet::new(),
             withheld_thetas: HashSet::new(),
+            withheld_mixture_refs: Vec::new(),
             stepped_thetas: HashSet::new(),
             exclusive_etas: Vec::new(),
             slot_parameters: Vec::new(),
@@ -37854,6 +37861,7 @@ pub fn build_indiv_param_partials(
         mu_fold: MuFoldSpec::default(),
         beside_phi: HashSet::new(),
         withheld_thetas: HashSet::new(),
+        withheld_mixture_refs: Vec::new(),
         stepped_thetas: HashSet::new(),
         exclusive_etas: Vec::new(),
         slot_parameters: Vec::new(),

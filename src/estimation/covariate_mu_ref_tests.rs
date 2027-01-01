@@ -1727,7 +1727,8 @@ fn a_condition_or_a_dose_attribute_on_the_group_moves_the_predictions() {
 #[test]
 fn closed_form_steps_read_mu_refs_through_one_accessor() {
     // (file, reads): the accessor, the mixture's parse-filtered list, and Bayes's row for a
-    // log η it has to move by Metropolis.
+    // log η it has to move by Metropolis. `score_step_mu_refs` is allowed by name: it reads the
+    // references the accessor withholds, for a step that takes the data's own score of θ.
     let allowed = [("saem.rs", 2), ("bayes_mu_design.rs", 1)];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/estimation");
     let mut dirs = vec![dir];
@@ -1746,6 +1747,11 @@ fn closed_form_steps_read_mu_refs_through_one_accessor() {
             files += 1;
             let text = std::fs::read_to_string(&path).expect("readable");
             let code = text.split("#[cfg(test)]\nmod ").next().unwrap_or(&text);
+            let by_name = code.split_once("\nfn score_step_mu_refs").map(|(head, tail)| {
+                let body_ends = tail.find("\n}\n").expect("its body ends");
+                format!("{head}{}", &tail[body_ends..])
+            });
+            let code = by_name.as_deref().unwrap_or(code);
             let reads = code
                 .lines()
                 .filter(|l| !l.trim_start().starts_with("//"))
