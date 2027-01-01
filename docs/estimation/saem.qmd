@@ -1916,9 +1916,11 @@ each is below its sampling error; above it none are, which happens on models who
 has very flat directions. 4000 is a bound on cost only.
 
 Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
-Carlo error. Against exact integration on one- to three-effect models (Gaussian, event,
-mixture and user-defined densities) every standard error was within 6 %, and most within
-0.5 %.
+Carlo error. Against exact integration on 14 models with one to five effects (Gaussian,
+event, mixture and user-defined densities) every standard error was within 6 %, and most
+within 0.5 %. The largest differences were several times the reported error: a variance in a
+two-compartment model where some subjects' posteriors have two modes, and the shape parameter
+of a generalised extreme value effect.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
 likelihood.
@@ -1930,7 +1932,7 @@ with a warning; with fewer subjects than parameters `s` is singular and there ar
 
 The estimates do not depend on the covariance step. Standard errors of existing SAEM fits
 change, by little on a well-determined Gaussian model. Where they differ more, the old ones
-came from an approximation: on `examples/warfarin_iiv_on_ruv` the FOCEI standard error of the
+came from an approximation: on `examples/iiv_on_ruv` the FOCEI standard error of the
 variance of the residual-error random effect is a third of the exact one, and on
 `examples/tte_gompertz` the 7-node quadrature previously used was off by up to 15 %.
 

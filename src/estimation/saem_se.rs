@@ -54,8 +54,8 @@ use std::sync::Mutex;
 /// Purpose tag of this pass's random number streams.
 const STREAM_TAG: u64 = 555_000_000;
 
-/// Draws per subject at most, over both chains. A bound on cost alone: reaching it reports no
-/// standard errors, never less accurate ones.
+/// Draws per subject at most, over both chains. A bound on cost alone: a standard error whose
+/// numerical error still exceeds its sampling error there is not reported.
 const MAX_DRAWS: usize = 4000;
 const WEIGHT_TAG: u64 = 0x5745_4947;
 
