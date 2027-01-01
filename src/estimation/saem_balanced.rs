@@ -27,9 +27,10 @@
 //! 3. So with respect to `du` the density of `p` is `w`, and the flow from `z` to `gz`,
 //!    `w(z)·w(gz)/Σ`, is the flow back: detailed balance.
 //!
-//! This is orbital MCMC on a periodic orbit (Neklyudov & Welling, arXiv 2010.08047, algorithm 2 and
-//! equation 16), which draws one point and keeps all with these weights; for a group, the generalised
-//! Gibbs step of Liu & Sabatti (2000). Our own is the orbit, by the quantiles of a tabulated `q`.
+//! This is the generalised Gibbs step of Liu & Sabatti (2000) for a finite group. To weigh a whole
+//! orbit like this, and keep all its points, is also in Neklyudov & Welling (arXiv 2010.08047,
+//! equation 16), for the iterates of one map. Our own is the group: four maps of the quantiles of a
+//! tabulated `q`, each its own inverse.
 //! What it needs, and where that is seen to: a table is made before the draws it serves, at the
 //! mode, and may be old; `q` is continuous and positive between the first node and the last (its
 //! floor), and a draw outside them stays; all weights are of the full posterior at the parameters the

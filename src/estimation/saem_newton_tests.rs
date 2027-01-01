@@ -423,7 +423,8 @@ fn a_fit_across_a_jump_ends_near_the_exact_omega() {
     let off: Vec<f64> = off.collect();
     let rms = (off.iter().map(|x| x * x).sum::<f64>() / off.len() as f64).sqrt();
     println!("ACROSS {rms} {off:?}");
-    assert!(rms < 0.3, "{off:?}");
+    // 15 groups of four seeds: 0.08 to 0.28 with the move, 0.62 to 0.78 without.
+    assert!(rms < 0.45, "{off:?}");
 }
 
 /// A move of an occasion's effect leaves θ and η as they are, from which a kept solve is known to

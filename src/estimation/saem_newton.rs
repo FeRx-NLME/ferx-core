@@ -312,8 +312,9 @@ impl Newton {
     }
 
     /// At new modes and curvatures, in iteration `k` of a phase. The tables across the jumps are
-    /// exact at any age and only have to fit. What is left of the parameters' way falls at least
-    /// like the number of iterations behind them, so they are made anew each time it has doubled.
+    /// exact at any age, and a poor fit only costs moves. They are made anew each time the
+    /// iterations of the phase have doubled, our own choice: their number then grows with the
+    /// logarithm of the run.
     pub(crate) fn renew(&mut self, k: usize) {
         self.curves.clear();
         self.balanced.clear();
