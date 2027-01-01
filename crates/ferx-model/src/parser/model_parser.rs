@@ -14965,6 +14965,9 @@ fn saem_kernel(value: &str) -> Result<crate::types::SaemKernel, String> {
             )),
         };
     };
+    if list.trim().is_empty() {
+        return wrong("the set is empty".into());
+    }
     let mut moves = Vec::new();
     for part in list.split(',') {
         let mut words = part.split_whitespace();

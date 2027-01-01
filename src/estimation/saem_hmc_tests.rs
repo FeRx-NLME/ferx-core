@@ -1170,6 +1170,41 @@ fn proposals_from_the_population_cross_between_modes() {
     assert!((with - above).abs() < 0.03, "{with} above the valley for {above}");
 }
 
+/// A proposal from the population is a draw of the effect's own density, not of a normal with its
+/// Ω: the prior cancels from the ratio only then. One observation that says little leaves the
+/// posterior close to that density.
+#[test]
+fn proposals_from_the_population_follow_the_effects_density() {
+    for density in ["uniform", "t(NU)"] {
+        let text = MODEL
+            .replace("  omega ETA_CL ~ 0.09\n", "  theta NU(8.0, 3.0, 100.0) FIX\n")
+            .replace("TVCL * exp(ETA_CL)", "TVCL")
+            .replace("ETA_V ~ 0.05", &format!("ETA_V ~ 0.25 density {density}"))
+            .replace("PROP ~ 0.04", "ADD ~ 3.0 (sd)")
+            .replace("proportional(PROP)", "additive(ADD)");
+        let model = parse_model_string(&text).expect("parses");
+        let p = &model.default_params;
+        let s = Subject {
+            obs_times: vec![8.0],
+            observations: vec![1.4],
+            obs_cmts: vec![1],
+            cens: vec![0],
+            ..subject()
+        };
+        let target = target(&model, &s, p);
+        let (mean, cov) = grid_moments(1, &[1.0], &mut |z| target.nll(z));
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut chain = Chain { nll: target.nll(&[0.0]), z: vec![0.0], at: None };
+        let draws: Vec<Vec<f64>> = (0..200_000)
+            .map(|_| {
+                from_population(&mut chain, &target, &mut rng);
+                chain.z.clone()
+            })
+            .collect();
+        assert_moments(density, &draws, &mean, &cov);
+    }
+}
+
 /// Precise samples of `exp(-CL·t/V)` with `CL ∝ exp(η³ − η)`: η near -1, 0 and 1 give the same
 /// curve, with deep valleys between. Searches from the prior find the three, and jumps alone give
 /// each its share of the posterior, although they are proposed equally often.
@@ -1200,6 +1235,15 @@ fn jumps_give_each_of_three_modes_its_mass() {
         .fold(at, |at, n| at.modes(Some(vec![n]), &model, &s, p, None, &options));
     let at = at.modes(None, &model, &s, p, None, &options);
     assert_eq!(at.others.len(), 2, "three modes, each once and kept");
+
+    // A stand-in at a chain's state is no mode: it leaves the list to the ends of the searches,
+    // and stays only where there are none.
+    let stand = || Posterior::around(&model, &s, p, vec![0.4]).expect("a curvature");
+    let found = stand().modes(Some(vec![1.0]), &model, &s, p, None, &options);
+    let parts = std::iter::once(&found).chain(found.others.iter().map(|o| &o.1));
+    assert!(parts.clone().all(|q| q.laplace && (q.mode[0] - 0.4).abs() > 0.1), "{found:?}");
+    let kept = stand().modes(None, &model, &s, p, None, &options);
+    assert!(!kept.laplace && kept.mode == [0.4] && kept.others.is_empty(), "{kept:?}");
 
     let shares = |draws: &[f64]| {
         [-0.5, 0.5, f64::INFINITY]

@@ -3968,7 +3968,7 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     for (text, says) in [
         ("[gibbs 1]", "unknown kernel `gibbs`"),
         ("[population, jump]", "add `hmc`"),
-        ("[]", "unknown kernel ``"),
+        ("[]", "the set is empty"),
         ("[hmc 0]", "`hmc 0`"),
         ("[hmc 1.5]", "`hmc 1.5`"),
         ("[hmc 1 2]", "`hmc 1 2`"),

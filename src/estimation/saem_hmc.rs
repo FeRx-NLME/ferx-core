@@ -149,7 +149,9 @@ impl Posterior {
     /// others followed from their last places and, with `normals`, the end of a search from that
     /// draw of the prior (from its centre where they are zero). An end is a mode where the search
     /// settled there, and two are one by Pompe et al.'s rule (2020, 2.2.3): the mean of the two
-    /// squared distances by either curvature, the denser end kept.
+    /// squared distances by either curvature, the denser end kept. A stand-in ([`Self::around`]) is
+    /// no mode, and stays only where none is found: it sits where the chain was, and a proposal
+    /// there would depend on that.
     pub(crate) fn modes(
         mut self, normals: Option<Vec<f64>>, model: &CompiledModel, subject: &Subject,
         params: &ModelParameters, schedule: Option<&EventSchedule>, options: &FitOptions,
@@ -177,7 +179,8 @@ impl Posterior {
             let w = DVector::from_column_slice(&a.mode) - DVector::from_column_slice(&b.mode);
             0.5 * (w.dot(&(&a.h * &w)) + w.dot(&(&b.h * &w))) < ONE_MODE * ONE_MODE
         };
-        let mut found = vec![(target.nll(&self.mode), self)];
+        let own = self.laplace.then(|| (target.nll(&self.mode), self.clone()));
+        let mut found = Vec::from_iter(own);
         for p in followed.into_iter().chain(searched).filter(located) {
             let end = (target.nll(&p.mode), p);
             match found.iter_mut().find(|f| one(&f.1, &end.1)) {
@@ -185,6 +188,9 @@ impl Posterior {
                 Some(_) => {}
                 None => found.push(end),
             }
+        }
+        if found.is_empty() {
+            return self;
         }
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut first = found.remove(0).1;

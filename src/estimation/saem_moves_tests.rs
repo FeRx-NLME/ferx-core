@@ -65,9 +65,10 @@ fn every_set_samples_the_exact_posterior() {
             let mut accepted = vec![0; set.moves().len()];
             let draws: Vec<Vec<f64>> = (0..120_000)
                 .map(|_| {
+                    let eta = chain.z[..n_eta].to_vec();
                     #[rustfmt::skip]
                     let done = run(
-                        set, &mut chain, Some(&at), &target, &walk, Some(&past), &mut scratch,
+                        set, &mut chain, Some(&at), &target, &walk, Some(&past), &eta, &mut scratch,
                         &mut rng,
                     );
                     accepted.iter_mut().zip(&done.rates).for_each(|(a, r)| *a += r.0);
@@ -90,24 +91,45 @@ fn every_set_samples_the_exact_posterior() {
 #[test]
 fn the_past_follows_a_shift() {
     let mut past = Past::default();
-    let draws = [[0.1, 0.5], [0.4, 0.2], [-0.3, 0.1], [0.2, -0.4]];
-    for z in draws {
-        past.follow(&z, 1);
+    for z in [[0.1, 0.5], [0.4, 0.2], [-0.3, 0.1], [0.2, -0.4]] {
         past.keep(&z);
-        past.last = z.to_vec();
-        // The next draw starts from here, so nothing was shifted in between.
-        past.shift *= 0.0;
     }
     let (before, l) = past.normal().expect("four draws of two");
-    past.last = vec![0.2, -0.4];
-    past.follow(&[0.2 - 0.25, -0.4], 1);
+    past.follow(&[0.2 - 0.25]);
     let (after, same) = past.normal().expect("still");
     assert!((before[0] - after[0] - 0.25).abs() < 1e-12 && (before[1] - after[1]).abs() < 1e-12);
     assert!((l - same).amax() < 1e-12);
 }
 
-fn fit(kernel: SaemKernel, rich: bool) -> FitResult {
+/// The shift is the M-step's: a chain that a mixture's move between classes has put elsewhere
+/// since leaves the moments to propose from as they are.
+#[test]
+fn the_past_does_not_follow_the_chains_state() {
     let model = parse_model_string(MODEL).expect("parses");
+    let s = subject();
+    let target = target(&model, &s, &model.default_params);
+    let walk = Walk { scale: 1.0, of_block: None, each: &[], sd: &[], cells: &[], instead: (1, 0) };
+    for z in [[0.2, -0.4], [0.7, 0.3]] {
+        let mut past = Past::default();
+        past.keep(&[0.2, -0.4]);
+        let past = Mutex::new(past);
+        let mut chain = Chain { nll: target.nll(&z), z: z.to_vec(), at: None };
+        let (mut scratch, mut rng) = (MhScratch::default(), StdRng::seed_from_u64(7));
+        #[rustfmt::skip]
+        run(
+            set(&[(SaemMove::Past, 1)]), &mut chain, None, &target, &walk, Some(&past),
+            &[0.1, -0.4], &mut scratch, &mut rng,
+        );
+        let past = past.lock().expect("free");
+        assert!((past.shift[0] - 0.1).abs() < 1e-12 && past.shift[1] == 0.0, "{}", past.shift);
+    }
+}
+
+fn fit(kernel: SaemKernel, rich: bool) -> FitResult {
+    fit_model(&parse_model_string(MODEL).expect("parses"), kernel, rich)
+}
+
+fn fit_model(model: &CompiledModel, kernel: SaemKernel, rich: bool) -> FitResult {
     let times: Vec<f64> = (1..=if rich { 60 } else { 2 }).map(|k| k as f64 * 0.4).collect();
     let subjects = (0..6).map(|i| {
         let (cl, v) = (3.0 * (0.1 * i as f64).exp(), 20.0 * (0.05 * i as f64 - 0.1).exp());
@@ -140,7 +162,7 @@ fn fit(kernel: SaemKernel, rich: bool) -> FitResult {
         verbose: false,
         ..FitOptions::default()
     };
-    crate::fit(&model, &population, &model.default_params, &options).expect("fits")
+    crate::fit(model, &population, &model.default_params, &options).expect("fits")
 }
 
 /// The fit names the kernels it ran with the share of each that was accepted. A set that only
@@ -165,4 +187,39 @@ fn a_fit_says_what_it_ran() {
     let stuck = |f: &FitResult| f.warnings.iter().any(|w| w.contains("add hmc or random_walk"));
     assert!(stuck(&fit(alone, true)));
     assert!(!stuck(&fit(SaemKernel::FERX, true)));
+}
+
+/// A mixture's class is drawn anew in every iteration, and the chain's value is the class's: a
+/// move's ratio starts from that one. [`run`] asserts it in a test build.
+#[test]
+fn a_mixtures_moves_start_from_the_value_of_the_drawn_class() {
+    let text = MODEL
+        .replace("  omega ETA_CL", "  theta MIXL(0.0, -10.0, 10.0)\n  omega ETA_CL")
+        .replace(
+            "[individual_parameters]",
+            "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n\n[individual_parameters]",
+        )
+        .replace(
+            "V  = TVV * exp(ETA_V)",
+            "V  = if (MIXNUM == 1) TVV * exp(ETA_V) else 1.15 * TVV * exp(ETA_V)",
+        );
+    for kernel in [SaemKernel::FERX, SaemKernel::NONMEM] {
+        assert!(fit_model(&parse_model_string(&text).expect("parses"), kernel, false)
+            .saem_kernels
+            .is_some());
+    }
+}
+
+/// With an effect whose density ends where it is positive hmc hardly moves. Where the model cannot
+/// be fitted on its normal score the walk serves in its place, and the rest of the set stays.
+#[test]
+fn an_edge_density_keeps_the_rest_of_the_set() {
+    let text = MODEL.replace("omega ETA_V ~ 0.05", "omega ETA_V ~ 0.05 density uniform");
+    let mut model = parse_model_string(&text).expect("parses");
+    model.normal_scores = None;
+    let fit = fit_model(&model, SaemKernel::FERX, false);
+    let ran = fit.saem_kernels.clone().unwrap_or_default();
+    assert!(ran.starts_with("population 2 (") && !ran.contains("population 2 (0.0%"), "{ran}");
+    assert!(ran.contains("jump 1 (none proposed), hmc 1 (the random walk instead)"), "{ran}");
+    assert!(fit.warnings.iter().any(|w| w.contains("in its place")), "{:?}", fit.warnings);
 }

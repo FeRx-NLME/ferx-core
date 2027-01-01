@@ -149,7 +149,7 @@ Each iteration moves every subject's random effects with one or more kernels. Ea
   saem_kernel = [population 2, hmc 1, componentwise 1]
 ```
 
-A kernel without a number runs once per iteration.
+A kernel without a number runs once per iteration. A kernel can be listed again, to run it between two others: `[hmc 1, population 1, hmc 1]`.
 
 | kernel | NONMEM | what it does | what it is for |
 |---|---|---|---|
@@ -169,7 +169,9 @@ A kernel without a number runs once per iteration.
 
 The fit reports what it ran, and the share of each kernel's proposals that was accepted in the averaging phase, as `saem_kernels` in the `-fit.yaml` and in the fit result. A set of `population` and `past` alone warns where a subject's chain does not move. `hmc` alone is `saem_kernel = [hmc 1]`; the bare name is refused, because it can miss a part of a posterior.
 
-**Beside NONMEM and Monolix.** Numbers are proposals (for `hmc`, transitions) per subject and iteration at the defaults of each program (saemix: `nbiter.mcmc = c(2, 2, 2, 0)`).
+##### Beside NONMEM and Monolix
+
+Numbers are per subject, iteration and chain, at the defaults of each program (saemix: `nbiter.mcmc = c(2, 2, 2, 0)`): NONMEM runs `ISAMPLE` chains, 2 by default, ferx one unless `saem_chains` asks for more. For the random walks a number counts sweeps over the effects in NONMEM and saemix, as `componentwise` does; `random_walk n` is `n` proposals of the whole block. For the other moves it counts proposals (for `hmc`, transitions). With occasion effects one proposal of `population` redraws one block, the η or one occasion's κ, not all effects at once: all at once hardly ever fit the data of every occasion.
 
 | move | NONMEM 7.5 | Monolix, saemix | `ferx` | why `ferx` differs |
 |---|---|---|---|---|
@@ -179,16 +181,30 @@ The fit reports what it ran, and the share of each kernel's proposals that was a
 | one-at-a-time random walk | 2 | 2 | none; `hmc` 1 | `hmc` moves every effect at its own scale; adding sweeps gave no more than their extra work |
 | jump between a subject's modes | none | none | 1 | crosses between modes where the data are rich (Pompe et al. 2020, [below](#saem-jump)) |
 
-**Why `ferx` has these three.** Mean distance from the best −2 log L, 150 + 250 iterations, 50 seeds (`warfarin_iov_saem` 20, the sparse model's `[hmc 1]` 42). Without the population a chain does not leave the part of the posterior it starts in: with one late sample per subject and two volumes that fit it, every fit is off by the same amount. Without `hmc` the other models suffer.
+##### Why `ferx` has these three
 
-| model | `[hmc 1]` | `population 2, hmc 1` | `ferx` | work of `ferx` against `[hmc 1]` |
-|---|---|---|---|---|
-| one effect, one late sample in 40 of 60 subjects | 5.92 | 0.66 | 0.26 | 1.40 |
-| `two_cpt_oral_cov` | 0.07 | 0.07 | 0.07 | 1.30 |
-| `warfarin_iov_saem` | 0.003 | 0.003 | 0.003 | 1.37 |
-| sparse, 300 subjects | 0.51 | 0.60 | 0.60 | 1.41 |
+Mean distance from the best −2 log L found, 150 + 250 iterations, one chain, 30 seeds, starting near the estimates. Without the population a chain does not leave the part of the posterior it starts in: with one late sample per subject and two volumes that fit it, every fit of `[hmc 1]` is off. Without `hmc` the other models suffer.
 
-Where no subject has a second mode, `jump` proposes nothing and costs the searches for one. On the sparse model, with two observations per subject, `ferx` ends a little further from the best than `hmc` alone (0.60 against 0.51 here, 0.52 against 0.44 over 60 paired seeds). Both sample the same distribution. In the first 20 iterations the chains are put back at each subject's mode every 5 iterations, where E[η²] is too small; `hmc` alone stays near the mode longer and so starts the variances lower, which helps only where they have to fall. With 650 averaging iterations the difference is gone (+0.026, standard error 0.026). Componentwise sweeps and f-SAEM's proposals were tried as a further member and gave no more than their extra work would.
+| model | `[hmc 1]` | `ferx` | `rw` | `nonmem` | work of `ferx` against `[hmc 1]` |
+|---|---|---|---|---|---|
+| one effect, one late sample in 40 of 60 subjects | 6.06 | 0.26 | 0.90 | 0.22 | 1.39 |
+| absorption and elimination exchanged (flip-flop), IOV | 0.49 | 0.34 | 0.71 | 0.48 | 1.40 |
+| `two_cpt_oral_cov` | 0.06 | 0.10 | 2.45 | 2.73 | 1.35 |
+| sparse, 300 subjects | 0.66 | 0.67 | 1.42 | 1.16 | 1.36 |
+| `warfarin_iov_saem` | 0.002 | 0.002 | 0.88 | 0.15 | 1.37 |
+| mixture | 0.019 | 0.020 | 0.71 | 0.54 | 1.01 |
+| `emax_pkpd` | 0.000 | 0.000 | 42.3 | 74.4 | 1.13 |
+
+On these models `ferx` and `[hmc 1]` differ by more than their Monte-Carlo error only on the first. `nonmem` runs NONMEM's kernels with ferx's lengths, steps and one chain, so its column is not what NONMEM would reach.
+
+What `jump` adds, from poor starting values (typical values a factor 3 off; on the first model also the variances a factor 4):
+
+| model | `population 2, hmc 1` | `ferx` |
+|---|---|---|
+| one late sample | 0.38 (standard error 0.06) | 0.30 (0.06) |
+| `two_cpt_oral_cov` | 6.97 (2.64) | 2.90 (1.14) |
+
+Where no subject has a second mode, `jump` proposes nothing and costs the searches for one. Componentwise sweeps and f-SAEM's proposals were tried as a further member and gave no more than their extra work would.
 
 **What no set cures.** From starting values a factor 3 off, subjects with rich data can settle in a wrong part of their posterior that the search does not find, and the population can settle at another optimum. Compare fits from different starting values where that matters.
 
@@ -196,7 +212,7 @@ Where no subject has a second mode, `jump` proposes nothing and costs the search
 
 A subject can have two or more explanations of its data with deep valleys between them: absorption and elimination exchanged, or a small volume cleared fast and a large one cleared slowly. A trajectory follows the gradient and stays on its side, and with rich data a draw from the population is hardly ever accepted. `jump` proposes at one of the modes found for the subject, each as likely, from a t distribution with 5 degrees of freedom at the mode with its curvature, and accepts by the Metropolis ratio, so each mode gets its posterior mass.
 
-Modes are looked for by a search at the renewals where the iterations have doubled since the last one: the first from the prior's centre, each later one from a draw of the prior, so the list can grow over a fit. Each mode found is followed at every renewal. A search counts only where it settles, and two ends are one mode where the mean of their squared Mahalanobis distances by the two curvatures is below 0.5² (the densest end is kept). `hmc` takes its scale from the densest mode.
+A subject whose mode is not found has no list: where the chain stands is not a mode, and a proposal there would depend on the chain. Modes are looked for by a search at the renewals where the iterations have doubled since the last one: the first from the prior's centre, each later one from a draw of the prior, so the list can grow over a fit. Each mode found is followed at every renewal. A search counts only where it settles, and two ends are one mode where the mean of their squared Mahalanobis distances by the two curvatures is below 0.5² (the densest end is kept). `hmc` takes its scale from the densest mode.
 
 The main precedent is the sampler of Pompe, Holmes & Łatuszyński (2020, *Ann. Statist.* 48, [arXiv 1812.02609](https://arxiv.org/abs/1812.02609)): local moves with independent proposal jumps to modes found by optimisation, whose starting points may come from the prior, accepted by the exact ratio (their eq. 2.4), where two searches that end within a Mahalanobis distance by the Hessians count as one mode (their 2.2.3, a heuristic there too). Jumping between modes found by optimisation goes back to Tjelmeland & Hegstad (2001, *Scand. J. Statist.* 28:205), of which only the abstract was read for this. ferx differs in that the ratio is over the whole mixture of the two proposals instead of carrying a mode label, there is one such sampler per subject inside SAEM, and a new search is made when the iterations have doubled. That combination is ferx's own.
 
@@ -219,7 +235,7 @@ Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc
 
 ##### Scope, cost and measurements {#saem-hmc-scope}
 
-**Scope.** A [`density`](../model-file/random-effect-distributions.qmd) that ends where it is positive (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`, also as the margin of a copula) keeps a trajectory from moving at its edge; the random walk then samples the whole model, and the fit says so. A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
+**Scope.** A [`density`](../model-file/random-effect-distributions.qmd) that ends where it is positive (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`, also as the margin of a copula) keeps a trajectory from moving at its edge; the random walk then takes `hmc`'s place in the set (`n_mh_steps` proposals and a sweep), `jump` proposes nothing, the other kernels run as listed, and the fit says so. A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
 **Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
 
@@ -2037,10 +2053,11 @@ R-hat or the ESS of the SD, keep the draws (`conddist_keep_samples = true`).
 - **`saem_kernel = rw` (default) and `imh`**: the random-walk kernels of the
   E-step (block, componentwise, and per occasion), their step sizes adapted during
   the burn-in.
-- **a set with `hmc`, such as `saem_kernel = ferx`**: the Hamiltonian transition of the [hmc kernel](#saem-hmc),
-  scaled by the curvature at the subject's mode. Nothing is adapted, and the
-  draws are close to independent. A subject the kernel has no gradient for
-  gets the random walk.
+- **a [set of kernels](#saem-kernels)**, such as `saem_kernel = ferx`: the same kernels in the same order as
+  in the fit. `hmc` takes its scale from the curvature at the subject's mode at the final parameters, where
+  the chain starts; `jump` goes to the modes the fit found for the subject, followed to those parameters.
+  With `[hmc 1]` nothing is adapted and the draws are close to independent. Where `hmc` cannot serve a
+  subject the random walk takes its place.
 
 Use `hmc` when the mean or SD of single subjects matter, above all with precise
 assays or occasion effects, where the walk can stay far from the posterior.
@@ -2059,8 +2076,8 @@ One long tail stays hard. With the 0.03 % assay, subjects whose absorption rate
 is hardly determined have a thin, curved posterior; their ESS fell to 40 of 4,000
 under `hmc` (SD up to 33 % too small), and 100,000 draws brought the largest
 error down to 0.1 SD for the mean and 17 % for the SD. A low ESS on a subject is
-the sign to raise `conddist_nsamp`. Neither kernel crosses between well separated
-modes reliably.
+the sign to raise `conddist_nsamp`. Neither the walks nor `hmc` alone crosses between
+well separated modes reliably; `saem_kernel = ferx` [proposes across](#saem-kernels).
 
 ### Validation against saemix and NONMEM
 

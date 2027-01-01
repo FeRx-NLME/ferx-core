@@ -50,23 +50,21 @@ pub(crate) struct Past {
 }
 
 impl Past {
-    /// The M-step took from the η what it gave to their typical values.
-    fn follow(&mut self, z: &[f64], n_eta: usize) {
-        if self.last.len() != z.len() {
-            let d = z.len();
-            *self = Self {
-                sum: DVector::zeros(d),
-                squares: DMatrix::zeros(d, d),
-                shift: DVector::zeros(d),
-                ..Self::default()
-            };
-        } else {
-            (0..n_eta).for_each(|j| self.shift[j] += self.last[j] - z[j]);
+    /// The M-step took from the η what it gave to their typical values. `eta` is what it left, not
+    /// the chain's state: a mixture's move between classes comes after, and a proposal made from it
+    /// would depend on where the chain is.
+    fn follow(&mut self, eta: &[f64]) {
+        for (j, (last, now)) in self.last.iter().zip(eta).enumerate() {
+            self.shift[j] += last - now;
         }
-        self.last = z.to_vec();
     }
 
     fn keep(&mut self, z: &[f64]) {
+        if self.last.is_empty() {
+            let d = z.len();
+            (self.sum, self.shift) = (DVector::zeros(d), DVector::zeros(d));
+            self.squares = DMatrix::zeros(d, d);
+        }
         let phi = DVector::from_column_slice(z) + &self.shift;
         self.squares.ger(1.0, &phi, &phi, 1.0);
         self.sum += phi;
@@ -151,11 +149,23 @@ fn stroll(
     accepted
 }
 
-/// The moves of `set` for one chain.
+/// The moves of `set` for one chain. `eta` is the chain's η as the M-step left it ([`Past`]).
 pub(crate) fn run(
     set: SaemKernel, chain: &mut Chain, at: Option<&Posterior>, target: &Target<'_>,
-    walk: &Walk<'_>, past: Option<&Mutex<Past>>, scratch: &mut MhScratch, rng: &mut impl Rng,
+    walk: &Walk<'_>, past: Option<&Mutex<Past>>, eta: &[f64], scratch: &mut MhScratch,
+    rng: &mut impl Rng,
 ) -> Done {
+    // In a test build every fit checks the value a move's ratio starts from. A transition without
+    // a kept gradient takes its own.
+    #[cfg(test)]
+    if !matches!(set.moves().first(), Some((SaemMove::Hmc, _))) {
+        let now = target.nll(&chain.z);
+        assert!(
+            !crate::estimation::saem_hmc::possible(now) || (chain.nll - now).abs() < 1e-4,
+            "the chain's value {} is not the one at its state {now}",
+            chain.nll
+        );
+    }
     let n_eta = target.model.n_eta;
     let mut done = Done {
         rates: Vec::with_capacity(set.moves().len()),
@@ -166,7 +176,7 @@ pub(crate) fn run(
     };
     let mut past = past.map(|p| p.lock().unwrap_or_else(PoisonError::into_inner));
     if let Some(past) = &mut past {
-        past.follow(&chain.z, n_eta);
+        past.follow(eta);
     }
     for &(of, times) in set.moves() {
         let times = usize::from(times);

@@ -4729,7 +4729,13 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
     if let Some((kind, eta)) = hmc_edge(model, options) {
-        format!("Metropolis-Hastings random walk (no hmc: {eta} has density {})", kind.name())
+        let walk = format!("random walk (no hmc: {eta} has density {})", kind.name());
+        match options.saem_kernel {
+            SaemKernel::Moves(moves) if moves.as_slice().len() > 1 => {
+                format!("{moves}, with the {walk}")
+            }
+            _ => format!("Metropolis-Hastings {walk}"),
+        }
     } else if let SaemKernel::Moves(moves) = options.saem_kernel {
         format!("{moves} (kernels and their number per subject and iteration)")
     } else if saem_uses_hmc(model, options) {
@@ -5305,7 +5311,10 @@ pub fn run_saem(
         // The block count is data-derived unless the caller pinned it, so say
         // which of the two a run is using — otherwise a reader cannot tell the
         // resolved count from a coincidence.
-        eprintln!("{}", mh_steps_report(options.saem_n_mh_steps, n_mh_steps, n_cw_sweeps));
+        // A set of moves is named by [`saem_sampler_summary`].
+        if options.saem_kernel.moves().is_empty() {
+            eprintln!("{}", mh_steps_report(options.saem_n_mh_steps, n_mh_steps, n_cw_sweeps));
+        }
     }
 
     let mut warnings = Vec::new();
@@ -5347,7 +5356,7 @@ pub fn run_saem(
     if let Some((kind, eta)) = &edge {
         warnings.push(format!(
             "SAEM: {eta} has density {}, which ends where it is positive. hmc hardly \
-             moves at such an edge; the random walk sampled all effects instead",
+             moves at such an edge; the random walk sampled all effects in its place",
             kind.name()
         ));
     }
@@ -6273,10 +6282,11 @@ pub fn run_saem(
     // Whether `saem_kernel = hmc` made this iteration's transition of the subject, occasion
     // effects and all; where it did not, the random walk did.
     let mut served = vec![false; n_subjects];
-    // The set of moves, none for the two kernels with options of their own; whether the gradient at
+    // The set of moves (with an edge density no subject has a posterior: the walk then serves in
+    // hmc's place, and no jump is proposed), none for the two kernels with options of their own; whether the gradient at
     // a chain's state is to be taken again after them; the past of each chain, where one proposes
     // from it; and per move how many were accepted in the averaging phase, of how many.
-    let set = if edge.is_some() { Default::default() } else { options.saem_kernel };
+    let set = options.saem_kernel;
     let mut stale = vec![false; n_subjects];
     // Whether a chain has not moved at all in the averaging phase.
     let mut still = vec![true; n_subjects];
@@ -6780,10 +6790,10 @@ pub fn run_saem(
                                     None
                                 },
                             };
-                            // A mixture's value is of the class drawn before; a transition takes
-                            // its own.
+                            // A mixture's value and kept gradient are of the class drawn before;
+                            // a transition without one takes its own.
                             if mix_ref.is_some() && !matches!(set.moves()[0].0, SaemMove::Hmc) {
-                                chain.nll = target.nll(&chain.z);
+                                (chain.nll, chain.at) = (target.nll(&chain.z), None);
                             }
                             let walk = Walk {
                                 scale,
@@ -6796,7 +6806,7 @@ pub fn run_saem(
                             let at = hmc_ref.at.get(slot).and_then(Option::as_ref);
                             #[rustfmt::skip]
                             let mut done = moves::run(
-                                set, &mut chain, at, &target, &walk, pasts.get(i), mh_scratch,
+                                set, &mut chain, at, &target, &walk, pasts.get(i), eta, mh_scratch,
                                 &mut rng,
                             );
                             let mut eta = vec![0.0; n_eta];
@@ -9212,6 +9222,7 @@ pub fn run_saem(
         let of = |(&(of, n), &(moved, made)): (&(SaemMove, u16), &(u64, u64))| {
             // A jump proposes only where a subject has more than one mode.
             let share = match made {
+                0 if of == SaemMove::Hmc => "the random walk instead".to_string(),
                 0 => "none proposed".to_string(),
                 _ => format!("{:.1}% accepted", 100.0 * moved as f64 / made as f64),
             };
@@ -9240,6 +9251,7 @@ pub fn run_saem(
             mixture_posteriors.as_ref().map(|m| m.mixest.as_slice()),
             &eta_hats,
             &final_kappas,
+            &hmc.at,
             options,
         );
         warnings.extend(pass_warnings);

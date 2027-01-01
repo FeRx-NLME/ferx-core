@@ -2,14 +2,12 @@
 //!
 //! After the SAEM population parameters (θ̂, Ω̂, σ̂) are fixed, this pass
 //! characterises each subject's *conditional distribution* of the random
-//! effects `p(η_i | y_i; θ̂)` — not just its mode. It samples with the kernel of
-//! the fit. Under `saem_kernel = hmc` that is one chain of `transition`s in the
-//! coordinates of the subject's `Posterior` at the final parameters, started at
-//! its mode; nothing is adapted. Otherwise, and for a subject without a
-//! gradient, it re-runs the same Metropolis-Hastings kernels the SAEM E-step uses (`mh_steps`,
-//! `mh_steps_componentwise`, and `mh_kappa_steps` for IOV), warm-started at the
-//! EBE mode, and *accumulates* the draws instead of discarding all but the
-//! latest. From the accumulated chain it reports the conditional mean, the
+//! effects `p(η_i | y_i; θ̂)` — not just its mode. It samples with the kernels of
+//! the fit (`moves::run`). With `hmc` among them the chain starts at the mode of
+//! the subject's `Posterior` at the final parameters. Otherwise, and for a subject
+//! without a gradient, it warm-starts at the EBE mode; under `rw` and `imh` it runs the
+//! SAEM E-step's random walks (and `mh_kappa_steps` for IOV). It *accumulates* the draws
+//! instead of discarding all but the latest. From the accumulated chain it reports the conditional mean, the
 //! conditional SD, and (optionally) the raw draws per subject.
 //!
 //! This mirrors the conditional-mode vs. conditional-distribution distinction
@@ -27,11 +25,10 @@
 //! biased and are the preferred basis for those diagnostics.
 
 use crate::estimation::mixture::class_params;
-use crate::estimation::saem::{
-    mh_kappa_steps, mh_steps, mh_steps_componentwise, MhScratch, SAEM_OMEGA_DIAG_FLOOR,
-};
-use crate::estimation::saem_hmc::{transition, Chain, Posterior, Target};
+use crate::estimation::saem::{mh_kappa_steps, MhScratch, SAEM_OMEGA_DIAG_FLOOR};
+use crate::estimation::saem_hmc::{Chain, Eval, Posterior, Target};
 use crate::estimation::saem_levels as levels;
+use crate::estimation::saem_moves::{self as moves, Past, Walk};
 use crate::parser::model_parser::MixtureClassGuard;
 use crate::pk::event_driven::EventSchedule;
 use crate::stats::convergence::ess_bulk;
@@ -166,32 +163,6 @@ fn ess_warning(ess: impl ExactSizeIterator<Item = f64>, nsamp: usize) -> Vec<Str
     )]
 }
 
-/// `saem_kernel = hmc`: `burnin` transitions, then one `draws` per transition. `false`, with
-/// nothing drawn from `rng`, where the engine has no curvature or gradient for the subject.
-#[allow(clippy::too_many_arguments)]
-fn hmc_chain(
-    model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: &[f64],
-    schedule: Option<&EventSchedule>, options: &FitOptions, rng: &mut StdRng, draws: &mut Draws,
-) -> bool {
-    let Some(p) = Posterior::at(model, subject, params, Some(warm), schedule, options) else {
-        return false;
-    };
-    let target = Target::at(model, subject, params, schedule, false);
-    let mut chain = Chain { z: p.mode.clone(), nll: f64::NAN, at: None };
-    let burnin = options.saem_conddist_burnin;
-    for sweep in 0..burnin + options.saem_conddist_nsamp.max(1) {
-        // A chain keeps its gradient, so only the first call can find none.
-        if transition(&mut chain, &p.l, &target, rng).is_none() {
-            return false;
-        }
-        if sweep >= burnin {
-            // One κ vector per cell, as the random walk stores them.
-            draws.push(&levels::stacked(model, subject, &chain.z));
-        }
-    }
-    true
-}
-
 /// Run the conditional-distribution pass at fixed population parameters.
 ///
 /// `params` must carry the converged θ̂/Ω̂/σ̂ (and Ω̂_iov for IOV models).
@@ -202,7 +173,35 @@ pub fn run_conditional_distribution(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> CondDist {
-    conditional_distribution(model, population, params, None, warm_etas, warm_kappas, options).0
+    #[rustfmt::skip]
+    let pass = conditional_distribution(
+        model, population, params, None, warm_etas, warm_kappas, &[], options,
+    );
+    pass.0
+}
+
+/// A subject's posterior at `params` with the gradient at its mode, where hmc can serve. `fit`:
+/// the fit's posterior of the subject, whose modes a jump goes to as well.
+fn served(
+    model: &CompiledModel, subject: &Subject, params: &ModelParameters, warm: &[f64],
+    fit: Option<&Posterior>, schedule: Option<&EventSchedule>, options: &FitOptions,
+) -> Option<(Posterior, Eval)> {
+    let mut at = Posterior::at(model, subject, params, Some(warm), schedule, options)?;
+    if options.saem_kernel.has(SaemMove::Jump) {
+        // The fit's modes are followed to these parameters; without a fit there is the one search
+        // from the prior's centre.
+        let mode = DVector::from_column_slice(&at.mode);
+        let known = fit.into_iter().flat_map(|f| {
+            let first = DVector::from_column_slice(&f.mode);
+            let others: Vec<_> = f.others.iter().map(|o| &first + &o.0).collect();
+            std::iter::once(first).chain(others)
+        });
+        at.others = known.map(|z| (z - &mode, at.clone())).collect();
+        let centre = Some(vec![0.0; warm.len()]);
+        at = at.modes(centre, model, subject, params, schedule, options);
+    }
+    let eval = Target::at(model, subject, params, schedule, false).nll_gradient(&at.mode, None)?;
+    Some((at, eval))
 }
 
 /// Distribution-based η-shrinkage: 1 - sampleSD_i(cond_mean[i][j]) / √Ω_jj.
@@ -243,11 +242,13 @@ pub(crate) fn shrinkage(
 }
 
 /// [`run_conditional_distribution`] and its warnings. `mixest`: a mixture's most likely class per
-/// subject, in which the subject is sampled, as its mode is reported.
+/// subject, in which the subject is sampled, as its mode is reported. `found`: the fit's posteriors
+/// by class (`class·n + i`), empty without a fit.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn conditional_distribution(
     model: &CompiledModel, population: &Population, params: &ModelParameters,
     mixest: Option<&[usize]>, warm_etas: &[DVector<f64>], warm_kappas: &[Vec<DVector<f64>>],
-    options: &FitOptions,
+    found: &[Option<Posterior>], options: &FitOptions,
 ) -> (CondDist, Vec<String>) {
     let n_subjects = population.subjects.len();
     let n_eta = model.n_eta;
@@ -269,6 +270,13 @@ pub(crate) fn conditional_distribution(
     // (matching saem_adapt_interval's default, preserving validated behaviour).
     let adapt_interval = (burnin / 10).max(1);
     let master_seed = options.saem_seed.unwrap_or(12345);
+    // The fit's set of moves. The walks alone (`rw`, `imh`) are `[hmc 1]` without a posterior.
+    let set = match options.saem_kernel.moves() {
+        [] => SaemKernel::HMC,
+        _ => options.saem_kernel,
+    };
+    // A density with a positive edge keeps the walk, as in the fit.
+    let with_hmc = options.saem_kernel.has(SaemMove::Hmc) && edge_kind(model).is_none();
 
     // Componentwise sweep count is the main loop's, by construction — the same
     // helper, not a copy of its arithmetic.
@@ -320,32 +328,42 @@ pub(crate) fn conditional_distribution(
             };
 
             let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
-            // A density with a positive edge keeps the walk, as in the fit.
-            if options.saem_kernel.has(SaemMove::Hmc) && edge_kind(model).is_none() {
-                let warm = levels::chain_z(model, subject, &eta, &kappas);
-                let schedule = schedule.as_ref();
-                if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
-                {
-                    return draws.finish(&varies);
+            let schedule = schedule.as_ref();
+            let warm = levels::chain_z(model, subject, &eta, &kappas);
+            let fit = found.get(class.unwrap_or(0) * population.subjects.len() + i);
+            let fit = fit.and_then(Option::as_ref);
+            let (at, eval) = with_hmc
+                .then(|| served(model, subject, params, &warm, fit, schedule, options))
+                .flatten()
+                .unzip();
+            let target = Target::at(model, subject, params, schedule, false);
+            // A transition starts at the mode, a walk at the EBE.
+            let mut chain = match (&at, eval) {
+                (Some(p), Some(e)) => {
+                    let (z, nll) = (p.mode.clone(), e.nll);
+                    Chain { z, nll, at: Some((e.gradient, e.solve)) }
                 }
-            }
-
-            // Initial posterior NLL at the warm start (prior + observation
-            // likelihood) — the baseline the MH acceptance ratio differences.
-            let mut nll = if n_kappa > 0 {
-                individual_nll_iov(
-                    model,
-                    subject,
-                    theta,
-                    &eta,
-                    &kappas,
-                    omega,
-                    omega_iov_opt,
-                    sigma,
-                )
-            } else {
-                individual_nll(model, subject, theta, &eta, omega, sigma)
+                _ => {
+                    // Initial posterior NLL at the warm start (prior + observation likelihood):
+                    // the baseline the MH acceptance ratio differences.
+                    let nll = if n_kappa > 0 {
+                        individual_nll_iov(
+                            model,
+                            subject,
+                            theta,
+                            &eta,
+                            &kappas,
+                            omega,
+                            omega_iov_opt,
+                            sigma,
+                        )
+                    } else {
+                        individual_nll(model, subject, theta, &eta, omega, sigma)
+                    };
+                    Chain { z: warm, nll, at: None }
+                }
             };
+            let past = set.has(SaemMove::Past).then(|| std::sync::Mutex::new(Past::default()));
 
             // Per-subject adaptive step scales (block / componentwise / kappa).
             // Block init matches the main SAEM loop (0.3, not the block target 0.40).
@@ -367,62 +385,33 @@ pub(crate) fn conditional_distribution(
 
             let total_sweeps = burnin + nsamp;
             for sweep in 0..total_sweeps {
-                // Kernel 1: block random-walk move (η | κ for IOV). The
-                // kappas tuple is rebuilt inline so the immutable borrow of
-                // `kappas` ends before the kappa kernel mutates it below.
-                let (nb, nll_b) = mh_steps(
-                    &mut eta,
-                    nll,
-                    subject,
-                    model,
-                    theta,
-                    omega,
-                    sigma,
-                    step_block,
-                    None,
-                    &mut rng,
-                    n_mh_steps,
-                    mh_scratch,
-                    schedule.as_ref(),
-                    omega_iov_opt.map(|iov| (kappas.as_slice(), iov)),
+                let walk = Walk {
+                    scale: step_block,
+                    of_block: None,
+                    each: &step_cw,
+                    sd: &cw_sd,
+                    cells: &kappas,
+                    instead: (n_mh_steps, n_cw_sweeps),
+                };
+                #[rustfmt::skip]
+                let done = moves::run(
+                    set, &mut chain, at.as_ref(), &target, &walk, past.as_ref(), &eta,
+                    mh_scratch, &mut rng,
                 );
-                nll = nll_b;
-                acc_b += nb;
-                prop_b += n_mh_steps;
+                levels::set_state(model, subject, &chain.z, &mut eta, &mut kappas);
+                acc_b += done.block.0;
+                prop_b += done.block.1;
+                acc_c.iter_mut().zip(&done.each.0).for_each(|(sum, n)| *sum += n);
+                prop_c += done.each.1;
+                // As in the fit: occasion effects take a step of their own beside a walk.
+                let walking = done.walked || moves::walks(set);
 
-                // Kernel 2: componentwise decorrelating sweep. Returns per-eta
-                // acceptance counts; the total-proposal count is ignored in favour
-                // of the per-eta `n_cw_sweeps` so each eta adapts on its own rate.
-                if n_cw_sweeps > 0 {
-                    let (per_eta_nc, _n_prop_cw, nll_c) = mh_steps_componentwise(
-                        &mut eta,
-                        nll,
-                        subject,
-                        model,
-                        theta,
-                        omega,
-                        sigma,
-                        &step_cw,
-                        &cw_sd,
-                        &mut rng,
-                        n_cw_sweeps,
-                        mh_scratch,
-                        schedule.as_ref(),
-                        omega_iov_opt.map(|iov| (kappas.as_slice(), iov)),
-                    );
-                    nll = nll_c;
-                    for j in 0..n_eta {
-                        acc_c[j] += per_eta_nc[j];
-                    }
-                    prop_c += n_cw_sweeps;
-                }
-
-                // Kernel 3: per-occasion kappa move (IOV only).
-                if n_kappa > 0 {
+                // The per-occasion kappa move (IOV only).
+                if walking && n_kappa > 0 {
                     if let Some(iov) = omega_iov_opt {
                         let (nk, pk, nll_k) = mh_kappa_steps(
                             &mut kappas,
-                            nll,
+                            chain.nll,
                             subject,
                             model,
                             theta,
@@ -432,10 +421,13 @@ pub(crate) fn conditional_distribution(
                             sigma,
                             step_kappa,
                             &mut rng,
-                            schedule.as_ref(),
+                            schedule,
                             mh_scratch.pk(),
                         );
-                        nll = nll_k;
+                        if nk > 0 {
+                            let z = levels::chain_z(model, subject, &eta, &kappas);
+                            chain = Chain { z, nll: nll_k, at: None };
+                        }
                         acc_k += nk;
                         prop_k += pk;
                     }
@@ -444,10 +436,12 @@ pub(crate) fn conditional_distribution(
                 // Adapt step scales during burn-in only, then freeze so the
                 // retained draws come from a fixed (time-homogeneous) kernel.
                 if sweep < burnin && (sweep + 1) % adapt_interval == 0 {
-                    adapt_scale(&mut step_block, acc_b, prop_b, 0.40);
+                    if prop_b > 0 {
+                        adapt_scale(&mut step_block, acc_b, prop_b, 0.40);
+                    }
                     acc_b = 0;
                     prop_b = 0;
-                    if n_cw_sweeps > 0 {
+                    if prop_c > 0 {
                         // Per-eta adaptation toward the 1-D optimum (~0.44; Roberts
                         // & Rosenthal 2001), mirroring the main loop's componentwise
                         // adaptation including its 1e-6 floor (vs 0.01 for the block
@@ -463,7 +457,7 @@ pub(crate) fn conditional_distribution(
                         }
                         prop_c = 0;
                     }
-                    if n_kappa > 0 {
+                    if prop_k > 0 {
                         adapt_scale(&mut step_kappa, acc_k, prop_k, 0.40);
                         acc_k = 0;
                         prop_k = 0;
@@ -471,8 +465,13 @@ pub(crate) fn conditional_distribution(
                 }
 
                 if sweep >= burnin {
-                    let stacked = eta.iter().chain(kappas.iter().flatten());
-                    draws.push(&stacked.copied().collect::<Vec<f64>>());
+                    // One κ vector per cell, as the random walk stores them.
+                    if walking {
+                        let stacked = eta.iter().chain(kappas.iter().flatten());
+                        draws.push(&stacked.copied().collect::<Vec<f64>>());
+                    } else {
+                        draws.push(&levels::stacked(model, subject, &chain.z));
+                    }
                 }
             }
 
@@ -735,6 +734,66 @@ mod tests {
         assert_eq!(without.samples, run(&subject, SaemKernel::RandomWalk).samples);
     }
 
+    /// The pass runs the fit's set. A trajectory does not cross between the two volumes that fit
+    /// one late sample; the proposals from the population do, and so do jumps to the modes the
+    /// fit found.
+    #[test]
+    fn the_pass_runs_the_fits_set() {
+        use crate::estimation::saem_hmc::tests::{grid_moments, target, MODEL};
+        let text = MODEL
+            .replace("  omega ETA_CL ~ 0.09\n", "")
+            .replace("TVCL * exp(ETA_CL)", "TVCL")
+            .replace("ETA_V ~ 0.05", "ETA_V ~ 0.25")
+            .replace("PROP ~ 0.04", "ADD ~ 0.02 (sd)")
+            .replace("proportional(PROP)", "additive(ADD)");
+        let model = crate::parser::model_parser::parse_model_string(&text).expect("parses");
+        let params = model.default_params.clone();
+        let mut subject = one_subject();
+        subject.obs_times = vec![8.0];
+        subject.observations = vec![1.4];
+        subject.obs_cmts = vec![1];
+        subject.cens = vec![0];
+        let population = Population {
+            subjects: vec![subject.clone()],
+            covariate_names: Vec::new(),
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let target = target(&model, &subject, &params);
+        let (means, cov) = grid_moments(1, &[0.5], &mut |z| target.nll(z));
+        let mean = means[0];
+        let sd = cov[(0, 0)].sqrt();
+        let options = FitOptions::default();
+        let at = Posterior::at(&model, &subject, &params, None, None, &options).expect("served");
+        let at = [-2.0, 2.0]
+            .into_iter()
+            .fold(at, |at, n| at.modes(Some(vec![n]), &model, &subject, &params, None, &options));
+        assert_eq!(at.others.len(), 1, "two volumes");
+        let found = [Some(at)];
+        let error = |moves: &[(SaemMove, u16)], found: &[Option<Posterior>]| {
+            let options = FitOptions {
+                saem_kernel: SaemKernel::Moves(SaemMoves::new(moves).expect("a set")),
+                saem_conddist_nsamp: 20_000,
+                saem_seed: Some(5),
+                ..Default::default()
+            };
+            let (warm, kappas) = ([DVector::zeros(1)], [Vec::new()]);
+            #[rustfmt::skip]
+            let (cd, _) = conditional_distribution(
+                &model, &population, &params, None, &warm, &kappas, found, &options,
+            );
+            ((cd.cond_mean[0][0] - mean) / sd).abs()
+        };
+        let alone = error(&[(SaemMove::Hmc, 1)], &[]);
+        let ferx = error(SaemKernel::FERX.moves(), &[]);
+        let jumps = error(&[(SaemMove::Jump, 1), (SaemMove::Hmc, 1)], &found);
+        let past = error(SaemKernel::NONMEM.moves(), &[]);
+        println!("alone {alone} ferx {ferx} jumps {jumps} nonmem {past}");
+        assert!(alone > 0.3 && ferx < 0.08 && jumps < 0.08 && past < 0.08);
+    }
+
     /// A density that ends where it is positive is sampled by the walk under `saem_kernel = hmc`
     /// too, as the fit samples it.
     #[test]
@@ -832,6 +891,7 @@ mod tests {
                     Some(&[1]),
                     &[DVector::zeros(1)],
                     &[Vec::new()],
+                    &[],
                     opts,
                 )
             };
