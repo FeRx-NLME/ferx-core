@@ -900,17 +900,21 @@ fn damp_mstep(cur: &mut [f64], new: &[f64], gamma: f64) {
     }
 }
 
-/// Each subject's [`DataScore`] at its draw, in the packed `[θ | σ]`, with σ pinned and no
-/// derivative where `lower == upper`.
+/// Each subject's [`DataScore`] at its draw, in the packed `[θ | σ]`, with no derivative in θ
+/// where `lower == upper`, and one in `σ[k]` where `sigma_free[k]` and `info` is asked for.
 fn data_scores(
     model: &CompiledModel, population: &Population, (theta, sigma): (&[f64], &[f64]),
     (etas, kappas): (&[Vec<f64>], &[Vec<Vec<f64>>]), classes: Option<&[usize]>, packs_log: &[bool],
-    (lower, upper): (&[f64], &[f64]), schedules: &[Option<crate::pk::event_driven::EventSchedule>],
-    info: bool, memo: Option<EvalMemo<'_>>,
+    (lower, upper): (&[f64], &[f64]), sigma_free: &[bool],
+    schedules: &[Option<crate::pk::event_driven::EventSchedule>], info: bool,
+    memo: Option<EvalMemo<'_>>,
 ) -> Vec<DataScore> {
     let (n_theta, n_sigma) = (theta.len(), sigma.len());
-    let pinned = |bound: &[f64]| [bound, &vec![0.0; n_sigma]].concat();
-    let (lower, upper) = (pinned(lower), pinned(upper));
+    let with_sigma = |bound: &[f64], open: f64| -> Vec<f64> {
+        let of = |k: usize| if info && sigma_free[k] { open } else { 0.0 };
+        bound.iter().copied().chain((0..n_sigma).map(of)).collect()
+    };
+    let (lower, upper) = (with_sigma(lower, f64::NEG_INFINITY), with_sigma(upper, f64::INFINITY));
     // Collected in subject order, so a sum over it does not depend on the thread count.
     crate::par::map_init(
         population.subjects.len().min(etas.len()),
@@ -6222,8 +6226,10 @@ pub fn run_saem(
     let mut score_sa: Option<MstepScoreSa> =
         if use_score_sa { Some(MstepScoreSa::new(n_theta, n_sigma)) } else { None };
     // `score_sa` already steps every θ on its score.
-    let mut score_step = (!withheld.is_empty() && !use_score_sa)
-        .then(|| ScoreStep::new(withheld, step_exponent, saem_mix.is_some()));
+    let mut score_step = (!withheld.is_empty() && !use_score_sa).then(|| {
+        let sigmas = (0..n_sigma).filter(|&k| sigma_free[k]).collect();
+        ScoreStep::new(withheld, sigmas, step_exponent, saem_mix.is_some())
+    });
     // The θ of the score step whose line adds an η to them, for its `ψ`-held step: one η each,
     // none that moves a jump. Under a mixture the line and its η are a class's own.
     let mut centered_step = score_step.as_ref().map(|step| {
@@ -7789,18 +7795,20 @@ pub fn run_saem(
                     let memo = memo.as_ref().and_then(|m| m.begin(&theta_at));
                     let held = step.step(
                         &mut theta,
+                        &sigma,
                         (&theta_lower, &theta_upper),
                         gamma,
                         k <= k1,
-                        |at, lower, upper, info| {
+                        |at, sigma, lower, upper, info| {
                             data_scores(
                                 model,
                                 population,
-                                (at, &sigma),
+                                (at, sigma),
                                 draws,
                                 classes,
                                 &natural,
                                 (lower, upper),
+                                &sigma_free,
                                 &schedules,
                                 info,
                                 memo.filter(|_| info),

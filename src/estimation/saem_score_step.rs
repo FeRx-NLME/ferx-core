@@ -9,6 +9,13 @@
 //! θ_k = θ_{k-1} + γ_k J_{k-1}⁻¹ Σ_i s_i(z_k),     J_k = J_{k-1} + k^-α (Σ_i I_i(z_k) − J_{k-1})
 //! ```
 //!
+//! The step is Fisher scoring in `(θ, log σ)` together, of which only θ is kept (σ has its own
+//! M-step): `J` is the Schur complement of the σ block, and `s` takes σ's score out with it. With σ
+//! held instead, the information about the scale of `f` is mostly what it says about the residual
+//! *variance*, `2 (∂log f)²` against `(∂log f / σ)²` from the mean, and where the fit is poor and σ
+//! large the step is shorter by `σ²`: a proportional-error fit with `f ≪ y` determines little but
+//! `f·σ`, and stayed there for the whole exploration.
+//!
 //! has the fixed point `E[Σ s_i | y] = 0`, which by Fisher's identity is the likelihood's score
 //! equation, for any positive definite `J` that does not depend on the draw it scales. `J_{k-1}`
 //! is made of earlier draws, and the share of the last one, which is correlated with `z_k`, goes to
@@ -122,33 +129,43 @@ impl Average {
 pub(super) struct ScoreStep {
     /// The θ it moves.
     pub(super) thetas: Vec<usize>,
-    /// `J` of the draws so far, over `thetas`.
+    /// The estimated σ.
+    sigmas: Vec<usize>,
+    /// `J` of the draws so far, over `thetas` and then `sigmas`.
     info: Average,
 }
 
 impl ScoreStep {
-    pub(super) fn new(thetas: Vec<usize>, alpha: f64, per_member: bool) -> Self {
-        let info = Average::new(thetas.len(), alpha, per_member);
-        Self { thetas, info }
+    pub(super) fn new(
+        thetas: Vec<usize>, sigmas: Vec<usize>, alpha: f64, per_member: bool,
+    ) -> Self {
+        let info = Average::new(thetas.len() + sigmas.len(), alpha, per_member);
+        Self { thetas, sigmas, info }
     }
 
     /// Take this draw into `J`, and step the θ by `gamma` on the `J` of the earlier ones.
-    /// `score(θ, lower, upper, information)` is each subject's [`DataScore`] at its draw, with no
-    /// derivative where `lower == upper`. Returns the θ it holds: the others are left to the
-    /// numerical M-step.
+    /// `score(θ, σ, lower, upper, information)` is each subject's [`DataScore`] at its draw, with
+    /// no derivative in θ where `lower == upper`, and with `information` one in each estimated
+    /// `log σ`. Returns the θ it holds: the others are left to the numerical M-step.
     pub(super) fn step(
-        &mut self, theta_now: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: f64,
-        ascent: bool, score: impl Fn(&[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
+        &mut self, theta_now: &mut [f64], sigma: &[f64], (lower, upper): (&[f64], &[f64]),
+        gamma: f64, ascent: bool,
+        score: impl Fn(&[f64], &[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
     ) -> Vec<usize> {
         let m = self.thetas.len();
+        // Where `J`'s coordinates stand in a `DataScore`: the θ, then the σ.
+        let at_score: Vec<usize> = (self.thetas.iter().copied())
+            .chain(self.sigmas.iter().map(|&k| theta_now.len() + k))
+            .collect();
+        let p = at_score.len();
         let (mut lo, mut hi) = (theta_now.to_vec(), theta_now.to_vec());
         for &t in &self.thetas {
             (lo[t], hi[t]) = (lower[t], upper[t]);
         }
-        let at = score(theta_now, &lo, &hi, true);
-        let mut grad = vec![0.0; m];
-        let mut draw = vec![0.0; m * m];
-        let mut members = vec![0; m];
+        let at = score(theta_now, sigma, &lo, &hi, true);
+        let mut grad = vec![0.0; p];
+        let mut draw = vec![0.0; p * p];
+        let mut members = vec![0; p];
         // A likelihood without an expected information: the scores' outer products, whose mean
         // over data is the same (Bartlett), in its place.
         let expected = at.iter().all(|s| s.2.is_some());
@@ -157,11 +174,11 @@ impl ScoreStep {
                 return Vec::new();
             }
             let n = g.len();
-            for (a, &i) in self.thetas.iter().enumerate() {
+            for (a, &i) in at_score.iter().enumerate() {
                 grad[a] += g[i];
                 members[a] += usize::from(g[i] != 0.0);
-                for (b, &j) in self.thetas.iter().enumerate() {
-                    draw[a * m + b] += match info {
+                for (b, &j) in at_score.iter().enumerate() {
+                    draw[a * p + b] += match info {
                         Some(info) if expected => info[i * n + j],
                         _ => g[i] * g[j],
                     };
@@ -184,7 +201,7 @@ impl ScoreStep {
         let free: Vec<usize> = held
             .iter()
             .copied()
-            .filter(|&a| before[a * m + a] > 0.0)
+            .filter(|&a| before[a * p + a] > 0.0)
             .filter(|&a| {
                 let t = self.thetas[a];
                 !(theta_now[t] <= lower[t] && grad[a] > 0.0)
@@ -196,10 +213,22 @@ impl ScoreStep {
         if n == 0 {
             return held;
         }
+        // σ out of the step: `S = J_θθ − J_θσ J_σσ⁻¹ J_σθ`, `s = s_θ − J_θσ J_σσ⁻¹ s_σ`.
+        let j = |a: usize, b: usize| before[a * p + b];
+        let informed_sigma: Vec<usize> = (m..p).filter(|&a| j(a, a) > 0.0).collect();
+        let q = informed_sigma.len();
+        let sigma_info = DMatrix::from_fn(q, q, |a, b| j(informed_sigma[a], informed_sigma[b]));
+        let cross = DMatrix::from_fn(q, n, |a, b| j(informed_sigma[a], free[b]));
+        let sigma_score = DVector::from_fn(q, |a, _| grad[informed_sigma[a]]);
+        // `J_σσ⁻¹ J_σθ` and `J_σσ⁻¹ s_σ`; none of either where `J_σσ` has no inverse.
+        let (slope, shift) = match sigma_info.cholesky() {
+            Some(c) => (c.solve(&cross), c.solve(&sigma_score)),
+            None => (DMatrix::zeros(q, n), DVector::zeros(q)),
+        };
+        let schur = DMatrix::from_fn(n, n, |a, b| j(free[a], free[b])) - cross.transpose() * &slope;
         // Rank on the correlation scale, so that it does not depend on the parameters' units.
-        let scale: Vec<f64> = free.iter().map(|&a| before[a * m + a].sqrt()).collect();
-        let unit =
-            DMatrix::from_fn(n, n, |a, b| before[free[a] * m + free[b]] / (scale[a] * scale[b]));
+        let scale: Vec<f64> = free.iter().map(|&a| j(a, a).sqrt()).collect();
+        let unit = DMatrix::from_fn(n, n, |a, b| schur[(a, b)] / (scale[a] * scale[b]));
         let eigen = unit.clone().symmetric_eigenvalues();
         // The outer products of few subjects are short of rank by construction: θ waits where it
         // is. The maximiser of one draw is what this step replaces.
@@ -208,7 +237,8 @@ impl ScoreStep {
         if eigen.min().partial_cmp(&floor) != Some(std::cmp::Ordering::Greater) {
             return waits(held);
         }
-        let rhs = DVector::from_fn(n, |a, _| -grad[free[a]] / scale[a]);
+        let rest = cross.transpose() * &shift;
+        let rhs = DVector::from_fn(n, |a, _| (rest[a] - grad[free[a]]) / scale[a]);
         let Some(solved) = unit.cholesky().map(|c| c.solve(&rhs)) else {
             return waits(held);
         };
@@ -221,9 +251,9 @@ impl ScoreStep {
         // the fit worse would be taken up by σ, and the data would lose their say about θ. In the
         // averaging phase halved only where the model cannot be evaluated, since a test on this
         // draw's likelihood would make the gain depend on the draw.
-        let total = |at: &[f64]| {
+        let total = |at: &[f64], sigma: &[f64]| {
             let mut sum = 0.0;
-            for s in score(at, at, at, false) {
+            for s in score(at, sigma, at, at, false) {
                 if !is_usable_subject_nll(s.0) {
                     return None;
                 }
@@ -231,7 +261,7 @@ impl ScoreStep {
             }
             Some(sum)
         };
-        let worst = if ascent { total(theta_now) } else { None };
+        let worst = if ascent { total(theta_now, sigma) } else { None };
         let worst = worst.unwrap_or(f64::INFINITY);
         let mut scale = gamma;
         for _ in 0..f64::MANTISSA_DIGITS {
@@ -240,7 +270,17 @@ impl ScoreStep {
                 let t = self.thetas[c];
                 next[t] = (next[t] + scale * direction[a]).clamp(lower[t], upper[t]);
             }
-            if total(&next).is_some_and(|nll| nll <= worst) {
+            // The test is of the joint step, σ's part with it.
+            let moved = DVector::from_fn(n, |a, _| {
+                let t = self.thetas[free[a]];
+                next[t] - theta_now[t]
+            });
+            let log_by = -(&shift * scale + &slope * moved);
+            let mut next_sigma = sigma.to_vec();
+            for (&a, by) in informed_sigma.iter().zip(log_by.iter()) {
+                next_sigma[self.sigmas[a - m]] *= by.pexp();
+            }
+            if total(&next, &next_sigma).is_some_and(|nll| nll <= worst) {
                 theta_now.copy_from_slice(&next);
                 return held;
             }
@@ -354,7 +394,7 @@ mod tests {
     use super::*;
 
     /// `−log L = Σ_i (θ₀ − y_i)²/2 + Σ_i (θ₁ − 2 y_i)⁴/4`, gradients where not pinned.
-    fn score(theta: &[f64], lower: &[f64], upper: &[f64], _: bool) -> Vec<DataScore> {
+    fn score(theta: &[f64], _: &[f64], lower: &[f64], upper: &[f64], _: bool) -> Vec<DataScore> {
         [1.0, 3.0, 8.0]
             .iter()
             .map(|y| {
@@ -393,58 +433,62 @@ mod tests {
     #[test]
     fn the_score_step_stops_at_the_score_equation() {
         let (lower, upper) = ([-50.0; 2], [50.0; 2]);
-        let mut step = ScoreStep::new(vec![0], 0.6, false);
+        let mut step = ScoreStep::new(vec![0], vec![], 0.6, false);
         let mut theta = [0.0, 1.5];
-        step.step(&mut theta, (&lower, &upper), 1.0, false, score);
+        step.step(&mut theta, &[], (&lower, &upper), 1.0, false, score);
         assert_eq!(theta, [0.0, 1.5], "no J from earlier draws");
         for _ in 0..500 {
-            step.step(&mut theta, (&lower, &upper), 1.0, false, score);
+            step.step(&mut theta, &[], (&lower, &upper), 1.0, false, score);
         }
         assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         assert_eq!(theta[1], 1.5, "not one of its θ");
 
         // Two θ, one of them steep, from near the solution: far from it an outer-product `J`
         // hardly moves.
-        let mut both = ScoreStep::new(vec![0, 1], 0.6, false);
+        let mut both = ScoreStep::new(vec![0, 1], vec![], 0.6, false);
         let mut theta = [3.0, 7.0];
         for k in 1..20000 {
             let gamma = if k < 10000 { 1.0 } else { 1.0 / (k - 9999) as f64 };
-            both.step(&mut theta, (&lower, &upper), gamma, false, score);
+            both.step(&mut theta, &[], (&lower, &upper), gamma, false, score);
         }
         let grad: Vec<f64> = (0..2)
-            .map(|t| score(&theta, &lower, &upper, true).iter().map(|s| s.1[t]).sum())
+            .map(|t| score(&theta, &[], &lower, &upper, true).iter().map(|s| s.1[t]).sum())
             .collect();
         // Realised 2.7e-3, from about 6e2 at the start.
         assert!(grad.iter().all(|g| g.abs() < 1e-2), "{theta:?} {grad:?}");
 
-        let mut held = ScoreStep::new(vec![0], 0.6, false);
+        let mut held = ScoreStep::new(vec![0], vec![], 0.6, false);
         let mut theta = [0.0, 1.5];
         for _ in 0..50 {
-            held.step(&mut theta, (&lower, &[2.5, 50.0]), 1.0, false, score);
+            held.step(&mut theta, &[], (&lower, &[2.5, 50.0]), 1.0, false, score);
         }
         assert_eq!(theta[0], 2.5);
 
         // A likelihood without an information steps on the outer products of the scores. With
         // fewer subjects than θ they are short of rank: both are held and wait. An information
         // of rank one over two θ leaves them to the numerical M-step.
-        let blind = |t: &[f64], l: &[f64], u: &[f64], w: bool| -> Vec<DataScore> {
-            score(t, l, u, w).into_iter().map(|(n, g, _)| (n, g, None)).collect()
+        let blind = |t: &[f64], s: &[f64], l: &[f64], u: &[f64], w: bool| -> Vec<DataScore> {
+            score(t, s, l, u, w).into_iter().map(|(n, g, _)| (n, g, None)).collect()
         };
-        let few = |t: &[f64], l: &[f64], u: &[f64], w: bool| blind(t, l, u, w)[..1].to_vec();
-        let one = |t: &[f64], l: &[f64], u: &[f64], w: bool| score(t, l, u, w)[..1].to_vec();
-        let new = |thetas| ScoreStep::new(thetas, 0.6, false);
+        let few = |t: &[f64], s: &[f64], l: &[f64], u: &[f64], w: bool| {
+            blind(t, s, l, u, w)[..1].to_vec()
+        };
+        let one = |t: &[f64], s: &[f64], l: &[f64], u: &[f64], w: bool| {
+            score(t, s, l, u, w)[..1].to_vec()
+        };
+        let new = |thetas| ScoreStep::new(thetas, vec![], 0.6, false);
         let mut outer = new(vec![0]);
         let mut theta = [3.0, 1.5];
         for _ in 0..500 {
-            outer.step(&mut theta, (&lower, &upper), 1.0, false, blind);
+            outer.step(&mut theta, &[], (&lower, &upper), 1.0, false, blind);
         }
         assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         let mut theta = [0.0, 1.5];
         let (mut short, mut thin) = (new(vec![0, 1]), new(vec![0, 1]));
         for k in 0..3 {
-            let held = short.step(&mut theta, (&lower, &upper), 1.0, false, few);
+            let held = short.step(&mut theta, &[], (&lower, &upper), 1.0, false, few);
             assert_eq!(held.len(), if k == 0 { 0 } else { 2 });
-            assert!(thin.step(&mut theta, (&lower, &upper), 1.0, false, one).is_empty());
+            assert!(thin.step(&mut theta, &[], (&lower, &upper), 1.0, false, one).is_empty());
         }
         assert_eq!(theta, [0.0, 1.5]);
     }
@@ -611,6 +655,36 @@ mod tests {
             let omega = fitted.omega[(1, 1)];
             assert!(omega < 0.02, "{kernel}: {omega} {:?}", fitted.theta);
         }
+    }
+
+    /// `y_j ~ N(f, (σf)²)` with `f = e^θ`, from `f` a hundredth of the data and σ solved there. On
+    /// θ's own information, with σ held, a step is about `1/(2σ)` in θ: fifty of them move a few
+    /// tenths. Without σ in `J` it is Fisher scoring of the likelihood itself.
+    #[test]
+    fn a_large_sigma_does_not_hold_the_score_step() {
+        const Y: [f64; 4] = [4.0, 5.0, 6.0, 5.5];
+        let score = |t: &[f64], s: &[f64], l: &[f64], u: &[f64], _: bool| -> Vec<DataScore> {
+            let (f, sigma) = (t[0].exp(), s[0]);
+            let one = |y: f64| {
+                let r = (y - f) / (f * sigma);
+                let free = if l[0] < u[0] { 1.0 - r * y / (f * sigma) } else { 0.0 };
+                let info = vec![1.0 / (sigma * sigma) + 2.0, 2.0, 2.0, 2.0];
+                ((f * sigma).ln() + r * r / 2.0, vec![free, 1.0 - r * r], Some(info))
+            };
+            Y.iter().map(|&y| one(y)).collect()
+        };
+        let solved = |theta: f64| {
+            let f = theta.exp();
+            (Y.iter().map(|y| (y / f - 1.0).powi(2)).sum::<f64>() / Y.len() as f64).sqrt()
+        };
+        let mut step = ScoreStep::new(vec![0], vec![0], 0.6, false);
+        let mut theta = [0.05_f64.ln()];
+        for _ in 0..50 {
+            let sigma = [solved(theta[0])];
+            step.step(&mut theta, &sigma, (&[-20.0], &[20.0]), 1.0, true, score);
+        }
+        // Realised σ 0.14; with θ's information alone, 85.
+        assert!(solved(theta[0]) < 0.2, "{theta:?} {}", solved(theta[0]));
     }
 
     /// A correlated block and `V` started five times too high. A full score step from there makes
