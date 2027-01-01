@@ -7791,6 +7791,7 @@ pub fn run_saem(
                         &mut theta,
                         (&theta_lower, &theta_upper),
                         gamma,
+                        k <= k1,
                         |at, lower, upper, info| {
                             data_scores(
                                 model,

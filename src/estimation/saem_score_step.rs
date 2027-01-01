@@ -59,6 +59,12 @@
 //! Both steps run on every iteration, as the closed-form shift they stand in for does. With them
 //! only in the averaging phase, a θ that tells two mixture classes apart moved too slowly through
 //! the exploration and the classes merged.
+//!
+//! In the exploration each iteration maximises its own draw, and the first step is halved until
+//! that draw's likelihood does not fall (a generalised EM step). σ is solved with these θ held, so
+//! a step that made the fit worse would be taken up by σ, the data would lose their say about θ,
+//! and both run off. With θ and then σ each not lowering the likelihood, σ cannot grow that way.
+//! In the averaging phase there is no such test, which would make the gain depend on the draw.
 
 use crate::stats::likelihood::is_usable_subject_nll;
 use crate::types::MuTransform;
@@ -131,7 +137,7 @@ impl ScoreStep {
     /// numerical M-step.
     pub(super) fn step(
         &mut self, theta_now: &mut [f64], (lower, upper): (&[f64], &[f64]), gamma: f64,
-        score: impl Fn(&[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
+        ascent: bool, score: impl Fn(&[f64], &[f64], &[f64], bool) -> Vec<DataScore>,
     ) -> Vec<usize> {
         let m = self.thetas.len();
         let (mut lo, mut hi) = (theta_now.to_vec(), theta_now.to_vec());
@@ -209,8 +215,23 @@ impl ScoreStep {
         if !direction.iter().all(|v| v.is_finite()) {
             return Vec::new();
         }
-        // Halved only where the model cannot be evaluated: a test on this draw's likelihood would
-        // make the gain depend on the draw.
+        // With `ascent` (the exploration, where each iteration maximises its draw) halved until
+        // the draw's likelihood does not fall: σ is solved with this θ held, so a step that made
+        // the fit worse would be taken up by σ, and the data would lose their say about θ. In the
+        // averaging phase halved only where the model cannot be evaluated, since a test on this
+        // draw's likelihood would make the gain depend on the draw.
+        let total = |at: &[f64]| {
+            let mut sum = 0.0;
+            for s in score(at, at, at, false) {
+                if !is_usable_subject_nll(s.0) {
+                    return None;
+                }
+                sum += s.0;
+            }
+            Some(sum)
+        };
+        let worst = if ascent { total(theta_now) } else { None };
+        let worst = worst.unwrap_or(f64::INFINITY);
         let mut scale = gamma;
         for _ in 0..f64::MANTISSA_DIGITS {
             let mut next = theta_now.to_vec();
@@ -218,7 +239,7 @@ impl ScoreStep {
                 let t = self.thetas[c];
                 next[t] = (next[t] + scale * direction[a]).clamp(lower[t], upper[t]);
             }
-            if score(&next, &next, &next, false).iter().all(|s| is_usable_subject_nll(s.0)) {
+            if total(&next).is_some_and(|nll| nll <= worst) {
                 theta_now.copy_from_slice(&next);
                 return held;
             }
@@ -373,10 +394,10 @@ mod tests {
         let (lower, upper) = ([-50.0; 2], [50.0; 2]);
         let mut step = ScoreStep::new(vec![0], 0.6, false);
         let mut theta = [0.0, 1.5];
-        step.step(&mut theta, (&lower, &upper), 1.0, score);
+        step.step(&mut theta, (&lower, &upper), 1.0, false, score);
         assert_eq!(theta, [0.0, 1.5], "no J from earlier draws");
         for _ in 0..500 {
-            step.step(&mut theta, (&lower, &upper), 1.0, score);
+            step.step(&mut theta, (&lower, &upper), 1.0, false, score);
         }
         assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         assert_eq!(theta[1], 1.5, "not one of its θ");
@@ -387,7 +408,7 @@ mod tests {
         let mut theta = [3.0, 7.0];
         for k in 1..20000 {
             let gamma = if k < 10000 { 1.0 } else { 1.0 / (k - 9999) as f64 };
-            both.step(&mut theta, (&lower, &upper), gamma, score);
+            both.step(&mut theta, (&lower, &upper), gamma, false, score);
         }
         let grad: Vec<f64> = (0..2)
             .map(|t| score(&theta, &lower, &upper, true).iter().map(|s| s.1[t]).sum())
@@ -398,7 +419,7 @@ mod tests {
         let mut held = ScoreStep::new(vec![0], 0.6, false);
         let mut theta = [0.0, 1.5];
         for _ in 0..50 {
-            held.step(&mut theta, (&lower, &[2.5, 50.0]), 1.0, score);
+            held.step(&mut theta, (&lower, &[2.5, 50.0]), 1.0, false, score);
         }
         assert_eq!(theta[0], 2.5);
 
@@ -414,15 +435,15 @@ mod tests {
         let mut outer = new(vec![0]);
         let mut theta = [3.0, 1.5];
         for _ in 0..500 {
-            outer.step(&mut theta, (&lower, &upper), 1.0, blind);
+            outer.step(&mut theta, (&lower, &upper), 1.0, false, blind);
         }
         assert!((theta[0] - 4.0).abs() < 1e-9, "{theta:?}");
         let mut theta = [0.0, 1.5];
         let (mut short, mut thin) = (new(vec![0, 1]), new(vec![0, 1]));
         for k in 0..3 {
-            let held = short.step(&mut theta, (&lower, &upper), 1.0, few);
+            let held = short.step(&mut theta, (&lower, &upper), 1.0, false, few);
             assert_eq!(held.len(), if k == 0 { 0 } else { 2 });
-            assert!(thin.step(&mut theta, (&lower, &upper), 1.0, one).is_empty());
+            assert!(thin.step(&mut theta, (&lower, &upper), 1.0, false, one).is_empty());
         }
         assert_eq!(theta, [0.0, 1.5]);
     }
@@ -589,6 +610,47 @@ mod tests {
             let omega = fitted.omega[(1, 1)];
             assert!(omega < 0.02, "{kernel}: {omega} {:?}", fitted.theta);
         }
+    }
+
+    /// A correlated block and `V` started five times too high. A full score step from there makes
+    /// the draw's fit worse; σ, solved with the θ held, takes it up (65 for 0.2), the data lose
+    /// their say and the θ run off. In the exploration the step may not lower the draw's
+    /// likelihood.
+    #[test]
+    fn a_far_start_does_not_run_away() {
+        let model = "
+[parameters]
+  theta TVCL(3.0, 0.01, 100.0)
+  theta TVV(100.0, 0.2, 3000.0)
+  block_omega (ETA_CL, ETA_V) = [0.09, 0.04, 0.09]
+  sigma PROP ~ 0.15 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+[structural_model]
+  pk one_cpt_iv(cl=CL, v=V)
+[scaling]
+  obs_scale = (TVV/20)^(-0.4) * (TVCL/3)^0.3
+[error_model]
+  DV ~ proportional(PROP)
+";
+        let rows = [
+            [3.25396, 2.02627, 0.879673, 0.622005],
+            [5.35632, 3.95197, 1.32015, 0.483688],
+            [6.58026, 3.98091, 1.85236, 1.33773],
+            [4.65566, 3.93041, 1.47783, 0.735557],
+            [4.11929, 2.72274, 0.823793, 0.541233],
+            [6.92011, 2.92477, 3.27857, 1.32131],
+            [2.37145, 3.27983, 1.61858, 0.789328],
+            [5.1284, 3.86639, 2.28084, 0.964158],
+            [3.36732, 2.87417, 1.49075, 0.674911],
+            [4.9132, 2.75835, 0.931756, 0.297449],
+            [3.04157, 3.65386, 1.81772, 2.16258],
+            [2.73894, 2.13173, 1.57969, 0.658475],
+        ];
+        let fitted = fit_rows(model, &[0.5, 3.0, 7.0, 12.0], &rows, false, (150, 250), 4);
+        // Realised 0.20 and 21.6; run away, 22 and 689.
+        assert!(fitted.sigma[0] < 0.5 && fitted.theta[1] < 40.0, "{:?}", fitted.theta);
     }
 
     /// An emptying class: `J` of draws with four members, then one with one, whose score is that

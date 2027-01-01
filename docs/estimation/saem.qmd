@@ -537,6 +537,8 @@ These keep it: a use through the parameter itself (`obs_scale = V`, `KE = CL / V
 IMPMAP. Bayes draws it by the random walk with its shift move; its conjugate step still draws
 the other typical values.
 
+##### The two score steps
+
 Under SAEM such a θ has no sufficient statistic. The maximiser of one draw, or an average of
 those maximisers, has its fixed point where $\mathrm{E}[\hat\theta(z)] = \theta$, which is not the
 likelihood's maximum: it is off by a term of order $1/N$ *divided by the share of the
@@ -552,7 +554,9 @@ $$
 log-likelihood at its draw, and $\alpha$ the run's step exponent. The step is taken in θ itself, also where the
 optimizer holds $\log\theta$: with $\eta$ held, an additive or multiplicative $\phi$ is linear in
 θ, while in $\log\theta$ a wanted change $\Delta$ becomes $\theta e^{\Delta/\theta}$, which for a θ
-near zero is any size. An inverse-logit of the whole line, `inv_logit(TVF + ETA_F)`, is linear in
+near zero is any size. In the exploration this step is halved until the draw's likelihood does
+not fall: σ is solved with θ held, and from a far start a step that made the fit worse would be
+taken up by σ, after which both run off. An inverse-logit of the whole line, `inv_logit(TVF + ETA_F)`, is linear in
 $\theta + \eta$ and no exception. A probability-scale value with the logit taken inside,
 `inv_logit(logit(TVF) + ETA_F)`, is *not* linear in θ; there the bounds keep θ in $(0, 1)$ and the
 step is the Fisher scoring step of that scale. And with $\phi$ held,
