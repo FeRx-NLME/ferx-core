@@ -972,6 +972,51 @@ fn exact_data_score(
     .filter(|(_, t, s)| t.len() == theta.len() && s.len() == sigma_values.len())
 }
 
+/// The derivative of a subject's data `−log L` and its expected information along directions that
+/// move `θ` and `η` together: `moved[a]` is the point a length `h` along direction `a`. For a
+/// Gaussian subject only, as [`obs_nll_subject_score`] has an information only there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn obs_nll_subject_along(
+    model: &CompiledModel, subject: &Subject, theta: &[f64], sigma_values: &[f64], eta: &[f64],
+    kappas: &[Vec<f64>], moved: &[(Vec<f64>, Vec<f64>)], h: f64, pk_scratch: &mut EventPkParams,
+    schedule: Option<&crate::pk::event_driven::EventSchedule>,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut predict = |theta: &[f64], eta: &[f64]| {
+        if model.n_kappa > 0 {
+            crate::pk::predict_iov_with_scratch_and_schedule(
+                model, subject, theta, eta, kappas, pk_scratch, schedule,
+            )
+        } else {
+            crate::pk::compute_predictions_with_tv_into_with_schedule(
+                model, subject, theta, eta, pk_scratch, schedule,
+            )
+        }
+    };
+    let base = predict(theta, eta);
+    let rows: Vec<Vec<f64>> = moved
+        .iter()
+        .map(|(t, e)| predict(t, e).iter().zip(&base).map(|(p, b)| (p - b) / h).collect())
+        .collect();
+    let errors = RowErrors::new(model, subject, theta, eta);
+    let frem_ov = errors.frem(sigma_values);
+    let m = moved.len();
+    let (mut grad, mut info) = (vec![0.0; m], vec![0.0; m * m]);
+    for (j, &f) in base.iter().enumerate() {
+        let row = errors.at(j, f, sigma_values, &frem_ov);
+        let (v, resid) = (row.v, subject.observations[j] - f);
+        let dv_df = errors.d_f(j, f, sigma_values, row);
+        let d_f = -resid / v + dv_df * d_nll_d_v(resid, v);
+        let weight = (1.0 + 0.5 * dv_df * dv_df / v) / v;
+        for a in 0..m {
+            grad[a] += d_f * rows[a][j];
+            for b in 0..m {
+                info[a * m + b] += weight * rows[a][j] * rows[b][j];
+            }
+        }
+    }
+    (grad, info)
+}
+
 /// The expected (Fisher) information of one subject's frozen-η Gaussian objective, row-major
 /// `n × n` in the packed coordinates, from the per-observation pieces both score functions
 /// hold: the rows' variances `V_j`, `dV_j/df_j` (`dv_df_obs`), the packed `∂f_j/∂x_a` rows (`df_packed`,

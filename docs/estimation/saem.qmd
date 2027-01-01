@@ -540,34 +540,38 @@ the other typical values.
 Under SAEM such a θ has no sufficient statistic. The maximiser of one draw, or an average of
 those maximisers, has its fixed point where $\mathrm{E}[\hat\theta(z)] = \theta$, which is not the
 likelihood's maximum: it is off by a term of order $1/N$ *divided by the share of the
-information the data keep* after the random effects. So in the averaging phase the θ is stepped
-on its score instead:
+information the data keep* after the random effects. So in the averaging phase under `rw` the θ
+is stepped on the likelihood's score instead, twice from each draw. With $\eta$ held:
 
 $$
 \theta_k = \theta_{k-1} + \gamma_k J_{k-1}^{-1} \sum_i s_i(z_k), \qquad
-J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i s_i s_i^\top - J_{k-1}\Big).
+J_k = J_{k-1} + k^{-\alpha}\Big(\sum_i I_i(z_k) - J_{k-1}\Big),
 $$
 
-$s_i$ is the gradient of subject $i$'s data log-likelihood at its draw, and $\alpha$ the run's
-step exponent. By Fisher's identity $\mathrm{E}[\sum_i s_i \mid y] = 0$ is the likelihood's score
-equation, and it is the fixed point for any positive definite $J$ that does not depend on the draw
-it scales, hence $J_{k-1}$. The exploration keeps the maximiser of the draw: far from the optimum
-the outer products overstate the curvature and the step hardly moves. This applies to SAEM with
-the default `mstep_solver`; `score_sa` already steps every θ on its score, IMP and IMPMAP keep
-their weighted maximiser, and a θ that moves a jump (a condition, `mod`, `floor`, a dose time)
-keeps the numerical M-step, since the score at a draw misses what crosses the jump.
+$s_i$ and $I_i$ being the gradient and the expected information of subject $i$'s data
+log-likelihood at its draw, and $\alpha$ the run's step exponent. And with $\phi$ held,
+$\mu = g(\theta)$ moving and $\eta$ against it, on the same draw:
 
-The step forgets the exploration slowly where the data say little about the θ beyond the random
-effects: after $K$ averaging iterations about $\prod_k (1 - \gamma_k f)$ of the starting error
-is left, with $f$ the observed share of the information. At $f = 5\%$ that is about a third after
-the default 250 iterations; raise `n_convergence` to shrink it.
+$$
+\mu \mathrel{+}= \gamma_k J_B^{-1} \sum_i \Big(\Omega^{-1}\eta_i + \frac{\partial \log p(y_i)}{\partial \mu}\Big|_{\phi}\Big),
+\qquad J_B \approx N\,\Omega^{-1} + \sum_i I_i\big|_{\phi}.
+$$
 
-Two such θ can have strongly correlated scores, a clearance and a volume read from late samples
-for instance (−0.8 to −0.99 on test models), which makes $J$ close to singular. On those models
-the fits ended closer to the maximum on average than with the maximiser of a draw, but spread
-more between seeds, single seeds could end far off, and a far start was forgotten slowly. There
-is no line search, since a test on the present draw would make the gain depend on it. Compare
-several seeds, or raise `n_convergence`, for such a model.
+By Fisher's identity both scores have the likelihood's score as their mean, so the fixed point is
+the likelihood's maximum. The first step covers the share $f$ of the information the data keep
+after the random effects and the second about $1 - f$, so neither a sparse nor a rich data set
+leaves the start behind slowly; for a linear Gaussian model the two add up to the Newton step.
+Using a parameter in both coordinates is the interweaving of Yu and Meng (2011)[^asis].
+
+The second step is not taken for a θ whose line adds no η of its own to it, for an η that moves
+a jump, or under a mixture; the first alone then forgets the exploration slowly where the data
+say little about the θ (raise `n_convergence`). The exploration keeps the maximiser of the draw.
+Under `hmc` these θ move with the effects in the joint step. Where the likelihood has no expected
+information (time-to-event, counts, Markov, M3), and with `score_sa`, IMP, IMPMAP or a θ that
+moves a jump, the numerical M-step is kept.
+
+[^asis]: Yu Y, Meng X-L (2011). To center or not to center: that is not the question. *J Comput
+    Graph Stat* 20:531-570. There for samplers, one parameterisation after the other.
 
 #### Additive mu-references {#saem-mstep-additive}
 
