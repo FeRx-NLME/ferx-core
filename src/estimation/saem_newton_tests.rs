@@ -411,7 +411,7 @@ fn a_fit_across_a_jump_ends_near_the_exact_omega() {
     let off = (1..=4).flat_map(|seed| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_seed: Some(seed),
             run_covariance_step: false,
             verbose: false,
@@ -458,7 +458,7 @@ fn a_move_of_an_occasions_effect_drops_the_kept_solve() {
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         saem_n_exploration: 40,
         saem_n_convergence: 40,
         run_covariance_step: false,
@@ -1235,7 +1235,7 @@ fn the_corrected_statistics_bring_the_seeds_together() {
             .map(|seed| {
                 let options = FitOptions {
                     method: EstimationMethod::Saem,
-                    saem_kernel: SaemKernel::Hmc,
+                    saem_kernel: SaemKernel::HMC,
                     saem_px: label == "scaled",
                     saem_n_exploration: 80,
                     saem_n_convergence: 120,
@@ -1328,7 +1328,7 @@ fn the_sigma_step_survives_a_wrong_scale() {
         };
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_exploration: exploration,
             saem_n_convergence: 100,
             saem_seed: Some(1),
@@ -1567,7 +1567,7 @@ fn a_low_start_reaches_omega() {
         };
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_exploration: 80,
             saem_n_convergence: 40,
             saem_seed: Some(seed),

@@ -1877,7 +1877,7 @@ pub fn fit_refusal(
                 M::FoceI | M::Laplace | M::Vi if no_twin.is_none() => return None,
                 M::Saem
                     if no_twin.is_none()
-                        && options.saem_kernel == crate::types::SaemKernel::Hmc =>
+                        && options.saem_kernel.has(crate::types::SaemMove::Hmc) =>
                 {
                     return None
                 }

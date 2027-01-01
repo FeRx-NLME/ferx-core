@@ -78,6 +78,7 @@ pub struct OuterResult {
     /// Number of subjects that used HMC at least once during the SAEM E-step.
     /// `None` when `n_leapfrog = 0` (MH-only run) or for non-SAEM methods.
     pub saem_n_subjects_hmc: Option<usize>,
+    pub saem_kernels: Option<String>,
     /// Combined (primary + componentwise) MH acceptance over the trailing
     /// post-burn-in iterations the acceptance diagnostic reads. `None` for
     /// non-SAEM methods and when no post-burn-in proposal was made.
@@ -188,6 +189,7 @@ impl OuterResult {
             saem_mu_ref_m_step_evals_saved: None,
             saem_objective_value: None,
             saem_n_subjects_hmc: None,
+            saem_kernels: None,
             saem_mh_accept_tail: None,
             mstep_optimizer_used: None,
             ebe_convergence_warnings: 0,

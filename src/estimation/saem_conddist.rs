@@ -321,7 +321,7 @@ pub(crate) fn conditional_distribution(
 
             let mut draws = Draws::new(&maps, n_eta, nsamp, keep);
             // A density with a positive edge keeps the walk, as in the fit.
-            if options.saem_kernel == SaemKernel::Hmc && edge_kind(model).is_none() {
+            if options.saem_kernel.has(SaemMove::Hmc) && edge_kind(model).is_none() {
                 let warm = levels::chain_z(model, subject, &eta, &kappas);
                 let schedule = schedule.as_ref();
                 if hmc_chain(model, subject, params, &warm, schedule, options, &mut rng, &mut draws)
@@ -723,7 +723,7 @@ mod tests {
         let mean = moment(&|e| e) / mass;
         let sd = (moment(&|e| (e - mean).powi(2)) / mass).sqrt();
 
-        let hmc = run(&subject, SaemKernel::Hmc);
+        let hmc = run(&subject, SaemKernel::HMC);
         let walk = run(&subject, SaemKernel::RandomWalk);
         assert_ne!(hmc.samples, walk.samples, "hmc served by the walk");
         let (dm, ds) = ((hmc.cond_mean[0][0] - mean) / sd, hmc.cond_sd[0][0] / sd - 1.0);
@@ -731,7 +731,7 @@ mod tests {
         assert!(dm.abs() < 0.06 && ds.abs() < 0.05, "{dm} {ds}");
 
         subject.id = "no gradient after 0 conddist".into();
-        let without = run(&subject, SaemKernel::Hmc);
+        let without = run(&subject, SaemKernel::HMC);
         assert_eq!(without.samples, run(&subject, SaemKernel::RandomWalk).samples);
     }
 
@@ -766,7 +766,7 @@ mod tests {
             run_conditional_distribution(&model, &population, params, &warm, &[Vec::new()], &opts)
                 .samples
         };
-        assert_eq!(run(SaemKernel::Hmc), run(SaemKernel::RandomWalk));
+        assert_eq!(run(SaemKernel::HMC), run(SaemKernel::RandomWalk));
     }
 
     /// A mixture's subject is sampled in its class, under both kernels, against quadrature with
@@ -817,7 +817,7 @@ mod tests {
         let mean = moment(&|e| e) / mass;
         let sd = (moment(&|e| (e - mean).powi(2)) / mass).sqrt();
 
-        for kernel in [SaemKernel::Hmc, SaemKernel::RandomWalk] {
+        for kernel in [SaemKernel::HMC, SaemKernel::RandomWalk] {
             let mut opts = FitOptions {
                 saem_kernel: kernel,
                 saem_conddist_nsamp: 20_000,

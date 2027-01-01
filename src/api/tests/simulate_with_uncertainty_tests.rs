@@ -726,6 +726,7 @@ pub(super) fn synthetic_fit(template: &ModelParameters) -> FitResult {
         ebe_kappas_by_level: Vec::new(),
         saem_mu_ref_m_step_evals_saved: None,
         saem_n_subjects_hmc: None,
+        saem_kernels: None,
         saem_mh_accept_tail: None,
         mstep_optimizer_used: None,
         gradient_method_inner: String::new(),

@@ -139,9 +139,53 @@ Busulfan's 7 is quoted as a bracket because the count it resolves to sits betwee
 two measured cells (6 → 4.40 s and 8 → 4.23 s, against 7.10 s at 20) whose costs
 differ by less than the run-to-run spread.
 
-#### HMC at the posterior's own scale (`saem_kernel = hmc`) {#saem-hmc}
+#### Sets of kernels (`saem_kernel = ferx`, `nonmem` or your own) {#saem-kernels}
 
-`saem_kernel = hmc` replaces the random walk by one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
+Each iteration moves every subject's random effects with one or more kernels. Each kernel leaves the subject's posterior as it is, so every combination is valid, in any order and number. Take a set by its name, or write your own, in the order the kernels run:
+
+```
+[fit_options]
+  saem_kernel = ferx
+  saem_kernel = [population 2, hmc 1, componentwise 1]
+```
+
+A kernel without a number runs once per iteration.
+
+| kernel | NONMEM | what it does | what it is for |
+|---|---|---|---|
+| `population` | `ISAMPLE_M1` | a draw from N(0, Ω) or the effects' own densities, accepted by the ratio of the likelihoods; with occasion effects the η or one occasion's κ | crossing between far apart parts of a posterior where data are few; rich data accept hardly any |
+| `past` | `ISAMPLE_M1B` | a draw from the normal with the mean and covariance of the chain's own earlier draws | the same, once the chain has seen both parts |
+| `hmc` | none | one [Hamiltonian transition](#saem-hmc) over all effects | correlated effects, rich data, and a θ without a random effect, which moves together with the η |
+| `random_walk` | `ISAMPLE_M2` | a block random walk scaled by Ω | a local move without gradients |
+| `componentwise` | `ISAMPLE_M3` | a random walk for one effect at a time | effects that the block walk reaches badly |
+
+| `saem_kernel` | runs |
+|---|---|
+| `rw` (default) | the block random walk, `n_mh_steps` times, and a componentwise sweep |
+| `ferx` | `population 2, hmc 1` |
+| `nonmem` | `population 2, past 2, random_walk 2, componentwise 2`, NONMEM's kernels at their default numbers. Lengths, steps and the number of chains stay ferx's |
+| `imh` | [f-SAEM's kernel](#saem-imh) |
+
+The fit reports what it ran, and the share of each kernel's proposals that was accepted in the averaging phase, as `saem_kernels` in the `-fit.yaml` and in the fit result. A set of `population` and `past` alone warns where a subject's chain does not move. `hmc` alone is `saem_kernel = [hmc 1]`; the bare name is refused, because it can miss a part of a posterior.
+
+**Why `ferx` has these two.** Mean distance from the best −2 log L, 150 + 250 iterations, 20 seeds (sparse 12). Without the population a chain does not leave the part of the posterior it starts in: with one late sample per subject and two volumes that fit it, every fit is off by the same amount. Without `hmc` the other models suffer.
+
+| model | `ferx` with one proposal | `[hmc 1]` | population and `rw` | `rw` |
+|---|---|---|---|---|
+| one effect, one late sample in 40 of 60 subjects | 0.63 | 5.75 | 0.47 | 0.98 |
+| `two_cpt_oral_cov` | 0.12 | 0.12 | 4.1 | 3.4 |
+| `warfarin_iov_saem` | 0.003 | 0.003 | 0.80 | 0.80 |
+| `mixture_iv` | 0.024 | 0.026 | 0.53 | 0.50 |
+| `emax_pkpd` | 0.000 | 0.000 | 41 | 49 |
+| sparse, 300 subjects | 0.50 | 0.45 | 1.58 | 1.71 |
+
+Two proposals in place of one, the number NONMEM and saemix use, took the first model from 0.63 to 0.49 for 9 % more work. On the sparse model they cost something: 0.60 against 0.51 with `hmc` alone (50 and 42 seeds), because the variances come down more slowly; a longer averaging makes up for it (0.34 with 650 iterations). Componentwise sweeps and f-SAEM's proposals were tried as a third member and gave no more than their extra work would.
+
+**What no set cures.** From starting values a factor 3 off, subjects with rich data can settle in a wrong part of their posterior, and the population can settle at another optimum. Compare fits from different starting values where that matters.
+
+#### HMC at the posterior's own scale {#saem-hmc}
+
+The kernel `hmc` is one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
 
 - **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
 - **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
@@ -375,7 +419,7 @@ $$
 S_2 \leftarrow (1 - \gamma_k^\Omega) \cdot S_2 + \gamma_k^\Omega \cdot \frac{1}{N} \sum_{i=1}^{N} \eta_i \eta_i^T
 $$
 
-**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. Under `saem_kernel = hmc` the cap is 0.1 divided by the square root of the share of the noise that the corrected draws leave, at most 1, and the convergence phase goes on from it ([derivation](saem-hmc.qmd#saem-hmc-exploration)). With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only. Except where `hmc` goes on from it, it is lifted in the convergence phase and Ω uses the full decaying $\gamma_k = (k-K_1)^{-\alpha}$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
+**Damped Ω step.** The θ M-step uses the full $\gamma_k$ (1.0 during exploration), but the Ω sufficient statistic uses a *capped* step $\gamma_k^\Omega = \min(\gamma_k, 0.1)$. With the kernel `hmc` the cap is 0.1 divided by the square root of the share of the noise that the corrected draws leave, at most 1, and the convergence phase goes on from it ([derivation](saem-hmc.qmd#saem-hmc-exploration)). With the full $\gamma=1$, Ω would be overwritten every exploration iteration by a single warm-started, not-yet-equilibrated MCMC draw; for a correlated block that one snapshot is biased toward the chain's current correlation, and the bias feeds back through $\mathrm{chol}(\Omega)$ into the next proposal — the same rank-1 runaway the componentwise kernel guards against, here attacked from the M-step side. Capping the Ω learning rate during exploration averages those draws (Robbins-Monro) and breaks the feedback while θ still moves at full speed. The cap applies during exploration only. Except where `hmc` goes on from it, it is lifted in the convergence phase and Ω uses the full decaying $\gamma_k = (k-K_1)^{-\alpha}$ — the same Robbins-Monro schedule as θ — so the SA estimate settles correctly (by then the chain is equilibrated, so the single-draw overwrite risk no longer applies).
 
 **Damped σ step.** The residual σ that rides the numerical M-step gets its own capped step, $\gamma_k^\sigma = \min(\gamma_k,\,0.2,\,\gamma_k^\theta)$, applied to $\sigma^2$ rather than to $\log\sigma$ (issue #1445). Until then it was the one SAEM statistic with no stochastic approximation at all — assigned outright in both phases — so the reported σ was a single draw of the M-step maximiser rather than its average. The cap is on in **both** phases, which is what distinguishes it from the Ω step: Ω accepts the $\gamma=1$ assignment at the first convergence iteration because $(1/N)\sum_i \eta_i\eta_i^T$ over $N$ subjects is a well-determined statistic, while the σ maximiser of a *minority* variance component is not. The additive half of a `combined(PROP, ADD)` model on sparse data is exactly that: its single-draw conditional maximiser is boundary-heavy, so an assigned σ reports whichever value the last iteration happened to draw. Once $(k-K_1)^{-\alpha} \le 0.2$ the cap no longer binds and the full decaying $\gamma_k$ takes over, which is what lets the SA estimate settle: from $k-K_1 = 15$ at the default $\alpha = 0.6$, from $k-K_1 = 5$ at $\alpha = 1$. Averaging on the variance scale is deliberate — it is the scale the [scalar residual sufficient statistic](#scalar-residual-error-update) already averages on, and a geometric mean of a sequence with mass near zero collapses where the arithmetic mean of $\sigma^2$ does not (measured: $\log\sigma$ averaging leaves the #1445 fixture's $\sigma_{\text{add}}$ at 0.47 against a truth of 1.8, where the $\sigma^2$ average reaches 1.4). The third term is one-sided: σ never steps *faster* than θ, but the two are not always equal. They are equal during **exploration** whenever `mstep_damping` is at or below 0.2 (the `iiv_on_ruv` default of 0.03 is), and in the convergence phase once $(k-K_1)^{-\alpha} \le 0.2$. They differ over the hand-off iterations before that — $k-K_1 \in \{1,\dots,14\}$ at the default $\alpha = 0.6$, where θ takes 1, 0.66, 0.52, …, 0.205 while σ takes 0.2 ($\{1,2,3,4\}$ at $\alpha = 1$) — and during exploration for any `mstep_damping` above 0.2, where σ is the slower of the two. So no configuration, `iiv_on_ruv` included, is bit-identical to before; what is preserved is that σ is never given a larger step than the θ it shares a maximiser with.
 
@@ -1179,7 +1223,7 @@ mu-references](#saem-mstep-covariate-mu-ref) apply, that remains the better fix.
 you set, and averages it at the convergence-phase `γ` after that. **It is off by
 default** (`1.0`, plain assignment in both phases) for every model except one
 with `iiv_on_ruv`, which keeps the 0.03 cap — the reason is measured below.
-Under [`saem_kernel = hmc`](#saem-hmc) both cap the joint step of a θ without an
+With [`hmc`](#saem-hmc) both cap the joint step of a θ without an
 ETA and the ETAs too.
 
 ```
@@ -1947,7 +1991,7 @@ R-hat or the ESS of the SD, keep the draws (`conddist_keep_samples = true`).
 - **`saem_kernel = rw` (default) and `imh`**: the random-walk kernels of the
   E-step (block, componentwise, and per occasion), their step sizes adapted during
   the burn-in.
-- **`saem_kernel = hmc`**: the Hamiltonian transition of the [hmc kernel](#saem-hmc),
+- **a set with `hmc`, such as `saem_kernel = ferx`**: the Hamiltonian transition of the [hmc kernel](#saem-hmc),
   scaled by the curvature at the subject's mode. Nothing is adapted, and the
   draws are close to independent. A subject the kernel has no gradient for
   gets the random walk.

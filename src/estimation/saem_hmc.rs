@@ -654,4 +654,4 @@ pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut 
 
 #[cfg(test)]
 #[path = "saem_hmc_tests.rs"]
-mod tests;
+pub(crate) mod tests;

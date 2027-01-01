@@ -15,7 +15,7 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-const MODEL: &str = r"
+pub(crate) const MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -34,7 +34,7 @@ const MODEL: &str = r"
   DV ~ proportional(PROP)
 ";
 
-const IOV_MODEL: &str = r"
+pub(crate) const IOV_MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -54,7 +54,7 @@ const IOV_MODEL: &str = r"
 ";
 
 /// Two observations after one dose: a posterior far from Gaussian in (η_CL, η_V).
-fn subject() -> Subject {
+pub(crate) fn subject() -> Subject {
     Subject {
         id: "1".into(),
         doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
@@ -67,7 +67,7 @@ fn subject() -> Subject {
 }
 
 /// Two occasions of two observations each, one dose per occasion.
-fn iov_subject() -> Subject {
+pub(crate) fn iov_subject() -> Subject {
     Subject {
         id: "1".into(),
         doses: vec![
@@ -86,7 +86,7 @@ fn iov_subject() -> Subject {
 
 /// Exact mean and covariance of `exp(−U(x))` by quadrature: a coarse grid over the prior's
 /// ±6 sd finds the bulk, then a fine grid over its mean ± 7 sd integrates it.
-fn grid_moments(
+pub(crate) fn grid_moments(
     dim: usize, prior_sd: &[f64], u: &mut dyn FnMut(&[f64]) -> f64,
 ) -> (Vec<f64>, DMatrix<f64>) {
     let pass = |centre: &[f64], half: &[f64], n: usize, u: &mut dyn FnMut(&[f64]) -> f64| {
@@ -131,7 +131,7 @@ fn grid_moments(
 
 /// The chain's moments against the exact ones: means within four batch-means standard
 /// errors (40 batches), covariances within 10 % of `sqrt(Σ_aa Σ_bb)`.
-fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f64>) {
+pub(crate) fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f64>) {
     let dim = mean.len();
     let n = draws.len();
     let m: Vec<f64> =
@@ -166,7 +166,9 @@ fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f
     }
 }
 
-fn target<'a>(model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters) -> Target<'a> {
+pub(crate) fn target<'a>(
+    model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters,
+) -> Target<'a> {
     Target {
         model,
         subject: s,
@@ -190,7 +192,7 @@ fn fit_hmc(model: &CompiledModel, subjects: Vec<Subject>, covariates: &[&str]) -
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         run_covariance_step: false,
         verbose: false,
         ..FitOptions::default()
@@ -863,7 +865,7 @@ fn a_step_that_moves_the_predictions_drops_the_solves() {
     let run = |model: &CompiledModel, population: &Population, saem_px: bool| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_px,
             saem_n_exploration: 40,
             saem_n_convergence: 20,
@@ -1381,7 +1383,7 @@ fn damping_reaches_the_joint_step() {
     let exponent = |damping| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_mstep_damping: damping,
             saem_n_exploration: 20,
             saem_n_convergence: 0,
@@ -1488,7 +1490,7 @@ fn saem_here(
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         saem_scale_adaptation: rule,
         saem_n_convergence: averaging,
         run_covariance_step: false,
@@ -1633,7 +1635,7 @@ fn chains_that_do_not_move_are_counted() {
     for (n, still) in [(1, true), (250, false)] {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_convergence: n,
             run_covariance_step: false,
             verbose: false,
@@ -1678,7 +1680,7 @@ fn the_joint_step_averages() {
         .map(|seed| {
             let options = FitOptions {
                 method: EstimationMethod::Saem,
-                saem_kernel: SaemKernel::Hmc,
+                saem_kernel: SaemKernel::HMC,
                 saem_seed: Some(seed),
                 saem_n_exploration: 40,
                 saem_n_convergence: 200,
@@ -1702,7 +1704,7 @@ fn the_averaged_score_moves_what_the_joint_step_does_not_own() {
     for mu_referencing in [true, false] {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_mstep_solver: SaemMstepSolver::ScoreSa,
             mu_referencing,
             saem_n_exploration: 30,
@@ -1999,7 +2001,7 @@ fn a_level_without_a_kappa_holds_no_block() {
         &mut crate::pk::EventPkParams::default(),
     );
     assert_eq!(proposals, 3, "one per arm, none for the studies");
-    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::HMC] {
         let o = FitOptions {
             method: EstimationMethod::Saem,
             saem_kernel: kernel,
@@ -2122,7 +2124,7 @@ fn saem_reaches_the_exact_nested_marginal() {
     let (model, pop) = nested_additive();
     let focei = FitOptions { method: EstimationMethod::FoceI, ..FitOptions::default() };
     let best = quiet_fit(&model, &pop, &model.default_params, focei);
-    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::HMC] {
         let got = quiet_fit(
             &model,
             &pop,
@@ -2135,7 +2137,7 @@ fn saem_reaches_the_exact_nested_marginal() {
             },
         );
         assert!(
-            !got.warnings.iter().any(|w| w.contains("saem_kernel = hmc")),
+            !got.warnings.iter().any(|w| w.contains("instead of hmc")),
             "{kernel:?}: {:?}",
             got.warnings
         );
@@ -2223,14 +2225,14 @@ fn a_density_with_an_edge_takes_the_walk_only_without_a_score() {
         // An edge density runs on its normal score; the walk serves a model without one.
         if walks.is_some() {
             let population = one_population(&model);
-            let r = fit_with(&model, &population, SaemKernel::Hmc, label);
+            let r = fit_with(&model, &population, SaemKernel::HMC, label);
             assert!(!warns(&r, "has density"), "{label}: {:?}", r.warnings);
             assert_eq!(r.saem_n_subjects_hmc, Some(5), "{label}");
         }
         model.normal_scores = None;
         let population = one_population(&model);
         let fit = |kernel| fit_with(&model, &population, kernel, label);
-        let hmc = fit(SaemKernel::Hmc);
+        let hmc = fit(SaemKernel::HMC);
         let named = |eta: &str| format!("SAEM: {eta} has density");
         assert_eq!(walks.is_some_and(|eta| warns(&hmc, &named(eta))), walks.is_some(), "{label}");
         let same = hmc.theta == fit(SaemKernel::RandomWalk).theta;
