@@ -299,14 +299,19 @@ The state after 50 doses is still used where no steady state is found, always wi
 - The dose rate exceeds the maximum elimination, so that none exists.
 - Doses lead away from the steady state, as in a steep delayed feedback whose states keep
   oscillating.
-- The dose rate is so close to the maximum elimination that the error of the ODE solver hides the
-  steady state. How close depends on `KM`, as a large `KM` lets the amount rise further.
+- The steady state takes more than about 30,000 doses to settle, next to the maximum elimination.
+  The error of the ODE solver then hides it.
 
 The search starts from the state that `init(...)` gives, and from an empty system without it. Only
 a model with several steady states depends on that. The Friberg model of myelosuppression is one:
 beside the steady state with cells it has an empty one. NONMEM starts its search from
 empty compartments with `SS = 1` and from the amounts at the record with `SS = 3` (PREDPP guide,
 chapter V); ferx takes `init(...)` with `SS = 1`.
+
+One case gives no warning. A model whose states keep oscillating under its doses can also have a
+steady state to which small deviations return, but which the doses never reach from their start.
+The search can find that state and use it. If a model with a steep or delayed feedback may
+oscillate, compare the `SS = 1` prediction with one from explicit doses.
 
 ### Cost comparison
 
@@ -315,7 +320,7 @@ chapter V); ferx takes `init(...)` with `SS = 1`.
 | Analytical closed   | ~1 single-dose evaluation                 | Effectively free |
 | Event-driven exact  | `n + 4` propagator calls + one `n×n` solve (`n ≤ 4`) | Exact, and cheaper than the 50-cycle train it replaced |
 | ODE exact (linear)  | `~n + 4` one-cycle integrations + one `n×n` solve | Exact (#914); replaces the ~50× pulse train for the common linear disposition |
-| ODE pulse (nonlinear fallback) | ≤ 50× RK45 segment integrations | Only when the RHS is nonlinear; early-stops for fast PK, warns if the cap is hit |
+| ODE search (nonlinear) | from `n + 4` one-cycle integrations to a few dozen near saturation | 50 more doses, and a warning, where no steady state is found |
 
 SS doses are typically rare (one per subject at the start of a
 maintenance regimen), so the absolute overhead per fit iteration is
