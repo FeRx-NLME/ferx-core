@@ -190,7 +190,9 @@ fn saem_additive_mu_reference_reaches_the_mle_like_nonmem_mu() {
     let w = not_mu(&shared).expect("shared: non-mu-referenced warning");
     assert!(w.contains("not mu-referenced: BASE."), "{w}");
     assert!(
-        w.contains("That THETA and that ETA must reach the model only through that line"),
+        w.contains(
+            "In every form the THETA and the ETA must reach the model only through that line"
+        ),
         "{w}"
     );
     assert!(w.contains("splitting the line does not help"), "{w}");
