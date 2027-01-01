@@ -15600,38 +15600,49 @@ fn a_leg_predicted_to_gain_nothing_ends_at_its_first_point() {
 }
 
 /// The same on an integrated model, where the leg's own stop is far below what the objective
-/// resolves: a joint PK-TTE ODE fit's leg starts where its gradient is zero, ends there, and
-/// reports the objective the leg reached when left to run.
+/// resolves: a joint PK-TTE fit's leg starts where its gradient is zero and ends there. From a
+/// first leg that stopped short, at a loose `inner_tol`, the leg descends and ends at a later
+/// point, one that scores no lower than its best and is not adopted: every point is asked, with
+/// the rows of a gradient the warm-start cache does not take. Both report the objective of the
+/// leg left to run.
 #[test]
 fn an_ode_leg_ends_where_its_own_gradient_is_zero() {
     let src = include_str!("../../examples/pktte_joint.ferx");
     let (model, pop, opts) = load_iov_fixture(src, "data/pktte_joint.csv", usize::MAX);
-    let opts = FitOptions {
-        method: EstimationMethod::FoceI,
-        interaction: true,
-        optimizer: Optimizer::NloptLbfgs,
-        outer_maxiter: 200,
-        ..opts
-    };
-    let fit = |settle: bool| {
-        LEG_SETTLE_OFF.with(|o| o.set(!settle));
-        LEG_FEASIBLE_EVALS.with(|c| c.set(0));
-        let (r, legs) = with_verify_leg(true, || {
-            optimize_population(&model, &pop, &model.default_params, &opts)
-        });
-        LEG_SETTLE_OFF.with(|o| o.set(false));
-        (r, legs, LEG_FEASIBLE_EVALS.with(|c| c.get()))
-    };
-    let (settled, legs, evals) = fit(true);
-    let (ran, _, ran_evals) = fit(false);
-    eprintln!(
-        "{:.10} in {evals} leg evaluation(s); ran {:.10} in {ran_evals}",
-        settled.ofv, ran.ofv
-    );
-    assert!(settled.converged && legs.len() == 1, "{legs:?} {:?}", settled.warnings);
-    assert_eq!(evals, 1, "the leg scores its first point only");
-    assert!(ran_evals > 5, "the fixture's leg must search when left to run: {ran_evals}");
-    assert!((settled.ofv - ran.ofv).abs() < 1e-9, "{} vs {}", settled.ofv, ran.ofv);
+    for (method, inner_tol) in [(EstimationMethod::FoceI, 1e-5), (EstimationMethod::Foce, 1e-2)] {
+        let opts = FitOptions {
+            method,
+            interaction: method == EstimationMethod::FoceI,
+            inner_tol,
+            optimizer: Optimizer::NloptLbfgs,
+            outer_maxiter: 200,
+            ..opts.clone()
+        };
+        let fit = |settle: bool| {
+            LEG_SETTLE_OFF.with(|o| o.set(!settle));
+            LEG_FEASIBLE_EVALS.with(|c| c.set(0));
+            let (r, legs) = with_verify_leg(true, || {
+                optimize_population(&model, &pop, &model.default_params, &opts)
+            });
+            LEG_SETTLE_OFF.with(|o| o.set(false));
+            (r, legs, LEG_FEASIBLE_EVALS.with(|c| c.get()))
+        };
+        let (settled, legs, evals) = fit(true);
+        let (ran, _, ran_evals) = fit(false);
+        eprintln!(
+            "{method:?}: {:.10} in {evals} leg evaluation(s); ran {:.10} in {ran_evals}",
+            settled.ofv, ran.ofv
+        );
+        assert!(
+            settled.converged && legs.len() == 1,
+            "{method:?}: {legs:?} {:?}",
+            settled.warnings
+        );
+        // Measured 1 of 12 (FOCEI) and 11 of 14 (FOCE), Linux x86_64.
+        assert_eq!(evals > 1, method == EstimationMethod::Foce, "{method:?}: {evals} evaluations");
+        assert!(evals < ran_evals, "{method:?}: {evals}, and {ran_evals} when left to run");
+        assert!((settled.ofv - ran.ofv).abs() < 1e-9, "{} vs {}", settled.ofv, ran.ofv);
+    }
 }
 
 /// [`leg_settles_on_prediction`]: at or below the threshold, never without a prediction or

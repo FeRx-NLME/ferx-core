@@ -6232,8 +6232,11 @@ pub(crate) const UNPROFILED_FIRST_LEG_GAIN: f64 = POLISH_MIN_GAIN;
 /// starts on the 4 × 4 × 3 grid around (42, 8, 3.2), the legs gained a median 13× and at
 /// most 735× their prediction (1.6e-9 predicted, 1.2e-6 gained), and a threshold of 1e-7
 /// left fits up to 2.9e-6 above NONMEM. The threshold therefore sits below every A2
-/// prediction (the smallest 1.4e-10) and keeps a 735× miss under 7.4e-8. Measured at the
-/// legs' first points (macOS arm64):
+/// prediction (the smallest 1.4e-10) and keeps a 735× miss under 7.4e-8. That is a measured
+/// figure, not a bound: with no more subjects than free parameters the decrement is the number
+/// of subjects, however small the gradient, until the `1e-10·λ_max` cut-off drops the gradient's
+/// direction, and the stop is then in effect a relative gradient test. Measured at the legs'
+/// first points (macOS arm64):
 ///
 /// | leg | predicted | gained |
 /// |---|---|---|
