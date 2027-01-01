@@ -32,7 +32,7 @@ use crate::estimation::parameterization::{
 };
 use crate::estimation::saem::closed_form_mu_ref;
 use crate::estimation::saem_conddist::Sampler;
-use crate::estimation::saem_hmc::Trajectory;
+use crate::estimation::saem_hmc::{Target, Trajectory};
 use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
@@ -47,7 +47,6 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::borrow::Cow;
-use std::ops::AddAssign;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -130,6 +129,10 @@ impl Prior {
 /// `T`, their own block `T'Ω⁻¹T`, and per pair of Ω coordinates `u'Mu + k`.
 struct Second {
     t: DMatrix<f64>,
+    /// `∂²U/∂z∂x` of normal effects: `Ω⁻¹T` in the mu columns, and per Ω coordinate the `M`
+    /// with `Mη` for its column.
+    fixed: DMatrix<f64>,
+    linear: Vec<(usize, DMatrix<f64>)>,
     mu: DMatrix<f64>,
     curved: Vec<usize>,
     omega: Vec<(usize, usize, DMatrix<f64>, f64)>,
@@ -168,12 +171,41 @@ impl Second {
             }
         }
         let mu = t.transpose() * &prior.precision * &t;
-        Second { t, mu, curved, omega }
+        let fixed = &prior.precision * &t;
+        let linear = (coords.iter().enumerate())
+            .filter_map(|(a, coord)| match coord {
+                Coord::Omega(c, _) => {
+                    Some((a, -(prior.li.tr_mul(&((c + c.transpose()) * &prior.li)))))
+                }
+                _ => None,
+            })
+            .collect();
+        Second { t, fixed, linear, mu, curved, omega }
+    }
+
+    /// [`Prior::cross`] of every coordinate of the prior at `eta`, one column each; zero for the
+    /// others.
+    fn cross(&self, coords: &[Coord], prior: &Prior, eta: &DVector<f64>) -> DMatrix<f64> {
+        if prior.shape.is_none() {
+            let mut out = self.fixed.clone();
+            for (a, m) in &self.linear {
+                out.column_mut(*a).gemv(1.0, m, eta, 0.0);
+            }
+            return out;
+        }
+        let mut out = DMatrix::zeros(eta.len(), coords.len());
+        for (a, coord) in coords.iter().enumerate() {
+            if let Some(w) = prior.cross(coord, eta) {
+                out.set_column(a, &w);
+            }
+        }
+        out
     }
 
     /// `U_ab` for `b` of the prior, from the draw's cross derivatives `w` (one column each).
     fn at(&self, prior: &Prior, eta: &DVector<f64>, w: &DMatrix<f64>) -> DMatrix<f64> {
-        let a = self.t.tr_mul(w);
+        // Transposed first: the product then runs in the blocked kernel.
+        let a = self.t.transpose() * w;
         let mu = match prior.shape {
             None => Cow::Borrowed(&self.mu),
             Some(_) => Cow::Owned(self.t.transpose() * prior.curvature(eta).as_ref() * &self.t),
@@ -181,11 +213,13 @@ impl Second {
         let mut u = &a + a.transpose() - mu.as_ref();
         let z = &prior.li * eta;
         // `−(∂²μ/∂x²)'Ω⁻¹η`, which is the score again.
+        let gradient = prior.gradient(eta);
         for &k in &self.curved {
-            u[(k, k)] += self.t.column(k).dot(&prior.gradient(eta));
+            u[(k, k)] += self.t.column(k).dot(&gradient);
         }
         for (i, j, quad, k) in &self.omega {
-            u[(*i, *j)] += z.dot(&(quad * &z)) + k;
+            let form: f64 = z.iter().zip(quad.column_iter()).map(|(z_j, q)| z_j * q.dot(&z)).sum();
+            u[(*i, *j)] += form + k;
         }
         u
     }
@@ -197,89 +231,127 @@ struct Field {
     mode: DVector<f64>,
     l: DMatrix<f64>,
     b: Vec<DMatrix<f64>>,
+    /// The `B_a` under each other.
+    stacked: DMatrix<f64>,
 }
 
 impl Field {
     fn new(mode: DVector<f64>, c: &DMatrix<f64>, b: &DMatrix<f64>, g: &[DMatrix<f64>]) -> Field {
-        Field { mode, l: -(c * b), b: g.iter().map(|g| c * g * -0.5).collect() }
+        let b_a = g.iter().map(|g| c * g * -0.5).collect();
+        let mut out = Field { mode, l: -(c * b), b: b_a, stacked: DMatrix::zeros(0, 0) };
+        out.stack();
+        out
+    }
+
+    /// Call after a change of `b`.
+    fn stack(&mut self) {
+        let d = self.mode.len();
+        self.stacked = DMatrix::zeros(d * self.b.len(), d);
+        for (a, b) in self.b.iter().enumerate() {
+            self.stacked.rows_mut(a * d, d).copy_from(b);
+        }
     }
 
     /// `v(z)`, one column per coordinate.
     fn at(&self, z: &DVector<f64>) -> DMatrix<f64> {
         let w = z - &self.mode;
         let mut v = self.l.clone();
-        for (a, b) in self.b.iter().enumerate() {
-            let bw = b * &w;
-            v.column_mut(a).add_assign(&bw);
-        }
+        let bw = &self.stacked * &w;
+        v.as_mut_slice().iter_mut().zip(bw.iter()).for_each(|(v, b)| *v += b);
         v
     }
 }
 
-/// The sums over one half of a subject's draws of `S~`, `S~ S'` and `U_ab + v_a·U_zb`, and
-/// what the regression of each of them on the control variates takes ([`Sums::controlled`]).
+/// The sums over one half of a subject's draws, and what the regression of each of them on the
+/// control variates takes ([`Sums::controlled`]). A draw gives `f`: `S~`, `S`, and the upper
+/// triangle of `U_ab + v_a·U_zb − S~_a S_b`, symmetrised, which is all of it that the
+/// information reads.
 #[derive(Clone)]
 struct Sums {
     n: f64,
-    s: DVector<f64>,
-    /// Of `S`.
-    g: DVector<f64>,
-    ss: DMatrix<f64>,
-    q: DMatrix<f64>,
-    /// Of `f²` and of the control variates `h`, `h h'` and `h f'`, `f` the four above end to
-    /// end.
+    /// Of `f`, `f²`, the control variates `h`, `h h'` and `f h'`.
+    f: DVector<f64>,
     ff: DVector<f64>,
     h: DVector<f64>,
     hh: DMatrix<f64>,
-    hf: DMatrix<f64>,
+    fh: DMatrix<f64>,
+    /// `h` and `f` of the draws not yet in `hh` and `fh`, which take a block at once.
+    pending: (Vec<f64>, Vec<f64>),
 }
 
 impl Sums {
     fn new(p: usize) -> Sums {
-        let (v, m) = (DVector::zeros(p), DMatrix::zeros(p, p));
-        let (ff, h) = (DVector::zeros(0), DVector::zeros(0));
-        let (s, g, ss, q) = (v.clone(), v, m.clone(), m);
-        let (hh, hf) = (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0));
-        Sums { n: 0.0, s, g, ss, q, ff, h, hh, hf }
+        let m = 2 * p + p * (p + 1) / 2;
+        let (f, ff, h) = (DVector::zeros(m), DVector::zeros(m), DVector::zeros(0));
+        let (hh, fh) = (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0));
+        Sums { n: 0.0, f, ff, h, hh, fh, pending: Default::default() }
     }
 
-    /// One draw, its `q` and its control variates `h`.
-    fn add(&mut self, draw: &Draw, field: &Field, q: &DMatrix<f64>, h: &DVector<f64>) {
+    /// One draw, its `q` and its control variates `h`. `data`: per coordinate, whether it
+    /// reaches the data; `U_ab` of such a one is complete only in the row of another such, so a
+    /// mixed pair takes that orientation.
+    fn add(
+        &mut self, draw: &Draw, field: &Field, data: &[bool], q: &DMatrix<f64>, h: &DVector<f64>,
+    ) {
         let tilde = draw.tilde(field);
+        let p = tilde.len();
+        let mut f = Vec::with_capacity(self.f.len());
+        f.extend_from_slice(tilde.as_slice());
+        f.extend_from_slice(draw.score.as_slice());
+        let j = |a: usize, b: usize| q[(a, b)] - tilde[a] * draw.score[b];
+        for a in 0..p {
+            for b in a..p {
+                f.push(match (data[a], data[b]) {
+                    (true, false) => j(a, b),
+                    (false, true) => j(b, a),
+                    _ => (j(a, b) + j(b, a)) * 0.5,
+                });
+            }
+        }
         self.n += 1.0;
-        self.ss.ger(1.0, &tilde, &draw.score, 1.0);
+        for ((sum, square), f) in self.f.iter_mut().zip(self.ff.iter_mut()).zip(&f) {
+            *sum += f;
+            *square += f * f;
+        }
         if !h.is_empty() {
-            let f = stack(&tilde, &draw.score, &(&tilde * draw.score.transpose()), q);
             if self.h.is_empty() {
                 let k = h.len();
                 (self.h, self.hh) = (DVector::zeros(k), DMatrix::zeros(k, k));
-                self.hf = DMatrix::zeros(k, f.len());
-                self.ff = DVector::zeros(f.len());
+                self.fh = DMatrix::zeros(f.len(), k);
             }
             self.h += h;
-            self.ff.cmpy(1.0, &f, &f, 1.0);
-            self.hh.ger(1.0, h, h, 1.0);
-            self.hf.ger(1.0, h, &f, 1.0);
+            self.pending.0.extend_from_slice(h.as_slice());
+            self.pending.1.extend_from_slice(&f);
         }
-        self.s += tilde;
-        self.g += &draw.score;
-        self.q += q;
     }
 
-    /// These sums less the control variates, which have mean zero, times the coefficients of the
-    /// regression on the `other` half's draws (the zero-variance estimator of Mira, Solgi and
-    /// Imparato 2013; coefficients from independent draws leave no bias). The degree of each
+    /// Brings `hh` and `fh` up to date.
+    fn flush(&mut self) {
+        let (h, f) = std::mem::take(&mut self.pending);
+        if h.is_empty() {
+            return;
+        }
+        let n = h.len() / self.h.len();
+        let h = DMatrix::from_vec(self.h.len(), n, h);
+        let ht = h.transpose();
+        self.hh.gemm(1.0, &h, &ht, 1.0);
+        self.fh.gemm(1.0, &DMatrix::from_vec(self.f.len(), n, f), &ht, 1.0);
+    }
+
+    /// The sum of `f` less the control variates, which have mean zero, times the coefficients of
+    /// the regression on the `other` half's draws (the zero-variance estimator of Mira, Solgi
+    /// and Imparato 2013; coefficients from independent draws leave no bias). The degree of each
     /// quantity's polynomial is the one, none included, of least generalised cross-validation
     /// score `rss/(n − k − 1)²` there (Golub, Heath and Wahba 1979). `ends`: how many variates
     /// the degrees up to each take.
-    fn controlled(&self, other: &Sums, ends: &[usize]) -> Sums {
-        let mut out = self.clone();
+    fn controlled(&self, other: &Sums, ends: &[usize]) -> DVector<f64> {
+        let mut out = self.f.clone();
         let (n, all) = (other.n, self.h.len());
         if all == 0 || other.h.len() != all {
             return out;
         }
         let mean = &other.h / n;
-        let f = stack(&other.s, &other.g, &other.ss, &other.q) / n;
+        let f = &other.f / n;
         let mut cov = &other.hh / n - &mean * mean.transpose();
         // In units of each variate's own spread, for the factorisation.
         let unit = DVector::from_fn(all, |a, _| 1.0 / cov[(a, a)].sqrt());
@@ -290,54 +362,35 @@ impl Sums {
             .find_map(|&k| cov.view((0, 0), (k, k)).into_owned().cholesky());
         let Some(factor) = factor.map(|c| c.unpack()) else { return out };
         let most = factor.nrows();
-        let mut cross = &other.hf / n - mean * f.transpose();
-        for (a, mut row) in cross.row_iter_mut().enumerate() {
-            row *= unit[a];
-        }
-        let Some(z) = factor.solve_lower_triangular(&cross.rows(0, most)) else { return out };
+        let Some(inv) = factor.solve_lower_triangular(&DMatrix::identity(most, most)) else {
+            return out;
+        };
+        // `z` with a row per quantity and `LLᵀ` the variates' correlation: `rss` falls by
+        // `z²` variate by variate, and `β = L⁻ᵀz`.
+        let mut cross = (&other.fh / n).columns(0, most).into_owned();
+        cross.ger(-1.0, &f, &mean.rows(0, most), 1.0);
+        cross.column_iter_mut().enumerate().for_each(|(a, mut column)| column *= unit[a]);
+        let mut z = cross * inv.transpose();
         let score = |rss: f64, k: usize| rss.max(0.0) / (n - k as f64 - 1.0).powi(2);
-        let mut shift = DVector::zeros(f.len());
-        let mut beta = vec![0.0; most];
-        for (j, shift) in shift.iter_mut().enumerate() {
+        for j in 0..f.len() {
             let mut rss = other.ff[j] / n - f[j] * f[j];
             let (mut best, mut terms, mut from) = (score(rss, 0), 0, 0);
             for &end in ends.iter().take_while(|&&k| k <= most) {
-                rss -= (from..end).map(|a| z[(a, j)] * z[(a, j)]).sum::<f64>();
+                rss -= (from..end).map(|a| z[(j, a)] * z[(j, a)]).sum::<f64>();
                 from = end;
                 if score(rss, end) < best {
                     (best, terms) = (score(rss, end), end);
                 }
             }
-            // `β = L⁻ᵀ z` on the leading block.
-            for a in (0..terms).rev() {
-                let above: f64 = (a + 1..terms).map(|b| factor[(b, a)] * beta[b]).sum();
-                beta[a] = (z[(a, j)] - above) / factor[(a, a)];
-            }
-            *shift = (0..terms).map(|a| beta[a] * unit[a] * self.h[a]).sum();
+            // `L` is triangular: with zeros beyond them `β` is that of the leading block.
+            z.row_mut(j).columns_mut(terms, most - terms).fill(0.0);
         }
-        if !shift.iter().all(|v: &f64| v.is_finite()) {
-            return out;
-        }
-        let p = self.s.len();
-        let mut parts = shift.as_slice();
-        let sums = [
-            out.s.as_mut_slice(),
-            out.g.as_mut_slice(),
-            out.ss.as_mut_slice(),
-            out.q.as_mut_slice(),
-        ];
-        for (sum, len) in sums.into_iter().zip([p, p, p * p, p * p]) {
-            let (head, tail) = parts.split_at(len);
-            sum.iter_mut().zip(head).for_each(|(a, b)| *a -= b);
-            parts = tail;
+        let shift = z * (inv * unit.component_mul(&self.h).rows(0, most));
+        if shift.iter().all(|v: &f64| v.is_finite()) {
+            out -= shift;
         }
         out
     }
-}
-
-fn stack(s: &DVector<f64>, g: &DVector<f64>, ss: &DMatrix<f64>, q: &DMatrix<f64>) -> DVector<f64> {
-    let parts = [s.as_slice(), g.as_slice(), ss.as_slice(), q.as_slice()];
-    DVector::from_vec(parts.concat())
 }
 
 /// Control variates at most, unless the linear ones are more: each costs a draw `2p²`
@@ -442,22 +495,29 @@ impl Local {
         true
     }
 
-    /// `U_ab + v_a·U_zb` for every `b` of the prior; the other columns are zero.
-    fn prior_pairs(&self, z: &DVector<f64>, v: &DMatrix<f64>) -> DMatrix<f64> {
-        let mut cross = DMatrix::zeros(z.len(), self.coords.len());
-        for (a, coord) in self.coords.iter().enumerate() {
-            if let Some(w) = self.prior.cross(coord, z) {
-                cross.set_column(a, &w);
-            }
-        }
-        self.second.at(&self.prior, z, &cross) + v.tr_mul(&cross)
+    /// `U_ab + v_a·U_zb` for every `b` of the prior, from their `∂²U/∂z∂x` ([`Second::cross`]);
+    /// the other columns are zero.
+    fn prior_pairs(
+        &self, z: &DVector<f64>, v: &DMatrix<f64>, cross: &DMatrix<f64>,
+    ) -> DMatrix<f64> {
+        self.second.at(&self.prior, z, cross) + v.transpose() * cross
+    }
+
+    /// `∂U/∂x` of each coordinate of the prior at `z`, from `cross` there; zero for the others,
+    /// which take theirs from the data.
+    fn prior_scores(&self, z: &DVector<f64>, cross: &DMatrix<f64>) -> DVector<f64> {
+        DVector::from_fn(self.coords.len(), |a, _| match (&self.coords[a], &self.prior.shape) {
+            (Coord::Mu(..), None) => z.dot(&cross.column(a)),
+            (Coord::Omega(m, _), None) => m.trace() + 0.5 * z.dot(&cross.column(a)),
+            (c, _) => self.prior.score(c, z).unwrap_or(0.0),
+        })
     }
 }
 
 /// A subject's score in its two halves, its information and the difference of the
 /// information's two halves.
-/// `data[a]`: `U_ab` of a coordinate that reaches the data is complete only in the row of
-/// another such coordinate, so a mixed pair takes that orientation.
+/// `data[a]`: the coordinate reaches the data ([`Sums::add`]), which also orients the terms of a
+/// mixture's class probabilities.
 #[allow(clippy::type_complexity)]
 fn estimates(data: &[bool], h: &[Moments; 2]) -> ([DVector<f64>; 2], DMatrix<f64>, DMatrix<f64>) {
     let p = data.len();
@@ -466,45 +526,50 @@ fn estimates(data: &[bool], h: &[Moments; 2]) -> ([DVector<f64>; 2], DMatrix<f64
             DMatrix::from_fn(p, p, |a, b| if data[b] && !data[a] { j[(b, a)] } else { j[(a, b)] });
         (&j + j.transpose()) * 0.5
     };
-    let part = |k: usize| &h[k].q - &h[k].ss;
     // `E S E S'` from the two halves of the chain: no bias from the autocorrelation within one.
     let product = &h[0].s * h[1].s.transpose();
-    let info = orient((part(0) + part(1)) * 0.5 + (&product + product.transpose()) * 0.5);
-    let one = |k: usize| part(k) + &h[k].s * h[k].s.transpose();
+    let info = orient((&h[0].j + &h[1].j) * 0.5 + (&product + product.transpose()) * 0.5);
+    let one = |k: usize| &h[k].j + &h[k].s * h[k].s.transpose();
     let diff = orient(one(0) - one(1));
     ([h[0].s.clone(), h[1].s.clone()], info, diff)
 }
 
-/// `E S~`, `E S~ S'` and `E q` of a subject in the free coordinates of the fit, over its classes.
+/// `E S~` and `E q − E S~ S'` of a subject in the free coordinates of the fit, over its classes.
 struct Moments {
     s: DVector<f64>,
-    ss: DMatrix<f64>,
-    q: DMatrix<f64>,
+    j: DMatrix<f64>,
 }
 
 impl Moments {
-    /// Adds a class of posterior probability `w`: `to` places its coordinates, `pi` and
-    /// `d2pi` are the derivatives of `−ln p(class)`.
-    fn add(&mut self, sums: &Sums, w: f64, to: &[usize], pi: &DVector<f64>, d2pi: &DMatrix<f64>) {
-        let p = self.s.len();
-        let place = |v: &DVector<f64>| {
+    /// Adds a class of posterior probability `w`, from the sum `f` over `n` draws ([`Sums`]):
+    /// `to` places its coordinates, `pi` and `d2pi` are the derivatives of `−ln p(class)`.
+    fn add(
+        &mut self, f: &DVector<f64>, n: f64, w: f64, to: &[usize], pi: &DVector<f64>,
+        d2pi: &DMatrix<f64>,
+    ) {
+        let (p, q) = (self.s.len(), to.len());
+        let place = |v: &[f64]| {
             let mut out = DVector::zeros(p);
             for (k, &a) in to.iter().enumerate() {
-                out[a] += v[k];
+                out[a] += v[k] / n;
             }
             out
         };
-        let (tilde, plain) = (place(&sums.s) / sums.n, place(&sums.g) / sums.n);
+        let (tilde, plain) = (place(&f.as_slice()[..q]), place(&f.as_slice()[q..2 * q]));
+        let mut upper = f.as_slice()[2 * q..].iter();
         for (k, &a) in to.iter().enumerate() {
-            for (j, &b) in to.iter().enumerate() {
-                self.ss[(a, b)] += w * sums.ss[(k, j)] / sums.n;
-                self.q[(a, b)] += w * sums.q[(k, j)] / sums.n;
+            for (l, &b) in to.iter().enumerate().skip(k) {
+                let v = upper.next().map_or(0.0, |v| w * v / n);
+                self.j[(a, b)] += v;
+                if l != k {
+                    self.j[(b, a)] += v;
+                }
             }
         }
-        self.ss.ger(w, &tilde, pi, 1.0);
-        self.ss.ger(w, pi, &(&plain + pi), 1.0);
+        self.j.ger(-w, &tilde, pi, 1.0);
+        self.j.ger(-w, pi, &(&plain + pi), 1.0);
         self.s += (tilde + pi) * w;
-        self.q += d2pi * w;
+        self.j += d2pi * w;
     }
 }
 
@@ -528,6 +593,8 @@ struct Subj<'a> {
     weights: Option<[Weights; 2]>,
     /// The fit's chain sat at a mode higher than the one its chains start at.
     moved: bool,
+    /// Per coordinate of its class, whether it reaches the data in any class.
+    data: Vec<bool>,
     /// Its class and the derivatives of `−ln p(class)`.
     class: usize,
     pi: DVector<f64>,
@@ -755,6 +822,7 @@ impl Problem<'_> {
             field.l.row_mut(k).fill(0.0);
             field.b.iter_mut().for_each(|b| b.row_mut(k).fill(0.0));
         }
+        field.stack();
         let second = Second::new(&coords, &prior);
         let root = c.clone().cholesky()?.l();
         refused.retain(|&a| matches!(coords[a], Coord::Data { .. }));
@@ -768,13 +836,13 @@ impl Problem<'_> {
         Some(Local { coords, prior, second, field, powers, ends, unit, root, dirs, refused })
     }
 
-    /// The rows of the data coordinates of `q`: the second derivative along `(v_a, e_a)` and
-    /// `e_b`. A lone residual scale needs none: by parts `E[v_a·U_za] = E[(S~_a − S_a) S_a]`,
+    /// The scores of the data coordinates, and their rows of `q`: the second derivative along
+    /// `(v_a, e_a)` and `e_b`. A lone residual scale needs none: by parts `E[v_a·U_za] = E[(S~_a − S_a) S_a]`,
     /// which leaves plain Louis for its own entry. `b` runs over the data coordinates and,
     /// where the effects have another distribution than the normal, over all: a data
     /// coordinate then reaches the prior, so its pair with a typical value is not zero.
     fn data_pairs(
-        &self, i: usize, local: &Local, z: &DVector<f64>, draw: &Draw, q: &mut DMatrix<f64>,
+        &self, i: usize, local: &Local, z: &DVector<f64>, draw: &mut Draw, q: &mut DMatrix<f64>,
     ) -> Option<()> {
         let data = local.data();
         match data[..] {
@@ -792,9 +860,11 @@ impl Problem<'_> {
         let cols = (columns.iter())
             .map(|&b| (local.dirs[b].0, local.second.t.column(b).iter().copied().collect()));
         let dirs: Vec<_> = rows.chain(cols).collect();
-        let (_, h) = self.derivatives(i, z, &dirs, true)?;
+        let (g, h) = self.derivatives(i, z, &dirs, true)?;
         let h = h?;
         for (j, &a) in data.iter().enumerate() {
+            // Along `(v_a, e_a)`.
+            draw.score[a] = g[j] - draw.v.column(a).dot(&draw.gz);
             for (k, &b) in columns.iter().enumerate() {
                 q[(a, b)] = h[(j, data.len() + k)];
             }
@@ -880,16 +950,26 @@ impl Problem<'_> {
         Some((gz, score))
     }
 
-    /// Adds the draw `z` to `sums`.
+    /// Adds the draw `z` to `sums`. Without `scores` from [`Self::scores`], the prior's are in
+    /// closed form, a `lone` residual scale's is given and the other data coordinates' come
+    /// with their second derivatives ([`Self::data_pairs`]).
     #[allow(clippy::too_many_arguments)]
     fn weigh(
-        &self, i: usize, local: &Local, z: &DVector<f64>, gz: DVector<f64>, score: DVector<f64>,
-        sums: &mut Sums,
+        &self, i: usize, local: &Local, data: &[bool], z: &DVector<f64>, gz: DVector<f64>,
+        scores: Option<DVector<f64>>, lone: Option<(usize, f64)>, sums: &mut Sums,
     ) -> Option<()> {
-        let draw = Draw { v: local.field.at(z), score, gz };
-        let mut q = local.prior_pairs(z, &draw.v);
-        self.data_pairs(i, local, z, &draw, &mut q)?;
-        sums.add(&draw, &local.field, &q, &local.controls(z, &draw.gz));
+        let cross = local.second.cross(&local.coords, &local.prior, z);
+        let score = scores.unwrap_or_else(|| {
+            let mut score = local.prior_scores(z, &cross);
+            if let Some((a, value)) = lone {
+                score[a] = value;
+            }
+            score
+        });
+        let mut draw = Draw { v: local.field.at(z), score, gz };
+        let mut q = local.prior_pairs(z, &draw.v, &cross);
+        self.data_pairs(i, local, z, &mut draw, &mut q)?;
+        sums.add(&draw, &local.field, data, &q, &local.controls(z, &draw.gz));
         Some(())
     }
 
@@ -990,28 +1070,33 @@ impl Problem<'_> {
     /// Brings subject `i` to `draws` draws per chain. Before each draw a chain takes
     /// independence proposals from the effects' own distribution (the first kernel of SAEM in
     /// saemix and Monolix), which cross between modes that a trajectory does not. As many as the
-    /// transition has leapfrog steps: values, so that they cost less than its gradients.
+    /// transition has leapfrog steps: values, so that they cost less than its gradients. A
+    /// proposal from a narrow posterior is next to never taken; there is no telling that from
+    /// one that has a second mode, so they are made all the same.
     fn draw(&self, i: usize, s: &mut Subj<'_>, draws: usize) -> Option<()> {
         if let Some(weights) = s.weights.as_mut() {
             for (ln_m, w) in s.ln_m.iter_mut().zip(weights) {
                 *ln_m = self.weight_draws(i, &s.local, w, draws);
             }
         }
-        let p = self.free.len();
-        let data = s.local.data();
-        // Every coordinate closed or a lone residual scale: the transition that made the draw
-        // has all that is left, `∂U/∂z` and `e'e` (from the data term at `σ` and at `2σ`).
-        let reuse = data.len() <= 1
-            && (data.iter())
-                .all(|&a| matches!(s.local.coords[a], Coord::Data { scales: Some(_), .. }));
+        // The one data coordinate, where it is a residual scale: its score needs `e'e` only.
+        let lone = match s.local.data()[..] {
+            [a] => match s.local.coords[a] {
+                Coord::Data { scales: Some(n), .. } => Some((a, n)),
+                _ => None,
+            },
+            _ => None,
+        };
         let precision = &s.local.prior.precision;
         let prior_root = precision.clone().cholesky()?.l();
         let d = s.local.field.mode.len();
         let proposals = Trajectory::unit_normal(d).steps;
-        // `−ln p(y | z)`, up to a constant.
-        let data_nll = |z: &[f64]| {
+        let target = Target::at(self.model, &self.population.subjects[i], self.params, None, false);
+        let value = |z: &[f64]| target.nll_kept(z).0;
+        // `−ln p(z)`, up to a constant.
+        let effects = |z: &[f64]| {
             let z = DVector::from_column_slice(z);
-            self.nll(i, &z) - 0.5 * z.dot(&(precision * &z))
+            0.5 * z.dot(&(precision * &z))
         };
         for (chain, sums) in s.chains.iter_mut().zip(&mut s.halves) {
             while sums.n < draws as f64 {
@@ -1019,25 +1104,29 @@ impl Problem<'_> {
                     let xi = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
                     Some(prior_root.tr_solve_lower_triangular(&xi)?.as_slice().to_vec())
                 };
-                chain.independence(proposals, propose, data_nll);
+                chain.independence(proposals, propose, effects, value);
                 let subject = &self.population.subjects[i];
                 let z = DVector::from_vec(levels::compact(self.model, subject, chain.draw()));
-                let (gz, score) = match chain.last(&self.doubled).filter(|_| reuse) {
-                    Some((gz, at, at_doubled)) => {
-                        // The closed `U_a` at fixed `η` plus `t·g` is the prior's own
-                        // `t'Ω⁻¹η`, the score at fixed `φ`.
-                        let score = DVector::from_fn(p, |a, _| match &s.local.coords[a] {
-                            Coord::Data { scales: Some(n), .. } => {
-                                n - 8.0 / 3.0 * (at - at_doubled + n * std::f64::consts::LN_2)
-                            }
-                            c => s.local.prior.score(c, &z).unwrap_or(0.0),
+                // The transition that made the draw has `∂U/∂z`; the walk has none.
+                let (gz, scores, lone) = match chain.gradient() {
+                    Some(gz) => {
+                        let gz = DVector::from_column_slice(gz);
+                        // `e'e` from the data term at `σ` and at `2σ`.
+                        let lone = lone.and_then(|(a, n)| {
+                            let (at, doubled) = chain.data_at(&self.doubled)?;
+                            let ln2 = std::f64::consts::LN_2;
+                            Some((a, n - 8.0 / 3.0 * (at - doubled + n * ln2)))
                         });
-                        (DVector::from_column_slice(gz), score)
+                        (gz, None, lone)
                     }
-                    None => self.scores(i, &s.local, &z)?,
+                    None => {
+                        let (gz, score) = self.scores(i, &s.local, &z)?;
+                        (gz, Some(score), None)
+                    }
                 };
-                self.weigh(i, &s.local, &z, gz, score, sums)?;
+                self.weigh(i, &s.local, &s.data, &z, gz, scores, lone, sums)?;
             }
+            sums.flush();
         }
         Some(())
     }
@@ -1185,6 +1274,7 @@ fn setup<'a>(
                 ln_m: [0.0; 2],
                 weights,
                 moved,
+                data: Vec::new(),
                 class: c,
                 pi: DVector::zeros(p),
                 d2pi: DMatrix::zeros(p, p),
@@ -1224,6 +1314,15 @@ fn setup<'a>(
             let mut w = weight.iter();
             states.retain(|_| w.next().is_some_and(|&w| w > f64::EPSILON));
             ln_p = lnp;
+        }
+        let mut data = vec![false; p];
+        for s in &states {
+            for (&a, coord) in places[s.class].iter().zip(&s.local.coords) {
+                data[a] |= matches!(coord, Coord::Data { .. });
+            }
+        }
+        for s in &mut states {
+            s.data = places[s.class].iter().map(|&a| data[a]).collect();
         }
         Some((states.into_iter().map(Mutex::new).collect(), ln_p))
     });
@@ -1364,11 +1463,7 @@ pub(crate) fn covariance_step(
                 return None;
             }
             let mut data = vec![false; p];
-            let zero = || Moments {
-                s: DVector::zeros(p),
-                ss: DMatrix::zeros(p, p),
-                q: DMatrix::zeros(p, p),
-            };
+            let zero = || Moments { s: DVector::zeros(p), j: DMatrix::zeros(p, p) };
             let mut states = Vec::with_capacity(subjects[i].len());
             for state in &subjects[i] {
                 let mut state = state.lock().ok()?;
@@ -1389,8 +1484,9 @@ pub(crate) fn covariance_step(
                 let mut m = zero();
                 for (state, w) in states.iter().zip(weights(&|s| s.ln_m[h])) {
                     let c = state.class;
-                    let sums = state.halves[h].controlled(&state.halves[1 - h], &state.local.ends);
-                    m.add(&sums, w, &places[c], &state.pi, &state.d2pi);
+                    let sums = &state.halves[h];
+                    let f = sums.controlled(&state.halves[1 - h], &state.local.ends);
+                    m.add(&f, sums.n, w, &places[c], &state.pi, &state.d2pi);
                 }
                 m
             };
@@ -1467,7 +1563,13 @@ pub(crate) fn covariance_step(
         if (!missing && mc + bias <= target) || draws >= MAX_DRAWS / 2 {
             break (info, score, s, error_r, error_s);
         }
-        draws = (2 * draws).min(MAX_DRAWS / 2);
+        // The error falls as one over the draws, at least: as many as that asks for, and at
+        // most twice as many before the next look.
+        let wanted = match missing {
+            true => f64::INFINITY,
+            false => (draws as f64 * ((mc + bias) / target).powi(2)).ceil(),
+        };
+        draws = (wanted.min(2.0 * draws as f64) as usize).max(draws + 1).min(MAX_DRAWS / 2);
     };
 
     let differenced = problems.iter().any(|p| p.differenced.load(Ordering::Relaxed));
@@ -1718,6 +1820,7 @@ mod tests {
             let mut field = Field::new(mode.clone(), &c, &b, &curve);
             field.l *= multiple;
             field.b.iter_mut().for_each(|b| *b *= multiple);
+            field.stack();
             let second = Second::new(&coords, &prior);
             let root = root.clone();
             let local = Local {
@@ -1732,6 +1835,7 @@ mod tests {
                 dirs: Vec::new(),
                 refused: Vec::new(),
             };
+            let data = [false, false, false, false, false, true];
             let mut sums = Sums::new(6);
             let mut first: Option<DVector<f64>> = None;
             for &i in &nodes {
@@ -1747,7 +1851,11 @@ mod tests {
                     });
                     let v = local.field.at(&z);
                     // The prior's terms are at `η`, the field at `φ`.
-                    let mut q = local.prior_pairs(&eta, &v);
+                    let cross = local.second.cross(&local.coords, &local.prior, &eta);
+                    let mut q = local.prior_pairs(&eta, &v, &cross);
+                    // The scores of the prior's coordinates, from the cross derivatives.
+                    let read = local.prior_scores(&eta, &cross);
+                    assert!((0..5).all(|a| (read[a] - score[a]).abs() < 1e-10), "{read} {score}");
                     let draw = Draw { v, score, gz };
                     assert!(local.lone(5, &draw, &mut q));
                     if multiple == 1.0 {
@@ -1755,23 +1863,62 @@ mod tests {
                         let first = first.get_or_insert_with(|| tilde.clone());
                         assert!((&tilde - &*first).amax() < 1e-10, "S~ moves: {tilde} {first}");
                     }
-                    sums.add(&draw, &local.field, &q, &DVector::zeros(0));
+                    sums.add(&draw, &local.field, &data, &q, &DVector::zeros(0));
                 }
             }
-            let data = [false, false, false, false, false, true];
             let halves = [0, 1].map(|_| {
-                let mut m = Moments {
-                    s: DVector::zeros(6),
-                    ss: DMatrix::zeros(6, 6),
-                    q: DMatrix::zeros(6, 6),
-                };
+                let mut m = Moments { s: DVector::zeros(6), j: DMatrix::zeros(6, 6) };
                 let none = (DVector::zeros(6), DMatrix::zeros(6, 6));
-                m.add(&sums, 1.0, &[0, 1, 2, 3, 4, 5], &none.0, &none.1);
+                m.add(&sums.f, sums.n, 1.0, &[0, 1, 2, 3, 4, 5], &none.0, &none.1);
                 m
             });
             let (_, info, _) = estimates(&data, &halves);
             let off = (&info - &truth).amax();
             assert!(off < 1e-5, "field x{multiple}: {off:e}\n{info}{truth}");
+        }
+    }
+
+    /// The regression: a quantity that is a constant plus a multiple of variates of mean zero
+    /// loses exactly that multiple, whether it needs none of them, the first degree or the
+    /// second, and however the draws fell into blocks.
+    #[test]
+    fn control_variates_take_out_what_they_explain() {
+        let (n, ends) = (40, [2, 5]);
+        let variates = |i: usize| {
+            let (a, b) = ((0.7 * i as f64).psin(), (1.3 * i as f64).psin() + 0.2);
+            DVector::from_column_slice(&[a, b, a * a, a * b, b * b])
+        };
+        // Per quantity of `f`: its constant and its multiple of one variate.
+        let truth = |j: usize| (j as f64 - 3.0, if j % 3 == 0 { None } else { Some(j % 5) });
+        let halves = [0, 1].map(|half| {
+            let mut sums = Sums::new(2);
+            let m = sums.f.len();
+            let k = 5;
+            (sums.h, sums.hh) = (DVector::zeros(k), DMatrix::zeros(k, k));
+            sums.fh = DMatrix::zeros(m, k);
+            for i in 0..n {
+                let h = variates(2 * i + half);
+                let f = DVector::from_fn(m, |j, _| {
+                    let (c, at) = truth(j);
+                    c + at.map_or(0.0, |a| 2.5 * h[a])
+                });
+                sums.n += 1.0;
+                sums.f += &f;
+                sums.ff += f.component_mul(&f);
+                sums.h += &h;
+                sums.pending.0.extend_from_slice(h.as_slice());
+                sums.pending.1.extend_from_slice(f.as_slice());
+                if i % 17 == 0 {
+                    sums.flush();
+                }
+            }
+            sums.flush();
+            sums
+        });
+        let got = halves[0].controlled(&halves[1], &ends);
+        for (j, got) in got.iter().enumerate() {
+            let want = n as f64 * truth(j).0;
+            assert!((got - want).abs() < 1e-8, "quantity {j}: {got} for {want}");
         }
     }
 

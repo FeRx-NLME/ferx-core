@@ -292,22 +292,24 @@ impl<'a> Sampler<'a> {
     }
 
     /// `k` independence Metropolis steps from the effects' own distribution, which `propose`
-    /// draws on the chain's axes: a point is taken with the probability of its likelihood over
-    /// the current one's, `nll` being `−ln p(y | z)` up to a constant.
+    /// draws on the chain's axes, `effects` being its `−ln p(z)` and `nll` `−ln p(y, z)`, each
+    /// up to a constant: a point is taken with the probability of its likelihood over the
+    /// current one's.
     pub(crate) fn independence(
         &mut self, k: usize, mut propose: impl FnMut(&mut StdRng) -> Option<Vec<f64>>,
-        nll: impl Fn(&[f64]) -> f64,
+        effects: impl Fn(&[f64]) -> f64, nll: impl Fn(&[f64]) -> f64,
     ) {
         let (model, subject) = (self.model, self.subject);
-        let from = match &self.kernel {
-            Kernel::Hmc(chain, _) => chain.z.clone(),
-            Kernel::Walk(w) => levels::chain_z(model, subject, &w.eta, &w.kappas),
+        // A transition leaves the value at the state it ends in.
+        let (from, known) = match &self.kernel {
+            Kernel::Hmc(chain, _) => (chain.z.clone(), chain.at.as_ref().map(|_| chain.nll)),
+            Kernel::Walk(w) => (levels::chain_z(model, subject, &w.eta, &w.kappas), None),
         };
-        let mut current = nll(&from);
+        let mut current = known.unwrap_or_else(|| nll(&from)) - effects(&from);
         let mut taken = None;
         for _ in 0..k {
             let Some(z) = propose(&mut self.rng) else { return };
-            let value = nll(&z);
+            let value = nll(&z) - effects(&z);
             // A NaN is no `<`, so it rejects.
             if self.rng.random::<f64>().pln() < current - value {
                 (current, taken) = (value, Some(z));
@@ -341,11 +343,17 @@ impl<'a> Sampler<'a> {
         }
     }
 
-    /// `∂U/∂z` at the last draw and its data term at residual errors `sigma`, from the
-    /// transition that made it; `None` under the walk, which has neither.
-    pub(crate) fn last(&self, sigma: &[f64]) -> Option<(&[f64], f64, f64)> {
+    /// `∂U/∂z` at the last draw, from the transition that made it; `None` under the walk,
+    /// which has none.
+    pub(crate) fn gradient(&self) -> Option<&[f64]> {
         let Kernel::Hmc(chain, _) = &self.kernel else { return None };
-        let (gradient, solve) = chain.at.as_ref()?;
+        chain.at.as_ref().map(|(gradient, _)| gradient.as_slice())
+    }
+
+    /// The data term at the last draw, at the fit's residual errors and at `sigma`.
+    pub(crate) fn data_at(&self, sigma: &[f64]) -> Option<(f64, f64)> {
+        let Kernel::Hmc(chain, _) = &self.kernel else { return None };
+        let (_, solve) = chain.at.as_ref()?;
         let (model, subject, theta) = (self.model, self.subject, &self.params.theta);
         let preds = solve.preds();
         let eta = &chain.z[..model.n_eta];
@@ -353,7 +361,7 @@ impl<'a> Sampler<'a> {
         let at = |sigma: &[f64]| {
             obs_nll_subject_from_preds(model, subject, &preds, theta, sigma, cov, eta)
         };
-        Some((gradient, at(&self.params.sigma.values), at(sigma)))
+        Some((at(&self.params.sigma.values), at(sigma)))
     }
 
     fn step(&mut self) {

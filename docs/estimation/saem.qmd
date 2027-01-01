@@ -1894,7 +1894,9 @@ square: the total is then 5 % wider.
 
 - **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
   autocorrelation in a chain. Each chain starts with as many draws as its burn-in
-  (`saem_conddist_burnin`) and doubles, up to 4000 draws per subject.
+  (`saem_conddist_burnin`). It then takes as many as the measured error asks for, the error
+  falling as one over their number, at most twice as many before the next look, and at most
+  4000 draws per subject.
 - **Control variates.** For any polynomial $m$ of the effects,
   $\Delta m - \nabla m \cdot \nabla U$ has mean zero over the subject's posterior
   ($U = -\log p(y, z)$). Each quantity is regressed on these, with the coefficients taken from
