@@ -777,6 +777,26 @@ fn steady_state_infusion_on_the_nonlinear_walk_matches_reconverged_fd() {
     assert!(grad < 1.4e-5, "SS infusion MM gradient: {grad:.2e}");
 }
 
+/// A steady state behind a large gain between two states: the derivative solve reads each state
+/// in units of its size, as the search does. Unscaled, 1e14 passes for singular.
+#[test]
+fn steady_state_behind_a_large_gain_matches_reconverged_fd() {
+    for gain in ["1e7", "1e14"] {
+        let src = MM_DISPOSITION_ODE.replace("states=[central]", "states=[central, out]").replace(
+            "central / (KM + central)\n",
+            &format!("central / (KM + central)\n  d/dt(out) = {gain}*central - 0.1*out\n"),
+        );
+        let src = src.replace("ode(obs_cmt=central,", "ode(obs_cmt=out,");
+        let m = tight(parse_model_string(&src).unwrap());
+        let doses = vec![DoseEvent::new(0.0, 100.0, 1, 0.0, true, 8.0)];
+        let s = subject(&m, doses, &[1.0, 3.0, 7.9], &[0.1, 0.05]);
+        assert!(served(&m, &s), "{gain}: the adjoint must serve this subject");
+        let jac = jacobian_gap(&m, &s, &[0.1, 0.05], gain);
+        eprintln!("gain {gain}: ∂f/∂η vs FD {jac:.2e}");
+        assert!(jac < 1e-5, "gain {gain} ∂f/∂η: {jac:.2e}");
+    }
+}
+
 // ---- F on the ODE walk ---------------------------------------------------------------
 
 const BIOAV_ODE: &str = r#"

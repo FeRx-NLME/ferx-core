@@ -2,8 +2,8 @@
 //! time on the values, its derivatives by the implicit function theorem.
 //!
 //! A steady-state dose's state is the fixed point of the one-cycle map `P` (apply the dose,
-//! integrate one interval). How the value path finds it — the linear closed form, Anderson
-//! acceleration, or the pulse train to a tolerance — is a run-time search whose length depends
+//! integrate one interval). How the value path finds it — the linear closed form, Newton's
+//! method, or the pulse train to a tolerance — is a run-time search whose length depends
 //! on the values, so it cannot be unrolled into a recording. Its derivatives do not need the
 //! search: with `M = (I − J)⁻¹`, `J = ∂P/∂u` at `u*`, the step `Φ(u) = u + M(P(u) − u)` has
 //! `∂Φ/∂u = I − M(I − J) = 0` there, so starting from `u*` with no derivative the derivative
@@ -103,6 +103,11 @@ impl FixedSpec {
         let (u_star, found) = (self.solve)(&refs)?;
         let k = match found {
             Found::Fixed(k) => k,
+            // A value needs no second run of the iteration.
+            Found::Iterated { .. } if l == 1 && log.is_none() => {
+                out[..n].copy_from_slice(&u_star);
+                return Some(());
+            }
             Found::Iterated { map, count } => {
                 // The iteration itself over the layout, from the zero state.
                 let mut u = vec![0.0; n * l];
@@ -160,19 +165,24 @@ impl FixedSpec {
         // the run-in keeps still, `P_h(u) = u_h`) has a zero row and column, so its output
         // keeps the search's value and no derivative, and no step moves it.
         let free: Vec<usize> = (0..n).filter(|i| !self.held.contains(i)).collect();
+        // In units of the states' sizes, as the search inverts: a state below the rounding of the
+        // largest is noise.
         let nf = free.len();
+        let largest = free.iter().fold(0.0_f64, |a, &i| a.max(u_star[i].abs()));
+        let scale: Vec<f64> = (free.iter())
+            .map(|&i| u_star[i].abs().max(f64::EPSILON * largest))
+            .map(|s| if s > 0.0 { s } else { 1.0 })
+            .collect();
         let af: Vec<f64> = free
             .iter()
             .flat_map(|&r| free.iter().map(move |&c| (r, c)))
             .map(|(r, c)| a[r * n + c])
             .collect();
+        let inverse = crate::dosing::inverse_of(&af, &scale)?;
         let mut m = vec![0.0; n * n];
         for (ci, &c) in free.iter().enumerate() {
-            let mut e = vec![0.0; nf];
-            e[ci] = 1.0;
-            let x = crate::sens::linsolve::solve_linear_system_g::<f64>(&af, &e, nf)?;
             for (ri, &r) in free.iter().enumerate() {
-                m[r * n + c] = x[ri];
+                m[r * n + c] = inverse[ri * nf + ci];
             }
         }
         // 3. The steps over the call's layout, from `u*` with no derivative.

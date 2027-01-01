@@ -609,7 +609,7 @@ fn steady_state_predictions_match_nonmem() {
 /// **The SS-warning check below is a guard, not a discriminator, and the difference is
 /// measured.** #1210 did make the exact fixed point decline for every joint model — the
 /// accumulator's one-cycle map is the identity, so `I - M` had a zero row — and the capped
-/// 50-cycle train then ran with `SsStopTracker` watching a row that never settles. But on
+/// 50-cycle train then ran watching a row that never settles. But on
 /// *this* fixture the pre-fix engine emits **zero** `Steady-state (SS=1) equilibration`
 /// warnings (its five warnings are the FOCEI default, FD inner gradients, the thread count,
 /// EPS shrinkage and IWRES autocorrelation). So the assertion holds before the fix as well as
