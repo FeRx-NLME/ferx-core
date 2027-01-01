@@ -133,7 +133,17 @@ A subject whose likelihood jumps in a random effect takes its [average over four
 The posterior of a subject can have a long flat tail, which a chain takes some 100 transitions to leave. While it is there, ω² comes out too large. No correction sees this, and the random walk has it too.
 
 - **How to recognise it.** The ω² of two parameters rise together late in the averaging, and another seed ends at a lower −2LL.
-- **What to do.** Fit with another seed, or with a longer averaging phase (`n_convergence`), which helps in proportion.
+- **What to do.** Fit with two or three seeds (`saem_seed`) and keep the fit with the lowest −2LL, scored with [`saem_ofv = imp`](saem.qmd). A longer averaging phase (`n_convergence`) helps in proportion.
+
+What the lowest of several seeds gives, calculated from 240 default fits of `examples/two_cpt_oral_cov.ferx` (30 subjects); the excess is the −2LL above the best fit:
+
+| seeds | mean excess | fits above 0.1 | fits above 0.5 |
+|---|---|---|---|
+| 1 | 0.089 | 14.6 % | 4.2 % |
+| 2 | 0.019 | 2.1 % | 0.2 % |
+| 3 | 0.012 | 0.3 % | 0.0 % |
+
+Two seeds that agree are no proof: both can miss the same region. It matters most before a likelihood-ratio test, where an excess of 1 or 2 can change the answer.
 
 In `examples/two_cpt_oral_cov.ferx` three of 30 subjects were caught there, with the volume and the absorption rate falling together. Their tails hold 2 to 20 % of the probability. With all parameters held, 1 to 4 % of the chains of such a subject spend more than half of 250 iterations in it. Of 140 default fits 18 ended more than 0.1 above the best and 3 more than 1, the largest 2.1; the two that were traced had such chains. Longer trajectories and an added independence draw did not cure it.
 
