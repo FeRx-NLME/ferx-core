@@ -881,7 +881,9 @@ See [#530](https://github.com/FeRx-NLME/ferx-core/issues/530).
 (`ALAG{c}` or `lag=`) is not served analytically for a subject that has a steady-state dose
 into it, or, under IOV, two dose events of different occasions at one instant (an equal record
 time, or an infusion ending as the next dose is given). The onset of these kernels cannot be
-followed exactly there. The fit reports the subjects on finite differences in its usual
+followed exactly there. The exception does not apply when the shape (transit `n`, Weibull
+`beta`) is written as a number or a `FIX`ed θ and is `n = 0` or a whole number of 3 or more, or
+`beta = 1` or a whole number of 4 or more: those stay analytic. The fit reports the subjects on finite differences in its usual
 warning; the results are correct but slower.
 
 The **smooth-density forcings** (`igd`, `transit`, `weibull`, `first_order`) have a

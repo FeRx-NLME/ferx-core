@@ -17293,6 +17293,17 @@ fn an_unanchorable_lagged_onset_takes_finite_differences() {
         (wb, "1.5", alag, steady.clone(), vec![], false),
         (route, "1.5", lg, steady.clone(), vec![], false),
         ("transit(n=B, mtt=MT)", "0.5", alag, steady.clone(), vec![], false),
+        ("transit(n=B, mtt=MT)", "0.0", alag, steady.clone(), vec![], true),
+        ("transit(n=B, mtt=MT)", "3", alag, steady.clone(), vec![], true),
+        ("transit(n=B, mtt=MT)", "1.0", alag, steady.clone(), vec![], false),
+        ("transit(n=B, mtt=MT)", "2.0", alag, steady.clone(), vec![], false),
+        (wb, "1.0", alag, steady.clone(), vec![], true),
+        (wb, "4.0", alag, steady.clone(), vec![], true),
+        (wb, "2.0", alag, steady.clone(), vec![], false),
+        (wb, "3.0", alag, steady.clone(), vec![], false),
+        (wb, "TVFIX", alag, steady.clone(), vec![], true),
+        (wb, "TVFREE", alag, steady.clone(), vec![], false),
+        (wb, "1.0", iov, tie.clone(), vec![1, 2], true),
         (wb, "1.5", "", steady.clone(), vec![], true),
         ("first_order(ka=B)", "1.5", alag, steady, vec![], true),
         (wb, "1.5", alag, vec![bolus(0.0), bolus(24.0)], vec![], true),
@@ -17304,6 +17315,7 @@ fn an_unanchorable_lagged_onset_takes_finite_differences() {
         let kappa = if occasions.is_empty() { "" } else { "  kappa KAPPA_LAG ~ 0.04\n" };
         let src = format!(
             "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             theta TVFIX(1.0, FIX)\n  theta TVFREE(1.0, 0.5, 5.0)\n  \
              omega ETA_CL ~ 0.09\n  omega ETA_LAG ~ 0.09\n{kappa}  sigma PROP ~ 0.1 (sd)\n\
              [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  MT = 1.0\n  \
              B = {shape}\n{lag}[structural_model]\n  ode(states=[central])\n\
@@ -17347,9 +17359,12 @@ fn a_steady_state_input_rate_lag_on_a_tie() {
     let (mut worst_g, mut worst_h) = (0.0f64, 0.0f64);
     for (call, lags, rate, second) in [
         ("first_order(ka=KA)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
+        ("transit(n=NN, mtt=MT)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
+        ("transit(n=N3, mtt=MT)", "  ALAG1 = 15.0 * exp(ETA_LAG)\n", 0.0, 12.0),
+        ("weibull(td=MT, beta=B4)", "  ALAG1 = 15.0 * exp(ETA_LAG)\n", 0.0, 12.0),
         ("igd(mat=MT, cv2=CV)", "  ALAG1 = 15.0 * exp(ETA_LAG)\n", 100.0 / 6.0, 12.0),
         (
-            "FR1*first_order(ka=KA, lag=LA) + FR2*first_order(ka=KA, lag=LB)",
+            "FR1*transit(n=NN, mtt=MT, lag=LA) + FR2*first_order(ka=KA, lag=LB)",
             "  FR1 = 0.6\n  FR2 = 0.4\n  LA = 0.2 * exp(ETA_LAG)\n  LB = 0.3 * exp(ETA_LAG)\n",
             0.0,
             0.1,
@@ -17359,7 +17374,7 @@ fn a_steady_state_input_rate_lag_on_a_tie() {
             "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
              omega ETA_CL ~ 0.09\n  omega ETA_LAG ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\
              [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  KA = 1.2\n  \
-             NN = 0.0\n  CV = 0.5\n  MT = 1.0 / KA\n{lags}[structural_model]\n  ode(states=[central])\n\
+             NN = 0.0\n  N3 = 3.0\n  B4 = 4.0\n  CV = 0.5\n  MT = 1.0 / KA\n{lags}[structural_model]\n  ode(states=[central])\n\
              [odes]\n  d/dt(central) = {call} - CL/V*central\n[scaling]\n  y = central / V\n\
              [error_model]\n  DV ~ proportional(PROP)\n"
         );
