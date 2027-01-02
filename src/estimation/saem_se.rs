@@ -36,6 +36,7 @@ use crate::estimation::saem_levels as levels;
 use crate::parser::model_parser::{eval_mixing_log_probs, mixing_logp_derivs, MixtureClassGuard};
 use crate::sens::ode_provider::adjoint::hessian::subject_joint_derivatives;
 use crate::sens::ode_provider::adjoint::PackedPoint;
+use crate::stats::convergence::{effective_sample_size, sample_var};
 use crate::stats::eta_density::{
     add_half_grad, add_half_grad_hess, edge_kind, layout_groups, EtaDensity,
 };
@@ -50,6 +51,11 @@ use rand::{RngExt, SeedableRng};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+
+/// Draws per chain of the first look at least. Split in two, each chain then holds 50 draws,
+/// below which Vehtari, Gelman, Simpson, Carpenter and Bürkner (2021) do not trust an estimate of
+/// the autocorrelation, and with it the Monte Carlo error.
+const MIN_DRAWS: usize = 100;
 
 /// Purpose tag of this pass's random number streams.
 const STREAM_TAG: u64 = 555_000_000;
@@ -264,8 +270,9 @@ impl Field {
     }
 }
 
-/// Batches of a chain's draws: at least this many and at most twice, 16 to 32 over both chains
-/// once there are that many draws; more than 30 add little (Schmeiser 1982).
+/// Batches of a chain's draws: at least this many and at most twice. The mean of the batch means
+/// is that of the draws, so the Monte Carlo error is estimated from their series
+/// ([`monte_carlo_variance`]); this many leaves each half chain the four values that takes.
 const BATCHES: usize = 8;
 
 /// The sums over one half of a subject's draws, and what the regression of each of them on the
@@ -282,9 +289,7 @@ struct Sums {
     fh: DMatrix<f64>,
     /// `h` and `f` of the draws not yet in `hh` and `fh`, which take a block at once.
     pending: (Vec<f64>, Vec<f64>),
-    /// The draws, `f` and `h` of each batch of `size` draws; the last one may be short. Their
-    /// spread about the mean of both chains is the Monte Carlo error (batch means over several
-    /// chains: Argon & Andradóttir 2006).
+    /// The draws, `f` and `h` of each batch of `size` draws; the last one may be short.
     batches: Vec<(f64, DVector<f64>, DVector<f64>)>,
     size: usize,
 }
@@ -578,33 +583,54 @@ fn estimates(data: &[bool], h: &[Moments; 2]) -> ([DVector<f64>; 2], DMatrix<f64
     ([h[0].s.clone(), h[1].s.clone()], info)
 }
 
-/// What a batch of draws moves a subject's information and score by: its difference from the
-/// mean of all batches over both chains, times `√(w/(K − 1))` for its share `w` of the draws
-/// among `K` batches, so that the squares sum to the variance of the mean. The information is
+/// What each batch of draws says a subject's information and score are: the information is
 /// `J + g g'` to first order in the batch's score, at the score `g` of all draws.
-fn deviations(
+fn per_batch(
     data: &[bool], g: &DVector<f64>, batches: &[(f64, Moments)],
 ) -> Vec<(DMatrix<f64>, DVector<f64>)> {
-    let draws: f64 = batches.iter().map(|b| b.0).sum();
-    let moved: Vec<_> = (batches.iter())
+    (batches.iter())
         .map(|(_, m)| {
             let product = &m.s * g.transpose();
-            (orient(data, &m.j + &product + product.transpose()), &m.s)
-        })
-        .collect();
-    let p = g.len();
-    let (mut j, mut s) = (DMatrix::zeros(p, p), DVector::zeros(p));
-    for ((n, _), (bj, bs)) in batches.iter().zip(&moved) {
-        j += bj * (n / draws);
-        s += *bs * (n / draws);
-    }
-    let among = batches.len() as f64 - 1.0;
-    (batches.iter().zip(&moved))
-        .map(|((n, _), (bj, bs))| {
-            let scale = (n / draws / among).sqrt();
-            ((bj - &j) * scale, (*bs - &s) * scale)
+            (orient(data, &m.j + &product + product.transpose()), m.s.clone())
         })
         .collect()
+}
+
+/// The Monte Carlo variance of the mean of `x`, the batches of one chain and then as many of the
+/// other: their variance over their effective number, from the autocorrelations of the chains
+/// split in halves (Geyer's 1992 initial monotone sequence over several chains, Vehtari et al.
+/// 2021; `posterior::mcse_mean`). Halves that disagree count as correlation, so a chain that
+/// moves slowly shows where the spread of a few batches does not.
+fn monte_carlo_variance(x: &[f64]) -> f64 {
+    let (a, b) = x.split_at(x.len() / 2);
+    let half = a.len() / 2;
+    let halves = [a, b].map(|c| [c[..half].to_vec(), c[c.len() - half..].to_vec()]).concat();
+    sample_var(x) / effective_sample_size(&halves)
+}
+
+/// Draws per chain of each subject for the next look. `errors`: per quantity, the Monte Carlo
+/// variance each subject gives it and its bias, both in units of the `target`. For a quantity
+/// beyond the target, the fewest draws that reach it go to each subject as `√(variance per
+/// draw)` (Neyman 1934), where the variance per draw is `draws · variance`. A subject takes the
+/// most any quantity asks of it, at most twice what it has before the next look, and `cap`.
+fn allocate(draws: &[usize], errors: &[(Vec<f64>, f64)], target: f64, cap: usize) -> Vec<usize> {
+    let mut next = draws.to_vec();
+    for (parts, bias) in errors {
+        let var: f64 = parts.iter().sum();
+        let over = (var.sqrt() + bias) / target;
+        if over <= 1.0 {
+            continue;
+        }
+        let spread: Vec<f64> =
+            parts.iter().zip(draws).map(|(v, &n)| (v * n as f64).sqrt()).collect();
+        let total: f64 = spread.iter().sum();
+        // The variance and the bias fall as one over the draws, at least.
+        let scale = total * over * over / var;
+        for ((next, &n), s) in next.iter_mut().zip(draws).zip(spread) {
+            *next = (*next).max(((s * scale).ceil() as usize).min(2 * n).min(cap));
+        }
+    }
+    next
 }
 
 /// `E S~` and `E q − E S~ S'` of a subject in the free coordinates of the fit, over its classes.
@@ -1387,10 +1413,10 @@ fn sampling_scale(template: &ModelParameters, free: &[usize]) -> Vec<f64> {
     free.iter().map(|&a| scale.get(a).copied().unwrap_or(1.0)).collect()
 }
 
-/// Draws per chain of the first look: as many as its burn-in, so that the start weighs no
-/// more than the draws do. The error is unbiased at any number; it decides what follows.
+/// Draws per chain of the first look: at least as many as its burn-in, so that the start weighs
+/// no more than the draws do, and [`MIN_DRAWS`].
 fn first_draws(sampling: &FitOptions) -> usize {
-    sampling.saem_conddist_burnin.max(1)
+    sampling.saem_conddist_burnin.max(MIN_DRAWS)
 }
 
 /// `U` of a subject at its effects `z`.
@@ -1421,23 +1447,33 @@ fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
 /// makes it 5% wider, and lowers the coverage of a 95% interval by `0.022/N`.
 const NUMERIC_SHARE: f64 = 0.1;
 
-/// The relative Monte Carlo error and the bias of each standard error from the matrix `m`.
-/// `var(c)` is the variance of `c' m c`, and `c` column `a` of `C = m⁻¹` gives `δC_aa`. `bias`
-/// is the sum over subjects of what is known to be off. Both are in units of `scales`, the
-/// sampling error of each standard error. `None`: `m` is not positive definite.
+/// The Monte Carlo variance, by subject, and the bias of each relative standard error from the
+/// matrix `m`. `var(c)` is what each subject's draws give the variance of `c' m c`, `bias(c)`
+/// what is known to be off in it, and `c` column `a` of `C = m⁻¹` gives `δC_aa`. Both are in
+/// units of `scales`, the sampling error of each standard error. `None`: `m` is not positive
+/// definite.
 fn errors(
-    m: &DMatrix<f64>, var: impl Fn(&DVector<f64>) -> f64, bias: &DMatrix<f64>, scales: &[f64],
-) -> Option<Vec<(f64, f64)>> {
+    m: &DMatrix<f64>, var: impl Fn(&DVector<f64>) -> Vec<f64>, bias: impl Fn(&DVector<f64>) -> f64,
+    scales: &[f64],
+) -> Option<Vec<(Vec<f64>, f64)>> {
     let cov = m.clone().cholesky()?.inverse();
-    let errors: Vec<(f64, f64)> = (0..cov.ncols())
+    let errors: Vec<(Vec<f64>, f64)> = (0..cov.ncols())
         .map(|a| {
             let c = cov.column(a).into_owned();
             // `δ√C_aa / √C_aa = δC_aa / 2 C_aa`.
             let scale = 2.0 * cov[(a, a)] * scales[a];
-            (var(&c).sqrt() / scale, c.dot(&(bias * &c)).abs() / scale)
+            let mut parts = var(&c);
+            parts.iter_mut().for_each(|v| *v /= scale * scale);
+            (parts, bias(&c).abs() / scale)
         })
         .collect();
-    errors.iter().all(|e| e.0.is_finite() && e.1.is_finite()).then_some(errors)
+    let finite = |e: &(Vec<f64>, f64)| e.0.iter().all(|v| v.is_finite()) && e.1.is_finite();
+    errors.iter().all(finite).then_some(errors)
+}
+
+/// The Monte Carlo error of a quantity of [`errors`]: its standard deviation and its bias.
+fn total((parts, bias): &(Vec<f64>, f64)) -> f64 {
+    parts.iter().sum::<f64>().sqrt() + bias
 }
 
 /// The covariance step of a SAEM estimate. `Err`: why this model is not served, with
@@ -1513,7 +1549,7 @@ pub(crate) fn covariance_step(
     let target = (NUMERIC_SHARE / (2.0 * n_subjects as f64)).sqrt();
     let method = requested;
     let own = sampling_scale(template, &free);
-    let mut draws = first_draws(&sampling);
+    let mut draws = vec![first_draws(&sampling); n_subjects];
     let (info, score, s, error_r, error_s) = loop {
         let done = crate::par::map(n_subjects, |i| {
             if crate::cancel::is_cancelled(&options.cancel) {
@@ -1526,7 +1562,7 @@ pub(crate) fn covariance_step(
                 let mut state = state.lock().ok()?;
                 let c = state.class;
                 let _class = guard(c);
-                problems[c].draw(i, &mut state, draws)?;
+                problems[c].draw(i, &mut state, draws[i])?;
                 for (&a, coord) in places[c].iter().zip(&state.local.coords) {
                     data[a] |= matches!(coord, Coord::Data { .. });
                 }
@@ -1571,8 +1607,8 @@ pub(crate) fn covariance_step(
                 .map(|(h, k)| part(h, k))
                 .collect();
             let mean = (&g[0] + &g[1]) * 0.5;
-            let spread = deviations(&data, &mean, &batches);
-            Some((mean, info, spread))
+            let moved = per_batch(&data, &mean, &batches);
+            Some((mean, info, moved))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
             return Ok(CovStepOutcome::skipped());
@@ -1581,15 +1617,11 @@ pub(crate) fn covariance_step(
             return Err("no finite derivatives of the joint likelihood at some draw".into());
         };
         let zero = || DMatrix::<f64>::zeros(p, p);
-        let (mut info, mut s, mut noise_s) = (zero(), zero(), zero());
+        let (mut info, mut s) = (zero(), zero());
         let mut score = DVector::zeros(p);
         let mut spread = Vec::with_capacity(n_subjects);
         for (g, i, moved) in done {
             s.ger(1.0, &g, &g, 1.0);
-            // `E g g'` of a noisy `g` is too large by its variance.
-            for (_, d) in &moved {
-                noise_s.ger(1.0, d, d, 1.0);
-            }
             score += &g;
             info += i;
             spread.push((g, moved));
@@ -1607,59 +1639,65 @@ pub(crate) fn covariance_step(
                 },
             );
         }
-        // The variance of `c' I c` and of `c' S c`, subjects being independent.
+        // What each subject's draws give the variance of `c' I c` and of `c' S c`, subjects
+        // being independent.
+        let of = |x: &mut dyn Iterator<Item = f64>| monte_carlo_variance(&x.collect::<Vec<_>>());
         let var_r = |c: &DVector<f64>| {
-            let moved = spread.iter().flat_map(|s| &s.1);
-            moved.map(|(x, _)| c.dot(&(x * c)).powi(2)).sum::<f64>()
-        };
-        let var_s = |c: &DVector<f64>| {
-            let one = |(g, moved): &(DVector<f64>, Vec<(DMatrix<f64>, DVector<f64>)>)| {
-                let g = c.dot(g);
-                moved.iter().map(|(_, d)| (2.0 * g * c.dot(d)).powi(2)).sum::<f64>()
+            let one = |s: &(DVector<f64>, Vec<(DMatrix<f64>, DVector<f64>)>)| {
+                of(&mut s.1.iter().map(|(x, _)| c.dot(&(x * c))))
             };
-            spread.iter().map(one).sum::<f64>()
+            spread.iter().map(one).collect::<Vec<_>>()
         };
+        let score_var = |s: &(DVector<f64>, Vec<(DMatrix<f64>, DVector<f64>)>),
+                         c: &DVector<f64>| {
+            of(&mut s.1.iter().map(|(_, d)| c.dot(d)))
+        };
+        // To first order in a subject's score `g`, `c' g g' c` moves by `2 c'g c'δg`.
+        let var_s = |c: &DVector<f64>| {
+            let one = |s: &(DVector<f64>, _)| (2.0 * c.dot(&s.0)).powi(2) * score_var(s, c);
+            spread.iter().map(one).collect::<Vec<_>>()
+        };
+        // `E g g'` of a noisy `g` is too large by its variance.
+        let noise_s = |c: &DVector<f64>| spread.iter().map(|s| score_var(s, c)).sum::<f64>();
         // The errors of the matrices the method reads; `S` also where `I` gives none.
         let error_r = (method != CovarianceMethod::CrossProduct)
-            .then(|| errors(&info, var_r, &zero(), &own))
+            .then(|| errors(&info, var_r, |_| 0.0, &own))
             .flatten();
         let lost_r = method != CovarianceMethod::CrossProduct && error_r.is_none();
         let error_s = (method != CovarianceMethod::Hessian || lost_r)
-            .then(|| errors(&s, var_s, &noise_s, &own))
+            .then(|| errors(&s, var_s, noise_s, &own))
             .flatten();
-        let worst = |e: &Option<Vec<(f64, f64)>>| {
-            e.iter().flatten().fold((0.0f64, 0.0f64), |(m, b), e| (m.max(e.0), b.max(e.1)))
-        };
-        let (mc, bias) = {
-            let (r, s) = (worst(&error_r), worst(&error_s));
-            (r.0.max(s.0), r.1.max(s.1))
-        };
         // An `I` that no number of draws will make positive definite: negative along a
         // direction beyond its noise at the 95 % level of the intervals.
         let indefinite = lost_r && {
             let eig = info.clone().symmetric_eigen();
             let k = eig.eigenvalues.imin();
             let v = eig.eigenvectors.column(k);
-            eig.eigenvalues[k] < -1.96 * var_r(&v.into_owned()).sqrt()
+            eig.eigenvalues[k] < -1.96 * var_r(&v.into_owned()).iter().sum::<f64>().sqrt()
         };
         let missing =
             (lost_r && !indefinite) || (method != CovarianceMethod::Hessian && error_s.is_none());
+        let quantities: Vec<_> =
+            [&error_r, &error_s].into_iter().flatten().flatten().cloned().collect();
+        let most = draws.iter().copied().max().unwrap_or(0);
         if options.verbose {
+            let error = quantities.iter().map(total).fold(0.0, f64::max);
             eprintln!(
-                "  [covariance] {draws} draws per chain: error ({mc:.4}, {bias:.4}), \
-                 target {target:.4}"
+                "  [covariance] {} draws per chain in all, {most} at most: error {error:.4}, \
+                 target {target:.4}",
+                draws.iter().sum::<usize>()
             );
         }
-        if (!missing && mc + bias <= target) || draws >= MAX_DRAWS / 2 {
+        let cap = MAX_DRAWS / 2;
+        let next = match missing {
+            true => draws.iter().map(|&n| (2 * n).min(cap)).collect(),
+            false => allocate(&draws, &quantities, target, cap),
+        };
+        // No change: every quantity is at its target, or those who could help are at the cap.
+        if next == draws {
             break (info, score, s, error_r, error_s);
         }
-        // The error falls as one over the draws, at least: as many as that asks for, and at
-        // most twice as many before the next look.
-        let wanted = match missing {
-            true => f64::INFINITY,
-            false => (draws as f64 * ((mc + bias) / target).powi(2)).ceil(),
-        };
-        draws = (wanted.min(2.0 * draws as f64) as usize).max(draws + 1).min(MAX_DRAWS / 2);
+        draws = next;
     };
 
     let differenced = problems.iter().any(|p| p.differenced.load(Ordering::Relaxed));
@@ -1713,12 +1751,13 @@ pub(crate) fn covariance_step(
         method = CovarianceMethod::CrossProduct;
     }
     // The errors of what is reported.
+    let of = |e: Vec<(Vec<f64>, f64)>| e.iter().map(total).collect::<Vec<f64>>();
     let error: Option<Vec<f64>> = match method {
-        CovarianceMethod::Hessian => error_r.map(|r| r.iter().map(|e| e.0 + e.1).collect()),
-        CovarianceMethod::CrossProduct => error_s.map(|s| s.iter().map(|e| e.0 + e.1).collect()),
+        CovarianceMethod::Hessian => error_r.map(of),
+        CovarianceMethod::CrossProduct => error_s.map(of),
         CovarianceMethod::Sandwich => error_r
             .zip(error_s)
-            .map(|(r, s)| r.iter().zip(&s).map(|(r, s)| (r.0 + r.1).max(s.0 + s.1)).collect()),
+            .map(|(r, s)| of(r).into_iter().zip(of(s)).map(|(r, s)| r.max(s)).collect()),
     };
     let none = |mut warnings: Vec<String>, message: String| {
         warnings.push(message);
@@ -1729,7 +1768,8 @@ pub(crate) fn covariance_step(
             ..CovStepOutcome::skipped()
         })
     };
-    let spent = format!("{} draws per subject", 2 * draws);
+    let most = draws.iter().copied().max().unwrap_or(0);
+    let spent = format!("up to {} draws per subject", 2 * most);
     // Nothing is reported where the numerical error exceeds the sampling error itself.
     let sampling_error = 1.0 / (2.0 * n_subjects as f64).sqrt();
     // The coordinate furthest above its own, and how far.
@@ -1969,10 +2009,9 @@ mod tests {
         }
     }
 
-    /// Neighbouring batches become one as the draws grow, and the spread of the batches is the
-    /// batch-means variance of the mean: `Σ n_b (x_b − x̄)² / (N (K − 1))`.
+    /// Neighbouring batches become one as the draws grow, the last one short.
     #[test]
-    fn batches_give_the_batch_means_variance_of_the_mean() {
+    fn batches_merge_as_the_draws_grow() {
         let one = DMatrix::zeros(1, 1);
         let field = Field::new(DVector::zeros(1), &one, &one, &[one.clone()]);
         let x: Vec<f64> = (0..1000).map(|i| (0.7 * i as f64).psin()).collect();
@@ -1982,24 +2021,66 @@ mod tests {
             let draw = Draw { v: one.clone(), score, gz };
             sums.add(&draw, &field, &[false], &one, &DVector::zeros(0));
         }
-        // 1000 draws in batches of 64, the last one short.
+        // 1000 draws in batches of 64.
         let parts = sums.controlled(&sums, &[]);
         let sizes: Vec<f64> = parts[1..].iter().map(|p| p.0).collect();
         let want: Vec<f64> = x.chunks(64).map(|c| c.len() as f64).collect();
         assert_eq!(sizes, want);
-        let batches: Vec<_> = (parts[1..].iter())
-            .map(|(n, f)| {
-                let s = DVector::from_element(1, f[0] / n);
-                (*n, Moments { s, j: DMatrix::zeros(1, 1) })
-            })
-            .collect();
-        let got = deviations(&[false], &DVector::zeros(1), &batches);
-        let got: f64 = got.iter().map(|d| d.1[0] * d.1[0]).sum();
-        let mean = x.iter().sum::<f64>() / 1000.0;
-        let spread = (x.chunks(64))
-            .map(|c| c.len() as f64 * (c.iter().sum::<f64>() / c.len() as f64 - mean).powi(2));
-        let want = spread.sum::<f64>() / (1000.0 * 15.0);
-        assert!((got / want - 1.0).abs() < 1e-10, "{got} against {want}");
+        for ((_, f), c) in parts[1..].iter().zip(x.chunks(64)) {
+            assert!((f[0] - c.iter().sum::<f64>()).abs() < 1e-9);
+        }
+    }
+
+    /// Chains that move slowly, autocorrelation time 19 draws, in 26 batches of 8 draws, as the
+    /// first look has them: over many runs the estimated variance of the mean is the real one,
+    /// where the spread of the batches (as for independent ones) gives under half of it.
+    #[test]
+    fn the_monte_carlo_variance_holds_for_slow_chains() {
+        let rho: f64 = 0.9;
+        let mut rng = StdRng::seed_from_u64(1);
+        let (mut real, mut got, mut spread) = (0.0, 0.0, 0.0);
+        for _ in 0..4000 {
+            let mut batches = Vec::new();
+            for _ in 0..2 {
+                let mut x = rng.sample::<f64, _>(StandardNormal);
+                for _ in 0..13 {
+                    let mut sum = 0.0;
+                    for _ in 0..8 {
+                        x = rho * x
+                            + (1.0 - rho * rho).sqrt() * rng.sample::<f64, _>(StandardNormal);
+                        sum += x;
+                    }
+                    batches.push(sum / 8.0);
+                }
+            }
+            real += (batches.iter().sum::<f64>() / 26.0).powi(2);
+            got += monte_carlo_variance(&batches);
+            spread += sample_var(&batches) / 26.0;
+        }
+        assert!((got / real - 1.0).abs() < 0.25, "{got} against {real}");
+        assert!(spread / real < 0.6, "{spread} against {real}");
+    }
+
+    /// The draws go where the error is: a subject with all of a quantity's variance takes them,
+    /// at most twice what it has; equal subjects share; a quantity at its target asks nothing.
+    #[test]
+    fn draws_are_allocated_to_the_subjects_that_carry_the_error() {
+        let one = |parts: [f64; 4]| vec![(parts.to_vec(), 0.0)];
+        let draws = [100; 4];
+        // Within a draw, for rounding.
+        let is = |parts, target, want: [usize; 4]| {
+            let got = allocate(&draws, &one(parts), target, 2000);
+            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1), "{got:?} for {want:?}");
+        };
+        is([0.25; 4], 1.0, draws);
+        is([9.0, 0.0, 0.0, 0.0], 1.0, [200, 100, 100, 100]);
+        // Half as much variance again as the target's, evenly: half as many draws again.
+        is([0.375; 4], 1.0, [150; 4]);
+        // Spreads 10, 5, 5, 0: `n_i = s_i · 20 / 1` reaches the target, and a subject keeps
+        // what it has.
+        is([1.0, 0.25, 0.25, 0.0], 1.0, [200, 100, 100, 100]);
+        is([1.0, 0.25, 0.25, 0.0], 0.9, [200, 124, 124, 100]);
+        assert_eq!(allocate(&draws, &one([9.0, 0.0, 0.0, 0.0]), 1.0, 150)[0], 150);
     }
 
     /// A flip-flop subject: the search from the prior's centre finds one mode, and the fit's

@@ -2011,9 +2011,10 @@ Not seen: a mode no search finds, and the reported numerical error does not show
 `rw` fits of five flip-flop models, built to have two modes, 23 of the 397 modes holding more
 than 1 % of a subject's posterior were not found, in 11 of the fits; 7 of them held more than
 10 %. After a `ferx` fit of the same data the search alone missed 25 of 408 and with the fit's
-modes added 9 (the standard errors were as accurate either way). Against exact integration, 21 of the 24 `rw` fits whose exact information is
-positive definite had every standard error within 10 % in 17; the other seven were 11 to 27 %
-off, more than the reported error. In the remaining fit ferx said that the information is not
+modes added 9 (the standard errors were as accurate either way). Against exact integration, of
+the 24 `rw` fits whose exact information is positive definite, 19 to 23 had every standard
+error within 10 %, by the seed (20.5 on average over 4 seeds). One is off by 27 % at every
+seed, from a mode that is not found. In the 25th fit ferx said that the information is not
 positive definite.
 
 #### How accurate, and when it stops
@@ -2023,15 +2024,17 @@ $1/\sqrt{2N}$, and that of a variance, which grows with the variance, of about $
 The computation adds its own error until its square is at most a tenth of the sampling error's
 square: the total is then 5 % wider.
 
-- **Draws.** The Monte Carlo error is measured by batch means over both chains: each
-  subject's draws are cut into 16 to 32 consecutive batches, and the spread of the batches'
-  contributions about their common mean, summed over subjects, is the variance of the error
-  ([Argon & Andradóttir 2006](https://doi.org/10.1016/j.orl.2005.09.005)). A few subjects
-  usually carry most of that error, which is why two totals, or two numbers per subject, are
-  not enough. Each chain starts with as many draws as its burn-in
-  (`saem_conddist_burnin`). It then takes as many as the measured error asks for, the error
-  falling as one over their number, at most twice as many before the next look, and at most
-  4000 draws per subject.
+- **Draws.** The Monte Carlo error is estimated subject by subject from the autocorrelations
+  of its two chains, each split in half: the variance of what consecutive batches of draws
+  contribute, divided by their effective number, with
+  [Geyer's (1992)](https://doi.org/10.1214/ss/1177011137) initial monotone sequence over the
+  four halves ([Vehtari et al. 2021](https://doi.org/10.1214/20-BA1221), `mcse_mean` of the
+  `posterior` package). Halves that disagree count as correlation, so a chain that moves slowly
+  shows. Each chain starts with 100 draws, or `saem_conddist_burnin` if that is more: 50 per
+  half, below which Vehtari et al. do not trust such an estimate. Further draws go where the
+  error is: a subject gets them as the standard deviation of its share
+  ([Neyman 1934](https://doi.org/10.2307/2342192)), at most twice what it has before the next
+  look and at most 4000 in all.
 - **Control variates.** For any polynomial $m$ of the effects,
   $\Delta m - \nabla m \cdot \nabla U$ has mean zero over the subject's posterior
   ($U = -\log p(y, z)$). Each quantity is regressed on these, with the coefficients taken from
@@ -2047,10 +2050,13 @@ square: the total is then 5 % wider.
   drawing stops there.
 - **Report.** A warning lists the numerical error of every standard error. Read it as "at
   least": it is estimated from the draws, so what they all miss alike, such as a mode none has
-  visited, is not in it. It is also too small where a subject's chain moves slowly compared with
-  the length of a batch, as along the long tail of a flip-flop posterior: over 8 seeds on seven
-  models the worst standard error of each spread by up to 2.6 times the reported error. A
-  typical value whose closed form does not verify is named in a warning too.
+  visited, is not in it. How far it holds depends on the posterior. Over 20 seeds on warfarin,
+  inter-occasion, mixture, 11-state and flip-flop models the real spread was 0.8 to 1.2 times the
+  reported error, and on exponential event times and a two-compartment model with covariates,
+  where rare draws carry much of the error, 1.4 to 1.7 times. Against exact integration on the
+  flip-flop fits above, without the missed mode, it was 1.8 times in the root mean square and
+  78 % of the standard errors lay within twice it. A typical value whose closed form does not
+  verify is named in a warning too.
 
 At 4000 draws the standard errors are still reported, with a note, if the numerical error of
 each is below its sampling error; above it none are, which happens on models whose likelihood
