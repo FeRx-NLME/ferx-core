@@ -877,14 +877,9 @@ with a **steady-state** dose (the dual SS equilibration does not spread the forc
 cycle).
 See [#530](https://github.com/FeRx-NLME/ferx-core/issues/530).
 
-**One exception takes finite differences.** A `weibull()` or `transit()` input with a lag
-(`ALAG{c}` or `lag=`) is not served analytically for a subject that has a steady-state dose
-into it, or, under IOV, two dose events of different occasions at one instant (an equal record
-time, or an infusion ending as the next dose is given). The onset of these kernels cannot be
-followed exactly there. The exception does not apply when the shape (transit `n`, Weibull
-`beta`) is written as a number or a `FIX`ed θ and is `n = 0` or a whole number of 3 or more, or
-`beta = 1` or a whole number of 4 or more: those stay analytic. The fit reports the subjects on finite differences in its usual
-warning; the results are correct but slower.
+**Exception: finite differences**, for a lagged `weibull()` or `transit()` with a
+steady-state dose, or under IOV two dose events of different occasions at one instant,
+unless the shape is a number or a `FIX`ed θ at `n` = 0 or 3, 4, …, or `beta` = 1 or 4, 5, ….
 
 The **smooth-density forcings** (`igd`, `transit`, `weibull`, `first_order`) have a
 *wider* analytic scope combined with an EVID 3/4 reset or time-varying covariates:
