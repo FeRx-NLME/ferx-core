@@ -7,9 +7,11 @@
 //!   concrete `Fixed` doses (#324).
 //! - Exact periodic steady state (`periodic_ss_fixed_point_g`): `u_ss = (I − M)⁻¹·b`
 //!   for a linear one-cycle map (ODE #835, analytical #908).
-//! - SS equilibration (`SS_EQUILIBRATION_*`, `ss_cycle_converged`, `SsStopTracker`):
+//! - SS equilibration (`SS_EQUILIBRATION_CYCLES`, [`periodic_state`]):
 //!   the pulse-train fallback, shared by every SS loop so troughs can't drift apart.
 
+use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
+use crate::sens::num::NonRecRead;
 use crate::types::{DoseEvent, Subject};
 use std::borrow::Cow;
 
@@ -292,17 +294,9 @@ impl<S> GoverningRecords<S> {
     }
 }
 
-/// Dosing cycles simulated when pre-equilibrating an SS=1 dose. For t₁/₂/II < 2 the
-/// truncation tail at N=50 is well below 1e-6. Shared with the sensitivity SS loop so
-/// their troughs can't drift (#473).
+/// The doses given instead where an `[odes]` model has no steady state to find, the most steps of
+/// the search for it, and the past pulses that an absorption kernel sums.
 pub const SS_EQUILIBRATION_CYCLES: usize = 50;
-
-/// Relative-`L∞` tolerance for the SS equilibration **early stop** (#519). The cycle is a
-/// geometric contraction (`≈ exp(−λ·II)`), so once a step is below this the truncation is at
-/// f64 precision. Conservative: the dropped tail is far below the provider-vs-production parity
-/// tolerance, so values are unchanged for any realistic PK. `λ·II ≈ 2` stops in ~14 cycles; `λ·II ≈ 0.1` runs the full
-/// [`SS_EQUILIBRATION_CYCLES`].
-pub const SS_EQUILIBRATION_TOL: f64 = 1e-12;
 
 /// Exact periodic steady state of a **linear** one-cycle map, `u_ss = (I − M)⁻¹·b`, generic over
 /// the numeric type `T` — the engine-neutral replacement for iterating a truncated pulse train.
@@ -318,8 +312,7 @@ pub const SS_EQUILIBRATION_TOL: f64 = 1e-12;
 /// self-check is a can't-happen assertion there).
 ///
 /// Returns `None` on a nonlinear map, a singular `I − M` (a zero eigenvalue: no periodic SS,
-/// so the capped fallback plus [`note_ss_nonconvergence_if_capped`] applies), or a non-finite
-/// intermediate.
+/// so the caller's search applies), or a non-finite intermediate.
 pub fn periodic_ss_fixed_point_g<T, FUnf, FFor>(
     n: usize, ii: f64, reltol: f64, abstol: f64, advance_unforced: FUnf, advance_forced: FFor,
 ) -> Option<Vec<T>>
@@ -381,88 +374,402 @@ where
     }
 }
 
-/// Whether the SS-equilibration trough has converged between two successive cycles. Shared
-/// by every f64 and dual path (the dual feeds its value parts, #519) so all stop on the same
-/// cycle and the truncated gradient is the derivative of the truncated value (see
-/// [`crate::sens::propagate::ss_dual_cycle_should_stop`]).
+/// One `II` of a dosing interval: the state at its end from the one at its start.
+pub type Cycle<'a, T> = &'a dyn Fn(&[T]) -> Option<Vec<T>>;
+
+/// How accurately the [`Cycle`]s of [`periodic_state`] are solved, as `(reltol, abstol)`: the forced
+/// one and the rough one, at the model's own options.
+#[derive(Clone, Copy)]
+pub struct CycleTolerance {
+    pub tight: (f64, f64),
+    pub rough: (f64, f64),
+}
+
+/// The steady state of a dosing interval, the one search of every `[odes]` model and its filter; the
+/// zero state where a cycle does not solve. Arguments: [`periodic_state_g`].
 ///
-/// Mixed test on the per-cycle **increment** (#532): `|cur − prev| ≤ tol·|cur| + tol·max_mag`.
-/// Testing the increment keeps a small compartment still in transit from passing for being
-/// small; the `tol·max_mag` floor lets a settled near-zero compartment pass (without it the loop
-/// could never stop). The stop fires only once every increment is below f64-relative precision,
-/// so predictions are unchanged to f64 precision; gradients matched a full budget to `< 1e-6`
-/// (measured pre-#2093; since #914 this early stop runs only on the nonlinear fallback).
-///
-/// A non-finite compartment never converges, so a blow-up runs the full budget and surfaces
-/// (`f64::max` would otherwise drop a `NaN`).
-pub fn ss_cycle_converged(cur: &[f64], prev: &[f64], tol: f64) -> bool {
-    // Test-only: force the full cycle budget to compare against the early stop (#532).
-    #[cfg(any(test, feature = "test-support"))]
-    if FORCE_FULL_SS_EQUILIBRATION.with(|c| c.get()) {
-        return false;
-    }
-    if cur.iter().any(|x| !x.is_finite()) {
-        return false;
-    }
-    let max_mag = cur.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
-    let atol = tol * max_mag;
-    cur.iter().zip(prev).all(|(&a, &b)| (a - b).abs() <= tol * a.abs() + atol)
-}
-
-/// The test-only full-budget switch, for the recording type's convergence test.
-#[cfg(any(test, feature = "test-support"))]
-pub fn force_full_ss_equilibration() -> bool {
-    FORCE_FULL_SS_EQUILIBRATION.with(|c| c.get())
-}
-
-/// Rolling prev-state tracker for the f64 SS-equilibration early stop, shared by the f64
-/// loops so they cannot drift apart (#532). The dual paths use
-/// [`crate::sens::propagate::ss_dual_cycle_should_stop`] with the same criterion.
-#[derive(Default)]
-pub struct SsStopTracker {
-    prev: Vec<f64>,
-    /// **Absolute** L∞ increments of the two most recent non-converged cycles, oldest first
-    /// (#867 cap check). Absolute on purpose: a linearly diverging trough takes ~constant steps,
-    /// so its ratio reads `ρ ≈ 1`, while a relative step would shrink and hide the divergence.
-    abs_increments: [f64; 2],
-    /// L∞ magnitude of the most recent non-converged cycle (scale for the tail and noise floor).
-    last_mag: f64,
-}
-
-impl SsStopTracker {
-    /// Record `cur` and report whether the trough has converged (from cycle 1 on). Returns
-    /// `true` to break the equilibration loop.
-    pub fn should_stop(&mut self, cycle: usize, cur: &[f64]) -> bool {
-        if cycle > 0 {
-            if ss_cycle_converged(cur, &self.prev, SS_EQUILIBRATION_TOL) {
-                return true;
-            }
-            // Roll the increment history for the cap check (#867).
-            self.abs_increments = [self.abs_increments[1], ss_abs_increment(cur, &self.prev)];
-            self.last_mag = ss_max_magnitude(cur);
+/// A recording type (#2786) records the steady state as one call: each cycle once, the search at run
+/// time on the values, the derivatives implicit.
+pub fn periodic_state<T: crate::sens::num::PkNum>(
+    stages: Vec<usize>, ii: f64, tol: CycleTolerance, cycles: &[Cycle<'_, T>],
+    start: Option<Cycle<'_, T>>,
+) -> Vec<T> {
+    // One more map, so that a compiled plan evaluates it at its own inputs.
+    let (cycles, started) = (&[cycles, start.as_slice()].concat()[..], start.is_some());
+    let n = stages.last().copied().unwrap_or(0);
+    let found = if n == 0 {
+        None
+    } else if T::RECORDS_BRANCHES {
+        let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
+            Box::new(move |maps| periodic_state_g::<f64>(&stages, ii, tol, maps, started));
+        // Recorded from where the search starts: a cycle from an empty system may divide by zero.
+        let empty = vec![T::from_f64(0.0); n];
+        let from = start.and_then(|start| start(&empty)).unwrap_or(empty);
+        // value-read-ok: any state that the cycle solves from gives the same recording
+        let from: Vec<f64> = from.iter().map(|x| x.probe_value()).collect();
+        match T::ss_fixed_point(n, &[], &from, cycles, solve) {
+            Some(found) => found,
+            None => unreachable!("a recording type records a fixed-point call"),
         }
-        self.prev.clear();
-        self.prev.extend_from_slice(cur);
-        false
+    } else {
+        periodic_state_g(&stages, ii, tol, cycles, started).map(|(u, _)| u)
+    };
+    found.unwrap_or_else(|| vec![T::from_f64(0.0); n])
+}
+
+/// [`periodic_state`] on the values of `T`, and what the state is for a compiled plan's derivatives.
+/// `cycles` are the forced cycle, the same at the model's own tolerance and, for a model that may be
+/// linear, the unforced one. The closed form of a linear cycle ([`periodic_ss_fixed_point_g`])
+/// comes first, then the `Shooting` search, then [`SS_EQUILIBRATION_CYCLES`] doses with a
+/// warning.
+///
+/// `start` gives the state the search starts from, the model's `init(...)`; an empty system without
+/// it. Where a model has several steady states that decides which one is found.
+///
+/// The search goes through `stages`, each the number of leading entries it moves: one for a model,
+/// two for the filter, whose mean has no part in its variance. It starts on the rough cycle, which
+/// is cheap, and ends on the forced one with the same matrix.
+pub fn periodic_state_g<T: crate::sens::num::PkNum>(
+    stages: &[usize], ii: f64, tol: CycleTolerance, cycles: &[Cycle<'_, T>], started: bool,
+) -> Option<(Vec<T>, Found)> {
+    let n = *stages.last()?;
+    let (cycles, start) = cycles.split_at(cycles.len() - usize::from(started));
+    // Neither search writes the warning observation: an earlier run's is not this one's (#1289).
+    record_ss_nonconvergence_warning(None);
+    if let Some(unforced) = cycles.get(2) {
+        let exact = periodic_ss_fixed_point_g(n, ii, tol.tight.0, tol.tight.1, unforced, cycles[0]);
+        if let Some(u) = exact {
+            record_ss_equilibration_cycles(1);
+            record_ss_equilibration_branch(SsBranch::Exact);
+            return Some((u, Found::Fixed(0)));
+        }
+    }
+    let value = |cycle| {
+        let cycle: Cycle<'_, T> = cycle;
+        move |z: &[f64]| -> Option<Vec<f64>> {
+            let z: Vec<T> = z.iter().map(|&z| T::from_f64(z)).collect();
+            let image: Vec<f64> = cycle(&z)?.iter().map(|x| x.plain()).collect();
+            image.iter().all(|x| x.is_finite()).then_some(image)
+        }
+    };
+    let (forced, rough) = (value(cycles[0]), value(cycles[1]));
+    let mut cycles_run = 0;
+    let mut from = |start: &[f64]| {
+        let mut u = start.to_vec();
+        let mut last = Shooting::new(n);
+        for &free in stages {
+            let mut search = Shooting::new(free);
+            // Where the rough cycle's error hides the steady state the tight one goes on from there.
+            // A rough search that fails leaves nothing behind.
+            if tol.rough.0 > tol.tight.0 {
+                let mut to = u.clone();
+                match search.run(&mut to, tol.rough, tol.rough, &rough) {
+                    Ok(()) => u = to,
+                    Err(_) => search.inverse.clear(),
+                }
+            }
+            let found = search.run(&mut u, tol.tight, tol.rough, &forced);
+            cycles_run += search.cycles;
+            found?;
+            last = search;
+        }
+        if !is_stable(&last.inverse, &last.scale) {
+            return Err(Lost::Elsewhere);
+        }
+        // The updated matrix can take an unstable state for stable. Measuring it at the solution
+        // settles that, at a cycle per state, so only the fit's pass at its estimates pays it.
+        if !last.fresh && reports_at_estimates() {
+            let image = forced(&u).ok_or(Lost::Elsewhere)?;
+            let gap: Vec<f64> = image.iter().zip(&u).map(|(to, from)| to - from).collect();
+            let size: Vec<f64> = u.iter().zip(&image).map(|(a, b)| a.abs().max(b.abs())).collect();
+            last.measure(&mut u, &gap, &size, tol.tight, &forced).ok_or(Lost::Elsewhere)?;
+            if !is_stable(&last.inverse, &last.scale) {
+                note_ss_warning(
+                    "Steady-state (SS=1) dose with an unstable steady state: doses lead away from \
+                     the state found and keep the states oscillating. The returned SS trough is \
+                     unreliable.",
+                );
+            }
+        }
+        Ok((u, last.inverse))
+    };
+    let empty = vec![0.0; n];
+    let start = start.first().map_or(Some(empty.clone()), |&start| value(start)(&empty))?;
+    let mut found = from(&start);
+    // The state after the doses from an empty system, where the retry has run them.
+    let mut dosed = None;
+    if let Err(lost) = found.as_ref() {
+        // From where the doses themselves lead. Where the cycle's error hid the steady state, that is
+        // worth a second search only if the doses have settled there.
+        let from_empty = start.iter().all(|&x| x == 0.0);
+        let (mut before, mut last, mut count) = (start.clone(), start, 0);
+        while count < SS_EQUILIBRATION_CYCLES {
+            let Some(next) = rough(&last) else { break };
+            before = std::mem::replace(&mut last, next);
+            count += 1;
+        }
+        if from_empty && count == SS_EQUILIBRATION_CYCLES {
+            dosed = Some(last.clone());
+        }
+        let (reltol, abstol) = tol.rough;
+        let settled =
+            before.iter().zip(&last).all(|(a, b)| (a - b).abs() <= reltol * b.abs() + abstol);
+        if settled || matches!(lost, Lost::Elsewhere) {
+            found = from(&last);
+        }
+    }
+    if let Ok((u, inverse)) = found {
+        record_ss_equilibration_cycles(cycles_run);
+        record_ss_equilibration_branch(SsBranch::Newton);
+        let u: Vec<T> = u.into_iter().map(T::from_f64).collect();
+        let u = fixed_point_derivatives(u, &inverse, tol.tight.0, cycles[0])?;
+        return Some((u, Found::Fixed(0)));
+    }
+    record_ss_equilibration_branch(SsBranch::CappedTrain);
+    record_ss_equilibration_cycles(cycles_run + SS_EQUILIBRATION_CYCLES);
+    note_ss_warning(&format!(
+        "Steady-state (SS=1) equilibration did not converge: no periodic steady state was found. \
+         There may be none (the mean input rate meets or exceeds the maximum elimination rate, \
+         e.g. of a saturable / Michaelis–Menten disposition, or the doses keep the states \
+         oscillating), or ode_reltol does not tell it from its neighbours. The returned SS \
+         trough is the state after {SS_EQUILIBRATION_CYCLES} doses and is unreliable.",
+    ));
+    // A value has them already.
+    let u = match dosed.filter(|_| size_of::<T>() == size_of::<f64>()) {
+        Some(u) => u.into_iter().map(T::from_f64).collect(),
+        None => {
+            let mut u = vec![T::from_f64(0.0); n];
+            for _ in 0..SS_EQUILIBRATION_CYCLES {
+                u = cycles[1](&u)?;
+            }
+            u
+        }
+    };
+    Some((u, Found::Iterated { map: 1, count: SS_EQUILIBRATION_CYCLES }))
+}
+
+/// Why a search ended without a steady state.
+enum Lost {
+    /// The cycle's own error hides it, wherever it may be.
+    Unresolved,
+    /// Not reached from this start.
+    Elsewhere,
+}
+
+/// The shooting method for a periodic state: Newton's method on `cycle(z) − z = 0` (J. White,
+/// *Introduction to Numerical Simulation*, MIT 6.336J, 2003, lecture 16), on the values. Its
+/// matrix is measured by increments of `√reltol`, which balance the curvature with the solver's
+/// error, and then follows the steps by Broyden's update, one cycle each.
+struct Shooting {
+    /// The leading entries of the state it moves.
+    free: usize,
+    /// `(I − ∂cycle/∂z)⁻¹`, and whether it was measured where the search is.
+    inverse: Vec<f64>,
+    fresh: bool,
+    /// The states' sizes there, in which the matrix is inverted.
+    scale: Vec<f64>,
+    cycles: usize,
+}
+
+impl Shooting {
+    fn new(free: usize) -> Self {
+        Self { free, inverse: Vec::new(), fresh: false, scale: Vec::new(), cycles: 0 }
     }
 
-    /// `(prev_abs, last_abs, last_mag)` for [`note_ss_nonconvergence_if_capped`] (#867); all
-    /// `0.0` ("nothing to warn about") after an early stop or fewer than two such cycles.
-    pub fn recent_increments(&self) -> (f64, f64, f64) {
-        (self.abs_increments[0], self.abs_increments[1], self.last_mag)
+    /// Moves `z` to where `cycle`, solved to `(reltol, abstol)`, keeps it, until a step is within
+    /// `end` in every state, and takes that step: what it leaves is a small part of it. `end` are the
+    /// model's own tolerances, which everything after the steady state is solved to. The tight
+    /// cycle is for the amount: what a cycle is off by comes back `(I − ∂cycle/∂z)⁻¹` times.
+    ///
+    /// A step is the error of `z`, entry by entry, so that states of any size count alike. It is
+    /// read in units of `end`, or of what the cycle's own error comes back as where that is more.
+    ///
+    /// Unresolved where the cycle's error comes back as more than `√reltol` of a state: that is the
+    /// error of the matrix, which then does not tell a multiplier from one. On the tight cycle
+    /// such a state takes some 30,000 doses to settle.
+    fn run(
+        &mut self, z: &mut [f64], (reltol, abstol): (f64, f64), end: (f64, f64),
+        cycle: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
+    ) -> Result<(), Lost> {
+        let n = self.free;
+        let times = |m: &[f64], x: &[f64]| -> Vec<f64> {
+            m.chunks(n).map(|row| row.iter().zip(x).map(|(m, x)| m * x).sum()).collect()
+        };
+        let gap_of = |z: &[f64], image: &[f64]| -> Vec<f64> {
+            image[..n].iter().zip(z).map(|(to, from)| to - from).collect()
+        };
+        let mut image = cycle(z).ok_or(Lost::Elsewhere)?;
+        (self.cycles, self.fresh) = (self.cycles + 1, false);
+        for _ in 0..SS_EQUILIBRATION_CYCLES {
+            let gap = gap_of(z, &image);
+            let size: Vec<f64> =
+                z[..n].iter().zip(&image).map(|(z, image)| z.abs().max(image.abs())).collect();
+            if self.inverse.is_empty() {
+                self.measure(z, &gap, &size, (reltol, abstol), cycle).ok_or(Lost::Elsewhere)?;
+            }
+            let step = times(&self.inverse, &gap);
+            let own: Vec<f64> = size.iter().map(|s| reltol * s + abstol).collect();
+            let back = times(&self.inverse.iter().map(|x| x.abs()).collect::<Vec<_>>(), &own);
+            if (back.iter().zip(&own)).any(|(back, own)| !(*back * reltol.sqrt() <= *own)) {
+                if self.fresh {
+                    return Err(Lost::Unresolved);
+                }
+                self.inverse.clear();
+                continue;
+            }
+            let unit: Vec<f64> =
+                back.iter().zip(&size).map(|(b, s)| b.max(end.0 * s + end.1)).collect();
+            let error = worst(&step, &unit);
+            if error <= 1.0 {
+                z.iter_mut().zip(step).for_each(|(z, by)| *z += by);
+                return Ok(());
+            }
+            let from = z.to_vec();
+            z.iter_mut().zip(&step).for_each(|(z, by)| *z += by);
+            image = cycle(z).ok_or(Lost::Elsewhere)?;
+            self.cycles += 1;
+            self.follow(&gap_of(&from, z), &gap, &gap_of(z, &image), &unit);
+            self.fresh = false;
+        }
+        Err(Lost::Elsewhere)
+    }
+
+    /// Broyden's update ("good", C. G. Broyden, 1965) of the inverse to the step `by`, along which
+    /// the gap went from `gap` to `left`; the states weigh by their `unit`.
+    fn follow(&mut self, by: &[f64], gap: &[f64], left: &[f64], unit: &[f64]) {
+        let n = self.free;
+        let change: Vec<f64> = gap.iter().zip(left).map(|(a, b)| a - b).collect();
+        let said: Vec<f64> = (self.inverse.chunks(n))
+            .map(|row| row.iter().zip(&change).map(|(m, x)| m * x).sum())
+            .collect();
+        let row: Vec<f64> = (0..n)
+            .map(|c| (0..n).map(|r| by[r] / (unit[r] * unit[r]) * self.inverse[r * n + c]).sum())
+            .collect();
+        let along: f64 = row.iter().zip(&change).map(|(a, b)| a * b).sum();
+        if along != 0.0 && along.is_finite() {
+            for (i, m) in self.inverse.iter_mut().enumerate() {
+                *m += (by[i / n] - said[i / n]) * row[i % n] / along;
+            }
+        }
+    }
+
+    /// Measures the matrix at `z`, whose cycle leaves `gap`.
+    fn measure(
+        &mut self, z: &mut [f64], gap: &[f64], size: &[f64], (reltol, abstol): (f64, f64),
+        cycle: &dyn Fn(&[f64]) -> Option<Vec<f64>>,
+    ) -> Option<()> {
+        let n = self.free;
+        let mut matrix = vec![0.0; n * n];
+        // The solver's error is `reltol` of these.
+        self.scale = (size[..n].iter().map(|size| size + abstol / reltol))
+            .map(|scale| if scale > 0.0 { scale } else { 1.0 })
+            .collect();
+        for k in 0..n {
+            let by = self.scale[k] * reltol.sqrt();
+            let from = z[k];
+            z[k] += by;
+            let image = cycle(z);
+            for (r, image) in image.iter().flatten().take(n).enumerate() {
+                matrix[r * n + k] = (gap[r] - (image - z[r])) / by;
+            }
+            z[k] = from;
+            image?;
+        }
+        self.cycles += n;
+        self.inverse = inverse_of(&matrix, &self.scale)?;
+        self.fresh = true;
+        Some(())
     }
 }
 
-/// Absolute L∞ change `max|cur − prev|` between SS cycles (#867); see
-/// `SsStopTracker::abs_increments`.
-pub fn ss_abs_increment(cur: &[f64], prev: &[f64]) -> f64 {
-    cur.iter().zip(prev).fold(0.0_f64, |m, (&a, &b)| m.max((a - b).abs()))
+/// The inverse, found with every state in units of its `scale`, so that neither the units of the
+/// states nor their order decide what counts as singular.
+pub(crate) fn inverse_of(matrix: &[f64], scale: &[f64]) -> Option<Vec<f64>> {
+    let n = scale.len();
+    let scaled = in_units(matrix, scale);
+    let mut inverse = vec![0.0; n * n];
+    for k in 0..n {
+        let unit: Vec<f64> = (0..n).map(|r| f64::from(r == k)).collect();
+        let column = crate::sens::linsolve::solve_linear_system_g(&scaled, &unit, n)?;
+        for (r, x) in column.iter().enumerate() {
+            inverse[r * n + k] = x * scale[r] / scale[k];
+        }
+    }
+    Some(inverse)
 }
 
-/// L∞ magnitude `max|cur|` of a cycle state — the scale the absolute tail is normalised against
-/// (#867). `0.0` when `cur` is all-zero (nothing has accumulated).
-pub fn ss_max_magnitude(cur: &[f64]) -> f64 {
-    cur.iter().fold(0.0_f64, |m, &x| m.max(x.abs()))
+/// `D⁻¹·m·D` with `D` the `scale`s.
+fn in_units(m: &[f64], scale: &[f64]) -> Vec<f64> {
+    let n = scale.len();
+    (0..n * n).map(|i| m[i] * scale[i % n] / scale[i / n]).collect()
+}
+
+/// Whether doses lead back to the steady state: every multiplier of `∂cycle/∂z` is below one,
+/// that is, its powers vanish. Repeated squaring, which ends when a norm is below one (they do)
+/// or overflows.
+fn is_stable(inverse: &[f64], scale: &[f64]) -> bool {
+    let n = scale.len();
+    // Dimensionless: its inverse and powers need no units.
+    let Some(matrix) = inverse_of(&in_units(inverse, scale), &vec![1.0; n]) else { return false };
+    let mut power: Vec<f64> = (0..n * n).map(|i| f64::from(i % (n + 1) == 0) - matrix[i]).collect();
+    // Past as many squarings as an `f64` has bits a multiplier is one to rounding.
+    for _ in 0..f64::MANTISSA_DIGITS {
+        let norm = (power.chunks(n)).map(|row| row.iter().map(|x| x.abs()).sum::<f64>());
+        let norm = norm.fold(0.0, |a: f64, x| if x > a || x.is_nan() { x } else { a });
+        if norm < 1.0 {
+            return true;
+        }
+        if !norm.is_finite() {
+            return false;
+        }
+        power = (0..n * n)
+            .map(|i| (0..n).map(|k| power[i / n * n + k] * power[k * n + i % n]).sum())
+            .collect();
+    }
+    false
+}
+
+/// The largest entry of `x` in its `unit`.
+fn worst(x: &[f64], unit: &[f64]) -> f64 {
+    x.iter().zip(unit).fold(0.0, |a, (x, unit)| a.max(x.abs() / unit))
+}
+
+/// The fixed point `u` of `cycle` with its derivatives: `u ← u + (I − J)⁻¹(cycle(u) − u)` keeps
+/// `cycle` exact in every derivative, so it ends in the implicit ones of every order whatever the
+/// `inverse` of the search, which sets only the rate, until a step is within `reltol` of them.
+/// Non-recording: a recording type takes `T::ss_fixed_point` in the caller first.
+fn fixed_point_derivatives<T: crate::sens::num::PkNum>(
+    mut u: Vec<T>, inverse: &[f64], reltol: f64, cycle: Cycle<'_, T>,
+) -> Option<Vec<T>> {
+    let n = u.len();
+    // A plain value has none.
+    let cycles = if size_of::<T>() == size_of::<f64>() { 0 } else { SS_EQUILIBRATION_CYCLES };
+    for _ in 0..cycles {
+        let image = cycle(&u)?;
+        let gap: Vec<T> = image.iter().zip(&u).map(|(&to, &from)| to - from).collect();
+        if gap.iter().all(|x| x.jet_max_abs() == 0.0) {
+            return Some(u);
+        }
+        let mut settled = true;
+        for (u, row) in u.iter_mut().zip(inverse.chunks(n)) {
+            let value = u.plain();
+            let by =
+                row.iter().zip(&gap).fold(T::from_f64(0.0), |a, (&m, &g)| a + g * T::from_f64(m));
+            *u = *u + by;
+            settled &= by.jet_max_abs() <= reltol * u.jet_max_abs();
+            *u = *u + T::from_f64(value - u.plain());
+        }
+        if settled {
+            return Some(u);
+        }
+    }
+    if cycles > 0 {
+        note_ss_warning(
+            "Steady-state (SS=1) derivatives did not converge: gradients and standard errors \
+             that use them are unreliable.",
+        );
+    }
+    Some(u)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -476,7 +783,7 @@ thread_local! {
     static LAST_SS_EQUILIBRATION_BRANCH: std::cell::Cell<SsBranch> =
         const { std::cell::Cell::new(SsBranch::None) };
 
-    /// The warning the most recent [`note_ss_nonconvergence_if_capped`] call on this thread
+    /// The warning the most recent [`note_ss_warning`] call on this thread
     /// produced, or `None` (test-only). The process-global sink cannot be asserted on from a
     /// lib test in either direction: concurrent tests insert into it (#1289) and draining `api`
     /// entry points empty it (#2071). Reports the *last* call on this thread, so assert it only
@@ -488,9 +795,6 @@ thread_local! {
     /// How many times this thread cleared or drained the SS sink (test-only), so a test can
     /// assert a call does **not** drain it (#2071).
     static SS_SINK_DRAINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-
-    /// When set, [`ss_cycle_converged`] never converges, forcing the full budget (#532).
-    static FORCE_FULL_SS_EQUILIBRATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether the most recent SS equilibration on this thread warned (test observation; see
@@ -502,7 +806,7 @@ pub fn last_ss_equilibration_warned() -> bool {
 
 /// The warning text the most recent SS equilibration on this thread noted, or `None` (test
 /// observation; see [`LAST_SS_NONCONVERGENCE_WARNING`]). The same string
-/// [`note_ss_nonconvergence_if_capped`] inserts into the sink, so a lib test can check the
+/// [`note_ss_warning`] inserts into the sink, so a lib test can check the
 /// message without racing the draining `api` entry points (#2071).
 #[cfg(any(test, feature = "test-support"))]
 pub fn last_ss_equilibration_warning() -> Option<String> {
@@ -544,17 +848,10 @@ pub enum SsBranch {
     None,
     /// The exact affine fixed point `(I − M)⁻¹·b` for a bolus or infusion dose (#914).
     Exact,
-    /// The same closed form on the **input-rate** (built-in absorption) path.
-    InputRateExact,
-    /// Anderson-accelerated iteration on the same one-cycle map, for a nonlinear
-    /// disposition into a built-in absorption compartment (#867).
-    Anderson,
-    /// The capped explicit pulse train, on a clock local to each cycle (bolus/infusion).
+    /// Newton's method on the one-cycle map.
+    Newton,
+    /// The capped pulse train.
     CappedTrain,
-    /// The capped explicit pulse train of the input-rate path, which unlike every other
-    /// window runs on a **monotone** clock `0 … n·II` and advances its `TAD` anchor per
-    /// segment (#1139).
-    InputRateTrain,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -574,21 +871,6 @@ pub fn last_ss_equilibration_cycles() -> usize {
     LAST_SS_EQUILIBRATION_CYCLES.with(|c| c.get())
 }
 
-/// Run `f` with every SS-equilibration path forced to the full cycle budget (#532). A drop
-/// guard restores the prior value, so a panic or a nested call cannot leak the flag.
-#[cfg(any(test, feature = "test-support"))]
-pub fn with_full_ss_equilibration<R>(f: impl FnOnce() -> R) -> R {
-    struct Reset(bool);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            FORCE_FULL_SS_EQUILIBRATION.with(|c| c.set(self.0));
-        }
-    }
-    let prev = FORCE_FULL_SS_EQUILIBRATION.with(|c| c.replace(true));
-    let _reset = Reset(prev);
-    f()
-}
-
 /// No-op in non-test builds (zero cost on the hot path).
 #[cfg(not(any(test, feature = "test-support")))]
 #[inline(always)]
@@ -603,17 +885,6 @@ pub fn record_ss_equilibration_branch(_b: SsBranch) {}
 #[cfg(not(any(test, feature = "test-support")))]
 #[inline(always)]
 pub fn record_ss_nonconvergence_warning(_warning: Option<&str>) {}
-
-/// Relative threshold above which a **cycle-capped** SS equilibration warns (#867). A heavily
-/// accumulating nonlinear disposition drives `ρ ≈ exp(−λ·II) → 1`, so the capped loop stops
-/// short and the trough is too low; the tail `incr·ρ/(1−ρ)` is compared against this fraction
-/// of the trough (and `ρ ≥ 1` means no periodic SS exists).
-///
-/// Also the **noise floor** in [`ss_equilibration_tail_warning`] below which the last step
-/// counts as converged (solver jitter at `reltol` can run out the budget without reaching
-/// `1e-12`). `1e-2`: accurate cases sit at ~0% tail, the #867 cases are 38–79% low, and 1% is
-/// ~100× the default `reltol = 1e-4`. Linear dispositions take the exact path and never get here.
-pub const SS_WARN_REL_TOL: f64 = 1e-2;
 
 /// Per-run collector for SS non-convergence warnings (#867, #2067).
 ///
@@ -681,20 +952,6 @@ pub fn drop_ss_run(run: u64) {
     ss_nonconvergence_sink().remove(&run);
 }
 
-/// Estimate the un-taken tail of a cycle-capped SS equilibration and, if non-negligible, note a
-/// warning in the `ss_nonconvergence_sink` (#867). Inputs from
-/// [`SsStopTracker::recent_increments`].
-pub fn note_ss_nonconvergence_if_capped(
-    early_stopped: bool, abs_prev: f64, abs_last: f64, mag: f64,
-) {
-    let warning = ss_equilibration_tail_warning(early_stopped, abs_prev, abs_last, mag);
-    // Recorded on every call so a converged run clears an earlier warning (#1289).
-    record_ss_nonconvergence_warning(warning.as_deref());
-    if let Some(msg) = warning {
-        note_ss_warning(msg);
-    }
-}
-
 /// Note that a closed form's `SS=1` dose has no steady state: a compartment it reaches never
 /// empties, so what earlier doses would have left there is left out.
 pub fn note_no_steady_state() {
@@ -702,20 +959,27 @@ pub fn note_no_steady_state() {
                these parameters (a clearance or an absorption rate of zero, or a dose into a \
                peripheral compartment without exchange), so its accumulation is unbounded and is \
                left out: the dose counts once. The returned SS trough is unreliable.";
-    record_ss_nonconvergence_warning(Some(msg));
-    note_ss_warning(msg.to_owned());
+    note_ss_warning(msg);
+}
+
+/// Whether the calling thread's fit is in its pass at the estimates ([`ss_notes_at_estimates`]).
+fn reports_at_estimates() -> bool {
+    SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0
+        && ss_at_estimates_lock()
+            .contains_key(&crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit())
 }
 
 /// Hand `msg` to the fit collecting its notes at the estimates and to the run's set.
-fn note_ss_warning(msg: String) {
+fn note_ss_warning(msg: &str) {
+    record_ss_nonconvergence_warning(Some(msg));
     // No fit collecting (every search): no second lock on the note path.
     if SS_COLLECTING.load(std::sync::atomic::Ordering::Acquire) > 0 {
         let fit = crate::parser::model_parser::rhs_regcode::kernel_jit::current_fit();
         if let Some(set) = ss_at_estimates_lock().get_mut(&fit) {
-            set.insert(msg.clone());
+            set.insert(msg.to_owned());
         }
     }
-    ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg);
+    ss_nonconvergence_sink().entry(ss_run_key()).or_default().insert(msg.to_owned());
 }
 
 /// The fits collecting the notes of their pass at the reported estimates, and those notes
@@ -763,63 +1027,6 @@ pub fn ss_notes_at_estimates<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
     (r, notes.into_iter().collect())
 }
 
-/// Build the #867 non-convergence warning from the last two **absolute** cycle increments and the
-/// final trough magnitude, or `None` when the equilibration is trustworthy.
-///
-/// `ρ = abs_last / abs_prev`; `rel_last = abs_last / mag`; the remaining error is the geometric
-/// tail `rel_last·ρ/(1−ρ)`. `ρ ≥ 1` (not contracting, no periodic SS) warns only past the
-/// `rel_last ≤ SS_WARN_REL_TOL` noise floor, where solver jitter makes `ρ` meaningless. The
-/// floor is not applied to the `ρ < 1` branch: a near-1 ratio has a small step but a large tail.
-pub fn ss_equilibration_tail_warning(
-    early_stopped: bool, abs_prev: f64, abs_last: f64, mag: f64,
-) -> Option<String> {
-    if early_stopped || abs_last <= 0.0 {
-        return None;
-    }
-    // Non-finite or all-zero state: no scale (a blow-up surfaces elsewhere as a non-finite OFV).
-    if !abs_last.is_finite() || !mag.is_finite() || mag <= 0.0 {
-        return None;
-    }
-    let rel_last = abs_last / mag;
-    // No prior increment: too little signal to estimate ρ.
-    if abs_prev <= 0.0 {
-        return None;
-    }
-    let rho = abs_last / abs_prev;
-    if !rho.is_finite() {
-        return None;
-    }
-    if rho >= 1.0 {
-        // Not contracting → no periodic SS, unless the step is solver noise (noise floor; this
-        // branch only, see the doc comment).
-        if rel_last <= SS_WARN_REL_TOL {
-            return None;
-        }
-        return Some(format!(
-            "Steady-state (SS=1) equilibration did not converge within {SS_EQUILIBRATION_CYCLES} \
-             cycles: the per-cycle carryover is not contracting (ratio ≈ {rho:.3}), indicating no \
-             periodic steady state exists — the mean input rate meets or exceeds the maximum \
-             elimination rate (e.g. a saturable / Michaelis–Menten disposition dosed above its \
-             capacity). The returned SS trough is unreliable.",
-        ));
-    }
-    // Remaining tail relative to the current (under-converged) trough.
-    let remaining_vs_current = rel_last * rho / (1.0 - rho);
-    if remaining_vs_current > SS_WARN_REL_TOL {
-        // Reported against the true SS `u_last·(1 + tail)` (#867: 0.61/1.61 ≈ 38%).
-        let pct_below_true = 100.0 * remaining_vs_current / (1.0 + remaining_vs_current);
-        return Some(format!(
-            "Steady-state (SS=1) equilibration reached the {SS_EQUILIBRATION_CYCLES}-cycle cap \
-             without converging (per-cycle carryover ratio ≈ {rho:.3}); the returned SS trough is \
-             approximately {pct_below_true:.0}% below the true periodic steady state. This affects \
-             slowly-accumulating nonlinear (e.g. Michaelis–Menten) disposition where the \
-             elimination half-life greatly exceeds the dosing interval II; predictions and \
-             simulations for such a model may be biased low.",
-        ));
-    }
-    None
-}
-
 /// Drain and return the collected SS non-convergence warnings (#867). The `api` boundary calls
 /// this after its prediction pass and appends the result to `FitResult.warnings`. See
 /// `ss_nonconvergence_sink`.
@@ -844,23 +1051,6 @@ pub fn clear_ss_nonconvergence_warnings() {
 mod ss_warn_tests {
     use super::*;
 
-    // Args are `(early_stopped, abs_prev, abs_last, mag)`: absolute L∞ increments of the last two
-    // non-converged cycles plus the final trough magnitude. `mag = 1.0` makes `abs == rel`.
-
-    /// The per-thread observation the lib-test readers assert on (#2071) must hold exactly the
-    /// text that goes into the sink, and a converged call must overwrite it with `None`.
-    #[test]
-    fn note_records_its_own_warning_text_per_thread() {
-        // Not contracting (`ρ = 2`) and past the noise floor (last step 20% of the trough).
-        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).expect("fixture warns");
-        note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
-        assert_eq!(last_ss_equilibration_warning().as_deref(), Some(want.as_str()));
-        assert!(last_ss_equilibration_warned());
-        note_ss_nonconvergence_if_capped(true, 1.0, 2.0, 10.0);
-        assert_eq!(last_ss_equilibration_warning(), None);
-        assert!(!last_ss_equilibration_warned());
-    }
-
     /// #1522: a fit reports the notes of its pass at the estimates, including one a pool task of
     /// its fit writes, and not a note its search wrote before the pass or another fit wrote during
     /// it, and leaves nothing behind when it returns or unwinds. Mutations: write only the run's
@@ -869,22 +1059,19 @@ mod ss_warn_tests {
     #[test]
     fn a_fit_reports_only_the_notes_of_its_pass_at_the_estimates() {
         use crate::parser::model_parser::rhs_regcode::kernel_jit::{current_fit, in_fit};
-        // Each note's ratio (`last` over a previous increment of 1) names its writer.
-        let note = |last: f64| note_ss_nonconvergence_if_capped(false, 1.0, last, 10.0);
         let _run = run_scope();
         let fit = current_fit();
-        note(4.0);
+        note_ss_warning("search");
         let ((), notes) = ss_notes_at_estimates(|| {
             std::thread::scope(|s| {
-                s.spawn(|| in_fit(fit, || note(2.0)));
+                s.spawn(|| in_fit(fit, || note_ss_warning("pool")));
                 s.spawn(|| {
                     let _other = run_scope();
-                    note(3.0)
+                    note_ss_warning("other")
                 });
             })
         });
-        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).unwrap();
-        assert_eq!(notes, vec![want]);
+        assert_eq!(notes, ["pool"]);
         // The fit's entry leaves with the call, also when the pass unwinds, so a later note under
         // the same id collects nowhere.
         assert!(!ss_at_estimates_lock().contains_key(&fit));
@@ -899,35 +1086,30 @@ mod ss_warn_tests {
     fn concurrent_runs_keep_their_ss_notes_apart() {
         use crate::parser::model_parser::rhs_regcode::kernel_jit::{current_fit, in_fit};
         let gate = std::sync::Barrier::new(2);
-        let run = |mag: f64| {
+        let run = |note: &str| {
             let _run = run_scope();
             clear_ss_nonconvergence_warnings();
             let fit = current_fit();
             assert_ne!(fit, 0, "a top-level run opens a scope");
             // The write comes from another thread running the run's id, as a pool task does.
             std::thread::scope(|s| {
-                s.spawn(|| in_fit(fit, || note_ss_nonconvergence_if_capped(false, 1.0, 2.0, mag)))
-                    .join()
-                    .unwrap();
+                s.spawn(|| in_fit(fit, || note_ss_warning(note))).join().unwrap();
             });
             gate.wait(); // both runs have written before either reads
             (fit, take_ss_nonconvergence_warnings())
         };
         let ((fa, a), (fb, b)) = std::thread::scope(|s| {
-            let ha = s.spawn(|| run(10.0));
-            let hb = s.spawn(|| run(40.0));
+            let ha = s.spawn(|| run("a"));
+            let hb = s.spawn(|| run("b"));
             (ha.join().unwrap(), hb.join().unwrap())
         });
-        let want = |mag: f64| {
-            vec![ss_equilibration_tail_warning(false, 1.0, 2.0, mag).expect("fixture warns")]
-        };
-        assert_eq!(a, want(10.0));
-        assert_eq!(b, want(40.0));
+        assert_eq!(a, ["a"]);
+        assert_eq!(b, ["b"]);
         // A run that ends leaves nothing behind: its bucket is gone.
         let left = {
             let run = run_scope();
             let fit = current_fit();
-            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            note_ss_warning("note");
             assert!(ss_nonconvergence_sink().contains_key(&fit));
             drop(run);
             fit
@@ -948,13 +1130,12 @@ mod ss_warn_tests {
         });
         assert!(poisoner.join().is_err());
         assert!(ss_sink_mutex().is_poisoned(), "the fixture must poison the sink");
-        let want = ss_equilibration_tail_warning(false, 1.0, 2.0, 10.0).expect("fixture warns");
         let fit = {
             let _run = run_scope();
             clear_ss_nonconvergence_warnings();
-            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
-            assert_eq!(take_ss_nonconvergence_warnings(), vec![want]);
-            note_ss_nonconvergence_if_capped(false, 1.0, 2.0, 10.0);
+            note_ss_warning("note");
+            assert_eq!(take_ss_nonconvergence_warnings(), ["note"]);
+            note_ss_warning("note");
             let fit = current_fit();
             assert!(ss_nonconvergence_sink().contains_key(&fit));
             fit
@@ -970,57 +1151,6 @@ mod ss_warn_tests {
         assert_eq!(ss_sink_drains_on_this_thread(), before + 1);
         let _ = take_ss_nonconvergence_warnings();
         assert_eq!(ss_sink_drains_on_this_thread(), before + 2);
-    }
-
-    /// Inputs that must not warn: early stop; negligible tail (ρ = 0.1, 5% step → 0.6%);
-    /// solver-noise jitter at ~1e-4 with ρ ≥ 1 and ρ < 1 (#867 review); zero or missing
-    /// increments; non-finite or zero magnitude.
-    #[test]
-    fn trustworthy_equilibrations_do_not_warn() {
-        for (early, prev, last, mag) in [
-            (true, 0.5, 0.4, 1.0),
-            (false, 0.5, 0.05, 1.0),
-            (false, 1.0e-4, 1.1e-4, 1.0),
-            (false, 1.2e-4, 1.0e-4, 1.0),
-            (false, 0.0, 0.0, 1.0),
-            (false, 0.1, 0.0, 1.0),
-            (false, 0.0, 0.05, 1.0),
-            (false, 1.0, f64::INFINITY, 1.0),
-            (false, 1.0, 0.05, f64::INFINITY),
-            (false, 1.0, 0.05, f64::NAN),
-            (false, 0.1, 0.05, 0.0),
-        ] {
-            assert!(
-                ss_equilibration_tail_warning(early, prev, last, mag).is_none(),
-                "{early} {prev} {last} {mag}"
-            );
-        }
-    }
-
-    /// Inputs that must warn, with the expected text: slow contraction (ρ = 0.9 → ~45% tail);
-    /// a small step below the noise floor with ρ = 0.98 (~25% tail: the floor must not apply to
-    /// the contracting branch, #874); growing and constant absolute steps (no periodic SS).
-    #[test]
-    fn untrustworthy_equilibrations_warn() {
-        let below = "below the true periodic steady state";
-        for (prev, last, want) in [
-            (0.05 / 0.9, 0.05, below),
-            (0.005 / 0.98, 0.005, below),
-            (0.02, 0.03, "not contracting"),
-            (0.02, 0.03, "no periodic steady state"),
-            (0.02, 0.02, "no periodic steady state"),
-        ] {
-            let w = ss_equilibration_tail_warning(false, prev, last, 1.0).expect("should warn");
-            assert!(w.contains(want), "{w}");
-        }
-    }
-
-    #[test]
-    fn increment_helpers() {
-        assert_eq!(ss_max_magnitude(&[0.0, 0.0]), 0.0);
-        assert_eq!(ss_max_magnitude(&[-3.0, 1.0]), 3.0);
-        assert_eq!(ss_abs_increment(&[1.0, 2.0], &[1.0, 0.0]), 2.0);
-        assert_eq!(ss_abs_increment(&[5.0], &[5.0]), 0.0);
     }
 }
 
