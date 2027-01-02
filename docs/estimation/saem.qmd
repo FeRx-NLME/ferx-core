@@ -2002,14 +2002,19 @@ derivatives of the predictions are needed wherever possible:
 The jump proposes from a list of each subject's modes. Before sampling, the list is built as
 a `ferx` fit builds it: the mode from the subject's starting point, and then searches from
 draws of the effects' distribution, after 2, 4, 8, ... iterations up to the fit's number of
-iterations. Both chains start from that list, and a chain changes mode by a jump, weighed by
-the Metropolis ratio, so the share of draws in a mode is its share of the posterior.
+iterations. After a fit with `jump` in its set, the modes that fit holds are followed to the
+estimates and added. Both chains start from that list, and a chain changes mode by a jump,
+weighed by the Metropolis ratio, so the share of draws in a mode is its share of the
+posterior.
 
-Not seen: a mode no search finds, typically one far out in the effects' distribution or one
-that holds about a percent of the posterior. On 25 fits of five flip-flop models, against
-exact integration, 20 of the 24 whose exact information is positive definite had every
-standard error within 10 % and the other four were 14 to 26 % off, from such modes or from too
-few draws. In the remaining fit ferx said that the information is not positive definite.
+Not seen: a mode no search finds, and the reported numerical error does not show it. On 25
+`rw` fits of five flip-flop models, built to have two modes, 23 of the 397 modes holding more
+than 1 % of a subject's posterior were not found, in 11 of the fits; 7 of them held more than
+10 %. After a `ferx` fit of the same data the search alone missed 25 of 408 and with the fit's
+modes added 9 (the standard errors were as accurate either way). Against exact integration, 21 of the 24 `rw` fits whose exact information is
+positive definite had every standard error within 10 %; the other three were 11, 19 and 27 %
+off with 3 to 4 % reported. In the remaining fit ferx said that the information is not
+positive definite.
 
 #### How accurate, and when it stops
 
@@ -2018,8 +2023,12 @@ $1/\sqrt{2N}$, and that of a variance, which grows with the variance, of about $
 The computation adds its own error until its square is at most a tenth of the sampling error's
 square: the total is then 5 % wider.
 
-- **Draws.** The difference of the two chains measures the Monte Carlo error whatever the
-  autocorrelation in a chain. Each chain starts with as many draws as its burn-in
+- **Draws.** The Monte Carlo error is measured by batch means over both chains: each
+  subject's draws are cut into 16 to 32 consecutive batches, and the spread of the batches'
+  contributions about their common mean, summed over subjects, is the variance of the error
+  ([Argon & Andradóttir 2006](https://doi.org/10.1016/j.orl.2005.09.005)). A few subjects
+  usually carry most of that error, which is why two totals, or two numbers per subject, are
+  not enough. Each chain starts with as many draws as its burn-in
   (`saem_conddist_burnin`). It then takes as many as the measured error asks for, the error
   falling as one over their number, at most twice as many before the next look, and at most
   4000 draws per subject.
@@ -2035,8 +2044,10 @@ square: the total is then 5 % wider.
   more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
   drawing stops there.
 - **Report.** A warning lists the numerical error of every standard error. Read it as "at
-  least": it is estimated from the difference of the two chains, so what both miss alike, such
-  as a mode neither has visited, is not in it. A typical value whose closed form does not
+  least": it is estimated from the draws, so what they all miss alike, such as a mode none has
+  visited, is not in it. Over 20 seeds on five models (flip-flop, exponential event times,
+  inter-occasion, covariates, mixture) the real spread was 0.8 to 1.25 times the reported
+  error, and 95 % of the standard errors lay within twice it. A typical value whose closed form does not
   verify is named in a warning too.
 
 At 4000 draws the standard errors are still reported, with a note, if the numerical error of
@@ -2053,10 +2064,7 @@ cross-product within 5 %. Bends written in `[odes]` or in a readout are not look
 
 Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
 Carlo error. Against exact integration on the event, mixture and one- to five-effect example
-models most standard errors are within 5 %. The reported numerical error is itself an estimate
-from two chains and can be too small: the variance of the exponential event-time example came
-out 12 % low with 7 % reported, that of the absorption rate in the inter-occasion warfarin
-example 23 % high at one seed with 13 % reported.
+models most standard errors are within 5 %.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
 likelihood.

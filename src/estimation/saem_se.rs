@@ -264,6 +264,10 @@ impl Field {
     }
 }
 
+/// Batches of a chain's draws: at least this many and at most twice, 16 to 32 over both chains
+/// once there are that many draws; more than 30 add little (Schmeiser 1982).
+const BATCHES: usize = 8;
+
 /// The sums over one half of a subject's draws, and what the regression of each of them on the
 /// control variates takes ([`Sums::controlled`]). A draw gives `f`: `S~`, `S`, and the upper
 /// triangle of `U_ab + v_a·U_zb − S~_a S_b`, symmetrised, which is all of it that the
@@ -279,6 +283,11 @@ struct Sums {
     fh: DMatrix<f64>,
     /// `h` and `f` of the draws not yet in `hh` and `fh`, which take a block at once.
     pending: (Vec<f64>, Vec<f64>),
+    /// The draws, `f` and `h` of each batch of `size` draws; the last one may be short. Their
+    /// spread about the mean of both chains is the Monte Carlo error (batch means over several
+    /// chains: Argon & Andradóttir 2006).
+    batches: Vec<(f64, DVector<f64>, DVector<f64>)>,
+    size: usize,
 }
 
 impl Sums {
@@ -286,7 +295,8 @@ impl Sums {
         let m = 2 * p + p * (p + 1) / 2;
         let (f, ff, h) = (DVector::zeros(m), DVector::zeros(m), DVector::zeros(0));
         let (hh, fh) = (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0));
-        Sums { n: 0.0, f, ff, h, hh, fh, pending: Default::default() }
+        let (pending, batches) = Default::default();
+        Sums { n: 0.0, f, ff, h, hh, fh, pending, batches, size: 1 }
     }
 
     /// One draw, its `q` and its control variates `h`. `data`: per coordinate, whether it
@@ -311,6 +321,22 @@ impl Sums {
             }
         }
         self.n += 1.0;
+        if self.batches.last().is_none_or(|b| b.0 == self.size as f64) {
+            // All full: neighbours become one.
+            if self.batches.len() == 2 * BATCHES {
+                let pair = |c: &[(f64, DVector<f64>, DVector<f64>)]| {
+                    (c[0].0 + c[1].0, &c[0].1 + &c[1].1, &c[0].2 + &c[1].2)
+                };
+                self.batches = self.batches.chunks_exact(2).map(pair).collect();
+                self.size *= 2;
+            }
+            self.batches.push((0.0, DVector::zeros(f.len()), DVector::zeros(h.len())));
+        }
+        if let Some((n, sum, variates)) = self.batches.last_mut() {
+            *n += 1.0;
+            sum.iter_mut().zip(&f).for_each(|(sum, f)| *sum += f);
+            *variates += h;
+        }
         for ((sum, square), f) in self.f.iter_mut().zip(self.ff.iter_mut()).zip(&f) {
             *sum += f;
             *square += f * f;
@@ -340,14 +366,18 @@ impl Sums {
         self.fh.gemm(1.0, &DMatrix::from_vec(self.f.len(), n, f), &ht, 1.0);
     }
 
-    /// The sum of `f` less the control variates, which have mean zero, times the coefficients of
+    /// The draws and the sum of `f` of all of them and then of each batch, less the control variates, which have mean zero, times the coefficients of
     /// the regression on the `other` half's draws (the zero-variance estimator of Mira, Solgi
     /// and Imparato 2013; coefficients from independent draws leave no bias). The degree of each
     /// quantity's polynomial is the one, none included, of least generalised cross-validation
     /// score `rss/(n − k − 1)²` there (Golub, Heath and Wahba 1979). `ends`: how many variates
     /// the degrees up to each take.
-    fn controlled(&self, other: &Sums, ends: &[usize]) -> DVector<f64> {
-        let mut out = self.f.clone();
+    fn controlled(&self, other: &Sums, ends: &[usize]) -> Vec<(f64, DVector<f64>)> {
+        let parts = || {
+            let all = std::iter::once((self.n, &self.f, &self.h));
+            all.chain(self.batches.iter().map(|b| (b.0, &b.1, &b.2)))
+        };
+        let mut out: Vec<_> = parts().map(|(n, f, _)| (n, f.clone())).collect();
         let (n, all) = (other.n, self.h.len());
         if all == 0 || other.h.len() != all {
             return out;
@@ -387,9 +417,11 @@ impl Sums {
             // `L` is triangular: with zeros beyond them `β` is that of the leading block.
             z.row_mut(j).columns_mut(terms, most - terms).fill(0.0);
         }
-        let shift = z * (inv * unit.component_mul(&self.h).rows(0, most));
-        if shift.iter().all(|v: &f64| v.is_finite()) {
-            out -= shift;
+        let back = z * inv;
+        if back.iter().all(|v: &f64| v.is_finite()) {
+            for ((_, f), (_, _, h)) in out.iter_mut().zip(parts()) {
+                f.gemv(-1.0, &back, &unit.component_mul(h).rows(0, most), 1.0);
+            }
         }
         out
     }
@@ -516,24 +548,50 @@ impl Local {
     }
 }
 
-/// A subject's score in its two halves, its information and the difference of the
-/// information's two halves.
-/// `data[a]`: the coordinate reaches the data ([`Sums::add`]), which also orients the terms of a
-/// mixture's class probabilities.
-#[allow(clippy::type_complexity)]
-fn estimates(data: &[bool], h: &[Moments; 2]) -> ([DVector<f64>; 2], DMatrix<f64>, DMatrix<f64>) {
+/// The symmetric matrix of a subject from `j`, where a pair of a data and another coordinate
+/// takes the row of the data one ([`Sums::add`]). `data[a]`: the coordinate reaches the data,
+/// which also orients the terms of a mixture's class probabilities.
+fn orient(data: &[bool], j: DMatrix<f64>) -> DMatrix<f64> {
     let p = data.len();
-    let orient = |j: DMatrix<f64>| {
-        let j =
-            DMatrix::from_fn(p, p, |a, b| if data[b] && !data[a] { j[(b, a)] } else { j[(a, b)] });
-        (&j + j.transpose()) * 0.5
-    };
+    let j = DMatrix::from_fn(p, p, |a, b| if data[b] && !data[a] { j[(b, a)] } else { j[(a, b)] });
+    (&j + j.transpose()) * 0.5
+}
+
+/// A subject's score in its two halves and its information.
+fn estimates(data: &[bool], h: &[Moments; 2]) -> ([DVector<f64>; 2], DMatrix<f64>) {
     // `E S E S'` from the two halves of the chain: no bias from the autocorrelation within one.
     let product = &h[0].s * h[1].s.transpose();
-    let info = orient((&h[0].j + &h[1].j) * 0.5 + (&product + product.transpose()) * 0.5);
-    let one = |k: usize| &h[k].j + &h[k].s * h[k].s.transpose();
-    let diff = orient(one(0) - one(1));
-    ([h[0].s.clone(), h[1].s.clone()], info, diff)
+    let info = orient(data, (&h[0].j + &h[1].j) * 0.5 + (&product + product.transpose()) * 0.5);
+    ([h[0].s.clone(), h[1].s.clone()], info)
+}
+
+/// What a batch of draws moves a subject's information and score by: its difference from the
+/// mean of all batches over both chains, times `√(w/(K − 1))` for its share `w` of the draws
+/// among `K` batches, so that the squares sum to the variance of the mean. The information is
+/// `J + g g'` to first order in the batch's score, at the score `g` of all draws.
+fn deviations(
+    data: &[bool], g: &DVector<f64>, batches: &[(f64, Moments)],
+) -> Vec<(DMatrix<f64>, DVector<f64>)> {
+    let draws: f64 = batches.iter().map(|b| b.0).sum();
+    let moved: Vec<_> = (batches.iter())
+        .map(|(_, m)| {
+            let product = &m.s * g.transpose();
+            (orient(data, &m.j + &product + product.transpose()), &m.s)
+        })
+        .collect();
+    let p = g.len();
+    let (mut j, mut s) = (DMatrix::zeros(p, p), DVector::zeros(p));
+    for ((n, _), (bj, bs)) in batches.iter().zip(&moved) {
+        j += bj * (n / draws);
+        s += *bs * (n / draws);
+    }
+    let among = batches.len() as f64 - 1.0;
+    (batches.iter().zip(&moved))
+        .map(|((n, _), (bj, bs))| {
+            let scale = (n / draws / among).sqrt();
+            ((bj - &j) * scale, (*bs - &s) * scale)
+        })
+        .collect()
 }
 
 /// `E S~` and `E q − E S~ S'` of a subject in the free coordinates of the fit, over its classes.
@@ -994,7 +1052,7 @@ impl Problem<'_> {
     /// one from a draw of the prior.
     fn start(
         &self, i: usize, eta: &DVector<f64>, kappa: Option<&Vec<DVector<f64>>>,
-        sampling: &FitOptions,
+        fit: Option<&Posterior>, sampling: &FitOptions,
     ) -> Option<(Local, Option<Posterior>)> {
         let (model, subject, params) = (self.model, &self.population.subjects[i], self.params);
         let stacked = stacked_mode(model, subject, eta, kappa)?.into_owned();
@@ -1004,7 +1062,7 @@ impl Problem<'_> {
         let set = sampling.saem_kernel;
         // A density with a positive edge keeps the walk, as in the fit.
         let mut at = (edge_kind(model).is_none())
-            .then(|| served(model, subject, params, &warm, None, set, schedule, sampling))
+            .then(|| served(model, subject, params, &warm, fit, set, schedule, sampling))
             .flatten();
         let seed = sampling.saem_seed.unwrap_or(12345);
         let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(seed, &[SEARCH_TAG, i as u64]));
@@ -1138,7 +1196,8 @@ fn posterior(joint: impl Iterator<Item = f64> + Clone) -> Vec<f64> {
 fn setup<'a>(
     template: &'a ModelParameters, model: &'a CompiledModel, population: &'a Population,
     params: &ModelParameters, classes: &'a [(ModelParameters, Vec<f64>)], free: &[usize],
-    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], sampling: &'a FitOptions,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], fit_modes: &[Option<Posterior>],
+    sampling: &'a FitOptions,
 ) -> Result<Setup<'a>, String> {
     if eta_hats.len() != population.subjects.len() {
         return Err("no mode for every subject".into());
@@ -1205,7 +1264,8 @@ fn setup<'a>(
                 Some((eval, m)) => (&eval.etas_by_class[c][i], m.kappas[c].get(i)),
                 None => (&eta_hats[i], kappas.get(i)),
             };
-            let (local, at) = problem.start(i, eta, kappa, sampling)?;
+            let fit = fit_modes.get(c * n_subjects + i).and_then(Option::as_ref);
+            let (local, at) = problem.start(i, eta, kappa, fit, sampling)?;
             let kappa = kappa.map_or(&[][..], Vec::as_slice);
             let chains = [0, 1].map(|h| {
                 Sampler::new(
@@ -1349,22 +1409,19 @@ fn ln_sum(terms: impl Iterator<Item = f64> + Clone) -> f64 {
 const NUMERIC_SHARE: f64 = 0.1;
 
 /// The relative Monte Carlo error and the bias of each standard error from the matrix `m`.
-/// `halves` is the difference of each subject's part of `m` between its two independent
-/// halves, so `Σ (c'(m_i1 − m_i2)c)² / 4` is the variance of `c' m c` whatever the
-/// autocorrelation in a chain, and `c` column `a` of `C = m⁻¹` gives `δC_aa`. `bias` is the
-/// sum over subjects of what is known to be off. Both are in units of `scales`, the sampling
-/// error of each standard error. `None`: `m` is not positive definite.
+/// `var(c)` is the variance of `c' m c`, and `c` column `a` of `C = m⁻¹` gives `δC_aa`. `bias`
+/// is the sum over subjects of what is known to be off. Both are in units of `scales`, the
+/// sampling error of each standard error. `None`: `m` is not positive definite.
 fn errors(
-    m: &DMatrix<f64>, halves: &[DMatrix<f64>], bias: &DMatrix<f64>, scales: &[f64],
+    m: &DMatrix<f64>, var: impl Fn(&DVector<f64>) -> f64, bias: &DMatrix<f64>, scales: &[f64],
 ) -> Option<Vec<(f64, f64)>> {
     let cov = m.clone().cholesky()?.inverse();
     let errors: Vec<(f64, f64)> = (0..cov.ncols())
         .map(|a| {
-            let c = cov.column(a);
-            let var: f64 = halves.iter().map(|d| (c.dot(&(d * c))).powi(2)).sum::<f64>() / 4.0;
+            let c = cov.column(a).into_owned();
             // `δ√C_aa / √C_aa = δC_aa / 2 C_aa`.
             let scale = 2.0 * cov[(a, a)] * scales[a];
-            (var.sqrt() / scale, c.dot(&(bias * c)).abs() / scale)
+            (var(&c).sqrt() / scale, c.dot(&(bias * &c)).abs() / scale)
         })
         .collect();
     errors.iter().all(|e| e.0.is_finite() && e.1.is_finite()).then_some(errors)
@@ -1375,7 +1432,8 @@ fn errors(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn covariance_step(
     x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
-    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], fit_modes: &[Option<Posterior>],
+    options: &FitOptions,
 ) -> Result<CovStepOutcome, String> {
     let timer = std::time::Instant::now();
     let n = x_hat.len();
@@ -1395,8 +1453,10 @@ pub(crate) fn covariance_step(
     // The posterior is the same whatever kernel fitted it: ferx's own set.
     let sampling = FitOptions { saem_kernel: SaemKernel::FERX, ..options.clone() };
     let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
-    let Setup { problems, places, subjects, lnp } =
-        setup(template, model, population, &params, &classes, &free, eta_hats, kappas, &sampling)?;
+    let Setup { problems, places, subjects, lnp } = setup(
+        template, model, population, &params, &classes, &free, eta_hats, kappas, fit_modes,
+        &sampling,
+    )?;
     let n_subjects = population.subjects.len();
     // A time or a switch moved by a theta through the prior alone leaves the likelihood given
     // the effects as it was; read by the data, its second derivative would miss the jump.
@@ -1459,23 +1519,47 @@ pub(crate) fn covariance_step(
                 }
                 states.push(state);
             }
-            // The two halves.
-            let weights = |ln_m: &dyn Fn(&Subj) -> f64| match lnp[i].is_empty() {
-                true => vec![1.0; states.len()],
-                false => posterior(states.iter().map(|s| lnp[i][s.class] + ln_m(s))),
-            };
-            let half = |h: usize| {
+            // Of each half: all its draws, then each batch.
+            let parts: Vec<_> = (states.iter())
+                .map(|s| [0, 1].map(|h| s.halves[h].controlled(&s.halves[1 - h], &s.local.ends)))
+                .collect();
+            let part = |h: usize, k: usize| {
+                let ln_m = |c: usize, s: &Subj| match (&s.weights, k) {
+                    // The importance draws of the batch's share of the chain.
+                    (Some(w), 1..) => {
+                        let logs = &w[h].logs;
+                        let upto =
+                            |k: usize| -> f64 { parts[c][h][1..=k].iter().map(|p| p.0).sum() };
+                        let at =
+                            |k: usize| (logs.len() as f64 * upto(k) / parts[c][h][0].0) as usize;
+                        let slice = &logs[at(k - 1)..at(k).max(at(k - 1) + 1).min(logs.len())];
+                        ln_sum(slice.iter().copied()) - (slice.len() as f64).pln()
+                    }
+                    _ => s.ln_m[h],
+                };
+                let weights = match lnp[i].is_empty() {
+                    true => vec![1.0; states.len()],
+                    false => posterior(
+                        (states.iter().enumerate()).map(|(c, s)| lnp[i][s.class] + ln_m(c, s)),
+                    ),
+                };
                 let mut m = zero();
-                for (state, w) in states.iter().zip(weights(&|s| s.ln_m[h])) {
+                for ((state, w), parts) in states.iter().zip(weights).zip(&parts) {
                     let c = state.class;
-                    let sums = &state.halves[h];
-                    let f = sums.controlled(&state.halves[1 - h], &state.local.ends);
-                    m.add(&f, sums.n, w, &places[c], &state.pi, &state.d2pi);
+                    let (n, f) = &parts[h][k];
+                    m.add(f, *n, w, &places[c], &state.pi, &state.d2pi);
                 }
-                m
+                (parts.first().map_or(0.0, |p| p[h][k].0), m)
             };
-            let (g, info, diff) = estimates(&data, &[half(0), half(1)]);
-            Some((g, info, diff))
+            let (g, info) = estimates(&data, &[part(0, 0).1, part(1, 0).1]);
+            let count = parts.first().map_or(1, |p| p[0].len());
+            let batches: Vec<_> = (0..2)
+                .flat_map(|h| (1..count).map(move |k| (h, k)))
+                .map(|(h, k)| part(h, k))
+                .collect();
+            let mean = (&g[0] + &g[1]) * 0.5;
+            let spread = deviations(&data, &mean, &batches);
+            Some((mean, info, spread))
         });
         if crate::cancel::is_cancelled(&options.cancel) {
             return Ok(CovStepOutcome::skipped());
@@ -1486,18 +1570,16 @@ pub(crate) fn covariance_step(
         let zero = || DMatrix::<f64>::zeros(p, p);
         let (mut info, mut s, mut noise_s) = (zero(), zero(), zero());
         let mut score = DVector::zeros(p);
-        let (mut halves, mut halves_s) =
-            (Vec::with_capacity(n_subjects), Vec::with_capacity(n_subjects));
-        for ([g0, g1], i, diff) in done {
-            let g = (&g0 + &g1) * 0.5;
+        let mut spread = Vec::with_capacity(n_subjects);
+        for (g, i, moved) in done {
             s.ger(1.0, &g, &g, 1.0);
-            halves_s.push(&g0 * g0.transpose() - &g1 * g1.transpose());
             // `E g g'` of a noisy `g` is too large by its variance.
-            let d = &g0 - &g1;
-            noise_s.ger(0.25, &d, &d, 1.0);
-            score += g;
+            for (_, d) in &moved {
+                noise_s.ger(1.0, d, d, 1.0);
+            }
+            score += &g;
             info += i;
-            halves.push(diff);
+            spread.push((g, moved));
         }
         // Parameter priors are part of the objective that was minimised; `add_hessian` is of
         // the OFV, twice the negative log-likelihood.
@@ -1512,13 +1594,25 @@ pub(crate) fn covariance_step(
                 },
             );
         }
+        // The variance of `c' I c` and of `c' S c`, subjects being independent.
+        let var_r = |c: &DVector<f64>| {
+            let moved = spread.iter().flat_map(|s| &s.1);
+            moved.map(|(x, _)| c.dot(&(x * c)).powi(2)).sum::<f64>()
+        };
+        let var_s = |c: &DVector<f64>| {
+            let one = |(g, moved): &(DVector<f64>, Vec<(DMatrix<f64>, DVector<f64>)>)| {
+                let g = c.dot(g);
+                moved.iter().map(|(_, d)| (2.0 * g * c.dot(d)).powi(2)).sum::<f64>()
+            };
+            spread.iter().map(one).sum::<f64>()
+        };
         // The errors of the matrices the method reads; `S` also where `I` gives none.
         let error_r = (method != CovarianceMethod::CrossProduct)
-            .then(|| errors(&info, &halves, &zero(), &own))
+            .then(|| errors(&info, var_r, &zero(), &own))
             .flatten();
         let lost_r = method != CovarianceMethod::CrossProduct && error_r.is_none();
         let error_s = (method != CovarianceMethod::Hessian || lost_r)
-            .then(|| errors(&s, &halves_s, &noise_s, &own))
+            .then(|| errors(&s, var_s, &noise_s, &own))
             .flatten();
         let worst = |e: &Option<Vec<(f64, f64)>>| {
             e.iter().flatten().fold((0.0f64, 0.0f64), |(m, b), e| (m.max(e.0), b.max(e.1)))
@@ -1528,13 +1622,12 @@ pub(crate) fn covariance_step(
             (r.0.max(s.0), r.1.max(s.1))
         };
         // An `I` that no number of draws will make positive definite: negative along a
-        // direction beyond its noise, from the subjects' halves, at the 95 % level of the intervals.
+        // direction beyond its noise at the 95 % level of the intervals.
         let indefinite = lost_r && {
             let eig = info.clone().symmetric_eigen();
             let k = eig.eigenvalues.imin();
             let v = eig.eigenvectors.column(k);
-            let noise: f64 = halves.iter().map(|d| v.dot(&(d * v)).powi(2)).sum::<f64>() / 4.0;
-            eig.eigenvalues[k] < -1.96 * noise.sqrt()
+            eig.eigenvalues[k] < -1.96 * var_r(&v.into_owned()).sqrt()
         };
         let missing =
             (lost_r && !indefinite) || (method != CovarianceMethod::Hessian && error_s.is_none());
@@ -1855,10 +1948,115 @@ mod tests {
                 m.add(&sums.f, sums.n, 1.0, &[0, 1, 2, 3, 4, 5], &none.0, &none.1);
                 m
             });
-            let (_, info, _) = estimates(&data, &halves);
+            let (_, info) = estimates(&data, &halves);
             let off = (&info - &truth).amax();
             assert!(off < 1e-5, "field x{multiple}: {off:e}\n{info}{truth}");
         }
+    }
+
+    /// Neighbouring batches become one as the draws grow, and the spread of the batches is the
+    /// batch-means variance of the mean: `Σ n_b (x_b − x̄)² / (N (K − 1))`.
+    #[test]
+    fn batches_give_the_batch_means_variance_of_the_mean() {
+        let one = DMatrix::zeros(1, 1);
+        let field = Field::new(DVector::zeros(1), &one, &one, &[one.clone()]);
+        let x: Vec<f64> = (0..1000).map(|i| (0.7 * i as f64).psin()).collect();
+        let mut sums = Sums::new(1);
+        for &x in &x {
+            let (score, gz) = (DVector::from_element(1, x), DVector::zeros(1));
+            let draw = Draw { v: one.clone(), score, gz };
+            sums.add(&draw, &field, &[false], &one, &DVector::zeros(0));
+        }
+        // 1000 draws in batches of 64, the last one short.
+        let parts = sums.controlled(&sums, &[]);
+        let sizes: Vec<f64> = parts[1..].iter().map(|p| p.0).collect();
+        let want: Vec<f64> = x.chunks(64).map(|c| c.len() as f64).collect();
+        assert_eq!(sizes, want);
+        let batches: Vec<_> = (parts[1..].iter())
+            .map(|(n, f)| {
+                let s = DVector::from_element(1, f[0] / n);
+                (*n, Moments { s, j: DMatrix::zeros(1, 1) })
+            })
+            .collect();
+        let got = deviations(&[false], &DVector::zeros(1), &batches);
+        let got: f64 = got.iter().map(|d| d.1[0] * d.1[0]).sum();
+        let mean = x.iter().sum::<f64>() / 1000.0;
+        let spread = (x.chunks(64))
+            .map(|c| c.len() as f64 * (c.iter().sum::<f64>() / c.len() as f64 - mean).powi(2));
+        let want = spread.sum::<f64>() / (1000.0 * 15.0);
+        assert!((got / want - 1.0).abs() < 1e-10, "{got} against {want}");
+    }
+
+    /// A flip-flop subject: the search from the prior's centre finds one mode, and the fit's
+    /// list adds the other.
+    #[test]
+    fn the_fits_modes_are_added_to_the_searched_ones() {
+        let source = "
+[parameters]
+  theta TVCL(4.0, 0.1, 100.0)
+  theta TVV(25.0, 1.0, 500.0)
+  theta TVKA(0.8, 0.01, 50.0)
+  omega ETA_CL ~ 0.04
+  omega ETA_V ~ 0.25
+  omega ETA_KA ~ 0.25
+  sigma PROP ~ 0.1 (sd)
+[individual_parameters]
+  CL = TVCL * exp(ETA_CL)
+  V = TVV * exp(ETA_V)
+  KA = TVKA * exp(ETA_KA)
+[structural_model]
+  pk one_cpt_oral(cl=CL, v=V, ka=KA)
+[error_model]
+  DV ~ proportional(PROP)
+";
+        // CL = 4, V = 25, KA = 0.8.
+        let mut data = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV\n1,0,.,1,100,1,1\n");
+        for t in [0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 24.0] {
+            let y = 100.0 * 0.8 / (25.0 * 0.64) * ((-0.16 * t).pexp() - (-0.8 * t).pexp());
+            data += &format!("1,{t},{y},0,.,1,0\n");
+        }
+        let path = tempfile::NamedTempFile::new().expect("file");
+        std::fs::write(path.path(), data).expect("write");
+        let (model, pop) = load(source, path.path().to_str().expect("path"));
+        let params = &model.default_params;
+        let x = pack_params(params);
+        // No search beyond the one from the prior's centre.
+        let sampling = FitOptions {
+            saem_kernel: SaemKernel::FERX,
+            saem_n_exploration: 0,
+            saem_n_convergence: 0,
+            ..Default::default()
+        };
+        // The same curve with absorption and elimination exchanged.
+        let (v, ka) = (25.0 * 0.16 / 0.8, 0.16);
+        let flipped = [0.0, (v / 25.0_f64).pln(), (ka / 0.8_f64).pln()];
+        let schedule =
+            crate::estimation::inner_optimizer::cacheable_schedule(&model, &pop.subjects[0]);
+        let fit = Posterior::at(
+            &model,
+            &pop.subjects[0],
+            params,
+            Some(&flipped),
+            schedule.as_ref(),
+            &sampling,
+        )
+        .expect("the other mode");
+        let problem = Problem {
+            model: &model,
+            template: params,
+            population: &pop,
+            params,
+            pt: PackedPoint::new(params, &x).expect("shape"),
+            free: estimated(params),
+            doubled: vec![0.2],
+            differenced: AtomicBool::new(false),
+        };
+        let modes = |fit| {
+            let eta = DVector::zeros(3);
+            let (_, at) = problem.start(0, &eta, None, fit, &sampling).expect("start");
+            at.expect("posterior").others.len()
+        };
+        assert_eq!((modes(None), modes(Some(&fit))), (0, 1));
     }
 
     /// The regression: a quantity that is a constant plus a multiple of variates of mean zero
@@ -1899,7 +2097,7 @@ mod tests {
             sums
         });
         let got = halves[0].controlled(&halves[1], &ends);
-        for (j, got) in got.iter().enumerate() {
+        for (j, got) in got[0].1.iter().enumerate() {
             let want = n as f64 * truth(j).0;
             assert!((got - want).abs() < 1e-8, "quantity {j}: {got} for {want}");
         }
@@ -1920,7 +2118,7 @@ mod tests {
         let etas = vec![DVector::zeros(model.n_eta); pop.subjects.len()];
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        covariance_step(&x, template, model, pop, &etas, kappas, &options)
+        covariance_step(&x, template, model, pop, &etas, kappas, &[], &options)
     }
 
     /// `∂U` and `∂²U` of `subject_joint_derivatives` against differences of `U`.
@@ -2147,7 +2345,7 @@ mod tests {
         let template = &model.default_params;
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &options);
+        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &[], &options);
         let cov = out.expect("served").matrix.expect("matrix");
         // Packed to natural: a logged theta or SD times its value, a variance `2ω²`.
         let natural = [4.0, 40.0, 2.0 * 0.05, 0.1];
@@ -2273,8 +2471,8 @@ mod tests {
             .collect();
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        let out =
-            covariance_step(&x, template, &model, &pop, &modes, &[], &options).expect("served");
+        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &[], &options)
+            .expect("served");
         let cov = out.matrix.clone().expect("matrix");
         for (a, exact) in grid_se(&model, &pop).into_iter().enumerate() {
             let got = cov[(a, a)].sqrt();
