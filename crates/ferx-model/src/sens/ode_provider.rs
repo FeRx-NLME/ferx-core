@@ -1518,7 +1518,7 @@ pub fn input_rate_ft<'a, T: crate::sens::num::vm::VmNum, G: crate::sens::num::Pk
             )
         });
         let mut dy = vec![lift(zero); ft.len()];
-        crate::ode::predictions::add_prepared_input_rate_forcing::<D<T>, _>(
+        crate::ode::predictions::add_input_rate_forcing_except_cumulative::<D<T>, _>(
             ode,
             pd,
             doses,
@@ -1528,6 +1528,8 @@ pub fn input_rate_ft<'a, T: crate::sens::num::vm::VmNum, G: crate::sens::num::Pk
             gate,
             D::<T> { v: t, g: [one] },
             lift(since.unwrap_or(t)),
+            &[],
+            false,
             &mut dy,
         );
         for (f, d) in ft.iter_mut().zip(&dy) {
@@ -1730,10 +1732,7 @@ fn restore_chz_rows<T: Copy>(ode: &OdeSpec, u: &mut [T], before: &[T]) {
 #[allow(clippy::too_many_arguments)]
 fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
     program: &crate::parser::model_parser::OdeRhsProgram,
-    n_states: usize,
-    // The injected cumulative-hazard accumulators (`OdeSpec::chz_state_slots`), held still
-    // through the run-in and projected out of its fixed point as the f64 path does (#1210).
-    chz: &[usize],
+    ode: &OdeSpec,
     dose: &crate::types::DoseEvent,
     f_bio: T,
     params: &[T],
@@ -1743,6 +1742,10 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
     inf: Option<(T, T)>,
     opts: &crate::ode::solver::OdeSolverOptions,
 ) -> Vec<T> {
+    let n_states = ode.n_states;
+    // The injected cumulative-hazard accumulators, held still through the run-in and projected out
+    // of its fixed point as the f64 path does (#1210).
+    let chz = &ode.chz_state_slots[..];
     // `assert!`, not `debug_assert!`: this guards a *future* widening of the routing, and the
     // consequence of the widening landing without #1210's masking is a silently wrong gradient
     // — FOCE/FOCEI converging to the wrong optimum rather than failing. A debug-only tripwire
@@ -1806,14 +1809,16 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
     // while the window sensitivity rides `b`. A nonlinear RHS fails the self-check and falls to
     // the pulse train below (the f64 value walk owns the #867 warning — this twin must not
     // double-count it, matching `equilibrate_ss_input_rate_state_g`).
-    let eq_opts = crate::ode::predictions::ss_equilibration_opts(opts);
-    let advance_unforced = |u0: &[T]| -> Option<Vec<T>> {
-        register_prog_jac!(&bare_rhs, pj_bare);
-        solve_ode_g_certified(&bare_rhs, u0, (0.0, dose.ii), params, &[dose.ii], &eq_opts)
-            .last()
-            .map(|p| p.u.clone())
-    };
-    let advance_forced = |u0: &[T]| -> Option<Vec<T>> {
+    let advance_unforced =
+        |u0: &[T], opts: &crate::ode::solver::OdeSolverOptions| -> Option<Vec<T>> {
+            register_prog_jac!(&bare_rhs, pj_bare);
+            solve_ode_g_certified(&bare_rhs, u0, (0.0, dose.ii), params, &[dose.ii], opts)
+                .last()
+                .map(|p| p.u.clone())
+        };
+    let advance_forced = |u0: &[T],
+                          opts: &crate::ode::solver::OdeSolverOptions|
+     -> Option<Vec<T>> {
         match inf {
             Some((inf_rate, inf_window)) => {
                 // Overlapping pulses (`T_inf > II`): `m` earlier ones run the whole cycle as
@@ -1844,7 +1849,7 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
                     (0.0, t_inf_val),
                     params,
                     &[t_inf_val],
-                    &eq_opts,
+                    opts,
                 )
                 .last()
                 .map(|p| p.u.clone())?;
@@ -1889,7 +1894,7 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
                         (0.0, quiet_val),
                         params,
                         &[quiet_val],
-                        &eq_opts,
+                        opts,
                     )
                     .last()
                     .map(|p| p.u.clone())?;
@@ -1900,171 +1905,21 @@ fn equilibrate_ss_state_g<T: crate::sens::num::vm::VmNum>(
                 let mut y = u0.to_vec();
                 y[cmt_idx] = y[cmt_idx] + f_bio * T::from_f64(dose.amt);
                 register_prog_jac!(&bare_rhs, pj_bare);
-                solve_ode_g_certified(&bare_rhs, &y, (0.0, dose.ii), params, &[dose.ii], &eq_opts)
+                solve_ode_g_certified(&bare_rhs, &y, (0.0, dose.ii), params, &[dose.ii], opts)
                     .last()
                     .map(|p| p.u.clone())
             }
         }
     };
-    // One cycle of the pulse train the fallback iterates, on production's own options: the
-    // active-rate window `[0, t_inf]` then the quiet decay `[0, II − t_inf]` for an infusion
-    // (`(inf_rate, inf_window)` the caller's `inf_eff[idx]`, #530/#419, the window crossed as a
-    // moving boundary), the pulse then one `II` of decay for a bolus. A stage whose solve fails
-    // leaves the state as it was, as production's loop does.
-    let cycle = |u0: &[T]| -> Option<Vec<T>> {
-        let mut u = u0.to_vec();
-        match inf {
-            Some((inf_rate, inf_window)) => {
-                // Overlapping pulses (`T_inf > II`): `m` earlier ones run the whole cycle as
-                // `held`, the newest for `r` (`dosing::ss_overlap_split_g`); `m = 0` otherwise.
-                let (m, inf_window) = crate::dosing::ss_overlap_split_g(inf_window, dose.ii);
-                let held = (m > 0).then(|| inf_rate * T::from_f64(m as f64));
-                let add_held = |du: &mut [T]| {
-                    if let (Some(h), true) = (held, cmt_idx < du.len()) {
-                        du[cmt_idx] = du[cmt_idx] + h;
-                    }
-                };
-                let w = inf_window.value_only();
-                T::span_hint(T::from_f64(0.0), w);
-                let t_inf_val = w.span_value();
-                let rate_forcing = held.map_or(inf_rate, |h| h + inf_rate);
-                let quiet = T::from_f64(dose.ii) - w;
-                let rhs_active = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
-                    bare_rhs(us, ps, t, du);
-                    if cmt_idx < du.len() {
-                        du[cmt_idx] = du[cmt_idx] + rate_forcing;
-                    }
-                };
-                register_prog_jac!(&rhs_active, pj_bare);
-                let sol = solve_ode_g_certified(
-                    &rhs_active,
-                    &u,
-                    (0.0, t_inf_val),
-                    params,
-                    &[t_inf_val],
-                    opts,
-                );
-                if let Some(last) = sol.last() {
-                    u.copy_from_slice(&last.u);
-                }
-                let dtinf = inf_window - w;
-                {
-                    // Before the switch the active leg's clock (`t = T_inf`, pulse `0`); after
-                    // it the quiet leg's, which re-opens at the MOVING window end: `TIME`
-                    // offset by `-dtinf`, pulse `-inf_window` -- the same `TAD`, a different
-                    // `TIME` (dropping the offset lost `dTIME/dT_inf` on a `TIME`-reading RHS).
-                    let mut before = |x: &[T], s: T, out: &mut [T]| {
-                        rhs_anchored_at(x, params, w, s, T::from_f64(0.0), out);
-                        add_held(out);
-                    };
-                    let mut after = |x: &[T], s: T, out: &mut [T]| {
-                        rhs_anchored_at(x, params, T::from_f64(0.0), s - dtinf, -inf_window, out);
-                        add_held(out);
-                    };
-                    cross_rate_switch_split(
-                        &mut u,
-                        dtinf,
-                        cmt_idx,
-                        &|_| inf_rate,
-                        &mut before,
-                        &mut after,
-                    );
-                }
-                if quiet.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) {
-                    let quiet_rhs = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
-                        rhs_anchored_at(us, ps, t, -dtinf, -inf_window, du);
-                        add_held(du);
-                    };
-                    let pj_quiet = ProgJac::new(program, f64::NAN, -w, chz);
-                    T::span_hint(T::from_f64(0.0), quiet);
-                    let quiet_val = quiet.span_value();
-                    register_prog_jac!(&quiet_rhs, pj_quiet);
-                    let sol = solve_ode_g_certified(
-                        &quiet_rhs,
-                        &u,
-                        (0.0, quiet_val),
-                        params,
-                        &[quiet_val],
-                        opts,
-                    );
-                    if let Some(last) = sol.last() {
-                        u.copy_from_slice(&last.u);
-                    }
-                }
-            }
-            None => {
-                u[cmt_idx] = u[cmt_idx] + f_bio * T::from_f64(dose.amt);
-                register_prog_jac!(&bare_rhs, pj_bare);
-                let sol =
-                    solve_ode_g_certified(&bare_rhs, &u, (0.0, dose.ii), params, &[dose.ii], opts);
-                if let Some(last) = sol.last() {
-                    u.copy_from_slice(&last.u);
-                }
-            }
-        }
-        Some(u)
-    };
-    // Overlapping infusion pulses: no simple equilibration, the zero state (mirrors production).
-    // A recording type (#2786) records the steady state as one call: the three maps once each,
-    // the search at run time (`ss_solve_g` itself, on the values), the derivatives implicit.
-    if T::RECORDS_BRANCHES {
-        let (chz_v, ii, eqo, n) = (chz.to_vec(), dose.ii, eq_opts.clone(), n_states);
-        let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
-            Box::new(move |maps| ss_solve_g::<f64>(&chz_v, n, ii, &eqo, maps[0], maps[1], maps[2]));
-        let maps: [&dyn Fn(&[T]) -> Option<Vec<T>>; 3] =
-            [&advance_unforced, &advance_forced, &cycle];
-        if let Some(r) = T::ss_fixed_point(n_states, chz, &vec![0.0; n_states], &maps, solve) {
-            return r.unwrap_or(u);
-        }
-    }
-    ss_solve_g::<T>(chz, n_states, dose.ii, &eq_opts, &advance_unforced, &advance_forced, &cycle)
-        .map_or(u, |(u, _)| u)
-}
-
-/// A plain-compartment steady state (`equilibrate_ss_state_g`) from its maps: the exact
-/// affine fixed point through `unforced`/`forced` (one `II` without and with the dose), else
-/// the pulse train — `cycle` iterated from the zero state until the trough converges, capped at
-/// `SS_EQUILIBRATION_CYCLES` — or, for overlapping infusion pulses, the zero state. Returns the
-/// state and what it is (`kernel_jit::Found`): the fixed point of `forced` (1) or of a
-/// converged `cycle` (2), whose derivatives a compiled plan takes implicitly (#2786); a capped
-/// train's last iterate, which it differentiates as the iteration; or the zero state.
-#[allow(clippy::too_many_arguments)]
-pub fn ss_solve_g<T: crate::sens::num::PkNum>(
-    chz: &[usize], n: usize, ii: f64, eq: &crate::ode::solver::OdeSolverOptions,
-    unforced: &dyn Fn(&[T]) -> Option<Vec<T>>, forced: &dyn Fn(&[T]) -> Option<Vec<T>>,
-    cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
-) -> Option<(Vec<T>, crate::parser::model_parser::rhs_regcode::kernel_jit::Found)> {
-    use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
-    if let Some(u_ss) = crate::ode::predictions::periodic_ss_fixed_point_pk::<T, _, _>(
-        chz, n, ii, eq.reltol, eq.abstol, unforced, forced,
-    ) {
-        crate::dosing::record_ss_equilibration_cycles(1);
-        return Some((u_ss, Found::Fixed(1)));
-    }
-    let mut u = vec![T::from_f64(0.0); n];
-    let mut prev = vec![0.0_f64; n];
-    let mut prev_t: Vec<T> = Vec::new();
-    let mut cur = vec![0.0_f64; n];
-    let mut cycles_run = 0usize;
-    let mut converged = false;
-    for c in 0..crate::dosing::SS_EQUILIBRATION_CYCLES {
-        u = cycle(&u)?;
-        cycles_run = c + 1;
-        if crate::sens::propagate::ss_dual_cycle_should_stop(
-            c,
-            &u,
-            &mut cur,
-            &mut prev,
-            &mut prev_t,
-        ) {
-            converged = true;
-            break;
-        }
-    }
-    crate::dosing::record_ss_equilibration_cycles(cycles_run);
-    let found =
-        if converged { Found::Fixed(2) } else { Found::Iterated { map: 2, count: cycles_run } };
-    Some((u, found))
+    let start = || init_seed(ode, params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
+    crate::ode::predictions::periodic_state_pk::<T>(
+        ode,
+        dose.ii,
+        opts,
+        &advance_unforced,
+        &advance_forced,
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<T>),
+    )
 }
 
 /// Dual steady-state trough for an `SS=1` **bolus** dose into a built-in absorption input-rate
@@ -2073,18 +1928,10 @@ pub fn ss_solve_g<T: crate::sens::num::PkNum>(
 /// `equilibrate_ss_state_g` (which serves the bolus/infusion-into-a-plain-compartment case).
 ///
 /// The dose does not enter as an instantaneous bolus; it drives the compartment through the
-/// absorption kernel `R_in(tad)` (transit/igd/weibull/first_order). On a **linear** disposition
-/// the periodic steady state is the closed-form fixed point `u_ss = (I − M)⁻¹·b`, carried over `T`
-/// by `periodic_ss_fixed_point_g`
-/// so `∂u_ss/∂(θ,η[,κ])` (and the 2nd order) fall out of the linear solve — exact analytic parity
-/// with production's fast path, and bit-identical in value. A **nonlinear** disposition fails the
-/// fixed point's self-check, so `equilibrate_ss_input_rate_g`
-/// solves the same `u = P(u)` by Anderson acceleration (#867), carrying the jets through its
-/// recursion + the dual Newton derivative correction. Only when *that* also declines — `ρ ≥ 1`, no
-/// periodic steady state — does this fall back to the explicit pulse-train iteration, carrying the
-/// same jets through its finite loop.
+/// absorption kernel `R_in(tad)` (transit/igd/weibull/first_order). The forced cycle is what differs
+/// from there; the steady state is found the same way (`periodic_state_pk`).
 ///
-/// Either way the returned trough is the pre-pulse SS carryover; the forward walk's
+/// The returned trough is the pre-pulse SS carryover; the forward walk's
 /// `add_prepared_input_rate_forcing` superposes the current + prior pulses' still-arriving tails
 /// on top (disjoint from this trough), exactly as on the f64 path. Bolus-record SS only — an SS
 /// infusion into absorption is rejected up front (`E_ABSORPTION_SS_INFUSION`), and the caller's
@@ -2144,9 +1991,11 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
     // One cycle from the local pulse's own record: the gate is a no-op (the f64 twin
     // `equilibrate_ss_input_rate` builds the same gate at `0.0`, with no EVID=3/4 floor).
     let gate = crate::ode::predictions::ResetGate::at_segment(&local_ss, f64::NEG_INFINITY, 0.0);
+    // Where the stretch of the cycle that is integrated starts.
+    let since = std::cell::Cell::new(T::from_f64(0.0));
     let forced = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
         disposition(us, ps, t, du);
-        crate::ode::predictions::add_prepared_input_rate_forcing::<T, _>(
+        crate::ode::predictions::add_input_rate_forcing_except_cumulative::<T, _>(
             ode,
             &prepared,
             &local_ss,
@@ -2155,7 +2004,9 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
             &[],
             gate,
             t,
-            t,
+            since.get(),
+            &[],
+            false,
             du,
         );
     };
@@ -2166,14 +2017,14 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
     // Tightened equilibration tolerance so the fixed-point trough — and its dual jets — stay
     // accurate as `ρ → 1` (mirrors the f64 `equilibrate_ss_input_rate`; #867). Bit-identical to the
     // f64 path because both floor the same way.
-    let eq_opts = crate::ode::predictions::ss_equilibration_opts(opts);
-    let advance =
-        |rhs: &crate::ode::solver::RhsG<'_, T>, pj: &ProgJac<'_, T>, u0: &[T]| -> Option<Vec<T>> {
-            register_prog_jac!(rhs, pj);
-            solve_ode_g_certified(rhs, u0, (0.0, ii), params, &[ii], &eq_opts)
-                .last()
-                .map(|p| p.u.clone())
-        };
+    let advance = |rhs: &crate::ode::solver::RhsG<'_, T>,
+                   pj: &ProgJac<'_, T>,
+                   u0: &[T],
+                   opts: &crate::ode::solver::OdeSolverOptions|
+     -> Option<Vec<T>> {
+        register_prog_jac!(rhs, pj);
+        solve_ode_g_certified(rhs, u0, (0.0, ii), params, &[ii], opts).last().map(|p| p.u.clone())
+    };
     // A pulse that arrives *inside* the cycle (`0 < lag + route lag < II`, #2786) is a kink of the
     // forced field: the one-cycle map integrated across it with a step sequence fixed at the
     // recording carries a derivative error `O(h·jump)` in the kink's position (the values stay
@@ -2197,131 +2048,47 @@ fn equilibrate_ss_input_rate_state_g<T: crate::sens::num::vm::VmNum>(
     let dose_mass = f_bio * T::from_f64(dose.amt);
     // One stretch of the forced cycle, from nominal `a` to nominal `b` (times that move with the
     // lag on a recording type, like the phase seed's).
-    let stretch = |u0: &[T], a: T, b: T| -> Option<Vec<T>> {
-        T::span_hint(a, b);
-        let (av, bv) = (a.span_value(), b.span_value());
-        register_prog_jac!(&forced, pj_forced);
-        let sol = solve_ode_g_certified(&forced, u0, (av, bv), params, &[bv], &eq_opts);
-        let _ = T::take_span();
-        sol.last().map(|p| p.u.clone())
-    };
-    let advance_forced = |u0: &[T]| -> Option<Vec<T>> {
-        if kinks.is_empty() {
-            return advance(&forced, &pj_forced, u0);
-        }
-        let mut y = u0.to_vec();
-        let mut at = T::from_f64(0.0);
-        for &(total, fi) in &kinks {
-            let pos = total.value_only();
-            y = stretch(&y, at, pos)?;
-            let dr = prepared.get(fi, 0);
-            let onset = |tau: T| dr.frac * dr.prep.rate_onset_continued(tau, dose_mass);
-            // The field at the kink without this pulse (the others' own onsets are their kinks).
-            // At the fixed clock `pos`: both sides of the switch share this field, so its
-            // explicit `dg/dt` cancels in the crossing (a `TIME`-reading row is exact, pinned by
-            // `a_lagged_ss_absorption_kink_on_a_clock_reading_rhs_has_the_exact_inner_hessian`).
-            let mut base = |x: &[T], _s: T, out: &mut [T]| forced(x, params, pos, out);
-            cross_rate_switch(&mut y, jet_only(total), cmt_idx, &onset, true, &mut base);
-            at = pos;
-        }
-        stretch(&y, at, T::from_f64(ii))
-    };
-    if let Some(u_ss) = crate::ode::predictions::equilibrate_ss_input_rate_pk::<T, _, _>(
-        chz,
-        n,
-        ii,
-        eq_opts.reltol,
-        eq_opts.abstol,
-        |u0| advance(&disposition, &pj_disposition, u0),
-        advance_forced,
-    ) {
-        return u_ss;
-    }
-
-    // ---- Fallback: explicit pulse-train iteration (no periodic steady state, ρ ≥ 1). ----
-    // Reached only when both the linear closed form and the Anderson solve declined (a nonlinear
-    // disposition *with* a steady state is solved by Anderson above, not here).
-    // Lay out `SS_EQUILIBRATION_CYCLES` past **non-SS** pulses at 0, II, 2II, … and integrate
-    // segment-by-segment from a zero state; `R_in` is re-evaluated by absolute pulse age so an
-    // absorption tail longer than `II` keeps contributing across cycle boundaries (mirrors the
-    // f64 `equilibrate_ss_state` input-rate fallback). The dual jets ride the finite loop.
-    let n_pulses = crate::dosing::SS_EQUILIBRATION_CYCLES;
-    let local_doses: Vec<crate::types::DoseEvent> = (0..n_pulses)
-        .map(|m| {
-            crate::types::DoseEvent::new(m as f64 * ii, dose.amt, dose.cmt_raw(), 0.0, false, 0.0)
-        })
-        .collect();
-    // A lagged dose staggers each synthetic pulse by the (clamped) lag, as the f64 twin does.
-    let route0 = ode
-        .input_rate
-        .iter()
-        .find(|f| f.cmt == dose.cmt_idx())
-        .map_or(T::from_f64(0.0), |f| f.route_lag(params));
-    // The clamped lag as a constant of the point (no derivative: the f64 twin's), computed from
-    // the inputs on every evaluation with its comparisons as branches, not read as a value.
-    let train_lag = if lag.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) {
-        let room = T::from_f64(ii) - route0;
-        let room = if room.br_cmp_c(crate::sens::num::BranchCmp::Gt, 0.0) {
-            room
-        } else {
-            T::from_f64(0.0)
+    let stretch =
+        |u0: &[T], a: T, b: T, opts: &crate::ode::solver::OdeSolverOptions| -> Option<Vec<T>> {
+            since.set(a);
+            T::span_hint(a, b);
+            let (av, bv) = (a.span_value(), b.span_value());
+            register_prog_jac!(&forced, pj_forced);
+            let sol = solve_ode_g_certified(&forced, u0, (av, bv), params, &[bv], opts);
+            let _ = T::take_span();
+            sol.last().map(|p| p.u.clone())
         };
-        if lag.br_cmp(crate::sens::num::BranchCmp::Lt, room) { lag } else { room }.value_only()
-    } else {
-        T::from_f64(0.0)
-    };
-    let lags = vec![train_lag; n_pulses];
-    let fbios = vec![f_bio; n_pulses];
-    // Non-SS synthetic pulses: no `SS=1` record and no EVID=3/4 reset, so nothing to reach.
-    let gate = crate::ode::predictions::ResetGate::at_segment(
-        &local_doses,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    );
-    let train = |us: &[T], ps: &[T], t: T, du: &mut [T]| {
-        disposition(us, ps, t, du);
-        crate::ode::predictions::add_prepared_input_rate_forcing::<T, _>(
-            ode,
-            &prepared,
-            &local_doses,
-            &lags,
-            &fbios,
-            &[],
-            gate,
-            t,
-            t,
-            du,
-        );
-    };
-    let pj_train = ProgJac::new(program, f64::NAN, T::from_f64(0.0), chz).with_forcing_ft(
-        input_rate_ft(ode, &prepared, &local_doses, &lags, &fbios, &[], gate, None),
-    );
-    let mut u = vec![T::from_f64(0.0); n];
-    let mut prev = vec![0.0_f64; n];
-    let mut prev_t: Vec<T> = Vec::new();
-    let mut cur = vec![0.0_f64; n];
-    let mut cycles_run = 0usize;
-    for m in 0..n_pulses {
-        let seg_start = m as f64 * ii;
-        let seg_end = seg_start + ii;
-        register_prog_jac!(&train, pj_train);
-        let sol = solve_ode_g_certified(&train, &u, (seg_start, seg_end), params, &[seg_end], opts);
-        if let Some(last) = sol.last() {
-            u.copy_from_slice(&last.u);
-        }
-        cycles_run = m + 1;
-        if crate::sens::propagate::ss_dual_cycle_should_stop(
-            m,
-            &u,
-            &mut cur,
-            &mut prev,
-            &mut prev_t,
-        ) {
-            break;
-        }
-    }
-    crate::dosing::record_ss_equilibration_cycles(cycles_run);
-    u
+    let advance_forced =
+        |u0: &[T], opts: &crate::ode::solver::OdeSolverOptions| -> Option<Vec<T>> {
+            if kinks.is_empty() {
+                return advance(&forced, &pj_forced, u0, opts);
+            }
+            let mut y = u0.to_vec();
+            let mut at = T::from_f64(0.0);
+            for &(total, fi) in &kinks {
+                let pos = total.value_only();
+                y = stretch(&y, at, pos, opts)?;
+                let dr = prepared.get(fi, 0);
+                let onset = |tau: T| dr.frac * dr.prep.rate_onset_continued(tau, dose_mass);
+                // The field at the kink without this pulse (the others' own onsets are their kinks).
+                // At the fixed clock `pos`: both sides of the switch share this field, so its
+                // explicit `dg/dt` cancels in the crossing (a `TIME`-reading row is exact, pinned by
+                // `a_lagged_ss_absorption_kink_on_a_clock_reading_rhs_has_the_exact_inner_hessian`).
+                let mut base = |x: &[T], _s: T, out: &mut [T]| forced(x, params, pos, out);
+                cross_rate_switch(&mut y, jet_only(total), cmt_idx, &onset, true, &mut base);
+                at = pos;
+            }
+            stretch(&y, at, T::from_f64(ii), opts)
+        };
+    let start = || init_seed(ode, params).unwrap_or_else(|| vec![T::from_f64(0.0); ode.n_states]);
+    crate::ode::predictions::periodic_state_pk::<T>(
+        ode,
+        ii,
+        opts,
+        &|u0, opts| advance(&disposition, &pj_disposition, u0, opts),
+        &advance_forced,
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<T>),
+    )
 }
 
 /// Extend a state `u` — already integrated to the fixed nominal bound `t_val` under `rhs` —
@@ -4048,8 +3815,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 } else {
                     equilibrate_ss_state_g::<T>(
                         program,
-                        n_states,
-                        &ode.chz_state_slots,
+                        ode,
                         d,
                         f_bio_at_dose[idx],
                         &pk_at_dose[idx],
@@ -4766,8 +4532,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             let chz_before = chz_rows(ode, &u);
             let trough = equilibrate_ss_state_g::<T>(
                 program,
-                n_states,
-                &ode.chz_state_slots,
+                ode,
                 d,
                 f_bio_at_dose[idx],
                 &pk_at_dose[idx],

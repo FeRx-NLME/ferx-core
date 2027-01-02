@@ -147,12 +147,12 @@ fn fit_on_ss_absorption_converges() {
 
 /// A **saturable (Michaelis–Menten) SS-absorption model dosed above its elimination capacity**: the
 /// dataset's mean absorbed input (AMT/II = 100/8 = 12.5) *exceeds* `Vmax = 10`, so no periodic
-/// steady state exists — the Anderson fixed-point solve (#867) correctly declines, equilibration
+/// steady state exists — the search for one (#867) correctly declines, equilibration
 /// falls to the capped pulse train, and a non-convergence warning is raised. This drives the full
 /// public `simulate` path and asserts the warning reaches `SimulationOutput.warnings` (the
 /// api-boundary drain) rather than being swallowed silently. Fast (an evaluation-only simulate, no
 /// convergence loop), so it is not slow-gated. The predictor-level detection and the converging
-/// (Anderson-solved) case are unit-tested in `ode::predictions::tests` (`ss_input_rate_*`).
+/// case are unit-tested in `ode::predictions::tests` (`ss_input_rate_*`).
 const SS_MM_NO_STEADY_STATE_MODEL: &str = r#"
 [parameters]
   theta TVVMAX(10.0, 1.0, 100.0)
@@ -188,7 +188,7 @@ const SS_MM_NO_STEADY_STATE_MODEL: &str = r#"
 // ── #867: nonlinear (Michaelis–Menten) SS-absorption vs NONMEM ────────────────────────────────
 //
 // A saturable disposition declines the linear closed form, so ferx solves the periodic steady
-// state by Anderson acceleration of the one-cycle fixed point (#867). This anchors that solve
+// state by Newton's method on the one-cycle map (#867). This anchors that solve
 // against NONMEM 7.6.0's own general-ODE (`ADVAN13`) steady-state solver.
 //
 // `first_order(ka)` appears directly in `central` (its `R_in` is the appearance rate of a

@@ -26,9 +26,7 @@
 //! mean, the covariance and the Jacobian all carry exact derivatives. Matrices are flat
 //! row-major `Vec<T>`; the state is a handful of compartments.
 
-use crate::dosing::{
-    is_real_infusion, note_ss_nonconvergence_if_capped, SsStopTracker, SS_EQUILIBRATION_CYCLES,
-};
+use crate::dosing::is_real_infusion;
 use crate::ode::linear_pair::{at, LinearPair};
 use crate::ode::predictions::active_infusion_doses_g;
 use crate::ode::solver::{
@@ -38,7 +36,6 @@ use crate::sens::jet::DualT;
 use crate::sens::linsolve::structural_zero;
 use crate::sens::num::vm::VmNum;
 use crate::sens::num::BranchCmp;
-use crate::sens::num::NonRecRead;
 use crate::types::DoseEvent;
 use std::cell::RefCell;
 
@@ -455,15 +452,17 @@ fn point_time<T: VmNum>(t: f64, end: T) -> T {
 ///
 /// A cycle is *(apply the dose; integrate `II`)* on the ODE path's cycle-local clock (bolus, or an
 /// `F`-reshaped active window then a quiet one, `equilibrate_ss_pk_state`), and the steady pair its
-/// fixed point ([`ss_pair`]). A recording type records the cycle map once and the search on the
-/// values, differentiating the pair implicitly.
+/// fixed point ([`crate::dosing::periodic_state`]).
 ///
 /// Returns the zero pair for the shapes the ODE run-in also declines: `II ≤ 0` or a compartment
 /// outside the state vector.
 fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
-    system: &System<'_, T, R>, dose: &DoseEvent, f_bio: T, (inf_rate, t_inf): (T, T),
+    system: &System<'_, T, R>, initial_state: &[T], dose: &DoseEvent, f_bio: T,
+    (inf_rate, t_inf): (T, T),
 ) -> (Vec<T>, Mat<T>) {
     let n = system.q_diag.len();
+    let opts = crate::ode::predictions::ss_equilibration_opts(system.opts);
+    let settling = System { opts: &opts, lifted: system.lifted.clone(), linear: None, ..*system };
     let zero = T::from_f64(0.0);
     let cmt_idx = dose.cmt_idx();
     if dose.ii <= 0.0 || cmt_idx >= n {
@@ -498,7 +497,7 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
         .as_ref()
         .map(|l| windows.iter().map(|w| l.over(w.1, w.0)).collect::<Vec<_>>());
     // One cycle of the train on the pair: the dose, then its interval.
-    let cycle = |z: &[T]| -> Option<Vec<T>> {
+    let cycle = |z: &[T], system: &System<'_, T, R>| -> Option<Vec<T>> {
         let mut z = z.to_vec();
         if !is_inf {
             z[cmt_idx] = z[cmt_idx] + f_bio * T::from_f64(dose.amt);
@@ -517,124 +516,22 @@ fn equilibrate_ss_ekf<T: VmNum, R: EkfRhs>(
         }
         Some(z)
     };
-    let (dim, reltol) = (at(n, n, 0), system.opts.reltol);
-    // A recording type (#2786) records the steady state as one call: the cycle map once, the
-    // search on the values at run time, the derivatives implicit.
-    let z = if T::RECORDS_BRANCHES {
-        let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
-            Box::new(move |maps| ss_pair::<f64>(n, reltol, maps[0]));
-        match T::ss_fixed_point(dim, &[], &vec![0.0; dim], &[&cycle], solve) {
-            Some(r) => r,
-            None => unreachable!("a recording type records a fixed-point call"),
-        }
-    } else {
-        ss_pair::<T>(n, reltol, &cycle).map(|(z, _)| z)
+    // The mean first, in which the variance has no part, then the pair. A linear system's cycle has
+    // no tolerance.
+    let tight = (opts.reltol, opts.abstol);
+    let own = (system.opts.reltol, system.opts.abstol);
+    let rough = if flows.is_some() { tight } else { own };
+    let tol = crate::dosing::CycleTolerance { tight, rough };
+    let (tight, rough) = (|z: &[T]| cycle(z, &settling), |z: &[T]| cycle(z, system));
+    let stages = vec![n, at(n, n, 0)];
+    let start = |empty: &[T]| {
+        let mut z = empty.to_vec();
+        z[..initial_state.len()].copy_from_slice(initial_state);
+        Some(z)
     };
-    let z = z.unwrap_or_else(|| vec![zero; dim]);
+    let start = (!initial_state.is_empty()).then_some(&start as crate::dosing::Cycle<'_, T>);
+    let z = crate::dosing::periodic_state(stages, dose.ii, tol, &[&tight, &rough], start);
     (z[..n].to_vec(), variance_of(&z, n))
-}
-
-/// The steady pair of [`equilibrate_ss_ekf`]: the mean's fixed point first, in which the variance
-/// has no part, then from there the pair's, whose variance has an affine cycle ([`settle`]).
-/// [`ss_train`] where one of them is not found.
-fn ss_pair<T: VmNum>(
-    n: usize, reltol: f64, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
-) -> Option<(Vec<T>, crate::parser::model_parser::rhs_regcode::kernel_jit::Found)> {
-    use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
-    let dim = at(n, n, 0);
-    let mut z = vec![T::from_f64(0.0); dim];
-    let found = [n, dim].iter().try_for_each(|&free| settle(&mut z, free, reltol, cycle));
-    match found {
-        Some(()) => Some((z, Found::Fixed(0))),
-        None => ss_train(dim, cycle),
-    }
-}
-
-/// Moves the first `free` entries of `z` to where `cycle` keeps them, by Newton's method. Its matrix is
-/// measured by increments of `√reltol`, which balance the curvature with the solver's error, and
-/// measured again when a step leaves more than half of the gap (own choice); the matrix only steers
-/// the search. Under a saturable elimination the gap is convex and falls with the amount, so the
-/// steps from zero rise to the fixed point and never pass it. A step that widens the gap gives way
-/// to the cycle's own. `None` after [`SS_EQUILIBRATION_CYCLES`] steps.
-fn settle<T: VmNum>(
-    z: &mut [T], free: usize, reltol: f64, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
-) -> Option<()> {
-    let size = |x: &[T]| x.iter().fold(0.0f64, |a, x| a.max(x.plain().abs()));
-    let gap_of = |z: &[T], image: &[T]| -> Vec<T> {
-        image[..free].iter().zip(z).map(|(&to, &from)| to - from).collect()
-    };
-    let mut image = cycle(z)?;
-    let mut matrix: Vec<T> = Vec::new();
-    let mut tracker = SsStopTracker::default();
-    let mut before = f64::INFINITY;
-    for step in 0..SS_EQUILIBRATION_CYCLES {
-        let gap = gap_of(z, &image);
-        let left = size(&gap);
-        if left > 0.5 * before || matrix.is_empty() {
-            matrix.resize(free * free, T::from_f64(0.0));
-            for k in 0..free {
-                let scale = [&[z[k], image[k]], &*z, &image[..]].map(size);
-                let by = scale.into_iter().find(|&s| s > 0.0).map_or(1.0, |s| s * reltol.sqrt());
-                let from = z[k];
-                z[k] = from + T::from_f64(by);
-                let moved = gap_of(z, &cycle(z)?);
-                z[k] = from;
-                for (r, (&to, &at)) in moved.iter().zip(&gap).enumerate() {
-                    matrix[r * free + k] = (at - to) * T::from_f64(1.0 / by);
-                }
-            }
-        }
-        before = left;
-        let moves = crate::sens::linsolve::solve_linear_system_g(&matrix, &gap, free)?;
-        let train = image;
-        z.iter_mut().zip(moves).for_each(|(z, by)| *z = *z + by);
-        image = cycle(z)?;
-        let widened = !(size(&gap_of(z, &image)) <= left);
-        if widened {
-            z[..free].copy_from_slice(&train[..free]);
-            image = cycle(z)?;
-        }
-        let values: Vec<f64> = z[..free].iter().map(|z| z.plain()).collect();
-        if tracker.should_stop(step, &values) {
-            return Some(());
-        }
-    }
-    None
-}
-
-/// The pulse train of [`equilibrate_ss_ekf`]: `cycle` applied from the zero pair until the
-/// concatenated `(u, P)` stops moving by [`SsStopTracker`]'s criterion (read on the values) or
-/// [`SS_EQUILIBRATION_CYCLES`] is spent, with the #867 non-convergence warning on a spent cap.
-/// The pair and what it is for a compiled plan's derivatives (`Found`): the fixed point of
-/// `cycle`, or the capped train's last iterate.
-///
-/// Non-recording: run at `f64` by a recording's run-time search (`T::ss_fixed_point`'s
-/// `solve`), and at `T` only in `equilibrate_ss_ekf`'s `!T::RECORDS_BRANCHES` arm.
-fn ss_train<T: VmNum>(
-    dim: usize, cycle: &dyn Fn(&[T]) -> Option<Vec<T>>,
-) -> Option<(Vec<T>, crate::parser::model_parser::rhs_regcode::kernel_jit::Found)> {
-    use crate::parser::model_parser::rhs_regcode::kernel_jit::Found;
-    let mut z = vec![T::from_f64(0.0); dim];
-    let mut tracker = SsStopTracker::default();
-    let mut converged = false;
-    let mut cycles_run = 0;
-    let mut pair = vec![0.0f64; dim];
-    for m in 0..SS_EQUILIBRATION_CYCLES {
-        z = cycle(&z)?;
-        cycles_run = m + 1;
-        for (x, y) in pair.iter_mut().zip(&z) {
-            *x = y.plain();
-        }
-        if tracker.should_stop(m, &pair) {
-            converged = true;
-            break;
-        }
-    }
-    let (incr_prev, incr_last, incr_mag) = tracker.recent_increments();
-    note_ss_nonconvergence_if_capped(converged, incr_prev, incr_last, incr_mag);
-    let found =
-        if converged { Found::Fixed(0) } else { Found::Iterated { map: 0, count: cycles_run } };
-    Some((z, found))
 }
 
 /// An infusion's bioavailable `(rate, window)` (#419) as `T`s, the value
@@ -971,8 +868,13 @@ pub fn solve_ekf_correlated_g<T: VmNum, R: EkfRhs>(
                         // record's own dose then lands on it below (bolus) or through
                         // `active_infusions` (infusion), exactly as on the ODE path.
                         if dose.ss && dose.ii > 0.0 {
-                            let (u_ss, p_ss) =
-                                equilibrate_ss_ekf(&system, dose, dose_f_bio[di], inf[di]);
+                            let (u_ss, p_ss) = equilibrate_ss_ekf(
+                                &system,
+                                initial_state,
+                                dose,
+                                dose_f_bio[di],
+                                inf[di],
+                            );
                             u.copy_from_slice(&u_ss);
                             p_mat = p_ss;
                             // A state replaced by its steady state knows no earlier record.
@@ -1164,7 +1066,7 @@ pub fn solve_ekf_correlated_g<T: VmNum, R: EkfRhs>(
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::sens::num::PkNum;
+    use crate::sens::num::{NonRecRead, PkNum};
     use approx::assert_relative_eq;
 
     /// A hand-written `f64` right-hand side as an [`EkfRhs`]: the tests' closures are not
@@ -2604,7 +2506,7 @@ pub mod tests {
                 doses,
                 &obs_times,
                 &vec![0.01; obs_times.len()],
-                OdeSolverOptions::default(),
+                OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..Default::default() },
             )
         };
         let (got, want, was) = (run(&ss), run(&train), run(&single));
@@ -2806,7 +2708,7 @@ pub mod tests {
                 doses,
                 &obs_times,
                 &vec![0.01; obs_times.len()],
-                OdeSolverOptions::default(),
+                OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..Default::default() },
             )
         };
         let (got, want, was) = (run(&ss), run(&train), run(&single));
@@ -2937,7 +2839,7 @@ pub mod tests {
                     doses,
                     &obs_times,
                     &vec![0.01; obs_times.len()],
-                    OdeSolverOptions::default(),
+                    OdeSolverOptions { abstol: 1e-12, reltol: 1e-10, ..Default::default() },
                 )
             };
             let (got, want, was) = (run(&ss), run(&train), run(&single));
