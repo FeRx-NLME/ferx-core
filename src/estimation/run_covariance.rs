@@ -342,7 +342,6 @@ fn run_covariance_resolved(
             &h_matrices,
             &kappas,
             options,
-            &[],
             None,
         );
         (out, None)

@@ -1091,7 +1091,7 @@ impl Problem<'_> {
     /// one from a draw of the prior.
     fn start(
         &self, i: usize, eta: &DVector<f64>, kappa: Option<&Vec<DVector<f64>>>,
-        fit: Option<&Posterior>, sampling: &FitOptions,
+        sampling: &FitOptions,
     ) -> Option<(Local, Option<Posterior>)> {
         let (model, subject, params) = (self.model, &self.population.subjects[i], self.params);
         let stacked = stacked_mode(model, subject, eta, kappa)?.into_owned();
@@ -1101,7 +1101,7 @@ impl Problem<'_> {
         let set = sampling.saem_kernel;
         // A density with a positive edge keeps the walk, as in the fit.
         let mut at = (edge_kind(model).is_none())
-            .then(|| served(model, subject, params, &warm, fit, set, schedule, sampling))
+            .then(|| served(model, subject, params, &warm, None, set, schedule, sampling))
             .flatten();
         let seed = sampling.saem_seed.unwrap_or(12345);
         let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(seed, &[SEARCH_TAG, i as u64]));
@@ -1235,8 +1235,7 @@ fn posterior(joint: impl Iterator<Item = f64> + Clone) -> Vec<f64> {
 fn setup<'a>(
     template: &'a ModelParameters, model: &'a CompiledModel, population: &'a Population,
     params: &ModelParameters, classes: &'a [(ModelParameters, Vec<f64>)], free: &[usize],
-    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], fit_modes: &[Option<Posterior>],
-    sampling: &'a FitOptions,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], sampling: &'a FitOptions,
 ) -> Result<Setup<'a>, String> {
     if eta_hats.len() != population.subjects.len() {
         return Err("no mode for every subject".into());
@@ -1303,8 +1302,7 @@ fn setup<'a>(
                 Some((eval, m)) => (&eval.etas_by_class[c][i], m.kappas[c].get(i)),
                 None => (&eta_hats[i], kappas.get(i)),
             };
-            let fit = fit_modes.get(c * n_subjects + i).and_then(Option::as_ref);
-            let (local, at) = problem.start(i, eta, kappa, fit, sampling)?;
+            let (local, at) = problem.start(i, eta, kappa, sampling)?;
             let kappa = kappa.map_or(&[][..], Vec::as_slice);
             let chains = [0, 1].map(|h| {
                 Sampler::new(
@@ -1481,8 +1479,7 @@ fn total((parts, bias): &(Vec<f64>, f64)) -> f64 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn covariance_step(
     x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
-    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], fit_modes: &[Option<Posterior>],
-    options: &FitOptions,
+    eta_hats: &[DVector<f64>], kappas: &[Vec<DVector<f64>>], options: &FitOptions,
 ) -> Result<CovStepOutcome, String> {
     let timer = std::time::Instant::now();
     let n = x_hat.len();
@@ -1502,10 +1499,8 @@ pub(crate) fn covariance_step(
     // The posterior is the same whatever kernel fitted it: ferx's own set.
     let sampling = FitOptions { saem_kernel: SaemKernel::FERX, ..options.clone() };
     let guard = |c: usize| mixture.is_some().then(|| MixtureClassGuard::enter(c + 1));
-    let Setup { problems, places, subjects, lnp } = setup(
-        template, model, population, &params, &classes, &free, eta_hats, kappas, fit_modes,
-        &sampling,
-    )?;
+    let Setup { problems, places, subjects, lnp } =
+        setup(template, model, population, &params, &classes, &free, eta_hats, kappas, &sampling)?;
     let n_subjects = population.subjects.len();
     // A time or a switch moved by a theta through the prior alone leaves the likelihood given
     // the effects as it was; read by the data, its second derivative would miss the jump.
@@ -2081,78 +2076,6 @@ mod tests {
         is([1.0, 0.25, 0.25, 0.0], 1.0, [200, 100, 100, 100]);
         is([1.0, 0.25, 0.25, 0.0], 0.9, [200, 124, 124, 100]);
         assert_eq!(allocate(&draws, &one([9.0, 0.0, 0.0, 0.0]), 1.0, 150)[0], 150);
-    }
-
-    /// A flip-flop subject: the search from the prior's centre finds one mode, and the fit's
-    /// list adds the other.
-    #[test]
-    fn the_fits_modes_are_added_to_the_searched_ones() {
-        let source = "
-[parameters]
-  theta TVCL(4.0, 0.1, 100.0)
-  theta TVV(25.0, 1.0, 500.0)
-  theta TVKA(0.8, 0.01, 50.0)
-  omega ETA_CL ~ 0.04
-  omega ETA_V ~ 0.25
-  omega ETA_KA ~ 0.25
-  sigma PROP ~ 0.1 (sd)
-[individual_parameters]
-  CL = TVCL * exp(ETA_CL)
-  V = TVV * exp(ETA_V)
-  KA = TVKA * exp(ETA_KA)
-[structural_model]
-  pk one_cpt_oral(cl=CL, v=V, ka=KA)
-[error_model]
-  DV ~ proportional(PROP)
-";
-        // CL = 4, V = 25, KA = 0.8.
-        let mut data = String::from("ID,TIME,DV,EVID,AMT,CMT,MDV\n1,0,.,1,100,1,1\n");
-        for t in [0.5_f64, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 24.0] {
-            let y = 100.0 * 0.8 / (25.0 * 0.64) * ((-0.16 * t).pexp() - (-0.8 * t).pexp());
-            data += &format!("1,{t},{y},0,.,1,0\n");
-        }
-        let path = tempfile::NamedTempFile::new().expect("file");
-        std::fs::write(path.path(), data).expect("write");
-        let (model, pop) = load(source, path.path().to_str().expect("path"));
-        let params = &model.default_params;
-        let x = pack_params(params);
-        // No search beyond the one from the prior's centre.
-        let sampling = FitOptions {
-            saem_kernel: SaemKernel::FERX,
-            saem_n_exploration: 0,
-            saem_n_convergence: 0,
-            ..Default::default()
-        };
-        // The same curve with absorption and elimination exchanged.
-        let (v, ka) = (25.0 * 0.16 / 0.8, 0.16);
-        let flipped = [0.0, (v / 25.0_f64).pln(), (ka / 0.8_f64).pln()];
-        let schedule =
-            crate::estimation::inner_optimizer::cacheable_schedule(&model, &pop.subjects[0]);
-        let fit = Posterior::at(
-            &model,
-            &pop.subjects[0],
-            params,
-            Some(&flipped),
-            schedule.as_ref(),
-            &sampling,
-        )
-        .expect("the other mode");
-        let problem = Problem {
-            model: &model,
-            template: params,
-            population: &pop,
-            params,
-            pt: PackedPoint::new(params, &x).expect("shape"),
-            free: estimated(params),
-            doubled: vec![0.2],
-            differenced: AtomicBool::new(false),
-        };
-        let modes = |fit| {
-            let eta = DVector::zeros(3);
-            let (_, at) = problem.start(0, &eta, None, fit, &sampling).expect("start");
-            at.expect("posterior").others.len()
-        };
-        assert_eq!((modes(None), modes(Some(&fit))), (0, 1));
     }
 
     /// The regression: a quantity that is a constant plus a multiple of variates of mean zero

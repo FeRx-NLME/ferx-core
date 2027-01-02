@@ -9153,7 +9153,7 @@ pub fn run_saem(
 
     // ---- Covariance step ----
     let packed = pack_params(&final_params);
-    let out = crate::estimation::covariance::run_saem_covariance_step(
+    let out = crate::estimation::covariance::run_covariance_step(
         ofv,
         &packed,
         &final_params,
@@ -9163,7 +9163,6 @@ pub fn run_saem(
         &h_matrices,
         &final_kappas,
         options,
-        if set.has(SaemMove::Jump) { &hmc.at } else { &[] },
         verbose.then_some("Running covariance step..."),
     );
     let crate::estimation::covariance::CovStepOutcome {

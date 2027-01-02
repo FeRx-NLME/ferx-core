@@ -23,7 +23,6 @@ use crate::estimation::cov_diagnostics::{
 use crate::estimation::inner_optimizer::find_ebe_for_stage;
 use crate::estimation::outer_optimizer::pop_nll_opts;
 use crate::estimation::parameterization::{compute_mu_k, *};
-use crate::estimation::saem_hmc::Posterior;
 use crate::types::*;
 use nalgebra::{DMatrix, DVector, SymmetricEigen};
 use rayon::prelude::*;
@@ -4146,7 +4145,7 @@ pub(crate) fn pre_fit_covariance_cost_note(
 pub(crate) fn run_covariance_step_inner(
     x_hat: &[f64], template: &ModelParameters, model: &CompiledModel, population: &Population,
     eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>], kappas: &[Vec<DVector<f64>>],
-    options: &FitOptions, fit_modes: &[Option<Posterior>], pre_msg: Option<&str>,
+    options: &FitOptions, pre_msg: Option<&str>,
 ) -> CovStepOutcome {
     #[cfg(test)]
     COV_STEPS_RUN.with(|c| c.set(c.get() + 1));
@@ -4182,7 +4181,7 @@ pub(crate) fn run_covariance_step_inner(
     // SAEM takes its standard errors from its own likelihood and from nothing else.
     if fit_method == crate::types::EstimationMethod::Saem {
         let mut out = crate::estimation::saem_se::covariance_step(
-            x_hat, template, model, population, eta_hats, kappas, fit_modes, options,
+            x_hat, template, model, population, eta_hats, kappas, options,
         )
         .unwrap_or_else(|reason| {
             let mut out = CovStepOutcome::skipped();
@@ -4307,8 +4306,6 @@ thread_local! {
 /// `wall_time_secs = 0.0`, no warnings) — exactly what the old inline `else` arm
 /// produced. `pre_msg` is only evaluated/printed when the gate is open.
 ///
-/// `fit_modes`: the modes a SAEM fit with `jump` holds, `class·n + i`; empty for any other.
-///
 /// `ofv`: what the estimator scores its estimates at (VI: its bound). Where that is not usable
 /// ([`ofv_is_valid`](crate::estimation::outer_policy::ofv_is_valid)) no step is run: it would
 /// invert the curvature of something that was rejected there. The step's own solves can be
@@ -4319,21 +4316,6 @@ pub(crate) fn run_covariance_step(
     ofv: f64, x_hat: &[f64], template: &ModelParameters, model: &CompiledModel,
     population: &Population, eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
     kappas: &[Vec<DVector<f64>>], options: &FitOptions, pre_msg: Option<&str>,
-) -> CovStepOutcome {
-    #[rustfmt::skip]
-    let out = run_saem_covariance_step(
-        ofv, x_hat, template, model, population, eta_hats, h_matrices, kappas, options, &[], pre_msg,
-    );
-    out
-}
-
-/// [`run_covariance_step`] after a SAEM fit, which may hand on its modes.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_saem_covariance_step(
-    ofv: f64, x_hat: &[f64], template: &ModelParameters, model: &CompiledModel,
-    population: &Population, eta_hats: &[DVector<f64>], h_matrices: &[DMatrix<f64>],
-    kappas: &[Vec<DVector<f64>>], options: &FitOptions, fit_modes: &[Option<Posterior>],
-    pre_msg: Option<&str>,
 ) -> CovStepOutcome {
     if options.run_covariance_step && !crate::cancel::is_cancelled(&options.cancel) {
         if !crate::estimation::outer_policy::ofv_is_valid(ofv) {
@@ -4353,8 +4335,7 @@ pub(crate) fn run_saem_covariance_step(
         // the estimation plateau instead of stacking on it (#3077).
         crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
         let out = run_covariance_step_inner(
-            x_hat, template, model, population, eta_hats, h_matrices, kappas, options, fit_modes,
-            pre_msg,
+            x_hat, template, model, population, eta_hats, h_matrices, kappas, options, pre_msg,
         );
         crate::parser::model_parser::rhs_regcode::kernel_jit::release_fit_plans();
         out
@@ -5730,7 +5711,7 @@ mod tests {
     ) -> super::CovStepOutcome {
         let (x, p, etas, hs) = inputs_at_init(model, pop, opts);
         let kappas = vec![Vec::new(); pop.subjects.len()];
-        super::run_covariance_step_inner(&x, &p, model, pop, &etas, &hs, &kappas, opts, &[], None)
+        super::run_covariance_step_inner(&x, &p, model, pop, &etas, &hs, &kappas, opts, None)
     }
 
     #[cfg(feature = "survival")]
