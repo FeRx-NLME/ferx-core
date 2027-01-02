@@ -5,6 +5,7 @@
 //! and the predictions hold one κ vector per occasion (per level cell), so cells of one group
 //! agree. Without nested levels the two are the same numbers in the same order.
 
+use crate::stats::eta_density::{self, EtaDensity};
 use crate::stats::stacked_layout::{group_count, stacked_width, StackedLayout};
 use crate::types::{CompiledModel, ModelParameters, OmegaMatrix, Subject};
 use ferx_model::internal::CompiledModelInternal as _;
@@ -86,6 +87,16 @@ pub(crate) fn block_prior<'a>(iov: &'a OmegaMatrix, ks: &[usize]) -> BlockPrior<
         inv: Cow::Owned(iov.inv.select_rows(ks).select_columns(ks)),
         log_det: ks.iter().map(|&k| 2.0 * iov.chol[(k, k)].pln()).sum(),
     }
+}
+
+/// The densities of a block of the κs `ks`, by their place in the block.
+pub(crate) fn block_densities<'m>(model: &'m CompiledModel, ks: &[usize]) -> Cow<'m, [EtaDensity]> {
+    if ks.len() == model.n_kappa {
+        return Cow::Borrowed(&model.kappa_densities);
+    }
+    // A density group lives wholly at one level.
+    let mut all = eta_density::layout_groups(model, &[(ks.to_vec(), 0)]);
+    Cow::Owned(all.split_off(model.eta_densities.len()))
 }
 
 /// The length of a subject's `z`.

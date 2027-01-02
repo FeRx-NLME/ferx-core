@@ -241,6 +241,8 @@ struct FitWire {
     warning_details: Vec<serde_json::Value>,
     saem_mu_ref_m_step_evals_saved: Option<u64>,
     saem_n_subjects_hmc: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    saem_kernels: Option<String>,
     /// Post-burn-in tail MH acceptance (#1444).
     saem_mh_accept_tail: Option<f64>,
     /// The M-step optimizer `mstep_optimizer = auto` resolved to.
@@ -1783,6 +1785,7 @@ fn build_fit_wire(r: &FitResult) -> FitWire {
             .collect(),
         saem_mu_ref_m_step_evals_saved: r.saem_mu_ref_m_step_evals_saved,
         saem_n_subjects_hmc: r.saem_n_subjects_hmc,
+        saem_kernels: r.saem_kernels.clone(),
         saem_mh_accept_tail: r.saem_mh_accept_tail,
         mstep_optimizer_used: r.mstep_optimizer_used.clone(),
         theta: ThetaWire {
@@ -4201,6 +4204,7 @@ fn wire_to_fit_result(
         ebe_kappas_by_level: Vec::new(),
         saem_mu_ref_m_step_evals_saved: w.saem_mu_ref_m_step_evals_saved,
         saem_n_subjects_hmc: w.saem_n_subjects_hmc,
+        saem_kernels: w.saem_kernels,
         saem_mh_accept_tail: w.saem_mh_accept_tail,
         mstep_optimizer_used: w.mstep_optimizer_used,
         gradient_method_inner: w.gradient_method_inner,

@@ -648,7 +648,7 @@ mod tests {
         let times = [0.5, 3.0, 7.0, 12.0];
         let cases = [
             ("rw", fit_rows(&with("40.0", "0.04", "rw"), &times, &rows, false, (150, 250), 1)),
-            ("hmc", fit_rows(&with("30.0", "0.09", "hmc"), &times, &six, false, (150, 250), 2)),
+            ("hmc", fit_rows(&with("30.0", "0.09", "[hmc 1]"), &times, &six, false, (150, 250), 2)),
         ];
         for (kernel, fitted) in cases {
             // Realised 0.002 and 0.002; merged, 0.23 and 0.06.

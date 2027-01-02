@@ -14942,6 +14942,62 @@ pub fn parse_iov_occasion(value: &str) -> Result<IovOccasionRule, String> {
     ))
 }
 
+/// `saem_kernel`: a set by its name, or `[move n, ..]`, in the order they run; a move without a
+/// number runs once.
+fn saem_kernel(value: &str) -> Result<crate::types::SaemKernel, String> {
+    use crate::types::{SaemKernel, SaemMove, SaemMoves};
+    let wrong = |what: String| Err(format!("fit option `saem_kernel`: {what}"));
+    let value = value.trim().to_lowercase();
+    let Some(list) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) else {
+        return match value.as_str() {
+            "rw" | "random_walk" | "random-walk" | "mh" => Ok(SaemKernel::RandomWalk),
+            "imh" | "fsaem" | "f-saem" => Ok(SaemKernel::Imh),
+            "ferx" => Ok(SaemKernel::FERX),
+            "nonmem" => Ok(SaemKernel::NONMEM),
+            "hmc" => wrong(
+                "`hmc` is a single kernel, which can miss a part of a posterior. Use `ferx` (hmc \
+                 with proposals from the population), or `[hmc 1]` for hmc alone"
+                    .into(),
+            ),
+            other => wrong(format!(
+                "unknown value `{other}` — expected rw/imh/ferx/nonmem, or your own set such as \
+                 [population 2, hmc 1]"
+            )),
+        };
+    };
+    if list.trim().is_empty() {
+        return wrong("the set is empty".into());
+    }
+    let mut moves = Vec::new();
+    for part in list.split(',') {
+        let mut words = part.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        let Some(of) = SaemMove::ALL.into_iter().find(|m| m.name() == name) else {
+            let names = SaemMove::ALL.map(SaemMove::name).join(", ");
+            return wrong(format!("unknown kernel `{name}` — expected one of {names}"));
+        };
+        let times = words.next().map_or(Ok(1), str::parse::<u16>);
+        match (times, words.next()) {
+            (Ok(n), None) if n > 0 => moves.push((of, n)),
+            _ => {
+                return wrong(format!(
+                    "`{}` — expected a kernel and how often it runs per iteration, a whole \
+                     number of at least 1",
+                    part.trim()
+                ))
+            }
+        }
+    }
+    let has = |of| moves.iter().any(|m| m.0 == of);
+    if has(SaemMove::Jump) && !has(SaemMove::Hmc) {
+        return wrong("`jump` goes between the modes that `hmc` keeps: add `hmc`".into());
+    }
+    match SaemMoves::new(&moves) {
+        Some(moves) => Ok(SaemKernel::Moves(moves)),
+        None => wrong(format!("{} kernels — at most {} fit", moves.len(), SaemMoves::MAX)),
+    }
+}
+
 /// Parse `[fit_options] scale_deadband = <lo>,<hi>` into
 /// [`FitOptions::saem_scale_deadband`].
 ///
@@ -15300,16 +15356,7 @@ pub fn apply_fit_option(opts: &mut FitOptions, key: &str, value: &str) -> Result
             opts.saem_mstep_draws = v;
         }
         "saem_kernel" => {
-            opts.saem_kernel = match value.to_lowercase().as_str() {
-                "rw" | "random_walk" | "random-walk" | "mh" => crate::types::SaemKernel::RandomWalk,
-                "imh" | "fsaem" | "f-saem" => crate::types::SaemKernel::Imh,
-                "hmc" => crate::types::SaemKernel::Hmc,
-                other => {
-                    return Err(format!(
-                        "fit option `{key}`: unknown value `{other}` — expected rw/imh/hmc"
-                    ));
-                }
-            };
+            opts.saem_kernel = saem_kernel(value)?;
         }
         "saem_imh_proposals" => {
             let v = parse_usize(key)?;

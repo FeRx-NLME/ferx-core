@@ -9696,6 +9696,9 @@ pub struct FitResult {
     /// Number of subjects that used HMC at least once during the SAEM E-step.
     /// `None` when `n_leapfrog = 0` (MH-only) or for non-SAEM methods.
     pub saem_n_subjects_hmc: Option<usize>,
+    /// The moves of `saem_kernel = ferx`, `nonmem` or an own list, each with its number per
+    /// iteration and the share accepted in the averaging phase. `None` for the other kernels.
+    pub saem_kernels: Option<String>,
     /// Combined (primary block + componentwise) Metropolis-Hastings acceptance
     /// over the trailing post-burn-in SAEM iterations — the exact quantity the
     /// acceptance diagnostic in `FitResult::warnings` reports on, exposed so a
@@ -11940,11 +11943,12 @@ pub enum ScaleAdaptation {
     RobbinsMonro,
 }
 
-/// The SAEM E-step's primary kernel, set via `[fit_options] saem_kernel`
-/// (#1449).
+/// The kernels of SAEM's E-step, set via `[fit_options] saem_kernel`: a set by its name, or one's
+/// own ([`Self::Moves`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SaemKernel {
-    /// The block random walk `η + δ_i·chol(Ω)·z`, `n_mh_steps` proposals (default).
+    /// The block random walk `η + δ_i·chol(Ω)·z`, `n_mh_steps` proposals, and a componentwise
+    /// sweep (default).
     #[default]
     RandomWalk,
     /// The f-SAEM independent MH kernel (Karimi, Lavielle & Moulines, CSDA 2020):
@@ -11958,12 +11962,131 @@ pub enum SaemKernel {
     /// with a warning. A subject without a curvature uses the random walk until its next
     /// refresh. Neither gate reads a clock, so seeded fits are reproducible.
     Imh,
-    /// One Hamiltonian Monte Carlo transition per subject and iteration, jointly over η and the
-    /// occasion effects, scaled by the curvature at the subject's conditional mode, where the
-    /// chains start. Nothing is tuned. A θ without a random effect moves together with every η
-    /// in the M-step. A subject the AD engine has no gradient or curvature for keeps the random
-    /// walk.
+    /// These moves, in this order, in every iteration. Each leaves a subject's posterior as it is,
+    /// so any set does.
+    Moves(SaemMoves),
+}
+
+impl SaemKernel {
+    /// ferx's own set: proposals from the population cross between far apart parts of a posterior
+    /// where the data are few, jumps between a subject's modes where they are many, and the
+    /// Hamiltonian transition does the rest.
+    pub const FERX: Self = Self::Moves(SaemMoves::of(&[
+        (SaemMove::Population, 2),
+        (SaemMove::Jump, 1),
+        (SaemMove::Hmc, 1),
+    ]));
+    /// NONMEM's: `ISAMPLE_M1`, `ISAMPLE_M1B`, `ISAMPLE_M2` and `ISAMPLE_M3` at their default 2.
+    pub const NONMEM: Self = Self::Moves(SaemMoves::of(&[
+        (SaemMove::Population, 2),
+        (SaemMove::Past, 2),
+        (SaemMove::RandomWalk, 2),
+        (SaemMove::Componentwise, 2),
+    ]));
+    /// The Hamiltonian transition alone.
+    pub const HMC: Self = Self::Moves(SaemMoves::of(&[(SaemMove::Hmc, 1)]));
+
+    /// The moves of a set; none for the random walk and f-SAEM, which have options of their own.
+    pub fn moves(&self) -> &[(SaemMove, u16)] {
+        match self {
+            Self::Moves(m) => m.as_slice(),
+            _ => &[],
+        }
+    }
+
+    pub fn has(&self, of: SaemMove) -> bool {
+        self.moves().iter().any(|m| m.0 == of)
+    }
+}
+
+/// One kind of move of a subject's random effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaemMove {
+    /// A draw from the population, `N(0, Ω)` or the effects' own densities, accepted by the ratio
+    /// of the likelihoods (NONMEM's mode 1). With occasion effects the η or one occasion's κ.
+    Population,
+    /// A draw from the normal with the mean and the covariance of the chain's own draws so far
+    /// (NONMEM's mode 1B).
+    Past,
+    /// A Hamiltonian Monte Carlo transition over all effects, scaled by the curvature at the
+    /// subject's conditional mode, where the chains start. A θ without a random effect moves
+    /// together with every η in the M-step. A subject the AD engine has no gradient or curvature
+    /// for takes the random walk instead.
     Hmc,
+    /// A block random walk scaled by Ω (NONMEM's mode 2).
+    RandomWalk,
+    /// A sweep of random walks, one effect at a time (NONMEM's mode 3).
+    Componentwise,
+    /// A draw at one of a subject's modes, where more than one was found, by its Metropolis
+    /// ratio. It adds to the mode that [`Self::Hmc`] keeps, so a set with this one has that one
+    /// too.
+    Jump,
+}
+
+impl SaemMove {
+    /// Its name in `saem_kernel = [..]`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Population => "population",
+            Self::Past => "past",
+            Self::Hmc => "hmc",
+            Self::RandomWalk => "random_walk",
+            Self::Componentwise => "componentwise",
+            Self::Jump => "jump",
+        }
+    }
+
+    pub const ALL: [Self; 6] = [
+        Self::Population,
+        Self::Past,
+        Self::Jump,
+        Self::Hmc,
+        Self::RandomWalk,
+        Self::Componentwise,
+    ];
+}
+
+/// Up to eight moves with their number per iteration, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaemMoves {
+    of: [(SaemMove, u16); Self::MAX],
+    len: usize,
+}
+
+impl SaemMoves {
+    pub const MAX: usize = 8;
+
+    const fn of(moves: &[(SaemMove, u16)]) -> Self {
+        let mut of = [(SaemMove::Population, 0); Self::MAX];
+        let mut len = 0;
+        while len < moves.len() {
+            of[len] = moves[len];
+            len += 1;
+        }
+        Self { of, len }
+    }
+
+    /// `None` where there is no move, one too many, one made no times, or a jump without hmc.
+    pub fn new(moves: &[(SaemMove, u16)]) -> Option<Self> {
+        let fits = !moves.is_empty() && moves.len() <= Self::MAX;
+        let has = |of| moves.iter().any(|m| m.0 == of);
+        let modes = !has(SaemMove::Jump) || has(SaemMove::Hmc);
+        (fits && modes && moves.iter().all(|m| m.1 > 0)).then(|| Self::of(moves))
+    }
+
+    pub fn as_slice(&self) -> &[(SaemMove, u16)] {
+        &self.of[..self.len]
+    }
+}
+
+/// `population 2, hmc 1`.
+impl std::fmt::Display for SaemMoves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, (of, n)) in self.as_slice().iter().enumerate() {
+            write!(f, "{}{} {n}", if i > 0 { ", " } else { "" }, of.name())?;
+        }
+        Ok(())
+    }
 }
 
 /// Which solver moves the SAEM numerical θ/σ M-step (`[fit_options] mstep_solver`,

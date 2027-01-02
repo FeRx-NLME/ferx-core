@@ -411,7 +411,7 @@ fn a_fit_across_a_jump_ends_near_the_exact_omega() {
     let off = (1..=4).flat_map(|seed| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_seed: Some(seed),
             run_covariance_step: false,
             verbose: false,
@@ -458,7 +458,7 @@ fn a_move_of_an_occasions_effect_drops_the_kept_solve() {
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         saem_n_exploration: 40,
         saem_n_convergence: 40,
         run_covariance_step: false,
@@ -615,7 +615,7 @@ fn a_moved_eta_moves_its_corrections() {
         let scale = DMatrix::from_diagonal(&DVector::from_vec(vec![1.0, a]));
         let prior = DMatrix::zeros(2, 2);
         let (l, h) = (&scale * &l, prior.clone());
-        let at = Posterior { mode: moved(&mode), h, l, laplace: true, prior };
+        let at = Posterior { mode: moved(&mode), h, l, laplace: true, prior, others: Vec::new() };
         let g = DVector::from_vec(vec![g[0], g[1] / a]);
         Correction::of(&metric(&at, None), moved(&z), &g, 0.6, 0.6, &[])
     };
@@ -830,7 +830,7 @@ fn steady(gain: f64, n_eta: usize, n_kappa: usize) -> [DMatrix<f64>; 2] {
 fn one(sd: f64, mode: f64) -> (Newton, [Option<Posterior>; 1]) {
     let of = |v: f64| DMatrix::from_element(1, 1, v);
     let (h, l, prior) = (of(sd.powi(-2)), of(sd), of(0.0));
-    let at = [Some(Posterior { mode: vec![mode], h, l, laplace: true, prior })];
+    let at = [Some(Posterior { mode: vec![mode], h, l, laplace: true, prior, others: Vec::new() })];
     let newton = Newton {
         smooth: vec![true],
         jumps: vec![Vec::new()],
@@ -1235,7 +1235,7 @@ fn the_corrected_statistics_bring_the_seeds_together() {
             .map(|seed| {
                 let options = FitOptions {
                     method: EstimationMethod::Saem,
-                    saem_kernel: SaemKernel::Hmc,
+                    saem_kernel: SaemKernel::HMC,
                     saem_px: label == "scaled",
                     saem_n_exploration: 80,
                     saem_n_convergence: 120,
@@ -1328,7 +1328,7 @@ fn the_sigma_step_survives_a_wrong_scale() {
         };
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_exploration: exploration,
             saem_n_convergence: 100,
             saem_seed: Some(1),
@@ -1531,7 +1531,8 @@ fn the_metric_follows_omega() {
     let (mode, m) = posterior(&then);
     let l = m.cholesky().expect("a covariance").l();
     let h = &data + &then;
-    let at = Posterior { mode: mode.data.into(), h, l, laplace: true, prior: then };
+    let at =
+        Posterior { mode: mode.data.into(), h, l, laplace: true, prior: then, others: Vec::new() };
     let (mode, m) = metric(&at, Some(now.clone()));
     let want = posterior(&now);
     assert!((mode - want.0).amax() < 1e-12 && (m - want.1).amax() < 1e-12);
@@ -1567,7 +1568,7 @@ fn a_low_start_reaches_omega() {
         };
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_exploration: 80,
             saem_n_convergence: 40,
             saem_seed: Some(seed),

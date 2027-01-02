@@ -415,7 +415,7 @@ second seed.
 
 SAEM cannot do this for the margin of a copula, a density cut by `truncated`, or a
 model without gradients. It then warns, by name, that the width is unreliable;
-`saem_kernel = hmc` fits the first two [on their normal score](#normal-scores),
+`saem_kernel = ferx` fits the first two [on their normal score](#normal-scores),
 and is also the more accurate on the kinds above. A form without
 an edge, which AGQ fits too, is a fixed uniform on (0, 1) with its width as a θ:
 
@@ -442,7 +442,7 @@ reported on the effect's own scale.
 
 | Method | Effects that run on their score |
 |---|---|
-| IMP, IMPMAP, SAEM with `saem_kernel = hmc` | `uniform`, `arcsine`, `loguniform`, `pareto`, `gpd` |
+| IMP, IMPMAP, SAEM with `saem_kernel = ferx` | `uniform`, `arcsine`, `loguniform`, `pareto`, `gpd` |
 | VI | those and every other density with a bounded support |
 | FOCEI, Laplace | those with a kink or an edge |
 
@@ -541,7 +541,7 @@ and `pareto` (the edges), and `gpd` (its upper edge for ω < 1). So has `pgg`
 with a shape below 2, and a copula with such a margin. A method whose reported
 objective reads the prior's curvature at the EBE cannot use them as written, so
 FOCEI, Laplace, VI's `vi_final_ofv = laplace` and SAEM's `saem_ofv = focei`
-under `saem_kernel = hmc` read them [on their normal score](#normal-scores).
+under `saem_kernel = ferx` read them [on their normal score](#normal-scores).
 FOCE, the Gauss–Newton pair and `saem_ofv = focei` under the random walk refuse
 them with `E_DENSITY_UNSUPPORTED`, as does any method for the rare model that
 has no score form (the message says why).
