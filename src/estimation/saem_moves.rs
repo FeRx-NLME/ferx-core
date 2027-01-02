@@ -184,13 +184,10 @@ pub(crate) fn run(
             SaemMove::Population => {
                 ((0..times).filter(|_| from_population(chain, target, rng)).count(), times)
             }
-            SaemMove::Jump => {
-                let mut rate = (0, 0);
-                for moved in (0..times).filter_map(|_| jump(chain, at?, target, rng)) {
-                    rate = (rate.0 + usize::from(moved), rate.1 + 1);
-                }
-                rate
-            }
+            SaemMove::Jump => match at.filter(|p| !p.others.is_empty()) {
+                Some(p) => ((0..times).filter(|_| jump(chain, p, target, rng)).count(), times),
+                None => (0, 0),
+            },
             SaemMove::Past => {
                 let past = past.as_deref();
                 let of = |_: &usize| past.is_some_and(|p| p.propose(chain, target, rng));
