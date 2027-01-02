@@ -423,10 +423,9 @@ pub fn abandon_non_finite_timeline(
 // Dose resolution + SS primitives live in `crate::dosing`; a PRIVATE import so they do not leak
 // back out as `crate::ode::…`.
 use crate::dosing::{
-    first_record, is_real_infusion, note_ss_nonconvergence_if_capped,
-    record_ss_equilibration_cycles, resolve_subject_doses, resolve_subject_doses_with,
+    first_record, is_real_infusion, resolve_subject_doses, resolve_subject_doses_with,
     ss_equilibrates_at_arrival, ss_residual_infusion_ends, ss_seed_phase, ss_seeded_at_record,
-    FirstRecord, SsStopTracker, SS_EQUILIBRATION_CYCLES,
+    FirstRecord, SS_EQUILIBRATION_CYCLES,
 };
 
 /// Relative floor for truncating the steady-state **input-rate periodic sum** (#719)
@@ -518,7 +517,7 @@ pub fn fill_prestart_states<T: crate::sens::num::PkNum>(
 /// the one-cycle residual amplified by `1/(1−ρ)`, so floor `reltol`/`abstol` at `1e-9`/`1e-12`
 /// (no-op when tighter already). Also raises `max_steps` to `≥ 200_000`, because `solve_ode`
 /// silently returns a partial state on step-budget exhaustion and a truncated map would mislead
-/// the Anderson fixed point.
+/// the search.
 pub fn ss_equilibration_opts(opts: &OdeSolverOptions) -> OdeSolverOptions {
     let mut o = *opts;
     o.reltol = o.reltol.min(1e-9);
@@ -528,8 +527,8 @@ pub fn ss_equilibration_opts(opts: &OdeSolverOptions) -> OdeSolverOptions {
 }
 
 /// Row restriction for solving an accumulator-carrying system as its PK sub-problem: drop the
-/// `d/dt(__chz_<cmt>)` rows, solve, put them back at zero. Shared by
-/// [`periodic_ss_fixed_point_pk`] and `equilibrate_ss_input_rate`'s joint branch: an accumulator
+/// `d/dt(__chz_<cmt>)` rows, solve, put them back at zero. Used by
+/// [`periodic_state_pk`]: an accumulator
 /// row embeds as `0.0` and projects out, so `I − M` is the non-singular PK propagator (#1210).
 pub struct ChzProjection {
     n: usize,
@@ -566,8 +565,7 @@ impl ChzProjection {
 /// hazard into `H(0)` (#1210).
 ///
 /// Measured by mutation: [`restore_chz`] alone keeps `H` correct. The mask matters where the
-/// capped pulse train judges convergence on the whole state ([`SsStopTracker`]): an unmasked
-/// accumulator never settles and burns all [`SS_EQUILIBRATION_CYCLES`]
+/// search moves the whole state: an unmasked accumulator never settles
 /// (`a_nonlinear_joint_model_judges_convergence_on_the_pk_rows`). The copy in
 /// [`ss_state_at_phase_pk`] has no killing test and is kept for uniformity. No-op without an
 /// `[event_model]`.
@@ -615,65 +613,44 @@ pub fn restore_chz(ode: &crate::ode::OdeSpec, u: &mut [f64], chz_before: &[f64])
     }
 }
 
-/// [`crate::dosing::periodic_ss_fixed_point_g`] restricted to the PK sub-system. Under
-/// [`mask_chz`] an accumulator row of `I − M` is all zeros, so the system is singular for every
-/// joint PK-TTE model; projecting those rows out restores the PK propagator. The returned vector
-/// is full-length with accumulator rows at zero; the caller's [`restore_chz`] fills them.
-pub fn periodic_ss_fixed_point_pk<T, FUnf, FFor>(
-    chz: &[usize], n: usize, ii: f64, reltol: f64, abstol: f64, advance_unforced: FUnf,
-    advance_forced: FFor,
-) -> Option<Vec<T>>
-where
-    T: crate::sens::num::PkNum,
-    FUnf: Fn(&[T]) -> Option<Vec<T>>,
-    FFor: Fn(&[T]) -> Option<Vec<T>>,
-{
+/// [`crate::dosing::periodic_state`] of the PK sub-system. `unforced` and `forced` are one `II`
+/// without and with the dose at the given tolerances: [`ss_equilibration_opts`], and the model's
+/// own for the start of the search. A right-hand side the parser knows not to be linear
+/// (`known_nonlinear`) is not tried as one.
+///
+/// Under [`mask_chz`] an accumulator row of `I − M` is all zeros, so the system is singular for
+/// every joint PK-TTE model; projecting those rows out restores the PK propagator. They come back
+/// at zero for the caller's [`restore_chz`].
+#[allow(clippy::type_complexity)]
+pub fn periodic_state_pk<T: crate::sens::num::PkNum>(
+    ode: &crate::ode::OdeSpec, ii: f64, opts: &OdeSolverOptions,
+    unforced: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>,
+    forced: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>, start: Option<&dyn Fn() -> Vec<T>>,
+) -> Vec<T> {
     // Always through the projection — the identity without an accumulator, so bit-identical
     // there — so each number type instantiates the inner solve once, not once per branch.
-    let proj = ChzProjection::new(chz, n);
-    if proj.n_pk_rows() == 0 {
-        return None;
-    }
-    let u_red = crate::dosing::periodic_ss_fixed_point_g::<T, _, _>(
-        proj.n_pk_rows(),
-        ii,
-        reltol,
-        abstol,
-        |r| advance_unforced(&proj.embed(r)).map(|f| proj.project(&f)),
-        |r| advance_forced(&proj.embed(r)).map(|f| proj.project(&f)),
-    )?;
-    Some(proj.embed(&u_red))
-}
-
-/// [`equilibrate_ss_input_rate_g`] restricted to the PK sub-system, as
-/// [`periodic_ss_fixed_point_pk`] restricts the exact fixed point: the accumulator rows
-/// projected out of the one-cycle map (the advances must hold them still, [`mask_chz`]), the
-/// result full-length with those rows at zero for the caller to restore. Shared by the f64
-/// equilibration and its dual twin, so the two solve the same reduced problem.
-pub fn equilibrate_ss_input_rate_pk<T, FUnf, FFor>(
-    chz: &[usize], n: usize, ii: f64, reltol: f64, abstol: f64, advance_unforced: FUnf,
-    advance_forced: FFor,
-) -> Option<Vec<T>>
-where
-    T: crate::sens::num::PkNum,
-    FUnf: Fn(&[T]) -> Option<Vec<T>>,
-    FFor: Fn(&[T]) -> Option<Vec<T>>,
-{
-    // Always through the projection — the identity without an accumulator, so bit-identical
-    // there — so each number type instantiates the inner solve once, not once per branch.
-    let proj = ChzProjection::new(chz, n);
-    if proj.n_pk_rows() == 0 {
-        return None;
-    }
-    let u_red = equilibrate_ss_input_rate_g::<T, _, _>(
-        proj.n_pk_rows(),
-        ii,
-        reltol,
-        abstol,
-        |r| advance_unforced(&proj.embed(r)).map(|f| proj.project(&f)),
-        |r| advance_forced(&proj.embed(r)).map(|f| proj.project(&f)),
-    )?;
-    Some(proj.embed(&u_red))
+    let proj = ChzProjection::new(&ode.chz_state_slots, ode.n_states);
+    let eq = ss_equilibration_opts(opts);
+    let tol = crate::dosing::CycleTolerance {
+        tight: (eq.reltol, eq.abstol),
+        rough: (opts.reltol, opts.abstol),
+    };
+    let of =
+        |cycle: &dyn Fn(&[T], &OdeSolverOptions) -> Option<Vec<T>>,
+         r: &[T],
+         opts: &OdeSolverOptions| { cycle(&proj.embed(r), opts).map(|f| proj.project(&f)) };
+    let tight = |r: &[T]| of(forced, r, &eq);
+    let rough = |r: &[T]| of(forced, r, opts);
+    let alone = |r: &[T]| of(unforced, r, &eq);
+    let cycles: [crate::dosing::Cycle<'_, T>; 3] = [&tight, &rough, &alone];
+    let known_nonlinear = ode.rhs_program.as_ref().is_some_and(|p| !p.is_affine_in_states());
+    let cycles = if known_nonlinear { &cycles[..2] } else { &cycles[..] };
+    let start = start.map(|start| {
+        let proj = &proj;
+        move |_: &[T]| Some(proj.project(&start()))
+    });
+    let start = start.as_ref().map(|start| start as crate::dosing::Cycle<'_, T>);
+    proj.embed(&crate::dosing::periodic_state(vec![proj.n_pk_rows()], ii, tol, cycles, start))
 }
 
 /// Extended parameters for **one window** of a steady-state run-in (#1139).
@@ -737,19 +714,13 @@ pub fn ss_run_in_params(
 }
 
 /// Periodic steady-state trough for an `SS=1` dose into a built-in absorption input-rate
-/// compartment (#719; nonlinear #867): the fixed point `u = P(u)` of the one-cycle Poincaré map
-/// under the periodic forcing `R_in` (see [`add_prepared_input_rate_forcing`]).
-///
-/// Linear disposition: closed form `u_ss = (I − M)⁻¹·b` in `n_states + 3` solves
-/// ([`crate::dosing::periodic_ss_fixed_point_g`]); nonlinear: Anderson iteration on the same `P`
-/// ([`anderson_ss_fixed_point_g`]). Delegates to [`equilibrate_ss_input_rate_g`]. `None` (caller
-/// falls back to the capped pulse train + #867 warning) when neither converges: singular `I − M`,
-/// non-finite intermediate, or `ρ ≥ 1`.
+/// compartment (#719; nonlinear #867): the fixed point of the one-cycle map under the periodic
+/// forcing `R_in` (see [`add_prepared_input_rate_forcing`]), by [`periodic_state_pk`].
 #[cfg(any(test, feature = "test-support"))]
 pub fn equilibrate_ss_input_rate(
     ode: &crate::ode::OdeSpec, pk_params_flat: &[f64], dose: &DoseEvent, f_bio: f64,
     opts: &OdeSolverOptions, prepared: &PreparedForcings,
-) -> Option<Vec<f64>> {
+) -> Vec<f64> {
     equilibrate_ss_input_rate_lagged(ode, pk_params_flat, dose, 0.0, f_bio, opts, prepared)
 }
 
@@ -761,40 +732,18 @@ pub fn equilibrate_ss_input_rate(
 pub fn equilibrate_ss_input_rate_lagged(
     ode: &crate::ode::OdeSpec, pk_params_flat: &[f64], dose: &DoseEvent, lag: f64, f_bio: f64,
     opts: &OdeSolverOptions, prepared: &PreparedForcings,
-) -> Option<Vec<f64>> {
-    let n = ode.n_states;
+) -> Vec<f64> {
     let ii = dose.ii;
-    if !(ii > 0.0) || n == 0 {
-        return None;
-    }
     let local_lag = [lag];
 
-    // Forced one-cycle RHS: the disposition plus the periodic absorption `R_in` of a single
-    // local SS pulse at t = 0 (its SS branch superposes the prior-pulse tails). Reused for `b`,
-    // the fixed-point verification, and the Anderson iteration's `P`. `prepared` is built once by
-    // the caller (`equilibrate_ss_state`) and passed in so the fallback pulse-train iteration
-    // doesn't redo the same prep on a `None` return.
+    // The forced cycle is the disposition plus the periodic absorption `R_in` of a single
+    // local SS pulse at t = 0 (its SS branch superposes the prior-pulse tails).
     let local_ss = [DoseEvent::new(0.0, dose.amt, dose.cmt_raw(), 0.0, true, ii)];
     let local_f_bio = [f_bio];
     let no_zero: [(usize, f64); 0] = [];
-    let forced_rhs = wrap_rhs_with_forcings(
-        ode,
-        &local_ss,
-        &local_lag,
-        &local_f_bio,
-        f64::NEG_INFINITY,
-        // The one cycle `[0, II]` is a single segment starting at the local pulse's own
-        // record, so the `SS=1` gate is a no-op here: the cutoff is `local_ss` itself.
-        0.0,
-        prepared,
-        InfusionInput::Spanning(Vec::new()),
-        &no_zero,
-    );
-
     // Advance a state one cycle `[0, II]` under `rhs`. The equilibration integrates at a tightened
     // tolerance (`ss_equilibration_opts`) so the fixed-point trough is accurate even when `ρ → 1`
     // amplifies the per-cycle solver noise — the forward walk keeps the model tolerance.
-    let eq_opts = ss_equilibration_opts(opts);
     // The cycle's pulse sits at local `0`, so `TAD = t` across the whole window (#1139).
     let ext = ss_run_in_params(pk_params_flat, 0.0);
     // A pulse arriving inside the cycle (`0 < lag + route lag < II`, #2786) is a kink of the forced
@@ -814,360 +763,84 @@ pub fn equilibrate_ss_input_rate_lagged(
         .collect();
     cuts.sort_by(f64::total_cmp);
     cuts.dedup();
-    let advance = |rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
-                   jac: Option<&crate::ode::rosenbrock::JacFn<'_>>,
-                   u0: &[f64]|
-     -> Option<Vec<f64>> {
-        let _guard = jac.map(|j| crate::ode::rosenbrock::RhsGuard::register_jac_of::<f64>(rhs, j));
-        let mut y = u0.to_vec();
-        let mut a = 0.0;
+    // `step` takes the state over one stretch `(a, b)`.
+    let advance = |u0: &[f64], step: &dyn Fn(&[f64], f64, f64) -> Option<Vec<f64>>| {
+        let (mut y, mut a) = (u0.to_vec(), 0.0);
         for &b in cuts.iter().chain(std::iter::once(&ii)) {
-            y = solve_ode_certified(rhs, &y, (a, b), &ext, &[b], &eq_opts)
-                .last()
-                .map(|p| p.u.clone())?;
+            y = step(&y, a, b)?;
             a = b;
         }
         Some(y)
     };
+    let solve = |rhs: &dyn Fn(&[f64], &[f64], f64, &mut [f64]),
+                 jac: Option<&crate::ode::rosenbrock::JacFn<'_>>,
+                 (y, a, b): (&[f64], f64, f64),
+                 opts: &OdeSolverOptions| {
+        let _guard = jac.map(|j| crate::ode::rosenbrock::RhsGuard::register_jac_of::<f64>(rhs, j));
+        solve_ode_certified(rhs, y, (a, b), &ext, &[b], opts).last().map(|p| p.u.clone())
+    };
     let chz = &ode.chz_state_slots[..];
 
     // Joint PK-TTE (#1210): mask the accumulator derivative so the run-in cannot bank hazard, and
-    // project its row out so `I − M` is the PK propagator ([`equilibrate_ss_input_rate_pk`]). The
+    // project its row out so `I − M` is the PK propagator ([`periodic_state_pk`]). The
     // caller restores the accumulator record values.
     let masked_unforced = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
         (ode.rhs)(y, p, t, dy);
         mask_chz(chz, dy);
     };
-    let masked_forced = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
-        forced_rhs(y, p, t, dy);
-        mask_chz(chz, dy);
-    };
     // The exact `J` of both closures: the program alone, and the program with the periodic
     // forcing (`forced_jac` over the same forcing, the accumulators held off).
     let unforced_jac = run_in_jac(ode, chz);
-    let held = forcing_adder(
-        ode,
-        &local_ss,
-        &local_lag,
-        &local_f_bio,
-        f64::NEG_INFINITY,
-        0.0,
-        prepared,
-        InfusionInput::Spanning(Vec::new()),
-        &no_zero,
-    )
-    .holding(chz);
-    let forced_jac_c = forced_jac(ode, &held, segment_autonomous(ode, prepared, true));
-    equilibrate_ss_input_rate_pk::<f64, _, _>(
-        chz,
-        n,
-        ii,
-        eq_opts.reltol,
-        eq_opts.abstol,
-        |u0| {
-            advance(
-                &masked_unforced,
-                unforced_jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>),
-                u0,
-            )
-        },
-        |u0| {
-            advance(
-                &masked_forced,
-                forced_jac_c.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>),
-                u0,
-            )
-        },
-    )
-}
-
-/// Iteration budget for the Anderson nonlinear periodic-SS solve (#867). Anderson converges in the
-/// number of distinct decay modes, not `1/(1−ρ)`; the cap is a backstop for `ρ ≥ 1` (no SS).
-pub const SS_ANDERSON_MAX_ITERS: usize = 80;
-
-/// Anderson-acceleration depth: how many past residual differences are mixed. A handful covers the
-/// low-dimensional PK compartment count (typically 1–3 states); more would only add near-parallel
-/// columns the Tikhonov damping discards.
-pub const SS_ANDERSON_WINDOW: usize = 5;
-
-/// One dual Newton correction of a value-converged Anderson iterate that snaps the **derivative**
-/// jets to the exact implicit-function derivative of the fixed point (#867):
-///
-/// ```text
-///   u_new = u* + (I − J_P)⁻¹ · (P(u*) − u*),    J_P = ∂P/∂u |_{u*}.
-/// ```
-///
-/// The Anderson derivative is an extrapolation by-product (several percent off as `ρ → 1`); over
-/// the dual `T` it cancels in this step, leaving `(I − J_P)⁻¹ P_θ`. `J_P` is a finite-difference
-/// Jacobian (`n + 1` solves) preconditioning [`SS_NEWTON_REFINEMENTS`] refinements, so `O(n)`.
-/// `None` on a singular `I − J_P` or failed solve.
-/// Non-recording: a recording type takes `T::ss_fixed_point` in the caller first.
-pub fn newton_ss_derivative_correction_g<T, FFor>(
-    u_star: &[T], n: usize, advance_forced: &FFor,
-) -> Option<Vec<T>>
-where
-    T: crate::sens::num::PkNum,
-    FFor: Fn(&[T]) -> Option<Vec<T>>,
-{
-    let g0 = advance_forced(u_star)?; // P(u*)
-    let residual: Vec<T> = (0..n).map(|i| g0[i] - u_star[i]).collect();
-    // FD state-Jacobian `J_P` at `u*`. The perturbation is a *real* bump on the state value (it
-    // carries no jet), so each column's dual parts are `∂J_P/∂(θ,η)` — exactly what the dual solve
-    // below needs to propagate the 2nd-order derivative. Relative step, floored for a near-zero
-    // trough; one-sided (reusing `g0`) keeps it to `n + 1` solves.
-    let scale = u_star.iter().fold(1e-8_f64, |m, x| m.max(x.plain().abs()));
-    let eps = 1e-5 * scale;
-    let mut i_minus_j = vec![T::from_f64(0.0); n * n];
-    for i in 0..n {
-        let mut up = u_star.to_vec();
-        up[i] = up[i] + T::from_f64(eps);
-        let gi = advance_forced(&up)?;
-        for r in 0..n {
-            let j_ri = (gi[r] - g0[r]) / T::from_f64(eps);
-            let delta_ri = T::from_f64(if r == i { 1.0 } else { 0.0 });
-            i_minus_j[r * n + i] = delta_ri - j_ri;
-        }
-    }
-    let step = crate::sens::linsolve::solve_linear_system_g::<T>(&i_minus_j, &residual, n)?;
-    let mut u_new: Vec<T> = (0..n).map(|i| u_star[i] + step[i]).collect();
-    if u_new.iter().any(|x| !x.plain().is_finite()) {
-        return None;
-    }
-    // The difference quotient's `J_P` is a preconditioner, not the answer: one step leaves the
-    // jets off by `(I − J̃)⁻¹(J − J̃)·du*`, the quotient's own `O(√ε)`-relative error. Iterating
-    // `u ← u + (I − J̃)⁻¹(P(u) − u)` keeps `P` exact in every dual part, so its fixed point is
-    // the exact implicit derivative of every order, reached at that rate per step: two more
-    // steps take a 1e-5 Jacobian error to rounding.
-    for _ in 0..SS_NEWTON_REFINEMENTS {
-        let g = advance_forced(&u_new)?;
-        let residual: Vec<T> = (0..n).map(|i| g[i] - u_new[i]).collect();
-        let step = crate::sens::linsolve::solve_linear_system_g::<T>(&i_minus_j, &residual, n)?;
-        for i in 0..n {
-            u_new[i] = u_new[i] + step[i];
-        }
-        if u_new.iter().any(|x| !x.plain().is_finite()) {
-            return None;
-        }
-    }
-    Some(u_new)
-}
-
-/// Refinement steps after [`newton_ss_derivative_correction_g`]'s first: each multiplies the
-/// jets' error by `‖(I − J̃)⁻¹(J − J̃)‖`, the difference-quotient Jacobian's relative error
-/// (`~1e-5`), so two reach rounding.
-pub const SS_NEWTON_REFINEMENTS: usize = 2;
-
-/// Solve the nonlinear periodic steady state `u* = P(u*)` for an SS-into-absorption dose (#867) by
-/// [Anderson acceleration], where `P = advance_forced` integrates one `II` cycle under `R_in`; the
-/// plain pulse train costs `O(1/(1−ρ))` cycles and under-converges as `ρ → 1`.
-///
-/// Generic over `T`: mixing coefficients are chosen on the **value** residual and applied to the
-/// whole state, so the converged derivative is the implicit-function derivative (checked against
-/// FD in `ss_input_rate_nonlinear_dual_gradient_matches_fd`). `None` when it fails to contract
-/// within [`SS_ANDERSON_MAX_ITERS`].
-///
-/// [Anderson acceleration]: https://doi.org/10.1137/10078356X
-/// Non-recording: a recording type takes `T::ss_fixed_point` in the caller before this runs.
-pub fn anderson_ss_fixed_point_g<T, FFor>(
-    n: usize, ii: f64, reltol: f64, abstol: f64, advance_forced: &FFor,
-) -> Option<Vec<T>>
-where
-    T: crate::sens::num::PkNum,
-    FFor: Fn(&[T]) -> Option<Vec<T>>,
-{
-    if !(ii > 0.0) || n == 0 {
-        return None;
-    }
-    // Each `P` evaluation carries O(reltol) adaptive-quadrature noise, so the value part cannot be
-    // driven below a small multiple of `reltol`; target that floor (with an abstol cushion).
-    let conv_tol = (8.0 * reltol).max(1e-12);
-    let zero = vec![T::from_f64(0.0); n];
-    // Seed with one forced cycle from a zero state (the linear `b` — the single-period response
-    // ignoring accumulation): finite, cheap, and in the basin of any disposition that admits a
-    // steady state.
-    let mut u = advance_forced(&zero)?;
-    // Divergence ceiling: a genuine SS is at most `≈ 1/(1−ρ)` times this single-period response;
-    // Anderson can extrapolate a divergent map to a spurious near-stationary point, so bail (#867).
-    let seed_mag = u.iter().fold(1.0_f64, |m, x| m.max(x.plain().abs()));
-    // Tie the ceiling to the accuracy at which a genuine fixed point can still be
-    // distinguished from solver noise. The previous fixed `1e8` factor contradicted
-    // the seed-scale bound below: at the default reltol it admitted an over-capacity
-    // Anderson extrapolate more than 200,000 seeds away, where integration error hid
-    // the positive per-cycle surplus and produced a false steady state (#867).
-    let distinguishable_growth = 1.0 / reltol.sqrt().clamp(1e-8, 1.0);
-    let diverged_ceiling = distinguishable_growth * seed_mag;
-    // Seed-scale residual bound (#867): once a divergent map inflates the iterate, the real
-    // per-cycle surplus hides under the relative test. A genuine fixed point's residual is solver
-    // noise, so it also clears `√reltol·seed`; combined with non-negativity below, this rejects
-    // the inflation.
-    let seed_residual_bound = reltol.sqrt().max(1e-7) * seed_mag + abstol;
-    let mut u_hist: Vec<Vec<T>> = Vec::with_capacity(SS_ANDERSON_WINDOW + 1);
-    let mut g_hist: Vec<Vec<T>> = Vec::with_capacity(SS_ANDERSON_WINDOW + 1);
-    // Previous iterate, to confirm the sequence has *settled* (see the step test below).
-    let mut u_prev: Option<Vec<T>> = None;
-    for iter in 0..SS_ANDERSON_MAX_ITERS {
-        let g = advance_forced(&u)?;
-        if g.iter().any(|x| !x.plain().is_finite() || x.plain().abs() > diverged_ceiling) {
-            return None;
-        }
-        // Relative-L∞ residual of the one-cycle map on the value parts.
-        let (mut max_res, mut max_mag) = (0.0_f64, 0.0_f64);
-        for (gi, ui) in g.iter().zip(&u) {
-            max_res = max_res.max((gi.plain() - ui.plain()).abs());
-            max_mag = max_mag.max(gi.plain().abs());
-        }
-        let tol = conv_tol * max_mag + abstol;
-        // Convergence needs BOTH a small residual (`u` is a fixed point of `P`) AND a settled
-        // iterate (`u` barely moved since the previous step). The step test is what stops a
-        // *divergent* map from false-converging: Anderson can hurl the iterate to a huge value
-        // where a saturated RHS is nearly stationary — its residual is small *relative* to that
-        // inflated magnitude, but it was reached by an enormous jump, so the step is not small.
-        let settled_step = match &u_prev {
-            Some(p) => {
-                u.iter().zip(p).fold(0.0_f64, |m, (a, b)| m.max((a.plain() - b.plain()).abs()))
-                    <= tol
-            }
-            None => false, // the seed is not, on its own, evidence of convergence
+    let unforced_jac = unforced_jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>);
+    // Each stretch is a segment of its own, which the pulse that arrives at its start has begun in.
+    let forced = |y: &[f64], a: f64, b: f64, opts: &OdeSolverOptions| {
+        let forced_rhs = wrap_rhs_with_forcings(
+            ode,
+            &local_ss,
+            &local_lag,
+            &local_f_bio,
+            f64::NEG_INFINITY,
+            a,
+            prepared,
+            InfusionInput::Spanning(Vec::new()),
+            &no_zero,
+        );
+        let rhs = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
+            forced_rhs(y, p, t, dy);
+            mask_chz(chz, dy);
         };
-        if max_res <= tol && settled_step {
-            // Confirm a candidate is a genuine periodic SS (#867): small on the seed scale and
-            // non-negative; otherwise decline to the capped pulse train.
-            let nonneg = g.iter().all(|x| x.plain() >= -(tol + abstol));
-            if max_res > seed_residual_bound || !nonneg {
-                return None;
-            }
-            // Value converged: one dual Newton step fixes the derivative jets; on a singular
-            // `I − J_P` (`ρ ≈ 1`) fall back to `g` with its artifact derivative.
-            record_ss_equilibration_cycles(iter + 1);
-            crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::Anderson);
-            return newton_ss_derivative_correction_g(&g, n, advance_forced).or(Some(g));
-        }
-        u_hist.push(u.clone());
-        g_hist.push(g.clone());
-        if u_hist.len() > SS_ANDERSON_WINDOW + 1 {
-            u_hist.remove(0);
-            g_hist.remove(0);
-        }
-        u_prev = Some(u.clone());
-        u = anderson_combine::<T>(&u_hist, &g_hist, n);
-    }
-    None
-}
-
-/// One Anderson mixing step (β = 1): solve the small least-squares `γ = argmin‖f_last − ΔF·γ‖`
-/// on the **value** residuals (Tikhonov-damped normal equations via
-/// [`solve_linear_system_g`](crate::sens::linsolve::solve_linear_system_g) over `f64`) and return
-/// `g_last − ΔG·γ` in `T` arithmetic, so a dual's derivative rides the same combination. A plain
-/// Picard step with one history point or a singular least-squares.
-/// Non-recording: called only by `anderson_ss_fixed_point_g`.
-pub fn anderson_combine<T: crate::sens::num::PkNum>(
-    u_hist: &[Vec<T>], g_hist: &[Vec<T>], n: usize,
-) -> Vec<T> {
-    let k = u_hist.len();
-    let g_last = &g_hist[k - 1];
-    if k < 2 {
-        return g_last.clone(); // Picard
-    }
-    let m = k - 1; // difference-column count
-                   // Residual value parts f_i = g_i − u_i, then columns ΔF_j = f_{j+1} − f_j (n × m).
-    let f: Vec<Vec<f64>> = (0..k)
-        .map(|i| (0..n).map(|r| g_hist[i][r].plain() - u_hist[i][r].plain()).collect())
-        .collect();
-    let df = |r: usize, j: usize| f[j + 1][r] - f[j][r];
-    // Normal equations A = ΔFᵀΔF (m × m), rhs = ΔFᵀ f_last.
-    let mut a = vec![0.0_f64; m * m];
-    let mut rhs = vec![0.0_f64; m];
-    for i in 0..m {
-        for j in 0..m {
-            let mut s = 0.0;
-            for r in 0..n {
-                s += df(r, i) * df(r, j);
-            }
-            a[i * m + j] = s;
-        }
-        let mut s = 0.0;
-        for r in 0..n {
-            s += df(r, i) * f[k - 1][r];
-        }
-        rhs[i] = s;
-    }
-    // Tikhonov floor stabilises a rank-deficient history (near-parallel difference columns).
-    let diag_max = (0..m).fold(0.0_f64, |mx, i| mx.max(a[i * m + i]));
-    let lambda = 1e-12 * diag_max.max(1.0);
-    for i in 0..m {
-        a[i * m + i] += lambda;
-    }
-    let gamma = match crate::sens::linsolve::solve_linear_system_g::<f64>(&a, &rhs, m) {
-        Some(g) => g,
-        None => return g_last.clone(), // singular → Picard
+        let held = forcing_adder(
+            ode,
+            &local_ss,
+            &local_lag,
+            &local_f_bio,
+            f64::NEG_INFINITY,
+            a,
+            prepared,
+            InfusionInput::Spanning(Vec::new()),
+            &no_zero,
+        )
+        .holding(chz);
+        let jac = forced_jac(ode, &held, segment_autonomous(ode, prepared, true));
+        let jac = jac.as_ref().map(|j| j as &crate::ode::rosenbrock::JacFn<'_>);
+        solve(&rhs, jac, (y, a, b), opts)
     };
-    // u_next = g_last − Σ_j γ_j (g_{j+1} − g_j)   [T arithmetic threads the dual jets].
-    let mut u_next = g_last.clone();
-    for j in 0..m {
-        let gj = T::from_f64(gamma[j]);
-        for r in 0..n {
-            u_next[r] = u_next[r] - gj * (g_hist[j + 1][r] - g_hist[j][r]);
-        }
-    }
-    u_next
-}
-
-/// Periodic steady-state trough for an SS-into-absorption dose, generic over `T` (#867): the
-/// linear closed form [`crate::dosing::periodic_ss_fixed_point_g`] first, then the
-/// [Anderson-accelerated][`anderson_ss_fixed_point_g`] solve of the same fixed point. `None` only
-/// when neither converges (`ρ ≥ 1`), leaving the capped pulse train and the #867 warning.
-pub fn equilibrate_ss_input_rate_g<T, FUnf, FFor>(
-    n: usize, ii: f64, reltol: f64, abstol: f64, advance_unforced: FUnf, advance_forced: FFor,
-) -> Option<Vec<T>>
-where
-    T: crate::sens::num::PkNum,
-    FUnf: Fn(&[T]) -> Option<Vec<T>>,
-    FFor: Fn(&[T]) -> Option<Vec<T>>,
-{
-    // A recording type (#2786) records the steady state as one call: both maps once, this very
-    // search at run time on the values, the derivatives implicit through `advance_forced`.
-    if T::RECORDS_BRANCHES {
-        let solve: Box<crate::parser::model_parser::rhs_regcode::kernel_jit::SolveFn> =
-            Box::new(move |maps| {
-                equilibrate_ss_input_rate_g::<f64, _, _>(n, ii, reltol, abstol, maps[0], maps[1])
-                    .map(|u| {
-                        (u, crate::parser::model_parser::rhs_regcode::kernel_jit::Found::Fixed(1))
-                    })
-            });
-        let maps: [&dyn Fn(&[T]) -> Option<Vec<T>>; 2] = [&advance_unforced, &advance_forced];
-        if let Some(r) = T::ss_fixed_point(n, &[], &vec![0.0; n], &maps, solve) {
-            return r;
-        }
-    }
-    // A top-level entry in its own right: `sens::ode_provider` calls this directly for the dual
-    // SS equilibration, not only through `equilibrate_ss_pk_state`. Neither arm below ever
-    // reaches `note_ss_nonconvergence_if_capped`, so clear the warning observation here too or
-    // that caller reads an earlier capped run's warning (#1289, PR #1392 review).
-    crate::dosing::record_ss_nonconvergence_warning(None);
-    // `&F` still implements `Fn` when `F: Fn`, so borrowing lets the linear attempt and the
-    // Anderson fallback share the same two closures without moving them.
-    if let Some(u_ss) = crate::dosing::periodic_ss_fixed_point_g::<T, _, _>(
-        n,
+    let start = || ode.initial_state(pk_params_flat);
+    periodic_state_pk::<f64>(
+        ode,
         ii,
-        reltol,
-        abstol,
-        &advance_unforced,
-        &advance_forced,
-    ) {
-        record_ss_equilibration_cycles(1);
-        crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::InputRateExact);
-        return Some(u_ss);
-    }
-    anderson_ss_fixed_point_g::<T, _>(n, ii, reltol, abstol, &advance_forced)
+        opts,
+        &|u0, opts| advance(u0, &|y, a, b| solve(&masked_unforced, unforced_jac, (y, a, b), opts)),
+        &|u0, opts| advance(u0, &|y, a, b| forced(y, a, b, opts)),
+        ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<f64>),
+    )
 }
 
 /// Pre-equilibrate the ODE state to its steady-state value for an SS=1 dose with interval
 /// `dose.ii` (NONMEM: the compartments hold the infinite-past pulse train's amounts).
 ///
-/// Linear disposition: the exact fixed point `u_ss = (I − M)⁻¹·b` via
-/// [`periodic_ss_fixed_point_g`](crate::dosing::periodic_ss_fixed_point_g) (#914). Nonlinear RHS:
-/// simulate up to [`SS_EQUILIBRATION_CYCLES`] cycles of `(dose; integrate II)`, with a #867
-/// warning if the cap is hit. Returns the pre-pulse trough; the caller applies the SS dose itself.
+/// The state is solved for by [`periodic_state_pk`], with a warning where there is none. Returns the
+/// pre-pulse trough; the caller applies the SS dose itself.
 ///
 /// Requires `dose.ii > 0` and a valid `dose.cmt`. SS infusions integrate a `dose.duration` active
 /// window then a quiet window, and require `duration <= ii` (overlap is out of scope; api.rs
@@ -1205,7 +878,7 @@ pub fn equilibrate_ss_pk_state(
     // overwrites it; every bail-out is then honestly reported as "no branch ran".
     crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::None);
     // Same reasoning for the warning observation (#1289): the exact affine fixed point and the
-    // input-rate closed form below return without ever reaching `note_ss_nonconvergence_if_capped`,
+    // input-rate closed form below return without ever reaching `note_ss_warning`,
     // so without this an earlier capped run's warning would be reported as *this* call's answer.
     crate::dosing::record_ss_nonconvergence_warning(None);
     let n = ode.n_states;
@@ -1219,7 +892,7 @@ pub fn equilibrate_ss_pk_state(
     };
     // Its exact `J` (`run_in_jac`), registered for each closure the run-in integrates.
     let run_in = run_in_jac(ode, chz);
-    let mut u = vec![0.0; n];
+    let u = vec![0.0; n];
 
     if dose.ii <= 0.0 {
         return u;
@@ -1251,127 +924,33 @@ pub fn equilibrate_ss_pk_state(
     // superposed by `add_prepared_input_rate_forcing`'s periodic sum, disjoint from this trough. SS
     // *infusion* into an absorption compartment is out of scope (#719 gap 2).
     if !is_inf && input_rate_consumes_cmt(ode, dose.cmt_raw()) {
-        // Periodic-SS solve of `u = P(u)`: closed form for a linear disposition, Anderson for a
-        // nonlinear one (`equilibrate_ss_input_rate`, records its own cycle count). Only `ρ ≥ 1`
-        // returns `None` and falls to the capped pulse train + #867 warning below. `prepared`
-        // serves both.
         let prepared = prepare_input_rates(ode, pk_params_flat);
-        if let Some(u_ss) =
-            equilibrate_ss_input_rate_lagged(ode, pk_params_flat, dose, lag, f_bio, opts, &prepared)
-        {
-            return u_ss;
-        }
-        let n_pulses = SS_EQUILIBRATION_CYCLES;
-        let local_doses: Vec<DoseEvent> = (0..n_pulses)
-            .map(|m| DoseEvent::new(m as f64 * dose.ii, dose.amt, dose.cmt_raw(), 0.0, false, 0.0))
-            .collect();
-        let local_f_bio = vec![f_bio; n_pulses];
-        // One empty slice serves both callees: `wrap_rhs_with_forcings` and `tad_anchor_for` read
-        // lags with `.get(k)`, so `&[]` means "no lag" (pinned by
-        // `ss_monotone_run_in_anchor_is_the_same_with_an_empty_lag_slice`).
-        //
-        // A lagged dose (#2786) staggers each synthetic pulse's arrival by the same lag, clamped so
-        // lag + route lag stays within one interval: the state after the last cycle is the state at
-        // the record, `lag` before the arrival.
-        let route0 = ode
-            .input_rate
-            .iter()
-            .find(|f| f.cmt == dose.cmt_idx())
-            .map_or(0.0, |f| f.route_lag(pk_params_flat));
-        let no_lag: Vec<f64> = if lag > 0.0 {
-            vec![lag.min((dose.ii - route0).max(0.0)); n_pulses]
-        } else {
-            Vec::new()
-        };
-        let no_zero_order: [(usize, f64); 0] = [];
-        let wrapped_raw = wrap_rhs_with_forcings(
+        return equilibrate_ss_input_rate_lagged(
             ode,
-            &local_doses,
-            &no_lag,
-            &local_f_bio,
-            f64::NEG_INFINITY,
-            // Every synthetic pulse is non-SS, so there is no `SS=1` record to reset at and
-            // the segment start is immaterial; one closure serves every cycle.
-            f64::NEG_INFINITY,
+            pk_params_flat,
+            dose,
+            lag,
+            f_bio,
+            opts,
             &prepared,
-            InfusionInput::Spanning(Vec::new()),
-            &no_zero_order,
         );
-        // The forcing wrapper builds on `ode.rhs`, so the mask goes on the outside of it.
-        let wrapped = |y: &[f64], p: &[f64], t: f64, dy: &mut [f64]| {
-            wrapped_raw(y, p, t, dy);
-            mask_chz(chz, dy);
-        };
-        // Its exact `J`: the program, the periodic forcing's `f_t`, the accumulators held off.
-        let held = forcing_adder(
-            ode,
-            &local_doses,
-            &no_lag,
-            &local_f_bio,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-            &prepared,
-            InfusionInput::Spanning(Vec::new()),
-            &no_zero_order,
-        )
-        .holding(chz);
-        let wrapped_jac = forced_jac(ode, &held, segment_autonomous(ode, &prepared, true));
-        let mut tracker = SsStopTracker::default();
-        let mut cycles_run = 0usize;
-        let mut early_stopped = false;
-        for m in 0..n_pulses {
-            let seg_start = m as f64 * dose.ii;
-            let seg_end = seg_start + dose.ii;
-            // Unlike every other run-in window this train runs on a *monotone* clock
-            // `0 … n_pulses·II`, so the `TAD` anchor advances with it: the pulse governing
-            // segment `m` is `local_doses[m]` at `m·II`. Taken from the shared rule over
-            // this train's own dose list rather than re-spelled — a flat `0.0` would read
-            // `TAD = m·II + τ`, wrong by up to 49 whole dosing intervals (#1139).
-            let ext =
-                ss_run_in_params(pk_params_flat, tad_anchor_for(&local_doses, &no_lag, seg_start));
-            register_run_in_jac!(&wrapped, wrapped_jac);
-            let sol =
-                solve_ode_certified(&wrapped, &u, (seg_start, seg_end), &ext, &[seg_end], opts);
-            if let Some(last) = sol.last() {
-                u.copy_from_slice(&last.u);
-            }
-            cycles_run = m + 1;
-            if tracker.should_stop(m, &u) {
-                early_stopped = true;
-                break;
-            }
-        }
-        record_ss_equilibration_cycles(cycles_run);
-        crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::InputRateTrain);
-        // If the pulse train hit the cycle cap without converging, the returned trough may be
-        // materially below the true periodic steady state — surface a warning instead of silently
-        // under-reporting it (#867). Only a *nonlinear* disposition reaches this fallback (the
-        // linear closed form above returns early), so this is exactly the saturable
-        // heavy-accumulation case; a fast-contracting model early-stops and is left alone.
-        let (incr_prev, incr_last, incr_mag) = tracker.recent_increments();
-        note_ss_nonconvergence_if_capped(early_stopped, incr_prev, incr_last, incr_mag);
-        return u;
     }
 
-    // #914: exact periodic steady state for a LINEAR disposition, `u_ss = (I − M)⁻¹·b` (as the
-    // analytical walk #908 and the input-rate branch #835). `advance_forced` integrates one cycle
-    // with the dose; `advance_unforced` one `II` of disposition alone, the propagator `M` (an
-    // infusion's constant `+RATE` has zero state-Jacobian, so the window length enters only through
-    // `b`). A nonlinear RHS fails the linearity self-check → the capped pulse train below with the
-    // #867 warning. Integrates at the tightened `ss_equilibration_opts`.
-    let eq_opts = ss_equilibration_opts(opts);
+    // `advance_forced` integrates one cycle with the dose; `advance_unforced` one `II` of
+    // disposition alone, a linear one's propagator `M` (an infusion's constant `+RATE` has zero
+    // state-Jacobian, so the window length enters only through the forced cycle).
     // Both closures integrate `[0, II]` on a clock whose origin is the pulse, so the RHS reads
     // `TAD = t` (#1139). The propagator probe carries the same anchor as the forced cycle because
     // `periodic_ss_fixed_point_g` subtracts one from the other to build `M`.
     let ext_cycle = ss_run_in_params(pk_params_flat, 0.0);
     // The quiet window's params are built inside each infusion arm below (a bolus has none).
-    let advance_unforced = |u0: &[f64]| -> Option<Vec<f64>> {
+    let advance_unforced = |u0: &[f64], opts: &OdeSolverOptions| -> Option<Vec<f64>> {
         register_run_in_jac!(&base_rhs, run_in);
-        solve_ode_certified(&base_rhs, u0, (0.0, dose.ii), &ext_cycle, &[dose.ii], &eq_opts)
+        solve_ode_certified(&base_rhs, u0, (0.0, dose.ii), &ext_cycle, &[dose.ii], opts)
             .last()
             .map(|p| p.u.clone())
     };
-    let advance_forced = |u0: &[f64]| -> Option<Vec<f64>> {
+    let advance_forced = |u0: &[f64], opts: &OdeSolverOptions| -> Option<Vec<f64>> {
         if is_inf {
             ss_infusion_cycle(
                 &base_rhs,
@@ -1381,81 +960,20 @@ pub fn equilibrate_ss_pk_state(
                 cmt_idx,
                 (inf_rate, t_inf, dose.ii),
                 dose.ii,
-                &eq_opts,
+                opts,
             )
         } else {
             let mut y = u0.to_vec();
             y[cmt_idx] += f_bio * dose.amt;
             register_run_in_jac!(&base_rhs, run_in);
-            solve_ode_certified(&base_rhs, &y, (0.0, dose.ii), &ext_cycle, &[dose.ii], &eq_opts)
+            solve_ode_certified(&base_rhs, &y, (0.0, dose.ii), &ext_cycle, &[dose.ii], opts)
                 .last()
                 .map(|p| p.u.clone())
         }
     };
-    if let Some(u_ss) = periodic_ss_fixed_point_pk(
-        chz,
-        n,
-        dose.ii,
-        eq_opts.reltol,
-        eq_opts.abstol,
-        advance_unforced,
-        advance_forced,
-    ) {
-        record_ss_equilibration_cycles(1);
-        crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::Exact);
-        return u_ss;
-    }
-
-    // Nonlinear disposition (or singular `I − M`): fall back to the capped pulse train, at the
-    // model tolerance `opts` (not the tightened `eq_opts`), matching the prior behaviour and the
-    // input-rate fallback. Early stop once the trough stops moving (#519): the shared tracker
-    // holds the previous cycle's state and, from cycle 1 on, breaks when the increment is below
-    // the mixed atol/rtol criterion (#532 review #6 — one scaffold across the f64 paths).
-    let mut tracker = SsStopTracker::default();
-    let mut cycles_run = 0usize;
-    let mut early_stopped = false;
-    for cycle in 0..SS_EQUILIBRATION_CYCLES {
-        if is_inf {
-            if let Some(y) = ss_infusion_cycle(
-                &base_rhs,
-                &run_in,
-                pk_params_flat,
-                &u,
-                cmt_idx,
-                (inf_rate, t_inf, dose.ii),
-                dose.ii,
-                opts,
-            ) {
-                u = y;
-            }
-        } else {
-            // Bolus pulse + decay for one cycle. Applied as an instantaneous bolus, which is
-            // correct only because SS dosing into a built-in absorption compartment is rejected
-            // upstream by `E_ABSORPTION_SS` (`api::check_absorption_dosing`).
-            u[cmt_idx] += f_bio * dose.amt;
-            register_run_in_jac!(&base_rhs, run_in);
-            let sol =
-                solve_ode_certified(&base_rhs, &u, (0.0, dose.ii), &ext_cycle, &[dose.ii], opts);
-            if let Some(last) = sol.last() {
-                u.copy_from_slice(&last.u);
-            }
-        }
-        cycles_run = cycle + 1;
-        if tracker.should_stop(cycle, &u) {
-            early_stopped = true;
-            break;
-        }
-    }
-    record_ss_equilibration_cycles(cycles_run);
-    crate::dosing::record_ss_equilibration_branch(crate::dosing::SsBranch::CappedTrain);
-    // Gap 2 (#914): a capped ordinary bolus/infusion equilibration was silent (the warning was
-    // wired only into the input-rate branch). Only a *nonlinear* disposition reaches this
-    // fallback — the linear closed form above returned early — so this is exactly the saturable
-    // heavy-accumulation / no-steady-state case #867 warns about.
-    let (incr_prev, incr_last, incr_mag) = tracker.recent_increments();
-    note_ss_nonconvergence_if_capped(early_stopped, incr_prev, incr_last, incr_mag);
-
-    u
+    let start = || ode.initial_state(pk_params_flat);
+    let start = ode.init_fn.as_ref().map(|_| &start as &dyn Fn() -> Vec<f64>);
+    periodic_state_pk(ode, dose.ii, opts, &advance_unforced, &advance_forced, start)
 }
 
 /// One steady-state infusion cycle's own forcing from phase 0 to `phase` (≤ `II`), from `u0`:
@@ -2135,7 +1653,7 @@ pub fn prepare_input_rates(ode: &OdeSpec, params: &[f64]) -> PreparedForcings {
 pub fn ss_periodic_forcing<T: crate::sens::num::PkNum>(
     prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T,
 ) -> T {
-    ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, T::from_f64(0.0))
+    ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, T::from_f64(0.0), [false; 2])
 }
 
 /// Pulse `j`'s age in [`ss_periodic_forcing_shifted`]: `tad` for the dose's own pulse
@@ -2152,32 +1670,32 @@ pub fn tad_cycle<T: crate::sens::num::PkNum>(tad: T, ii: T, shift: T, j: usize) 
 /// `ss_periodic_forcing` for a lagged SS dose (#2786). `tad` is measured from the dose's arrival
 /// `t0 + L`; a lag of a full interval or more clamps (anchored on the record, as
 /// [`crate::dosing::ss_seed_phase`]), so pulse `j` is read at `tad + j·II + shift` with
-/// `shift = max(L − II, 0)`.
+/// `shift = max(L − II, 0)`. `begun` says whether the segment starts at or past the arrival of the
+/// pulses 0 and 1 (`PreparedInputRate::rate_in_segment`); the earlier ones precede the record.
 #[inline]
 pub fn ss_periodic_forcing_shifted<T: crate::sens::num::PkNum>(
-    prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T, shift: T,
+    prep: &PreparedInputRate<T>, tad: T, ii: T, dose_mass: T, shift: T, begun: [bool; 2],
 ) -> T {
+    let pulse = |j: usize, tad_j: T| {
+        prep.rate_in_segment(tad_j, dose_mass, begun.get(j).copied().unwrap_or(false))
+    };
     let mut local = T::from_f64(0.0);
     if T::RECORDS_BRANCHES {
         // A recording type (#2786) records this inside an ODE step, where `tad` moves from
         // stage to stage: a branch here would not hold along the trajectory. Every cycle is
         // summed, each masked by a selection (its kernel read at a safe age where it has not
         // started); the cycles past the value path's stop add below its `1e-10` floor.
-        use crate::sens::num::BranchCmp::Gt;
-        let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
         for j in 0..SS_EQUILIBRATION_CYCLES {
-            let tad_j = tad_cycle(tad, ii, shift, j);
-            let safe = T::select_if(Gt, tad_j, zero, tad_j, one);
-            local = local + T::select_if(Gt, tad_j, zero, prep.rate(safe, dose_mass), zero);
+            local = local + pulse(j, tad_cycle(tad, ii, shift, j));
         }
         return local;
     }
     let mut j = 0usize;
     while j < SS_EQUILIBRATION_CYCLES {
         let tad_j = tad_cycle(tad, ii, shift, j);
+        let term = pulse(j, tad_j);
+        local = local + term;
         if tad_j.plain() > 0.0 {
-            let term = prep.rate(tad_j, dose_mass);
-            local = local + term;
             if j >= 1
                 && local.plain().abs() > 0.0
                 && term.plain().abs() <= SS_TAIL_REL_FLOOR * local.plain().abs()
@@ -2401,14 +1919,16 @@ pub fn add_prepared_input_rate_forcing<T: crate::sens::num::PkNum, G: crate::sen
         since,
         &[],
         false,
+        false,
         dy,
     );
 }
 
-/// [`add_prepared_input_rate_forcing`] for a segment integrated in the cumulative frame
-/// ([`CumulativeInputs`]): the `(forcing, dose)` pairs that frame delivers (`framed`,
-/// [`CumulativeInputs::framed`]) are left out, since the frame's state shift already carries
-/// their whole input.
+/// [`add_prepared_input_rate_forcing`] as the field of the segment that starts at `since`: a dose
+/// that arrives there has begun (`PreparedInputRate::rate_in_segment`), where a boundary's field
+/// leaves its onset to the crossing. In the cumulative frame ([`CumulativeInputs`]) the
+/// `(forcing, dose)` pairs that frame delivers (`framed`, [`CumulativeInputs::framed`]) are left
+/// out, since the frame's state shift already carries their whole input.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn add_input_rate_forcing_except_cumulative<
@@ -2431,6 +1951,7 @@ pub fn add_input_rate_forcing_except_cumulative<
         since,
         framed,
         anchored,
+        true,
         dy,
     );
 }
@@ -2440,7 +1961,7 @@ pub fn add_input_rate_forcing_except_cumulative<
 pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::num::PkNum>(
     ode: &OdeSpec, prepared: &PreparedForcings<T>, doses: &[DoseEvent], dose_lagtimes: &[T],
     dose_f_bio: &[T], infusion_windows: &[Option<T>], gate: ResetGate<G>, t: T, since: T,
-    framed: &[(usize, usize)], anchored: bool, dy: &mut [T],
+    framed: &[(usize, usize)], anchored: bool, segment: bool, dy: &mut [T],
 ) {
     debug_assert!(
         prepared.per_dose.is_none_or(|n| n == doses.len()),
@@ -2448,6 +1969,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
         prepared.per_dose,
         doses.len()
     );
+    let reached = since + T::from_f64(INFUSION_EPS);
+    let begun = |onset: T| segment && onset.br_cmp(crate::sens::num::BranchCmp::Le, reached);
     for (fi, forcing) in ode.input_rate.iter().enumerate() {
         if forcing.cmt >= dy.len() {
             continue;
@@ -2502,7 +2025,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                     total_lag - ii,
                     T::from_f64(0.0),
                 );
-                ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, shift)
+                let pulses = [begun(t_eff), begun(t_eff - ii - shift)];
+                ss_periodic_forcing_shifted(prep, tad, ii, dose_mass, shift, pulses)
             } else if d.is_infusion() {
                 // Infusion into a built-in absorption compartment (#719 gap 2): `R_in` is the
                 // kernel convolved with the rectangle, `(dose/T)·[G(tad) − G(tad − T)]`
@@ -2519,7 +2043,6 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                 // Which side of its two kinks (the onset and the window end) the segment lies
                 // on is the segment's, by the membership every window uses: `since` is where
                 // it starts, and each time is a break of its timeline.
-                let reached = since + T::from_f64(INFUSION_EPS);
                 if t_eff.br_cmp(crate::sens::num::BranchCmp::Gt, reached) {
                     // Not begun: every stage of the segment must precede the onset, i.e. the
                     // caller's break list holds it (`rate_infused` no longer decides pointwise).
@@ -2565,19 +2088,8 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                     };
                     prep.rate_infused_from(tad, dose_mass, window, tail_age, anchored)
                 }
-            } else if T::RECORDS_BRANCHES {
-                // A recording type (#2786) records this inside an ODE step, where the stage
-                // time crosses the dose: the window is a selection, the kernel evaluated at a
-                // safe age before it, and its contribution zero there.
-                use crate::sens::num::BranchCmp::Gt;
-                let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
-                let safe = T::select_if(Gt, tad, zero, tad, one);
-                T::select_if(Gt, tad, zero, prep.rate(safe, dose_mass), zero)
             } else {
-                if tad.plain() <= 0.0 {
-                    continue;
-                }
-                prep.rate(tad, dose_mass)
+                prep.rate_in_segment(tad, dose_mass, begun(t_eff))
             };
             acc = match common_frac {
                 Some(_) => acc + rate,
