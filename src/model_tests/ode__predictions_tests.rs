@@ -16974,43 +16974,55 @@ fn an_accumulating_state_has_no_steady_state() {
     assert!(worst < 1e-3, "{worst:.1e}");
 }
 
-/// Built-in absorption that starts above zero (`first_order`, and `transit` / Weibull where they
-/// are the same curve), dosed onto drug that is still there: values and exact η-gradients at the
+/// Built-in absorption that starts above zero (`first_order`, and `transit` where it is the same
+/// curve), dosed onto drug that is still there: values and exact η-gradients at the
 /// default tolerances against the closed-form superposition and its differences. A stage at the
 /// dose that read the input as zero lost `35/384` of the first step's input in every dose.
+/// The last two cases lag an SS dose past its interval: the train then sits on the record and
+/// the dose itself arrives later.
 #[test]
 fn an_input_rate_starts_at_its_dose_not_after_it() {
     let (cl, v, ka, lag, ii) = (3.0_f64, 30.0_f64, 1.2_f64, 0.7_f64, 12.0_f64);
     let times = [13.0, 14.0, 17.0, 25.0, 37.0, 40.0];
-    // Per dose: its record, its occasion. `x` is `[η_cl, η_ka, η_lag, κ_1, κ_2]`.
-    let exact = |x: &[f64; 5], doses: &[(f64, usize)], lagged: bool, t: f64| -> f64 {
+    // Per dose: its record, its occasion. `x` is `[η_cl, η_ka, η_lag, κ_1, κ_2]`. A lag of an
+    // interval or more leaves the implied earlier pulses on the record (`at + ii`).
+    let exact = |x: &[f64; 5], doses: &[(f64, usize)], lag: f64, t: f64| -> f64 {
         let ke = cl * x[0].exp() / v;
-        let l = if lagged { lag * x[2].exp() } else { 0.0 };
+        let l = lag * x[2].exp();
         doses
             .iter()
             .map(|&(at, occ)| {
                 let k = ka * (x[1] + x[3 + occ]).exp();
-                let tau = (t - at - l).max(0.0);
+                let onset = if l < ii {
+                    at + l
+                } else if at == 0.0 {
+                    l
+                } else {
+                    at + ii
+                };
+                let tau = (t - onset).max(0.0);
                 100.0 * k / (k - ke) * ((-ke * tau).exp() - (-k * tau).exp()) / v
             })
             .sum()
     };
     let (mut worst_f, mut worst_g, mut worst_h) = (0.0f64, 0.0f64, 0.0f64);
-    for (call, extra) in [
-        ("first_order(ka=KA)", ""),
-        ("transit(n=NN, mtt=MT)", "  NN = 0.0\n  MT = 1.0 / KA\n"),
-        ("weibull(td=MT, beta=BE)", "  BE = 1.0\n  MT = 1.0 / KA\n"),
-    ] {
-        for (ss, lagged, iov) in [
-            (false, false, false),
-            (false, true, false),
-            (true, false, false),
-            (true, true, false),
-            (false, false, true),
+    for (call, extra) in
+        [("first_order(ka=KA)", ""), ("transit(n=NN, mtt=MT)", "  NN = 0.0\n  MT = 1.0 / KA\n")]
+    {
+        for (ss, lag, iov) in [
+            (false, 0.0, false),
+            (false, lag, false),
+            (true, 0.0, false),
+            (true, lag, false),
+            (false, 0.0, true),
+            (true, 12.0, false),
+            (true, 15.0, false),
         ] {
+            let lagged = lag > 0.0;
+            let tvlag = if lagged { lag } else { 0.7 };
             let src = format!(
                 "[parameters]\n  theta TVCL({cl}, 0.1, 100.0)\n  theta TVV({v}, 1.0, 500.0)\n  \
-                 theta TVKA({ka}, 0.05, 20.0)\n  theta TVLAG({lag}, 0.01, 5.0)\n  \
+                 theta TVKA({ka}, 0.05, 20.0)\n  theta TVLAG({tvlag}, 0.01, 50.0)\n  \
                  omega ETA_CL ~ 0.09\n  omega ETA_KA ~ 0.09\n  omega ETA_LAG ~ 0.09\n{kappa}  \
                  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  \
                  V = TVV\n  KA = TVKA * exp(ETA_KA{plus})\n{extra}{alag}[structural_model]\n  \
@@ -17024,7 +17036,11 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
             let recorded: Vec<f64> =
                 if ss { vec![0.0] } else { (0..4).map(|k| k as f64 * ii).collect() };
             let occ: Vec<u32> = if iov { vec![1, 1, 2, 2] } else { vec![1; recorded.len()] };
-            let obs: Vec<f64> = if ss { vec![1.0, 2.0, 5.0, 11.9] } else { times.to_vec() };
+            let obs: Vec<f64> = match ss {
+                true if lag >= ii => vec![1.0, 2.0, 5.0, 11.9, 15.0, 19.0, 22.0],
+                true => vec![1.0, 2.0, 5.0, 11.9],
+                false => times.to_vec(),
+            };
             let mut subject = make_subject(
                 recorded
                     .iter()
@@ -17063,7 +17079,7 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
             .expect("served exactly");
             let (mut case_f, mut case_g, mut case_h) = (0.0f64, 0.0f64, 0.0f64);
             for (o, &t) in got.iter().zip(&obs) {
-                let want = exact(&point, &doses, lagged, t);
+                let want = exact(&point, &doses, lag, t);
                 let gap = (o.f / want - 1.0).abs();
                 assert!(gap.is_finite());
                 case_f = case_f.max(gap);
@@ -17071,8 +17087,7 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
                     let (mut up, mut down) = (point, point);
                     up[axis] += 1e-6;
                     down[axis] -= 1e-6;
-                    let slope =
-                        (exact(&up, &doses, lagged, t) - exact(&down, &doses, lagged, t)) / 2e-6;
+                    let slope = (exact(&up, &doses, lag, t) - exact(&down, &doses, lag, t)) / 2e-6;
                     let gap = (o.df_deta[k] - slope).abs() / want;
                     assert!(gap.is_finite());
                     case_g = case_g.max(gap);
@@ -17085,7 +17100,7 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
                     .iter()
                     .enumerate()
                     .map(|(j, &t)| {
-                        exact(&point, &doses, lagged, t) * (1.0 + 0.15 * (1.3 * j as f64).sin())
+                        exact(&point, &doses, lag, t) * (1.0 + 0.15 * (1.3 * j as f64).sin())
                     })
                     .collect();
                 subject.observations = y.clone();
@@ -17094,7 +17109,7 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
                         .iter()
                         .zip(&y)
                         .map(|(&t, &y)| {
-                            let f = exact(p, &doses, lagged, t);
+                            let f = exact(p, &doses, lag, t);
                             let var = (0.1 * f).powi(2);
                             0.5 * ((y - f).powi(2) / var + var.ln())
                         })
@@ -17125,16 +17140,66 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
                     }
                 }
             }
-            eprintln!("{call} ss={ss} lag={lagged} iov={iov}: f {case_f:.1e} g {case_g:.1e} h {case_h:.1e}");
+            eprintln!(
+                "{call} ss={ss} lag={lag} iov={iov}: f {case_f:.1e} g {case_g:.1e} h {case_h:.1e}"
+            );
             assert!(case_f.is_finite() && case_g.is_finite() && case_h.is_finite());
             (worst_f, worst_g) = (worst_f.max(case_f), worst_g.max(case_g));
-            worst_h = worst_h.max(case_h);
+            // An arrival past the interval: 5e-3 at the default tolerances, 9e-5 at tight ones.
+            let h = if lag >= ii { case_h / 5.0 } else { case_h };
+            assert!(h.is_finite());
+            worst_h = worst_h.max(h);
         }
     }
     assert!(
         worst_f < 1e-4 && worst_g < 5e-4 && worst_h < 2e-3,
         "value {worst_f:.1e}, gradient {worst_g:.1e}, Hessian {worst_h:.1e}"
     );
+}
+
+/// An estimated Weibull `β` starts at 1, where the input jumps at the dose, and just above 1
+/// it starts at zero: values, η-gradient and inner Hessian there are those of its neighbours.
+#[test]
+fn a_weibull_shape_of_one_is_continuous_with_its_neighbours() {
+    let src = "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+               omega ETA_BE ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n[individual_parameters]\n  \
+               CL = TVCL\n  V = TVV\n  TD = 1.0\n  BE = exp(ETA_BE)\n[structural_model]\n  \
+               ode(states=[central])\n[odes]\n  \
+               d/dt(central) = weibull(td=TD, beta=BE) - CL/V*central\n[scaling]\n  \
+               y = central / V\n[error_model]\n  DV ~ proportional(PROP)\n";
+    let model = crate::parser::model_parser::parse_model_string(src).expect("parses");
+    let mut subject = make_subject(
+        (0..3).map(|k| DoseEvent::new(k as f64 * 12.0, 100.0, 1, 0.0, false, 0.0)).collect(),
+        vec![13.0, 17.0, 25.0, 28.0],
+    );
+    subject.observations = vec![2.0, 1.0, 2.0, 1.0];
+    let at = |eta: f64| {
+        let grad = crate::sens::provider::subject_eta_grad(
+            &model,
+            &subject,
+            &model.default_params.theta,
+            &[eta],
+        )
+        .expect("served exactly");
+        let h = crate::sens::ode_provider::adjoint::exact_inner_hessian(
+            &model,
+            &subject,
+            &model.default_params,
+            &[eta],
+        )
+        .expect("exact Hessian");
+        (grad, h[(0, 0)])
+    };
+    let (mid, h_mid) = at(0.0);
+    for eta in [-1e-6, 1e-6] {
+        let (near, h_near) = at(eta);
+        for (a, b) in mid.iter().zip(&near) {
+            let (f, g) = ((a.f / b.f - 1.0).abs(), (a.df_deta[0] - b.df_deta[0]).abs() / a.f);
+            assert!(f < 1e-4 && g < 1e-4, "eta {eta}: value {f:.1e}, gradient {g:.1e}");
+        }
+        let h = (h_mid - h_near).abs() / (1.0 + h_mid.abs());
+        assert!(h < 1e-2, "eta {eta}: Hessian {h:.1e}");
+    }
 }
 
 /// A boundary of an infusion into a `first_order()` compartment at the very time a lagged bolus

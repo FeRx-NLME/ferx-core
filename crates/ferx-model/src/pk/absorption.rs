@@ -677,24 +677,32 @@ impl<T: PkNum> PreparedInputRate<T> {
     pub(crate) fn rate_in_segment(&self, tad: T, dose: T, begun: bool) -> T {
         use crate::sens::num::BranchCmp::Gt;
         let (zero, one) = (T::from_f64(0.0), T::from_f64(1.0));
-        let mut at_onset = zero;
         if begun {
             if let PreparedInputRate::FirstOrder { ka } = *self {
-                return dose * ka * (-(ka * tad)).exp();
-            }
-            // Zero for a kernel that starts there, `NaN` for one that is infinite (`Weibull`, `β < 1`),
-            // whose onset stays unread.
-            if self.rate_at_zero(dose).br_cmp_c(Gt, 0.0) {
-                at_onset = self.rate_onset_continued(tad, dose);
+                // [`Self::rate`]'s dose guard: a dose that is not positive has no input.
+                if dose.br_cmp_c(Gt, 0.0) {
+                    return dose * ka * (-(ka * tad)).exp();
+                }
             }
         }
+        // `transit` with `n = 0` is the other jump. A Weibull is not read here at any `β`: it
+        // starts at zero just above `β = 1`, so a limit read at exactly 1 would be a jump in an
+        // estimated `β`.
+        let at_onset = || match *self {
+            PreparedInputRate::Transit { .. }
+                if begun && self.rate_at_zero(dose).br_cmp_c(Gt, 0.0) =>
+            {
+                self.rate_onset_continued(tad, dose)
+            }
+            _ => zero,
+        };
         if !T::RECORDS_BRANCHES {
-            return if tad.br_cmp_c(Gt, 0.0) { self.rate(tad, dose) } else { at_onset };
+            return if tad.br_cmp_c(Gt, 0.0) { self.rate(tad, dose) } else { at_onset() };
         }
         // A recording type (#2786) records this inside an ODE step, where the stage time moves: the
         // onset is a selection, the kernel evaluated at a safe age before it.
         let safe = T::select_if(Gt, tad, zero, tad, one);
-        T::select_if(Gt, tad, zero, self.rate(safe, dose), at_onset)
+        T::select_if(Gt, tad, zero, self.rate(safe, dose), at_onset())
     }
 
     /// The absorbed-fraction CDF `G(s) = ∫₀ˢ g(u) du` of this kernel's normalized density `g`
@@ -2417,15 +2425,16 @@ pub mod tests {
         assert_eq!(prep.rate_at_zero(-5.0), 0.0);
     }
 
-    /// The first instant of a segment the dose has begun in reads the right-hand limit where the
-    /// kernel jumps, and nothing where it starts at zero or is infinite (`Weibull`, `β < 1`).
+    /// The first instant of a segment the dose has begun in reads the right-hand limit of
+    /// `first_order` and `transit` `n = 0`, and nothing for the other kernels or for a dose that
+    /// is not positive.
     #[test]
     fn rate_in_segment_at_the_onset() {
         let dose = 100.0;
         for (prep, want) in [
             (PreparedInputRate::first_order(2.0), 200.0),
             (PreparedInputRate::transit(0.0, 0.5), 200.0),
-            (PreparedInputRate::weibull(0.5, 1.0), 200.0),
+            (PreparedInputRate::weibull(0.5, 1.0), 0.0),
             (PreparedInputRate::transit(3.0, 2.0), 0.0),
             (PreparedInputRate::inverse_gaussian(1.0, 0.5), 0.0),
             (PreparedInputRate::weibull(2.0, 1.5), 0.0),
@@ -2434,6 +2443,13 @@ pub mod tests {
             assert_relative_eq!(prep.rate_in_segment(0.0, dose, true), want, max_relative = 1e-12);
             assert_eq!(prep.rate_in_segment(0.0, dose, false), 0.0);
             assert_eq!(prep.rate_in_segment(0.25, dose, true), prep.rate(0.25, dose));
+            // A bioavailability below zero: no input at the onset either, nor from the pulses
+            // of a steady-state train.
+            assert_eq!(prep.rate_in_segment(0.0, -dose, true), 0.0);
+            let train = crate::ode::predictions::ss_periodic_forcing_shifted(
+                &prep, 0.0, 12.0, -dose, 0.0, [true; 2],
+            );
+            assert_eq!(train, 0.0);
         }
     }
 

@@ -120,18 +120,23 @@ the reference ferx is validated against.
 
 ### The input starts at the dose {#absorption-at-onset}
 
-`first_order`, `transit` with `n = 0` and `weibull` with `beta = 1` jump at the
-dose: `R_in(0) = 0`, while the limit just after it is `F·Dose·ka` (`ka = KTR` or
-`1/Td`). In the integration interval that starts at the dose (with its lags) ferx
+`first_order` and `transit` with `n = 0` jump at the dose: `R_in(0) = 0`, while
+the limit just after it is `F·Dose·ka` (`ka = KTR`). In the integration interval that starts at the dose (with its lags) ferx
 reads that limit. Earlier releases read 0 there, so the ODE solver's first step
 missed part of the input whenever drug was already in the system: concentrations
 after repeated doses were 0.1 to 1.3 % low at default tolerances in our checks.
 
-Kernels that start at zero (`igd`, `transit` with `n > 0`, `weibull` with
-`beta > 1`) are unchanged. So is `weibull` with `beta < 1`, whose rate is infinite
-at the dose, and a `transit` `n` that is very small but not exactly 0 (for example
-a `theta` of 0, which is held just above it): it still starts from 0, so the loss
-remains there.
+Kernels that start at zero (`igd`, `transit` with `n > 0`) are unchanged. A
+`transit` `n` that is very small but not exactly 0 (for example a `theta` of 0,
+which is held just above it) still starts from 0, so the loss remains there.
+
+`weibull` is unchanged at every `beta`. At `beta = 1` it is the same curve as
+`first_order(ka = 1/Td)`, but its rate at the dose is read as 0, as it is just
+above 1: reading the limit at exactly 1 would make predictions and derivatives
+jump in an estimated `beta`, which usually starts there. Near `beta = 1` the
+solver's first step after a dose is therefore less accurate (up to about 0.8 % in
+our checks); tighten `ode_reltol` if that matters, or write `first_order` where
+`beta` is fixed at 1.
 
 ### Parameter domains
 
