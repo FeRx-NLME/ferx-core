@@ -2012,8 +2012,8 @@ Not seen: a mode no search finds, and the reported numerical error does not show
 than 1 % of a subject's posterior were not found, in 11 of the fits; 7 of them held more than
 10 %. After a `ferx` fit of the same data the search alone missed 25 of 408 and with the fit's
 modes added 9 (the standard errors were as accurate either way). Against exact integration, 21 of the 24 `rw` fits whose exact information is
-positive definite had every standard error within 10 %; the other three were 11, 19 and 27 %
-off with 3 to 4 % reported. In the remaining fit ferx said that the information is not
+positive definite had every standard error within 10 % in 17; the other seven were 11 to 27 %
+off, more than the reported error. In the remaining fit ferx said that the information is not
 positive definite.
 
 #### How accurate, and when it stops
@@ -2037,18 +2037,20 @@ square: the total is then 5 % wider.
   ($U = -\log p(y, z)$). Each quantity is regressed on these, with the coefficients taken from
   the other chain, which leaves no bias
   ([Mira et al. 2013](https://doi.org/10.1007/s11222-012-9344-6)). The degree, none included,
-  is the one of least generalised cross-validation score, up to 4 and up to 128 polynomials.
-  Effects along which the likelihood jumps get none. This is what makes a few hundred draws
+  is the one, none included, whose coefficients leave the least variance in the chain they are
+  applied to ([cross-validation](https://doi.org/10.1111/j.2517-6161.1974.tb00994.x)), up to 4
+  and up to 128 polynomials: a polynomial that extrapolates to a rare draw in the tail, which one
+  chain has and the other has not, is dropped there. Effects along which the likelihood jumps get none. This is what makes a few hundred draws
   enough where the information is a small difference of large terms.
 - **A likelihood that does not curve down.** Where $I$ is negative along some direction by
   more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
   drawing stops there.
 - **Report.** A warning lists the numerical error of every standard error. Read it as "at
   least": it is estimated from the draws, so what they all miss alike, such as a mode none has
-  visited, is not in it. Over 20 seeds on five models (flip-flop, exponential event times,
-  inter-occasion, covariates, mixture) the real spread was 0.8 to 1.25 times the reported
-  error, and 95 % of the standard errors lay within twice it. A typical value whose closed form does not
-  verify is named in a warning too.
+  visited, is not in it. It is also too small where a subject's chain moves slowly compared with
+  the length of a batch, as along the long tail of a flip-flop posterior: over 8 seeds on seven
+  models the worst standard error of each spread by up to 2.6 times the reported error. A
+  typical value whose closed form does not verify is named in a warning too.
 
 At 4000 draws the standard errors are still reported, with a note, if the numerical error of
 each is below its sampling error; above it none are, which happens on models whose likelihood

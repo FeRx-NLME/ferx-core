@@ -275,9 +275,8 @@ const BATCHES: usize = 8;
 #[derive(Clone)]
 struct Sums {
     n: f64,
-    /// Of `f`, `f²`, the control variates `h`, `h h'` and `f h'`.
+    /// Of `f`, the control variates `h`, `h h'` and `f h'`.
     f: DVector<f64>,
-    ff: DVector<f64>,
     h: DVector<f64>,
     hh: DMatrix<f64>,
     fh: DMatrix<f64>,
@@ -293,10 +292,10 @@ struct Sums {
 impl Sums {
     fn new(p: usize) -> Sums {
         let m = 2 * p + p * (p + 1) / 2;
-        let (f, ff, h) = (DVector::zeros(m), DVector::zeros(m), DVector::zeros(0));
+        let (f, h) = (DVector::zeros(m), DVector::zeros(0));
         let (hh, fh) = (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0));
         let (pending, batches) = Default::default();
-        Sums { n: 0.0, f, ff, h, hh, fh, pending, batches, size: 1 }
+        Sums { n: 0.0, f, h, hh, fh, pending, batches, size: 1 }
     }
 
     /// One draw, its `q` and its control variates `h`. `data`: per coordinate, whether it
@@ -337,10 +336,7 @@ impl Sums {
             sum.iter_mut().zip(&f).for_each(|(sum, f)| *sum += f);
             *variates += h;
         }
-        for ((sum, square), f) in self.f.iter_mut().zip(self.ff.iter_mut()).zip(&f) {
-            *sum += f;
-            *square += f * f;
-        }
+        self.f.iter_mut().zip(&f).for_each(|(sum, f)| *sum += f);
         if !h.is_empty() {
             if self.h.is_empty() {
                 let k = h.len();
@@ -369,9 +365,10 @@ impl Sums {
     /// The draws and the sum of `f` of all of them and then of each batch, less the control variates, which have mean zero, times the coefficients of
     /// the regression on the `other` half's draws (the zero-variance estimator of Mira, Solgi
     /// and Imparato 2013; coefficients from independent draws leave no bias). The degree of each
-    /// quantity's polynomial is the one, none included, of least generalised cross-validation
-    /// score `rss/(n − k − 1)²` there (Golub, Heath and Wahba 1979). `ends`: how many variates
-    /// the degrees up to each take.
+    /// quantity's polynomial is the one, none included, whose coefficients leave the least
+    /// variance in this half, which they were not fitted to (cross-validation, Stone 1974). A
+    /// polynomial that extrapolates, to a draw in the tail that one half has and the other has
+    /// not, shows there and nowhere else. `ends`: how many variates the degrees up to each take.
     fn controlled(&self, other: &Sums, ends: &[usize]) -> Vec<(f64, DVector<f64>)> {
         let parts = || {
             let all = std::iter::once((self.n, &self.f, &self.h));
@@ -397,21 +394,37 @@ impl Sums {
         let Some(inv) = factor.solve_lower_triangular(&DMatrix::identity(most, most)) else {
             return out;
         };
-        // `z` with a row per quantity and `LLᵀ` the variates' correlation: `rss` falls by
-        // `z²` variate by variate, and `β = L⁻ᵀz`.
-        let mut cross = (&other.fh / n).columns(0, most).into_owned();
-        cross.ger(-1.0, &f, &mean.rows(0, most), 1.0);
-        cross.column_iter_mut().enumerate().for_each(|(a, mut column)| column *= unit[a]);
-        let mut z = cross * inv.transpose();
-        let score = |rss: f64, k: usize| rss.max(0.0) / (n - k as f64 - 1.0).powi(2);
+        // `z` with a row per quantity and `LLᵀ` the variates' correlation: `β = L⁻ᵀz`. `held`
+        // and `gram` are this half's covariances in the same units, `gram` folded into its
+        // upper triangle, so that the variance left by the variates up to the `k`th, less that
+        // of `f`, is `Σ_{a≤k} z_a ((z gram)_a − 2 held_a)`.
+        let whiten = |fh: &DMatrix<f64>, f_mean: &DVector<f64>, mean: &DVector<f64>| {
+            let mut cross = fh.columns(0, most).into_owned();
+            cross.ger(-1.0, f_mean, &mean.rows(0, most), 1.0);
+            cross.column_iter_mut().enumerate().for_each(|(a, mut column)| column *= unit[a]);
+            cross * inv.transpose()
+        };
+        let mut z = whiten(&(&other.fh / n), &f, &mean);
+        let own = &self.h / self.n;
+        let held = whiten(&(&self.fh / self.n), &(&self.f / self.n), &own);
+        let cov = &self.hh / self.n - &own * own.transpose();
+        let units = &unit * unit.transpose();
+        let cov = cov.component_mul(&units).view((0, 0), (most, most)).into_owned();
+        let mut gram = &inv * cov * inv.transpose();
+        gram.fill_lower_triangle(0.0, 1);
+        for b in 1..most {
+            for a in 0..b {
+                gram[(a, b)] *= 2.0;
+            }
+        }
+        let left = &z * gram - held * 2.0;
         for j in 0..f.len() {
-            let mut rss = other.ff[j] / n - f[j] * f[j];
-            let (mut best, mut terms, mut from) = (score(rss, 0), 0, 0);
+            let (mut sum, mut best, mut terms, mut from) = (0.0, 0.0, 0, 0);
             for &end in ends.iter().take_while(|&&k| k <= most) {
-                rss -= (from..end).map(|a| z[(j, a)] * z[(j, a)]).sum::<f64>();
+                sum += (from..end).map(|a| z[(j, a)] * left[(j, a)]).sum::<f64>();
                 from = end;
-                if score(rss, end) < best {
-                    (best, terms) = (score(rss, end), end);
+                if sum < best {
+                    (best, terms) = (sum, end);
                 }
             }
             // `L` is triangular: with zeros beyond them `β` is that of the leading block.
@@ -1773,7 +1786,9 @@ pub(crate) fn covariance_step(
             None => String::new(),
         };
         warnings.push(format!(
-            "SAEM standard errors: their numerical error is {}; a standard error from \
+            "SAEM standard errors: their numerical error is {}, as far as the draws show it: \
+             it is too small where a subject's chain moves slowly, and says nothing of a mode \
+             that was not found. A standard error from \
              {n_subjects} subjects is itself uncertain by about {:.0}%, that of a variance by \
              about {:.0}%.{short}",
             list.join(", "),
@@ -2085,7 +2100,6 @@ mod tests {
                 });
                 sums.n += 1.0;
                 sums.f += &f;
-                sums.ff += f.component_mul(&f);
                 sums.h += &h;
                 sums.pending.0.extend_from_slice(h.as_slice());
                 sums.pending.1.extend_from_slice(f.as_slice());
@@ -2101,6 +2115,35 @@ mod tests {
             let want = n as f64 * truth(j).0;
             assert!((got - want).abs() < 1e-8, "quantity {j}: {got} for {want}");
         }
+    }
+
+    /// Coefficients that are exact on the draws they were fitted to must not be applied to a
+    /// half with a draw far out in the tail, where the quantity does not follow them: the
+    /// polynomial would set that half's sum alone.
+    #[test]
+    fn control_variates_do_not_extrapolate_to_the_other_halfs_tail() {
+        let halves = [0, 1].map(|half| {
+            let mut sums = Sums::new(1);
+            let m = sums.f.len();
+            (sums.h, sums.hh) = (DVector::zeros(2), DMatrix::zeros(2, 2));
+            sums.fh = DMatrix::zeros(m, 2);
+            for i in 0..40 {
+                let far = half == 0 && i == 7;
+                let a = if far { 1000.0 } else { (0.7 * i as f64).psin() };
+                let h = DVector::from_column_slice(&[a, a * a]);
+                let f = DVector::from_element(m, if far { 1.0 } else { 3.0 * a * a });
+                sums.n += 1.0;
+                sums.f += &f;
+                sums.h += &h;
+                sums.pending.0.extend_from_slice(h.as_slice());
+                sums.pending.1.extend_from_slice(f.as_slice());
+            }
+            sums.flush();
+            sums
+        });
+        let got = halves[0].controlled(&halves[1], &[1, 2]);
+        let off = (&got[0].1 - &halves[0].f).amax();
+        assert!(off < 10.0, "moved by {off:e}");
     }
 
     fn load(source: &str, data: &str) -> (CompiledModel, Population) {
