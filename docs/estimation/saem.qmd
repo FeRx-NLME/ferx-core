@@ -187,15 +187,15 @@ Mean distance from the best −2 log L found, 150 + 250 iterations, one chain, 3
 
 | model | `[hmc 1]` | `ferx` | `rw` | `nonmem` | work of `ferx` against `[hmc 1]` |
 |---|---|---|---|---|---|
-| one effect, one late sample in 40 of 60 subjects | 6.06 | 0.26 | 0.90 | 0.22 | 1.39 |
-| absorption and elimination exchanged (flip-flop), IOV | 0.49 | 0.34 | 0.71 | 0.48 | 1.40 |
-| `two_cpt_oral_cov` | 0.06 | 0.10 | 2.45 | 2.73 | 1.35 |
-| sparse, 300 subjects | 0.66 | 0.67 | 1.42 | 1.16 | 1.36 |
+| one effect, one late sample in 40 of 60 subjects | 3.84 | 0.47 | 0.90 | 0.22 | 1.39 |
+| absorption and elimination exchanged (flip-flop), IOV | 0.57 | 0.43 | 0.71 | 0.48 | 1.40 |
+| `two_cpt_oral_cov` | 0.12 | 0.02 | 2.45 | 2.73 | 1.35 |
+| sparse, 300 subjects | 0.74 | 0.72 | 1.42 | 1.16 | 1.36 |
 | `warfarin_iov_saem` | 0.002 | 0.002 | 0.88 | 0.15 | 1.37 |
-| mixture | 0.019 | 0.020 | 0.71 | 0.54 | 1.01 |
+| mixture | 0.026 | 0.017 | 0.71 | 0.54 | 1.01 |
 | `emax_pkpd` | 0.000 | 0.000 | 42.3 | 74.4 | 1.13 |
 
-On these models `ferx` and `[hmc 1]` differ by more than their Monte-Carlo error only on the first. `nonmem` runs NONMEM's kernels with ferx's lengths, steps and one chain, so its column is not what NONMEM would reach.
+On these models `ferx` is clearly ahead of `[hmc 1]` on the first, and a little on the flip-flop and covariate ones. The `rw` and `nonmem` columns are from an earlier run, made before chains stopped being put on their modes. `nonmem` runs NONMEM's kernels with ferx's lengths, steps and one chain, so its column is not what NONMEM would reach.
 
 What `jump` adds, from poor starting values (typical values a factor 3 off; on the first model also the variances a factor 4):
 
@@ -225,7 +225,7 @@ The proposal does not depend on where the chain is, so it leaves the posterior a
 The kernel `hmc` is one Hamiltonian Monte Carlo transition per subject and iteration, over η and every occasion's κ together. It has no settings and tunes nothing:
 
 - **Scale.** The Gauss-Newton curvature at each subject's conditional mode (FOCEI's) gives coordinates in which its posterior is close to a unit normal, however unequally the data inform the random effects (FREM covariates known to $10^{-3}$, a precise assay).
-- **Start.** Every chain starts at that mode, the lowest one FOCEI's cold multi-start finds, and again at each renewed mode while Ω is held (`omega_burnin`, 20 iterations).
+- **Start.** A chain starts at a draw from $N(\hat z, H^{-1})$, about the lowest mode FOCEI's cold multi-start finds, and is never put on the mode: that is no draw of the posterior, its residuals are too small, and on sparse data σ follows them down and does not come back. While Ω is held (`omega_burnin`, 20 iterations), each renewal also proposes one draw, from a t distribution at the mode or from a broad one of the prior's scale, each as likely, and accepts it by the Metropolis ratio, for a chain the parameters have left behind. The broad part lets a chain leave a far part of its posterior that the mode's distribution never reaches, such as the other hill of a flip-flop.
 - **Trajectory.** $n$ leapfrog steps of $2\sin(\pi/4n)$, drawn within ±20 %, which on a unit normal end independent of the start; $n$ is 2 up to 34 random effects. Where the posterior is much narrower than at its mode that is too long: a rejected trajectory whose acceptance was below 1/6 is tried again with a fifth of the step and five times the steps, each halved further, to a sixteenth at most, until the energy stays within ln 6 along the way.
 - **Renewal.** Mode and curvature are taken again when Ω and σ can have moved the whole way to their targets: every 5 iterations in exploration, 18 times in the averaging phase at the defaults. They depend on the data and the parameters only, never on the chain, so every transition leaves that iteration's posterior invariant.
 - **Statistics.** Each draw is corrected with its gradient, whose mean is known: the averages of η and Ω, and the score that σ takes its step on, keep their expectation and vary less ([derivation](saem-hmc.qmd#saem-hmc-statistics)). Where the likelihood jumps in a random effect (an `if` on one, a lag), the draw is averaged over four points across the jump instead, and the chain [moves to one of them](saem-hmc.qmd#saem-hmc-jump-move).

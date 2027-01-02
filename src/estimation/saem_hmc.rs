@@ -2,14 +2,14 @@
 //! coordinates in which the subject's posterior is close to a unit normal.
 //!
 //! Each subject has one object, its conditional mode and the Gauss–Newton curvature `H` there
-//! ([`Posterior`]), a function of the data and the parameters alone. The chain starts at the mode
-//! (again at each renewal while Ω is held) and moves in `x`, `z = mode + L·x`, `L·Lᵀ = H⁻¹`,
-//! over `z = [η, κ₁..κ_K]`. However unequally the data inform the random effects, every direction
-//! of `x` then has about unit scale; under
-//! `Ω`'s factor instead, a transition costs the ratio of the widest to the narrowest
-//! posterior-to-prior standard deviation (Neal 2011, §4.2), 10⁴ for a FREM subject. Mode and
-//! curvature are the f-SAEM proposal's (Karimi, Lavielle & Moulines 2020, eq. 17), used as a
-//! metric.
+//! ([`Posterior`]), a function of the data and the parameters alone. The chain starts at a draw
+//! from `N(mode, H⁻¹)` and is never put on the mode, which is no draw of the posterior; in the
+//! burn-in a proposal from there is accepted or not ([`jump`]). It moves in `x`,
+//! `z = mode + L·x`, `L·Lᵀ = H⁻¹`, over `z = [η, κ₁..κ_K]`. However unequally the data inform the
+//! random effects, every direction of `x` then has about unit scale; under `Ω`'s factor instead, a
+//! transition costs the ratio of the widest to the narrowest posterior-to-prior standard deviation
+//! (Neal 2011, §4.2), 10⁴ for a FREM subject. Mode and curvature are the f-SAEM proposal's
+//! (Karimi, Lavielle & Moulines 2020, eq. 17), used as a metric.
 //!
 //! On a unit normal the leapfrog step `ε` turns `(x, p)` by the angle `a`, `cos a = 1 − ε²/2`, and
 //! conserves `|p|² + (1 − ε²/4)|x|²`, so nothing is adapted ([`Trajectory`]):
@@ -282,23 +282,14 @@ pub(crate) struct Renewal {
     moved: f64,
 }
 
-/// What a renewal does with the chains.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Chains {
-    /// They start at the mode: at first, and while Ω is held, when the first M-steps can carry θ,
-    /// and the posterior with it, further than a chain follows.
-    Start,
-    Stay,
-}
-
 impl Renewal {
-    pub(crate) fn due(&mut self, k: usize, gamma: f64, burnin: usize) -> Option<Chains> {
+    pub(crate) fn due(&mut self, k: usize, gamma: f64) -> bool {
         self.moved += gamma;
-        if k > 1 && self.moved < 1.0 - f64::EPSILON.sqrt() {
-            return None;
+        let due = k == 1 || self.moved >= 1.0 - f64::EPSILON.sqrt();
+        if due {
+            self.moved = 0.0;
         }
-        self.moved = 0.0;
-        Some(if k <= burnin.max(1) { Chains::Start } else { Chains::Stay })
+        due
     }
 }
 
@@ -621,6 +612,10 @@ fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
 ) -> Option<bool> {
+    #[cfg(test)]
+    if ["no move", "no transition"].iter().any(|what| withheld(what, &target.subject.id)) {
+        return Some(false);
+    }
     let d = chain.z.len();
     let at = match chain.at.take() {
         Some((gradient, solve)) => Eval { nll: chain.nll, gradient, solve },
@@ -715,8 +710,8 @@ pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut 
 }
 
 /// One draw at one of a subject's modes, each as likely, from a t with 5 degrees of freedom and
-/// the mode's own scale, accepted by its Metropolis ratio; whether the chain moved, and `None`
-/// where it has one mode.
+/// the mode's own scale, accepted by its Metropolis ratio; whether the chain moved. With one mode
+/// this is f-SAEM's independence proposal (Karimi, Lavielle & Moulines 2020), with a t's tails.
 ///
 /// A proposal that does not depend on the state leaves the posterior as it is whatever it is made
 /// of (an independence sampler), so the choices here bear on how often it is accepted and on the
@@ -725,10 +720,11 @@ pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut 
 /// per subject inside SAEM and the search at doubled iterations are ferx's.
 pub(crate) fn jump(
     chain: &mut Chain, at: &Posterior, target: &Target<'_>, rng: &mut impl Rng,
-) -> Option<bool> {
+) -> bool {
     const DF: u8 = 5;
-    if at.others.is_empty() {
-        return None;
+    #[cfg(test)]
+    if withheld("no move", &target.subject.id) {
+        return false;
     }
     let first = DVector::from_column_slice(&at.mode);
     let mut parts = vec![(first.clone(), at)];
@@ -757,7 +753,38 @@ pub(crate) fn jump(
     if moved {
         *chain = Chain { z, nll, at: None };
     }
-    Some(moved)
+    moved
+}
+
+/// A chain's place from its mode while Ω is held, `None` where it stays at `z`.
+///
+/// The `first` is a draw from `N(mode, H⁻¹)`: a Markov chain may start anywhere, and the mode itself
+/// is no draw of the posterior. Later ones are Metropolis steps that keep the posterior: f-SAEM's
+/// independence proposal, [`jump`]'s t at the mode, mixed with equal share with one of the prior's
+/// scale at its centre. That part makes the mixture defensive (Hesterberg 1995): it reaches a chain
+/// wherever it is, in another hill say, where the mode's own t would refuse every proposal
+/// (Mengersen & Tweedie 1996).
+pub(crate) fn from_mode(
+    at: &Posterior, z: Vec<f64>, first: bool, target: &Target<'_>, rng: &mut impl Rng,
+) -> Option<Chain> {
+    // Without a mode the scale sits at the chain's state: nothing independent of it to draw from.
+    if !at.laplace {
+        return None;
+    }
+    let mode = DVector::from_column_slice(&at.mode);
+    if first {
+        let x = DVector::from_fn(mode.len(), |_, _| rng.sample::<f64, _>(StandardNormal));
+        let z = (mode + &at.l * x).as_slice().to_vec();
+        let nll = target.nll(&z);
+        return possible(nll).then_some(Chain { z, nll, at: None });
+    }
+    // The prior's part, its mode at the origin.
+    let h = at.prior.clone();
+    let l = h.clone().try_inverse()?.cholesky()?.l();
+    let mut mixed = at.clone();
+    mixed.others.push((-mode, Posterior { h, l, others: Vec::new(), ..at.clone() }));
+    let mut chain = Chain { nll: target.nll(&z), z, at: None };
+    jump(&mut chain, &mixed, target, rng).then_some(chain)
 }
 
 #[cfg(test)]

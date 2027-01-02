@@ -1,9 +1,9 @@
 //! `saem_kernel = hmc` samples each subject's exact posterior, and the three things a fit with it
-//! rests on: the curvature, the start at the mode and the θ that moves with the η.
+//! rests on: the curvature, chains that are not put on their mode and the θ that moves with the η.
 
 use super::{
-    from_population, jump, likeliest_class, possible, restart, second_try, tolerance, transition,
-    tried_again, Chain, Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
+    from_mode, from_population, jump, likeliest_class, possible, restart, second_try, tolerance,
+    transition, tried_again, Chain, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
 use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
 use crate::estimation::saem::{mh_steps, MhScratch};
@@ -221,24 +221,74 @@ fn the_trajectory_forgets_its_start_on_a_unit_normal() {
 }
 
 /// At the default run length mode and curvature are renewed every fifth iteration of the
-/// exploration, 18 times in the averaging phase; the chains start again only in the burn-in.
+/// exploration and 18 times in the averaging phase.
 #[test]
 fn the_renewals_of_a_default_run() {
     let o = FitOptions::default();
     let k1 = o.saem_n_exploration;
     let mut renewal = Renewal::default();
-    let (mut start, mut stay) = (vec![], vec![]);
-    for k in 1..=k1 + o.saem_n_convergence {
-        let gamma = crate::estimation::saem::sa_step(k, k1, o.saem_step_exponent).min(0.2);
-        match renewal.due(k, gamma, o.saem_omega_burnin) {
-            Some(Chains::Start) => start.push(k),
-            Some(Chains::Stay) => stay.push(k),
-            None => {}
-        }
-    }
-    assert_eq!(start, [1, 6, 11, 16]);
-    assert_eq!(stay.iter().filter(|&&k| k > k1).count(), 18, "{stay:?}");
-    assert!(stay.iter().filter(|&&k| k <= k1).eq((21..=k1).step_by(5).collect::<Vec<_>>().iter()));
+    let due: Vec<usize> = (1..=k1 + o.saem_n_convergence)
+        .filter(|&k| {
+            let gamma = crate::estimation::saem::sa_step(k, k1, o.saem_step_exponent).min(0.2);
+            renewal.due(k, gamma)
+        })
+        .collect();
+    assert_eq!(due.iter().filter(|&&k| k > k1).count(), 18, "{due:?}");
+    assert!(due.iter().filter(|&&k| k <= k1).eq((1..=k1).step_by(5).collect::<Vec<_>>().iter()));
+}
+
+/// A chain starts at a draw about its mode and no renewal puts it on the mode, which is no draw
+/// of the posterior. With every parameter fixed, a chain no kernel moves keeps its first value in
+/// every iteration, those of the renewals included. Where only the transitions are refused, the
+/// burn-in's proposal from the mode still moves it.
+#[test]
+fn a_chain_is_never_put_on_its_mode() {
+    let text = MODEL
+        .replace("30.0)", "30.0, FIX)")
+        .replace("200.0)", "200.0, FIX)")
+        .replace("0.09", "0.09 FIX")
+        .replace("0.05", "0.05 FIX")
+        .replace("PROP ~ 0.04", "PROP ~ 0.04 FIX");
+    let model = parse_model_string(&text).expect("parses");
+    let options = FitOptions {
+        method: EstimationMethod::Saem,
+        saem_kernel: SaemKernel::HMC,
+        saem_n_exploration: 12,
+        saem_n_convergence: 2,
+        optimizer_trace: true,
+        run_covariance_step: false,
+        verbose: false,
+        ..FitOptions::default()
+    };
+    // The chain's NLL in every iteration, and that at its mode.
+    let path = |id: &str| {
+        let mut s = subject();
+        s.id = id.into();
+        let p = &model.default_params;
+        let mode = Posterior::at(&model, &s, p, None, None, &options).expect("served").mode;
+        let at_mode = target(&model, &s, p).nll(&mode);
+        let population = Population {
+            subjects: vec![s],
+            covariate_names: vec![],
+            dv_column: "DV".into(),
+            input_columns: vec![],
+            exclusions: None,
+            warnings: vec![],
+        };
+        let fit = crate::fit(&model, &population, &model.default_params, &options).expect("fits");
+        let trace = std::fs::read_to_string(fit.trace_path.expect("a trace")).expect("reads");
+        let mut lines = trace.lines();
+        let head = lines.next().expect("a header");
+        let column = head.split(',').position(|c| c == "cond_nll").expect("the column");
+        let of = |l: &str| l.split(',').nth(column).unwrap().parse::<f64>().expect("a number");
+        (lines.map(of).collect::<Vec<_>>(), at_mode)
+    };
+    let (still, at_mode) = path("no move after 0 at a renewal");
+    assert_eq!(still.len(), 14);
+    assert!(still[0] > at_mode + 0.01, "the start {} is the mode's {at_mode}", still[0]);
+    assert!(still.iter().all(|v| (v - still[0]).abs() < 1e-9), "moved: {still:?}");
+    let (proposed, _) = path("no transition after 0 at a renewal");
+    assert!(proposed.iter().any(|v| (v - proposed[0]).abs() > 1e-6), "not moved: {proposed:?}");
 }
 
 /// With equal densities at the modes and equal shares the wider posterior has the larger marginal.
@@ -1205,6 +1255,45 @@ fn proposals_from_the_population_follow_the_effects_density() {
     }
 }
 
+/// A chain in a hill the mode's list does not have: the proposal at a renewal reaches it from
+/// there, by the part of the prior's scale, and keeps the posterior (by quadrature). The mode's own t
+/// never leaves such a place.
+#[test]
+fn the_proposal_from_the_mode_leaves_another_hill() {
+    let text = MODEL
+        .replace("  omega ETA_V ~ 0.05\n", "")
+        .replace("TVV * exp(ETA_V)", "TVV")
+        .replace("ETA_CL ~ 0.09", "ETA_CL ~ 1.0")
+        .replace("exp(ETA_CL)", "exp(ETA_CL * (ETA_CL * ETA_CL - 1.0))")
+        .replace("PROP ~ 0.04", "ADD ~ 0.15 (sd)")
+        .replace("proportional(PROP)", "additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let s = Subject {
+        obs_times: vec![8.0],
+        observations: vec![5.0 * (-1.2_f64).exp()],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let target = target(&model, &s, p);
+    // One mode of the three.
+    let at = Posterior::at(&model, &s, p, None, None, &FitOptions::default()).expect("served");
+    assert!(at.others.is_empty() && at.laplace);
+    let (mean, cov) = grid_moments(1, &[1.0], &mut |z| target.nll(z));
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut z = vec![if at.mode[0] > 0.5 { -1.0 } else { 1.0 }];
+    let draws: Vec<Vec<f64>> = (0..200_000)
+        .map(|_| {
+            if let Some(chain) = from_mode(&at, z.clone(), false, &target, &mut rng) {
+                z = chain.z;
+            }
+            z.clone()
+        })
+        .collect();
+    assert_moments("from the mode", &draws, &mean, &cov);
+}
+
 /// Precise samples of `exp(-CL·t/V)` with `CL ∝ exp(η³ − η)`: η near -1, 0 and 1 give the same
 /// curve, with deep valleys between. Searches from the prior find the three, and jumps alone give
 /// each its share of the posterior, although they are proposed equally often.
@@ -1261,7 +1350,7 @@ fn jumps_give_each_of_three_modes_its_mass() {
     let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
     let draws: Vec<Vec<f64>> = (0..200_000)
         .map(|_| {
-            jump(&mut chain, &at, &target, &mut rng).expect("three modes");
+            jump(&mut chain, &at, &target, &mut rng);
             chain.z.clone()
         })
         .collect();
@@ -1270,11 +1359,11 @@ fn jumps_give_each_of_three_modes_its_mass() {
     assert_moments("jumps", &draws, &mean, &cov);
 }
 
-/// A chain does not leave the basin it starts in, so the start is the lowest mode. In the
+/// A trajectory does not leave its basin, so the scale, and the burn-in's proposal, are at the lowest mode. In the
 /// flip-flop model (absorption and elimination exchanged) the descent from the prior's mode ends
 /// in the wrong one for some subject.
 #[test]
-fn the_start_is_the_lowest_mode() {
+fn the_mode_is_the_lowest() {
     let read = |p: &str| std::fs::read_to_string(p).expect("reads");
     let model =
         crate::parser::model_parser::parse_full_model(&read("examples/warfarin_ode_lagtime.ferx"))
@@ -1293,7 +1382,7 @@ fn the_start_is_the_lowest_mode() {
             target.nll(descent.eta.as_slice()) - target.nll(&at.expect("served").mode)
         })
         .collect();
-    assert!(gains.iter().all(|g| *g > -1e-6), "a start above the descent's end: {gains:?}");
+    assert!(gains.iter().all(|g| *g > -1e-6), "a mode above the descent's end: {gains:?}");
     assert!(gains.iter().any(|g| *g > 5.0), "premise: no subject has a lower mode: {gains:?}");
 }
 

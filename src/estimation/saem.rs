@@ -31,7 +31,8 @@ use crate::estimation::parameterization::{compute_mu_k, *};
 use crate::estimation::pred_memo::{memoized, EvalMemo, PredMemo};
 use crate::estimation::saem_balanced::kept_value;
 use crate::estimation::saem_hmc::{
-    likeliest_class, possible, prior_precision, restart, Chain, Chains, Posterior, Renewal, Target,
+    from_mode, likeliest_class, possible, prior_precision, restart, Chain, Posterior, Renewal,
+    Target,
 };
 use crate::estimation::saem_levels as levels;
 use crate::estimation::saem_moves::{self as moves, Done, Past, Walk};
@@ -4793,6 +4794,7 @@ const ORBIT_STREAM: u64 = 0x0b17;
 
 /// The stream of the starts of the searches for a subject's modes.
 const JUMP_STREAM: u64 = 0x6a75_6d70;
+const INDEPENDENCE_STREAM: u64 = 0x696e_6470;
 
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
@@ -5365,7 +5367,8 @@ pub fn run_saem(
         ));
     }
     let asked = options.saem_kernel.has(SaemMove::Hmc);
-    let mut hmc = Hmc { on: asked && edge.is_none(), ..Default::default() };
+    let kept = (0..n_subjects).map(|_| Default::default()).collect();
+    let mut hmc = Hmc { on: asked && edge.is_none(), kept, ..Default::default() };
     if n_leapfrog > 0 && !using_hmc && !hmc.on {
         // Keep the substring "HMC is unavailable" in both arms — `classify_warning`
         // keys on it to tag this as an Info/gradient_fallback warning.
@@ -6463,7 +6466,7 @@ pub fn run_saem(
         };
 
         // ---- `saem_kernel = hmc`: the posteriors its transitions are scaled by ----
-        let due = hmc.on.then(|| hmc.renewal.due(k, gamma.min(SIGMA_SA_MAX_STEP), omega_burnin));
+        let due = hmc.on && hmc.renewal.due(k, gamma.min(SIGMA_SA_MAX_STEP));
         let by_class = |base: &ModelParameters| -> Vec<ModelParameters> {
             let of = |(omega, sigma): (&OmegaMatrix, &Vec<f64>)| {
                 let mut p = ModelParameters { omega: omega.clone(), ..base.clone() };
@@ -6472,7 +6475,7 @@ pub fn run_saem(
             };
             class_omegas.iter().zip(&class_sigmas).map(of).collect()
         };
-        if let Some(chains) = due.flatten() {
+        if due {
             let base = saem_state_to_params(&state, init_params, n_kappa);
             let by_class = by_class(&base);
             let n_classes = by_class.len().max(1);
@@ -6500,40 +6503,9 @@ pub fn run_saem(
                         let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
                         (k <= k1).then(|| Posterior::around(model, subject, params, z))?
                     })?;
-                if chains == Chains::Stay {
-                    return Some((new, 0.0));
-                }
-                let target = Target::at(model, subject, params, schedule, hmc.joint);
-                let nll = target.nll_gradient(&new.mode, None).map(|at| at.nll);
-                let nll = nll.unwrap_or_else(|| target.nll(&new.mode));
-                Some((new, nll))
+                Some(new)
             });
-            if chains == Chains::Start {
-                // At the mode, a mixture's chain in its likeliest class.
-                for i in 0..n_subjects {
-                    let log_p = model.mixture.as_ref().map(|spec| {
-                        crate::parser::model_parser::eval_mixing_log_probs(
-                            spec,
-                            &state.theta,
-                            &population.subjects[i].covariates,
-                        )
-                    });
-                    let own: Vec<_> =
-                        (0..n_classes).map(|c| at[c * n_subjects + i].clone()).collect();
-                    let log_p = log_p.unwrap_or_else(|| vec![0.0]);
-                    let Some(class) = likeliest_class(&log_p, &own) else { continue };
-                    let Some((p, nll)) = &own[class] else { continue };
-                    let subject = &population.subjects[i];
-                    let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
-                    levels::set_state(model, subject, &p.mode, eta, kappas);
-                    state.nll_cache[i] = *nll;
-                    if let Some(mix) = saem_mix.as_mut() {
-                        mix.classes[i] = class;
-                    }
-                }
-                hmc.kept = (0..n_subjects).map(|_| Default::default()).collect();
-            }
-            hmc.at = at.into_iter().map(|p| p.map(|p| p.0)).collect();
+            hmc.at = at;
             if set.has(SaemMove::Jump) {
                 // A search costs a mode search per subject: only where the iterations have doubled.
                 // The first starts at the prior's centre, each later one at a draw from it.
@@ -6560,6 +6532,53 @@ pub fn run_saem(
                     });
                     Some(at.modes(start, model, subject, params, schedule, options))
                 });
+            }
+            // A mixture's chain starts in its likeliest class.
+            let mixture = saem_mix.as_mut().zip(model.mixture.as_ref()).filter(|_| k == 1);
+            if let Some((mix, spec)) = mixture {
+                for (i, subject) in population.subjects.iter().enumerate() {
+                    let log_p = crate::parser::model_parser::eval_mixing_log_probs(
+                        spec,
+                        &state.theta,
+                        &subject.covariates,
+                    );
+                    let of = |(c, params): (usize, &ModelParameters)| {
+                        let _class = crate::parser::model_parser::MixtureClassGuard::enter(c + 1);
+                        let p = hmc.at[c * n_subjects + i].clone().filter(|p| p.laplace)?;
+                        let target =
+                            Target::at(model, subject, params, schedules[i].as_ref(), false);
+                        let nll = target.nll(&p.mode);
+                        Some((p, nll))
+                    };
+                    let own: Vec<_> = by_class.iter().enumerate().map(of).collect();
+                    mix.classes[i] = likeliest_class(&log_p, &own).unwrap_or(mix.classes[i]);
+                }
+            }
+            // The chains' first state and, while Ω is held and the first M-steps can carry the
+            // posterior further than a chain follows, f-SAEM's proposal.
+            if k <= omega_burnin.max(1) {
+                let moved = crate::par::map(n_subjects, |i| {
+                    let class = saem_mix.as_ref().map(|m| m.classes[i]);
+                    let _class =
+                        class.map(|c| crate::parser::model_parser::MixtureClassGuard::enter(c + 1));
+                    let params = class.map_or(&base, |c| &by_class[c]);
+                    let at = hmc.at[class.unwrap_or(0) * n_subjects + i].as_ref()?;
+                    let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
+                    let target = Target::at(model, subject, params, schedule, false);
+                    let z = levels::chain_z(model, subject, &state.etas[i], &state.kappas[i]);
+                    let stream = [k as u64, i as u64, INDEPENDENCE_STREAM];
+                    let seed = crate::rng::stream_seed(master_seed, &stream);
+                    let mut rng = StdRng::seed_from_u64(seed);
+                    from_mode(at, z, k == 1, &target, &mut rng)
+                });
+                for (i, chain) in moved.into_iter().enumerate() {
+                    let Some(chain) = chain else { continue };
+                    let subject = &population.subjects[i];
+                    let (eta, kappas) = (&mut state.etas[i], &mut state.kappas[i]);
+                    levels::set_state(model, subject, &chain.z, eta, kappas);
+                    state.nll_cache[i] = chain.nll;
+                    hmc.kept[i] = Default::default();
+                }
             }
             newton.renew(if k > k1 { k - k1 } else { k });
         }
