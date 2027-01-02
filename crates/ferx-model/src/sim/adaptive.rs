@@ -824,6 +824,17 @@ pub struct AdaptiveDosingSpec {
     pub start_interval: Option<f64>,
     /// The first-matching-rule ladder, in file order.
     pub rules: Vec<AdaptiveRule>,
+    /// The reference arm the policy is compared with (#948), or `None` for a single arm.
+    pub reference: Option<AdaptiveReference>,
+}
+
+/// `reference = fixed` (#948): a second arm on the same subjects and random numbers that
+/// gives the start dose at every due point, [`AdaptiveDosingSpec::fixed_reference`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AdaptiveReference {
+    /// `arm_labels`: the names of the adaptive and the reference arm, in that order.
+    pub arm_labels: Option<(String, String)>,
 }
 
 /// One dose value of an `[adaptive_dosing]` block (#944): a number
@@ -1503,7 +1514,7 @@ impl AdaptiveDosingSpec {
     /// loading dose: name the reference in `crate::AdaptiveArmLabels`, and pass any other
     /// regimen through the programmatic entry.
     pub fn fixed_reference(&self) -> Self {
-        Self { rules: Vec::new(), ..self.clone() }
+        Self { rules: Vec::new(), reference: None, ..self.clone() }
     }
 
     /// Enforce every invariant the block parser checks. Called by the parser and again
@@ -1941,6 +1952,7 @@ pub mod tests {
             levels: None,
             target_window: None,
             auc_target: None,
+            reference: None,
             round_to: None,
             dose_knowledge: Default::default(),
             decision_covariates: Default::default(),

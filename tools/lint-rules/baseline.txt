@@ -195,7 +195,6 @@ nan-fold 1 tests/absorption_iov_carryover_nonmem_anchor.rs::ipred_at_nonmem_ebes
 nan-fold 1 tests/absorption_iov_carryover_nonmem_anchor.rs::objective_at_nonmem_optimum_matches_nonmem
 nan-fold 1 tests/adaptive_prestart_decision.rs::adaptive
 nan-fold 1 tests/adaptive_prestart_decision.rs::assert_matches_nonmem
-nan-fold 1 tests/adaptive_vanco_anchor.rs::vanco_titration_matches_mrgsolve
 nan-fold 1 tests/adaptive_vanco_interval_anchor.rs::vanco_interval_extension_matches_mrgsolve
 nan-fold 2 tests/adaptive_vanco_iov_anchor.rs::vanco_iov_titration_matches_mrgsolve
 nan-fold 2 tests/adaptive_vanco_iov_loading_anchor.rs::vanco_iov_loading_titration_matches_mrgsolve

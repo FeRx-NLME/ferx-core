@@ -148,6 +148,7 @@ fn spec_hold() -> AdaptiveDosingSpec {
         levels: None,
         target_window: None,
         auc_target: None,
+        reference: None,
         round_to: None,
         dose_knowledge: Default::default(),
         decision_covariates: Default::default(),

@@ -26,12 +26,18 @@ The optional `[simulation]` block defines a virtual clinical trial design for ge
 | `n_subjects` | `subjects` | Number of virtual subjects to simulate |
 | `dose_amt` | `dose` | Dose amount administered to each subject |
 | `dose_cmt` | `cmt` | Dosing compartment (1-indexed) |
-| `seed` | | Random seed for reproducible simulations |
+| `seed` | | Random seed for reproducible simulations (default `42`) |
 | `times` | | Continuous observation time points (Gaussian endpoints) |
 | `horizon` | | Administrative censoring time for TTE endpoints (finite, `> 0`) |
 | `covariate NAME` | | Value of covariate `NAME` for the simulated subjects — a scalar, or one value per subject (see [Covariates in simulation](#covariates-in-simulation)) |
 
-A block must define **at least one of `times` or `horizon`**, matched to the
+The block also takes the [run options](run-spec.qmd#run-options) `n_sim`, `ode_method`,
+`ode_reltol` and `ode_abstol`, and for an adaptive run `n_reps`, `verify` and
+`max_decisions`. It can sit in a [run-spec file](run-spec.qmd) beside the model.
+
+A run on a dataset takes its subjects from there and reads the run options only. So beside an
+`[adaptive_dosing]` block, or in a block that states run options alone, no design is needed.
+Any other block must define **at least one of `times` or `horizon`**, matched to the
 model's endpoints:
 
 - a model with a **continuous** (residual-error) endpoint **requires `times`**;

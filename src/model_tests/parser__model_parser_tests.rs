@@ -14824,6 +14824,9 @@ fn test_nearest_block_name_thresholds() {
     assert_eq!(nearest_block_name("odez"), Some("odes"));
     // Far enough away that a suggestion would be noise.
     assert_eq!(nearest_block_name("qqqqqqqq"), None);
+    // `[model]` belongs to a run spec, so a model file is not offered it (#948).
+    assert_ne!(nearest_block_name("modle"), Some("model"));
+    assert_ne!(nearest_block_name("mode"), Some("model"));
 }
 
 /// The registry is what the rest of the parser looks up, so nothing may be in
@@ -21013,7 +21016,7 @@ fn simulation_long_form_keys_apply() {
     assert_eq!(spec.n_subjects, 7);
     assert_eq!(spec.dose_amt, 50.0);
     assert_eq!(spec.dose_cmt, 2);
-    assert_eq!(spec.seed, 99);
+    assert_eq!(spec.run.seed, Some(99));
     assert_eq!(spec.obs_times, vec![0.5, 1.0, 2.0]);
 }
 
@@ -21028,7 +21031,7 @@ fn simulation_short_form_aliases_apply() {
     assert_eq!(spec.n_subjects, 3);
     assert_eq!(spec.dose_amt, 25.0);
     assert_eq!(spec.dose_cmt, 4);
-    assert_eq!(spec.seed, 42, "untouched seed keeps its default");
+    assert_eq!(spec.run.seed, None, "an unstated seed is not the default stated by name");
 }
 
 #[test]
@@ -31126,6 +31129,18 @@ fn word_valued_keys_reject_an_identifier_value() {
         "with_assay_error",
         adaptive("[24, 48]", route, "V"),
         "with_assay_error must be `true` or `false`, got `V`",
+    ));
+    cases.push((
+        "adaptive_dosing",
+        "reference",
+        adaptive("[24, 48]", route, "false\n  reference = V"),
+        "reference must be `fixed`",
+    ));
+    cases.push((
+        "adaptive_dosing",
+        "arm_labels",
+        adaptive("[24, 48]", route, "false\n  reference = fixed\n  arm_labels = V"),
+        "arm_labels must be two quoted, non-empty labels",
     ));
     #[cfg(feature = "nn")]
     {

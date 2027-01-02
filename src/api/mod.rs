@@ -61,8 +61,10 @@ mod output_columns;
 pub(crate) mod postfit;
 mod predict;
 mod run;
+mod run_spec;
 mod scoring_horizon;
 mod simulate;
+mod verification;
 #[cfg(feature = "survival")]
 mod vpc_cif;
 #[cfg(feature = "survival")]
@@ -94,6 +96,8 @@ pub use adaptive_summary::{
 };
 pub use fit::{fit, fit_from_files};
 pub use ode_abstol::pin_ode_abstol;
+pub use run_spec::{simulate_adaptive_run, ResolvedRun, RunArguments, RunRecord, RunSpec};
+pub use verification::{VerificationCheck, VerificationRow};
 // The fit-scoped pools live at the crate root (#3041); `api` keeps their public paths.
 pub(crate) use crate::pool::install_on_fit_pool;
 pub use crate::pool::{

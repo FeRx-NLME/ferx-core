@@ -190,6 +190,18 @@ impl ModelText {
         self.logical_lines(name).into_iter().map(|(_, c)| c).collect()
     }
 
+    /// Set `key = value` in `[block]`, replacing the value of the line the parser reads
+    /// `key` from or appending one, and creating the block if absent. For the blocks made
+    /// of `key = value` lines; a run writes its resolved options back through it (#948).
+    ///
+    /// # Errors
+    ///
+    /// A key or value that would not read back as written: empty key, a line break, or a
+    /// comment marker.
+    pub(crate) fn set_option(&mut self, block: &str, key: &str, value: &str) -> Result<(), String> {
+        apply::set_block_option(self, block, key, value)
+    }
+
     // ── Internals shared by the appliers ────────────────────────────────────
 
     /// Every block header in source order.

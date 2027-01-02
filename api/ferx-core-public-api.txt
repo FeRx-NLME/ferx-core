@@ -2,6 +2,7 @@ pub mod ferx_core
 pub use ferx_core::AbsorptionOdeEquivalent
 pub use ferx_core::AdaptiveAction
 pub use ferx_core::AdaptiveDosingSpec
+pub use ferx_core::AdaptiveReference
 pub use ferx_core::AdaptiveRoute
 pub use ferx_core::AdaptiveRule
 pub use ferx_core::AdaptiveSubjectMetrics
@@ -159,6 +160,7 @@ pub use ferx_core::ResidualCorrelation
 pub use ferx_core::ResidualSerial
 pub use ferx_core::ResidualSerialKind
 pub use ferx_core::RtteClock
+pub use ferx_core::RunOptions
 pub use ferx_core::RuvMagFn
 pub use ferx_core::RuvMagnitude
 pub use ferx_core::SaemKernel
@@ -281,6 +283,12 @@ pub fn ferx_core::AdaptiveVarianceScope::label(&self) -> &'static str
 #[non_exhaustive] pub enum ferx_core::api::UnmatchedSubjects
 pub ferx_core::api::UnmatchedSubjects::Draw
 pub ferx_core::api::UnmatchedSubjects::Refuse
+#[non_exhaustive] pub enum ferx_core::api::VerificationCheck
+pub ferx_core::api::VerificationCheck::ModelHash
+pub ferx_core::api::VerificationCheck::Override(alloc::string::String)
+pub ferx_core::api::VerificationCheck::SpecHash
+impl core::fmt::Display for ferx_core::VerificationCheck
+pub fn ferx_core::VerificationCheck::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum ferx_core::api::VpcCensoring
 pub ferx_core::api::VpcCensoring::Horizon
 pub ferx_core::api::VpcCensoring::Observed
@@ -337,6 +345,7 @@ pub ferx_core::api::AdaptiveQuantiles::values: [core::option::Option<f64>; 3]
 #[non_exhaustive] pub struct ferx_core::api::AdaptiveRunManifest
 pub ferx_core::api::AdaptiveRunManifest::decision_times: alloc::vec::Vec<f64>
 pub ferx_core::api::AdaptiveRunManifest::point_parameters: ferx_model::types::ModelParameters
+pub ferx_core::api::AdaptiveRunManifest::run: core::option::Option<ferx_core::RunRecord>
 pub ferx_core::api::AdaptiveRunManifest::seed: core::option::Option<u64>
 #[non_exhaustive] pub struct ferx_core::api::AdaptiveSimulateOptions
 pub ferx_core::api::AdaptiveSimulateOptions::decision_covariates: core::option::Option<ferx_model::sim::adaptive::DecisionCovariates>
@@ -460,6 +469,14 @@ pub ferx_core::api::PreparedRun::init_params: ferx_model::types::ModelParameters
 pub ferx_core::api::PreparedRun::model_hash: core::option::Option<alloc::string::String>
 pub ferx_core::api::PreparedRun::parsed: ferx_model::types::ParsedModel
 pub ferx_core::api::PreparedRun::population: ferx_model::types::Population
+#[non_exhaustive] pub struct ferx_core::api::ResolvedRun
+pub ferx_core::api::ResolvedRun::data: core::option::Option<alloc::string::String>
+pub ferx_core::api::ResolvedRun::options: ferx_model::types::RunOptions
+pub ferx_core::api::ResolvedRun::record: ferx_core::RunRecord
+pub ferx_core::api::ResolvedRun::reference: core::option::Option<ferx_model::sim::adaptive::AdaptiveReference>
+pub ferx_core::api::ResolvedRun::warnings: alloc::vec::Vec<alloc::string::String>
+impl ferx_core::ResolvedRun
+pub fn ferx_core::ResolvedRun::apply_solver(&self, model: &mut ferx_model::types::CompiledModel, fit_options: &ferx_model::types::FitOptions) -> core::result::Result<(), ferx_model::diagnostics::EngineError>
 pub struct ferx_core::api::RtteMcfBand
 pub ferx_core::api::RtteMcfBand::grid: alloc::vec::Vec<f64>
 pub ferx_core::api::RtteMcfBand::hi: alloc::vec::Vec<core::option::Option<f64>>
@@ -494,9 +511,31 @@ pub ferx_core::api::RtteVpcStratum::label: alloc::string::String
 pub ferx_core::api::RtteVpcStratum::mcf: ferx_core::RtteMcfBand
 pub ferx_core::api::RtteVpcStratum::n_subjects: usize
 pub ferx_core::api::RtteVpcStratum::value: core::option::Option<f64>
+#[non_exhaustive] pub struct ferx_core::api::RunArguments
+pub ferx_core::api::RunArguments::data: core::option::Option<alloc::string::String>
+pub ferx_core::api::RunArguments::options: ferx_model::types::RunOptions
+pub ferx_core::api::RunArguments::reference: core::option::Option<ferx_model::sim::adaptive::AdaptiveReference>
 pub struct ferx_core::api::RunOverrides
 pub ferx_core::api::RunOverrides::inits_from_nca: core::option::Option<ferx_model::types::NcaInit>
 pub ferx_core::api::RunOverrides::threads: core::option::Option<usize>
+#[non_exhaustive] pub struct ferx_core::api::RunRecord
+pub ferx_core::api::RunRecord::model_hash: alloc::string::String
+pub ferx_core::api::RunRecord::model_path: alloc::string::String
+pub ferx_core::api::RunRecord::resolved_text: core::option::Option<alloc::string::String>
+pub ferx_core::api::RunRecord::spec_hash: core::option::Option<alloc::string::String>
+pub ferx_core::api::RunRecord::spec_path: core::option::Option<alloc::string::String>
+pub ferx_core::api::RunRecord::verification: alloc::vec::Vec<ferx_core::VerificationRow>
+#[non_exhaustive] pub struct ferx_core::api::RunSpec
+pub ferx_core::api::RunSpec::model_hash: alloc::string::String
+pub ferx_core::api::RunSpec::model_path: std::path::PathBuf
+pub ferx_core::api::RunSpec::model_text: alloc::string::String
+pub ferx_core::api::RunSpec::parsed: ferx_model::types::ParsedModel
+pub ferx_core::api::RunSpec::path: std::path::PathBuf
+pub ferx_core::api::RunSpec::text: alloc::string::String
+impl ferx_core::RunSpec
+pub fn ferx_core::RunSpec::load(path: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<Self, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_adaptive(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_static(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
 pub struct ferx_core::api::SimulateOptions
 pub ferx_core::api::SimulateOptions::horizon: core::option::Option<f64>
 pub ferx_core::api::SimulateOptions::iov_occasion: core::option::Option<ferx_model::types::IovOccasionRule>
@@ -571,6 +610,19 @@ pub ferx_core::api::TteVpcStratum::value: core::option::Option<f64>
 pub struct ferx_core::api::UncertaintySpec
 pub ferx_core::api::UncertaintySpec::method: ferx_core::estimation::uncertainty_samples::UncertaintyMethod
 pub ferx_core::api::UncertaintySpec::n_draws: usize
+#[non_exhaustive] pub struct ferx_core::api::VerificationRow
+pub ferx_core::api::VerificationRow::bound: core::option::Option<f64>
+pub ferx_core::api::VerificationRow::check: ferx_core::VerificationCheck
+pub ferx_core::api::VerificationRow::component: alloc::string::String
+pub ferx_core::api::VerificationRow::expected: core::option::Option<alloc::string::String>
+pub ferx_core::api::VerificationRow::found: core::option::Option<alloc::string::String>
+pub ferx_core::api::VerificationRow::n_compared: core::option::Option<usize>
+pub ferx_core::api::VerificationRow::passed: core::option::Option<bool>
+pub ferx_core::api::VerificationRow::source_file: alloc::string::String
+pub ferx_core::api::VerificationRow::variable: core::option::Option<alloc::string::String>
+pub ferx_core::api::VerificationRow::worst_abs: core::option::Option<f64>
+pub ferx_core::api::VerificationRow::worst_at: core::option::Option<alloc::string::String>
+pub ferx_core::api::VerificationRow::worst_rel: core::option::Option<f64>
 pub struct ferx_core::api::VpcCifOptions
 pub ferx_core::api::VpcCifOptions::censoring: ferx_core::VpcCensoring
 pub ferx_core::api::VpcCifOptions::grid: ferx_core::VpcGrid
@@ -646,6 +698,7 @@ pub fn ferx_core::api::simulate(model: &ferx_model::types::CompiledModel, popula
 pub fn ferx_core::api::simulate_adaptive<F, C>(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_model::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_model::sim::adaptive::DoseAction>
 pub fn ferx_core::api::simulate_adaptive_from_spec(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, spec: &ferx_model::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_from_spec_with_inputs(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_model::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::api::simulate_adaptive_run(run: &ferx_core::ResolvedRun, model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, policy: &ferx_model::sim::adaptive::AdaptiveDosingSpec) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_adaptive_with_inputs<F, C>(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_model::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_model::sim::adaptive::DoseAction>
 pub fn ferx_core::api::simulate_at_etas_diag(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::api::simulate_with_options(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, ferx_model::diagnostics::EngineError>
@@ -1621,6 +1674,7 @@ pub mod ferx_core::sim
 pub mod ferx_core::sim::adaptive
 pub use ferx_core::sim::adaptive::AdaptiveAction
 pub use ferx_core::sim::adaptive::AdaptiveDosingSpec
+pub use ferx_core::sim::adaptive::AdaptiveReference
 pub use ferx_core::sim::adaptive::AdaptiveRoute
 pub use ferx_core::sim::adaptive::AdaptiveRule
 pub use ferx_core::sim::adaptive::AdaptiveRun
@@ -1917,6 +1971,7 @@ pub use ferx_core::types::ResidualCorrelation
 pub use ferx_core::types::ResidualSerial
 pub use ferx_core::types::ResidualSerialKind
 pub use ferx_core::types::RtteClock
+pub use ferx_core::types::RunOptions
 pub use ferx_core::types::RuvMagFn
 pub use ferx_core::types::RuvMagnitude
 pub use ferx_core::types::SaemKernel
@@ -2021,6 +2076,12 @@ pub ferx_core::UncertaintyMethod::Sir
 #[non_exhaustive] pub enum ferx_core::UnmatchedSubjects
 pub ferx_core::UnmatchedSubjects::Draw
 pub ferx_core::UnmatchedSubjects::Refuse
+#[non_exhaustive] pub enum ferx_core::VerificationCheck
+pub ferx_core::VerificationCheck::ModelHash
+pub ferx_core::VerificationCheck::Override(alloc::string::String)
+pub ferx_core::VerificationCheck::SpecHash
+impl core::fmt::Display for ferx_core::VerificationCheck
+pub fn ferx_core::VerificationCheck::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub enum ferx_core::VpcCensoring
 pub ferx_core::VpcCensoring::Horizon
 pub ferx_core::VpcCensoring::Observed
@@ -2077,6 +2138,7 @@ pub ferx_core::AdaptiveQuantiles::values: [core::option::Option<f64>; 3]
 #[non_exhaustive] pub struct ferx_core::AdaptiveRunManifest
 pub ferx_core::AdaptiveRunManifest::decision_times: alloc::vec::Vec<f64>
 pub ferx_core::AdaptiveRunManifest::point_parameters: ferx_model::types::ModelParameters
+pub ferx_core::AdaptiveRunManifest::run: core::option::Option<ferx_core::RunRecord>
 pub ferx_core::AdaptiveRunManifest::seed: core::option::Option<u64>
 #[non_exhaustive] pub struct ferx_core::AdaptiveSimulateOptions
 pub ferx_core::AdaptiveSimulateOptions::decision_covariates: core::option::Option<ferx_model::sim::adaptive::DecisionCovariates>
@@ -2233,6 +2295,14 @@ pub ferx_core::PreparedRun::init_params: ferx_model::types::ModelParameters
 pub ferx_core::PreparedRun::model_hash: core::option::Option<alloc::string::String>
 pub ferx_core::PreparedRun::parsed: ferx_model::types::ParsedModel
 pub ferx_core::PreparedRun::population: ferx_model::types::Population
+#[non_exhaustive] pub struct ferx_core::ResolvedRun
+pub ferx_core::ResolvedRun::data: core::option::Option<alloc::string::String>
+pub ferx_core::ResolvedRun::options: ferx_model::types::RunOptions
+pub ferx_core::ResolvedRun::record: ferx_core::RunRecord
+pub ferx_core::ResolvedRun::reference: core::option::Option<ferx_model::sim::adaptive::AdaptiveReference>
+pub ferx_core::ResolvedRun::warnings: alloc::vec::Vec<alloc::string::String>
+impl ferx_core::ResolvedRun
+pub fn ferx_core::ResolvedRun::apply_solver(&self, model: &mut ferx_model::types::CompiledModel, fit_options: &ferx_model::types::FitOptions) -> core::result::Result<(), ferx_model::diagnostics::EngineError>
 pub struct ferx_core::RtteMcfBand
 pub ferx_core::RtteMcfBand::grid: alloc::vec::Vec<f64>
 pub ferx_core::RtteMcfBand::hi: alloc::vec::Vec<core::option::Option<f64>>
@@ -2267,9 +2337,31 @@ pub ferx_core::RtteVpcStratum::label: alloc::string::String
 pub ferx_core::RtteVpcStratum::mcf: ferx_core::RtteMcfBand
 pub ferx_core::RtteVpcStratum::n_subjects: usize
 pub ferx_core::RtteVpcStratum::value: core::option::Option<f64>
+#[non_exhaustive] pub struct ferx_core::RunArguments
+pub ferx_core::RunArguments::data: core::option::Option<alloc::string::String>
+pub ferx_core::RunArguments::options: ferx_model::types::RunOptions
+pub ferx_core::RunArguments::reference: core::option::Option<ferx_model::sim::adaptive::AdaptiveReference>
 pub struct ferx_core::RunOverrides
 pub ferx_core::RunOverrides::inits_from_nca: core::option::Option<ferx_model::types::NcaInit>
 pub ferx_core::RunOverrides::threads: core::option::Option<usize>
+#[non_exhaustive] pub struct ferx_core::RunRecord
+pub ferx_core::RunRecord::model_hash: alloc::string::String
+pub ferx_core::RunRecord::model_path: alloc::string::String
+pub ferx_core::RunRecord::resolved_text: core::option::Option<alloc::string::String>
+pub ferx_core::RunRecord::spec_hash: core::option::Option<alloc::string::String>
+pub ferx_core::RunRecord::spec_path: core::option::Option<alloc::string::String>
+pub ferx_core::RunRecord::verification: alloc::vec::Vec<ferx_core::VerificationRow>
+#[non_exhaustive] pub struct ferx_core::RunSpec
+pub ferx_core::RunSpec::model_hash: alloc::string::String
+pub ferx_core::RunSpec::model_path: std::path::PathBuf
+pub ferx_core::RunSpec::model_text: alloc::string::String
+pub ferx_core::RunSpec::parsed: ferx_model::types::ParsedModel
+pub ferx_core::RunSpec::path: std::path::PathBuf
+pub ferx_core::RunSpec::text: alloc::string::String
+impl ferx_core::RunSpec
+pub fn ferx_core::RunSpec::load(path: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<Self, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_adaptive(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::RunSpec::resolve_static(&mut self, args: &ferx_core::RunArguments) -> core::result::Result<ferx_core::ResolvedRun, ferx_model::diagnostics::EngineError>
 pub struct ferx_core::SimulateOptions
 pub ferx_core::SimulateOptions::horizon: core::option::Option<f64>
 pub ferx_core::SimulateOptions::iov_occasion: core::option::Option<ferx_model::types::IovOccasionRule>
@@ -2363,6 +2455,19 @@ pub ferx_core::TteVpcStratum::value: core::option::Option<f64>
 pub struct ferx_core::UncertaintySpec
 pub ferx_core::UncertaintySpec::method: ferx_core::estimation::uncertainty_samples::UncertaintyMethod
 pub ferx_core::UncertaintySpec::n_draws: usize
+#[non_exhaustive] pub struct ferx_core::VerificationRow
+pub ferx_core::VerificationRow::bound: core::option::Option<f64>
+pub ferx_core::VerificationRow::check: ferx_core::VerificationCheck
+pub ferx_core::VerificationRow::component: alloc::string::String
+pub ferx_core::VerificationRow::expected: core::option::Option<alloc::string::String>
+pub ferx_core::VerificationRow::found: core::option::Option<alloc::string::String>
+pub ferx_core::VerificationRow::n_compared: core::option::Option<usize>
+pub ferx_core::VerificationRow::passed: core::option::Option<bool>
+pub ferx_core::VerificationRow::source_file: alloc::string::String
+pub ferx_core::VerificationRow::variable: core::option::Option<alloc::string::String>
+pub ferx_core::VerificationRow::worst_abs: core::option::Option<f64>
+pub ferx_core::VerificationRow::worst_at: core::option::Option<alloc::string::String>
+pub ferx_core::VerificationRow::worst_rel: core::option::Option<f64>
 pub struct ferx_core::VpcCifOptions
 pub ferx_core::VpcCifOptions::censoring: ferx_core::VpcCensoring
 pub ferx_core::VpcCifOptions::grid: ferx_core::VpcGrid
@@ -2447,6 +2552,7 @@ pub fn ferx_core::simulate(model: &ferx_model::types::CompiledModel, population:
 pub fn ferx_core::simulate_adaptive<F, C>(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_model::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_model::sim::adaptive::DoseAction>
 pub fn ferx_core::simulate_adaptive_from_spec(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, spec: &ferx_model::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_from_spec_with_inputs(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, spec: &ferx_model::sim::adaptive::AdaptiveDosingSpec, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
+pub fn ferx_core::simulate_adaptive_run(run: &ferx_core::ResolvedRun, model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, policy: &ferx_model::sim::adaptive::AdaptiveDosingSpec) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::simulate_adaptive_with_inputs<F, C>(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, inputs: &ferx_core::AdaptiveInputs<'_>, n_sim: usize, make_controller: F, opts: &ferx_core::AdaptiveSimulateOptions) -> core::result::Result<ferx_core::AdaptiveSimulationResult, ferx_model::diagnostics::EngineError> where F: core::ops::function::Fn() -> C, C: core::ops::function::FnMut(&ferx_model::sim::adaptive::ControllerCtx<'_>) -> alloc::vec::Vec<ferx_model::sim::adaptive::DoseAction>
 pub fn ferx_core::simulate_at_etas_diag(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, etas: &ferx_core::SuppliedEtas, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<ferx_core::SimulationOutput, ferx_model::diagnostics::EngineError>
 pub fn ferx_core::simulate_with_options(model: &ferx_model::types::CompiledModel, population: &ferx_model::types::Population, params: &ferx_model::types::ModelParameters, n_sim: usize, opts: &ferx_core::SimulateOptions) -> core::result::Result<alloc::vec::Vec<ferx_model::sim_result::SimulationResult>, ferx_model::diagnostics::EngineError>

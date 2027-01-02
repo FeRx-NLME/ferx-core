@@ -1,0 +1,26 @@
+# Oncology platelet-ladder dose modification as a run spec (epic #391)
+#
+# A run spec: which model, which data, which policy, which run options. It gives the
+# same run as adaptive_platelet_ladder.ferx, which holds the model and the policy in one file.
+# Paths are relative to this file. See docs/model-file/run-spec.qmd.
+
+[model]
+  path = platelet_ladder.ferx
+
+[data]
+  path = ../tests/reference/platelet_mrgsolve/platelet_subject.csv
+
+[simulation]
+  seed  = 1
+  n_sim = 1
+
+[adaptive_dosing]
+  observe        = CIRC                     # titrate on the latent platelet count
+  at             = every 168 from 0 to 1512 # a decision at the start of each weekly cycle
+  start_dose     = 100                      # top of the ladder (mg)
+  route          = bolus(cmt=1)             # IV bolus into the drug compartment (CENT)
+  levels         = [25, 50, 75, 100]        # discrete dose ladder (strictly increasing)
+  dose_bounds    = [25, 100]                # every rung lies within these bounds
+  target_window  = [100, inf]               # report % of decisions with platelets >= 100
+  when signal < 30  : stop                  # severe thrombocytopenia floor -> discontinue
+  when signal < 120 : decrease              # thrombocytopenia -> step one level down

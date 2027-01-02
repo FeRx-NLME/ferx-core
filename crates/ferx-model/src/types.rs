@@ -13141,6 +13141,105 @@ pub fn method_specific_keys(m: EstimationMethod) -> &'static [&'static str] {
     }
 }
 
+/// The options that steer a simulation run, as `[simulation]` keys or as arguments that
+/// override them (#948). `None` is "not stated", which is not the default stated by name:
+/// an argument that replaces a stated value or a default is reported, an absent one is not.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct RunOptions {
+    /// Random seed.
+    pub seed: Option<u64>,
+    /// Replicates of the whole population.
+    pub n_sim: Option<usize>,
+    /// Assay replicates per subject run (adaptive runs only).
+    pub n_reps: Option<usize>,
+    /// Whether to run the frozen-schedule replay and the decision audit (adaptive runs only).
+    pub verify: Option<bool>,
+    /// Per-run decision cap (adaptive runs only).
+    pub max_decisions: Option<usize>,
+    /// ODE solver method.
+    pub ode_method: Option<crate::ode::OdeMethod>,
+    /// ODE relative tolerance.
+    pub ode_reltol: Option<f64>,
+    /// ODE absolute tolerance.
+    pub ode_abstol: Option<f64>,
+}
+
+impl RunOptions {
+    /// Every key, in the order a resolved spec writes them.
+    pub(crate) const KEYS: [&'static str; 8] = [
+        "seed",
+        "n_sim",
+        "n_reps",
+        "verify",
+        "max_decisions",
+        "ode_method",
+        "ode_reltol",
+        "ode_abstol",
+    ];
+
+    /// The seed of a run that states none.
+    pub(crate) const DEFAULT_SEED: u64 = 42;
+
+    /// The keys only an adaptive run reads.
+    pub(crate) const ADAPTIVE_KEYS: [&'static str; 3] = ["n_reps", "verify", "max_decisions"];
+
+    /// Set `key` from its text. The `ode_*` keys are read by `apply_fit_option`, so
+    /// `[simulation]` and `[fit_options]` accept the same values.
+    pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let count =
+            || {
+                value.parse::<usize>().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                    format!("bad {key}: expected a whole number >= 1, got `{value}`")
+                })
+            };
+        match key {
+            "seed" => {
+                self.seed = Some(value.parse().map_err(|_| {
+                    format!("bad seed: expected a non-negative whole number, got `{value}`")
+                })?)
+            }
+            "n_sim" => self.n_sim = Some(count()?),
+            "n_reps" => self.n_reps = Some(count()?),
+            "max_decisions" => self.max_decisions = Some(count()?),
+            "verify" => {
+                self.verify = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(format!("bad verify: expected true or false, got `{value}`")),
+                })
+            }
+            "ode_method" | "ode_reltol" | "ode_abstol" => {
+                let mut opts = FitOptions::default();
+                crate::parser::model_parser::apply_fit_option(&mut opts, key, value)?;
+                match key {
+                    "ode_method" => self.ode_method = Some(opts.ode_method),
+                    "ode_reltol" => self.ode_reltol = Some(opts.ode_reltol),
+                    _ => self.ode_abstol = Some(opts.ode_abstol),
+                }
+            }
+            _ => return Err(format!("unknown key `{key}`")),
+        }
+        Ok(())
+    }
+
+    /// The text of `key`'s value, as [`set`](Self::set) reads it back; `None` when unstated.
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
+        match key {
+            "seed" => self.seed.map(|v| v.to_string()),
+            "n_sim" => self.n_sim.map(|v| v.to_string()),
+            "n_reps" => self.n_reps.map(|v| v.to_string()),
+            "verify" => self.verify.map(|v| v.to_string()),
+            "max_decisions" => self.max_decisions.map(|v| v.to_string()),
+            "ode_method" => self.ode_method.map(|v| v.as_str().to_string()),
+            // `{:?}` is the shortest text that parses back to the same bits.
+            "ode_reltol" => self.ode_reltol.map(|v| format!("{v:?}")),
+            "ode_abstol" => self.ode_abstol.map(|v| format!("{v:?}")),
+            _ => None,
+        }
+    }
+}
+
 /// Trial design specification parsed from `[simulation]` block
 #[derive(Debug, Clone)]
 pub struct SimulationSpec {
@@ -13148,7 +13247,8 @@ pub struct SimulationSpec {
     pub dose_amt: f64,
     pub dose_cmt: usize,
     pub obs_times: Vec<f64>,
-    pub seed: u64,
+    /// The run options the block states (#948); an unstated one is `None`.
+    pub run: RunOptions,
     /// Administrative censoring horizon for TTE endpoints (`[simulation] horizon`): overrides
     /// the per-record `observation_window` for every cause. Required when the model has a
     /// TTE endpoint and synthetic subjects are generated.

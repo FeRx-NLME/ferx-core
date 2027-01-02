@@ -35,7 +35,7 @@
 //! cross-solver run never false-positives.
 
 use ferx_core::parser::model_parser::parse_full_model_file;
-use ferx_core::{read_nonmem_csv, simulate_adaptive_from_spec, AdaptiveSimulateOptions};
+use ferx_core::{read_nonmem_csv, simulate_adaptive_from_spec, AdaptiveSimulateOptions, RunSpec};
 use std::path::Path;
 
 /// mrgsolve 1.7.2 reference, frozen in `tests/reference/platelet_mrgsolve/expected.md`.
@@ -82,8 +82,17 @@ fn platelet_example_parses_and_pins_the_ladder() {
 
 #[test]
 fn platelet_ladder_matches_mrgsolve() {
-    let parsed = parse_full_model_file(Path::new("examples/adaptive_platelet_ladder.ferx"))
-        .expect("platelet model must parse");
+    check_ladder("examples/adaptive_platelet_ladder.ferx");
+}
+
+/// The same scenario as a run spec beside its model (#948).
+#[test]
+fn platelet_ladder_from_a_run_spec_matches_mrgsolve() {
+    check_ladder("examples/platelet_ladder.ferxsim");
+}
+
+fn check_ladder(file: &str) {
+    let parsed = RunSpec::load(file).expect("the platelet scenario must load").parsed;
     let spec = parsed.adaptive_dosing.as_ref().expect("[adaptive_dosing] present");
     let pop = read_nonmem_csv(
         Path::new("tests/reference/platelet_mrgsolve/platelet_subject.csv"),

@@ -221,6 +221,14 @@ pub fn adaptive_options(message: impl Into<String>) -> EngineError {
     coded("E_ADAPTIVE_OPTIONS", None, message.into())
 }
 
+/// `E_RUN_SPEC`: a run-spec file (`.ferxsim`, #948) that does not describe a run — no
+/// `[model]` block, a `[simulation]` or `[adaptive_dosing]` block that is also in the model
+/// file, one that belongs to the model file or is no block at all, one written twice, a line outside any block — or a run whose
+/// block or arguments do not fit the kind of simulation asked for.
+pub fn run_spec_diag(block: Option<&str>, message: impl Into<String>) -> Diagnostic {
+    diag("E_RUN_SPEC", block, message.into())
+}
+
 /// `E_SUPPLIED_ETAS`: per-subject η (and κ) handed to an adaptive run,
 /// `predict_survival_at_etas_diag` or `simulate_at_etas_diag` that cannot be used as given
 /// (#1594, #1885, #3424): a table whose IDs and rows differ in count, a row that is not one

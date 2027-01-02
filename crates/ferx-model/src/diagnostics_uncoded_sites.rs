@@ -23,6 +23,42 @@ use std::path::Path;
 /// goes through that helper's `Diagnostic`, not through `uncoded`.
 const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     (
+        "src/api/run_spec.rs",
+        "merge",
+        1,
+        "internal only: `parse_full_model_source` has read the same `[data]` block just before",
+    ),
+    (
+        "src/api/run_spec.rs",
+        "model_names_data",
+        1,
+        "internal only: `ModelSource::load` has read the model's `[data]` block",
+    ),
+    (
+        "src/api/run_spec.rs",
+        "resolved_text",
+        1,
+        "internal only: `RunSpec::load` has read the same `[priors]` block",
+    ),
+    (
+        "src/api/run_spec.rs",
+        "unwritable",
+        1,
+        "never raised: its text becomes the run's `no resolved spec` warning",
+    ),
+    (
+        "src/api/run_spec.rs",
+        "edit",
+        1,
+        "internal only: reopens, as blocks, a text the parser has accepted",
+    ),
+    (
+        "src/api/run_spec.rs",
+        "solver_options",
+        1,
+        "internal only: reads back a solver value `RunOptions` parsed and printed",
+    ),
+    (
         "src/api/adaptive.rs",
         "run_adaptive_population",
         4,
@@ -86,7 +122,7 @@ const UNCODED_SITES: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "src/api/run.rs",
-        "run_model_simulate_with_overrides",
+        "simulate_design",
         1,
         "the simulation step's own uncoded failures (e.g. a non-finite posthoc EBE) under the \
          `simulation failed: ` prefix, whose coded ones keep their code; every [simulation] \
