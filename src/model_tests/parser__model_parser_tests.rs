@@ -3959,6 +3959,8 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
         ("nonmem", "population 2, past 2, random_walk 2, componentwise 2"),
         ("[hmc 1]", "hmc 1"),
         ("[jump 2, hmc]", "jump 2, hmc 1"),
+        ("[nuts, jump]", "nuts 1, jump 1"),
+        ("[imh 2, subset, mala 3]", "imh 2, subset 1, mala 3"),
         ("[ Componentwise, population 3 ,hmc]", "componentwise 1, population 3, hmc 1"),
     ] {
         assert_eq!(apply_fit_option(&mut opts, "saem_kernel", text), Ok(true));
@@ -3968,6 +3970,9 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     for (text, says) in [
         ("[gibbs 1]", "unknown kernel `gibbs`"),
         ("[population, jump]", "add `hmc`"),
+        ("nuts", "list it"),
+        ("mala", "list it"),
+        ("subset", "list it"),
         ("[]", "the set is empty"),
         ("[hmc 0]", "`hmc 0`"),
         ("[hmc 1.5]", "`hmc 1.5`"),

@@ -14959,6 +14959,9 @@ fn saem_kernel(value: &str) -> Result<crate::types::SaemKernel, String> {
                  with proposals from the population), or `[hmc 1]` for hmc alone"
                     .into(),
             ),
+            one @ ("subset" | "nuts" | "mala") => wrong(format!(
+                "`{one}` is a single kernel: list it, as in `[population 2, {one} 1]`"
+            )),
             other => wrong(format!(
                 "unknown value `{other}` — expected rw/imh/ferx/nonmem, or your own set such as \
                  [population 2, hmc 1]"
@@ -14988,9 +14991,13 @@ fn saem_kernel(value: &str) -> Result<crate::types::SaemKernel, String> {
             }
         }
     }
-    let has = |of| moves.iter().any(|m| m.0 == of);
-    if has(SaemMove::Jump) && !has(SaemMove::Hmc) {
-        return wrong("`jump` goes between the modes that `hmc` keeps: add `hmc`".into());
+    let jumps = moves.iter().any(|m| m.0 == SaemMove::Jump);
+    if jumps && !moves.iter().any(|m| m.0.at_mode()) {
+        return wrong(
+            "`jump` goes between the modes that `hmc` keeps: add `hmc` (`imh`, `nuts` and `mala` \
+             keep them too)"
+                .into(),
+        );
     }
     match SaemMoves::new(&moves) {
         Some(moves) => Ok(SaemKernel::Moves(moves)),

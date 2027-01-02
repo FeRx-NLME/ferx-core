@@ -217,9 +217,9 @@ const MH_BLOCK_SCALE_MAX: f64 = 5.0;
 /// The floor is 1e-6 rather than the block kernel's 0.01 to accommodate a
 /// near-deterministic η (e.g. a FREM covariate η) whose posterior SD is orders
 /// of magnitude below `√Ω_jj`.
-const MH_CW_SCALE_MIN: f64 = 1e-6;
+pub(crate) const MH_CW_SCALE_MIN: f64 = 1e-6;
 /// Upper end of [`MH_CW_SCALE_MIN`]'s clamp.
-const MH_CW_SCALE_MAX: f64 = 5.0;
+pub(crate) const MH_CW_SCALE_MAX: f64 = 5.0;
 
 /// One step of the legacy [`ScaleAdaptation::Interval`] rule: a fixed ×1.1 if
 /// the window's acceptance is above `target`, ×0.9 otherwise, clamped to
@@ -312,7 +312,9 @@ thread_local! {
 /// interval rule fires 8 times by a fixed factor, so `δ` can move by at most
 /// ≈2.1× up or ≈0.43× down however far off the chain is. A model needing a 10×
 /// smaller step never gets one (issue #1444).
-fn rm_scale_update(scale: f64, rate: f64, target: f64, k: usize, lo: f64, hi: f64) -> f64 {
+pub(crate) fn rm_scale_update(
+    scale: f64, rate: f64, target: f64, k: usize, lo: f64, hi: f64,
+) -> f64 {
     let step = RM_SCALE_GAIN * (k as f64).ppowf(-RM_SCALE_EXPONENT) * (rate - target);
     (scale.pln() + step).pexp().clamp(lo, hi)
 }
@@ -4734,7 +4736,11 @@ pub(crate) fn saem_uses_hmc(model: &CompiledModel, options: &FitOptions) -> bool
 pub(crate) fn saem_sampler_summary(model: &CompiledModel, options: &FitOptions) -> String {
     let n_leapfrog = options.saem_n_leapfrog;
     if let Some((kind, eta)) = hmc_edge(model, options) {
-        let walk = format!("random walk (no hmc: {eta} has density {})", kind.name());
+        let walk = format!(
+            "random walk (no {}: {eta} has density {})",
+            at_mode_names(options.saem_kernel),
+            kind.name()
+        );
         match options.saem_kernel {
             SaemKernel::Moves(moves) if moves.as_slice().len() > 1 => {
                 format!("{moves}, with the {walk}")
@@ -4786,7 +4792,13 @@ pub(crate) fn saem_sampler_summary_for(
 fn hmc_edge(
     model: &CompiledModel, options: &FitOptions,
 ) -> Option<(crate::stats::eta_density::DensityKind, String)> {
-    (options.saem_kernel.has(SaemMove::Hmc)).then(|| crate::stats::eta_density::edge_kind(model))?
+    (options.saem_kernel.at_mode()).then(|| crate::stats::eta_density::edge_kind(model))?
+}
+
+/// The names of a set's kernels that are made at a subject's mode, for the messages.
+fn at_mode_names(set: SaemKernel) -> String {
+    let at = set.moves().iter().filter(|m| m.0.at_mode()).map(|m| m.0.name());
+    at.collect::<Vec<_>>().join("/")
 }
 
 /// Sets the random numbers of the moves within an orbit apart from the kernel's.
@@ -5362,12 +5374,13 @@ pub fn run_saem(
     let edge = hmc_edge(model, options);
     if let Some((kind, eta)) = &edge {
         warnings.push(format!(
-            "SAEM: {eta} has density {}, which ends where it is positive. hmc hardly \
+            "SAEM: {eta} has density {}, which ends where it is positive. {} hardly \
              moves at such an edge; the random walk sampled all effects in its place",
-            kind.name()
+            kind.name(),
+            at_mode_names(options.saem_kernel)
         ));
     }
-    let asked = options.saem_kernel.has(SaemMove::Hmc);
+    let asked = options.saem_kernel.at_mode();
     let kept = (0..n_subjects).map(|_| Default::default()).collect();
     let mut hmc = Hmc { on: asked && edge.is_none(), kept, ..Default::default() };
     if n_leapfrog > 0 && !using_hmc && !hmc.on {
@@ -6300,7 +6313,7 @@ pub fn run_saem(
     let mut stale = vec![false; n_subjects];
     // Whether a chain has not moved at all in the averaging phase.
     let mut still = vec![true; n_subjects];
-    let pasts: Vec<std::sync::Mutex<Past>> = match set.has(SaemMove::Past) {
+    let pasts: Vec<std::sync::Mutex<Past>> = match moves::remembers(set) {
         true => (0..n_subjects).map(|_| Default::default()).collect(),
         false => Vec::new(),
     };
@@ -6819,7 +6832,7 @@ pub fn run_saem(
                             };
                             // A mixture's value and kept gradient are of the class drawn before;
                             // a transition without one takes its own.
-                            if mix_ref.is_some() && !matches!(set.moves()[0].0, SaemMove::Hmc) {
+                            if mix_ref.is_some() && !moves::takes_its_own_value(set.moves()[0].0) {
                                 (chain.nll, chain.at) = (target.nll(&chain.z), None);
                             }
                             let walk = Walk {
@@ -9198,7 +9211,8 @@ pub fn run_saem(
         if without > 0 {
             warnings.push(format!(
                 "SAEM: {without} of {n_subjects} subjects have no gradient or curvature from the \
-                 AD engine and were sampled by the random walk instead of hmc"
+                 AD engine and were sampled by the random walk instead of {}",
+                at_mode_names(set)
             ));
         }
         if hmc.restarts > 0 {
@@ -9251,7 +9265,7 @@ pub fn run_saem(
         let of = |(&(of, n), &(moved, made)): (&(SaemMove, u16), &(u64, u64))| {
             // A jump proposes only where a subject has more than one mode.
             let share = match made {
-                0 if of == SaemMove::Hmc => "the random walk instead".to_string(),
+                0 if of.at_mode() => "the random walk instead".to_string(),
                 0 => "none proposed".to_string(),
                 _ => format!("{:.1}% accepted", 100.0 * moved as f64 / made as f64),
             };

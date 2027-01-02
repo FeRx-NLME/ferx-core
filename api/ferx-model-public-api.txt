@@ -2306,17 +2306,23 @@ impl ferx_model::types::SaemKernel
 pub const ferx_model::types::SaemKernel::FERX: Self
 pub const ferx_model::types::SaemKernel::HMC: Self
 pub const ferx_model::types::SaemKernel::NONMEM: Self
+pub fn ferx_model::types::SaemKernel::at_mode(&self) -> bool
 pub fn ferx_model::types::SaemKernel::has(&self, of: ferx_model::types::SaemMove) -> bool
 pub fn ferx_model::types::SaemKernel::moves(&self) -> &[(ferx_model::types::SaemMove, u16)]
 pub enum ferx_model::types::SaemMove
 pub ferx_model::types::SaemMove::Componentwise
 pub ferx_model::types::SaemMove::Hmc
+pub ferx_model::types::SaemMove::Imh
 pub ferx_model::types::SaemMove::Jump
+pub ferx_model::types::SaemMove::Mala
+pub ferx_model::types::SaemMove::Nuts
 pub ferx_model::types::SaemMove::Past
 pub ferx_model::types::SaemMove::Population
 pub ferx_model::types::SaemMove::RandomWalk
+pub ferx_model::types::SaemMove::Subset
 impl ferx_model::types::SaemMove
-pub const ferx_model::types::SaemMove::ALL: [Self; 6]
+pub const ferx_model::types::SaemMove::ALL: [Self; 10]
+pub const fn ferx_model::types::SaemMove::at_mode(self) -> bool
 pub const fn ferx_model::types::SaemMove::name(self) -> &'static str
 pub enum ferx_model::types::SaemMstepSolver
 pub ferx_model::types::SaemMstepSolver::Bobyqa

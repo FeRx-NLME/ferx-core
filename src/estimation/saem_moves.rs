@@ -1,16 +1,23 @@
 //! The moves of `saem_kernel = ferx`, `nonmem` or one's own list, one after another.
 //!
 //! Each leaves the posterior of the iteration's parameters as it is, so their sequence does, in any
-//! order and number. Two read more than the parameters: the walks' scales and
-//! [`Past`]'s moments follow the chain's past, and that ever less.
+//! order and number. Some read more than the parameters: the walks' scales and what [`Past`] keeps
+//! follow the chain's past, and that ever less.
 
-use crate::estimation::saem::{mh_steps, mh_steps_componentwise, MhScratch};
-use crate::estimation::saem_hmc::{from_population, jump, transition, Chain, Posterior, Target};
+use crate::estimation::saem::{
+    mh_steps, mh_steps_componentwise, rm_scale_update, MhScratch, MH_CW_SCALE_MAX, MH_CW_SCALE_MIN,
+};
+#[rustfmt::skip]
+use crate::estimation::saem_hmc::{
+    from_population, independence, jump, trajectory, transition, Chain, Posterior, Target, Trajectory,
+};
 use crate::estimation::saem_levels as levels;
+use crate::estimation::saem_nuts::nuts;
 use crate::types::{SaemKernel, SaemMove};
 use ferx_model::dist::StandardNormal;
 use ferx_model::math::PortableMath;
 use nalgebra::{DMatrix, DVector};
+use rand::seq::index::sample;
 use rand::{Rng, RngExt};
 use std::sync::{Mutex, PoisonError};
 
@@ -32,14 +39,16 @@ pub(crate) struct Done {
     /// Of the block walk, and per effect of the sweeps with their number.
     pub(crate) block: (usize, usize),
     pub(crate) each: (Vec<usize>, usize),
-    /// Whether a transition moved the chain; none where none could be made.
+    /// Whether a move at the mode ([`SaemMove::at_mode`]) moved the chain; none where none could
+    /// be made.
     pub(crate) hmc: Option<bool>,
-    /// The random walk took hmc's place.
+    /// The random walk took such a move's place.
     pub(crate) walked: bool,
 }
 
 /// The sum and the squares of a chain's draws of `φ`, the η on a scale that stays when the M-step
-/// moves the typical values, with the κ.
+/// moves the typical values, with the κ; and the scales of `subset`'s walks, each with the number of
+/// proposals it has been in, per size and effect.
 #[derive(Default)]
 pub(crate) struct Past {
     n: f64,
@@ -47,6 +56,7 @@ pub(crate) struct Past {
     squares: DMatrix<f64>,
     shift: DVector<f64>,
     last: Vec<f64>,
+    scales: Vec<(f64, usize)>,
 }
 
 impl Past {
@@ -70,6 +80,47 @@ impl Past {
         self.sum += phi;
         self.n += 1.0;
         self.last = z.to_vec();
+    }
+
+    /// One sweep of saemix's third kernel (Comets, Lavenu & Lavielle 2017): for each effect a
+    /// random walk on it and others drawn at random, as many in all as this iteration's size, 2 to
+    /// all in turn. Each effect has a step per size, adapted towards 40 % acceptance by the
+    /// Robbins-Monro rule of the other walks, whose gain dies out. Returns how many were accepted.
+    fn subsets(
+        &mut self, chain: &mut Chain, target: &Target<'_>, walk: &Walk<'_>, rng: &mut impl Rng,
+    ) -> usize {
+        let q = target.model.n_eta;
+        let size = if q < 2 { q } else { 2 + self.n as usize % (q - 1) };
+        self.scales.resize(q * q, (0.0, 0));
+        let mut accepted = 0;
+        for j in 0..q {
+            let mut members = vec![j];
+            let others = sample(rng, q - 1, size - 1).into_iter();
+            members.extend(others.map(|i| i + usize::from(i >= j)));
+            let mut z = chain.z.clone();
+            for &m in &members {
+                let (scale, made) = &mut self.scales[(size - 1) * q + m];
+                if *made == 0 {
+                    *scale = walk.each[m];
+                }
+                z[m] += *scale * walk.sd[m] * rng.sample::<f64, _>(StandardNormal);
+            }
+            let nll = target.nll(&z);
+            // A NaN is no `<`, so it rejects.
+            let moved = rng.random::<f64>().pln() < chain.nll - nll;
+            if moved {
+                *chain = Chain { z, nll, at: None };
+            }
+            let rate = f64::from(u8::from(moved));
+            for &m in &members {
+                let (scale, made) = &mut self.scales[(size - 1) * q + m];
+                *made += 1;
+                let (lo, hi) = (MH_CW_SCALE_MIN, MH_CW_SCALE_MAX);
+                *scale = rm_scale_update(*scale, rate, 0.40, *made, lo, hi);
+            }
+            accepted += usize::from(moved);
+        }
+        accepted
     }
 
     /// Mean and Cholesky factor of the covariance, once that has full rank.
@@ -104,13 +155,23 @@ impl Past {
 
 /// Whether the set walks: with occasion effects, their own step then runs too.
 pub(crate) fn walks(set: SaemKernel) -> bool {
-    set.has(SaemMove::RandomWalk) || set.has(SaemMove::Componentwise)
+    set.has(SaemMove::RandomWalk) || set.has(SaemMove::Componentwise) || set.has(SaemMove::Subset)
+}
+
+/// Whether the set has a move that reads the chain's [`Past`].
+pub(crate) fn remembers(set: SaemKernel) -> bool {
+    set.has(SaemMove::Past) || set.has(SaemMove::Subset)
+}
+
+/// Whether a move takes the chain's value with its gradient, so needs none from before.
+pub(crate) fn takes_its_own_value(of: SaemMove) -> bool {
+    matches!(of, SaemMove::Hmc | SaemMove::Nuts | SaemMove::Mala)
 }
 
 /// Whether the set has only proposals that do not depend on where a chain is: none is accepted
 /// where the data are rich.
 pub(crate) fn stands_still(set: SaemKernel) -> bool {
-    !set.moves().is_empty() && !walks(set) && !set.has(SaemMove::Hmc)
+    !set.moves().is_empty() && !walks(set) && !set.at_mode()
 }
 
 /// So many proposals of the block walk and sweeps of the componentwise one; how many were accepted.
@@ -158,7 +219,7 @@ pub(crate) fn run(
     // In a test build every fit checks the value a move's ratio starts from. A transition without
     // a kept gradient takes its own.
     #[cfg(test)]
-    if !matches!(set.moves().first(), Some((SaemMove::Hmc, _))) {
+    if !matches!(set.moves().first(), Some(&(of, _)) if takes_its_own_value(of)) {
         let now = target.nll(&chain.z);
         assert!(
             !crate::estimation::saem_hmc::possible(now) || (chain.nll - now).abs() < 1e-4,
@@ -199,10 +260,25 @@ pub(crate) fn run(
             SaemMove::Componentwise => {
                 (stroll(chain, &mut done, target, walk, (0, times), scratch, rng), times * n_eta)
             }
-            SaemMove::Hmc => {
+            SaemMove::Subset => {
+                let sweeps = past.as_deref_mut().map(|p| {
+                    (0..times).map(|_| p.subsets(chain, target, walk, rng)).sum::<usize>()
+                });
+                (sweeps.unwrap_or(0), times * n_eta)
+            }
+            SaemMove::Hmc | SaemMove::Imh | SaemMove::Nuts | SaemMove::Mala => {
                 let mut rate = (0, 0);
                 for _ in 0..times {
-                    match at.and_then(|p| transition(chain, &p.l, target, rng)) {
+                    let moved = at.and_then(|p| match of {
+                        SaemMove::Imh => p.laplace.then(|| independence(chain, p, target, rng)),
+                        SaemMove::Nuts => nuts(chain, &p.l, target, rng),
+                        SaemMove::Mala => {
+                            let along = Trajectory::langevin(chain.z.len());
+                            trajectory(chain, &p.l, target, along, rng)
+                        }
+                        _ => transition(chain, &p.l, target, rng),
+                    });
+                    match moved {
                         Some(moved) => {
                             rate = (rate.0 + usize::from(moved), rate.1 + 1);
                             done.hmc = Some(moved || done.hmc == Some(true));

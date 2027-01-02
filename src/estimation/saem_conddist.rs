@@ -276,7 +276,7 @@ pub(crate) fn conditional_distribution(
         _ => options.saem_kernel,
     };
     // A density with a positive edge keeps the walk, as in the fit.
-    let with_hmc = options.saem_kernel.has(SaemMove::Hmc) && edge_kind(model).is_none();
+    let with_hmc = options.saem_kernel.at_mode() && edge_kind(model).is_none();
 
     // Componentwise sweep count is the main loop's, by construction — the same
     // helper, not a copy of its arithmetic.
@@ -363,7 +363,7 @@ pub(crate) fn conditional_distribution(
                     Chain { z: warm, nll, at: None }
                 }
             };
-            let past = set.has(SaemMove::Past).then(|| std::sync::Mutex::new(Past::default()));
+            let past = moves::remembers(set).then(|| std::sync::Mutex::new(Past::default()));
 
             // Per-subject adaptive step scales (block / componentwise / kappa).
             // Block init matches the main SAEM loop (0.3, not the block target 0.40).

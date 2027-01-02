@@ -11997,6 +11997,12 @@ impl SaemKernel {
     pub fn has(&self, of: SaemMove) -> bool {
         self.moves().iter().any(|m| m.0 == of)
     }
+
+    /// Whether a move is made at each subject's conditional mode ([`SaemMove::at_mode`]): the fit
+    /// then keeps the modes, and takes the M-step that goes with them.
+    pub fn at_mode(&self) -> bool {
+        self.moves().iter().any(|m| m.0.at_mode())
+    }
 }
 
 /// One kind of move of a subject's random effects.
@@ -12018,9 +12024,20 @@ pub enum SaemMove {
     /// A sweep of random walks, one effect at a time (NONMEM's mode 3).
     Componentwise,
     /// A draw at one of a subject's modes, where more than one was found, by its Metropolis
-    /// ratio. It adds to the mode that [`Self::Hmc`] keeps, so a set with this one has that one
-    /// too.
+    /// ratio. It adds to the mode that another kernel keeps ([`Self::at_mode`]), so a set with
+    /// this one has one of those too.
     Jump,
+    /// f-SAEM's independence proposal at the subject's conditional mode (Karimi, Lavielle &
+    /// Moulines 2020), by its Metropolis ratio, mixed with one of the prior's scale at its centre.
+    Imh,
+    /// Random walks on subsets of the effects, the size changing from iteration to iteration, 2 to
+    /// all of them (saemix's third kernel, Comets, Lavenu & Lavielle 2017).
+    Subset,
+    /// The multinomial No-U-Turn sampler (Hoffman & Gelman 2014; Betancourt 2017), on the
+    /// coordinates and with the step of [`Self::Hmc`].
+    Nuts,
+    /// The Metropolis-adjusted Langevin algorithm: [`Self::Hmc`] with one leapfrog step.
+    Mala,
 }
 
 impl SaemMove {
@@ -12033,16 +12050,30 @@ impl SaemMove {
             Self::RandomWalk => "random_walk",
             Self::Componentwise => "componentwise",
             Self::Jump => "jump",
+            Self::Imh => "imh",
+            Self::Subset => "subset",
+            Self::Nuts => "nuts",
+            Self::Mala => "mala",
         }
     }
 
-    pub const ALL: [Self; 6] = [
+    /// Whether it is made at the subject's conditional mode or scaled by the curvature there. A
+    /// subject without one takes the random walk instead.
+    pub const fn at_mode(self) -> bool {
+        matches!(self, Self::Hmc | Self::Imh | Self::Nuts | Self::Mala)
+    }
+
+    pub const ALL: [Self; 10] = [
         Self::Population,
         Self::Past,
         Self::Jump,
         Self::Hmc,
         Self::RandomWalk,
         Self::Componentwise,
+        Self::Imh,
+        Self::Subset,
+        Self::Nuts,
+        Self::Mala,
     ];
 }
 
@@ -12066,11 +12097,12 @@ impl SaemMoves {
         Self { of, len }
     }
 
-    /// `None` where there is no move, one too many, one made no times, or a jump without hmc.
+    /// `None` where there is no move, one too many, one made no times, or a jump without a kernel
+    /// that keeps the modes.
     pub fn new(moves: &[(SaemMove, u16)]) -> Option<Self> {
         let fits = !moves.is_empty() && moves.len() <= Self::MAX;
         let has = |of| moves.iter().any(|m| m.0 == of);
-        let modes = !has(SaemMove::Jump) || has(SaemMove::Hmc);
+        let modes = !has(SaemMove::Jump) || moves.iter().any(|m| m.0.at_mode());
         (fits && modes && moves.iter().all(|m| m.1 > 0)).then(|| Self::of(moves))
     }
 
