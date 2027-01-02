@@ -151,14 +151,20 @@ Each iteration moves every subject's random effects with one or more kernels. Ea
 
 A kernel without a number runs once per iteration. A kernel can be listed again, to run it between two others: `[hmc 1, population 1, hmc 1]`.
 
-| kernel | NONMEM | what it does | what it is for |
-|---|---|---|---|
-| `population` | `ISAMPLE_M1` | a draw from N(0, Ω) or the effects' own densities, accepted by the ratio of the likelihoods; with occasion effects the η or one occasion's κ | crossing between far apart parts of a posterior where data are few; rich data accept hardly any |
-| `past` | `ISAMPLE_M1B` | a draw from the normal with the mean and covariance of the chain's own earlier draws | the same, once the chain has seen both parts |
-| `jump` | none | a draw at one of a subject's [several modes](#saem-jump), accepted by its Metropolis ratio; needs `hmc` in the set | moving between explanations of a subject whose data are rich |
-| `hmc` | none | one [Hamiltonian transition](#saem-hmc) over all effects | correlated effects, rich data, and a θ without a random effect, which moves together with the η |
-| `random_walk` | `ISAMPLE_M2` | a block random walk scaled by Ω | a local move without gradients |
-| `componentwise` | `ISAMPLE_M3` | a random walk for one effect at a time | effects that the block walk reaches badly |
+| kernel | what it does | source (NONMEM's name) | when it helps | needs |
+|---|---|---|---|---|
+| `population` | a draw from N(0, Ω) or the effects' densities; with occasions the η or one κ | Kuhn and Lavielle 2004; saemix 1 (`ISAMPLE_M1`) | far apart parts of a posterior, few data | nothing |
+| `past` | a draw from the normal of the chain's earlier draws | `ISAMPLE_M1B` | the same, once both parts were seen | nothing |
+| `random_walk` | a block random walk scaled by Ω | (`ISAMPLE_M2`) | a local move without gradients | nothing |
+| `componentwise` | a random walk, one effect at a time | saemix 2 (`ISAMPLE_M3`) | effects the block reaches badly | nothing |
+| `subset` | random walks on [2 to all effects](#saem-more-kernels) | a variant of saemix 3 | between the two above | nothing |
+| `imh` | an independent draw [from the mode](#saem-more-kernels) | f-SAEM, Karimi et al. 2020 | rich data, posteriors near normal | modes |
+| `jump` | a draw at one of [several modes](#saem-jump) | Pompe et al. 2020 | explanations far apart, rich data | a kernel that needs modes |
+| `hmc` | one [Hamiltonian transition](#saem-hmc) | Neal 2011 | correlated effects, rich data | modes, gradients |
+| `nuts` | a [No-U-Turn](#saem-more-kernels) transition | Hoffman and Gelman 2014; Betancourt 2017 | curved posteriors, single subjects' draws | modes, gradients |
+| `mala` | `hmc` with one leapfrog step | Roberts and Rosenthal 1998 | cheaper transitions | modes, gradients |
+
+"Modes" is each subject's conditional mode and curvature (the AD engine's). With `hmc`, `imh`, `nuts` or `mala` in a set the fit keeps them, and takes [the M-step that goes with them](#saem-hmc): a θ without a random effect moves together with the η, and the averages are corrected with the gradients. A subject without them takes the random walk in that kernel's place, as it does for all of the four where an effect's density ends where it is positive.
 
 | `saem_kernel` | runs |
 |---|---|
@@ -167,7 +173,35 @@ A kernel without a number runs once per iteration. A kernel can be listed again,
 | `nonmem` | `population 2, past 2, random_walk 2, componentwise 2`, NONMEM's kernels at their default numbers. Lengths, steps and the number of chains stay ferx's |
 | `imh` | [f-SAEM's kernel](#saem-imh) |
 
-The fit reports what it ran, and the share of each kernel's proposals that was accepted in the averaging phase, as `saem_kernels` in the `-fit.yaml` and in the fit result. A set of `population` and `past` alone warns where a subject's chain does not move. `hmc` alone is `saem_kernel = [hmc 1]`; the bare name is refused, because it can miss a part of a posterior.
+The fit reports what it ran, and the share of each kernel's proposals that was accepted in the averaging phase, as `saem_kernels` in the `-fit.yaml` and in the fit result. A set of `population` and `past` alone warns where a subject's chain does not move. `hmc` alone is `saem_kernel = [hmc 1]`; the bare name is refused, because it can miss a part of a posterior, and so are `subset`, `nuts` and `mala` without brackets. `imh` without brackets is not a list of one: it is [f-SAEM's kernel](#saem-imh), with its own options and scope.
+
+##### `imh`, `subset`, `nuts` and `mala` {#saem-more-kernels}
+
+Options for your own list; no named set has them. Each is exact: it leaves a subject's posterior as it is.
+
+- **`imh`** proposes a draw that does not depend on where the chain is: from a t distribution with 5 degrees of freedom at the subject's mode, with its curvature, or from one of the prior's scale at its centre, each as likely, accepted by the Metropolis ratio. The mode's part is f-SAEM's proposal; the broad part (a defensive mixture, Hesterberg 1995) reaches a chain wherever it is. It is the step the [burn-in](#saem-hmc) makes, and serves occasions, nested levels, mixtures and densities; the `saem_imh_*` options do not act on it. With `jump` in the set it proposes at every mode found. The t, its degrees of freedom and the equal shares are ferx's and affect only how often a proposal is accepted.
+- **`subset`** is ferx's variant of the third kernel of saemix (Comets, Lavenu and Lavielle 2017), written from its description. With two effects every proposal moves both, never one alone, so combine it with `componentwise`, as saemix does. One count is a sweep: for each effect a random walk on it and on others drawn at random, together as many as the iteration's size, which goes through 2 to all effects in turn. saemix draws one set of others per sweep and cycles it through the effects, and at the size of all effects makes a single proposal; ferx draws one per effect, and makes as many proposals as effects at every size. Each effect has a step for each size, adapted towards 40 % acceptance (saemix's target) by the Robbins-Monro rule of ferx's other walks, whose gain falls as the number of proposals to the power -0.6, so the adaptation dies out; the draws of the [conditional distributions](#conditional-distribution-conditional-mode-vs.-distribution) adapt in their burn-in only. The steps start at the componentwise walk's. Occasion effects are moved by the walks' own step, as under `random_walk`.
+- **`nuts`** is the multinomial No-U-Turn sampler with the generalised turn criterion, in the coordinates and with the step of `hmc` (drawn within ±20 %). Nothing is adapted; only the length of each orbit is found anew. Its limits are Stan's: 10 doublings, and an energy 1000 above the start's is a divergence. It has no second try, so a chain stays about five times longer than under `hmc` in a long narrow tail of a posterior, and in 4 of 50 fits of the covariate model the estimate ended more than 0.5 of −2 log L off (`hmc`: none). `jump` does not help there, such a tail being no second mode (4 of 50 again).
+- **`mala`** is `hmc` with one leapfrog step of $1.65\,d^{-1/6}$, $d$ the number of effects, at which the acceptance on a unit normal of many dimensions is 0.574 (Roberts and Rosenthal 1998). The ±20 % and the second try are `hmc`'s.
+
+In earlier tests [neither MALA nor NUTS beat `hmc` inside SAEM](saem-hmc.qmd): MALA took less work but was worse on 5 of 16 models and stayed in one place more often; NUTS took 1.28 times the work, better on three models and worse on four.
+
+Each kernel in a list with `population 2`: mean distance in −2 log L from the best value found, 150 + 250 iterations, one chain, 10 seeds, starting near the estimates. In parentheses the work of a fit against `hmc`'s (instructions). The walks and `past` run twice, as in NONMEM and saemix, the others once; `jump` is with `hmc`.
+
+| kernel beside `population 2` | warfarin | `two_cpt_oral_cov` | mixture |
+|---|---|---|---|
+| none | 141 (0.39) | 277 (0.61) | 1.19 (0.92) |
+| `past 2` | 13.1 (0.56) | 139 (0.74) | 0.30 (0.93) |
+| `random_walk 2` | 0.08 (0.52) | 3.18 (0.72) | 0.28 (0.92) |
+| `componentwise 2` | 0.04 (0.75) | 3.50 (1.08) | 0.47 (0.92) |
+| `subset 2` | 0.01 (0.86) | 5.35 (1.23) | 1.05 (0.92) |
+| `imh 1` | 0.00 (0.90) | 0.07 (0.91) | 0.02 (1.00) |
+| `jump 1, hmc 1` | 0.00 (1.11) | 0.03 (1.18) | 0.02 (1.00) |
+| `hmc 1` | 0.00 (1.00) | 0.03 (1.00) | 0.02 (1.00) |
+| `nuts 1` | 0.00 (1.47) | 0.22 (1.39) | 0.04 (1.01) |
+| `mala 1` | 0.00 (1.00) | 0.03 (1.02) | 0.03 (1.00) |
+
+Three models near good starting values do not rank the kernels in general.
 
 ##### Beside NONMEM and Monolix
 
@@ -177,7 +211,7 @@ Numbers are per subject, iteration and chain, at the defaults of each program (s
 |---|---|---|---|---|
 | draw from the population | 2 | 2 | 2 | the same; the count is theirs, not one picked for scoring best |
 | draw from the chain's own history | 2 | none | none | `hmc` is already scaled to the subject's own posterior, by its curvature |
-| block random walk (saemix: over subsets of the effects) | 2 | 2 | none; `hmc` 1 | gradients exist here, and a trajectory follows correlated effects |
+| block random walk (saemix has none: its third kernel walks on 2 to all effects, as `subset` does) | 2 | 2 | none; `hmc` 1 | gradients exist here, and a trajectory follows correlated effects |
 | one-at-a-time random walk | 2 | 2 | none; `hmc` 1 | `hmc` moves every effect at its own scale; adding sweeps gave no more than their extra work |
 | jump between a subject's modes | none | none | 1 | crosses between modes where the data are rich (Pompe et al. 2020, [below](#saem-jump)) |
 
@@ -235,7 +269,7 @@ Sources, alternatives that were measured and derivations: [HMC in SAEM](saem-hmc
 
 ##### Scope, cost and measurements {#saem-hmc-scope}
 
-**Scope.** A [`density`](../model-file/random-effect-distributions.qmd) that ends where it is positive (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`, also as the margin of a copula) keeps a trajectory from moving at its edge; the random walk then takes `hmc`'s place in the set (`n_mh_steps` proposals and a sweep), `jump` proposes nothing, the other kernels run as listed, and the fit says so. A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
+**Scope.** A [`density`](../model-file/random-effect-distributions.qmd) that ends where it is positive (`uniform`, `arcsine`, `loguniform`, `pareto`, `gpd`, also as the margin of a copula) keeps a trajectory from moving at its edge; the random walk then takes the place of `hmc` (and of `imh`, `nuts` and `mala`) in the set (`n_mh_steps` proposals and a sweep), `jump` proposes nothing, the other kernels run as listed, and the fit says so. A subject without observations takes part with its prior. A subject whose mode is not found is asked again at every renewal; until then its scale is the curvature at its chain's state, renewed in the exploration and fixed through the averaging phase, so every averaged draw is from a kernel that leaves the posterior invariant. The random walk serves a chain only where the AD engine has no gradient or curvature at its state: a point where the model has no finite value, or a model built by hand through the Rust API. The fit names the subjects `hmc` never served; `saem_n_subjects_hmc` counts the others. A chain changes between well separated modes only if a trajectory crosses; a warning counts the chains that did not move in the averaging phase.
 
 **Cost.** A gradient is one solve and one reverse sweep, whatever the number of effects; a transition takes two to three, four to five with a very small fixed assay error, where second tries are common. Shifting a mu-referenced θ and its η together leaves the predictions as they are, so the M-step and the next transition use the solve the last one ended on, unless the model reads that θ or η elsewhere too. The first time a step relies on this the fit checks it against new solves. The random walk scores 6 to 20 values.
 
@@ -1499,7 +1533,7 @@ the Monte-Carlo noise floor by itself.
 
 The number of NLopt evaluations saved is stored in `FitResult::saem_mu_ref_m_step_evals_saved`, accumulated across SAEM iterations as `2 × mstep_maxiter × n_mu_ref_pairs` per outer step (one finite-difference probe pair per pinned mu-ref dimension, capped at `mstep_maxiter` NLopt gradient requests). The field is `None` when mu-referencing is off or method ≠ SAEM.
 
-When `n_leapfrog > 0`, `FitResult::saem_n_subjects_hmc` records how many subjects used HMC at least once during the E-step (the remainder used MH fallback). The field is `None` for MH-only runs. The fit YAML also emits `saem_n_subjects_hmc` and `saem_n_subjects_mh` when the field is `Some`.
+When `n_leapfrog > 0`, or a `saem_kernel` list has `hmc`, `imh`, `nuts` or `mala`, `FitResult::saem_n_subjects_hmc` records how many subjects such a kernel served at least once during the E-step (the remainder used MH fallback). The field is `None` for other runs. The fit YAML also emits `saem_n_subjects_hmc` and `saem_n_subjects_mh` when the field is `Some`.
 
 ### 5. Adaptive Step Sizes
 

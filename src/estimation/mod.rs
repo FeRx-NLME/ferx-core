@@ -60,6 +60,7 @@ pub(crate) mod saem_levels;
 pub(crate) mod saem_mixture;
 pub(crate) mod saem_moves;
 pub(crate) mod saem_newton;
+pub(crate) mod saem_nuts;
 pub(crate) mod saem_objective;
 mod saem_score_step;
 pub(crate) mod saem_shift;

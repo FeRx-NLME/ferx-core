@@ -1875,12 +1875,7 @@ pub fn fit_refusal(
         let curvature = options.method_chain().into_iter().find_map(|m| {
             let label = match m {
                 M::FoceI | M::Laplace | M::Vi if no_twin.is_none() => return None,
-                M::Saem
-                    if no_twin.is_none()
-                        && options.saem_kernel.has(crate::types::SaemMove::Hmc) =>
-                {
-                    return None
-                }
+                M::Saem if no_twin.is_none() && options.saem_kernel.at_mode() => return None,
                 // A pure adaptive-quadrature evaluation integrates the prior itself (its
                 // Hessian only places the nodes); Laplace at one node is the curvature.
                 M::Laplace if options.agq_eval_only && options.n_agq > 1 => return None,

@@ -3959,6 +3959,8 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
         ("nonmem", "population 2, past 2, random_walk 2, componentwise 2"),
         ("[hmc 1]", "hmc 1"),
         ("[jump 2, hmc]", "jump 2, hmc 1"),
+        ("[nuts, jump]", "nuts 1, jump 1"),
+        ("[imh 2, subset, mala 3]", "imh 2, subset 1, mala 3"),
         ("[ Componentwise, population 3 ,hmc]", "componentwise 1, population 3, hmc 1"),
     ] {
         assert_eq!(apply_fit_option(&mut opts, "saem_kernel", text), Ok(true));
@@ -3968,6 +3970,9 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     for (text, says) in [
         ("[gibbs 1]", "unknown kernel `gibbs`"),
         ("[population, jump]", "add `hmc`"),
+        ("nuts", "list it"),
+        ("mala", "list it"),
+        ("subset", "list it"),
         ("[]", "the set is empty"),
         ("[hmc 0]", "`hmc 0`"),
         ("[hmc 1.5]", "`hmc 1.5`"),
@@ -4673,6 +4678,18 @@ fn test_unsupported_saem_key_under_focei_warns() {
     assert!(w.contains("optimizer"), "got: {w}");
     // Does NOT suggest SAEM-specific keys as available.
     assert!(!w.contains("n_mh_steps"), "got: {w}");
+}
+
+/// The `saem_imh_*` options are the bare kernel's; a list's `imh` does not read them.
+#[test]
+fn saem_imh_options_warn_under_a_kernel_list() {
+    let warnings = |kernel: &str| {
+        let lines = ["method = saem", &format!("saem_kernel = {kernel}"), "saem_imh_proposals = 7"];
+        parse_fit_options(&lines.map(String::from)).unwrap().unsupported_keys_warnings()
+    };
+    let list = warnings("[imh 1]");
+    assert!(list.len() == 1 && list[0].contains("does not act on a list"), "{list:?}");
+    assert!(warnings("imh").is_empty());
 }
 
 #[test]

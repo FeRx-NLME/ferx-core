@@ -498,6 +498,12 @@ impl Trajectory {
         let steps = ((0.826 * (d as f64).sqrt().sqrt()).ceil() as usize).max(2);
         Self { step: 2.0 * (std::f64::consts::PI / (4 * steps) as f64).psin(), steps }
     }
+
+    /// `mala`'s: one step of `ℓ·d^(-1/6)`, at which the acceptance is 0.574 in many dimensions
+    /// (Roberts & Rosenthal 1998). On a unit normal the acceptance is there `2Φ(−ℓ³/8)`.
+    pub(crate) fn langevin(d: usize) -> Self {
+        Self { step: 1.65 * (d as f64).ppowf(-1.0 / 6.0), steps: 1 }
+    }
 }
 
 /// A chain's state: the point, its `−log p(y, z)`, and the gradient there with its solve; without
@@ -614,6 +620,14 @@ fn second_try(from: f64, to: f64, accept: f64, back: f64) -> f64 {
 pub(crate) fn transition(
     chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, rng: &mut impl Rng,
 ) -> Option<bool> {
+    let along = Trajectory::unit_normal(chain.z.len());
+    trajectory(chain, l, target, along, rng)
+}
+
+/// [`transition`] along a trajectory of one's own.
+pub(crate) fn trajectory(
+    chain: &mut Chain, l: &DMatrix<f64>, target: &Target<'_>, along: Trajectory, rng: &mut impl Rng,
+) -> Option<bool> {
     #[cfg(test)]
     if ["no move", "no transition"].iter().any(|what| withheld(what, &target.subject.id)) {
         return Some(false);
@@ -627,7 +641,7 @@ pub(crate) fn transition(
             at
         }
     };
-    let Trajectory { step, steps } = Trajectory::unit_normal(d);
+    let Trajectory { step, steps } = along;
     let step = step * rng.random_range(0.8..1.2);
     let start = Point {
         z: DVector::from_column_slice(&chain.z),
@@ -780,13 +794,22 @@ pub(crate) fn from_mode(
         let nll = target.nll(&z);
         return possible(nll).then_some(Chain { z, nll, at: None });
     }
+    let mut chain = Chain { nll: target.nll(&z), z, at: None };
+    independence(&mut chain, at, target, rng).then_some(chain)
+}
+
+/// One proposal of [`from_mode`]'s mixture, which is also the kernel `imh`; whether the chain
+/// moved. Only for a posterior with a mode ([`Posterior::laplace`]).
+pub(crate) fn independence(
+    chain: &mut Chain, at: &Posterior, target: &Target<'_>, rng: &mut impl Rng,
+) -> bool {
     // The prior's part, its mode at the origin.
     let h = at.prior.clone();
-    let l = h.clone().try_inverse()?.cholesky()?.l();
+    let Some(l) = h.clone().try_inverse().and_then(|v| v.cholesky()) else { return false };
+    let mode = DVector::from_column_slice(&at.mode);
     let mut mixed = at.clone();
-    mixed.others.push((-mode, Posterior { h, l, others: Vec::new(), ..at.clone() }));
-    let mut chain = Chain { nll: target.nll(&z), z, at: None };
-    jump(&mut chain, &mixed, target, rng).then_some(chain)
+    mixed.others.push((-mode, Posterior { h, l: l.l(), others: Vec::new(), ..at.clone() }));
+    jump(chain, &mixed, target, rng)
 }
 
 #[cfg(test)]
