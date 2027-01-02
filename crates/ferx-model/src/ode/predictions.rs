@@ -2015,11 +2015,13 @@ pub fn add_input_rate_forcing_core<T: crate::sens::num::PkNum, G: crate::sens::n
                 }
                 // The lag past a full interval clamps (the train sits on the record): the
                 // earlier pulses read `max(L − II, 0)` later. A selection, not a branch — a
-                // recording type evaluates this inside an ODE step.
+                // recording type evaluates this inside an ODE step. A lag of exactly `II` takes the
+                // clamped side, as `ss_seed_phase_g` does: the other side's jet here with that
+                // one's there was the derivative of neither.
                 let ii = T::from_f64(d.ii);
                 let total_lag = lag + dose_rate.route_lag;
                 let shift = T::select_if(
-                    crate::sens::num::BranchCmp::Gt,
+                    crate::sens::num::BranchCmp::Ge,
                     total_lag,
                     ii,
                     total_lag - ii,
