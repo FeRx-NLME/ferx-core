@@ -2977,7 +2977,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                    last_dose: T,
                                    r_floor: T,
                                    strict: bool,
-                                   since: T|
+                                   on: &[(usize, usize)]|
      -> Vec<T> {
         let eps = tf(crate::ode::predictions::INFUSION_EPS);
         let shifted = !s.is_constant();
@@ -3053,32 +3053,104 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
             } else {
                 &dose_lagtimes_dual
             };
-            crate::ode::predictions::add_prepared_input_rate_forcing::<T, _>(
-                ode,
-                &dose_forcings,
-                &subject.doses,
-                lags,
-                f_bio_at_dose,
-                &modeled_windows,
-                // The boundary's `gate` (above): no moving boundary lands on an `SS=1` record
-                // here, since `SS=1` + lag into a forcing is rejected, so both sides see the
-                // same set.
-                gate,
-                t_ev,
-                since,
-                &mut v,
-            );
+            // `on` lists the `(forcing, dose)` pairs this side has already crossed at this
+            // instant: each is read here or added below, never both. The field leaves out every
+            // listed dose but an `SS=1` one, whose sum also holds the earlier pulses, and reads
+            // the listed infusions from `t_ev`, every other kink at the instant from just before.
+            let add = |since: T, framed: &[(usize, usize)], v: &mut [T]| {
+                crate::ode::predictions::add_input_rate_forcing_core::<T, _>(
+                    ode,
+                    &dose_forcings,
+                    &subject.doses,
+                    lags,
+                    f_bio_at_dose,
+                    &modeled_windows,
+                    // The boundary's `gate` (above): no moving boundary lands on an `SS=1`
+                    // record here, since `SS=1` + lag into a forcing is rejected, so both sides
+                    // see the same set.
+                    gate,
+                    t_ev,
+                    since,
+                    framed,
+                    false,
+                    false,
+                    v,
+                );
+            };
+            let is_ss = |k: usize| subject.doses[k].ss && subject.doses[k].ii > 0.0;
+            let crossed: Vec<(usize, usize)> =
+                on.iter().copied().filter(|&(_, k)| !is_ss(k)).collect();
+            add(t_ev - tf(2.0 * crate::ode::predictions::INFUSION_EPS), &crossed, &mut v);
+            let infused: Vec<(usize, usize)> =
+                crossed.iter().copied().filter(|&(_, k)| is_inf(&subject.doses[k])).collect();
+            if !infused.is_empty() {
+                let rest: Vec<(usize, usize)> = (0..ode.input_rate.len())
+                    .flat_map(|fi| (0..subject.doses.len()).map(move |k| (fi, k)))
+                    .filter(|pair| !infused.contains(pair))
+                    .collect();
+                add(t_ev, &rest, &mut v);
+            }
+            // A listed bolus onset: its jump, continued through the onset. The field's own
+            // forcing reads zero at age zero, where a boundary stands.
+            for &(fi, k) in on {
+                let (f, d) = (&ode.input_rate[fi], &subject.doses[k]);
+                if is_inf(d) || f.cmt >= n_states || !gate.live(&subject.doses, k) {
+                    continue;
+                }
+                let dr = dose_forcings.get(fi, k);
+                // An `SS=1` pulse rounded past its onset is in the field's sum above.
+                if is_ss(k) && (t_ev - (tf(d.time) + lags[k] + dr.route_lag)).br_cmp_c(Gt, 0.0) {
+                    continue;
+                }
+                let mass = f_bio_at_dose[k] * T::from_f64(d.amt);
+                if dr.prep.rate_at_zero(mass).br_cmp_c(Gt, 0.0) {
+                    let lag = dose_lagtimes_dual.get(k).copied().unwrap_or(T::from_f64(0.0));
+                    let tau = s - jet_only(lag + dr.route_lag);
+                    v[f.cmt] = v[f.cmt] + dr.frac * dr.prep.rate_onset_continued(tau, mass);
+                }
+            }
         }
         for &c in off_states.borrow().iter() {
             v[c] = T::from_f64(0.0);
         }
         v
     };
-    // The segment start a boundary's field reads the absorption kernels' infusion windows from
-    // (`add_prepared_input_rate_forcing`'s `since`): just before the boundary, so an infusion
-    // that begins or ends exactly here has not yet — the crossing of its own boundary puts it
-    // on the post side, with `since = t_ev`.
-    let just_before = |t_ev: T| t_ev - tf(2.0 * crate::ode::predictions::INFUSION_EPS);
+    // The forcings of dose `k` without a route lag of their own: what its arrival, and the end
+    // of its infusion window, switch.
+    let pairs_of = |k: usize| -> Vec<(usize, usize)> {
+        let cmt = subject.doses[k].cmt_idx();
+        ode.input_rate
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.cmt == cmt && f.lag_slot.is_none())
+            .map(|(fi, _)| (fi, k))
+            .collect()
+    };
+    // The pairs whose onset or infusion-window end is at `t_ev`, without `own`. A segment that
+    // is anchored after `own` starts at the last event of its instant, so all of these have been
+    // crossed, and the flow over `own`'s jet runs with them.
+    let also_at = |t_ev: T, own: &[(usize, usize)]| -> Vec<(usize, usize)> {
+        let eps = tf(crate::ode::predictions::INFUSION_EPS);
+        let mut on = Vec::new();
+        for (fi, f) in ode.input_rate.iter().enumerate() {
+            for (k, d) in subject.doses.iter().enumerate() {
+                if d.cmt_idx() != f.cmt || own.contains(&(fi, k)) {
+                    continue;
+                }
+                let route = dose_forcings.get(fi, k).route_lag;
+                let lag = dose_lagtimes_dual.get(k).copied().unwrap_or(T::from_f64(0.0));
+                let onset = tf(d.time) + lag + route - t_ev;
+                if onset.br_abs_lt(crate::ode::predictions::INFUSION_EPS)
+                    || (is_inf(d)
+                        && (onset + inf_window_len(k)).br_cmp(Le, eps)
+                        && (onset + inf_window_len(k)).br_cmp(Ge, -eps))
+                {
+                    on.push((fi, k));
+                }
+            }
+        }
+        on
+    };
     let boundary_velocity = |state: &[T],
                              side_params: &[T],
                              t_ev: T,
@@ -3087,22 +3159,19 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                              r_floor: T,
                              strict: bool|
      -> Vec<T> {
-        boundary_velocity_since(
-            state,
-            side_params,
-            t_ev,
-            s,
-            last_dose,
-            r_floor,
-            strict,
-            just_before(t_ev),
-        )
+        boundary_velocity_since(state, side_params, t_ev, s, last_dose, r_floor, strict, &[])
     };
     // The crossing of an infusion window's end into an absorption kernel (the kink of
-    // `R_in_inf`, `delta` the jet of the end): the field with the infusion still running just
-    // before it, and with it ended — which the forcing reads off `since` — at it.
+    // `R_in_inf`, `delta` the jet of the end): the field with the windows `ending` still running,
+    // and with them ended. Another window's kink at the same instant is its own crossing.
     let cross_kernel_infusion_end =
-        |u: &mut [T], delta: T, t_ev: T, params: &[T], last_dose: T, r_floor: T| {
+        |u: &mut [T],
+         delta: T,
+         t_ev: T,
+         params: &[T],
+         last_dose: T,
+         r_floor: T,
+         ending: &[(usize, usize)]| {
             let mut pre = |x: &[T], s: T, out: &mut [T]| {
                 out.copy_from_slice(&boundary_velocity_since(
                     x,
@@ -3112,37 +3181,37 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     last_dose,
                     r_floor,
                     false,
-                    just_before(t_ev),
+                    &[],
                 ));
             };
             let mut post = |x: &[T], s: T, out: &mut [T]| {
                 out.copy_from_slice(&boundary_velocity_since(
-                    x, params, t_ev, s, last_dose, r_floor, false, t_ev,
+                    x, params, t_ev, s, last_dose, r_floor, false, ending,
                 ));
             };
             cross_moving_boundary(u, delta, &mut pre, &mut post, &|_| {});
         };
 
     // The state at the true window end `t_ev + delta`, from the one at the nominal `t_ev`: the
-    // flow of the field with the infusion still running, over the jet-only interval. The
+    // flow of the field with the infusion `ending` still running, over the jet-only interval. The
     // segment after it is anchored there (`onset_shift`), so the kernel's CDF, singular where
     // the tail starts, is read at an age with no jet.
-    let flow_to_kernel_end =
-        |u: &[T], delta: T, t_ev: T, params: &[T], last_dose: T, r_floor: T| -> Vec<T> {
-            let mut pre = |x: &[T], s: T, out: &mut [T]| {
-                out.copy_from_slice(&boundary_velocity_since(
-                    x,
-                    params,
-                    t_ev,
-                    s,
-                    last_dose,
-                    r_floor,
-                    false,
-                    just_before(t_ev),
-                ));
-            };
-            rk4_dual(u, T::from_f64(0.0), delta, &mut pre)
+    let flow_to_kernel_end = |u: &[T],
+                              delta: T,
+                              t_ev: T,
+                              params: &[T],
+                              last_dose: T,
+                              r_floor: T,
+                              ending: &[(usize, usize)]|
+     -> Vec<T> {
+        let on = also_at(t_ev, ending);
+        let mut pre = |x: &[T], s: T, out: &mut [T]| {
+            out.copy_from_slice(&boundary_velocity_since(
+                x, params, t_ev, s, last_dose, r_floor, false, &on,
+            ));
         };
+        rk4_dual(u, T::from_f64(0.0), delta, &mut pre)
+    };
 
     // Every moving boundary reads ONE PK snapshot on both sides: the enclosing segment's
     // `params` below — the record terminating the interval the boundary lies in (#1073) —
@@ -3945,7 +4014,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                         post_anchor,
                                         reset_floor,
                                         true,
-                                        t_event,
+                                        &pairs_of(idx),
                                     ));
                                 } else {
                                     out.copy_from_slice(&boundary_velocity(
@@ -3976,7 +4045,23 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                                 && !zero_windows.iter().any(|w| w.5 == idx && w.0 == cmt_idx);
                             let next_later = next_event_is_later(&tl, p, t_event);
                             if cumulative_only && next_later && !dlag.is_constant() {
-                                u = rk4_dual(&u, T::from_f64(0.0), dlag, &mut pre);
+                                let on = also_at(t_event, &pairs_of(idx));
+                                let mut flow = |x: &[T], s: T, out: &mut [T]| {
+                                    out.copy_from_slice(&boundary_velocity_since(
+                                        x,
+                                        params,
+                                        t_event,
+                                        s,
+                                        pre_anchor,
+                                        reset_floor,
+                                        true,
+                                        &on,
+                                    ));
+                                    if was_off {
+                                        out[cmt_idx] = T::from_f64(0.0);
+                                    }
+                                };
+                                u = rk4_dual(&u, T::from_f64(0.0), dlag, &mut flow);
                                 onset_shift = Some(dlag);
                             } else {
                                 cross_moving_boundary(&mut u, dlag, &mut pre, &mut post, &|_| {});
@@ -4427,7 +4512,20 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     // A Weibull / transit bolus: the segment that follows starts at the true onset
                     // (`onset_shift`), the kernel read there at an age with no jet and its input
                     // inside the segment from `τ = 0⁺`, so there is no rate-on to cross.
-                    u = rk4_dual(&u, T::from_f64(0.0), dlag, &mut base);
+                    let on = also_at(t_event, &[(fi, dose_idx)]);
+                    let mut flow = |x: &[T], s: T, out: &mut [T]| {
+                        out.copy_from_slice(&boundary_velocity_since(
+                            x,
+                            params,
+                            t_event,
+                            s,
+                            anchor,
+                            reset_floor,
+                            true,
+                            &on,
+                        ));
+                    };
+                    u = rk4_dual(&u, T::from_f64(0.0), dlag, &mut flow);
                     onset_shift = Some(dlag);
                 } else if crate::ode::predictions::cumulative_dose(f.kind, d)
                     && lagged
@@ -4447,7 +4545,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                             anchor,
                             reset_floor,
                             true,
-                            t_event,
+                            &[(fi, dose_idx)],
                         ));
                     };
                     cross_moving_boundary(&mut u, dlag, &mut base, &mut post, &|_| {});
@@ -4651,7 +4749,15 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 {
                     // The kernel's CDF is singular at the window end (`G(τ − T)` starts there):
                     // the segment after it starts at the true end (`onset_shift`).
-                    u = flow_to_kernel_end(&u, delta, t_event, params, last_dose_eff, reset_floor);
+                    u = flow_to_kernel_end(
+                        &u,
+                        delta,
+                        t_event,
+                        params,
+                        last_dose_eff,
+                        reset_floor,
+                        &pairs_of(idx),
+                    );
                     onset_shift = Some(delta);
                 } else {
                     cross_kernel_infusion_end(
@@ -4661,6 +4767,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         params,
                         last_dose_eff,
                         reset_floor,
+                        &pairs_of(idx),
                     );
                 }
             }
@@ -4680,7 +4787,15 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     && !delta.is_constant()
                     && next_event_is_later(&tl, p, t_event)
                 {
-                    u = flow_to_kernel_end(&u, delta, t_event, params, last_dose_eff, reset_floor);
+                    u = flow_to_kernel_end(
+                        &u,
+                        delta,
+                        t_event,
+                        params,
+                        last_dose_eff,
+                        reset_floor,
+                        &[(fi, dose_idx)],
+                    );
                     onset_shift = Some(delta);
                 } else {
                     cross_kernel_infusion_end(
@@ -4690,6 +4805,7 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                         params,
                         last_dose_eff,
                         reset_floor,
+                        &[(fi, dose_idx)],
                     );
                 }
             }
