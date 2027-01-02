@@ -239,18 +239,20 @@ pub(crate) fn possible(nll: f64) -> bool {
     nll < SUBJECT_SENTINEL_NLL
 }
 
-/// Where a chain starts again that parameters have moved out of its support, with its value: the
-/// mode, sought anew where they have moved past that too.
+/// Where a chain starts again that parameters have moved out of its support, with its value: a
+/// draw about the mode as at first ([`from_mode`]), the mode sought anew where they have moved past
+/// that too. Only a draw with no density either leaves the chain on the mode itself.
 pub(crate) fn restart(
     model: &CompiledModel, subject: &Subject, params: &ModelParameters, at: &mut Option<Posterior>,
-    schedule: Option<&EventSchedule>, options: &FitOptions,
+    schedule: Option<&EventSchedule>, options: &FitOptions, rng: &mut impl Rng,
 ) -> Option<(Vec<f64>, f64)> {
-    let nll = |p: &Posterior| Target::at(model, subject, params, schedule, false).nll(&p.mode);
-    if !possible(nll(at.as_ref()?)) {
+    let target = Target::at(model, subject, params, schedule, false);
+    if !possible(target.nll(&at.as_ref()?.mode)) {
         *at = Posterior::at(model, subject, params, None, schedule, options);
     }
     let p = at.as_ref()?;
-    Some((p.mode.clone(), nll(p))).filter(|v| possible(v.1))
+    let drawn = from_mode(p, Vec::new(), true, &target, rng).map(|c| (c.z, c.nll));
+    drawn.or_else(|| Some((p.mode.clone(), target.nll(&p.mode))).filter(|v| possible(v.1)))
 }
 
 /// The precision of the prior of the chain's `z`, `n` long.
@@ -760,8 +762,8 @@ pub(crate) fn jump(
 ///
 /// The `first` is a draw from `N(mode, H⁻¹)`: a Markov chain may start anywhere, and the mode itself
 /// is no draw of the posterior. Later ones are Metropolis steps that keep the posterior: f-SAEM's
-/// independence proposal, [`jump`]'s t at the mode, mixed with equal share with one of the prior's
-/// scale at its centre. That part makes the mixture defensive (Hesterberg 1995): it reaches a chain
+/// independence proposal, [`jump`]'s t at the mode, mixed with one of the prior's scale at its
+/// centre, each part as likely as each of the subject's modes. That part makes the mixture defensive (Hesterberg 1995): it reaches a chain
 /// wherever it is, in another hill say, where the mode's own t would refuse every proposal
 /// (Mengersen & Tweedie 1996).
 pub(crate) fn from_mode(

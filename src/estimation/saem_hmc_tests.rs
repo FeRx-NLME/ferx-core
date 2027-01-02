@@ -239,34 +239,68 @@ fn the_renewals_of_a_default_run() {
 
 /// A chain starts at a draw about its mode and no renewal puts it on the mode, which is no draw
 /// of the posterior. With every parameter fixed, a chain no kernel moves keeps its first value in
-/// every iteration, those of the renewals included. Where only the transitions are refused, the
+/// every iteration, those of the renewals included: with one effect per subject, with occasions,
+/// with a second mode to jump to and in a mixture. Where only the transitions are refused, the
 /// burn-in's proposal from the mode still moves it.
 #[test]
 fn a_chain_is_never_put_on_its_mode() {
-    let text = MODEL
-        .replace("30.0)", "30.0, FIX)")
-        .replace("200.0)", "200.0, FIX)")
-        .replace("0.09", "0.09 FIX")
-        .replace("0.05", "0.05 FIX")
-        .replace("PROP ~ 0.04", "PROP ~ 0.04 FIX");
-    let model = parse_model_string(&text).expect("parses");
-    let options = FitOptions {
-        method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::HMC,
-        saem_n_exploration: 12,
-        saem_n_convergence: 2,
-        optimizer_trace: true,
-        run_covariance_step: false,
-        verbose: false,
-        ..FitOptions::default()
+    let fixed = |t: &str| {
+        let all = [("30.0)", "30.0, FIX)"), ("200.0)", "200.0, FIX)"), ("0.04\n", "0.04 FIX\n")];
+        let t = all.iter().fold(t.to_string(), |t, (a, b)| t.replace(a, b));
+        t.replace("0.09", "0.09 FIX").replace("0.05", "0.05 FIX")
     };
+    // Two classes alike, so that a subject's draw of its class changes no value.
+    let mixture = MODEL
+        .replace(
+            "  theta TVV(",
+            "  theta TVCL2(3.0, 0.5, 30.0)\n  theta MIXL(0.0, FIX)\n  theta TVV(",
+        )
+        .replace("CL = TVCL *", "CL = if (MIXNUM == 1) TVCL * exp(ETA_CL) else TVCL2 *")
+        .replace(
+            "[structural_model]",
+            "[mixture]\n  nsub = 2\n  logit(1) = MIXL\n\n[structural_model]",
+        );
+    // One late sample, above or below the predictions' peak: two modes.
+    let modes = MODEL
+        .replace("  omega ETA_CL ~ 0.09\n", "")
+        .replace("TVCL * exp(ETA_CL)", "TVCL")
+        .replace("ETA_V ~ 0.05", "ETA_V ~ 1.0")
+        .replace("TVV(20.0", "TVV(26.0")
+        .replace("PROP ~ 0.04", "ADD ~ 0.1 (sd) FIX")
+        .replace("proportional(PROP)", "additive(ADD)")
+        .replace("1.0\n", "1.0 FIX\n");
+    let late = Subject {
+        obs_times: vec![8.0],
+        observations: vec![0.8],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let jumps = SaemKernel::Moves(
+        SaemMoves::new(&[(SaemMove::Hmc, 1), (SaemMove::Jump, 1)]).expect("a set"),
+    );
     // The chain's NLL in every iteration, and that at its mode.
-    let path = |id: &str| {
-        let mut s = subject();
+    let path = |text: &str, s: &Subject, kernel: &SaemKernel, id: &str| {
+        let model = parse_model_string(&fixed(text)).expect("parses");
+        let options = FitOptions {
+            method: EstimationMethod::Saem,
+            saem_kernel: kernel.clone(),
+            saem_n_exploration: 12,
+            saem_n_convergence: 2,
+            optimizer_trace: true,
+            run_covariance_step: false,
+            verbose: false,
+            ..FitOptions::default()
+        };
+        let mut s = s.clone();
         s.id = id.into();
         let p = &model.default_params;
-        let mode = Posterior::at(&model, &s, p, None, None, &options).expect("served").mode;
-        let at_mode = target(&model, &s, p).nll(&mode);
+        let mode = Posterior::at(&model, &s, p, None, None, &options).expect("served");
+        let at_mode = target(&model, &s, p).nll(&mode.mode);
+        if *kernel == jumps {
+            let two = mode.modes(Some(vec![0.0]), &model, &s, p, None, &options);
+            assert_eq!(two.others.len(), 1, "premise: a second mode");
+        }
         let population = Population {
             subjects: vec![s],
             covariate_names: vec![],
@@ -283,12 +317,65 @@ fn a_chain_is_never_put_on_its_mode() {
         let of = |l: &str| l.split(',').nth(column).unwrap().parse::<f64>().expect("a number");
         (lines.map(of).collect::<Vec<_>>(), at_mode)
     };
-    let (still, at_mode) = path("no move after 0 at a renewal");
-    assert_eq!(still.len(), 14);
-    assert!(still[0] > at_mode + 0.01, "the start {} is the mode's {at_mode}", still[0]);
-    assert!(still.iter().all(|v| (v - still[0]).abs() < 1e-9), "moved: {still:?}");
-    let (proposed, _) = path("no transition after 0 at a renewal");
+    for (what, text, s, kernel) in [
+        ("plain", MODEL, subject(), SaemKernel::HMC),
+        ("occasions", IOV_MODEL, iov_subject(), SaemKernel::HMC),
+        ("modes", &modes, late, jumps.clone()),
+        ("mixture", &mixture, subject(), SaemKernel::HMC),
+    ] {
+        let (still, at_mode) = path(text, &s, &kernel, &format!("no move after 0 {what}"));
+        assert_eq!(still.len(), 14, "{what}");
+        assert!((still[0] - at_mode).abs() > 0.01, "{what}: starts at the mode's {at_mode}");
+        assert!(still.iter().all(|v| (v - still[0]).abs() < 1e-9), "{what} moved: {still:?}");
+    }
+    let id = "no transition after 0 at a renewal";
+    let (proposed, _) = path(MODEL, &subject(), &SaemKernel::HMC, id);
     assert!(proposed.iter().any(|v| (v - proposed[0]).abs() > 1e-6), "not moved: {proposed:?}");
+}
+
+/// A chain's first place, and its place after parameters left it without a density, is a draw from
+/// `N(mode, H⁻¹)`: as wide as that, not merely off the mode. Where the draw has no density the
+/// mode serves.
+#[test]
+fn a_chain_starts_as_wide_as_its_curvature() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let (s, p) = (subject(), &model.default_params);
+    let (target, options) = (target(&model, &s, p), FitOptions::default());
+    let at = Posterior::at(&model, &s, p, None, None, &options).expect("served");
+    let mut rng = StdRng::seed_from_u64(3860);
+    let n = 4000;
+    for start_again in [false, true] {
+        let mut kept = Some(at.clone());
+        let mut draw = || match start_again {
+            true => restart(&model, &s, p, &mut kept, None, &options, &mut rng).expect("a place"),
+            false => {
+                let c = from_mode(&at, Vec::new(), true, &target, &mut rng).expect("a place");
+                (c.z, c.nll)
+            }
+        };
+        // Whitened by `L`, the draws are unit normal.
+        let x: Vec<DVector<f64>> = (0..n)
+            .map(|_| {
+                let (z, nll) = draw();
+                assert_eq!(nll, target.nll(&z));
+                let d = DVector::from_vec(z) - DVector::from_column_slice(&at.mode);
+                at.l.solve_lower_triangular(&d).expect("regular")
+            })
+            .collect();
+        let mean = x.iter().fold(DVector::zeros(2), |a, v| a + v) / f64::from(n);
+        let cov = x.iter().fold(DMatrix::zeros(2, 2), |a, v| a + v * v.transpose()) / f64::from(n);
+        assert!(mean.norm() < 0.07, "{start_again}: mean {mean}");
+        assert!((cov - DMatrix::identity(2, 2)).amax() < 0.1, "{start_again}");
+    }
+    let bounded = MODEL.replace("ETA_CL ~ 0.09", "ETA_CL ~ 0.09 density semicircle");
+    let model = parse_model_string(&bounded).expect("parses");
+    let p = &model.default_params;
+    let mut kept = Posterior::at(&model, &s, p, None, None, &options);
+    let wide = kept.as_mut().expect("served");
+    wide.l = DMatrix::identity(2, 2) * 1e3;
+    let mode = wide.mode.clone();
+    let (z, _) = restart(&model, &s, p, &mut kept, None, &options, &mut rng).expect("a place");
+    assert_eq!(z, mode);
 }
 
 /// With equal densities at the modes and equal shares the wider posterior has the larger marginal.
@@ -507,7 +594,8 @@ fn a_chain_outside_the_support_comes_back() {
             others: Vec::new(),
         });
         let options = FitOptions::default();
-        let (mut z, mut nll) = restart(&model, &s, p, &mut at, None, &options).expect("a mode");
+        let (mut z, mut nll) =
+            restart(&model, &s, p, &mut at, None, &options, &mut rng).expect("a mode");
         assert!(possible(nll) && z[0].abs() <= edge, "{kind}: put at {z:?}");
         let draws: Vec<Vec<f64>> = if kind == "semicircle" {
             let l = at.expect("a posterior").l;

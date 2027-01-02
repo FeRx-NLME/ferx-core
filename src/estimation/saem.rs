@@ -4795,6 +4795,7 @@ const ORBIT_STREAM: u64 = 0x0b17;
 /// The stream of the starts of the searches for a subject's modes.
 const JUMP_STREAM: u64 = 0x6a75_6d70;
 const INDEPENDENCE_STREAM: u64 = 0x696e_6470;
+const RESTART_STREAM: u64 = 0x7273_7472;
 
 /// `saem_kernel = hmc` over a run: each subject's posterior by class (`class·n + i`), `None` where
 /// the engine has none, and what the next transitions and M-steps start from.
@@ -6595,9 +6596,10 @@ pub fn run_saem(
             let params = class.map_or_else(|| base.clone(), |c| by_class(&base)[c].clone());
             let at = &mut hmc.at[class.unwrap_or(0) * n_subjects + i];
             let (subject, schedule) = (&population.subjects[i], schedules[i].as_ref());
-            let Some((z, nll)) = restart(model, subject, &params, at, schedule, options) else {
-                continue;
-            };
+            let stream = [k as u64, i as u64, RESTART_STREAM];
+            let mut rng = StdRng::seed_from_u64(crate::rng::stream_seed(master_seed, &stream));
+            let again = restart(model, subject, &params, at, schedule, options, &mut rng);
+            let Some((z, nll)) = again else { continue };
             levels::set_state(model, subject, &z, &mut state.etas[i], &mut state.kappas[i]);
             state.nll_cache[i] = nll;
             hmc.kept[i] = Default::default();
