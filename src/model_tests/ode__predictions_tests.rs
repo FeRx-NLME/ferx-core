@@ -17159,7 +17159,7 @@ fn an_input_rate_starts_at_its_dose_not_after_it() {
 
 /// Several events at one instant, all moving with one lag: an infusion ending, or starting, as a
 /// lagged bolus or another infusion arrives, two boluses together, and two inputs with one route
-/// lag. Each kink and jump is crossed once and is on the field for the rest of its instant:
+/// lag. The last dose set puts a bolus's onset `4e-15` before the end of an infusion. Each kink and jump is crossed once and is on the field for the rest of its instant:
 /// η-gradient against differences of the predictions, inner Hessian against differences of the
 /// gradient, both at tight tolerances.
 #[test]
@@ -17171,15 +17171,22 @@ fn lagged_input_events_at_one_instant_are_each_counted_once() {
         "FR1*first_order(ka=KA, lag=LG) + FR2*first_order(ka=KB, lag=LG)".to_string(),
         "  FR1 = 0.6\n  FR2 = 0.4\n  KB = 0.4\n  LG = 0.7 * exp(ETA_LAG)\n".to_string(),
     );
+    // Anchored route onsets (`onset_shift`): the flow over one carries the other's input.
+    let anchored_route = (
+        "FR1*transit(n=NN, mtt=MT, lag=LG) + FR2*weibull(td=MT, beta=BE, lag=LG)".to_string(),
+        route.1.clone(),
+    );
     let transit = one("transit(n=NN, mtt=MT)");
     let weibull = one("weibull(td=MT, beta=BE)");
     let first = one("first_order(ka=KA)");
     let (mut worst_g, mut worst_h) = (0.0f64, 0.0f64);
-    for (call, extra) in [&first, &transit, &weibull, &route] {
+    for (call, extra) in [&first, &transit, &weibull, &route, &anchored_route] {
         for doses in [
             vec![infusion(0.0), bolus(12.0), infusion(24.0), bolus(24.0)],
             vec![infusion(0.0), infusion(12.0), infusion(12.0)],
             vec![bolus(0.0), bolus(12.0), bolus(12.0)],
+            // `24.1 + lag + 1.3` rounds to above `25.4 + lag`.
+            vec![bolus(0.0), DoseEvent::new(24.1, 100.0, 1, 100.0 / 1.3, false, 0.0), bolus(25.4)],
         ] {
             let src = format!(
                 "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
@@ -17258,6 +17265,110 @@ fn lagged_input_events_at_one_instant_are_each_counted_once() {
             eprintln!("{call} {times:?}: g {case_g:.1e} h {case_h:.1e}");
             (worst_g, worst_h) = (worst_g.max(case_g), worst_h.max(case_h));
         }
+    }
+    assert!(worst_g < 1e-5 && worst_h < 1e-4, "gradient {worst_g:.1e}, Hessian {worst_h:.1e}");
+}
+
+/// Steady-state doses into a built-in absorption input. A lag of exactly `II` is a kink of the
+/// prediction, where the gradient and Hessian are the right-hand ones, as for a longer lag. And
+/// an `SS=1` pulse whose onset rounds to just before another route's onset is counted once
+/// (`0.1 + 0.2 > 0.3`), as is an `SS=1` infusion ending its lag at a later record.
+#[test]
+fn a_steady_state_input_rate_lag_on_a_tie() {
+    let (mut worst_g, mut worst_h) = (0.0f64, 0.0f64);
+    for (call, lags, rate, second) in [
+        ("first_order(ka=KA)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
+        ("transit(n=NN, mtt=MT)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
+        ("igd(mat=MT, cv2=CV)", "  ALAG1 = 15.0 * exp(ETA_LAG)\n", 100.0 / 6.0, 12.0),
+        (
+            "FR1*transit(n=NN, mtt=MT, lag=LA) + FR2*first_order(ka=KA, lag=LB)",
+            "  FR1 = 0.6\n  FR2 = 0.4\n  LA = 0.2 * exp(ETA_LAG)\n  LB = 0.3 * exp(ETA_LAG)\n",
+            0.0,
+            0.1,
+        ),
+    ] {
+        let src = format!(
+            "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.09\n  omega ETA_LAG ~ 0.09\n  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  KA = 1.2\n  \
+             NN = 0.0\n  CV = 0.5\n  MT = 1.0 / KA\n{lags}[structural_model]\n  ode(states=[central])\n\
+             [odes]\n  d/dt(central) = {call} - CL/V*central\n[scaling]\n  y = central / V\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        );
+        let mut model = crate::parser::model_parser::parse_model_string(&src).expect("parses");
+        let opts = &mut model.ode_spec.as_mut().unwrap().solver_opts;
+        (opts.reltol, opts.abstol) = (1e-11, 1e-12);
+        let mut subject = make_subject(
+            vec![
+                DoseEvent::new(0.0, 100.0, 1, rate, true, 12.0),
+                DoseEvent::new(second, 100.0, 1, 0.0, false, 0.0),
+            ],
+            vec![1.0, 5.0, 13.0, 20.0, 26.0],
+        );
+        let eta = [0.1, 0.0];
+        let at = |subject: &Subject, eta: &[f64]| {
+            crate::sens::provider::subject_eta_grad(
+                &model,
+                subject,
+                &model.default_params.theta,
+                eta,
+            )
+            .expect("served exactly")
+        };
+        let got = at(&subject, &eta);
+        let y: Vec<f64> = got
+            .iter()
+            .enumerate()
+            .map(|(j, o)| o.f * (1.0 + 0.15 * (1.3 * j as f64).sin()))
+            .collect();
+        subject.observations = y.clone();
+        let grad = |eta: &[f64]| -> Vec<f64> {
+            let o = at(&subject, eta);
+            (0..2)
+                .map(|k| {
+                    let data: f64 = o
+                        .iter()
+                        .zip(&y)
+                        .map(|(o, &y)| {
+                            let (r, var) = (y - o.f, (0.1 * o.f).powi(2));
+                            (-r / var + (1.0 - r * r / var) / o.f) * o.df_deta[k]
+                        })
+                        .sum();
+                    data + eta[k] / 0.09
+                })
+                .collect()
+        };
+        let h = crate::sens::ode_provider::adjoint::exact_inner_hessian(
+            &model,
+            &subject,
+            &model.default_params,
+            &eta,
+        )
+        .expect("exact Hessian");
+        let (mut case_g, mut case_h) = (0.0f64, 0.0f64);
+        let g0 = grad(&eta);
+        for k in 0..2 {
+            // Right-hand differences.
+            let (mut one, mut two) = (eta, eta);
+            one[k] += 1e-5;
+            two[k] += 2e-5;
+            let right = |a: f64, b: f64, c: f64| (-3.0 * a + 4.0 * b - c) / 2e-5;
+            let (f1, f2) = (at(&subject, &one), at(&subject, &two));
+            for ((o, u), v) in got.iter().zip(&f1).zip(&f2) {
+                let gap = (o.df_deta[k] - right(o.f, u.f, v.f)).abs() / o.f;
+                assert!(gap.is_finite());
+                case_g = case_g.max(gap);
+            }
+            let (g1, g2) = (grad(&one), grad(&two));
+            for i in 0..2 {
+                let slope = right(g0[i], g1[i], g2[i]);
+                let gap = (h[(i, k)] - slope).abs() / (1.0 + slope.abs());
+                assert!(gap.is_finite());
+                case_h = case_h.max(gap);
+            }
+        }
+        eprintln!("SSTIE {call}: g {case_g:.1e} h {case_h:.1e}");
+        (worst_g, worst_h) = (worst_g.max(case_g), worst_h.max(case_h));
     }
     assert!(worst_g < 1e-5 && worst_h < 1e-4, "gradient {worst_g:.1e}, Hessian {worst_h:.1e}");
 }

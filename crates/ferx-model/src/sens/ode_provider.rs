@@ -3054,8 +3054,9 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                 &dose_lagtimes_dual
             };
             // `on` lists the `(forcing, dose)` pairs this side has already crossed at this
-            // instant. Every other infusion kink at it is still ahead: the field reads those
-            // from just before `t_ev`, and the listed infusions from `t_ev`.
+            // instant: each is read here or added below, never both. The field leaves out every
+            // listed dose but an `SS=1` one, whose sum also holds the earlier pulses, and reads
+            // the listed infusions from `t_ev`, every other kink at the instant from just before.
             let add = |since: T, framed: &[(usize, usize)], v: &mut [T]| {
                 crate::ode::predictions::add_input_rate_forcing_core::<T, _>(
                     ode,
@@ -3076,9 +3077,12 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     v,
                 );
             };
+            let is_ss = |k: usize| subject.doses[k].ss && subject.doses[k].ii > 0.0;
+            let crossed: Vec<(usize, usize)> =
+                on.iter().copied().filter(|&(_, k)| !is_ss(k)).collect();
+            add(t_ev - tf(2.0 * crate::ode::predictions::INFUSION_EPS), &crossed, &mut v);
             let infused: Vec<(usize, usize)> =
-                on.iter().copied().filter(|&(_, k)| is_inf(&subject.doses[k])).collect();
-            add(t_ev - tf(2.0 * crate::ode::predictions::INFUSION_EPS), &infused, &mut v);
+                crossed.iter().copied().filter(|&(_, k)| is_inf(&subject.doses[k])).collect();
             if !infused.is_empty() {
                 let rest: Vec<(usize, usize)> = (0..ode.input_rate.len())
                     .flat_map(|fi| (0..subject.doses.len()).map(move |k| (fi, k)))
@@ -3094,6 +3098,10 @@ fn integrate_tvcov_g<T: crate::sens::num::vm::VmNum>(
                     continue;
                 }
                 let dr = dose_forcings.get(fi, k);
+                // An `SS=1` pulse rounded past its onset is in the field's sum above.
+                if is_ss(k) && (t_ev - (tf(d.time) + lags[k] + dr.route_lag)).br_cmp_c(Gt, 0.0) {
+                    continue;
+                }
                 let mass = f_bio_at_dose[k] * T::from_f64(d.amt);
                 if dr.prep.rate_at_zero(mass).br_cmp_c(Gt, 0.0) {
                     let lag = dose_lagtimes_dual.get(k).copied().unwrap_or(T::from_f64(0.0));
