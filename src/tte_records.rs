@@ -8,6 +8,9 @@
 //! `api` for them.
 
 use crate::diagnostics::EngineError;
+#[allow(unused_imports)]
+use ferx_model::internal::*;
+
 use crate::types::{EventType, ObsRecord, Population};
 use std::collections::HashSet;
 
@@ -104,9 +107,10 @@ pub(crate) fn checked_record(
 }
 
 /// Each subject's one record on the single-event endpoint `cmt` as `(time, is an
-/// event)`, in population order; `None` for a subject with none. Refuses a duplicated
-/// subject id, a record [`checked_record`] refuses, more than one record on `cmt` for a
-/// subject, and a population with no record on `cmt` at all.
+/// event)`, on the `TIME` of the data as `simulate()` returns it (#3803), in population order;
+/// `None` for a subject with none. Refuses a duplicated subject id, a record
+/// [`checked_record`] refuses, more than one record on `cmt` for a subject, and a population
+/// with no record on `cmt` at all.
 pub(crate) fn single_event_records(
     who: Entry, population: &Population, cmt: usize,
 ) -> Result<Vec<Option<(f64, bool)>>, EngineError> {
@@ -118,11 +122,12 @@ pub(crate) fn single_event_records(
         }
         let mut on_cmt = Vec::new();
         for r in &s.obs_records {
-            let ObsRecord::Event { time, event_type, entry_time, cmt: rc } = r else {
+            let ObsRecord::Event { time, event_type, entry_time, cmt: rc } = s.written_event(r)
+            else {
                 continue;
             };
-            if *rc == cmt {
-                on_cmt.push(checked_record(who, &s.id, cmt, *time, *entry_time, event_type)?);
+            if rc == cmt {
+                on_cmt.push(checked_record(who, &s.id, cmt, time, entry_time, &event_type)?);
             }
         }
         match on_cmt.as_slice() {

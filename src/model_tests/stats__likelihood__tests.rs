@@ -3718,7 +3718,7 @@ fn tte_diagnostics_give_one_cause_specific_row_per_cause_record() {
 }
 
 /// #901: a TTE row's `TIME` is the time **as written** (`Subject::param_time_at`) in a
-/// reset period: written 4 at engine 104 must report 4, not 104.
+/// reset period: written 4 at engine 104 must report 4, not 104, and score `H(4)` (#3803).
 #[cfg(feature = "survival")]
 #[test]
 fn tte_diagnostics_report_the_written_time_in_a_restarted_period() {
@@ -3736,6 +3736,8 @@ fn tte_diagnostics_report_the_written_time_in_a_restarted_period() {
     )
     .expect("TTE model must parse");
     let mut subject = make_simple_subject();
+    subject.reset_times = vec![100.0];
+    subject.restart_times = vec![100.0];
     subject.reset_period_times = vec![(100.0, 0.0)];
     subject.obs_records = vec![ObsRecord::Event {
         time: 104.0,
@@ -3748,8 +3750,7 @@ fn tte_diagnostics_report_the_written_time_in_a_restarted_period() {
     let rows = tte_diagnostics(&model, &subject, &model.default_params.theta, &eta);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].time, 4.0, "TIME must be as written, not the engine 104");
-    // …while ΔH stays on the engine clock the likelihood scored.
-    assert!((rows[0].coxsnell - 0.10 * 104.0).abs() < 1e-12);
+    assert!((rows[0].coxsnell - 0.10 * 4.0).abs() < 1e-12, "{}", rows[0].coxsnell);
 }
 
 /// T7 (#901), dedicated arm: no `[odes]` program and an EVID-3 reset (both declines

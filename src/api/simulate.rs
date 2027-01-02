@@ -173,22 +173,12 @@ fn check_horizon_value(population: &Population, horizon: TteHorizon) -> Result<(
             let crate::types::ObsRecord::Event { entry_time, time, .. } = record else {
                 continue;
             };
-            if *entry_time > h {
-                // After a reset that restarts `TIME` the entry is not the number in the file.
-                let written = crate::model_checks::written_entry(subject, *entry_time, *time);
-                let moved = (written - entry_time).abs() > 1e-6;
-                let entry_time = if moved { *entry_time } else { written };
-                let clock = if moved {
-                    format!(
-                        ", which is TENTRY={written} after a reset that restarts TIME: the \
-                         horizon counts from the subject's first period"
-                    )
-                } else {
-                    String::new()
-                };
+            // The horizon is on the clock of the data's `TIME`, as the draws are (#3803).
+            let entry_time = crate::model_checks::written_entry(subject, *entry_time, *time);
+            if entry_time > h {
                 return Err(crate::entry_refusals::simulate_horizon(format!(
                     "{option_name} ({h}) is below subject '{}' entry_time \
-                     ({entry_time}{clock}); the administrative horizon must be ≥ every \
+                     ({entry_time}); the administrative horizon must be ≥ every \
                      subject's entry time",
                     subject.id
                 )));
@@ -264,19 +254,38 @@ pub(crate) fn validate_tte_simulatable(
     // `simulate_tte` draws one time per record, each a competing cause, so several records of
     // one subject on a single-event CMT draw its event several times (#3797). Asked last: for a
     // drug-driven hazard "one record" is no way out of a reset or a delayed entry.
+    // An interval across a restart of `TIME` is no interval: its two ends, and its `TENTRY` with
+    // the left one, are on two clocks. It is refused as in `fit()` (#3803).
     let one_record_per_subject = || {
-        let mut records = crate::model_checks::single_event_records(model, population);
-        match records.find(|(_, _, spans)| spans.len() > 1) {
-            None => Ok(()),
-            Some((subject, cmt, spans)) => Err(tte_not_simulatable(format!(
+        use crate::model_checks::{restart_inside_interval, single_event_records};
+        for (subject, cmt, spans) in single_event_records(model, population) {
+            if let Some(what) = restart_inside_interval(subject, cmt) {
+                return Err(tte_not_simulatable(format!(
+                    "Subject '{}': single-event endpoint CMT={cmt} has {what}",
+                    subject.id
+                )));
+            }
+            if spans.len() < 2 {
+                continue;
+            }
+            let split =
+                |&t: &f64| spans.iter().any(|s| s.end < t) && spans.iter().any(|s| s.end >= t);
+            let remedy = if subject.restart_times.iter().any(split) {
+                "They lie in periods that an EVID=3/4 reset starts by restarting TIME, and \
+                 simulation draws one follow-up per subject. Give each period its own ID, with one \
+                 record on this CMT"
+            } else {
+                "Give the subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its \
+                 first TENTRY to its last TIME"
+            };
+            return Err(tte_not_simulatable(format!(
                 "simulation draws one event time per record, but subject '{}' has {} records on \
-                 single-event endpoint CMT={cmt}, so its event times would be wrong. Give the \
-                 subject one record on this CMT (a `DV=0`, `DV=2` pair is one), from its first \
-                 TENTRY to its last TIME",
+                 single-event endpoint CMT={cmt}, so its event times would be wrong. {remedy}",
                 subject.id,
                 spans.len()
-            ))),
+            )));
         }
+        Ok(())
     };
 
     // RTTE (repeated-event, Slice 3.3) preconditions. The stream generators

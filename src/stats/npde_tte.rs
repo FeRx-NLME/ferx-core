@@ -125,7 +125,7 @@ fn scored_cmt(model: &CompiledModel) -> Result<usize, EngineError> {
     Ok(cmt)
 }
 
-/// One subject's scored record: its engine time, its written time and whether it is
+/// One subject's scored record: its time as `simulate()` draws, its written time and whether it is
 /// right-censored. `None` for a subject with no record on the endpoint.
 pub(crate) type Scored = Option<(f64, f64, bool)>;
 
@@ -138,7 +138,13 @@ pub(crate) fn scored_records(
         .subjects
         .iter()
         .zip(records)
-        .map(|(s, r)| r.map(|(time, event)| (time, s.param_time_at(time), !event)))
+        .map(|(s, r)| {
+            r.map(|(time, event)| {
+                // A restarted subject's record is on the written clock already.
+                let restarts = !s.restart_times.is_empty();
+                (time, if restarts { time } else { s.param_time_at(time) }, !event)
+            })
+        })
         .collect())
 }
 

@@ -188,6 +188,26 @@ interval-censored event whose interval contains a reset is refused for the same 
 without `TENTRY` that ends after a reset counts such a hazard from the latest reset only
 ([#3801](https://github.com/FeRx-NLME/ferx-core/issues/3801)).
 
+### A reset that restarts `TIME` {#tte-restart}
+
+A built-in family (`exponential`, `weibull`, `gompertz`) reads its hazard at the `TIME` in the
+data. When an EVID=3/4 row restarts `TIME`, a new follow-up starts there: the hazard runs from
+`TIME` 0 again, or from `TENTRY`, and what came before the reset does not matter to it. The
+objective, the residuals, `simulate()`, npde and the VPCs all use that clock, so an event at
+`TIME` 20 scores the same after a first period of 10 or of 100
+([#3803](https://github.com/FeRx-NLME/ferx-core/issues/3803)). A reset on a `TIME` that keeps
+running does not change a built-in hazard.
+
+A subject may have one record, or one event, in each such period. A repeated-event endpoint
+starts a new risk window there. A censoring interval cannot run across the restart, because its
+two ends are on different clocks: `fit()` refuses it with `E_TTE_RECORDS` and `simulate()` with
+`E_TTE_NOT_SIMULATABLE`. `simulate()` draws one follow-up per subject, so give each period its
+own `ID` there.
+
+ferx agrees with NONMEM 7.6.0 on these data to 4e-15 in the objective of each subject, for every
+family, with one event, an interval-censored event and repeated events under either `clock`
+(`nonmem_anchor/reset_tte_family.ctl`).
+
 ### One record per subject {#one-record}
 
 On a single-event endpoint, give each subject **one record** per `CMT`, at the event or the
@@ -221,8 +241,9 @@ nobody is at risk after the event of a single-event endpoint. If the event can r
 
 These are not repeated records: one record per cause in a competing-risks model (each cause has
 its own `CMT`), a `DV=0`, `DV=2` interval-censored pair, and the records of a repeated-event
-endpoint (`type = rtte`). With a drug-driven `hazard =`, an EVID=3/4 reset restarts the
-cumulative hazard, so one record per period is accepted too.
+endpoint (`type = rtte`). One record per period is accepted too, where a period is what lies
+between resets that [restart `TIME`](#tte-restart), and with a drug-driven `hazard =` between any
+two EVID=3/4 resets, because there each reset restarts the cumulative hazard.
 
 ## Hazard families
 
@@ -790,9 +811,13 @@ matches a hand quadrature on multi-dose data.
 
 ### Resets and left truncation {#rtte-resets-truncation}
 
-An EVID=3/4 reset inside a subject's risk window is refused under either clock
-(after TIME 0, from its entry to its last record): the reset zeroes the cumulative hazard, so
-the gaps across it cannot be scored (`E_RTTE_RECORDS`).
+With a drug-driven `hazard =`, an EVID=3/4 reset inside a subject's risk window is refused under
+either clock (after TIME 0, from its entry to its last record): the reset zeroes the cumulative
+hazard, so the gaps across it cannot be scored (`E_RTTE_RECORDS`).
+
+With a built-in family, a reset that [restarts `TIME`](#tte-restart) starts a new risk window:
+the first event after it is measured from `TIME` 0, or from that period's own `TENTRY`. Under
+`clock = reset`, the period before it must end on an event, not on a censoring.
 
 Both clocks accept **left truncation** (a `TENTRY` column; see [above](#left-truncation-delayed-entry)).
 Under `clock = forward` the cumulative hazard integrates from `H(TENTRY)`. Under
