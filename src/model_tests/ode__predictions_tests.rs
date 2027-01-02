@@ -17269,6 +17269,75 @@ fn lagged_input_events_at_one_instant_are_each_counted_once() {
     assert!(worst_g < 1e-5 && worst_h < 1e-4, "gradient {worst_g:.1e}, Hessian {worst_h:.1e}");
 }
 
+/// A lagged Weibull / transit onset the walk cannot anchor declines the analytic gradient and
+/// Hessian, and the subject takes finite differences: a steady-state dose (served before this,
+/// gradient off 0.23 of the largest prediction at `beta = 1.5`, 0.03 at `n = 0.5`), and under
+/// IOV two events of different occasions at one instant (1e-2). Each control differs from a
+/// declined case in one thing and stays exact.
+#[test]
+fn an_unanchorable_lagged_onset_takes_finite_differences() {
+    let (ss, bolus) = (
+        |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, true, 12.0),
+        |t: f64| DoseEvent::new(t, 100.0, 1, 0.0, false, 0.0),
+    );
+    let inf = DoseEvent::new(0.0, 100.0, 1, 100.0 / 12.0, false, 0.0);
+    let wb = "weibull(td=MT, beta=B)";
+    let route = "weibull(td=MT, beta=B, lag=LG)";
+    let alag = "  ALAG1 = 0.7 * exp(ETA_LAG)\n";
+    let lg = "  LG = 0.7 * exp(ETA_LAG)\n";
+    let iov = "  ALAG1 = 0.7 * exp(ETA_LAG + KAPPA_LAG)\n";
+    let steady = vec![ss(0.0), bolus(24.0)];
+    let tie = vec![inf.clone(), bolus(12.0)];
+    for (call, shape, lag, doses, occasions, served) in [
+        (wb, "1.5 * exp(ETA_LAG)", alag, steady.clone(), vec![], false),
+        (wb, "1.5", alag, steady.clone(), vec![], false),
+        (route, "1.5", lg, steady.clone(), vec![], false),
+        ("transit(n=B, mtt=MT)", "0.5", alag, steady.clone(), vec![], false),
+        (wb, "1.5", "", steady.clone(), vec![], true),
+        ("first_order(ka=B)", "1.5", alag, steady, vec![], true),
+        (wb, "1.5", alag, vec![bolus(0.0), bolus(24.0)], vec![], true),
+        (wb, "1.5", iov, tie.clone(), vec![1, 2], false),
+        (wb, "1.5", iov, vec![bolus(12.0), bolus(12.0)], vec![1, 2], false),
+        (wb, "1.5", iov, tie, vec![1, 1], true),
+        (wb, "1.5", iov, vec![inf, bolus(13.0)], vec![1, 2], true),
+    ] {
+        let kappa = if occasions.is_empty() { "" } else { "  kappa KAPPA_LAG ~ 0.04\n" };
+        let src = format!(
+            "[parameters]\n  theta TVCL(3.0, 0.1, 100.0)\n  theta TVV(30.0, 1.0, 500.0)\n  \
+             omega ETA_CL ~ 0.09\n  omega ETA_LAG ~ 0.09\n{kappa}  sigma PROP ~ 0.1 (sd)\n\
+             [individual_parameters]\n  CL = TVCL * exp(ETA_CL)\n  V = TVV\n  MT = 1.0\n  \
+             B = {shape}\n{lag}[structural_model]\n  ode(states=[central])\n\
+             [odes]\n  d/dt(central) = {call} - CL/V*central\n[scaling]\n  y = central / V\n\
+             [error_model]\n  DV ~ proportional(PROP)\n"
+        );
+        let model = crate::parser::model_parser::parse_model_string(&src).expect("parses");
+        let mut subject = make_subject(doses, vec![1.0, 13.0, 26.0]);
+        let mut eta = vec![0.1, 0.05];
+        if !occasions.is_empty() {
+            subject.dose_occasions = occasions.clone();
+            subject.occasions = vec![2; 3];
+            let mut groups = occasions.clone();
+            groups.push(2);
+            groups.sort_unstable();
+            groups.dedup();
+            eta.extend(groups.iter().map(|_| 0.03));
+        }
+        let theta = &model.default_params.theta;
+        let grad = crate::sens::provider::subject_eta_grad(&model, &subject, theta, &eta);
+        let case = format!("{call}, shape {shape}, {lag}{:?} {occasions:?}", subject.doses);
+        assert_eq!(grad.is_some(), served, "gradient: {case}");
+        if occasions.is_empty() {
+            let h = crate::sens::ode_provider::adjoint::exact_inner_hessian(
+                &model,
+                &subject,
+                &model.default_params,
+                &eta,
+            );
+            assert_eq!(h.is_some(), served, "Hessian: {case}");
+        }
+    }
+}
+
 /// Steady-state doses into a built-in absorption input. A lag of exactly `II` is a kink of the
 /// prediction, where the gradient and Hessian are the right-hand ones, as for a longer lag. And
 /// an `SS=1` pulse whose onset rounds to just before another route's onset is counted once
@@ -17278,10 +17347,9 @@ fn a_steady_state_input_rate_lag_on_a_tie() {
     let (mut worst_g, mut worst_h) = (0.0f64, 0.0f64);
     for (call, lags, rate, second) in [
         ("first_order(ka=KA)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
-        ("transit(n=NN, mtt=MT)", "  ALAG1 = 12.0 * exp(ETA_LAG)\n", 0.0, 12.0),
         ("igd(mat=MT, cv2=CV)", "  ALAG1 = 15.0 * exp(ETA_LAG)\n", 100.0 / 6.0, 12.0),
         (
-            "FR1*transit(n=NN, mtt=MT, lag=LA) + FR2*first_order(ka=KA, lag=LB)",
+            "FR1*first_order(ka=KA, lag=LA) + FR2*first_order(ka=KA, lag=LB)",
             "  FR1 = 0.6\n  FR2 = 0.4\n  LA = 0.2 * exp(ETA_LAG)\n  LB = 0.3 * exp(ETA_LAG)\n",
             0.0,
             0.1,

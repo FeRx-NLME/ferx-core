@@ -129,6 +129,37 @@ pub fn ode_walk_model_scope(model: &CompiledModel) -> bool {
     p.n_eta_axis() == model.n_eta + model.n_kappa && !model.pk_indices.is_empty()
 }
 
+/// A lagged Weibull / transit onset the event walk cannot anchor (`onset_shift`): its density
+/// has a singular slope there (Weibull `β`, transit `n` not a whole number), and read at a
+/// moving age the derivative is a quadrature's, not the integral's (measured: gradient off 0.23
+/// of the largest prediction, Hessian 1e6). Two cases: a steady-state dose, whose periodic train
+/// is not anchored; and under IOV two events of different occasions at one instant, whose lags
+/// move it by different jets while the segment is shifted by one (gradient 1e-2). Both walks
+/// decline, and the subject takes finite differences. Any parameter value declines: the scope
+/// must not switch as a shape moves.
+fn unanchorable_lagged_onset(model: &CompiledModel, subject: &Subject) -> bool {
+    use crate::pk::absorption::InputRateKind::{Transit, Weibull};
+    let Some(ode) = model.ode_spec.as_ref() else {
+        return false;
+    };
+    let occasion = |k: usize| subject.dose_occasions.get(k);
+    let at = |a: f64, b: f64| (a - b).abs() <= crate::ode::predictions::INFUSION_EPS;
+    ode.input_rate.iter().filter(|f| matches!(f.kind, Weibull | Transit)).any(|f| {
+        let into = |d: &crate::types::DoseEvent| d.cmt_idx() == f.cmt && d.amt > 0.0;
+        (f.lag_slot.is_some() || model.has_lagtime_on_cmt(f.cmt + 1))
+            && subject.doses.iter().enumerate().filter(|(_, d)| into(d)).any(|(i, d)| {
+                (d.ss && d.ii > 0.0)
+                    || (model.n_kappa > 0
+                        && subject.doses.iter().enumerate().any(|(j, o)| {
+                            into(o)
+                                && occasion(i) != occasion(j)
+                                && (at(o.time, d.time)
+                                    || d.is_infusion() && at(o.time, d.time + d.duration))
+                        }))
+            })
+    })
+}
+
 /// Whether dose `d`'s infusion injects a plain `+rate` into the RHS: it has a rate channel
 /// (`CMT != 0`) and no built-in absorption forcing feeds its compartment — that forcing delivers
 /// the mass through the convolved `R_in_inf` instead (#719 gap 2). One predicate for every site
@@ -412,6 +443,7 @@ fn event_walk_scope(model: &CompiledModel, subject: &Subject) -> bool {
     let has_reset_snapshots = !subject.reset_covariates.is_empty();
     let model_ok = ode_walk_model_scope(model) && model.n_kappa == 0;
     if !model_ok
+        || unanchorable_lagged_onset(model, subject)
         || !(subject.has_tv_covariates()
             || has_reset_snapshots
             // A reset as well as a compartment switch, as the value path has it.
@@ -1036,7 +1068,10 @@ fn seed_tvcov_snapshots<T: Clone>(
 pub fn ode_iov_walk_scope(
     model: &CompiledModel, subject: &Subject, layout: &crate::stats::stacked_layout::StackedLayout,
 ) -> Option<()> {
-    if model.n_kappa == 0 || !ode_walk_model_scope(model) {
+    if model.n_kappa == 0
+        || !ode_walk_model_scope(model)
+        || unanchorable_lagged_onset(model, subject)
+    {
         return None;
     }
     // #530/#486: modeled-`RATE`/duration doses (`RATE=-1`/`-2`, `R{cmt}`/`D{cmt}`) are
