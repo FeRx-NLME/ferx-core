@@ -2165,7 +2165,7 @@ mod tests {
         let etas = vec![DVector::zeros(model.n_eta); pop.subjects.len()];
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        covariance_step(&x, template, model, pop, &etas, kappas, &[], &options)
+        covariance_step(&x, template, model, pop, &etas, kappas, &options)
     }
 
     /// `∂U` and `∂²U` of `subject_joint_derivatives` against differences of `U`.
@@ -2392,7 +2392,7 @@ mod tests {
         let template = &model.default_params;
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &[], &options);
+        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &options);
         let cov = out.expect("served").matrix.expect("matrix");
         // Packed to natural: a logged theta or SD times its value, a variance `2ω²`.
         let natural = [4.0, 40.0, 2.0 * 0.05, 0.1];
@@ -2518,8 +2518,8 @@ mod tests {
             .collect();
         let options = FitOptions { method: EstimationMethod::Saem, ..Default::default() };
         let x = pack_params(template);
-        let out = covariance_step(&x, template, &model, &pop, &modes, &[], &[], &options)
-            .expect("served");
+        let out =
+            covariance_step(&x, template, &model, &pop, &modes, &[], &options).expect("served");
         let cov = out.matrix.clone().expect("matrix");
         for (a, exact) in grid_se(&model, &pop).into_iter().enumerate() {
             let got = cov[(a, a)].sqrt();

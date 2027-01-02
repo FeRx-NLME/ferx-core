@@ -2002,20 +2002,16 @@ derivatives of the predictions are needed wherever possible:
 The jump proposes from a list of each subject's modes. Before sampling, the list is built as
 a `ferx` fit builds it: the mode from the subject's starting point, and then searches from
 draws of the effects' distribution, after 2, 4, 8, ... iterations up to the fit's number of
-iterations. After a fit with `jump` in its set, the modes that fit holds are followed to the
-estimates and added. Both chains start from that list, and a chain changes mode by a jump,
+iterations. Both chains start from that list, and a chain changes mode by a jump,
 weighed by the Metropolis ratio, so the share of draws in a mode is its share of the
 posterior.
 
-Not seen: a mode no search finds, and the reported numerical error does not show it. On 25
-`rw` fits of five flip-flop models, built to have two modes, 23 of the 397 modes holding more
-than 1 % of a subject's posterior were not found, in 11 of the fits; 7 of them held more than
-10 %. After a `ferx` fit of the same data the search alone missed 25 of 408 and with the fit's
-modes added 9 (the standard errors were as accurate either way). Against exact integration, of
-the 24 `rw` fits whose exact information is positive definite, 19 to 23 had every standard
-error within 10 %, by the seed (20.5 on average over 4 seeds). One is off by 27 % at every
-seed, from a mode that is not found. In the 25th fit ferx said that the information is not
-positive definite.
+Not seen: a mode no search finds, and the reported numerical error does not show it. On five
+flip-flop models, built to have two modes (20 to 40 subjects), against exact integration over
+the 24 `rw` fits whose exact information is positive definite, 19 to 23 fits had every
+standard error within 10 %, by the seed of the draws (20.5 on average over 4 seeds). 30 of the
+672 values were off by more than 10 %, at most 28 %, in three of the five models. One fit is
+off by 25 to 28 % at every seed.
 
 #### How accurate, and when it stops
 
@@ -2030,7 +2026,7 @@ square: the total is then 5 % wider.
   [Geyer's (1992)](https://doi.org/10.1214/ss/1177011137) initial monotone sequence over the
   four halves ([Vehtari et al. 2021](https://doi.org/10.1214/20-BA1221), `mcse_mean` of the
   `posterior` package). Halves that disagree count as correlation, so a chain that moves slowly
-  shows. Each chain starts with 100 draws, or `saem_conddist_burnin` if that is more: 50 per
+  shows. Each chain starts with 100 draws, or `conddist_burnin` if that is more: 50 per
   half, below which Vehtari et al. do not trust such an estimate. Further draws go where the
   error is: a subject gets them as the standard deviation of its share
   ([Neyman 1934](https://doi.org/10.2307/2342192)), at most twice what it has before the next
@@ -2048,15 +2044,14 @@ square: the total is then 5 % wider.
 - **A likelihood that does not curve down.** Where $I$ is negative along some direction by
   more than its Monte Carlo noise at the 95 % level, more draws would not change that, and
   drawing stops there.
-- **Report.** A warning lists the numerical error of every standard error. Read it as "at
-  least": it is estimated from the draws, so what they all miss alike, such as a mode none has
-  visited, is not in it. How far it holds depends on the posterior. Over 20 seeds on warfarin,
-  inter-occasion, mixture, 11-state and flip-flop models the real spread was 0.8 to 1.2 times the
-  reported error, and on exponential event times and a two-compartment model with covariates,
-  where rare draws carry much of the error, 1.4 to 1.7 times. Against exact integration on the
-  flip-flop fits above, without the missed mode, it was 1.8 times in the root mean square and
-  78 % of the standard errors lay within twice it. A typical value whose closed form does not
-  verify is named in a warning too.
+- **Report.** A warning lists the numerical error of every standard error. Read it as a
+  **lower bound**: it is estimated from the draws, so what they all miss alike, such as a mode
+  none has visited, is not in it. Over 20 seeds on inter-occasion, mixture, 11-state and
+  flip-flop models the real spread was 0.9 to 1.2 times the reported error; on exponential event
+  times and a two-compartment model with covariates, where rare draws carry much of the error,
+  1.6 to 1.7 times. Against exact integration on the flip-flop fits above it was 1.8 times in
+  the root mean square, and 64 % of the standard errors lay within twice the reported error. A
+  typical value whose closed form does not verify is named in a warning too.
 
 At 4000 draws the standard errors are still reported, with a note, if the numerical error of
 each is below its sampling error; above it none are, which happens on models whose likelihood
@@ -2066,13 +2061,19 @@ Where a score reads the bend of a `min`, `max` or `abs` in a parameter's own exp
 `CL = max(TVCL * exp(ETA_CL), TVMIN)`, the likelihood has no second derivative there and no
 draws can average it. The standard errors are then those of `covariance_method = s`, from the
 scores alone, and a warning names the thetas. On three such models they agreed with the exact
-cross-product within 5 %. Bends written in `[odes]` or in a readout are not looked for.
+cross-product within 3 %. Bends written in `[odes]` or in a readout are not looked for.
 
 #### Against exact integration
 
 Louis' formula and the closed forms are exact; the expectations over the effects carry Monte
-Carlo error. Against exact integration on the event, mixture and one- to five-effect example
-models most standard errors are within 5 %.
+Carlo error. Against quadrature on eleven example models, over 8 seeds of the draws, the
+standard error furthest from quadrature was within 2 % on three, within 7 % on three more, and
+within 8 to 17 % on four (two-compartment with covariates, exponential and Gompertz event
+times, three-compartment). The largest misses are on `examples/pktte_joint`, 6 subjects whose
+`TVCL` and `TVV` the data hardly determine (relative standard errors above 300 %): from 27 %
+too small to 1 % too large, with 8 % reported. Where the posterior has heavy tails or the
+information is nearly singular, raise `conddist_burnin` above 100 to start with more
+draws, and compare two `seed`s.
 
 The [stationarity test](#saem-stationarity) is made with the gradient and information of this
 likelihood.
@@ -2084,18 +2085,11 @@ with a warning; with fewer subjects than parameters `s` is singular and there ar
 
 The estimates do not depend on the covariance step. Standard errors of existing SAEM fits
 change, by little on a well-determined Gaussian model. Where they differ more, the old ones
-came from an approximation: on `examples/iiv_on_ruv` the FOCEI standard error of the
-variance of the residual-error random effect is a third of the exact one, and on
-`examples/tte_gompertz` the 7-node quadrature previously used was off by up to 15 %.
-
-In 200 simulated warfarin-like data sets of 32 subjects the 95 % intervals held the true
-value in 91.5–95 % of sets for the typical values and 85–88 % for the variances, the same as
-FOCEI's. The lower coverage of the variances is that of a symmetric interval on this number
-of subjects.
+often came from an approximation (on `examples/two_cpt_oral_cov` one was 30 % too small), but
+not always: see `pktte_joint` above.
 
 A lag time, or a condition on a random effect, can make the likelihood jump. The field $v$ is
-zero along such an effect; on a bolus with a lag
-time the standard errors agree with the exact ones to 2.5 %. A theta that moves a lag time or a
+zero along such an effect. A theta that moves a lag time or a
 switch needs a mu-referenced random effect (`ALAG = TVLAG * exp(ETA_LAG)`); without one no
 standard errors are reported.
 
