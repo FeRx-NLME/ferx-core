@@ -129,6 +129,9 @@ pub enum Objective {
     /// conditional mode, scaled by the exact Hessian (`exact`: Laplace at one node) or by
     /// FOCEI's Gauss–Newton `H̃`.
     Agq { n_agq: usize, exact: bool },
+    /// The joint `−log p(y, η)` at a given η, no mode or marginal: SAEM's standard errors
+    /// (`subject_joint_derivatives`).
+    Joint,
 }
 
 /// Exact per-subject FOCE/FOCEI packed gradient `dFᵢ/dx` (`pack_params` order, the same

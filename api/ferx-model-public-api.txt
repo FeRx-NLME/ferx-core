@@ -2607,7 +2607,9 @@ pub fn ferx_model::types::CompiledModel::theta_blocks(&self) -> &ferx_model::par
 pub fn ferx_model::types::CompiledModel::tte_cmts(&self) -> alloc::vec::Vec<usize>
 pub fn ferx_model::types::CompiledModel::uses_closed_form_ltbs_inner(&self) -> bool
 impl ferx_model::types::CompiledModel
+pub fn ferx_model::types::CompiledModel::bend_thetas(&self) -> alloc::vec::Vec<bool>
 pub fn ferx_model::types::CompiledModel::jump_axes(&self, subject: &ferx_model::types::Subject) -> alloc::vec::Vec<bool>
+pub fn ferx_model::types::CompiledModel::jump_thetas(&self) -> alloc::vec::Vec<bool>
 pub fn ferx_model::types::CompiledModel::not_smooth(&self, subjects: &[ferx_model::types::Subject]) -> core::option::Option<ferx_model::parser::jump_sources::NotSmooth>
 impl core::fmt::Debug for ferx_model::types::CompiledModel
 pub fn ferx_model::types::CompiledModel::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result

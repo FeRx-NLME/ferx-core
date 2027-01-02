@@ -15,6 +15,7 @@ use crate::diagnostics::EngineError;
 use crate::estimation::covariance::{free_coordinate_units, unit_coordinate_scales, CoordUnits};
 use crate::estimation::inner_optimizer::{run_inner_loop_warm_map, InnerSolvePolicy};
 use crate::estimation::outer_optimizer::pop_nll_opts;
+use crate::estimation::parameterization::rho_packed_start;
 use crate::estimation::parameterization::{
     compute_mu_k, coordinate_columns, coordinate_names, coordinate_values, pack_with_bounds,
     packed_segments, unpack_params, PackedBounds, PackedStart,
@@ -1000,6 +1001,12 @@ fn run_sir_in_box(
             fixed_mask[k] = true;
         }
     }
+    // A `block_sigma` correlation, packed last, is not SAEM's to estimate (#847).
+    if options.method == crate::types::EstimationMethod::Saem {
+        for held in &mut fixed_mask[rho_packed_start(params)..] {
+            *held = true;
+        }
+    }
     adjust_box(&mut bounds);
     let n_packed = x_hat.len();
 
@@ -1287,6 +1294,14 @@ fn run_sir_in_box(
     // returned silently. The floor probe runs only here, and only under the
     // packed target, so a healthy run costs nothing extra.
     let mut warnings = conditioned.warnings();
+    // SAEM's own likelihood is an integral over the effects, which SIR does not take.
+    if options.method == crate::types::EstimationMethod::Saem {
+        let objective = crate::estimation::cov_diagnostics::cov_objective_method(options).label();
+        warnings.push(format!(
+            "SIR after SAEM weighs its samples by the {objective} objective, not by SAEM's \
+             likelihood: read its intervals as that objective's."
+        ));
+    }
     if ess < SIR_LOW_ESS {
         let heaviest = heaviest_draw(
             &normalized_weights,
