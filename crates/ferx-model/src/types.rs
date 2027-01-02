@@ -9693,8 +9693,9 @@ pub struct FitResult {
     /// Estimated OFV evaluations saved by the SAEM mu-ref gradient step M-step.
     /// Non-None only when method=saem and mu_referencing=true.
     pub saem_mu_ref_m_step_evals_saved: Option<u64>,
-    /// Number of subjects that used HMC at least once during the SAEM E-step.
-    /// `None` when `n_leapfrog = 0` (MH-only) or for non-SAEM methods.
+    /// Number of subjects that HMC (`n_leapfrog`), or `hmc`, `imh`, `nuts` or `mala` of a
+    /// `saem_kernel` set, served at least once during the SAEM E-step. `None` without any of these
+    /// or for non-SAEM methods.
     pub saem_n_subjects_hmc: Option<usize>,
     /// The moves of `saem_kernel = ferx`, `nonmem` or an own list, each with its number per
     /// iteration and the share accepted in the averaging phase. `None` for the other kernels.
@@ -12031,7 +12032,7 @@ pub enum SaemMove {
     /// Moulines 2020), by its Metropolis ratio, mixed with one of the prior's scale at its centre.
     Imh,
     /// Random walks on subsets of the effects, the size changing from iteration to iteration, 2 to
-    /// all of them (saemix's third kernel, Comets, Lavenu & Lavielle 2017).
+    /// all of them: ferx's variant of saemix's third kernel (Comets, Lavenu & Lavielle 2017).
     Subset,
     /// The multinomial No-U-Turn sampler (Hoffman & Gelman 2014; Betancourt 2017), on the
     /// coordinates and with the step of [`Self::Hmc`].
@@ -12836,6 +12837,16 @@ impl FitOptions {
                 continue;
             }
             if applicable.contains(key.as_str()) {
+                // A list's `imh` is not the kernel these options are of.
+                if !self.saem_kernel.moves().is_empty()
+                    && key.starts_with("saem_imh_")
+                    && seen.insert(key.clone())
+                {
+                    warnings.push(format!(
+                        "fit option `{key}` is read by `saem_kernel = imh` only and will be \
+                         ignored: it does not act on a list of kernels"
+                    ));
+                }
                 continue;
             }
             if !seen.insert(key.clone()) {

@@ -155,9 +155,9 @@ A kernel without a number runs once per iteration. A kernel can be listed again,
 |---|---|---|---|---|
 | `population` | a draw from N(0, Ω) or the effects' densities; with occasions the η or one κ | Kuhn and Lavielle 2004; saemix 1 (`ISAMPLE_M1`) | far apart parts of a posterior, few data | nothing |
 | `past` | a draw from the normal of the chain's earlier draws | `ISAMPLE_M1B` | the same, once both parts were seen | nothing |
-| `random_walk` | a block random walk scaled by Ω | saemix 2 (`ISAMPLE_M2`) | a local move without gradients | nothing |
+| `random_walk` | a block random walk scaled by Ω | (`ISAMPLE_M2`) | a local move without gradients | nothing |
 | `componentwise` | a random walk, one effect at a time | saemix 2 (`ISAMPLE_M3`) | effects the block reaches badly | nothing |
-| `subset` | random walks on [2 to all effects](#saem-more-kernels) | saemix 3 | between the two above | nothing |
+| `subset` | random walks on [2 to all effects](#saem-more-kernels) | a variant of saemix 3 | between the two above | nothing |
 | `imh` | an independent draw [from the mode](#saem-more-kernels) | f-SAEM, Karimi et al. 2020 | rich data, posteriors near normal | modes |
 | `jump` | a draw at one of [several modes](#saem-jump) | Pompe et al. 2020 | explanations far apart, rich data | a kernel that needs modes |
 | `hmc` | one [Hamiltonian transition](#saem-hmc) | Neal 2011 | correlated effects, rich data | modes, gradients |
@@ -180,7 +180,7 @@ The fit reports what it ran, and the share of each kernel's proposals that was a
 Options for your own list; no named set has them. Each is exact: it leaves a subject's posterior as it is.
 
 - **`imh`** proposes a draw that does not depend on where the chain is: from a t distribution with 5 degrees of freedom at the subject's mode, with its curvature, or from one of the prior's scale at its centre, each as likely, accepted by the Metropolis ratio. The mode's part is f-SAEM's proposal; the broad part (a defensive mixture, Hesterberg 1995) reaches a chain wherever it is. It is the step the [burn-in](#saem-hmc) makes, and serves occasions, nested levels, mixtures and densities; the `saem_imh_*` options do not act on it. With `jump` in the set it proposes at every mode found. The t, its degrees of freedom and the equal shares are ferx's and affect only how often a proposal is accepted.
-- **`subset`** is the third kernel of saemix (Comets, Lavenu and Lavielle 2017), written from its description. One count is a sweep: for each effect a random walk on it and on others drawn at random, together as many as the iteration's size, which goes through 2 to all effects in turn. Each effect has a step for each size, adapted towards 40 % acceptance (saemix's target) by the Robbins-Monro rule of ferx's other walks, whose gain falls as the number of proposals to the power -0.6, so the adaptation dies out. The steps start at the componentwise walk's. Occasion effects are moved by the walks' own step, as under `random_walk`.
+- **`subset`** is ferx's variant of the third kernel of saemix (Comets, Lavenu and Lavielle 2017), written from its description. With two effects every proposal moves both, never one alone, so combine it with `componentwise`, as saemix does. One count is a sweep: for each effect a random walk on it and on others drawn at random, together as many as the iteration's size, which goes through 2 to all effects in turn. saemix draws one set of others per sweep and cycles it through the effects, and at the size of all effects makes a single proposal; ferx draws one per effect, and makes as many proposals as effects at every size. Each effect has a step for each size, adapted towards 40 % acceptance (saemix's target) by the Robbins-Monro rule of ferx's other walks, whose gain falls as the number of proposals to the power -0.6, so the adaptation dies out; the draws of the [conditional distributions](#conditional-distribution-conditional-mode-vs.-distribution) adapt in their burn-in only. The steps start at the componentwise walk's. Occasion effects are moved by the walks' own step, as under `random_walk`.
 - **`nuts`** is the multinomial No-U-Turn sampler with the generalised turn criterion, in the coordinates and with the step of `hmc` (drawn within ±20 %). Nothing is adapted; only the length of each orbit is found anew. Its limits are Stan's: 10 doublings, and an energy 1000 above the start's is a divergence. It has no second try.
 - **`mala`** is `hmc` with one leapfrog step of $1.65\,d^{-1/6}$, $d$ the number of effects, at which the acceptance on a unit normal of many dimensions is 0.574 (Roberts and Rosenthal 1998). The ±20 % and the second try are `hmc`'s.
 
@@ -211,7 +211,7 @@ Numbers are per subject, iteration and chain, at the defaults of each program (s
 |---|---|---|---|---|
 | draw from the population | 2 | 2 | 2 | the same; the count is theirs, not one picked for scoring best |
 | draw from the chain's own history | 2 | none | none | `hmc` is already scaled to the subject's own posterior, by its curvature |
-| block random walk (saemix: over subsets of the effects) | 2 | 2 | none; `hmc` 1 | gradients exist here, and a trajectory follows correlated effects |
+| block random walk (saemix has none: its third kernel walks on 2 to all effects, as `subset` does) | 2 | 2 | none; `hmc` 1 | gradients exist here, and a trajectory follows correlated effects |
 | one-at-a-time random walk | 2 | 2 | none; `hmc` 1 | `hmc` moves every effect at its own scale; adding sweeps gave no more than their extra work |
 | jump between a subject's modes | none | none | 1 | crosses between modes where the data are rich (Pompe et al. 2020, [below](#saem-jump)) |
 
@@ -1533,7 +1533,7 @@ the Monte-Carlo noise floor by itself.
 
 The number of NLopt evaluations saved is stored in `FitResult::saem_mu_ref_m_step_evals_saved`, accumulated across SAEM iterations as `2 × mstep_maxiter × n_mu_ref_pairs` per outer step (one finite-difference probe pair per pinned mu-ref dimension, capped at `mstep_maxiter` NLopt gradient requests). The field is `None` when mu-referencing is off or method ≠ SAEM.
 
-When `n_leapfrog > 0`, `FitResult::saem_n_subjects_hmc` records how many subjects used HMC at least once during the E-step (the remainder used MH fallback). The field is `None` for MH-only runs. The fit YAML also emits `saem_n_subjects_hmc` and `saem_n_subjects_mh` when the field is `Some`.
+When `n_leapfrog > 0`, or a `saem_kernel` list has `hmc`, `imh`, `nuts` or `mala`, `FitResult::saem_n_subjects_hmc` records how many subjects such a kernel served at least once during the E-step (the remainder used MH fallback). The field is `None` for other runs. The fit YAML also emits `saem_n_subjects_hmc` and `saem_n_subjects_mh` when the field is `Some`.
 
 ### 5. Adaptive Step Sizes
 

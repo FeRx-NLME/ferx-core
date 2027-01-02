@@ -61,6 +61,7 @@ fn every_set_samples_the_exact_posterior() {
                 sd: &sd,
                 cells: &cells,
                 instead: (1, 1),
+                adapt: true,
             };
             // A new kernel alone, at a scale half as wide again as the posterior's, so that its
             // ratio has something to correct.
@@ -116,14 +117,26 @@ fn subsets_of_every_size_sample_a_known_normal() {
     };
     let target = target(&model, &s, p);
     let (each, sd) = (vec![1.0; 4], vec![1.0; 4]);
-    let walk =
-        Walk { scale: 1.0, of_block: None, each: &each, sd: &sd, cells: &[], instead: (1, 0) };
+    let mut walk = Walk {
+        scale: 1.0,
+        of_block: None,
+        each: &each,
+        sd: &sd,
+        cells: &[],
+        instead: (1, 0),
+        adapt: true,
+    };
     let mut past = Past::default();
     let mut rng = StdRng::seed_from_u64(7);
     let mut chain = Chain { nll: target.nll(&[0.0; 4]), z: vec![0.0; 4], at: None };
     let mut accepted = 0;
+    let steps = |past: &Past| past.scales.iter().map(|c| c.0).collect::<Vec<_>>();
+    let mut before = Vec::new();
     let draws: Vec<Vec<f64>> = (0..200_000)
         .map(|k| {
+            if k == 199_000 {
+                before = steps(&past);
+            }
             let moved = past.subsets(&mut chain, &target, &walk, &mut rng);
             accepted += if k < 2000 { 0 } else { moved };
             past.keep(&chain.z);
@@ -135,6 +148,16 @@ fn subsets_of_every_size_sample_a_known_normal() {
     let rate = accepted as f64 / (198_000.0 * 4.0);
     assert!((rate - 0.4).abs() < 0.03, "the steps are adapted to 40 %: {rate}");
     assert_moments("subset", &draws[2000..], &[0.0; 4], &p.omega.matrix);
+    // The adaptation dies out, and stops where it is switched off.
+    let after = steps(&past);
+    let settled = |(&a, &b): (&f64, &f64)| a == b || (a / b - 1.0).abs() < 0.05;
+    assert!(before.iter().zip(&after).all(settled), "{before:?} {after:?}");
+    walk.adapt = false;
+    for _ in 0..30 {
+        past.subsets(&mut chain, &target, &walk, &mut rng);
+        past.keep(&chain.z);
+    }
+    assert_eq!(steps(&past), after);
 }
 
 /// The moments a chain proposes from stay where its draws were when the M-step takes a shift from
@@ -159,7 +182,15 @@ fn the_past_does_not_follow_the_chains_state() {
     let model = parse_model_string(MODEL).expect("parses");
     let s = subject();
     let target = target(&model, &s, &model.default_params);
-    let walk = Walk { scale: 1.0, of_block: None, each: &[], sd: &[], cells: &[], instead: (1, 0) };
+    let walk = Walk {
+        scale: 1.0,
+        of_block: None,
+        each: &[],
+        sd: &[],
+        cells: &[],
+        instead: (1, 0),
+        adapt: true,
+    };
     for z in [[0.2, -0.4], [0.7, 0.3]] {
         let mut past = Past::default();
         past.keep(&[0.2, -0.4]);
@@ -177,16 +208,16 @@ fn the_past_does_not_follow_the_chains_state() {
 }
 
 fn fit(kernel: SaemKernel, rich: bool) -> FitResult {
-    fit_model(&parse_model_string(MODEL).expect("parses"), kernel, rich)
+    fit_model(&parse_model_string(MODEL).expect("parses"), kernel, rich, "")
 }
 
-fn fit_model(model: &CompiledModel, kernel: SaemKernel, rich: bool) -> FitResult {
+fn fit_model(model: &CompiledModel, kernel: SaemKernel, rich: bool, who: &str) -> FitResult {
     let times: Vec<f64> = (1..=if rich { 60 } else { 2 }).map(|k| k as f64 * 0.4).collect();
     let subjects = (0..6).map(|i| {
         let (cl, v) = (3.0 * (0.1 * i as f64).exp(), 20.0 * (0.05 * i as f64 - 0.1).exp());
         let noise = |k: usize| 1.0 + 0.04 * ((k * 7 + i * 3) % 5) as f64 / 2.0 - 0.04;
         Subject {
-            id: i.to_string(),
+            id: format!("{who}{i}"),
             observations: (times.iter().enumerate())
                 .map(|(k, t)| 100.0 / v * (-cl / v * t).exp() * noise(k))
                 .collect(),
@@ -267,10 +298,45 @@ fn a_mixtures_moves_start_from_the_value_of_the_drawn_class() {
     use SaemMove::*;
     let new = [set(&[(Subset, 1), (Imh, 1)]), set(&[(Nuts, 1)]), set(&[(Mala, 1)])];
     for kernel in [SaemKernel::FERX, SaemKernel::NONMEM].into_iter().chain(new) {
-        assert!(fit_model(&parse_model_string(&text).expect("parses"), kernel, false)
+        assert!(fit_model(&parse_model_string(&text).expect("parses"), kernel, false, "")
             .saem_kernels
             .is_some());
     }
+    // Where a set begins with a transition and the drawn class has none, the walk in its place
+    // starts from that class's value too.
+    let model = parse_model_string(&text).expect("parses");
+    let hmc = fit_model(&model, set(&[(Hmc, 1)]), false, "no gradient after 0 mixture ");
+    let ran = hmc.saem_kernels.unwrap_or_default();
+    assert!(ran.contains("the random walk instead"), "{ran}");
+}
+
+/// Without a mode the scale sits where the chain stood, and a proposal there would depend on
+/// that: `imh` leaves the subject to the walk.
+#[test]
+fn imh_does_not_propose_about_a_stand_in() {
+    let model = parse_model_string(MODEL).expect("parses");
+    let (s, p) = (subject(), &model.default_params);
+    let target = target(&model, &s, p);
+    let at = Posterior::around(&model, &s, p, vec![0.1, -0.1]).expect("a curvature");
+    let (each, sd) = (vec![1.0; 2], vec![0.3; 2]);
+    let walk = Walk {
+        scale: 1.0,
+        of_block: None,
+        each: &each,
+        sd: &sd,
+        cells: &[],
+        instead: (1, 1),
+        adapt: true,
+    };
+    let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+    let (mut scratch, mut rng) = (MhScratch::default(), StdRng::seed_from_u64(7));
+    scratch.begin_subject(&model, &s, &p.theta, model.n_eta);
+    #[rustfmt::skip]
+    let done = run(
+        set(&[(SaemMove::Imh, 1)]), &mut chain, Some(&at), &target, &walk, None, &at.mode,
+        &mut scratch, &mut rng,
+    );
+    assert!(done.walked && done.hmc.is_none() && done.rates == [(0, 0)]);
 }
 
 /// With an effect whose density ends where it is positive hmc hardly moves. Where the model cannot
@@ -280,7 +346,7 @@ fn an_edge_density_keeps_the_rest_of_the_set() {
     let text = MODEL.replace("omega ETA_V ~ 0.05", "omega ETA_V ~ 0.05 density uniform");
     let mut model = parse_model_string(&text).expect("parses");
     model.normal_scores = None;
-    let fit = fit_model(&model, SaemKernel::FERX, false);
+    let fit = fit_model(&model, SaemKernel::FERX, false, "");
     let ran = fit.saem_kernels.clone().unwrap_or_default();
     assert!(ran.starts_with("population 2 (") && !ran.contains("population 2 (0.0%"), "{ran}");
     assert!(ran.contains("jump 1 (none proposed), hmc 1 (the random walk instead)"), "{ran}");
@@ -289,7 +355,7 @@ fn an_edge_density_keeps_the_rest_of_the_set() {
     use SaemMove::*;
     for of in [Imh, Nuts, Mala] {
         let kernel = set(&[(Population, 1), (of, 1)]);
-        let ran = fit_model(&model, kernel, false).saem_kernels.unwrap_or_default();
+        let ran = fit_model(&model, kernel, false, "").saem_kernels.unwrap_or_default();
         let walked = format!("{} 1 (the random walk instead)", of.name());
         assert!(ran.contains(&walked), "{ran}");
     }

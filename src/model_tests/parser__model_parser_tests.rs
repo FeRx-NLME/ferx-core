@@ -4680,6 +4680,18 @@ fn test_unsupported_saem_key_under_focei_warns() {
     assert!(!w.contains("n_mh_steps"), "got: {w}");
 }
 
+/// The `saem_imh_*` options are the bare kernel's; a list's `imh` does not read them.
+#[test]
+fn saem_imh_options_warn_under_a_kernel_list() {
+    let warnings = |kernel: &str| {
+        let lines = ["method = saem", &format!("saem_kernel = {kernel}"), "saem_imh_proposals = 7"];
+        parse_fit_options(&lines.map(String::from)).unwrap().unsupported_keys_warnings()
+    };
+    let list = warnings("[imh 1]");
+    assert!(list.len() == 1 && list[0].contains("does not act on a list"), "{list:?}");
+    assert!(warnings("imh").is_empty());
+}
+
 #[test]
 fn test_unsupported_focei_key_under_saem_warns() {
     let opts =

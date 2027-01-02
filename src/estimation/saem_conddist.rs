@@ -392,6 +392,7 @@ pub(crate) fn conditional_distribution(
                     sd: &cw_sd,
                     cells: &kappas,
                     instead: (n_mh_steps, n_cw_sweeps),
+                    adapt: sweep < burnin,
                 };
                 #[rustfmt::skip]
                 let done = moves::run(

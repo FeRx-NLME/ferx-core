@@ -30,6 +30,8 @@ pub(crate) struct Walk<'a> {
     /// A κ vector per occasion, for their place.
     pub(crate) cells: &'a [Vec<f64>],
     pub(crate) instead: (usize, usize),
+    /// `subset` adapts its steps: not in the draws that are kept at fixed parameters.
+    pub(crate) adapt: bool,
 }
 
 /// What a subject's moves did.
@@ -82,10 +84,12 @@ impl Past {
         self.last = z.to_vec();
     }
 
-    /// One sweep of saemix's third kernel (Comets, Lavenu & Lavielle 2017): for each effect a
-    /// random walk on it and others drawn at random, as many in all as this iteration's size, 2 to
-    /// all in turn. Each effect has a step per size, adapted towards 40 % acceptance by the
-    /// Robbins-Monro rule of the other walks, whose gain dies out. Returns how many were accepted.
+    /// One sweep of ferx's variant of saemix's third kernel (Comets, Lavenu & Lavielle 2017): for
+    /// each effect a random walk on it and others drawn at random, as many in all as this
+    /// iteration's size, 2 to all in turn. saemix draws one set of others per sweep and cycles it,
+    /// and at size all makes one proposal. Each effect has a step per size, adapted towards 40 %
+    /// acceptance by the Robbins-Monro rule of the other walks, whose gain dies out. Returns how
+    /// many were accepted.
     fn subsets(
         &mut self, chain: &mut Chain, target: &Target<'_>, walk: &Walk<'_>, rng: &mut impl Rng,
     ) -> usize {
@@ -112,7 +116,7 @@ impl Past {
                 *chain = Chain { z, nll, at: None };
             }
             let rate = f64::from(u8::from(moved));
-            for &m in &members {
+            for &m in members.iter().filter(|_| walk.adapt) {
                 let (scale, made) = &mut self.scales[(size - 1) * q + m];
                 *made += 1;
                 let (lo, hi) = (MH_CW_SCALE_MIN, MH_CW_SCALE_MAX);
@@ -163,11 +167,6 @@ pub(crate) fn remembers(set: SaemKernel) -> bool {
     set.has(SaemMove::Past) || set.has(SaemMove::Subset)
 }
 
-/// Whether a move takes the chain's value with its gradient, so needs none from before.
-pub(crate) fn takes_its_own_value(of: SaemMove) -> bool {
-    matches!(of, SaemMove::Hmc | SaemMove::Nuts | SaemMove::Mala)
-}
-
 /// Whether the set has only proposals that do not depend on where a chain is: none is accepted
 /// where the data are rich.
 pub(crate) fn stands_still(set: SaemKernel) -> bool {
@@ -216,10 +215,9 @@ pub(crate) fn run(
     walk: &Walk<'_>, past: Option<&Mutex<Past>>, eta: &[f64], scratch: &mut MhScratch,
     rng: &mut impl Rng,
 ) -> Done {
-    // In a test build every fit checks the value a move's ratio starts from. A transition without
-    // a kept gradient takes its own.
+    // In a test build every fit checks the value a move's ratio starts from.
     #[cfg(test)]
-    if !matches!(set.moves().first(), Some(&(of, _)) if takes_its_own_value(of)) {
+    {
         let now = target.nll(&chain.z);
         assert!(
             !crate::estimation::saem_hmc::possible(now) || (chain.nll - now).abs() < 1e-4,

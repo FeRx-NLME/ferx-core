@@ -6830,9 +6830,8 @@ pub fn run_saem(
                                     None
                                 },
                             };
-                            // A mixture's value and kept gradient are of the class drawn before;
-                            // a transition without one takes its own.
-                            if mix_ref.is_some() && !moves::takes_its_own_value(set.moves()[0].0) {
+                            // A mixture's value is of the class drawn before.
+                            if mix_ref.is_some() {
                                 (chain.nll, chain.at) = (target.nll(&chain.z), None);
                             }
                             let walk = Walk {
@@ -6842,6 +6841,7 @@ pub fn run_saem(
                                 sd: cw_sd_ref,
                                 cells: kappas_i,
                                 instead: (n_mh_steps, n_cw_sweeps),
+                                adapt: true,
                             };
                             let at = hmc_ref.at.get(slot).and_then(Option::as_ref);
                             #[rustfmt::skip]
