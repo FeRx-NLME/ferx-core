@@ -42,7 +42,7 @@
 //! Measured against the alternatives in `docs/estimation/saem-hmc.qmd`.
 
 use crate::estimation::inner_optimizer::{self as inner, Keep, Solve};
-use crate::estimation::saem_imh::{gn_map_refine, IMH_GN_MAX_STEPS};
+use crate::estimation::saem_imh::{gn_map_refine, GN_RECURVE_MAHA, IMH_GN_MAX_STEPS};
 use crate::estimation::saem_levels as levels;
 use crate::pk::event_driven::EventSchedule;
 use crate::pk::EventPkParams;
@@ -74,7 +74,12 @@ pub(crate) struct Posterior {
     pub(crate) laplace: bool,
     /// The prior's precision at the parameters it was made with.
     pub(crate) prior: DMatrix<f64>,
+    /// The other modes [`jump`] goes to: each one's place from `mode`, and the posterior there.
+    pub(crate) others: Vec<(DVector<f64>, Posterior)>,
 }
+
+/// Two searches end at one mode within this many posterior standard deviations.
+const ONE_MODE: f64 = 0.5;
 
 impl Posterior {
     /// At `params`, the mode followed from an earlier one (`warm`) by Gauss–Newton steps on the
@@ -137,7 +142,64 @@ impl Posterior {
         };
         let l = h.clone().cholesky()?.inverse().cholesky()?.l();
         let prior = prior_precision(model, params, subject, mode.len());
-        Some(Self { mode, h, l, laplace: true, prior })
+        Some(Self { mode, h, l, laplace: true, prior, others: Vec::new() })
+    }
+
+    /// A subject's modes, the lowest as itself and the rest in [`Self::others`]: this one, the
+    /// others followed from their last places and, with `normals`, the end of a search from that
+    /// draw of the prior (from its centre where they are zero). An end is a mode where the search
+    /// settled there, and two are one by Pompe et al.'s rule (2020, 2.2.3): the mean of the two
+    /// squared distances by either curvature, the denser end kept. A stand-in ([`Self::around`]) is
+    /// no mode, and stays only where none is found: it sits where the chain was, and a proposal
+    /// there would depend on that.
+    pub(crate) fn modes(
+        mut self, normals: Option<Vec<f64>>, model: &CompiledModel, subject: &Subject,
+        params: &ModelParameters, schedule: Option<&EventSchedule>, options: &FitOptions,
+    ) -> Self {
+        let from = |z: &[f64]| Self::at(model, subject, params, Some(z), schedule, options);
+        let followed: Vec<Self> = std::mem::take(&mut self.others)
+            .into_iter()
+            .filter_map(|(far, _)| {
+                let z: Vec<f64> = self.mode.iter().zip(far.iter()).map(|(m, f)| m + f).collect();
+                from(&z)
+            })
+            .collect();
+        // `Lᵀ x = n` with `L Lᵀ` the prior's precision.
+        let searched = normals.and_then(|n| {
+            let l = self.prior.clone().cholesky()?.l();
+            from(l.transpose().solve_upper_triangular(&DVector::from_vec(n))?.as_slice())
+        });
+        let target = Target::at(model, subject, params, schedule, false);
+        let located = |p: &Self| {
+            target.nll_gradient(&p.mode, None).is_some_and(|e| {
+                (p.l.transpose() * DVector::from_vec(e.gradient)).norm() < GN_RECURVE_MAHA
+            })
+        };
+        let one = |a: &Self, b: &Self| {
+            let w = DVector::from_column_slice(&a.mode) - DVector::from_column_slice(&b.mode);
+            0.5 * (w.dot(&(&a.h * &w)) + w.dot(&(&b.h * &w))) < ONE_MODE * ONE_MODE
+        };
+        let own = self.laplace.then(|| (target.nll(&self.mode), self.clone()));
+        let mut found = Vec::from_iter(own);
+        for p in followed.into_iter().chain(searched).filter(located) {
+            let end = (target.nll(&p.mode), p);
+            match found.iter_mut().find(|f| one(&f.1, &end.1)) {
+                Some(f) if end.0 < f.0 => *f = end,
+                Some(_) => {}
+                None => found.push(end),
+            }
+        }
+        if found.is_empty() {
+            return self;
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut first = found.remove(0).1;
+        let lowest = DVector::from_column_slice(&first.mode);
+        first.others = found
+            .into_iter()
+            .map(|(_, p)| (DVector::from_column_slice(&p.mode) - &lowest, p))
+            .collect();
+        first
     }
 
     /// The scale of the curvature at the chain's state `z`, where [`Self::at`] finds no mode: the
@@ -150,7 +212,7 @@ impl Posterior {
         let h = Self::curvature(model, subject, params, &z)?;
         let prior = prior_precision(model, params, subject, z.len());
         let l = h.clone().cholesky()?.inverse().cholesky()?.l();
-        Some(Self { mode: z, h, l, laplace: false, prior })
+        Some(Self { mode: z, h, l, laplace: false, prior, others: Vec::new() })
     }
 
     fn curvature(
@@ -396,13 +458,7 @@ impl<'a> Target<'a> {
         if let Some(iov) = self.omega_iov {
             for (ks, at) in levels::kappa_blocks(self.model, self.subject, z.len()) {
                 let p = levels::block_prior(iov, &ks);
-                let densities = if ks.len() == self.model.n_kappa {
-                    Cow::Borrowed(&self.model.kappa_densities[..])
-                } else {
-                    // A density group lives wholly at one level.
-                    let mut all = eta_density::layout_groups(self.model, &[(ks.clone(), 0)]);
-                    Cow::Owned(all.split_off(self.model.eta_densities.len()))
-                };
+                let densities = levels::block_densities(self.model, &ks);
                 block(at..at + ks.len(), &p.inv, p.log_det, &densities);
             }
         }
@@ -604,6 +660,106 @@ pub(crate) fn transition(
     Some(moved)
 }
 
+/// One proposal from the population, accepted by the ratio of the likelihoods alone; whether the
+/// chain moved. An accepted one leaves the chain without its gradient.
+///
+/// A trajectory follows the gradient, so it does not leave the basin it starts in where a
+/// posterior has two. A draw from the prior can be anywhere, and the prior cancels from its
+/// Metropolis ratio (the first kernel of Kuhn & Lavielle 2004, saemix's first and NONMEM's mode
+/// 1). Where the data leave a random effect wide open, and only there has it far modes of real
+/// mass, such draws are accepted often.
+///
+/// With occasion effects one block of `z` is drawn, the η or one occasion's κ, each as likely, with
+/// the others held: all at once hardly ever fit the data of every occasion.
+pub(crate) fn from_population(chain: &mut Chain, target: &Target<'_>, rng: &mut impl Rng) -> bool {
+    let Target { model, subject, omega, omega_iov, theta, .. } = *target;
+    let mut blocks: Vec<(Vec<usize>, usize)> = Vec::new();
+    if model.n_eta > 0 {
+        blocks.push(((0..model.n_eta).collect(), 0));
+    }
+    if omega_iov.is_some() {
+        blocks.extend(levels::kappa_blocks(model, subject, chain.z.len()));
+    }
+    let n = blocks.len();
+    let Some((effects, at)) = (match n {
+        0 | 1 => blocks.pop(),
+        _ => Some(blocks.swap_remove(rng.random_range(0..n))),
+    }) else {
+        return false;
+    };
+    let of_kappas = omega_iov.filter(|_| at >= model.n_eta);
+    let all = &of_kappas.unwrap_or(omega).chol;
+    let l = match effects.len() == all.nrows() {
+        true => Cow::Borrowed(all),
+        false => Cow::Owned(all.select_rows(&effects).select_columns(&effects)),
+    };
+    let normal = DVector::from_fn(effects.len(), |_, _| rng.sample::<f64, _>(StandardNormal));
+    let mut block = (&*l * normal).as_slice().to_vec();
+    let densities = match of_kappas {
+        None => Cow::Borrowed(&model.eta_densities[..]),
+        Some(_) => levels::block_densities(model, &effects),
+    };
+    if !densities.is_empty() {
+        eta_density::redraw_latents(&densities, &(&*l * l.transpose()), theta, &mut block, rng);
+    }
+    let mut z = chain.z.clone();
+    z[at..at + block.len()].copy_from_slice(&block);
+    let nll = target.nll(&z);
+    let data = |nll: f64, z: &[f64]| nll - target.prior(z).0;
+    // A NaN is no `<`, so it rejects.
+    let moved = rng.random::<f64>().pln() < data(chain.nll, &chain.z) - data(nll, &z);
+    if moved {
+        *chain = Chain { z, nll, at: None };
+    }
+    moved
+}
+
+/// One draw at one of a subject's modes, each as likely, from a t with 5 degrees of freedom and
+/// the mode's own scale, accepted by its Metropolis ratio; whether the chain moved, and `None`
+/// where it has one mode.
+///
+/// A proposal that does not depend on the state leaves the posterior as it is whatever it is made
+/// of (an independence sampler), so the choices here bear on how often it is accepted and on the
+/// cost, not on what is sampled. The precedent is the independent proposal jumps of Pompe, Holmes
+/// & Łatuszyński (2020, Ann. Statist. 48, eq. 2.4); the ratio over the whole mixture, one sampler
+/// per subject inside SAEM and the search at doubled iterations are ferx's.
+pub(crate) fn jump(
+    chain: &mut Chain, at: &Posterior, target: &Target<'_>, rng: &mut impl Rng,
+) -> Option<bool> {
+    const DF: u8 = 5;
+    if at.others.is_empty() {
+        return None;
+    }
+    let first = DVector::from_column_slice(&at.mode);
+    let mut parts = vec![(first.clone(), at)];
+    parts.extend(at.others.iter().map(|(far, p)| (&first + far, p)));
+    let d = at.mode.len();
+    let (mode, p) = &parts[rng.random_range(0..parts.len())];
+    let x = DVector::from_fn(d, |_, _| rng.sample::<f64, _>(StandardNormal));
+    let chi: f64 = (0..DF).map(|_| rng.sample::<f64, _>(StandardNormal).powi(2)).sum();
+    let z = (mode + &p.l * x * (f64::from(DF) / chi).sqrt()).as_slice().to_vec();
+    let nll = target.nll(&z);
+    // The proposal's log density, up to what the two ends share.
+    let log_q = |z: &[f64]| {
+        let of = |(mode, p): &(DVector<f64>, &Posterior)| {
+            let w = DVector::from_column_slice(z) - mode;
+            let m = w.dot(&(&p.h * &w)) / f64::from(DF);
+            -0.5 * (f64::from(DF) + d as f64) * m.pln_1p()
+                - p.l.diagonal().iter().map(|v| v.pln()).sum::<f64>()
+        };
+        let each: Vec<f64> = parts.iter().map(of).collect();
+        let top = each.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        top + each.iter().map(|v| (v - top).pexp()).sum::<f64>().pln()
+    };
+    // A NaN is no `<`, so it rejects.
+    let gain = (chain.nll + log_q(&chain.z)) - (nll + log_q(&z));
+    let moved = rng.random::<f64>().pln() < gain;
+    if moved {
+        *chain = Chain { z, nll, at: None };
+    }
+    Some(moved)
+}
+
 #[cfg(test)]
 #[path = "saem_hmc_tests.rs"]
-mod tests;
+pub(crate) mod tests;

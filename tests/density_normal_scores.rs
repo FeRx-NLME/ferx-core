@@ -222,7 +222,7 @@ fn the_conditional_distribution_is_on_the_effects_scale() {
     let options = FitOptions {
         saem_n_exploration: 8,
         saem_n_convergence: 8,
-        saem_kernel: ferx_core::types::SaemKernel::Hmc,
+        saem_kernel: ferx_core::types::SaemKernel::HMC,
         saem_conddist: true,
         saem_conddist_nsamp: 40,
         saem_conddist_keep_samples: false,

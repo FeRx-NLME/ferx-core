@@ -4,7 +4,7 @@ pagetitle: "HMC in SAEM: sources and derivation"
 
 # HMC in SAEM: sources and derivation
 
-This page is the background of [`saem_kernel = hmc`](saem.qmd#saem-hmc): where each part of the kernel comes from, what was measured against it, and why a θ without a random effect may move together with the random effects.
+This page is the background of the kernel [`hmc`](saem.qmd#saem-hmc), which `saem_kernel = ferx` runs after two [proposals from the population](saem.qmd#saem-kernels) and the [jump](saem.qmd#saem-jump). What follows was measured with `hmc` alone: where each part of the kernel comes from, what was measured against it, and why a θ without a random effect may move together with the random effects.
 
 ## The transition {#saem-hmc-transition}
 

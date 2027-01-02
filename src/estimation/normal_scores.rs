@@ -9,7 +9,7 @@ use crate::estimation::outer_optimizer::OuterResult;
 use crate::estimation::sir::SirResult;
 use crate::types::{
     CompiledModel, CovarianceMethod, EstimationMethod, FitOptions, ImpmapTrace, ModelParameters,
-    SaemKernel, SaemOfv, ViFinalOfv,
+    SaemMove, SaemOfv, ViFinalOfv,
 };
 use ferx_model::internal::*;
 use ferx_model::stats::normal_scores::NormalScores;
@@ -30,7 +30,7 @@ pub(crate) fn of_stage<'m>(
         EstimationMethod::Imp => !options.imp_eval_only && edge(),
         EstimationMethod::Impmap => edge(),
         EstimationMethod::Saem => {
-            options.saem_kernel == SaemKernel::Hmc
+            options.saem_kernel.has(SaemMove::Hmc)
                 && (edge() || (options.saem_ofv == SaemOfv::Focei && kink()))
         }
         EstimationMethod::FoceI => kink(),

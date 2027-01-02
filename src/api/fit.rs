@@ -4177,6 +4177,7 @@ fn fit_inner(
         ebe_kappas_by_level: nested_kappa.map_or_else(Vec::new, |f| f.by_level),
         saem_mu_ref_m_step_evals_saved: result.saem_mu_ref_m_step_evals_saved,
         saem_n_subjects_hmc: result.saem_n_subjects_hmc,
+        saem_kernels: result.saem_kernels,
         saem_mh_accept_tail: result.saem_mh_accept_tail,
         mstep_optimizer_used: result.mstep_optimizer_used,
         gradient_method_inner: grad_inner.as_str().to_string(),

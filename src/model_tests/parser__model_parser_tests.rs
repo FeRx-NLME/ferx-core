@@ -3949,10 +3949,34 @@ fn test_saem_imh_options_round_trip_validate_and_warn() {
     assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
     assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk);
     let err = apply_fit_option(&mut opts, "saem_kernel", "gibbs").expect_err("unknown kernel");
-    assert!(err.contains("rw/imh/hmc") && err.contains("gibbs"), "got: {err}");
+    assert!(err.contains("rw/imh/ferx/nonmem") && err.contains("gibbs"), "got: {err}");
     assert_eq!(opts.saem_kernel, SaemKernel::RandomWalk, "a refused value changed the kernel");
-    assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "HMC"), Ok(true));
-    assert_eq!(opts.saem_kernel, SaemKernel::Hmc);
+    // A kernel of its own is no set: the message says which to take.
+    let err = apply_fit_option(&mut opts, "saem_kernel", "HMC").expect_err("one kernel");
+    assert!(err.contains("`ferx`") && err.contains("[hmc 1]"), "got: {err}");
+    for (text, want) in [
+        ("ferx", "population 2, jump 1, hmc 1"),
+        ("nonmem", "population 2, past 2, random_walk 2, componentwise 2"),
+        ("[hmc 1]", "hmc 1"),
+        ("[jump 2, hmc]", "jump 2, hmc 1"),
+        ("[ Componentwise, population 3 ,hmc]", "componentwise 1, population 3, hmc 1"),
+    ] {
+        assert_eq!(apply_fit_option(&mut opts, "saem_kernel", text), Ok(true));
+        let SaemKernel::Moves(moves) = opts.saem_kernel else { panic!("{text} is a set") };
+        assert_eq!(moves.to_string(), want);
+    }
+    for (text, says) in [
+        ("[gibbs 1]", "unknown kernel `gibbs`"),
+        ("[population, jump]", "add `hmc`"),
+        ("[]", "the set is empty"),
+        ("[hmc 0]", "`hmc 0`"),
+        ("[hmc 1.5]", "`hmc 1.5`"),
+        ("[hmc 1 2]", "`hmc 1 2`"),
+        ("[hmc,hmc,hmc,hmc,hmc,hmc,hmc,hmc,hmc]", "9 kernels"),
+    ] {
+        let err = apply_fit_option(&mut opts, "saem_kernel", text).expect_err(text);
+        assert!(err.contains(says), "{text}: {err}");
+    }
     assert_eq!(apply_fit_option(&mut opts, "saem_kernel", "rw"), Ok(true));
 
     // Each message is asserted whole: every clause is something the user reads

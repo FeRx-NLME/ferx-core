@@ -594,7 +594,7 @@ fn a_kink_kind_is_refused_where_curvature_is_read() {
     };
     let e = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect_err("saem_ofv = focei");
     assert!(e.to_string().contains("saem_ofv = focei"), "{e}");
-    let o = FitOptions { saem_kernel: ferx_core::types::SaemKernel::Hmc, ..o };
+    let o = FitOptions { saem_kernel: ferx_core::types::SaemKernel::HMC, ..o };
     let r = ferx_core::fit(&kink, &pop, &kink.default_params, &o).expect("on the normal score");
     assert!(r.ofv.is_finite(), "{}", r.ofv);
     // The other side of the gate: a smooth kind under FOCEI runs (`every_density_

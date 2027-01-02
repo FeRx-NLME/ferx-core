@@ -2299,9 +2299,25 @@ pub enum ferx_model::types::RtteClock
 pub ferx_model::types::RtteClock::Forward
 pub ferx_model::types::RtteClock::Reset
 pub enum ferx_model::types::SaemKernel
-pub ferx_model::types::SaemKernel::Hmc
 pub ferx_model::types::SaemKernel::Imh
+pub ferx_model::types::SaemKernel::Moves(ferx_model::types::SaemMoves)
 pub ferx_model::types::SaemKernel::RandomWalk
+impl ferx_model::types::SaemKernel
+pub const ferx_model::types::SaemKernel::FERX: Self
+pub const ferx_model::types::SaemKernel::HMC: Self
+pub const ferx_model::types::SaemKernel::NONMEM: Self
+pub fn ferx_model::types::SaemKernel::has(&self, of: ferx_model::types::SaemMove) -> bool
+pub fn ferx_model::types::SaemKernel::moves(&self) -> &[(ferx_model::types::SaemMove, u16)]
+pub enum ferx_model::types::SaemMove
+pub ferx_model::types::SaemMove::Componentwise
+pub ferx_model::types::SaemMove::Hmc
+pub ferx_model::types::SaemMove::Jump
+pub ferx_model::types::SaemMove::Past
+pub ferx_model::types::SaemMove::Population
+pub ferx_model::types::SaemMove::RandomWalk
+impl ferx_model::types::SaemMove
+pub const ferx_model::types::SaemMove::ALL: [Self; 6]
+pub const fn ferx_model::types::SaemMove::name(self) -> &'static str
 pub enum ferx_model::types::SaemMstepSolver
 pub ferx_model::types::SaemMstepSolver::Bobyqa
 pub ferx_model::types::SaemMstepSolver::ScoreSa
@@ -3050,6 +3066,7 @@ pub ferx_model::types::FitResult::reader_settings: core::option::Option<ferx_mod
 pub ferx_model::types::FitResult::residual_correlation_fixed: alloc::vec::Vec<bool>
 pub ferx_model::types::FitResult::residual_correlations: alloc::vec::Vec<ferx_model::types::ResidualCorrelation>
 pub ferx_model::types::FitResult::restored_from_checkpoint: bool
+pub ferx_model::types::FitResult::saem_kernels: core::option::Option<alloc::string::String>
 pub ferx_model::types::FitResult::saem_mh_accept_tail: core::option::Option<f64>
 pub ferx_model::types::FitResult::saem_mu_ref_m_step_evals_saved: core::option::Option<u64>
 pub ferx_model::types::FitResult::saem_n_subjects_hmc: core::option::Option<usize>
@@ -3344,6 +3361,13 @@ pub fn ferx_model::types::RuvMagnitude::has_exponent(&self) -> bool
 pub fn ferx_model::types::RuvMagnitude::is_active(&self) -> bool
 impl core::fmt::Debug for ferx_model::types::RuvMagnitude
 pub fn ferx_model::types::RuvMagnitude::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct ferx_model::types::SaemMoves
+impl ferx_model::types::SaemMoves
+pub const ferx_model::types::SaemMoves::MAX: usize
+pub fn ferx_model::types::SaemMoves::as_slice(&self) -> &[(ferx_model::types::SaemMove, u16)]
+pub fn ferx_model::types::SaemMoves::new(moves: &[(ferx_model::types::SaemMove, u16)]) -> core::option::Option<Self>
+impl core::fmt::Display for ferx_model::types::SaemMoves
+pub fn ferx_model::types::SaemMoves::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct ferx_model::types::SaemObjective
 pub ferx_model::types::SaemObjective::foce_ofv: f64
 pub ferx_model::types::SaemObjective::kind: ferx_model::types::SaemOfv

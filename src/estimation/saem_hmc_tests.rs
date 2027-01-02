@@ -2,8 +2,8 @@
 //! rests on: the curvature, the start at the mode and the θ that moves with the η.
 
 use super::{
-    likeliest_class, possible, restart, second_try, tolerance, transition, tried_again, Chain,
-    Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
+    from_population, jump, likeliest_class, possible, restart, second_try, tolerance, transition,
+    tried_again, Chain, Chains, Point, Posterior, Renewal, Target, Trajectory, HALVINGS, RETRY,
 };
 use crate::estimation::inner_optimizer::{find_ebe, find_ebe_for_stage};
 use crate::estimation::saem::{mh_steps, MhScratch};
@@ -15,7 +15,7 @@ use nalgebra::{DMatrix, DVector};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-const MODEL: &str = r"
+pub(crate) const MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -34,7 +34,7 @@ const MODEL: &str = r"
   DV ~ proportional(PROP)
 ";
 
-const IOV_MODEL: &str = r"
+pub(crate) const IOV_MODEL: &str = r"
 [parameters]
   theta TVCL(3.0, 0.5, 30.0)
   theta TVV(20.0, 2.0, 200.0)
@@ -54,7 +54,7 @@ const IOV_MODEL: &str = r"
 ";
 
 /// Two observations after one dose: a posterior far from Gaussian in (η_CL, η_V).
-fn subject() -> Subject {
+pub(crate) fn subject() -> Subject {
     Subject {
         id: "1".into(),
         doses: vec![DoseEvent::new(0.0, 100.0, 1, 0.0, false, 0.0)],
@@ -67,7 +67,7 @@ fn subject() -> Subject {
 }
 
 /// Two occasions of two observations each, one dose per occasion.
-fn iov_subject() -> Subject {
+pub(crate) fn iov_subject() -> Subject {
     Subject {
         id: "1".into(),
         doses: vec![
@@ -86,7 +86,7 @@ fn iov_subject() -> Subject {
 
 /// Exact mean and covariance of `exp(−U(x))` by quadrature: a coarse grid over the prior's
 /// ±6 sd finds the bulk, then a fine grid over its mean ± 7 sd integrates it.
-fn grid_moments(
+pub(crate) fn grid_moments(
     dim: usize, prior_sd: &[f64], u: &mut dyn FnMut(&[f64]) -> f64,
 ) -> (Vec<f64>, DMatrix<f64>) {
     let pass = |centre: &[f64], half: &[f64], n: usize, u: &mut dyn FnMut(&[f64]) -> f64| {
@@ -131,7 +131,7 @@ fn grid_moments(
 
 /// The chain's moments against the exact ones: means within four batch-means standard
 /// errors (40 batches), covariances within 10 % of `sqrt(Σ_aa Σ_bb)`.
-fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f64>) {
+pub(crate) fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f64>) {
     let dim = mean.len();
     let n = draws.len();
     let m: Vec<f64> =
@@ -166,7 +166,9 @@ fn assert_moments(label: &str, draws: &[Vec<f64>], mean: &[f64], cov: &DMatrix<f
     }
 }
 
-fn target<'a>(model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters) -> Target<'a> {
+pub(crate) fn target<'a>(
+    model: &'a CompiledModel, s: &'a Subject, p: &'a ModelParameters,
+) -> Target<'a> {
     Target {
         model,
         subject: s,
@@ -190,7 +192,7 @@ fn fit_hmc(model: &CompiledModel, subjects: Vec<Subject>, covariates: &[&str]) -
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         run_covariance_step: false,
         verbose: false,
         ..FitOptions::default()
@@ -246,7 +248,10 @@ fn the_likeliest_class_counts_the_width_of_its_posterior() {
         let l = DMatrix::from_diagonal_element(2, 2, sd);
         let prior = DMatrix::zeros(2, 2);
         let h = prior.clone();
-        Some((Posterior { mode: vec![0.0; 2], h, l, laplace: true, prior }, nll))
+        Some((
+            Posterior { mode: vec![0.0; 2], h, l, laplace: true, prior, others: Vec::new() },
+            nll,
+        ))
     };
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.5, 3.0), of(0.1, 3.0)]), Some(0));
     assert_eq!(likeliest_class(&[-0.7, -0.7], &[of(0.1, 3.0), of(0.5, 3.0)]), Some(1));
@@ -443,7 +448,14 @@ fn a_chain_outside_the_support_comes_back() {
         assert!(!possible(target.nll(&far)), "{kind}: premise");
         let mut rng = StdRng::seed_from_u64(3784);
         let (l, prior) = (DMatrix::identity(2, 2), DMatrix::zeros(2, 2));
-        let mut at = Some(Posterior { mode: far, h: l.clone(), l, laplace: true, prior });
+        let mut at = Some(Posterior {
+            mode: far,
+            h: l.clone(),
+            l,
+            laplace: true,
+            prior,
+            others: Vec::new(),
+        });
         let options = FitOptions::default();
         let (mut z, mut nll) = restart(&model, &s, p, &mut at, None, &options).expect("a mode");
         assert!(possible(nll) && z[0].abs() <= edge, "{kind}: put at {z:?}");
@@ -863,7 +875,7 @@ fn a_step_that_moves_the_predictions_drops_the_solves() {
     let run = |model: &CompiledModel, population: &Population, saem_px: bool| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_px,
             saem_n_exploration: 40,
             saem_n_convergence: 20,
@@ -1094,7 +1106,168 @@ fn hmc_samples_the_exact_posterior() {
             })
             .collect();
         assert_moments(label, &draws, &mean, &cov);
+
+        // Proposals from the population alone, from a start far out.
+        let z: Vec<f64> = prior_sd.iter().map(|sd| 2.0 * sd).collect();
+        let mut chain = Chain { nll: target.nll(&z), z, at: None };
+        let draws: Vec<Vec<f64>> = (0..400_000)
+            .map(|_| {
+                from_population(&mut chain, &target, &mut rng);
+                chain.z.clone()
+            })
+            .collect();
+        assert!((chain.nll - target.nll(&chain.z)).abs() < 1e-9, "{label}: the chain's value");
+        assert_moments(&format!("{label}, population"), &draws[1000..], &mean, &cov);
     }
+}
+
+/// One late sample after a dose: a small volume cleared fast and a large one fit it alike. A
+/// trajectory stays on its side; with a proposal from the population each side gets its mass.
+#[test]
+fn proposals_from_the_population_cross_between_modes() {
+    let text = MODEL
+        .replace("  omega ETA_CL ~ 0.09\n", "")
+        .replace("TVCL * exp(ETA_CL)", "TVCL")
+        .replace("ETA_V ~ 0.05", "ETA_V ~ 0.25")
+        .replace("PROP ~ 0.04", "ADD ~ 0.02 (sd)")
+        .replace("proportional(PROP)", "additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let late = Subject {
+        obs_times: vec![8.0],
+        observations: vec![1.4],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let target = target(&model, &late, p);
+    // The prediction is largest at `V = CL·t = 24`, above the sample: the valley. The mass beyond it,
+    // by quadrature.
+    let valley = 1.2_f64.ln();
+    let grid: Vec<(f64, f64)> =
+        (-3000..=3000).map(|k| k as f64 * 1e-3).map(|z| (z, (-target.nll(&[z])).exp())).collect();
+    let all: f64 = grid.iter().map(|g| g.1).sum();
+    let above = grid.iter().filter(|g| g.0 > valley).map(|g| g.1).sum::<f64>() / all;
+    assert!((0.1..0.9).contains(&above), "two modes of mass: {above}, valley at {valley}");
+
+    let at = Posterior::at(&model, &late, p, None, None, &FitOptions::default()).expect("served");
+    let share = |population: bool| {
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+        let n = 20_000;
+        let over = (0..n).filter(|_| {
+            if population {
+                from_population(&mut chain, &target, &mut rng);
+            }
+            transition(&mut chain, &at.l, &target, &mut rng);
+            chain.z[0] > valley
+        });
+        over.count() as f64 / n as f64
+    };
+    let alone = share(false);
+    assert!(alone.min(1.0 - alone) < 1e-3, "a trajectory crossed: {alone}");
+    let with = share(true);
+    assert!((with - above).abs() < 0.03, "{with} above the valley for {above}");
+}
+
+/// A proposal from the population is a draw of the effect's own density, not of a normal with its
+/// Ω: the prior cancels from the ratio only then. One observation that says little leaves the
+/// posterior close to that density.
+#[test]
+fn proposals_from_the_population_follow_the_effects_density() {
+    for density in ["uniform", "t(NU)"] {
+        let text = MODEL
+            .replace("  omega ETA_CL ~ 0.09\n", "  theta NU(8.0, 3.0, 100.0) FIX\n")
+            .replace("TVCL * exp(ETA_CL)", "TVCL")
+            .replace("ETA_V ~ 0.05", &format!("ETA_V ~ 0.25 density {density}"))
+            .replace("PROP ~ 0.04", "ADD ~ 3.0 (sd)")
+            .replace("proportional(PROP)", "additive(ADD)");
+        let model = parse_model_string(&text).expect("parses");
+        let p = &model.default_params;
+        let s = Subject {
+            obs_times: vec![8.0],
+            observations: vec![1.4],
+            obs_cmts: vec![1],
+            cens: vec![0],
+            ..subject()
+        };
+        let target = target(&model, &s, p);
+        let (mean, cov) = grid_moments(1, &[1.0], &mut |z| target.nll(z));
+        let mut rng = StdRng::seed_from_u64(7);
+        let mut chain = Chain { nll: target.nll(&[0.0]), z: vec![0.0], at: None };
+        let draws: Vec<Vec<f64>> = (0..200_000)
+            .map(|_| {
+                from_population(&mut chain, &target, &mut rng);
+                chain.z.clone()
+            })
+            .collect();
+        assert_moments(density, &draws, &mean, &cov);
+    }
+}
+
+/// Precise samples of `exp(-CL·t/V)` with `CL ∝ exp(η³ − η)`: η near -1, 0 and 1 give the same
+/// curve, with deep valleys between. Searches from the prior find the three, and jumps alone give
+/// each its share of the posterior, although they are proposed equally often.
+#[test]
+fn jumps_give_each_of_three_modes_its_mass() {
+    let text = MODEL
+        .replace("  omega ETA_V ~ 0.05\n", "")
+        .replace("TVV * exp(ETA_V)", "TVV")
+        .replace("ETA_CL ~ 0.09", "ETA_CL ~ 1.0")
+        .replace("exp(ETA_CL)", "exp(ETA_CL * (ETA_CL * ETA_CL - 1.0))")
+        .replace("PROP ~ 0.04", "ADD ~ 0.15 (sd)")
+        .replace("proportional(PROP)", "additive(ADD)");
+    let model = parse_model_string(&text).expect("parses");
+    let p = &model.default_params;
+    let s = Subject {
+        obs_times: vec![8.0],
+        observations: vec![5.0 * (-1.2_f64).exp()],
+        obs_cmts: vec![1],
+        cens: vec![0],
+        ..subject()
+    };
+    let target = target(&model, &s, p);
+    let options = FitOptions::default();
+    let at = Posterior::at(&model, &s, p, None, None, &options).expect("served");
+    // Standard normal draws of the prior, here one for each side and its centre.
+    let at = [-1.0, 0.0, 1.0, 1.0]
+        .into_iter()
+        .fold(at, |at, n| at.modes(Some(vec![n]), &model, &s, p, None, &options));
+    let at = at.modes(None, &model, &s, p, None, &options);
+    assert_eq!(at.others.len(), 2, "three modes, each once and kept");
+
+    // A stand-in at a chain's state is no mode: it leaves the list to the ends of the searches,
+    // and stays only where there are none.
+    let stand = || Posterior::around(&model, &s, p, vec![0.4]).expect("a curvature");
+    let found = stand().modes(Some(vec![1.0]), &model, &s, p, None, &options);
+    let parts = std::iter::once(&found).chain(found.others.iter().map(|o| &o.1));
+    assert!(parts.clone().all(|q| q.laplace && (q.mode[0] - 0.4).abs() > 0.1), "{found:?}");
+    let kept = stand().modes(None, &model, &s, p, None, &options);
+    assert!(!kept.laplace && kept.mode == [0.4] && kept.others.is_empty(), "{kept:?}");
+
+    let shares = |draws: &[f64]| {
+        [-0.5, 0.5, f64::INFINITY]
+            .map(|to| draws.iter().filter(|&&z| z < to).count() as f64 / draws.len() as f64)
+    };
+    let grid: Vec<(f64, f64)> =
+        (-4000..=4000).map(|k| k as f64 * 1e-3).map(|z| (z, (-target.nll(&[z])).exp())).collect();
+    let all: f64 = grid.iter().map(|g| g.1).sum();
+    let exact = [-0.5, 0.5, f64::INFINITY]
+        .map(|to| grid.iter().filter(|g| g.0 < to).map(|g| g.1).sum::<f64>() / all);
+    assert!(exact[0] > 0.1 && exact[1] - exact[0] > 0.5, "unequal shares: {exact:?}");
+
+    let (mean, cov) = grid_moments(1, &[1.0], &mut |z| target.nll(z));
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut chain = Chain { nll: target.nll(&at.mode), z: at.mode.clone(), at: None };
+    let draws: Vec<Vec<f64>> = (0..200_000)
+        .map(|_| {
+            jump(&mut chain, &at, &target, &mut rng).expect("three modes");
+            chain.z.clone()
+        })
+        .collect();
+    let got = shares(&draws.iter().map(|z| z[0]).collect::<Vec<_>>());
+    assert!(got.iter().zip(exact).all(|(g, e)| (g - e).abs() < 0.01), "{got:?} for {exact:?}");
+    assert_moments("jumps", &draws, &mean, &cov);
 }
 
 /// A chain does not leave the basin it starts in, so the start is the lowest mode. In the
@@ -1320,7 +1493,7 @@ fn damping_reaches_the_joint_step() {
     let exponent = |damping| {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_mstep_damping: damping,
             saem_n_exploration: 20,
             saem_n_convergence: 0,
@@ -1427,7 +1600,7 @@ fn saem_here(
     };
     let options = FitOptions {
         method: EstimationMethod::Saem,
-        saem_kernel: SaemKernel::Hmc,
+        saem_kernel: SaemKernel::HMC,
         saem_scale_adaptation: rule,
         saem_n_convergence: averaging,
         run_covariance_step: false,
@@ -1572,7 +1745,7 @@ fn chains_that_do_not_move_are_counted() {
     for (n, still) in [(1, true), (250, false)] {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_n_convergence: n,
             run_covariance_step: false,
             verbose: false,
@@ -1617,7 +1790,7 @@ fn the_joint_step_averages() {
         .map(|seed| {
             let options = FitOptions {
                 method: EstimationMethod::Saem,
-                saem_kernel: SaemKernel::Hmc,
+                saem_kernel: SaemKernel::HMC,
                 saem_seed: Some(seed),
                 saem_n_exploration: 40,
                 saem_n_convergence: 200,
@@ -1641,7 +1814,7 @@ fn the_averaged_score_moves_what_the_joint_step_does_not_own() {
     for mu_referencing in [true, false] {
         let options = FitOptions {
             method: EstimationMethod::Saem,
-            saem_kernel: SaemKernel::Hmc,
+            saem_kernel: SaemKernel::HMC,
             saem_mstep_solver: SaemMstepSolver::ScoreSa,
             mu_referencing,
             saem_n_exploration: 30,
@@ -1850,6 +2023,14 @@ fn both_kernels_sample_a_nested_posterior() {
         .collect();
     assert_moments("hmc", &draws, &mean, &cov);
 
+    let draws: Vec<Vec<f64>> = (0..400_000)
+        .map(|_| {
+            from_population(&mut chain, &target, &mut rng);
+            chain.z.clone()
+        })
+        .collect();
+    assert_moments("population", &draws, &mean, &cov);
+
     let mut kappas = vec![vec![0.0; 2]; 2];
     let mut nll = target.nll(&[0.0; 3]);
     let mut pk = crate::pk::EventPkParams::default();
@@ -1930,7 +2111,7 @@ fn a_level_without_a_kappa_holds_no_block() {
         &mut crate::pk::EventPkParams::default(),
     );
     assert_eq!(proposals, 3, "one per arm, none for the studies");
-    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::HMC] {
         let o = FitOptions {
             method: EstimationMethod::Saem,
             saem_kernel: kernel,
@@ -2053,7 +2234,7 @@ fn saem_reaches_the_exact_nested_marginal() {
     let (model, pop) = nested_additive();
     let focei = FitOptions { method: EstimationMethod::FoceI, ..FitOptions::default() };
     let best = quiet_fit(&model, &pop, &model.default_params, focei);
-    for kernel in [SaemKernel::RandomWalk, SaemKernel::Hmc] {
+    for kernel in [SaemKernel::RandomWalk, SaemKernel::HMC] {
         let got = quiet_fit(
             &model,
             &pop,
@@ -2066,7 +2247,7 @@ fn saem_reaches_the_exact_nested_marginal() {
             },
         );
         assert!(
-            !got.warnings.iter().any(|w| w.contains("saem_kernel = hmc")),
+            !got.warnings.iter().any(|w| w.contains("instead of hmc")),
             "{kernel:?}: {:?}",
             got.warnings
         );
@@ -2154,14 +2335,14 @@ fn a_density_with_an_edge_takes_the_walk_only_without_a_score() {
         // An edge density runs on its normal score; the walk serves a model without one.
         if walks.is_some() {
             let population = one_population(&model);
-            let r = fit_with(&model, &population, SaemKernel::Hmc, label);
+            let r = fit_with(&model, &population, SaemKernel::HMC, label);
             assert!(!warns(&r, "has density"), "{label}: {:?}", r.warnings);
             assert_eq!(r.saem_n_subjects_hmc, Some(5), "{label}");
         }
         model.normal_scores = None;
         let population = one_population(&model);
         let fit = |kernel| fit_with(&model, &population, kernel, label);
-        let hmc = fit(SaemKernel::Hmc);
+        let hmc = fit(SaemKernel::HMC);
         let named = |eta: &str| format!("SAEM: {eta} has density");
         assert_eq!(walks.is_some_and(|eta| warns(&hmc, &named(eta))), walks.is_some(), "{label}");
         let same = hmc.theta == fit(SaemKernel::RandomWalk).theta;

@@ -1248,7 +1248,7 @@ mod tests {
         std::io::Write::write_all(&mut f, csv.as_bytes()).unwrap();
         let pop = crate::io::datareader::read_nonmem_csv(f.path(), None, Some("OCC")).unwrap();
 
-        for saem_kernel in [crate::types::SaemKernel::RandomWalk, crate::types::SaemKernel::Hmc] {
+        for saem_kernel in [crate::types::SaemKernel::RandomWalk, crate::types::SaemKernel::HMC] {
             let opts = crate::types::FitOptions {
                 saem_kernel,
                 method: crate::types::EstimationMethod::Saem,
