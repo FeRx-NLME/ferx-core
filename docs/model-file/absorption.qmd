@@ -877,6 +877,10 @@ with a **steady-state** dose (the dual SS equilibration does not spread the forc
 cycle).
 See [#530](https://github.com/FeRx-NLME/ferx-core/issues/530).
 
+**Exception: finite differences**, for a lagged `weibull()` or `transit()` with a
+steady-state dose, or under IOV two dose events of different occasions at one instant,
+unless the shape is a number or a `FIX`ed θ at `n` = 0 or 3, 4, …, or `beta` = 1 or 4, 5, ….
+
 The **smooth-density forcings** (`igd`, `transit`, `weibull`, `first_order`) have a
 *wider* analytic scope combined with an EVID 3/4 reset or time-varying covariates:
 all four stay analytic there (#486) — the reset case turns off a dose's pre-reset
